@@ -274,6 +274,13 @@ class NHModeration(commands.Cog):
         phrases: tuple[str, ...],
     ) -> bool:
         texts = [message.content]
+        components = list(message.components)
+        while components:
+            component = components.pop()
+            if isinstance(component, discord.TextDisplay):
+                texts.append(component.content)
+            else:
+                components.extend(getattr(component, "children", ()))
         for embed in message.embeds:
             texts.extend((embed.title, embed.description))
             texts.extend(field.name for field in embed.fields)
