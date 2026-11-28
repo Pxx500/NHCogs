@@ -703,7 +703,7 @@ class NHModeration(commands.Cog):
         await self._update_gallery(ctx.guild.id, lambda s: replace(s, delay=seconds))
         await ctx.send(f"Gallery deletion delay: {seconds}s")
 
-    @nhmod_gallery.command(name="add")
+    @nhmod_gallery.command(name="add", usage="<channel or ID>")
     async def nhmod_gallery_add(self, ctx: commands.Context, channel: discord.TextChannel) -> None:
         """Require an attachment or a single media link in a text channel"""
         if channel.guild.id != ctx.guild.id:
