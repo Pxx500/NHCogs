@@ -75,7 +75,7 @@ The `nhmod` root, all maintenance commands, and BanChart require Manage Messages
 | Command | Description |
 |---|---|
 | `[p]nhmod gallery` | Show gallery commands, configured channels, exempt role, and deletion delay |
-| `[p]nhmod gallery add <channel>` | Require an attachment or a single media link in a text channel |
+| `[p]nhmod gallery add <channel or ID>` | Require an attachment or a single media link in a text channel |
 | `[p]nhmod gallery remove <channel or ID>` | Remove a gallery, including a deleted channel whose ID is still listed |
 | `[p]nhmod gallery role [role]` | Exempt one role across this server's galleries, or omit it to clear the exemption |
 | `[p]nhmod gallery time <seconds>` | Set the deletion delay for all galleries on this server, from 0 to 3600 seconds (default: 0, immediate) |
