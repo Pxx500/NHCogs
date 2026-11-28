@@ -107,6 +107,8 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
                 "nhmod_gallery",
                 "nhmod_gallery_add",
                 "nhmod_gallery_remove",
+                "nhmod_gallery_role",
+                "nhmod_gallery_time",
                 "nhmod_filter_add",
                 "nhmod_filter_remove",
                 "nhmod_filter_list",
@@ -397,9 +399,31 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
                 ("<https://a/photo.png>", False),
                 ("https://a/photo.png,", False),
                 ("https://[bad/photo.png", False),
+                ("<https://cdn.test/photo.png?v=1>caption", False),
             ):
                 with self.subTest(content=content):
                     self.assertEqual(module.has_gallery_link(content), accepted)
+
+            for suffix in ("", "?v=1", "#clip", "?v=1#clip"):
+                url = f"https://cdn.test/photo.png{suffix}"
+                for content in (f"||{url}||", f"<{url}>", f"[photo]({url})", f"{url},", f"({url})"):
+                    with self.subTest(content=content):
+                        self.assertFalse(module.has_gallery_link(content))
+                self.assertTrue(module.has_gallery_link(f"my photo {url} caption"))
+
+    async def test_gallery_delay_rejects_out_of_range_values_without_changing_settings(self):
+        with loaded_nhmoderation() as module:
+            subject = module.NHModeration(SimpleNamespace(), _operational_support())
+            ctx = SimpleNamespace(guild=SimpleNamespace(id=10), send=mock.AsyncMock())
+            config = subject.config.guild(ctx.guild)
+            for seconds in (0, 3600):
+                await subject.nhmod_gallery_time.callback(subject, ctx, seconds)
+                self.assertEqual(await config.get_raw("gallery_delay"), seconds)
+            for seconds in (-1, 3601, 123456789012345678):
+                with self.subTest(seconds=seconds):
+                    with self.assertRaises(module.commands.UserFeedbackCheckFailure):
+                        await subject.nhmod_gallery_time.callback(subject, ctx, seconds)
+                    self.assertEqual(await config.get_raw("gallery_delay"), 3600)
 
     async def test_gallery_judges_each_message_and_keeps_filtering_phrases(self):
         with loaded_nhmoderation() as module:

@@ -44,16 +44,24 @@ log = logging.getLogger("red.NHModeration")
 AUDIT_BATCH_SIZE = 100
 FILTER_CONFIG_EMBED_TITLE = "Message filter"
 MAX_FILTER_GROUP_NAME_LENGTH = 64
-GALLERY_URL = re.compile(r"https?://[^\s#]+", re.IGNORECASE)
+MAX_GALLERY_DELAY_SECONDS = 3600
+GALLERY_URL = re.compile(r"https?://\S+", re.IGNORECASE)
 GALLERY_EXTENSIONS = {"jpg", "jpeg", "tiff", "png", "gif", "bmp", "mp4", "mov", "webm", "avi", "mkv", "webp"}
 
 
 def has_gallery_link(content: str) -> bool:
-    urls = GALLERY_URL.findall(content)
-    if len(urls) != 1:
+    matches = list(GALLERY_URL.finditer(content))
+    if len(matches) != 1:
+        return False
+    match = matches[0]
+    if match.start() and not content[match.start() - 1].isspace():
+        return False
+    # Check the whole token before urlsplit separates the query and fragment
+    token = match.group()
+    if token.endswith(("||", ">", ")", ",", ".", "!", ";", ":")):
         return False
     try:
-        url = urlsplit(urls[0])
+        url = urlsplit(token)
         _, dot, extension = url.path.rpartition(".")
         return bool(url.hostname and dot and extension.lower() in GALLERY_EXTENSIONS)
     except ValueError:
@@ -692,9 +700,9 @@ class NHModeration(commands.Cog):
 
     @nhmod_gallery.command(name="time")
     async def nhmod_gallery_time(self, ctx: commands.Context, seconds: int) -> None:
-        """Set the gallery deletion delay in seconds (0 deletes immediately)"""
-        if seconds < 0:
-            raise commands.UserFeedbackCheckFailure("Use a nonnegative number of seconds")
+        """Set a delay of 0 to 3600 seconds (0 deletes immediately)"""
+        if not 0 <= seconds <= MAX_GALLERY_DELAY_SECONDS:
+            raise commands.UserFeedbackCheckFailure(f"Use a delay between 0 and {MAX_GALLERY_DELAY_SECONDS} seconds")
         await self.config.guild(ctx.guild).set_raw("gallery_delay", value=seconds)
         await ctx.send(f"Gallery deletion delay: {seconds}s")
 
