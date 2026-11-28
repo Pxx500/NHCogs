@@ -273,7 +273,9 @@ Groups: `[p]honeypot research`, `[p]honeypot debug`, `[p]honeypot debug imagesca
 | `[p]honeypot debug exportjoinwatch` | Copy JoinWatch live rows back into Config. Bot owner only |
 | `[p]honeypot debug resetstats` | Reset stored Honeypot counters |
 
-For `research dump`, provide one or more text-channel IDs separated by spaces. Without options, every source is exported from oldest to newest, including all authors and message formats, up to the run's start time. Duplicate IDs are scanned once. Run it in a private moderator channel. The bot needs View Channel and Read Message History in every source, plus Attach Files in the destination. Only one dump can run per server.
+Run `[p]honeypot research dump` without arguments in a private moderator channel to see the full syntax and available options.
+
+To start an export, provide one or more text-channel IDs separated by spaces. Without options, every source is exported from oldest to newest, including all authors and message formats, up to the run's start time. Duplicate IDs are scanned once. Run it in a private moderator channel. The bot needs View Channel and Read Message History in every source, plus Attach Files in the destination. Only one dump can run per server.
 
 | Option | Selection |
 |---|---|

@@ -1616,6 +1616,9 @@ class Honeypot(Cog):
                 allowed_mentions=mentions,
             )
             return
+        if not arguments.strip():
+            await ctx.send_help(ctx.command)
+            return
         try:
             channel_ids, options = research_export.parse_arguments(arguments)
         except ValueError as error:

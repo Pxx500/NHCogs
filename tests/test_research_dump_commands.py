@@ -167,6 +167,17 @@ class ResearchDumpCommandTests(unittest.IsolatedAsyncioTestCase):
             self.assertIs(honeypot.Honeypot.research.parent, honeypot.Honeypot.honeypot)
             self.assertIs(honeypot.Honeypot.research_dump.parent, honeypot.Honeypot.research)
 
+    async def test_bare_dump_shows_help_without_reading_history(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
+            cog = object.__new__(honeypot.Honeypot)
+            ctx, source, _ = context()
+            ctx.command = honeypot.Honeypot.research_dump
+            ctx.send_help = mock.AsyncMock()
+            await ctx.command.callback(cog, ctx)
+            ctx.send_help.assert_awaited_once_with(ctx.command)
+            ctx.send.assert_not_awaited()
+            self.assertEqual(source.history_calls, [])
+
     async def test_unsafe_output_or_unavailable_sources_are_rejected_before_history(self):
         with (
             TemporaryDirectory() as directory,
@@ -180,17 +191,15 @@ class ResearchDumpCommandTests(unittest.IsolatedAsyncioTestCase):
                 {"attach_files": False},
                 {"other_guild": True},
                 {"missing_id": True},
-                {"empty": True},
             )
             for options in cases:
                 with self.subTest(options=options):
                     other_guild = options.pop("other_guild", False)
                     missing_id = options.pop("missing_id", False)
-                    empty = options.pop("empty", False)
                     ctx, moderation, members = context(**options)
                     if other_guild:
                         members.guild = SimpleNamespace(id=99)
-                    channel_ids = [] if empty else [20, 9999 if missing_id else 30]
+                    channel_ids = [20, 9999 if missing_id else 30]
                     await honeypot.Honeypot.research_dump.callback(cog, ctx, arguments=" ".join(map(str, channel_ids)))
                     self.assertEqual(moderation.history_calls, [])
                     self.assertEqual(members.history_calls, [])
