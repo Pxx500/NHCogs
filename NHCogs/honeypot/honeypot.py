@@ -1457,7 +1457,7 @@ class Honeypot(Cog):
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message) -> None:
         if await intent_backlog.queue_if_unavailable(self, message):
-            return None
+            return
         admission_lock = None
         if (
             message.guild is not None
@@ -1470,15 +1470,21 @@ class Honeypot(Cog):
             await admission_lock.acquire()
         try:
             gif_detected = await gif_detector.on_message(self, message)
-            result = await detection.on_message(
+            detected = await detection.on_message(
                 self, message, admission_lock=admission_lock
             )
         finally:
             if admission_lock is not None:
                 admission_lock.release()
         if not gif_detected:
-            await gif_detector.schedule_remote_media_fallback(self, message)
-        return result
+            gif_detected = await gif_detector.schedule_remote_media_fallback(self, message)
+        if admission_lock is None or detected or gif_detected or intent_backlog.REPLAY_ADMITTED_AT.get() is not None:
+            return
+        trigger = self.bot.get_cog("MessageTriggers")
+        if trigger is not None and trigger.has_rules(message.guild.id):
+            traps = await self.config.guild(message.guild).get_raw("honeypot_channels", default=[])
+            if message.channel.id not in traps:
+                await trigger.respond(message)
 
     @tasks.loop(minutes=1)
     async def joinwatch_auto_role_loop(self) -> None:

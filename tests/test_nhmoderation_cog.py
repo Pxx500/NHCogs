@@ -511,6 +511,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
                             delete=mock.AsyncMock(),
                         )
                         subject._mark_operational_recovered.reset_mock()
+                        self.assertTrue(subject.blocks_trigger(message))
                         await subject.on_message(message)
                         if action:
                             message.delete.assert_awaited_once()
@@ -546,7 +547,10 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
                 delete=mock.AsyncMock(),
             )
 
+            self.assertTrue(subject.blocks_trigger(message))
             await module.NHModeration.on_message(subject, message)
+            message.content = "allowed phrase"
+            self.assertFalse(subject.blocks_trigger(message))
 
             message.delete.assert_awaited_once_with()
             subject.report_operational_error.assert_not_awaited()
