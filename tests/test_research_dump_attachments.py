@@ -30,16 +30,14 @@ class _Response:
         self.data, self.status = data, status
         self.content = self
         self.headers = {}
+        self.request_info = SimpleNamespace(real_url="https://cdn.discordapp.com")
+        self.history = ()
 
     async def __aenter__(self):
         return self
 
     async def __aexit__(self, *_args):
         return False
-
-    def raise_for_status(self):
-        if self.status != 200:
-            raise aiohttp.ClientResponseError(SimpleNamespace(real_url="https://cdn.discordapp.com"), (), status=self.status, headers=self.headers)
 
     async def iter_chunked(self, size):
         for offset in range(0, len(self.data), min(size, 1234)):
@@ -66,6 +64,22 @@ class _Session:
 
 
 class AttachmentDumpTests(unittest.IsolatedAsyncioTestCase):
+    async def test_redirect_with_matching_body_size_is_recorded_as_failed(self):
+        item = message(50, 1)
+        item.attachments = [attachment(900, "link.bin", b"abc")]
+        session = _Session({item.attachments[0].url: _Response(b"302", status=302)})
+        with TemporaryDirectory() as directory, mock.patch.object(aiohttp, "ClientSession", return_value=session):
+            result = await research_dump.dump_channels(
+                [LogChannel(20, [item])], Path(directory), bot_id=BOT, upload_limit=100_000,
+                cutoff=START + timedelta(days=1), options=research_dump.DumpOptions(download_attachments=True),
+            )
+            contents = read_dump(result)
+        entry = json.loads(contents["channel-20.jsonl"])["attachments"][0]
+        self.assertFalse(result.complete)
+        self.assertEqual(entry["download_error"]["status"], 302)
+        self.assertEqual(entry["local_files"], [])
+        self.assertFalse(any(name.startswith("attachments/") for name in contents))
+
     async def test_download_is_opt_in_and_missing_files_leave_an_incomplete_record(self):
         item = message(50, 1)
         item.attachments = [attachment(900, "../unsafe\\name.bin", b"missing")]

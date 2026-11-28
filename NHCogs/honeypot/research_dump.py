@@ -8,9 +8,10 @@ import math
 import mimetypes
 import re
 import shlex
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, ExitStack
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from http import HTTPStatus
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
@@ -33,7 +34,9 @@ def _boundary(value: str) -> datetime | int:
     if value.isdigit():
         return int(value)
     try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if value.endswith(("z", "Z")):
+            value = value[:-1] + "+00:00"
+        parsed = datetime.fromisoformat(value)
     except ValueError as error:
         raise argparse.ArgumentTypeError("Use an ISO date/time or a message ID") from error
     return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
@@ -47,7 +50,7 @@ def _has_content(message, kind: str | None) -> bool:
     if kind == "embeds":
         return bool(message.embeds)
     if kind == "links":
-        return bool(re.search(r"https?://", message.content)) or any(
+        return bool(re.search(r"https?://", message.content, re.IGNORECASE)) or any(
             embed.to_dict().get("url") for embed in message.embeds
         )
     media_type = "image" if kind == "images" else "video"
@@ -341,7 +344,11 @@ class _AttachmentFiles:
         size = part_size = 0
         split = attachment.size > self.budget
         async with self.session.get(attachment.url, allow_redirects=False) as response:
-            response.raise_for_status()
+            if response.status != HTTPStatus.OK:
+                raise aiohttp.ClientResponseError(
+                    response.request_info, response.history, status=response.status,
+                    message="Expected HTTP 200 for attachment", headers=response.headers,
+                )
             async for received in response.content.iter_chunked(_FILE_CHUNK_SIZE):
                 data = received
                 size += len(data)
@@ -426,65 +433,57 @@ def _archive_entry(archive: ZipFile, name: str, chunks, cancel: Event) -> None:
             target.write(chunk)
 
 
-def _pack(directory: Path, files: list[Path], upload_limit: int, cancel: Event) -> tuple[Path, ...]:
-    archive_path = directory / "research-dump.zip"
-    with ZipFile(archive_path, "w", ZIP_DEFLATED) as archive:
-        for path in files:
-            with path.open("rb") as stream:
-                _archive_entry(
-                    archive, path.relative_to(directory).as_posix(), iter(lambda: stream.read(_FILE_CHUNK_SIZE), b""), cancel
-                )
-    _check_cancel(cancel)
-    if archive_path.stat().st_size <= upload_limit:
-        return (archive_path,)
-    archive_path.unlink()
-    budget = _archive_budget(upload_limit)
-    archives = []
-    entries = []
-    size = 0
-
-    def flush():
-        nonlocal entries, size
-        path = directory / f"research-dump-{len(archives) + 1:03}.zip"
-        with ZipFile(path, "w", ZIP_DEFLATED) as archive:
-            for name, data in entries:
-                view = memoryview(data)
-                chunks = (
-                    view[offset : offset + _FILE_CHUNK_SIZE]
-                    for offset in range(0, len(view), _FILE_CHUNK_SIZE)
-                )
-                _archive_entry(archive, name, chunks, cancel)
-        if path.stat().st_size > upload_limit:
-            raise ValueError("Research archive exceeds the upload limit")
-        archives.append(path)
-        entries, size = [], 0
-
+def _pack_entries(directory: Path, files: list[Path], budget: int, cancel: Event):
     for path in files:
-        if path.parent != directory:
-            _check_cancel(cancel)
-            if path.stat().st_size > budget:
-                raise ValueError("Attachment part exceeds the upload limit")
-            if entries and size + path.stat().st_size > budget:
-                flush()
-            entries.append((path.relative_to(directory).as_posix(), path.read_bytes()))
-            size += path.stat().st_size
-            continue
-        chunk = bytearray()
+        _check_cancel(cancel)
+        name = path.relative_to(directory).as_posix()
+        size = path.stat().st_size
         with path.open("rb") as stream:
+            if size <= budget:
+                yield name, size, iter(lambda: stream.read(_FILE_CHUNK_SIZE), b"")
+                continue
+            if path.parent != directory:
+                raise ValueError("Attachment part exceeds the upload limit")
+            # Split channel files between records, keeping a large record intact.
+            batch = []
+            size = 0
             for line in stream:
                 _check_cancel(cancel)
-                if len(line) > budget:
-                    raise ValueError("One research record exceeds the upload limit")
-                if size + len(chunk) + len(line) > budget:
-                    if chunk:
-                        entries.append((path.name, bytes(chunk)))
-                        chunk.clear()
-                    flush()
-                chunk.extend(line)
-        entries.append((path.name, bytes(chunk)))
-        size += len(chunk)
-    if entries:
-        flush()
+                if batch and size + len(line) > budget:
+                    yield name, size, batch
+                    batch = []
+                    size = 0
+                batch.append(line)
+                size += len(line)
+            if batch:
+                yield name, size, batch
+
+
+def _pack(directory: Path, files: list[Path], upload_limit: int, cancel: Event) -> tuple[Path, ...]:
+    budget = _archive_budget(upload_limit)
+    archives: list[Path] = []
+    archive = None
+    previous_name = None
+    remaining = 0
+    with ExitStack() as stack:
+        for name, size, chunks in _pack_entries(directory, files, budget, cancel):
+            # Both ZIP headers store the filename. Reserve fixed headers (including
+            # ZIP64) per entry as well as the archive-wide compression margin.
+            cost = size + 128 + 2 * len(name.encode("utf-8"))
+            if archive is None or cost > remaining or name == previous_name:
+                stack.close()
+                path = directory / f"research-dump-{len(archives) + 1:03}.zip"
+                archive = stack.enter_context(ZipFile(path, "w", ZIP_DEFLATED))
+                archives.append(path)
+                remaining = budget
+            _archive_entry(archive, name, chunks, cancel)
+            remaining -= cost
+            previous_name = name
+    _check_cancel(cancel)
+    if any(path.stat().st_size > upload_limit for path in archives):
+        raise ValueError("One research record exceeds the upload limit")
+    if len(archives) == 1:
+        return (archives[0].rename(directory / "research-dump.zip"),)
     return tuple(archives)
 
 

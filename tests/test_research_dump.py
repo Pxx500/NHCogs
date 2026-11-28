@@ -77,7 +77,7 @@ def read_dump(result):
 class ResearchDumpTests(unittest.IsolatedAsyncioTestCase):
     async def test_limits_count_matches_per_channel_and_boundaries_accept_dates_or_ids(self):
         cases = (
-            ("20 30 --limit 2 --after 2026-09-01T00:01:00Z --before 2026-09-01T00:06:00Z --order oldest", [2, 3]),
+            ("20 30 --limit 2 --after 2026-09-01T00:01:00z --before 2026-09-01T00:06:00Z --order oldest", [2, 3]),
             ("20 30 --limit 2 --after 1 --before 6", [5, 4]),
         )
         for arguments, expected in cases:
@@ -98,7 +98,7 @@ class ResearchDumpTests(unittest.IsolatedAsyncioTestCase):
             content_type="image/png", url="https://cdn.discordapp.com/a", proxy_url="https://media.discordapp.net/a")]
         items = [image, message(2, 2, {"image": {"url": "https://example.com/p.png"}}),
                  message(3, 3, {"video": {"url": "https://example.com/v.mp4"}}),
-                 message(4, 4, {"title": "plain embed"}), message(5, 5, content="https://example.com")]
+                 message(4, 4, {"title": "plain embed"}), message(5, 5, content="HTTPS://example.com")]
         for kind, expected in (("attachments", [1]), ("images", [1, 2]), ("videos", [3]), ("embeds", [2, 3, 4]), ("links", [5])):
             with self.subTest(kind=kind), TemporaryDirectory() as directory:
                 result = await research_dump.dump_channels([LogChannel(20, items)], Path(directory),
@@ -212,6 +212,32 @@ class ResearchDumpTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(data["channel-30.jsonl"], b"")
             self.assertTrue(json.loads(data["metadata.json"])["complete"])
+
+    def test_many_small_attachments_fit_and_are_packed_once(self):
+        rng = random.Random(71)
+        limit = 32_768
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "attachments").mkdir()
+            files = []
+            expected = {}
+            for number in range(100):
+                name = f"attachments/{number}_{'x' * 130}.bin"
+                path = root / name
+                expected[name] = rng.randbytes(512)
+                path.write_bytes(expected[name])
+                files.append(path)
+            with mock.patch.object(research_dump, "_archive_entry", wraps=research_dump._archive_entry) as write:
+                parts = research_dump._pack(root, files, limit, threading.Event())
+            self.assertEqual(write.call_count, len(files))
+            restored = {}
+            for part in parts:
+                self.assertLessEqual(part.stat().st_size, limit)
+                with ZipFile(part) as archive:
+                    for name in archive.namelist():
+                        self.assertNotIn(name, restored)
+                        restored[name] = archive.read(name)
+            self.assertEqual(restored, expected)
 
     async def test_cancelling_packaging_waits_for_file_handles_to_close(self):
         entered = threading.Event()
