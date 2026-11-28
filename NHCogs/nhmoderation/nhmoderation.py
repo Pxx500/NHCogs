@@ -208,7 +208,11 @@ class NHModeration(commands.Cog):
         del before
         await self._filter_message(after)
 
-    async def _filter_message(self, message: discord.Message) -> bool:
+    def blocks_trigger(self, message: discord.Message) -> bool:
+        settings = self._galleries.get(message.guild.id)
+        return bool(settings and message.channel.id in settings.channels) or self._matches_filter(message)
+
+    def _matches_filter(self, message: discord.Message) -> bool:
         if message.guild is None:
             return False
         bot_user_id = getattr(getattr(self.bot, "user", None), "id", None)
@@ -226,7 +230,10 @@ class NHModeration(commands.Cog):
         )
         if not phrases:
             return False
-        if not self._message_matches_phrases(message, phrases):
+        return self._message_matches_phrases(message, phrases)
+
+    async def _filter_message(self, message: discord.Message) -> bool:
+        if not self._matches_filter(message):
             return False
         await self._delete_moderated_message(message, "delete filtered message")
         return True

@@ -95,6 +95,10 @@ class StubNHModeration(StubLifecycle):
         _record_construction(bot, self.qualified_name)
 
 
+class StubMessageTriggers(StubNHModeration):
+    qualified_name = "MessageTriggers"
+
+
 class StubCustomCommandsMigration(StubLifecycle):
     qualified_name = "CustomCommandsMigration"
 
@@ -130,6 +134,7 @@ def load_suite_module():
         "NHCogs.cleanup",
         "NHCogs.githubtickets",
         "NHCogs.nhmoderation",
+        "NHCogs.trigger",
         "NHCogs.custom_commands",
     )
     previous = {name: sys.modules.get(name, _MISSING) for name in names}
@@ -199,6 +204,7 @@ def load_suite_module():
                 "NHCogs.cleanup": cleanup,
                 "NHCogs.githubtickets": githubtickets,
                 "NHCogs.nhmoderation": nhmoderation,
+                "NHCogs.trigger": _stub_module("NHCogs.trigger", MessageTriggers=StubMessageTriggers),
                 "NHCogs.custom_commands": custom_commands,
             }
         )
@@ -291,6 +297,7 @@ class NHCogsSuiteTests(unittest.IsolatedAsyncioTestCase):
                 "Cleanup",
                 "GitHubTickets",
                 "NHModeration",
+                "MessageTriggers",
                 "CustomCommandsMigration",
             ],
         )
@@ -304,6 +311,7 @@ class NHCogsSuiteTests(unittest.IsolatedAsyncioTestCase):
                 "Cleanup",
                 "GitHubTickets",
                 "NHModeration",
+                "MessageTriggers",
                 "CustomCommandsMigration",
             },
         )
@@ -330,6 +338,7 @@ class NHCogsSuiteTests(unittest.IsolatedAsyncioTestCase):
                 "Cleanup",
                 "GitHubTickets",
                 "NHModeration",
+                "MessageTriggers",
             },
         )
         self.assertIn("custom commands ownership conflict", "\n".join(captured.output))
@@ -353,6 +362,7 @@ class NHCogsSuiteTests(unittest.IsolatedAsyncioTestCase):
                 "Honeypot",
                 "GitHubTickets",
                 "NHModeration",
+                "MessageTriggers",
                 "CustomCommandsMigration",
             },
         )
@@ -373,6 +383,8 @@ class NHCogsSuiteTests(unittest.IsolatedAsyncioTestCase):
             ("GitHubTickets", "after"),
             ("NHModeration", "before"),
             ("NHModeration", "after"),
+            ("MessageTriggers", "before"),
+            ("MessageTriggers", "after"),
             ("CustomCommandsMigration", "before"),
             ("CustomCommandsMigration", "after"),
         )
@@ -395,6 +407,7 @@ class NHCogsSuiteTests(unittest.IsolatedAsyncioTestCase):
                         "Cleanup",
                         "GitHubTickets",
                         "NHModeration",
+                        "MessageTriggers",
                     ):
                         if name != failure[0]:
                             if name == "Cleanup" and failure[0] in {"OperationalSupport", "Honeypot"}:
@@ -417,6 +430,7 @@ class NHCogsSuiteTests(unittest.IsolatedAsyncioTestCase):
             "Cleanup",
             "GitHubTickets",
             "NHModeration",
+            "MessageTriggers",
         ):
             with self.subTest(name=name):
                 with load_suite_module() as suite:
@@ -434,6 +448,7 @@ class NHCogsSuiteTests(unittest.IsolatedAsyncioTestCase):
                     "Cleanup",
                     "GitHubTickets",
                     "NHModeration",
+                    "MessageTriggers",
                 ):
                     if other != name:
                         if other == "Cleanup" and name in {"OperationalSupport", "Honeypot"}:
@@ -455,6 +470,7 @@ class NHCogsSuiteTests(unittest.IsolatedAsyncioTestCase):
             "Cleanup",
             "GitHubTickets",
             "NHModeration",
+            "MessageTriggers",
         ):
             with self.subTest(name=name):
                 with load_suite_module() as suite:
@@ -474,6 +490,7 @@ class NHCogsSuiteTests(unittest.IsolatedAsyncioTestCase):
                     "Cleanup",
                     "GitHubTickets",
                     "NHModeration",
+                    "MessageTriggers",
                 ):
                     if other != name:
                         if other == "Cleanup" and name in {"OperationalSupport", "Honeypot"}:
@@ -527,6 +544,7 @@ class NHCogsSuiteTests(unittest.IsolatedAsyncioTestCase):
                 "Honeypot",
                 "Cleanup",
                 "NHModeration",
+                "MessageTriggers",
                 "CustomCommandsMigration",
             },
         )
@@ -554,6 +572,7 @@ class NHCogsSuiteTests(unittest.IsolatedAsyncioTestCase):
                 "Cleanup",
                 "GitHubTickets",
                 "NHModeration",
+                "MessageTriggers",
                 "CustomCommandsMigration",
             },
         )
