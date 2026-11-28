@@ -68,6 +68,21 @@ def has_gallery_link(content: str) -> bool:
         return False
 
 
+def gallery_message_text(message: discord.Message, bot_user: discord.ClientUser | None) -> str:
+    content = message.content
+    if bot_user is None or message.author.id != bot_user.id:
+        return content
+    metadata = message.interaction_metadata
+    if metadata is None:
+        return content
+    if not content and len(message.components) == 1 and isinstance(message.components[0], discord.TextDisplay):
+        content = message.components[0].content
+    header, newline, body = content.partition("\n")
+    if newline and header.startswith("-# [@") and f"](<https://discord.com/users/{metadata.user.id}>) used /cc " in header:
+        return body
+    return message.content
+
+
 class NHModeration(commands.Cog):
     """Store moderation history, render charts, and enforce message rules."""
 
@@ -181,7 +196,7 @@ class NHModeration(commands.Cog):
         if message.guild is None or message.channel.id not in self._gallery_channels.get(message.guild.id, ()):
             return
         if (message.attachments or message.is_system() or not available(self.bot, "message_content")
-                or has_gallery_link(message.content)):
+                or has_gallery_link(gallery_message_text(message, self.bot.user))):
             return
         # Discord also empties these fields when it withholds attachments
         if not (message.content or message.embeds or message.components or message.poll is not None):

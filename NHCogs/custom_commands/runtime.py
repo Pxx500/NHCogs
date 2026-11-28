@@ -271,39 +271,47 @@ class CustomCommandRuntime:
             if slash:
                 await ctx.send("No matching custom command", ephemeral=True)
             return False
-        try:
+        channel_key = self._invocation_channel_key(command, ctx)
+        if slash:
             response = self.choose_response(command)
-            parameters = self.prepare_args(response.content)
-        except Exception as error:
-            if slash:
-                raise
-            await self._report(ctx, "prepare stored custom command", error)
-            return False
-
-        if slash and not await self._parse_invocation(ctx, parameters, slash=True):
-            return False
-        if not await self._reserve_invocation(ctx, command, slash=slash):
-            return False
-        if not slash and not await self._parse_invocation(ctx, parameters, slash=False):
-            return False
+            if not await self._parse_invocation(ctx, self.prepare_args(response.content), slash=True):
+                return False
+            now = time.monotonic()
+            if self._cooldown_deadlines.get(channel_key, 0.0) > now:
+                await ctx.send("This command was just used here. Try again in a few seconds.", ephemeral=True)
+                return False
+            try:
+                self._reserve_cooldowns(ctx, command, channel_key, now)
+            except CustomCommandOnCooldown as error:
+                await self._send_cooldown_feedback(ctx, error.retry_after, ephemeral=True)
+                return False
+        else:
+            response = await self._prepare_prefix_invocation(ctx, command, channel_key)
+            if response is None:
+                return False
         return await self._send_response(ctx, command, response, slash=slash)
 
-    async def _reserve_invocation(self, ctx, command, *, slash: bool) -> bool:
+    async def _prepare_prefix_invocation(self, ctx, command, channel_key) -> CustomResponse | None:
         now = time.monotonic()
-        invocation_channel_key = self._invocation_channel_key(command, ctx)
-        if self._cooldown_deadlines.get(invocation_channel_key, 0.0) > now:
-            if slash:
-                await ctx.send("This command was just used here. Try again in a few seconds.", ephemeral=True)
-            return False
+        if self._cooldown_deadlines.get(channel_key, 0.0) > now:
+            return None
         try:
-            self.check_cooldowns(command, ctx)
-            self._cooldown_deadlines[invocation_channel_key] = (
-                now + INVOCATION_CHANNEL_COOLDOWN_SECONDS
-            )
+            response = self.choose_response(command)
+            self._reserve_cooldowns(ctx, command, channel_key, now)
+            parameters = self.prepare_args(response.content)
         except CustomCommandOnCooldown as error:
-            await self._send_cooldown_feedback(ctx, error.retry_after, ephemeral=slash)
-            return False
-        return True
+            await self._send_cooldown_feedback(ctx, error.retry_after)
+            return None
+        except Exception as error:
+            await self._report(ctx, "prepare stored custom command", error)
+            return None
+        if await self._parse_invocation(ctx, parameters, slash=False):
+            return response
+        return None
+
+    def _reserve_cooldowns(self, ctx, command, channel_key, now) -> None:
+        self.check_cooldowns(command, ctx)
+        self._cooldown_deadlines[channel_key] = now + INVOCATION_CHANNEL_COOLDOWN_SECONDS
 
     async def _parse_invocation(self, ctx, parameters, *, slash: bool) -> bool:
         fake_command = commands.command(name=ctx.invoked_with)(self._callback)
@@ -374,20 +382,23 @@ class CustomCommandRuntime:
             await ctx.send(view=view)
 
     @staticmethod
-    def can_use(command, guild, author, channel) -> bool:
+    def access_facts(guild, author, channel, *, check_private=True):
+        private = check_private and (
+            (isinstance(channel, discord.Thread) and channel.is_private())
+            or not channel.permissions_for(guild.default_role).view_channel
+        )
+        return {
+            "user_id": author.id,
+            "role_ids": {role.id for role in author.roles},
+            "channel_id": channel.id,
+            "private": private,
+        }
+
+    @classmethod
+    def can_use(cls, command, guild, author, channel) -> bool:
         access = command.access
-        if not access.restricted:
-            return True
-        private = False
-        if access.private_only:
-            private = (
-                isinstance(channel, discord.Thread) and channel.is_private()
-            ) or not channel.permissions_for(guild.default_role).view_channel
-        return access.allows(
-            user_id=author.id,
-            role_ids={role.id for role in author.roles},
-            channel_id=channel.id,
-            private=private,
+        return not access.restricted or access.allows(
+            **cls.access_facts(guild, author, channel, check_private=access.private_only)
         )
 
     async def _send_cooldown_feedback(self, ctx: Any, retry_after: float, *, ephemeral: bool = False) -> None:

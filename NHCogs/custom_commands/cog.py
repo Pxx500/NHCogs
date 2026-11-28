@@ -442,12 +442,9 @@ class CustomCommands(commands.Cog):
         return False
 
     async def cc_names(self, interaction, query):
-        channel = interaction.channel
-        private = ((isinstance(channel, discord.Thread) and channel.is_private())
-                   or not channel.permissions_for(interaction.guild.default_role).view_channel)
         return await self.catalog.matching_names(
-            interaction.guild_id, query, user_id=interaction.user.id,
-            role_ids={role.id for role in interaction.user.roles}, channel_id=channel.id, private=private,
+            interaction.guild_id, query,
+            **self.runtime.access_facts(interaction.guild, interaction.user, interaction.channel),
         )
 
     @discord.app_commands.command(name="cc", description="Run a custom command, search by name, or type list to browse.")

@@ -280,6 +280,18 @@ class CustomCommandRuntimeTests(unittest.TestCase):
 
 
 class CustomCommandInvocationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_prefix_channel_cooldown_skips_even_a_broken_response(self):
+        ctx, _ = self.invocation_context()
+        report = mock.AsyncMock()
+        store = SimpleNamespace(record_usage=mock.AsyncMock())
+        engine = runtime.CustomCommandRuntime(SimpleNamespace(invoke=mock.AsyncMock()), store,
+                                              SimpleNamespace(report=report), logger=mock.Mock())
+        with mock.patch.object(runtime.time, "monotonic", return_value=1000):
+            self.assertTrue(await engine.execute(ctx, command_with_weights(100)))
+            self.assertFalse(await engine.execute(ctx, command_with_weights()))
+        ctx.send.assert_awaited_once_with("response 0")
+        report.assert_not_awaited()
+
     async def test_public_slash_response_identifies_invoker_and_keeps_full_body(self):
         command = command_with_weights(100)
         ctx, _ = self.invocation_context(author_id=987)
