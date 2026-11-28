@@ -292,17 +292,35 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
             )
             subject = module.NHModeration(bot, _operational_support())
             subject._mark_operational_recovered = mock.AsyncMock()
+            config = subject.config.guild(guild)
+            await config.set_raw("message_filter_groups", value={"ads": {"phrases": ["spam"]}})
+            overview_discord = module.send_group_overview.__globals__["discord"]
+            with (
+                mock.patch.object(overview_discord, "Embed", _OverviewEmbed),
+                mock.patch.object(type(config), "all", side_effect=AssertionError("gallery read unrelated settings")),
+            ):
+                await subject.nhmod_gallery.callback(subject, ctx)
+            ctx.send.assert_awaited_once()
+            fields = {field.name: field.value for field in ctx.send.await_args.kwargs["embed"].fields}
+            self.assertIn("No gallery channels configured", fields["Gallery channels"])
+            for subcommand in ("add", "remove", "role", "time"):
+                self.assertIn(f"!nhmod gallery {subcommand}", fields["Commands"])
+            self.assertIn("none", fields["Exempt role"])
+            self.assertEqual(fields["Deletion delay"], "0s")
+
+            await config.set_raw("gallery_role", value=42)
+            await config.set_raw("gallery_delay", value=7)
             await subject.nhmod_gallery_add.callback(subject, ctx, gallery)
 
             ctx.send.reset_mock()
-            overview_discord = module.send_group_overview.__globals__["discord"]
             with mock.patch.object(overview_discord, "Embed", _OverviewEmbed):
                 await subject.nhmod_gallery.callback(subject, ctx)
-            self.assertIn(("<#20>",), [call.args for call in ctx.send.await_args_list])
-            overview = ctx.send.await_args.kwargs["embed"]
-            commands = "\n".join(field.value for field in overview.fields)
-            self.assertIn("!nhmod gallery add", commands)
-            self.assertIn("!nhmod gallery remove", commands)
+            fields = {field.name: field.value for field in ctx.send.await_args.kwargs["embed"].fields}
+            self.assertEqual(fields["Gallery channels"], "<#20>")
+            self.assertEqual(fields["Exempt role"], "<@&42>")
+            self.assertEqual(fields["Deletion delay"], "7s")
+            await config.set_raw("gallery_role", value=None)
+            await config.set_raw("gallery_delay", value=0)
 
             for channel, attachments, deleted in (
                 (gallery, (), True),
@@ -323,8 +341,8 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
             ctx.send.reset_mock()
             with mock.patch.object(overview_discord, "Embed", _OverviewEmbed):
                 await subject.nhmod_gallery.callback(subject, ctx)
-            self.assertIn("20", ctx.send.await_args_list[0].args[0])
-            self.assertNotIn("<#20>", ctx.send.await_args_list[0].args[0])
+            fields = {field.name: field.value for field in ctx.send.await_args.kwargs["embed"].fields}
+            self.assertEqual(fields["Gallery channels"], "Unavailable channel: 20")
             with self.assertRaises(module.commands.UserFeedbackCheckFailure):
                 await subject.nhmod_gallery_remove.callback(subject, ctx, 999)
             await subject.nhmod_gallery_remove.callback(subject, ctx, gallery.id)

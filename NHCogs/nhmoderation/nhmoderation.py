@@ -680,15 +680,17 @@ class NHModeration(commands.Cog):
             channel.mention if (channel := ctx.guild.get_channel(channel_id)) else f"Unavailable channel: {channel_id}"
             for channel_id in channels
         )
-        for page in pagify(listing or "No gallery channels configured"):
-            await ctx.send(page, allowed_mentions=discord.AllowedMentions.none())
-        settings = await self.config.guild(ctx.guild).all()
-        role = settings["gallery_role"]
-        await ctx.send(
-            f"Exempt role: {f'<@&{role}>' if role else 'none'}\nDeletion delay: {settings['gallery_delay']}s",
-            allowed_mentions=discord.AllowedMentions.none(),
+        config = self.config.guild(ctx.guild)
+        role = await config.get_raw("gallery_role")
+        delay = await config.get_raw("gallery_delay")
+        fields = [
+            ("Gallery channels", page)
+            for page in pagify(listing or "No gallery channels configured", page_length=MAX_FIELD_VALUE_LENGTH)
+        ]
+        fields.extend(
+            [("Exempt role", f"<@&{role}>" if role else "none"), ("Deletion delay", f"{delay}s")]
         )
-        await send_group_overview(ctx)
+        await send_group_overview(ctx, extra_fields=fields)
 
     @nhmod_gallery.command(name="role")
     async def nhmod_gallery_role(self, ctx: commands.Context, *, role: discord.Role = None) -> None:
