@@ -19,6 +19,9 @@ def load_runtime_modules():
     package.__path__ = [str(PACKAGE_PATH)]
     sys.modules[package_name] = package
     discord = types.ModuleType("discord")
+    discord.utils = SimpleNamespace(escape_markdown=lambda value, **kwargs: value,
+                                    escape_mentions=lambda value: value)
+    discord.ui = SimpleNamespace(LayoutView=mock.Mock, TextDisplay=lambda content: content)
     discord.member = types.ModuleType("discord.member")
     discord.Member = type("Member", (), {})
     discord.PartialMessageable = type("PartialMessageable", (), {})
@@ -277,6 +280,27 @@ class CustomCommandRuntimeTests(unittest.TestCase):
 
 
 class CustomCommandInvocationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_public_slash_response_identifies_invoker_and_keeps_full_body(self):
+        command = command_with_weights(100)
+        ctx, _ = self.invocation_context(author_id=987)
+        ctx.author.name = "player"
+        store = SimpleNamespace(record_usage=mock.AsyncMock())
+        engine = runtime.CustomCommandRuntime(mock.Mock(), store, mock.Mock(), logger=mock.Mock())
+        header = "-# [@player](<https://discord.com/users/987>) used /cc weighted"
+        for body in ("💥 <@123>", "x" * 2000):
+            with self.subTest(length=len(body)):
+                response = catalog.CustomResponse("response", 0, body, 100)
+                await engine._send_response(ctx, command, response, slash=True)
+                expected = f"{header}\n{body}"
+                if len(body) == 2000:
+                    ctx.send.assert_awaited_once_with(view=mock.ANY)
+                    ctx.send.await_args.kwargs["view"].add_item.assert_called_once_with(expected)
+                else:
+                    ctx.send.assert_awaited_once_with(expected)
+                store.record_usage.assert_awaited_once()
+                ctx.send.reset_mock()
+                store.record_usage.reset_mock()
+
     async def test_invalid_slash_arguments_do_not_block_a_corrected_invocation(self):
         ctx, _ = self.invocation_context()
         store = SimpleNamespace(record_usage=mock.AsyncMock())
@@ -288,7 +312,7 @@ class CustomCommandInvocationTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(await engine.execute(ctx, command, slash=True))
             self.assertFalse(await engine.execute(ctx, command, slash=True))
         store.record_usage.assert_awaited_once()
-        self.assertIn(mock.call("response 0"), ctx.send.await_args_list)
+        self.assertTrue(any(call.args[0].endswith("\nresponse 0") for call in ctx.send.await_args_list))
 
     async def test_restricted_invocations_require_an_allowed_actor_and_channel(self):
         rules = catalog.AccessRules(user_ids=(300,), role_ids=(700,), channel_ids=(200,))
@@ -410,7 +434,7 @@ class CustomCommandInvocationTests(unittest.IsolatedAsyncioTestCase):
             invoked_with=command_name,
             guild=SimpleNamespace(id=100),
             channel=SimpleNamespace(id=channel_id),
-            author=SimpleNamespace(id=author_id),
+            author=SimpleNamespace(id=author_id, name="invoker"),
             args=[],
             kwargs={},
             command_failed=False,

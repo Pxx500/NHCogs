@@ -18,7 +18,7 @@ from .arguments import (
     normalized_converter_name,
     numeric_placeholders,
 )
-from .catalog import CustomCommand, CustomCommandCatalog, CustomResponse
+from .catalog import MAX_RESPONSE_LENGTH, CustomCommand, CustomCommandCatalog, CustomResponse
 
 MIN_PREFIX_MESSAGE_LENGTH = 2
 INVOCATION_CHANNEL_COOLDOWN_SECONDS = 5
@@ -345,7 +345,10 @@ class CustomCommandRuntime:
             )
             return False
         try:
-            await ctx.send(rendered)
+            if slash:
+                await self._send_slash_response(ctx, command.name, rendered)
+            else:
+                await ctx.send(rendered)
         except Exception as error:
             if slash:
                 raise
@@ -356,6 +359,19 @@ class CustomCommandRuntime:
         except Exception as error:
             await self._report(ctx, "record custom command usage", error)
         return True
+
+    @staticmethod
+    async def _send_slash_response(ctx, name: str, rendered: str) -> None:
+        username = discord.utils.escape_markdown(ctx.author.name)
+        command_name = discord.utils.escape_mentions(discord.utils.escape_markdown(name, ignore_links=False))
+        header = f"-# [@{username}](<https://discord.com/users/{ctx.author.id}>) used /cc {command_name}"
+        content = f"{header}\n{rendered}"
+        if len(content.encode("utf-16-le")) <= 2 * MAX_RESPONSE_LENGTH:
+            await ctx.send(content)
+        else:
+            view = discord.ui.LayoutView(timeout=None)
+            view.add_item(discord.ui.TextDisplay(content))
+            await ctx.send(view=view)
 
     @staticmethod
     def can_use(command, guild, author, channel) -> bool:

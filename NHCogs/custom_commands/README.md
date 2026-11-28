@@ -15,6 +15,9 @@ name, such as `pip`, to see matching names. Results appear privately with a
 **Use** button beside each name and page buttons for longer lists. Clicking
 **Use** checks access again, posts the selected response to the channel and
 closes the private list. Unused lists disappear after three minutes of inactivity.
+Every public slash response starts with a small line linking to the member who
+ran it and naming the custom command they used. The link identifies the member
+without pinging them. Arguments are omitted from this line.
 If an argument is missing or invalid, the bot shows the syntax privately.
 You can correct the input immediately without consuming the command's cooldown.
 An exact match runs immediately. Even a single partial match waits for a click.
