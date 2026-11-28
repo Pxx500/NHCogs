@@ -1,6 +1,6 @@
 # NHModeration
 
-NHModeration stores ban-related moderation evidence in SQLite, renders BanChart from local history, and deletes messages containing configured phrases. Chart rendering and message filtering never read the Discord API.
+NHModeration stores ban-related moderation evidence in SQLite, renders BanChart from local history, and enforces message rules. Chart rendering and message filtering do not fetch messages from Discord.
 
 Version 1 does not replace ban, unban, mute, warn, or softban commands.
 
@@ -69,6 +69,24 @@ Names are resolved only from the Discord cache. The command does not call `fetch
 | `[p]nhmod repair [confirm]` | Re-import all available sources, read the active ban list, and rebuild the projection |
 
 The `nhmod` root, all maintenance commands, and BanChart require Manage Messages.
+
+## Gallery channels
+
+| Command | Description |
+|---|---|
+| `[p]nhmod gallery` | List gallery channels |
+| `[p]nhmod gallery add <channel>` | Require an attachment or a single media link in a text channel |
+| `[p]nhmod gallery remove <channel or ID>` | Remove a gallery, including a deleted channel whose ID is still listed |
+| `[p]nhmod gallery role [role]` | Exempt one role across this server's galleries, or omit it to clear the exemption |
+| `[p]nhmod gallery time <seconds>` | Set the deletion delay for all galleries on this server, from 0 to 3600 seconds (default: 0, immediate) |
+
+These commands require Manage Messages and can run in public channels. The bot needs View Channel and Manage Messages in the gallery and access to the Message Content intent.
+
+A gallery keeps a new message if it contains any attached file, or if its text contains exactly one plain HTTP(S) URL to an image or video. Captions, URL query strings, and fragments are allowed. Post the URL outside spoilers, angle brackets, parentheses, or Markdown links, and separate it from sentence punctuation with a space. For example, `photo: https://cdn.example.org/photo.png?v=1` qualifies, but `<https://cdn.example.org/photo.png?v=1>` does not. Supported extensions are JPG, JPEG, TIFF, PNG, GIF, BMP, MP4, MOV, WEBM, AVI, MKV, and WEBP, regardless of case. An embed on its own does not count.
+
+The gallery checks the author of each message separately. A moderator's text command and a bot's text reply are both removed unless their respective authors hold the exempt role. A bot or webhook posting a file can keep it even when an ordinary user triggered the command. To keep management replies visible, run the commands outside the gallery. Discord system notices, messages inside threads, edits, and existing history are outside the gallery rule. The phrase filter still applies independently, without a gallery delay or role exemption.
+
+If Message Content access is lost, gallery deletions pause. When the bot sees no text, embeds, components, poll, or attachments, it leaves the message alone: a sticker-only message and an upload whose attachment Discord has hidden can both look this way.
 
 ## Message phrase filter
 
