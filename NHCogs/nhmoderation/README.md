@@ -75,12 +75,18 @@ The `nhmod` root, all maintenance commands, and BanChart require Manage Messages
 | Command | Description |
 |---|---|
 | `[p]nhmod gallery` | List gallery channels |
-| `[p]nhmod gallery add <channel>` | Require an attachment on new messages in a text channel |
-| `[p]nhmod gallery remove <channel>` | Stop requiring attachments in a text channel |
+| `[p]nhmod gallery add <channel>` | Require an attachment or a single media link in a text channel |
+| `[p]nhmod gallery remove <channel or ID>` | Remove a gallery, including a deleted channel whose ID is still listed |
+| `[p]nhmod gallery role [role]` | Exempt one role across this server's galleries, or omit it to clear the exemption |
+| `[p]nhmod gallery time <seconds>` | Set the deletion delay for all galleries on this server (default: 0, immediate) |
 
 These commands require Manage Messages and can run in public channels. The bot needs View Channel and Manage Messages in the gallery and access to the Message Content intent.
 
-A gallery deletes new messages without a Discord attachment, including messages that only contain links or embeds. Any attached file satisfies the rule, and captions are allowed. The rule applies to messages from members, bots, and webhooks in the selected channel. It leaves threads, edits, and existing history alone. If Message Content access is lost, gallery deletions pause. The phrase filter keeps its own rules.
+A gallery keeps a new message if it contains any attached file, or if its text contains exactly one HTTP(S) URL to an image or video. Captions are allowed. A URL may have a query string. Supported extensions are JPG, JPEG, TIFF, PNG, GIF, BMP, MP4, MOV, WEBM, AVI, MKV, and WEBP, regardless of case. An embed on its own does not count.
+
+The gallery checks the author of each message separately. A moderator's text command and a bot's text reply are both removed unless their respective authors hold the exempt role. A bot or webhook posting a file can keep it even when an ordinary user triggered the command. To keep management replies visible, run the commands outside the gallery. Discord system notices, messages inside threads, edits, and existing history are outside the gallery rule. The phrase filter still applies independently, without a gallery delay or role exemption.
+
+If Message Content access is lost, gallery deletions pause. When the bot sees no text, embeds, components, poll, or attachments, it leaves the message alone: a sticker-only message and an upload whose attachment Discord has hidden can both look this way.
 
 ## Message phrase filter
 

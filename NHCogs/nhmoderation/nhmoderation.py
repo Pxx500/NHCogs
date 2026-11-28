@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import tempfile
 from collections.abc import Awaitable, Callable, Sequence
 from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from urllib.parse import urlsplit
 
 import discord
 from redbot.core import Config, commands, modlog
@@ -42,6 +44,20 @@ log = logging.getLogger("red.NHModeration")
 AUDIT_BATCH_SIZE = 100
 FILTER_CONFIG_EMBED_TITLE = "Message filter"
 MAX_FILTER_GROUP_NAME_LENGTH = 64
+GALLERY_URL = re.compile(r"https?://[^\s#]+", re.IGNORECASE)
+GALLERY_EXTENSIONS = {"jpg", "jpeg", "tiff", "png", "gif", "bmp", "mp4", "mov", "webm", "avi", "mkv", "webp"}
+
+
+def has_gallery_link(content: str) -> bool:
+    urls = GALLERY_URL.findall(content)
+    if len(urls) != 1:
+        return False
+    try:
+        url = urlsplit(urls[0])
+        _, dot, extension = url.path.rpartition(".")
+        return bool(url.hostname and dot and extension.lower() in GALLERY_EXTENSIONS)
+    except ValueError:
+        return False
 
 
 class NHModeration(commands.Cog):
@@ -59,6 +75,8 @@ class NHModeration(commands.Cog):
         )
         self.config.register_guild(
             gallery_channel_ids=[],
+            gallery_role=None,
+            gallery_delay=0,
             message_filter_phrases=[],
             message_filter_groups=None,
         )
@@ -73,6 +91,7 @@ class NHModeration(commands.Cog):
         self._gateway_catchup_task: asyncio.Task[None] | None = None
         self._sync_tasks: dict[int, asyncio.Task[Any]] = {}
         self._gallery_channels: dict[int, set[int]] = {}
+        self._gallery_waiters: set[asyncio.Task] = set()
         self._message_filter_groups: dict[int, dict[str, dict]] = {}
         self._message_filter_lock = asyncio.Lock()
         self._history_export_lock = asyncio.Lock()
@@ -118,6 +137,7 @@ class NHModeration(commands.Cog):
                 self._startup_task,
                 self._gateway_catchup_task,
                 *self._sync_tasks.values(),
+                *self._gallery_waiters,
             )
             if task is not None
         ]
@@ -148,17 +168,31 @@ class NHModeration(commands.Cog):
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message) -> None:
-        if message.guild is not None:
-            channels = self._gallery_channels.get(message.guild.id)
-            if (
-                channels
-                and message.channel.id in channels
-                and available(self.bot, "message_content")
-                and not message.attachments
-            ):
-                await self._delete_moderated_message(message, "delete message without gallery attachment")
+        if await self._filter_message(message):
+            return
+        if message.guild is None or message.channel.id not in self._gallery_channels.get(message.guild.id, ()):
+            return
+        if (message.attachments or message.is_system() or not available(self.bot, "message_content")
+                or has_gallery_link(message.content)):
+            return
+        # Discord also empties these fields when it withholds attachments
+        if not (message.content or message.embeds or message.components or message.poll is not None):
+            return
+        config = self.config.guild(message.guild)
+        role_id = await config.get_raw("gallery_role")
+        if role_id and isinstance(message.author, discord.Member) and message.author.get_role(role_id):
+            return
+        if delay := await config.get_raw("gallery_delay"):
+            waiter = asyncio.create_task(asyncio.sleep(delay))
+            self._gallery_waiters.add(waiter)
+            try:
+                await waiter
+            finally:
+                self._gallery_waiters.discard(waiter)
+            if (message.channel.id not in self._gallery_channels.get(message.guild.id, ())
+                    or not available(self.bot, "message_content")):
                 return
-        await self._filter_message(message)
+        await self._delete_moderated_message(message, "delete message without gallery media")
 
     @commands.Cog.listener()
     async def on_message_edit(
@@ -169,14 +203,14 @@ class NHModeration(commands.Cog):
         del before
         await self._filter_message(after)
 
-    async def _filter_message(self, message: discord.Message) -> None:
+    async def _filter_message(self, message: discord.Message) -> bool:
         if message.guild is None:
-            return
+            return False
         bot_user_id = getattr(getattr(self.bot, "user", None), "id", None)
         if bot_user_id is not None and message.author.id == bot_user_id and any(
             embed.title == FILTER_CONFIG_EMBED_TITLE for embed in message.embeds
         ):
-            return
+            return False
         channel_ids = {message.channel.id, getattr(message.channel, "parent_id", None)}
         phrases = tuple(
             phrase
@@ -186,10 +220,11 @@ class NHModeration(commands.Cog):
             for phrase in group["phrases"]
         )
         if not phrases:
-            return
+            return False
         if not self._message_matches_phrases(message, phrases):
-            return
+            return False
         await self._delete_moderated_message(message, "delete filtered message")
+        return True
 
     async def _delete_moderated_message(self, message: discord.Message, action: str) -> None:
         guild = message.guild
@@ -631,16 +666,41 @@ class NHModeration(commands.Cog):
 
     @nhmod.group(name="gallery", invoke_without_command=True)
     async def nhmod_gallery(self, ctx: commands.Context) -> None:
-        """Manage channels that require an attachment on every new message"""
+        """Manage gallery channels, their exempt role, and deletion delay"""
         channels = sorted(self._gallery_channels.get(ctx.guild.id, ()))
-        listing = "\n".join(f"<#{channel_id}>" for channel_id in channels)
+        listing = "\n".join(
+            channel.mention if (channel := ctx.guild.get_channel(channel_id)) else f"Unavailable channel: {channel_id}"
+            for channel_id in channels
+        )
         for page in pagify(listing or "No gallery channels configured"):
             await ctx.send(page, allowed_mentions=discord.AllowedMentions.none())
+        settings = await self.config.guild(ctx.guild).all()
+        role = settings["gallery_role"]
+        await ctx.send(
+            f"Exempt role: {f'<@&{role}>' if role else 'none'}\nDeletion delay: {settings['gallery_delay']}s",
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
         await send_group_overview(ctx)
+
+    @nhmod_gallery.command(name="role")
+    async def nhmod_gallery_role(self, ctx: commands.Context, *, role: discord.Role = None) -> None:
+        """Exempt one role from every gallery or omit the role to clear it"""
+        if role is not None and role.guild.id != ctx.guild.id:
+            raise commands.UserFeedbackCheckFailure("Choose a role in this server")
+        await self.config.guild(ctx.guild).set_raw("gallery_role", value=role.id if role else None)
+        await ctx.send(f"Exempt gallery role: {role.mention if role else 'none'}", allowed_mentions=discord.AllowedMentions.none())
+
+    @nhmod_gallery.command(name="time")
+    async def nhmod_gallery_time(self, ctx: commands.Context, seconds: int) -> None:
+        """Set the gallery deletion delay in seconds (0 deletes immediately)"""
+        if seconds < 0:
+            raise commands.UserFeedbackCheckFailure("Use a nonnegative number of seconds")
+        await self.config.guild(ctx.guild).set_raw("gallery_delay", value=seconds)
+        await ctx.send(f"Gallery deletion delay: {seconds}s")
 
     @nhmod_gallery.command(name="add")
     async def nhmod_gallery_add(self, ctx: commands.Context, channel: discord.TextChannel) -> None:
-        """Require an attachment on new messages in a text channel"""
+        """Require an attachment or a single media link in a text channel"""
         if channel.guild.id != ctx.guild.id:
             raise commands.UserFeedbackCheckFailure("Choose a text channel in this server")
         if not available(self.bot, "message_content"):
@@ -651,13 +711,19 @@ class NHModeration(commands.Cog):
         await self._set_gallery_channel(ctx.guild, channel.id, enabled=True)
         await ctx.send(f"Gallery enabled in {channel.mention}", allowed_mentions=discord.AllowedMentions.none())
 
-    @nhmod_gallery.command(name="remove")
-    async def nhmod_gallery_remove(self, ctx: commands.Context, channel: discord.TextChannel) -> None:
-        """Stop requiring attachments in a text channel"""
-        if channel.guild.id != ctx.guild.id:
-            raise commands.UserFeedbackCheckFailure("Choose a text channel in this server")
-        await self._set_gallery_channel(ctx.guild, channel.id, enabled=False)
-        await ctx.send(f"Gallery disabled in {channel.mention}", allowed_mentions=discord.AllowedMentions.none())
+    @nhmod_gallery.command(name="remove", usage="<channel or ID>")
+    async def nhmod_gallery_remove(self, ctx: commands.Context, channel: discord.TextChannel | int) -> None:
+        """Remove a gallery by channel or by its saved ID"""
+        if isinstance(channel, int):
+            if channel not in self._gallery_channels.get(ctx.guild.id, ()):
+                raise commands.UserFeedbackCheckFailure("That ID is not a gallery in this server")
+            channel_id, label = channel, str(channel)
+        else:
+            if channel.guild.id != ctx.guild.id:
+                raise commands.UserFeedbackCheckFailure("Choose a text channel in this server")
+            channel_id, label = channel.id, channel.mention
+        await self._set_gallery_channel(ctx.guild, channel_id, enabled=False)
+        await ctx.send(f"Gallery disabled in {label}", allowed_mentions=discord.AllowedMentions.none())
 
     async def _set_gallery_channel(self, guild: discord.Guild, channel_id: int, *, enabled: bool) -> None:
         async with self._message_filter_lock:
