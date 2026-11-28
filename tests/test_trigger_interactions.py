@@ -1,11 +1,14 @@
 """Run against Red's command parser and discord.py with local Discord objects."""
 
+import sys
 import unittest
 from contextlib import AsyncExitStack
 from importlib.util import find_spec
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+if "redbot" in sys.modules and sys.modules["redbot"].__spec__ is None:
+    raise unittest.SkipTest("These interaction tests require the real Red-DiscordBot module")
 if find_spec("redbot") is None:
     raise unittest.SkipTest("These interaction tests require Red-DiscordBot")
 
