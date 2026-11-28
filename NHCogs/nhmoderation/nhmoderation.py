@@ -28,6 +28,7 @@ from ..command_overview import (
 from ..gateway_capabilities import available
 from ..operational_errors import OperationalErrorReporter, OperationalFailure
 from ..ranked_donut_chart import render_ranked_donut_chart
+from ..settings_store import GallerySettings, SettingsStore
 from .command_inputs import parse_banchart_arguments
 from .history import NHModerationHistory
 from .history_export import write_archive
@@ -82,9 +83,6 @@ class NHModeration(commands.Cog):
             force_registration=True,
         )
         self.config.register_guild(
-            gallery_channel_ids=[],
-            gallery_role=None,
-            gallery_delay=0,
             message_filter_phrases=[],
             message_filter_groups=None,
         )
@@ -98,7 +96,9 @@ class NHModeration(commands.Cog):
         self._startup_task: asyncio.Task[None] | None = None
         self._gateway_catchup_task: asyncio.Task[None] | None = None
         self._sync_tasks: dict[int, asyncio.Task[Any]] = {}
-        self._gallery_channels: dict[int, set[int]] = {}
+        self._settings_store = SettingsStore(cog_data_path(raw_name="NHCogs"))
+        self._galleries: dict[int, GallerySettings] = {}
+        self._gallery_lock = asyncio.Lock()
         self._gallery_waiters: set[asyncio.Task] = set()
         self._message_filter_groups: dict[int, dict[str, dict]] = {}
         self._message_filter_lock = asyncio.Lock()
@@ -107,12 +107,9 @@ class NHModeration(commands.Cog):
     async def cog_load(self) -> None:
         await self.history.initialize()
         await self._operational_errors.initialize()
+        await self._settings_store.initialize()
+        self._galleries = await self._settings_store.load_galleries()
         guild_configs = await self.config.all_guilds()
-        self._gallery_channels = {
-            int(guild_id): set(settings["gallery_channel_ids"])
-            for guild_id, settings in guild_configs.items()
-            if settings["gallery_channel_ids"]
-        }
         self._message_filter_groups = {}
         for guild_id, settings in guild_configs.items():
             groups = settings.get("message_filter_groups")
@@ -165,8 +162,8 @@ class NHModeration(commands.Cog):
     async def on_guild_remove(self, guild: discord.Guild) -> None:
         await self.history.delete_guild_data(guild.id)
         await self._operational_errors.delete_guild(guild.id)
+        await self._update_gallery(guild.id, lambda _: GallerySettings())
         async with self._message_filter_lock:
-            self._gallery_channels.pop(guild.id, None)
             self._message_filter_groups.pop(guild.id, None)
             await self.config.guild(guild).clear()
 
@@ -178,7 +175,8 @@ class NHModeration(commands.Cog):
     async def on_message(self, message: discord.Message) -> None:
         if await self._filter_message(message):
             return
-        if message.guild is None or message.channel.id not in self._gallery_channels.get(message.guild.id, ()):
+        settings = self._galleries.get(message.guild.id) if message.guild else None
+        if settings is None or message.channel.id not in settings.channels:
             return
         if (message.attachments or message.is_system() or not available(self.bot, "message_content")
                 or has_gallery_link(message.content)):
@@ -186,18 +184,17 @@ class NHModeration(commands.Cog):
         # Discord also empties these fields when it withholds attachments
         if not (message.content or message.embeds or message.components or message.poll is not None):
             return
-        config = self.config.guild(message.guild)
-        role_id = await config.get_raw("gallery_role")
+        role_id = settings.role_id
         if role_id and isinstance(message.author, discord.Member) and message.author.get_role(role_id):
             return
-        if delay := await config.get_raw("gallery_delay"):
+        if delay := settings.delay:
             waiter = asyncio.create_task(asyncio.sleep(delay))
             self._gallery_waiters.add(waiter)
             try:
                 await waiter
             finally:
                 self._gallery_waiters.discard(waiter)
-            if (message.channel.id not in self._gallery_channels.get(message.guild.id, ())
+            if (message.channel.id not in self._galleries.get(message.guild.id, GallerySettings()).channels
                     or not available(self.bot, "message_content")):
                 return
         await self._delete_moderated_message(message, "delete message without gallery media")
@@ -675,20 +672,18 @@ class NHModeration(commands.Cog):
     @nhmod.group(name="gallery", invoke_without_command=True)
     async def nhmod_gallery(self, ctx: commands.Context) -> None:
         """Manage gallery channels, their exempt role, and deletion delay"""
-        channels = sorted(self._gallery_channels.get(ctx.guild.id, ()))
+        settings = self._galleries.get(ctx.guild.id, GallerySettings())
         listing = "\n".join(
             channel.mention if (channel := ctx.guild.get_channel(channel_id)) else f"Unavailable channel: {channel_id}"
-            for channel_id in channels
+            for channel_id in sorted(settings.channels)
         )
-        config = self.config.guild(ctx.guild)
-        role = await config.get_raw("gallery_role")
-        delay = await config.get_raw("gallery_delay")
+        role = settings.role_id
         fields = [
             ("Gallery channels", page)
             for page in pagify(listing or "No gallery channels configured", page_length=MAX_FIELD_VALUE_LENGTH)
         ]
         fields.extend(
-            [("Exempt role", f"<@&{role}>" if role else "none"), ("Deletion delay", f"{delay}s")]
+            [("Exempt role", f"<@&{role}>" if role else "none"), ("Deletion delay", f"{settings.delay}s")]
         )
         await send_group_overview(ctx, extra_fields=fields)
 
@@ -697,7 +692,7 @@ class NHModeration(commands.Cog):
         """Exempt one role from every gallery or omit the role to clear it"""
         if role is not None and role.guild.id != ctx.guild.id:
             raise commands.UserFeedbackCheckFailure("Choose a role in this server")
-        await self.config.guild(ctx.guild).set_raw("gallery_role", value=role.id if role else None)
+        await self._update_gallery(ctx.guild.id, lambda s: replace(s, role_id=role.id if role else None))
         await ctx.send(f"Exempt gallery role: {role.mention if role else 'none'}", allowed_mentions=discord.AllowedMentions.none())
 
     @nhmod_gallery.command(name="time")
@@ -705,7 +700,7 @@ class NHModeration(commands.Cog):
         """Set a delay of 0 to 3600 seconds (0 deletes immediately)"""
         if not 0 <= seconds <= MAX_GALLERY_DELAY_SECONDS:
             raise commands.UserFeedbackCheckFailure(f"Use a delay between 0 and {MAX_GALLERY_DELAY_SECONDS} seconds")
-        await self.config.guild(ctx.guild).set_raw("gallery_delay", value=seconds)
+        await self._update_gallery(ctx.guild.id, lambda s: replace(s, delay=seconds))
         await ctx.send(f"Gallery deletion delay: {seconds}s")
 
     @nhmod_gallery.command(name="add")
@@ -725,7 +720,7 @@ class NHModeration(commands.Cog):
     async def nhmod_gallery_remove(self, ctx: commands.Context, channel: discord.TextChannel | int) -> None:
         """Remove a gallery by channel or by its saved ID"""
         if isinstance(channel, int):
-            if channel not in self._gallery_channels.get(ctx.guild.id, ()):
+            if channel not in self._galleries.get(ctx.guild.id, GallerySettings()).channels:
                 raise commands.UserFeedbackCheckFailure("That ID is not a gallery in this server")
             channel_id, label = channel, str(channel)
         else:
@@ -736,16 +731,22 @@ class NHModeration(commands.Cog):
         await ctx.send(f"Gallery disabled in {label}", allowed_mentions=discord.AllowedMentions.none())
 
     async def _set_gallery_channel(self, guild: discord.Guild, channel_id: int, *, enabled: bool) -> None:
-        async with self._message_filter_lock:
-            current = self._gallery_channels.get(guild.id, set())
-            updated = current | {channel_id} if enabled else current - {channel_id}
+        await self._update_gallery(
+            guild.id,
+            lambda s: replace(s, channels=s.channels | {channel_id} if enabled else s.channels - {channel_id}),
+        )
+
+    async def _update_gallery(self, guild_id: int, update: Callable[[GallerySettings], GallerySettings]) -> None:
+        async with self._gallery_lock:
+            current = self._galleries.get(guild_id, GallerySettings())
+            updated = update(current)
             if updated == current:
                 return
-            await self.config.guild(guild).set_raw("gallery_channel_ids", value=sorted(updated))
-            if updated:
-                self._gallery_channels[guild.id] = updated
+            await self._settings_store.save_gallery(guild_id, updated)
+            if updated == GallerySettings():
+                self._galleries.pop(guild_id, None)
             else:
-                self._gallery_channels.pop(guild.id, None)
+                self._galleries[guild_id] = updated
 
     @nhmod.group(name="history", invoke_without_command=True)
     async def nhmod_history(self, ctx: commands.Context) -> None:
