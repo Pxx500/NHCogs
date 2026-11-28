@@ -13,8 +13,9 @@ same field, for example `lookup copper pipe` for a command named `lookup`.
 Enter `list` to browse this channel's available commands, or enter part of a
 name, such as `pip`, to see matching names. Results appear privately with a
 **Use** button beside each name and page buttons for longer lists. Clicking
-**Use** checks access again, posts the selected response to the channel and
-closes the private list. Unused lists disappear after three minutes of inactivity.
+**Use** closes the private list as soon as the selection is made. The bot
+checks access again and posts the selected response to the channel if it succeeds.
+Unused lists disappear after three minutes of inactivity.
 Every public slash response starts with a small line linking to the member who
 ran it and naming the custom command they used. The link identifies the member
 without pinging them. Arguments are omitted from this line.

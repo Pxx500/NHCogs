@@ -62,14 +62,17 @@ class CommandResults(discord.ui.LayoutView):
         async with self.lock:
             if self.is_finished():
                 return
-            self.message_interaction = interaction
+            self.stop()
+            self.message_interaction = None
+        cleanup = asyncio.create_task(self.cog.remove_cc_message(interaction))
+        try:
             command = await self.cog.cc_lookup(interaction, name)
             if command is None:
                 await interaction.followup.send("No matching custom command.", ephemeral=True)
-            elif await self.cog.run_cc(interaction, self.origin, command, self.arguments):
-                self.stop()
-                await self.cog.remove_cc_message(interaction)
-                self.message_interaction = None
+            else:
+                await self.cog.run_cc(interaction, self.origin, command, self.arguments)
+        finally:
+            await cleanup
 
     async def on_timeout(self):
         async with self.lock:

@@ -704,6 +704,47 @@ class CustomCommandSlashTests(unittest.IsolatedAsyncioTestCase):
         await edit["view"].on_timeout()
         click.delete_original_response.assert_awaited_once()
 
+    async def test_use_starts_closing_picker_while_lookup_is_pending(self):
+        deleting = asyncio.Event()
+        async def lookup(*_):
+            await asyncio.wait_for(deleting.wait(), timeout=1)
+            return self.pipes
+
+        self.subject.cc_lookup.side_effect = lookup
+        self.subject.run_cc.return_value = False
+        view = cog.CommandResults(self.subject, self.interaction, "", ["pipes"], "")
+        click = mock.AsyncMock()
+        click.delete_original_response.side_effect = deleting.set
+        await view.children[1].accessory.callback(click)
+        self.assertTrue(view.is_finished())
+        self.subject.run_cc.assert_awaited_once()
+
+    async def test_cleanup_retries_only_transient_failures(self):
+        unavailable = cog.discord.HTTPException()
+        unavailable.status = 503
+        forbidden = cog.discord.HTTPException()
+        forbidden.status = 403
+        gone = cog.discord.NotFound()
+        for failures, attempts, reported in (
+            ([unavailable, None], 2, False),
+            ([unavailable, unavailable], 2, True),
+            ([unavailable, gone], 2, False),
+            ([forbidden], 1, True),
+            ([gone], 1, False),
+        ):
+            with self.subTest(failures=failures):
+                click = mock.AsyncMock()
+                click.delete_original_response.side_effect = failures
+                self.subject.support = mock.AsyncMock()
+                view = cog.CommandResults(self.subject, self.interaction, "", ["pipes"], "")
+                self.subject.run_cc.reset_mock()
+                with mock.patch.object(asyncio, "sleep", new_callable=mock.AsyncMock):
+                    await view.children[1].accessory.callback(click)
+                    await view.children[1].accessory.callback(click)
+                self.assertEqual(click.delete_original_response.await_count, attempts)
+                self.subject.run_cc.assert_awaited_once()
+                self.assertEqual(self.subject.support.report_operational_error.await_count, int(reported))
+
     async def test_error_is_reported_even_if_discord_rejects_private_feedback(self):
         error = RuntimeError("database read failed")
         self.subject.support = mock.AsyncMock()
@@ -747,13 +788,16 @@ class CustomCommandSlashTests(unittest.IsolatedAsyncioTestCase):
         click = types.SimpleNamespace(
             guild_id=1, guild=object(), user=object(), channel=object(),
             followup=types.SimpleNamespace(send=mock.AsyncMock()),
+            delete_original_response=mock.AsyncMock(),
         )
         for current_record in (object(), None):
             self.subject.catalog.get.return_value = current_record
             view = cog.CommandResults(self.subject, self.interaction, "", ["pipes"], "")
             await view.children[1].accessory.callback(click)
             self.assertTrue(click.followup.send.await_args.kwargs["ephemeral"])
-            self.assertFalse(view.is_finished())
+            self.assertTrue(view.is_finished())
+            click.delete_original_response.assert_awaited_once()
+            click.delete_original_response.reset_mock()
         self.subject.bot.get_context.assert_not_awaited()
 
 

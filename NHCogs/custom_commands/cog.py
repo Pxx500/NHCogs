@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import datetime, timedelta, timezone
+from http import HTTPStatus
 from io import BytesIO
 from typing import Literal
 
+import aiohttp
 import discord
 import rapidfuzz
 from redbot.core import Config, commands
@@ -514,15 +517,23 @@ class CustomCommands(commands.Cog):
         return await self.runtime.execute(ctx, command, slash=True)
 
     async def remove_cc_message(self, interaction):
-        try:
-            await interaction.delete_original_response()
-        except discord.NotFound:
-            pass
-        except discord.HTTPException as error:
-            await self.support.report_operational_error(
-                guild_id=interaction.guild_id, source="CustomCommands", action="remove private command message",
-                error=error, channel_id=interaction.channel_id,
-            )
+        for attempt in range(2):
+            try:
+                await interaction.delete_original_response()
+                return
+            except discord.NotFound:
+                return
+            except (discord.HTTPException, aiohttp.ClientConnectionError, OSError) as error:
+                if attempt == 0 and (
+                    not isinstance(error, discord.HTTPException) or error.status >= HTTPStatus.INTERNAL_SERVER_ERROR
+                ):
+                    await asyncio.sleep(1)
+                    continue
+                await self.support.report_operational_error(
+                    guild_id=interaction.guild_id, source="CustomCommands", action="remove private command message",
+                    error=error, channel_id=interaction.channel_id,
+                )
+                return
 
     async def cc_error(self, interaction, error):
         try:
