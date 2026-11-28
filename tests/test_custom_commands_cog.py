@@ -126,18 +126,21 @@ def load_cog_module():  # noqa: PLR0915
             self.children.clear()
 
         def stop(self):
-            return None
+            self.stopped = True
+
+        def is_finished(self):
+            return getattr(self, "stopped", False)
 
         def _refresh(self, components):
             self.refreshed_components = components
 
     class Button:
-        def __init__(self, *, label=None, emoji=None, style, row=None):
+        def __init__(self, *, label=None, emoji=None, style=None, row=None, disabled=False):
             self.label = label
             self.emoji = emoji
             self.style = style
             self.row = row
-            self.disabled = False
+            self.disabled = disabled
             self.callback = None
 
     class ViewStore:
@@ -194,6 +197,10 @@ def load_cog_module():  # noqa: PLR0915
 
     discord.ui = types.SimpleNamespace(
         View=View,
+        LayoutView=View,
+        TextDisplay=lambda content: types.SimpleNamespace(content=content),
+        Section=lambda text, *, accessory: types.SimpleNamespace(text=text, accessory=accessory),
+        ActionRow=View,
         ViewStore=ViewStore,
         Button=Button,
         Select=Select,
@@ -201,6 +208,18 @@ def load_cog_module():  # noqa: PLR0915
         Modal=Modal,
     )
     discord.SelectOption = SelectOption
+    def app_command(**attrs):
+        def decorate(callback):
+            command = _Command(callback, **attrs)
+            command.autocomplete = lambda _name: lambda complete: complete
+            return command
+        return decorate
+
+    discord.app_commands = types.SimpleNamespace(
+        command=app_command, guild_only=lambda: lambda fn: fn,
+        describe=lambda **_params: lambda fn: fn,
+        Choice=types.SimpleNamespace,
+    )
     discord.TextStyle = types.SimpleNamespace(paragraph=1, short=2)
     discord.ButtonStyle = types.SimpleNamespace(
         green=1,
@@ -643,6 +662,99 @@ class CustomCommandsStartupTests(unittest.IsolatedAsyncioTestCase):
             action="activate replacement startup",
             error=failure,
         )
+
+
+class CustomCommandSlashTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.subject = object.__new__(cog.CustomCommands)
+        self.subject.cc_available = mock.AsyncMock(return_value=True)
+        self.subject.cc_names = mock.AsyncMock(return_value=["pipes"])
+        self.subject.run_cc = mock.AsyncMock()
+        self.pipes = types.SimpleNamespace(name="pipes")
+        self.subject.cc_lookup = mock.AsyncMock(return_value=self.pipes)
+        self.interaction = mock.AsyncMock()
+
+    async def invoke(self, entry):
+        await self.subject.slash_cc.callback(self.subject, self.interaction, entry)
+
+    async def test_successful_use_removes_private_results_and_ignores_queued_click(self):
+        origin = mock.AsyncMock()
+        self.subject.run_cc.return_value = True
+        view = cog.CommandResults(self.subject, origin, "", ["pipes", "pump"], "")
+        first, second = (section.accessory for section in view.children[1:])
+        click = mock.AsyncMock()
+        await asyncio.gather(first.callback(click), second.callback(mock.AsyncMock()))
+        self.assertEqual(self.subject.run_cc.await_count, 1)
+        click.delete_original_response.assert_awaited_once()
+
+    async def test_navigation_retires_old_buttons_and_timeout_removes_current_page(self):
+        origin = mock.AsyncMock()
+        names = [f"pipes{i}" for i in range(10)]
+        self.subject.cc_names.return_value = names
+        first = cog.CommandResults(self.subject, origin, "", names, "")
+        click = mock.AsyncMock()
+        await first.children[-1].children[1].callback(click)
+        edit = click.edit_original_response.await_args.kwargs
+        self.assertIn("allowed_mentions", edit)
+        self.assertEqual(edit["view"].children[1].text, "pipes6")
+        await first.children[1].accessory.callback(mock.AsyncMock())
+        self.subject.run_cc.assert_not_awaited()
+        await first.on_timeout()
+        origin.delete_original_response.assert_not_awaited()
+        await edit["view"].on_timeout()
+        click.delete_original_response.assert_awaited_once()
+
+    async def test_error_is_reported_even_if_discord_rejects_private_feedback(self):
+        error = RuntimeError("database read failed")
+        self.subject.support = mock.AsyncMock()
+        self.interaction.response.is_done = mock.Mock(return_value=False)
+        self.interaction.response.send_message.side_effect = cog.discord.HTTPException()
+        await self.subject.cc_error(self.interaction, error)
+        reported = self.subject.support.report_operational_error.await_args.kwargs
+        self.assertIs(reported["error"], error)
+
+    async def test_exact_name_forwards_arguments_to_execution(self):
+        await self.invoke("PIPES first second")
+        self.subject.run_cc.assert_awaited_once_with(self.interaction, self.interaction, self.pipes, "first second")
+        self.subject.cc_names.assert_not_awaited()
+
+    async def test_partial_name_requires_click_even_with_only_one_result(self):
+        self.subject.cc_lookup.side_effect = [None, self.pipes]
+        await self.invoke("pip")
+        self.subject.run_cc.assert_not_awaited()
+        message = self.interaction.edit_original_response.await_args.kwargs
+        self.interaction.response.defer.assert_awaited_once_with(ephemeral=True)
+        section = message["view"].children[1]
+        self.assertEqual(section.text, "pipes")
+        click = mock.AsyncMock()
+        await section.accessory.callback(click)
+        self.subject.run_cc.assert_awaited_once_with(click, self.interaction, self.pipes, "")
+
+    async def test_list_is_reserved_and_autocomplete_leaves_room_for_it(self):
+        self.subject.cc_names.return_value = [f"list{i}" for i in range(300)]
+        choices = await self.subject.cc_complete(self.interaction, "lis")
+        self.assertEqual(choices[0].value, "list")
+        self.assertEqual(len(choices), 25)
+        await self.invoke("list")
+        self.subject.cc_names.assert_awaited_with(self.interaction, "")
+        self.subject.run_cc.assert_not_awaited()
+
+    async def test_revoked_or_deleted_selection_stays_private(self):
+        del self.subject.cc_lookup
+        self.subject.catalog = types.SimpleNamespace(get=mock.AsyncMock())
+        self.subject.runtime = types.SimpleNamespace(can_use=mock.Mock(return_value=False))
+        self.subject.bot = types.SimpleNamespace(get_context=mock.AsyncMock())
+        click = types.SimpleNamespace(
+            guild_id=1, guild=object(), user=object(), channel=object(),
+            followup=types.SimpleNamespace(send=mock.AsyncMock()),
+        )
+        for current_record in (object(), None):
+            self.subject.catalog.get.return_value = current_record
+            view = cog.CommandResults(self.subject, self.interaction, "", ["pipes"], "")
+            await view.children[1].accessory.callback(click)
+            self.assertTrue(click.followup.send.await_args.kwargs["ephemeral"])
+            self.assertFalse(view.is_finished())
+        self.subject.bot.get_context.assert_not_awaited()
 
 
 class CustomCommandsSurfaceTests(unittest.TestCase):

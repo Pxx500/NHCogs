@@ -277,6 +277,19 @@ class CustomCommandRuntimeTests(unittest.TestCase):
 
 
 class CustomCommandInvocationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_invalid_slash_arguments_do_not_block_a_corrected_invocation(self):
+        ctx, _ = self.invocation_context()
+        store = SimpleNamespace(record_usage=mock.AsyncMock())
+        engine = runtime.CustomCommandRuntime(mock.Mock(), store, mock.Mock(), logger=mock.Mock())
+        command = command_with_weights(100)
+        command = catalog.CustomCommand(**{**command.__dict__, "cooldowns": {"guild": 60}})
+        with mock.patch.object(engine, "_parse_invocation", side_effect=[False, True, True]):
+            self.assertFalse(await engine.execute(ctx, command, slash=True))
+            self.assertTrue(await engine.execute(ctx, command, slash=True))
+            self.assertFalse(await engine.execute(ctx, command, slash=True))
+        store.record_usage.assert_awaited_once()
+        self.assertIn(mock.call("response 0"), ctx.send.await_args_list)
+
     async def test_restricted_invocations_require_an_allowed_actor_and_channel(self):
         rules = catalog.AccessRules(user_ids=(300,), role_ids=(700,), channel_ids=(200,))
         for author_id, roles, channel_id, allowed in (
