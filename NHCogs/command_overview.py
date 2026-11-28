@@ -105,6 +105,7 @@ async def send_group_overview(
     *,
     include_descendants: bool = True,
     title: str | None = None,
+    extra_fields: typing.Sequence[tuple[str, str]] = (),
     translate: Translate = lambda text: text,
 ) -> None:
     private = group_overview_is_private(ctx)
@@ -169,6 +170,7 @@ async def send_group_overview(
             )
         )
 
+    fields.extend(extra_fields)
     for embed in overview_embeds(overview_title, description, fields):
         await ctx.send(
             embed=embed,
