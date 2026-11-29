@@ -207,7 +207,7 @@ class _InvalidatingAllProxy:
 
 class _InvalidatingGroupProxy:
     _WRITE_METHODS = frozenset({"set", "set_raw", "clear", "clear_raw"})
-    _DIRECT_READ_METHODS = frozenset({"get_raw", "register_guild"})
+    _DIRECT_READ_METHODS = frozenset({"get_raw", "register_guild", "stats"})
 
     def __init__(
         self,
@@ -2103,18 +2103,50 @@ class Honeypot(Cog):
         except asyncio.CancelledError:
             status = "cancelled"
         finally:
+            await self._finalize_research_dump(
+                ctx, heartbeat, temporary, status_message, run.progress, started, status
+            )
+
+    async def _finalize_research_dump(
+        self,
+        ctx,
+        heartbeat: asyncio.Task[typing.Any] | None,
+        temporary: TemporaryDirectory | None,
+        status_message,
+        progress,
+        started: float,
+        status: str,
+    ) -> None:
+        try:
             if heartbeat is not None:
                 heartbeat.cancel()
-                await asyncio.gather(heartbeat, return_exceptions=True)
-            try:
-                if temporary is not None:
+                while not heartbeat.done():
+                    try:
+                        await asyncio.wait({heartbeat})
+                    except asyncio.CancelledError:
+                        pass
+                if not heartbeat.cancelled():
+                    heartbeat.exception()
+            if temporary is not None:
+                try:
                     await finish_thread(temporary.cleanup)
-            except asyncio.CancelledError:
-                pass
-            finally:
-                self._research_dump_jobs.pop(ctx.guild.id, None)
+                except asyncio.CancelledError:
+                    pass
             if status_message is not None:
-                await self._research_dump_update_status(ctx, status_message, run.progress, started, status)
+                update_task = asyncio.create_task(
+                    self._research_dump_update_status(
+                        ctx, status_message, progress, started, status
+                    )
+                )
+                while not update_task.done():
+                    try:
+                        await asyncio.wait({update_task})
+                    except asyncio.CancelledError:
+                        pass
+                if not update_task.cancelled():
+                    update_task.exception()
+        finally:
+            self._research_dump_jobs.pop(ctx.guild.id, None)
 
     @research.command(name="cancel")
     async def research_cancel(self, ctx: commands.Context) -> None:

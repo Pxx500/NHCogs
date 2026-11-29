@@ -7,6 +7,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from tests.storage_loader import load_shared_storage
+
 PACKAGE_PATH = Path(__file__).parents[1] / "NHCogs" / "custom_commands"
 
 
@@ -311,6 +313,7 @@ def load_cog_module():  # noqa: PLR0915
     }
     previous = {name: sys.modules.get(name) for name in temporary}
     sys.modules.update(temporary)
+    load_shared_storage()
     try:
         for module_name in (
             "arguments",

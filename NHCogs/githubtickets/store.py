@@ -1011,9 +1011,10 @@ class GitHubTicketsStore:
             if raw_categories is not None and raw_profiles is not None:
                 update_snapshot(raw_categories, raw_profiles)
         with self._cache_lock:
-            if self._caches_loaded and self._cache_generation == prev_gen:
+            if self._caches_loaded:
                 update_local()
-                self._cache_generation = new_gen
+                if self._cache_generation == prev_gen:
+                    self._cache_generation = new_gen
 
     def _read_guild_categories_from_snapshot(
         self, guild_id: int
@@ -1034,7 +1035,10 @@ class GitHubTicketsStore:
                 )
             ):
                 self._apply_guild_categories(guild_id, categories)
-                self._category_guild_gen[guild_id] = current_gen
+                if categories:
+                    self._category_guild_gen[guild_id] = current_gen
+                else:
+                    self._category_guild_gen.pop(guild_id, None)
         return True, categories
 
     def _read_profile_from_snapshot(
@@ -1058,9 +1062,10 @@ class GitHubTicketsStore:
             ):
                 if profile is None:
                     self._profiles_cache.pop(key, None)
+                    self._profile_entry_gen.pop(key, None)
                 else:
                     self._profiles_cache[key] = profile
-                self._profile_entry_gen[key] = current_gen
+                    self._profile_entry_gen[key] = current_gen
         return True, profile
 
     def _apply_guild_categories(
@@ -2802,6 +2807,7 @@ class GitHubTicketsStore:
             def _apply() -> None:
                 for key in [k for k in self._profiles_cache if k[1] == user_id]:
                     self._profiles_cache.pop(key, None)
+                    self._profile_entry_gen.pop(key, None)
 
             def _apply_snapshot(_raw_cats, raw_profs) -> None:
                 for key in [k for k in raw_profs if k[1] == user_id]:

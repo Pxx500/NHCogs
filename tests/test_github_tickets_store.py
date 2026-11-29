@@ -977,6 +977,10 @@ class GitHubTicketsStoreTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(
                     await asyncio.wait_for(reloaded_store.get_profile(100, 50), timeout=1.0)
                 )
+                self.assertIsNone(
+                    await asyncio.wait_for(reloaded_store.get_profile(100, 999), timeout=1.0)
+                )
+                self.assertNotIn((100, 999), reloaded_store._profile_entry_gen)
                 self.assertEqual(unpack_calls, 0)
                 bob = await asyncio.wait_for(reloaded_store.get_profile(101, 51), timeout=1.0)
                 self.assertIsNotNone(bob)
@@ -986,6 +990,13 @@ class GitHubTicketsStoreTests(unittest.IsolatedAsyncioTestCase):
                     await asyncio.wait_for(reloaded_store.list_categories(100), timeout=1.0),
                     (),
                 )
+            # Redaction on reloaded_store evicts local RAM even when _cache_generation lags
+            await reloaded_store.redact_user(
+                51,
+                protection_until_by_guild={},
+                updated_at=self.now + timedelta(minutes=3),
+            )
+            self.assertNotIn((101, 51), reloaded_store._profiles_cache)
         finally:
             for name in ("NHCogs.storage", "NHCogs.githubtickets.store", "NHCogs.githubtickets.models"):
                 sys.modules.pop(name, None)

@@ -831,6 +831,23 @@ class HotConfigReadTests(DetectionPipelineTestCase):
                 )
                 self.assertEqual(loader.await_count, 1)
 
+                class _StatsContext:
+                    async def __aenter__(self):
+                        return {}
+
+                    async def __aexit__(self, exc_type, exc, tb):
+                        return False
+
+                group.stats = _StatsContext
+                async with cog.config.guild(message.guild).stats():
+                    pass
+                # Updating stats counter does not invalidate cached detection settings
+                self.assertIs(
+                    await cog._read_cached_hot_settings(message.guild, "enabled_flag", loader),
+                    True,
+                )
+                self.assertEqual(loader.await_count, 1)
+
                 # Writing through cog.config invalidates immediately, before cog_after_invoke
                 await cog.config.guild(message.guild).enabled.set(False)
                 self.assertIs(
