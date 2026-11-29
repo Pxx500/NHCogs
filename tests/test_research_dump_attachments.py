@@ -64,6 +64,43 @@ class _Session:
 
 
 class AttachmentDumpTests(unittest.IsolatedAsyncioTestCase):
+    async def test_forward_exports_its_snapshot_and_files_with_content_filters(self):
+        forward = message(50, 2)
+        forward.reference = SimpleNamespace(message_id=11, channel_id=31, guild_id=10, type=SimpleNamespace(value=1))
+        snapshot = message(11, 1, {"title": "Original embed"}, content="Project backup https://example.org")
+        photo = attachment(801, "proof.png", b"forwarded image")
+        photo.content_type = "image/png"
+        snapshot.attachments = [photo]
+        forward.message_snapshots = [snapshot]
+        channel = LogChannel(20, [forward, message(51, 3, content="virus 123")])
+        session = _Session({photo.url: _Response(b"forwarded image")})
+        for kind in (None, "images", "links", "embeds", "attachments"):
+            with self.subTest(kind=kind), TemporaryDirectory() as directory, mock.patch.object(
+                aiohttp, "ClientSession", return_value=session
+            ):
+                options = research_dump.DumpOptions(has=kind, download_attachments=kind == "images")
+                result = await research_dump.dump_channels(
+                    [channel], Path(directory), bot_id=BOT, upload_limit=100_000,
+                    cutoff=START + timedelta(days=1), options=options,
+                )
+                self.assertTrue(result.complete)
+                contents = read_dump(result)
+                records = [json.loads(line) for line in contents["channel-20.jsonl"].splitlines()]
+                self.assertEqual([r["message_id"] for r in records], ["50", "51"] if kind is None else ["50"])
+                record = records[0]
+                self.assertIn("message_snapshots", record)
+                original, = record["message_snapshots"]
+                self.assertEqual(record["content"], "")
+                self.assertEqual(record["reference"]["message_id"], "11")
+                self.assertEqual(original["content"], snapshot.content)
+                self.assertEqual(original["embeds"], [{"title": "Original embed"}])
+                file, = original["attachments"]
+                self.assertEqual(file["url"], photo.url)
+                if options.download_attachments:
+                    self.assertEqual(contents[file["local_files"][0]], b"forwarded image")
+                else:
+                    self.assertNotIn("local_files", file)
+
     async def test_redirect_with_matching_body_size_is_recorded_as_failed(self):
         item = message(50, 1)
         item.attachments = [attachment(900, "link.bin", b"abc")]

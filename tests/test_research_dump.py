@@ -61,6 +61,7 @@ def message(number, minutes, embed=None, *, author_id=BOT, content=""):
         content=content,
         embeds=[] if embed is None else [SimpleNamespace(to_dict=lambda: embed)],
         attachments=[],
+        message_snapshots=[],
         reference=None,
     )
 
