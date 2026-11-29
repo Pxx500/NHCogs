@@ -29,6 +29,7 @@ class _Response:
     def __init__(self, data, status=200):
         self.data, self.status = data, status
         self.content = self
+        self.content_length = len(data)
         self.headers = {}
         self.request_info = SimpleNamespace(real_url="https://cdn.discordapp.com")
         self.history = ()
@@ -64,6 +65,38 @@ class _Session:
 
 
 class AttachmentDumpTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cdn_length_controls_validation_and_file_splitting(self):
+        for reported, actual, declared, valid in (
+            (100, 12000, 12000, True),
+            (12000, 100, 100, True),
+            (100, 100, 12000, False),
+            (100, 90, None, False),
+        ):
+            with self.subTest(reported=reported, actual=actual, declared=declared):
+                data = random.Random(30).randbytes(actual)
+                item = message(1, 1)
+                photo = attachment(2, "proof.jpg", data)
+                photo.size = reported
+                item.attachments = [photo]
+                response = _Response(data)
+                response.content_length = declared
+                session = _Session({photo.url: response})
+                with TemporaryDirectory() as directory, mock.patch.object(aiohttp, "ClientSession", return_value=session):
+                    result = await research_dump.dump_channels(
+                        [LogChannel(20, [item])], Path(directory), bot_id=BOT, upload_limit=8000,
+                        cutoff=START + timedelta(days=1), options=research_dump.DumpOptions(download_attachments=True),
+                    )
+                    contents = read_dump(result)
+                self.assertEqual(result.complete, valid)
+                entry = json.loads(contents["channel-20.jsonl"])["attachments"][0]
+                self.assertEqual(entry["size"], reported)
+                if valid:
+                    self.assertEqual(entry["downloaded_size"], actual)
+                    self.assertEqual(b"".join(contents[name] for name in entry["local_files"]), data)
+                else:
+                    self.assertEqual(entry["local_files"], [])
+                    self.assertIn("reason", entry["download_error"])
+
     async def test_forward_exports_its_snapshot_and_files_with_content_filters(self):
         forward = message(50, 2)
         forward.reference = SimpleNamespace(message_id=11, channel_id=31, guild_id=10, type=SimpleNamespace(value=1))
@@ -148,7 +181,7 @@ class AttachmentDumpTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.Event().wait()
 
         item = attachment(801, "partial.bin", b"partial and the rest")
-        session = _Session({item.url: WaitingResponse(b"")})
+        session = _Session({item.url: WaitingResponse(b"partial and the rest")})
         with (
             TemporaryDirectory() as directory,
             _isolated_honeypot_modules(Path(directory)) as honeypot,
