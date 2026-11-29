@@ -88,6 +88,7 @@ class SQLiteConnectionManager:
         self._persistent = persistent and connection_factory is sqlite3.connect
         self._connection: sqlite3.Connection | None = None
         self._wal_configured = False
+        self._depth = 0
 
     @property
     def connection_factory(self) -> ConnectionFactory:
@@ -141,7 +142,7 @@ class SQLiteConnectionManager:
             self._wal_configured = True
         return self._connection
 
-    def _open_ephemeral(self) -> sqlite3.Connection:
+    def _open_ephemeral_locked(self) -> sqlite3.Connection:
         need_wal = (
             self._connection_factory is not sqlite3.connect
             or not self._wal_configured
@@ -165,24 +166,31 @@ class SQLiteConnectionManager:
 
     @contextmanager
     def connection(self) -> Iterator[sqlite3.Connection]:
-        if not self._persistent or self._connection_factory is not sqlite3.connect:
-            ephemeral = self._open_ephemeral()
-            try:
-                yield ephemeral
-            finally:
-                ephemeral.close()
-            return
-
+        ephemeral: sqlite3.Connection | None = None
         with self._lock:
-            conn = self._ensure_persistent_locked()
-            try:
-                yield conn
-            except BaseException:
-                self._rollback_quietly_locked(conn)
-                raise
-            finally:
-                if self._connection is conn and conn.in_transaction:
-                    self._rollback_quietly_locked(conn)
+            if self._persistent and self._connection_factory is sqlite3.connect:
+                conn = self._ensure_persistent_locked()
+                self._depth += 1
+                try:
+                    yield conn
+                except BaseException:
+                    if self._depth == 1 and self._connection is conn:
+                        self._rollback_quietly_locked(conn)
+                    raise
+                finally:
+                    self._depth -= 1
+                    if (
+                        self._depth == 0
+                        and self._connection is conn
+                        and conn.in_transaction
+                    ):
+                        self._rollback_quietly_locked(conn)
+                return
+            ephemeral = self._open_ephemeral_locked()
+        try:
+            yield ephemeral
+        finally:
+            ephemeral.close()
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:

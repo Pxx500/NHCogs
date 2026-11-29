@@ -69,8 +69,8 @@ class IntentBacklog:
     async def enqueue(self, guild_id: int, channel_id: int, message_id: int, *, now=None) -> None:
         timestamp = int(time.time() if now is None else now)
         async with self._lock:
-            await asyncio.to_thread(self._enqueue_sync, guild_id, channel_id, message_id, timestamp)
             self._has_pending = True
+            await asyncio.to_thread(self._enqueue_sync, guild_id, channel_id, message_id, timestamp)
 
     def _enqueue_sync(self, guild_id: int, channel_id: int, message_id: int, now: int) -> None:
         with self._db.transaction() as connection:

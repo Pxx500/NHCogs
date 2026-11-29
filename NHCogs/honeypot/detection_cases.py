@@ -3,8 +3,9 @@
 import json
 import logging
 import sqlite3
+import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from enum import Enum
@@ -608,7 +609,9 @@ class DetectionCaseStore:
             database_path,
             connection_factory=connection_factory,
         )
+        self._reconciliation_lock = threading.Lock()
         self._reconciliation_version = 0
+        self._in_flight_transactions = 0
         self._idle_checked_version: int | None = None
 
     @property
@@ -628,25 +631,39 @@ class DetectionCaseStore:
         self._db.close()
 
     def should_run_reconciliation(self) -> bool:
-        return self._idle_checked_version != self._reconciliation_version
+        with self._reconciliation_lock:
+            return (
+                self._in_flight_transactions > 0
+                or self._idle_checked_version != self._reconciliation_version
+            )
 
     def refresh_reconciliation_idle(self) -> bool:
-        with self._connection() as connection:
+        with self._reconciliation_lock:
+            if self._in_flight_transactions > 0:
+                self._idle_checked_version = None
+                return False
             version = self._reconciliation_version
+        with self._connection() as connection:
             busy = connection.execute(
                 """SELECT
                     EXISTS(SELECT 1 FROM detection_orphan_publications)
                     OR EXISTS(SELECT 1 FROM detection_case_deletion_jobs)
                     OR EXISTS(
                         SELECT 1 FROM detection_operations
-                        WHERE status IN ('pending', 'running', 'failed')
+                        WHERE status IN ('pending', 'running')
+                           OR (status = 'failed' AND retry_at IS NOT NULL)
                     )
                     OR EXISTS(
                         SELECT 1 FROM detection_cases
                         WHERE status IN ('pending', 'resolving')
                     )"""
             ).fetchone()[0]
-            if not busy and self._reconciliation_version == version:
+        with self._reconciliation_lock:
+            if (
+                not busy
+                and self._in_flight_transactions == 0
+                and self._reconciliation_version == version
+            ):
                 self._idle_checked_version = version
                 return True
             self._idle_checked_version = None
@@ -660,23 +677,22 @@ class DetectionCaseStore:
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
-        if "_connect" in self.__dict__:
-            with closing(self._connect()) as connection:
-                yield connection
-            return
         with self._db.connection() as connection:
             yield connection
 
     @contextmanager
     def _transaction(self) -> Iterator[sqlite3.Connection]:
-        self._reconciliation_version += 1
-        self._idle_checked_version = None
-        if "_connect" in self.__dict__:
-            with closing(self._connect()) as connection, connection:
+        with self._reconciliation_lock:
+            self._in_flight_transactions += 1
+            self._idle_checked_version = None
+        try:
+            with self._db.transaction() as connection:
                 yield connection
-            return
-        with self._db.transaction() as connection:
-            yield connection
+        finally:
+            with self._reconciliation_lock:
+                self._in_flight_transactions -= 1
+                self._reconciliation_version += 1
+                self._idle_checked_version = None
 
     def initialize(self) -> None:
         def migrate_schema_0(connection: sqlite3.Connection) -> None:

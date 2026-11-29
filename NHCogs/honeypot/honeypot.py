@@ -239,16 +239,33 @@ class Honeypot(Cog):
         self._detection_publication_locks = tuple(asyncio.Lock() for _ in range(64))
         self._detection_heartbeat_interval_seconds = DETECTION_HEARTBEAT_INTERVAL_SECONDS
         self._detection_operation_handlers = OperationHandlerRegistry()
+        self._init_settings_cache()
+
+    def _init_settings_cache(self) -> None:
         self._settings_cache_enabled = False
         self._settings_cache: dict[tuple[int, int, str], tuple[float, typing.Any]] = {}
+        self._settings_cache_generation: dict[int, int] = {}
+        self._settings_cache_global_generation = 0
+        self._settings_commands_in_flight: dict[int, int] = {}
 
     def invalidate_settings_cache(self, guild_id: int | None = None) -> None:
         if guild_id is None:
+            self._settings_cache_global_generation += 1
             self._settings_cache.clear()
             return
+        self._settings_cache_generation[guild_id] = (
+            self._settings_cache_generation.get(guild_id, 0) + 1
+        )
         stale = [key for key in self._settings_cache if key[1] == guild_id]
         for key in stale:
             self._settings_cache.pop(key, None)
+
+    def _settings_cache_token(self, guild_id: int) -> tuple[int, int, int]:
+        return (
+            id(self.config),
+            self._settings_cache_global_generation,
+            self._settings_cache_generation.get(guild_id, 0),
+        )
 
     async def _read_cached_hot_settings(
         self,
@@ -256,22 +273,34 @@ class Honeypot(Cog):
         bucket: str,
         loader: typing.Callable[[], typing.Awaitable[typing.Any]],
     ) -> typing.Any:
-        if not self._settings_cache_enabled:
+        if (
+            not self._settings_cache_enabled
+            or self._settings_commands_in_flight.get(guild.id, 0) > 0
+        ):
             return await loader()
-        cache_key = (id(self.config), guild.id, bucket)
+        token = self._settings_cache_token(guild.id)
+        cache_key = (token[0], guild.id, bucket)
         now = time.monotonic()
         cached = self._settings_cache.get(cache_key)
         if cached is not None and now < cached[0]:
             return cached[1]
         value = await loader()
-        self._settings_cache[cache_key] = (
-            now + HOT_SETTINGS_CACHE_TTL_SECONDS,
-            value,
-        )
+        if (
+            self._settings_cache_enabled
+            and self._settings_commands_in_flight.get(guild.id, 0) == 0
+            and self._settings_cache_token(guild.id) == token
+        ):
+            self._settings_cache[cache_key] = (
+                time.monotonic() + HOT_SETTINGS_CACHE_TTL_SECONDS,
+                value,
+            )
         return value
 
     async def _hot_honeypot_channels(self, guild: typing.Any) -> typing.Sequence[int]:
-        if self._settings_cache_enabled:
+        if (
+            self._settings_cache_enabled
+            and self._settings_commands_in_flight.get(guild.id, 0) == 0
+        ):
             cached = self._settings_cache.get((id(self.config), guild.id, "detection"))
             if cached is not None and time.monotonic() < cached[0]:
                 _enabled, guild_settings = cached[1]
@@ -398,10 +427,27 @@ class Honeypot(Cog):
         await manual_punishment.clear_deleted_role(self, role)
         self.invalidate_settings_cache(role.guild.id)
 
+    async def cog_before_invoke(self, ctx: commands.Context) -> None:
+        if getattr(ctx, "guild", None) is not None:
+            guild_id = ctx.guild.id
+            self._settings_commands_in_flight[guild_id] = (
+                self._settings_commands_in_flight.get(guild_id, 0) + 1
+            )
+            self.invalidate_settings_cache(guild_id)
+        before = getattr(super(), "cog_before_invoke", None)
+        if callable(before):
+            await before(ctx)
+
     async def cog_after_invoke(self, ctx: commands.Context) -> commands.Context | None:
         """Finish command cleanup without AAA3A_utils' redundant success reaction."""
         if getattr(ctx, "guild", None) is not None:
-            self.invalidate_settings_cache(ctx.guild.id)
+            guild_id = ctx.guild.id
+            remaining = self._settings_commands_in_flight.get(guild_id, 0) - 1
+            if remaining > 0:
+                self._settings_commands_in_flight[guild_id] = remaining
+            else:
+                self._settings_commands_in_flight.pop(guild_id, None)
+            self.invalidate_settings_cache(guild_id)
         if isinstance(ctx.command, commands.Group) and (
             ctx.invoked_subcommand is not None or not ctx.command.invoke_without_command
         ):
@@ -1030,9 +1076,34 @@ class Honeypot(Cog):
                 ", ".join(unknown_keys),
             )
 
+    async def _close_stores(self) -> None:
+        first_error: Exception | None = None
+        try:
+            await self._message_registry.close()
+        except Exception as error:
+            first_error = error
+            log.exception("Failed to close Honeypot message registry")
+        try:
+            self._intent_backlog.close()
+        except Exception as error:
+            if first_error is None:
+                first_error = error
+            log.exception("Failed to close Honeypot intent backlog")
+        close_case_store = getattr(self._case_store, "close", None)
+        if callable(close_case_store):
+            try:
+                close_case_store()
+            except Exception as error:
+                if first_error is None:
+                    first_error = error
+                log.exception("Failed to close Honeypot detection case store")
+        if first_error is not None:
+            raise first_error
+
     async def cog_load(self) -> None:
         await super().cog_load()
-        self._settings_cache.clear()
+        self.invalidate_settings_cache()
+        self._settings_commands_in_flight.clear()
         self._settings_cache_enabled = True
         try:
             await self._prune_unknown_guild_config()
@@ -1048,12 +1119,12 @@ class Honeypot(Cog):
             await asyncio.to_thread(self._case_store.initialize)
         except BaseException:
             self._settings_cache_enabled = False
-            self._settings_cache.clear()
-            await self._message_registry.close()
-            self._intent_backlog.close()
-            close_case_store = getattr(self._case_store, "close", None)
-            if callable(close_case_store):
-                close_case_store()
+            self.invalidate_settings_cache()
+            self._settings_commands_in_flight.clear()
+            try:
+                await self._close_stores()
+            except Exception:
+                log.exception("Failed to close Honeypot stores after startup error")
             raise
         await joinwatch_state.cutover_live_state(self)
         await self._run_detection_reconciliation()
@@ -1185,13 +1256,12 @@ class Honeypot(Cog):
         await self._cancel_task_group(self._initial_image_scan_tasks)
         self._initial_image_scan_batches.clear()
         self._settings_cache_enabled = False
-        self._settings_cache.clear()
-        await self._message_registry.close()
-        self._intent_backlog.close()
-        close_case_store = getattr(self._case_store, "close", None)
-        if callable(close_case_store):
-            close_case_store()
-        await super().cog_unload()
+        self.invalidate_settings_cache()
+        self._settings_commands_in_flight.clear()
+        try:
+            await self._close_stores()
+        finally:
+            await super().cog_unload()
 
     @tasks.loop(minutes=1)
     async def purge_cache_cleanup_loop(self) -> None:

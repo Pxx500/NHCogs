@@ -1,3 +1,4 @@
+import asyncio
 import importlib
 import sqlite3
 import sys
@@ -304,6 +305,38 @@ class MessageRegistryTests(unittest.IsolatedAsyncioTestCase):
         reopened = self.registry()
         persisted = await reopened.recent_by_author(10, 30)
         self.assertEqual([item.message_id for item in persisted], [103, 102, 101])
+
+    async def test_failed_query_flush_rearms_periodic_timer(self):
+        registry = self.registry()
+        registry.open(flush_interval=0.05)
+        try:
+            await registry.initialize()
+            record = self.record(501, minute=1)
+            await registry.observe(record)
+
+            real_apply = registry._observe_batch_sync
+            calls = {"count": 0}
+
+            def fail_once(records):
+                calls["count"] += 1
+                if calls["count"] == 1:
+                    raise sqlite3.OperationalError("transient busy")
+                return real_apply(records)
+
+            registry._observe_batch_sync = fail_once
+            with self.assertRaises(sqlite3.OperationalError):
+                await registry.recent_by_author(10, 30)
+            self.assertEqual(len(registry._pending), 1)
+            self.assertIsNotNone(registry._flush_handle)
+
+            await asyncio.sleep(0.15)
+            self.assertEqual(len(registry._pending), 0)
+        finally:
+            await registry.close()
+
+        reopened = self.registry()
+        persisted = await reopened.recent_by_author(10, 30)
+        self.assertEqual([item.message_id for item in persisted], [501])
 
 
 if __name__ == "__main__":

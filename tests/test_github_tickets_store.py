@@ -4,6 +4,7 @@ import asyncio
 import importlib
 import sqlite3
 import sys
+import threading
 import types
 import unittest
 from contextlib import closing
@@ -751,3 +752,55 @@ class GitHubTicketsStoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.store.delete_ticket(ticket.ticket_id))
         self.assertIsNone(await self.store.get_ticket(ticket.ticket_id))
         self.assertFalse(await self.store.delete_ticket(ticket.ticket_id))
+
+    async def test_warm_category_and_profile_caches_serve_modals_while_store_lock_is_busy(self):
+        await self.store.initialize()
+        category = await self.store.add_category(100, "rendering", self.now)
+        await self.store.save_profile(
+            guild_id=100,
+            user_id=50,
+            github_username="alice",
+            category_ids=(category.category_id,),
+            automatic_pings=True,
+            updated_at=self.now,
+        )
+
+        # Fresh store instance warmed by initialize() serves immediately even under a busy lock
+        reopened = store_module.GitHubTicketsStore(self.path)
+        await reopened.initialize()
+        async with reopened._lock:
+            categories = await asyncio.wait_for(reopened.list_categories(100), timeout=1.0)
+            profile = await asyncio.wait_for(reopened.get_profile(100, 50), timeout=1.0)
+        self.assertEqual([c.name for c in categories], ["rendering"])
+        self.assertIsNotNone(profile)
+        self.assertEqual(profile.github_username, "alice")
+
+    async def test_cancelled_category_mutation_still_updates_cache_after_commit(self):
+        await self.store.initialize()
+        self.assertEqual(await self.store.list_categories(100), ())
+
+        entered = threading.Event()
+        proceed = threading.Event()
+        finished = threading.Event()
+        real_add = self.store._add_category_sync
+
+        def slow_add(guild_id, name, created_at):
+            try:
+                created = real_add(guild_id, name, created_at)
+                entered.set()
+                proceed.wait(5)
+                return created
+            finally:
+                finished.set()
+
+        self.store._add_category_sync = slow_add
+        task = asyncio.create_task(self.store.add_category(100, "mixins", self.now))
+        await asyncio.to_thread(entered.wait, 5)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        proceed.set()
+        await asyncio.to_thread(finished.wait, 5)
+
+        categories = await self.store.list_categories(100)
+        self.assertEqual([c.name for c in categories], ["mixins"])

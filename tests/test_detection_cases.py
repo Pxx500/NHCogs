@@ -559,10 +559,15 @@ class DetectionCaseStoreTests(unittest.TestCase):
                     raise sqlite3.OperationalError("marker failure")
                 return super().execute(sql, *args, **kwargs)
 
-        connection = sqlite3.connect(self.database_path, factory=FailingConnection)
-        with mock.patch.object(self.store, "_connect", return_value=connection):
+        original_factory = self.store.connection_factory
+        self.store.connection_factory = lambda path, **kwargs: sqlite3.connect(
+            path, factory=FailingConnection, **kwargs
+        )
+        try:
             with self.assertRaisesRegex(sqlite3.OperationalError, "marker failure"):
                 self.store.clear_cutover(100)
+        finally:
+            self.store.connection_factory = original_factory
         self.assertEqual(self.store.cutover_source(100), "sqlite")
         self.assertEqual(self.store.get(100, 20, "pending_role"), payload)
         self.assertEqual(self.store.live_backup(100)["pending_role"]["20"], payload)
@@ -580,15 +585,18 @@ class DetectionCaseStoreTests(unittest.TestCase):
             for user_id in (20, 21, 22)
         }}
         statements = []
-        connect = self.store._connect
+        original_factory = self.store.connection_factory
 
-        def traced_connection():
-            connection = connect()
+        def traced_factory(path, **kwargs):
+            connection = original_factory(path, **kwargs)
             connection.set_trace_callback(statements.append)
             return connection
 
-        with mock.patch.object(self.store, "_connect", side_effect=traced_connection):
+        self.store.connection_factory = traced_factory
+        try:
             result = self.store.import_observations(100, incoming)
+        finally:
+            self.store.connection_factory = original_factory
 
         self.assertEqual(result["total"], 3)
         counts = [sql for sql in statements if "SELECT COUNT(*) FROM joinwatch_observations" in sql]
@@ -2293,6 +2301,78 @@ class DetectionCaseStoreTests(unittest.TestCase):
             tuple(attachment.message_sequence for attachment in snapshot.attachments),
         )
         self.assertIn(observed, (((1,), ()), ((1, 2), (2,))))
+
+    def test_concurrent_append_message_cannot_be_marked_idle_by_refresh(self):
+        writer_entered = Event()
+        allow_writer_commit = Event()
+        original_factory = self.store.connection_factory
+
+        class PausingWriterConnection(sqlite3.Connection):
+            def execute(self, sql, *args, **kwargs):
+                if "INSERT INTO detection_cases" in sql:
+                    writer_entered.set()
+                    if not allow_writer_commit.wait(5):
+                        raise AssertionError("writer was not released")
+                return super().execute(sql, *args, **kwargs)
+
+        self.store.connection_factory = lambda path, **kwargs: sqlite3.connect(
+            path, factory=PausingWriterConnection, **kwargs
+        )
+        created_at = datetime(2026, 7, 30, 8, 0, tzinfo=timezone.utc)
+        try:
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                write_future = executor.submit(
+                    self.store.append_message,
+                    self.message(91, created_at),
+                    (),
+                )
+                self.assertTrue(writer_entered.wait(5))
+                self.assertFalse(self.store.refresh_reconciliation_idle())
+                allow_writer_commit.set()
+                write_future.result(timeout=5)
+        finally:
+            self.store.connection_factory = original_factory
+
+        self.assertTrue(self.store.should_run_reconciliation())
+        due = self.store.list_due_cases(created_at + timedelta(days=30))
+        self.assertEqual(len(due), 1)
+
+    def test_terminal_failed_operation_with_null_retry_allows_idle_reconciliation(self):
+        created_at = datetime(2026, 7, 30, 8, 0, tzinfo=timezone.utc)
+        admitted = self.store.append_message(self.message(92, created_at), ())
+        op = self.store.ensure_operation(
+            admitted.case.case_id,
+            OperationType.SOURCE_DELETE,
+            idempotency_key="terminal-test",
+        )
+        claimed = self.store.claim_operation(op.operation_id, created_at)
+        self.assertIsNotNone(claimed)
+        self.assertTrue(
+            self.store.fail_operation(
+                op.operation_id,
+                claimed.claim_token,
+                "permanent error",
+                created_at,
+                retry_at=None,
+                terminal_failure=True,
+            )
+        )
+        lease = self.store.claim_resolution(
+            admitted.case.case_id,
+            created_at,
+            created_at - timedelta(minutes=5),
+        )
+        self.assertIsNotNone(lease)
+        self.store.finish_resolution(
+            lease,
+            CaseStatus.RESOLVED,
+            "ignore",
+            moderator_id=1,
+            now=created_at,
+        )
+
+        self.assertTrue(self.store.refresh_reconciliation_idle())
+        self.assertFalse(self.store.should_run_reconciliation())
 
 
 if __name__ == "__main__":

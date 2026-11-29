@@ -4,6 +4,7 @@ import asyncio
 import copy
 import importlib
 import logging
+import threading
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
@@ -562,3 +563,117 @@ class HotConfigReadTests(DetectionPipelineTestCase):
                 items = await cog._intent_backlog.due(now=10)
                 self.assertEqual(len(items), 1)
                 self.assertEqual(items[0].message_id, 300)
+
+    async def test_inflight_settings_read_cannot_repopulate_cache_after_invalidation(self):
+        with TemporaryDirectory() as directory:
+            with _isolated_honeypot_modules(Path(directory)) as honeypot:
+                values = {"enabled": True, "honeypot_channels": [400], **_filled_maps()}
+                cog, message, group = self._message_cog(honeypot, values)
+                cog._settings_cache_enabled = True
+                started = asyncio.Event()
+                resume = asyncio.Event()
+
+                async def slow_loader():
+                    started.set()
+                    await resume.wait()
+                    return True
+
+                first_task = asyncio.create_task(
+                    cog._read_cached_hot_settings(message.guild, "enabled_flag", slow_loader)
+                )
+                await started.wait()
+                cog.invalidate_settings_cache(message.guild.id)
+                resume.set()
+                self.assertIs(await first_task, True)
+
+                fresh_loader = mock.AsyncMock(return_value=False)
+                self.assertIs(
+                    await cog._read_cached_hot_settings(
+                        message.guild, "enabled_flag", fresh_loader
+                    ),
+                    False,
+                )
+                fresh_loader.assert_awaited_once()
+
+    async def test_cancelled_enqueue_still_wakes_intent_backlog(self):
+        with TemporaryDirectory() as directory:
+            with _isolated_honeypot_modules(Path(directory)) as honeypot:
+                cog = honeypot.Honeypot(_Bot(), _operational_support())
+                await cog._intent_backlog.initialize()
+
+                entered = threading.Event()
+                proceed = threading.Event()
+                enqueue_done = threading.Event()
+                real_enqueue = cog._intent_backlog._enqueue_sync
+
+                def slow_enqueue(*args):
+                    try:
+                        real_enqueue(*args)
+                        entered.set()
+                        proceed.wait(5)
+                    finally:
+                        enqueue_done.set()
+
+                cog._intent_backlog._enqueue_sync = slow_enqueue
+                enqueue_task = asyncio.create_task(
+                    cog._intent_backlog.enqueue(100, 200, 301, now=10)
+                )
+                await asyncio.to_thread(entered.wait, 5)
+                enqueue_task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await enqueue_task
+                proceed.set()
+                await asyncio.to_thread(enqueue_done.wait, 5)
+                items = await cog._intent_backlog.due(now=10)
+                self.assertEqual([item.message_id for item in items], [301])
+
+    async def test_cancelled_wave_save_still_clears_idle_guild(self):
+        with TemporaryDirectory() as directory:
+            with _isolated_honeypot_modules(Path(directory)) as honeypot:
+                cog = honeypot.Honeypot(_Bot(), _operational_support())
+                await asyncio.to_thread(cog._case_store.initialize)
+
+                guild = SimpleNamespace(id=100)
+                self.assertIsNone(await cog._joinwatch_waves.tick(guild))
+                self.assertIn(100, cog._joinwatch_waves._idle_guilds)
+                wave_entered = threading.Event()
+                wave_proceed = threading.Event()
+                wave_done = threading.Event()
+                real_save = cog._case_store.save_joinwatch_wave
+
+                def slow_save(guild_id, record):
+                    try:
+                        real_save(guild_id, record)
+                        wave_entered.set()
+                        wave_proceed.wait(5)
+                    finally:
+                        wave_done.set()
+
+                cog._case_store.save_joinwatch_wave = slow_save
+                save_task = asyncio.create_task(
+                    cog._joinwatch_waves._save(guild, {"id": "w1", "status": "running"})
+                )
+                await asyncio.to_thread(wave_entered.wait, 5)
+                save_task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await save_task
+                wave_proceed.set()
+                await asyncio.to_thread(wave_done.wait, 5)
+                self.assertNotIn(100, cog._joinwatch_waves._idle_guilds)
+
+    async def test_honeypot_unload_closes_all_stores_and_super_even_when_registry_fails(self):
+        with TemporaryDirectory() as directory:
+            with _isolated_honeypot_modules(Path(directory)) as honeypot:
+                cog = honeypot.Honeypot(_Bot(), _operational_support())
+                cog._message_registry.close = mock.AsyncMock(
+                    side_effect=RuntimeError("flush failed")
+                )
+                cog._intent_backlog.close = mock.Mock()
+                cog._case_store.close = mock.Mock()
+
+                with self.assertRaisesRegex(RuntimeError, "flush failed"):
+                    await cog.cog_unload()
+
+                cog._intent_backlog.close.assert_called_once()
+                cog._case_store.close.assert_called_once()
+                self.assertTrue(cog.base_unloaded)

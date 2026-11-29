@@ -96,6 +96,9 @@ class MessageRegistry:
         self._flush_interval: float | None = None
         self._flush_handle: asyncio.TimerHandle | None = None
         self._flush_task: asyncio.Task[None] | None = None
+        self._inflight_flush: (
+            tuple[asyncio.Future[None], dict[int, MessageRecord]] | None
+        ) = None
 
     def open(self, *, flush_interval: float | None = None) -> None:
         self._db.open()
@@ -133,7 +136,7 @@ class MessageRegistry:
 
     def _trigger_scheduled_flush(self) -> None:
         self._flush_handle = None
-        if not self._pending:
+        if not self._pending and self._inflight_flush is None:
             return
         if self._flush_task is not None and not self._flush_task.done():
             return
@@ -147,24 +150,59 @@ class MessageRegistry:
             raise
         except Exception:
             log.exception("Failed to flush buffered message registry records")
-            if self._pending:
+            if self._pending or self._inflight_flush is not None:
                 self._arm_flush_timer()
+
+    def _restore_batch(self, batch: dict[int, MessageRecord]) -> None:
+        # Preserve first-observed entries when re-queuing on failure
+        restored = dict(batch)
+        for message_id, record in self._pending.items():
+            restored.setdefault(message_id, record)
+        self._pending = restored
+
+    def _on_inflight_done(self, future: asyncio.Future[None]) -> None:
+        if future.cancelled():
+            return
+        error = future.exception()
+        if self._inflight_flush is None or self._inflight_flush[0] is not future:
+            return
+        if error is None:
+            self._inflight_flush = None
+            return
+        self._arm_flush_timer()
+
+    async def _settle_inflight_locked(self, *, suppress_error: bool = False) -> None:
+        if self._inflight_flush is None:
+            return
+        future, inflight_batch = self._inflight_flush
+        try:
+            await asyncio.shield(future)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            if self._inflight_flush is not None and self._inflight_flush[0] is future:
+                self._inflight_flush = None
+                self._restore_batch(inflight_batch)
+                self._arm_flush_timer()
+            if not suppress_error:
+                raise
+            return
+        if self._inflight_flush is not None and self._inflight_flush[0] is future:
+            self._inflight_flush = None
 
     async def _flush_locked(self) -> None:
         self._cancel_flush_timer()
+        await self._settle_inflight_locked(suppress_error=True)
         if not self._pending:
             return
         batch = self._pending
         self._pending = {}
-        try:
-            await asyncio.to_thread(self._observe_batch_sync, tuple(batch.values()))
-        except BaseException:
-            # Preserve first-observed entries when re-queuing on failure
-            restored = dict(batch)
-            for message_id, record in self._pending.items():
-                restored.setdefault(message_id, record)
-            self._pending = restored
-            raise
+        future = asyncio.ensure_future(
+            asyncio.to_thread(self._observe_batch_sync, tuple(batch.values()))
+        )
+        self._inflight_flush = (future, batch)
+        future.add_done_callback(self._on_inflight_done)
+        await self._settle_inflight_locked()
 
     async def _run_sync(self, func: Callable[..., _T], *args: object) -> _T:
         async with self._lock:

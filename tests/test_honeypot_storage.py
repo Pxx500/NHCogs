@@ -1,4 +1,5 @@
 import sqlite3
+import threading
 import unittest
 from contextlib import closing
 from pathlib import Path
@@ -110,6 +111,52 @@ class SharedStorageTests(unittest.TestCase):
             self.assertEqual(ids, [1])
         finally:
             manager.close()
+
+    def test_nested_connection_inside_transaction_preserves_uncommitted_writes(self):
+        storage = load_storage_module()
+        manager = storage.SQLiteConnectionManager(self.database_path, persistent=True)
+        try:
+            with manager.transaction() as conn:
+                conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+            with manager.transaction() as outer:
+                outer.execute("INSERT INTO items VALUES (1)")
+                with manager.connection() as inner:
+                    self.assertIs(outer, inner)
+                    count = inner.execute("SELECT COUNT(*) FROM items").fetchone()[0]
+                    self.assertEqual(count, 1)
+            with manager.connection() as verify:
+                ids = [row["id"] for row in verify.execute("SELECT id FROM items")]
+            self.assertEqual(ids, [1])
+        finally:
+            manager.close()
+
+    def test_close_prevents_waiting_worker_from_reopening_persistent_connection(self):
+        storage = load_storage_module()
+        manager = storage.SQLiteConnectionManager(self.database_path, persistent=True)
+        with manager.transaction() as conn:
+            conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+            conn.execute("INSERT INTO items VALUES (7)")
+
+        worker_started = threading.Event()
+        worker_results: list[int] = []
+
+        def worker():
+            worker_started.set()
+            with manager.connection() as conn:
+                worker_results.append(
+                    conn.execute("SELECT id FROM items").fetchone()["id"]
+                )
+
+        with manager._lock:
+            thread = threading.Thread(target=worker)
+            thread.start()
+            self.assertTrue(worker_started.wait(timeout=5))
+            manager.close()
+
+        thread.join(timeout=5)
+        self.assertEqual(worker_results, [7])
+        self.assertFalse(manager.is_persistent)
+        self.assertIsNone(manager._connection)
 
 
 if __name__ == "__main__":

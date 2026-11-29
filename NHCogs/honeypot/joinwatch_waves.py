@@ -61,9 +61,9 @@ class JoinwatchWaves:
         return await asyncio.to_thread(self.cog._case_store.all_observations, guild.id)
 
     async def _save(self, guild, record):
-        await asyncio.to_thread(self.cog._case_store.save_joinwatch_wave, guild.id, record)
         if record.get("status") == "running":
             self._idle_guilds.discard(guild.id)
+        await asyncio.to_thread(self.cog._case_store.save_joinwatch_wave, guild.id, record)
 
     async def status(self, guild, wave_id):
         record = (await self._records(guild)).get(wave_id)
