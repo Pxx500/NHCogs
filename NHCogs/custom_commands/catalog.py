@@ -28,19 +28,32 @@ DELETED_USER_NAME = "Deleted User"
 COMMAND_NAME_PATTERN = re.compile(r"^[^\s]+$")
 
 
-def command_preview(content: str | None, match_start: int = 0) -> str:
+def response_match_start(text: str, folded_query: str) -> int:
+    folded = text.casefold()
+    offset = folded.find(folded_query)
+    if offset < 0 or len(folded) == len(text):
+        return offset
+    # Expansions such as ß -> ss shift the excerpt in the original response
+    for index, char in enumerate(text):
+        offset -= len(char.casefold())
+        if offset < 0:
+            return index
+    return -1
+
+
+def command_preview(content: str | None, match_start: int | None = None) -> str:
     if content is None:
         return "[redacted]"
     text = " ".join(content.split())
-    if text.startswith(("http://", "https://")) and " " not in text:
+    if match_start is None and " " not in text and text.lstrip("<").lower().startswith(("http://", "https://")):
         try:
-            url = urlsplit(text)
+            url = urlsplit(text.removeprefix("<").removesuffix(">"))
             if url.hostname:
                 kind = "GIF" if url.path.lower().endswith(".gif") else "Link"
                 return f"{kind} · {url.hostname}"[:60]
         except ValueError:
             pass
-    start = max(0, match_start - 15)
+    start = max(0, (match_start or 0) - 15)
     end = start + 56
     return ("…" if start else "") + text[start:end] + ("…" if end < len(text) else "")
 
@@ -664,7 +677,7 @@ class CustomCommandCatalog:
 
     async def browse(self, guild_id: int, query: str, *, search_text: bool, **access) -> list[tuple[str, str]]:
         """Return accessible names and excerpts, with name hits first."""
-        pattern = re.compile(re.escape(query), re.IGNORECASE)
+        folded_query = " ".join(query.split()).casefold()
 
         def read():
             results = []
@@ -682,16 +695,16 @@ class CustomCommandCatalog:
                     first = next(responses)
                     if not AccessRules.from_row(first).allows(**access):
                         continue
-                    match = pattern.search(name)
-                    if match:
-                        rank = int(match.start() != 0)
+                    name_offset = name.find(folded_query)
+                    if name_offset >= 0:
+                        rank = int(name_offset != 0)
                         preview = command_preview(first["content"])
                     elif search_text and first["content"] is not None:
                         for row in chain((first,), responses):
                             text = " ".join(row["content"].split())
-                            hit = pattern.search(text)
-                            if hit:
-                                preview = command_preview(text, hit.start())
+                            offset = response_match_start(text, folded_query)
+                            if offset >= 0:
+                                preview = command_preview(text, offset)
                                 break
                         else:
                             continue

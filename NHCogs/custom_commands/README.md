@@ -14,7 +14,9 @@ same field, for example `lookup copper pipe` for a command named `lookup`.
 Enter `list` to browse this channel's available commands privately, 20 per page.
 Each entry shows a short response preview. Select a name in **Run a command from this page**
 to execute it. **Search** checks names and visible response text across the whole catalog,
-showing name matches first. **Clear search** returns to the full list. Hidden previews
+showing name matches first. When a link matches the search text, its preview shows the
+matching part of the address. **Clear search** or submitting an empty search returns to
+the full list. Hidden previews
 display as `[redacted]` and can only be found by command name.
 Enter part of a name, such as `pip`, for a shortlist with previews and a **Use**
 button beside each match. Choosing a command closes the private list. The bot

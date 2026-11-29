@@ -7,6 +7,18 @@ import discord
 
 CATALOG_PAGE_SIZE = 20
 MATCH_PAGE_SIZE = 6
+STALE_PAGE_MESSAGE = "This catalog page has changed or expired. Open /cc list again."
+
+
+def clip_markdown(text, budget):
+    encoded = text.encode("utf-16-le")
+    if len(encoded) <= budget * 2:
+        return text
+    prefix = encoded[: (budget - 1) * 2].decode("utf-16-le", errors="ignore")
+    # Keep a Markdown escape and the character it escapes together
+    if (len(prefix) - len(prefix.rstrip("\\"))) % 2:
+        prefix = prefix[:-1]
+    return prefix + "…"
 
 
 def preview_line(name, preview, *, budget):
@@ -15,15 +27,18 @@ def preview_line(name, preview, *, budget):
     line = f"**{label}** · {text}"
     if len(line.encode("utf-16-le")) <= budget * 2:
         return line
-    return line.encode("utf-16-le")[: (budget - 1) * 2].decode("utf-16-le", errors="ignore") + "…"
+    available = budget - len("**** · ")
+    label = clip_markdown(label, available - min(24, len(text.encode("utf-16-le")) // 2))
+    text = clip_markdown(text, available - len(label.encode("utf-16-le")) // 2)
+    return f"**{label}** · {text}"
 
 
 class CatalogSearch(discord.ui.Modal):
     def __init__(self, results):
-        super().__init__(title="Search custom commands")
+        super().__init__(title="Search custom commands", timeout=900)
         self.results = results
-        self.term = discord.ui.TextInput(label="Name or response text", default=results.query, max_length=100)
-        self.add_item(self.term)
+        self.term = discord.ui.TextInput(default=results.query, max_length=100, required=False)
+        self.add_item(discord.ui.Label(text="Name or response text", component=self.term))
 
     async def on_submit(self, interaction):
         if await self.results.interaction_check(interaction):
@@ -95,24 +110,41 @@ class CommandResults(discord.ui.LayoutView):
             return False
         return await self.cog.cc_available(interaction)
 
+    async def page_available(self, interaction):
+        if self.is_finished() or self.lock.locked():
+            await interaction.response.send_message(STALE_PAGE_MESSAGE, ephemeral=True)
+            return False
+        return True
+
     async def search(self, interaction):
-        await interaction.response.send_modal(CatalogSearch(self))
+        if await self.page_available(interaction):
+            await interaction.response.send_modal(CatalogSearch(self))
 
     async def run_selected(self, interaction):
         await self.use(interaction, name=self.select.values[0])
 
     async def turn(self, interaction, *, page, query=None):
-        await interaction.response.defer()
+        if not await self.page_available(interaction):
+            return
         async with self.lock:
-            if self.is_finished():
-                return
+            await interaction.response.defer()
             query = self.query if query is None else query
             entries = await self.cog.cc_entries(interaction, query, catalog=self.catalog)
             view = CommandResults(self.cog, self.origin, query, entries, self.arguments, page=page, catalog=self.catalog)
             view.message_interaction = interaction
-            await interaction.edit_original_response(view=view, allowed_mentions=discord.AllowedMentions.none())
-            self.message_interaction = None
+            if self.is_finished():
+                await interaction.followup.send(STALE_PAGE_MESSAGE, ephemeral=True)
+                return
+            # Retire this view before discord.py registers its replacement for the same message
             self.stop()
+            self.message_interaction = None
+            try:
+                await interaction.edit_original_response(view=view, allowed_mentions=discord.AllowedMentions.none())
+            except discord.NotFound:
+                await interaction.followup.send(STALE_PAGE_MESSAGE, ephemeral=True)
+            except discord.HTTPException:
+                await self.cog.remove_cc_message(interaction)
+                raise
 
     async def use(self, interaction, *, name):
         await interaction.response.defer()

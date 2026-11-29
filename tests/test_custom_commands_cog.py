@@ -171,7 +171,8 @@ def load_cog_module():  # noqa: PLR0915
                 setattr(self, key, value)
 
     class Modal:
-        def __init__(self, *, title):
+        def __init__(self, *, title, timeout=None):
+            self.timeout = timeout
             self.title = title
             self.children = []
 
@@ -205,6 +206,7 @@ def load_cog_module():  # noqa: PLR0915
         Button=Button,
         Select=Select,
         TextInput=TextInput,
+        Label=types.SimpleNamespace,
         Modal=Modal,
     )
     discord.SelectOption = SelectOption
@@ -781,6 +783,33 @@ class CustomCommandSlashTests(unittest.IsolatedAsyncioTestCase):
         self.subject.cc_entries.assert_awaited_with(self.interaction, "", catalog=True)
         self.subject.run_cc.assert_not_awaited()
 
+    async def test_search_from_replaced_page_gives_private_feedback(self):
+        await self.invoke("list")
+        view = self.interaction.edit_original_response.await_args.kwargs["view"]
+        click = mock.AsyncMock()
+        await view.search(click)
+        modal = click.response.send_modal.await_args.args[0]
+        await view.turn(click, page=0)
+        submit = mock.AsyncMock()
+        submit.user.id = self.interaction.user.id
+        self.subject.bot = mock.AsyncMock()
+        await modal.on_submit(submit)
+        self.assertTrue(submit.response.send_message.await_args.kwargs["ephemeral"])
+        submit.response.defer.assert_not_awaited()
+        submit.edit_original_response.assert_not_awaited()
+
+    async def test_full_catalog_page_keeps_labels_balanced_and_previews_visible(self):
+        entries = [("🔥" * 98 + str(i), "*" * 56) for i in range(20)]
+        view = cog.CommandResults(self.subject, self.interaction, "", entries, "", catalog=True)
+        lines = view.children[1].content.splitlines()
+        self.assertEqual(len(lines), 20)
+        for line, option, (name, _) in zip(lines, view.select.options, entries, strict=True):
+            self.assertIn("** · " + r"\*", line)
+            self.assertFalse(line.endswith("\\…"))
+            self.assertEqual(option.value, name)
+        displays = view.children[0].content + view.children[1].content
+        self.assertLessEqual(len(displays.encode("utf-16-le")) // 2, 4000)
+
     async def test_catalog_pages_search_and_select_use_the_same_private_message(self):
         entries = [(f"cmd{i}", f"preview {i}") for i in range(21)]
         self.subject.cc_entries.return_value = entries
@@ -794,6 +823,8 @@ class CustomCommandSlashTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([option.value for option in last.select.options], ["cmd20"])
         await last.children[-1].children[-1].callback(click)
         modal = click.response.send_modal.await_args.args[0]
+        self.assertIsNotNone(modal.timeout)
+        self.assertFalse(modal.term.required)
         modal.term.value = "unmatched"
         submit = mock.AsyncMock()
         submit.user.id = self.interaction.user.id

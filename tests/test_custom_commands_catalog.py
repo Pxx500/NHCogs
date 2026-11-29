@@ -78,6 +78,23 @@ class CustomCommandCatalogTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(dict(await store.browse(1, "", search_text=True, **facts)),
                              {"boiler": "first", "hidden": "[redacted]", "railcraft": "first"})
 
+    async def test_search_normalizes_names_and_shows_matching_response_text(self):
+        with TemporaryDirectory() as directory:
+            store = catalog.CustomCommandCatalog(Path(directory) / "commands.sqlite")
+            await store.initialize()
+            await store.create(
+                guild_id=1, name="straße", author_id=2, author_name="Mod",
+                responses=(catalog.ResponseDraft("https://wiki.gtnh.eu/wiki/Stargate"),
+                           catalog.ResponseDraft("ß" * 75 + " Große\n Straße")),
+            )
+            facts = {"user_id": 2, "role_ids": set(), "channel_id": 4, "private": False}
+            for term, excerpt in (("Straße", "Link · wiki.gtnh.eu"), ("stargate", "Stargate"),
+                                  ("GROSSE  STRASSE", "Große Straße")):
+                with self.subTest(query=term):
+                    hits = await store.browse(1, term, search_text=True, **facts)
+                    self.assertEqual([name for name, _ in hits], ["strasse"])
+                    self.assertIn(excerpt, hits[0][1])
+
     async def test_name_search_checks_access_before_sorting_matches(self):
         with TemporaryDirectory() as directory:
             store = catalog.CustomCommandCatalog(Path(directory) / "commands.sqlite")
