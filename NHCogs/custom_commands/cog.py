@@ -614,7 +614,7 @@ class CustomCommands(commands.Cog):
     async def customcom(self, ctx: commands.Context) -> None:
         """Create weighted text commands and inspect existing commands"""
         await send_group_overview(
-            ctx, title="Custom Commands", include_descendants=False
+            ctx, title="Custom Commands"
         )
 
     @commands.command(name="commands")

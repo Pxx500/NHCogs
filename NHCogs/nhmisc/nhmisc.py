@@ -4243,7 +4243,6 @@ class NHMisc(commands.Cog):
         *,
         title: str,
         current: tuple[str, ...] | None = None,
-        include_descendants: bool = True,
     ) -> None:
         async def send_configuration() -> None:
             if not current:
@@ -4259,7 +4258,6 @@ class NHMisc(commands.Cog):
         await send_group_overview(
             ctx,
             send_configuration if current else None,
-            include_descendants=include_descendants,
             title=title,
         )
 
@@ -4531,7 +4529,7 @@ class NHMisc(commands.Cog):
     @commands.has_permissions(manage_messages=True)
     async def nhmisc(self, ctx: commands.Context) -> None:
         """Configuration, activity, and moderation tools"""
-        await send_group_overview(ctx, title="NHMisc", include_descendants=False)
+        await send_group_overview(ctx, title="NHMisc")
 
     @nhmisc.group(name="roleanalytics", invoke_without_command=True)
     @commands.has_permissions(manage_messages=True)

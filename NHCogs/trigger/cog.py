@@ -138,7 +138,7 @@ class MessageTriggers(commands.Cog):
     @commands.guild_only()
     async def trigger(self, ctx: commands.Context):
         """Manage automatic replies to server messages"""
-        await send_group_overview(ctx, include_descendants=False)
+        await send_group_overview(ctx)
 
     def catalog(self, guild):
         if guild.id not in self.catalogs:
@@ -273,7 +273,7 @@ class MessageTriggers(commands.Cog):
     async def global_filter(self, ctx: commands.Context):
         """Show and manage the channel filter for all triggers on this server"""
         await listing(ctx, filter_lines(ctx.guild, self.catalog(ctx.guild)))
-        await send_group_overview(ctx, include_descendants=False)
+        await send_group_overview(ctx)
 
     @global_filter.group(name="whitelist", invoke_without_command=True, ignore_extra=False)
     async def whitelist(self, ctx: commands.Context):

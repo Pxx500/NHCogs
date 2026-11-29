@@ -887,12 +887,6 @@ class Honeypot(Cog):
         return command_overview.channel_is_private(guild, channel)
 
     @staticmethod
-    def _group_overview_commands(
-        parent: commands.Group,
-    ) -> typing.Iterator[typing.Any]:
-        return command_overview.descendant_leaf_commands(parent)
-
-    @staticmethod
     def _group_overview_embeds(
         title: str,
         description: str,
@@ -905,7 +899,6 @@ class Honeypot(Cog):
         ctx: commands.Context,
         config_sender: typing.Callable[..., typing.Awaitable[None]] | None = None,
         *,
-        include_descendants: bool = True,
         title: str | None = None,
     ) -> None:
         config_callback = (
@@ -916,7 +909,6 @@ class Honeypot(Cog):
         await command_overview.send_group_overview(
             ctx,
             config_callback,
-            include_descendants=include_descendants,
             title=title,
             translate=_,
         )
@@ -1548,7 +1540,6 @@ class Honeypot(Cog):
         return await self._send_group_overview(
             ctx,
             detection.config_all,
-            include_descendants=False,
         )
 
     @honeypot.group(name="research", invoke_without_command=True)

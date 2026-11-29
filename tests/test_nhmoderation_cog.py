@@ -268,6 +268,23 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(ctx.send.await_args.kwargs["allowed_mentions"].everyone)
             subject._require_private_channel.assert_called_once_with(ctx)
 
+    async def test_gallery_role_read_keeps_the_exemption_until_cleared(self):
+        with loaded_nhmoderation() as module:
+            subject = module.NHModeration(SimpleNamespace(), _operational_support())
+            await subject._settings_store.initialize()
+            guild = SimpleNamespace(id=10)
+            ctx = SimpleNamespace(guild=guild, clean_prefix="?", send=mock.AsyncMock())
+            role = SimpleNamespace(id=42, mention="<@&42>", guild=guild)
+            command = subject.nhmod_gallery_role.callback
+            await command(subject, ctx, role=role)
+            await command(subject, ctx)
+            self.assertIn("<@&42>", ctx.send.await_args.args[0])
+            self.assertIn("?nhmod gallery role <role|clear>", ctx.send.await_args.args[0])
+            self.assertEqual((await subject._settings_store.load_galleries())[10].role_id, 42)
+            await command(subject, ctx, role="clear")
+            await command(subject, ctx)
+            self.assertIn("Exempt gallery role: none", ctx.send.await_args.args[0])
+
     async def test_gallery_commands_work_from_a_public_channel(self):
         with loaded_nhmoderation() as module:
             guild = SimpleNamespace(id=10, me=object(), default_role=object())
@@ -320,7 +337,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(fields["Gallery channels"], "<#20>")
             self.assertEqual(fields["Exempt role"], "<@&42>")
             self.assertEqual(fields["Deletion delay"], "7s")
-            await subject.nhmod_gallery_role.callback(subject, ctx)
+            await subject.nhmod_gallery_role.callback(subject, ctx, role="clear")
             await subject.nhmod_gallery_time.callback(subject, ctx, 0)
 
             for channel, attachments, deleted in (
@@ -555,7 +572,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
                         else:
                             message.delete.assert_not_awaited()
 
-            await subject.nhmod_gallery_role.callback(subject, ctx)
+            await subject.nhmod_gallery_role.callback(subject, ctx, role="clear")
             self.assertIsNone((await subject._settings_store.load_galleries())[10].role_id)
             await subject.nhmod_gallery_time.callback(subject, ctx, 5)
             message = SimpleNamespace(guild=guild, channel=channel, author=Member(id=63, bot=False),

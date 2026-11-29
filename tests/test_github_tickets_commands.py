@@ -245,7 +245,13 @@ class GitHubTicketsCommandTests(unittest.IsolatedAsyncioTestCase):
                         rendered = "\n".join(
                             field.value for field in embeds[0].fields
                         )
-                        for leaf_name in _leaf_command_names(ctx.command):
+                        if group.qualified_name == "githubtickets profile":
+                            self.assertIn("`??githubtickets profile pings`", rendered)
+                            self.assertNotIn("profile pings summary", rendered)
+                            expected_commands = ["githubtickets profile clear"]
+                        else:
+                            expected_commands = _leaf_command_names(ctx.command)
+                        for leaf_name in expected_commands:
                             self.assertIn(f"??{leaf_name}", rendered)
                             signature = COMMAND_SIGNATURES.get(leaf_name)
                             if signature is not None:

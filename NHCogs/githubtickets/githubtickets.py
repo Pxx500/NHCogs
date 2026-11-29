@@ -768,13 +768,11 @@ class GitHubTickets(commands.Cog):
     @commands.has_permissions(manage_messages=True)
     async def githubtickets(self, ctx: commands.Context) -> None:
         """Configure GitHub Tickets"""
-        await self._send_group_overview(ctx, include_descendants=False)
+        await self._send_group_overview(ctx)
 
     async def _send_group_overview(
         self,
         ctx: commands.Context,
-        *,
-        include_descendants: bool = True,
     ) -> None:
         titles = {
             "githubtickets": "GitHub Tickets",
@@ -783,7 +781,6 @@ class GitHubTickets(commands.Cog):
         await command_overview.send_group_overview(
             ctx,
             lambda: self._send_configuration_overview(ctx),
-            include_descendants=include_descendants,
             title=titles.get(ctx.command.name),
         )
 
