@@ -8,8 +8,10 @@ from collections.abc import Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
+from itertools import chain, groupby
 from pathlib import Path
 from types import MappingProxyType
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from .arguments import ArgumentSignatureError, argument_signature
@@ -24,6 +26,23 @@ COOLDOWN_SCOPES = frozenset(("member", "channel", "guild"))
 DELETED_USER_ID = 0xDE1
 DELETED_USER_NAME = "Deleted User"
 COMMAND_NAME_PATTERN = re.compile(r"^[^\s]+$")
+
+
+def command_preview(content: str | None, match_start: int = 0) -> str:
+    if content is None:
+        return "[redacted]"
+    text = " ".join(content.split())
+    if text.startswith(("http://", "https://")) and " " not in text:
+        try:
+            url = urlsplit(text)
+            if url.hostname:
+                kind = "GIF" if url.path.lower().endswith(".gif") else "Link"
+                return f"{kind} · {url.hostname}"[:60]
+        except ValueError:
+            pass
+    start = max(0, match_start - 15)
+    end = start + 56
+    return ("…" if start else "") + text[start:end] + ("…" if end < len(text) else "")
 
 
 class CatalogError(Exception):
@@ -640,6 +659,47 @@ class CustomCommandCatalog:
                         user_id=user_id, role_ids=role_ids, channel_id=channel_id, private=private,
                     )
                 ]
+
+        return await asyncio.to_thread(read)
+
+    async def browse(self, guild_id: int, query: str, *, search_text: bool, **access) -> list[tuple[str, str]]:
+        """Return accessible names and excerpts, with name hits first."""
+        pattern = re.compile(re.escape(query), re.IGNORECASE)
+
+        def read():
+            results = []
+            with closing(self._connect()) as connection:
+                rows = connection.execute(
+                    """SELECT c.name, a.user_ids, a.role_ids, a.channel_ids, a.private_only, a.hide_preview,
+                              CASE WHEN a.hide_preview = 1 THEN NULL ELSE r.content END AS content
+                       FROM custom_commands c JOIN custom_command_responses r
+                         ON r.guild_id = c.guild_id AND r.command_name = c.name
+                       LEFT JOIN custom_command_access a ON a.guild_id = c.guild_id AND a.command_name = c.name
+                       WHERE c.guild_id = ? AND c.name != 'list' ORDER BY c.name, r.display_order""",
+                    (guild_id,),
+                )
+                for name, responses in groupby(rows, key=lambda row: row["name"]):
+                    first = next(responses)
+                    if not AccessRules.from_row(first).allows(**access):
+                        continue
+                    match = pattern.search(name)
+                    if match:
+                        rank = int(match.start() != 0)
+                        preview = command_preview(first["content"])
+                    elif search_text and first["content"] is not None:
+                        for row in chain((first,), responses):
+                            text = " ".join(row["content"].split())
+                            hit = pattern.search(text)
+                            if hit:
+                                preview = command_preview(text, hit.start())
+                                break
+                        else:
+                            continue
+                        rank = 2
+                    else:
+                        continue
+                    results.append((rank, name, preview))
+            return [(name, preview) for _, name, preview in sorted(results)]
 
         return await asyncio.to_thread(read)
 

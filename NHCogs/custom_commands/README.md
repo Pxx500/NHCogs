@@ -11,10 +11,13 @@ alias.
 channel. For commands with placeholders, type the arguments after the name in the
 same field, for example `lookup copper pipe` for a command named `lookup`.
 
-Enter `list` to browse this channel's available commands, or enter part of a
-name, such as `pip`, to see matching names. Results appear privately with a
-**Use** button beside each name and page buttons for longer lists. Clicking
-**Use** closes the private list as soon as the selection is made. The bot
+Enter `list` to browse this channel's available commands privately, 20 per page.
+Each entry shows a short response preview. Select a name in **Run a command from this page**
+to execute it. **Search** checks names and visible response text across the whole catalog,
+showing name matches first. **Clear search** returns to the full list. Hidden previews
+display as `[redacted]` and can only be found by command name.
+Enter part of a name, such as `pip`, for a shortlist with previews and a **Use**
+button beside each match. Choosing a command closes the private list. The bot
 checks access again and posts the selected response to the channel if it succeeds.
 Unused lists disappear after three minutes of inactivity.
 The bot posts a standalone channel message with a small attribution line,

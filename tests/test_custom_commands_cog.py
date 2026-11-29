@@ -669,6 +669,7 @@ class CustomCommandSlashTests(unittest.IsolatedAsyncioTestCase):
         self.subject = object.__new__(cog.CustomCommands)
         self.subject.cc_available = mock.AsyncMock(return_value=True)
         self.subject.cc_names = mock.AsyncMock(return_value=["pipes"])
+        self.subject.cc_entries = mock.AsyncMock(return_value=[("pipes", "example")])
         self.subject.run_cc = mock.AsyncMock()
         self.pipes = types.SimpleNamespace(name="pipes")
         self.subject.cc_lookup = mock.AsyncMock(return_value=self.pipes)
@@ -680,7 +681,7 @@ class CustomCommandSlashTests(unittest.IsolatedAsyncioTestCase):
     async def test_successful_use_removes_private_results_and_ignores_queued_click(self):
         origin = mock.AsyncMock()
         self.subject.run_cc.return_value = True
-        view = cog.CommandResults(self.subject, origin, "", ["pipes", "pump"], "")
+        view = cog.CommandResults(self.subject, origin, "", [("pipes", "one"), ("pump", "two")], "")
         first, second = (section.accessory for section in view.children[1:])
         click = mock.AsyncMock()
         await asyncio.gather(first.callback(click), second.callback(mock.AsyncMock()))
@@ -689,14 +690,14 @@ class CustomCommandSlashTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_navigation_retires_old_buttons_and_timeout_removes_current_page(self):
         origin = mock.AsyncMock()
-        names = [f"pipes{i}" for i in range(10)]
-        self.subject.cc_names.return_value = names
+        names = [(f"pipes{i}", "preview") for i in range(10)]
+        self.subject.cc_entries.return_value = names
         first = cog.CommandResults(self.subject, origin, "", names, "")
         click = mock.AsyncMock()
         await first.children[-1].children[1].callback(click)
         edit = click.edit_original_response.await_args.kwargs
         self.assertIn("allowed_mentions", edit)
-        self.assertEqual(edit["view"].children[1].text, "pipes6")
+        self.assertEqual(edit["view"].children[1].text, "**pipes6** · preview")
         await first.children[1].accessory.callback(mock.AsyncMock())
         self.subject.run_cc.assert_not_awaited()
         await first.on_timeout()
@@ -712,7 +713,7 @@ class CustomCommandSlashTests(unittest.IsolatedAsyncioTestCase):
 
         self.subject.cc_lookup.side_effect = lookup
         self.subject.run_cc.return_value = False
-        view = cog.CommandResults(self.subject, self.interaction, "", ["pipes"], "")
+        view = cog.CommandResults(self.subject, self.interaction, "", [("pipes", "one")], "")
         click = mock.AsyncMock()
         click.delete_original_response.side_effect = deleting.set
         await view.children[1].accessory.callback(click)
@@ -736,7 +737,7 @@ class CustomCommandSlashTests(unittest.IsolatedAsyncioTestCase):
                 click = mock.AsyncMock()
                 click.delete_original_response.side_effect = failures
                 self.subject.support = mock.AsyncMock()
-                view = cog.CommandResults(self.subject, self.interaction, "", ["pipes"], "")
+                view = cog.CommandResults(self.subject, self.interaction, "", [("pipes", "one")], "")
                 self.subject.run_cc.reset_mock()
                 with mock.patch.object(asyncio, "sleep", new_callable=mock.AsyncMock):
                     await view.children[1].accessory.callback(click)
@@ -766,7 +767,7 @@ class CustomCommandSlashTests(unittest.IsolatedAsyncioTestCase):
         message = self.interaction.edit_original_response.await_args.kwargs
         self.interaction.response.defer.assert_awaited_once_with(ephemeral=True)
         section = message["view"].children[1]
-        self.assertEqual(section.text, "pipes")
+        self.assertEqual(section.text, "**pipes** · example")
         click = mock.AsyncMock()
         await section.accessory.callback(click)
         self.subject.run_cc.assert_awaited_once_with(click, self.interaction, self.pipes, "")
@@ -777,8 +778,40 @@ class CustomCommandSlashTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(choices[0].value, "list")
         self.assertEqual(len(choices), 25)
         await self.invoke("list")
-        self.subject.cc_names.assert_awaited_with(self.interaction, "")
+        self.subject.cc_entries.assert_awaited_with(self.interaction, "", catalog=True)
         self.subject.run_cc.assert_not_awaited()
+
+    async def test_catalog_pages_search_and_select_use_the_same_private_message(self):
+        entries = [(f"cmd{i}", f"preview {i}") for i in range(21)]
+        self.subject.cc_entries.return_value = entries
+        await self.invoke("list")
+        first = self.interaction.edit_original_response.await_args.kwargs["view"]
+        self.assertEqual(len(first.select.options), 20)
+        self.assertIn("preview 19", first.children[1].content)
+        click = mock.AsyncMock()
+        await first.children[-1].children[1].callback(click)
+        last = click.edit_original_response.await_args.kwargs["view"]
+        self.assertEqual([option.value for option in last.select.options], ["cmd20"])
+        await last.children[-1].children[-1].callback(click)
+        modal = click.response.send_modal.await_args.args[0]
+        modal.term.value = "unmatched"
+        submit = mock.AsyncMock()
+        submit.user.id = self.interaction.user.id
+        self.subject.bot = mock.AsyncMock()
+        self.subject.cc_entries.return_value = []
+        await modal.on_submit(submit)
+        self.subject.cc_entries.assert_awaited_with(submit, "unmatched", catalog=True)
+        empty = submit.edit_original_response.await_args.kwargs["view"]
+        self.assertIn("No matching", empty.children[0].content)
+        self.subject.cc_entries.return_value = entries
+        await empty.children[-1].children[-1].callback(click)
+        reset = click.edit_original_response.await_args.kwargs["view"]
+        self.assertEqual(reset.query, "")
+        reset.select.values = ["cmd3"]
+        await reset.select.callback(click)
+        self.subject.cc_lookup.assert_awaited_once_with(click, "cmd3")
+        self.subject.run_cc.assert_awaited_once()
+        click.delete_original_response.assert_awaited_once()
 
     async def test_revoked_or_deleted_selection_stays_private(self):
         del self.subject.cc_lookup
@@ -787,12 +820,13 @@ class CustomCommandSlashTests(unittest.IsolatedAsyncioTestCase):
         self.subject.bot = types.SimpleNamespace(get_context=mock.AsyncMock())
         click = types.SimpleNamespace(
             guild_id=1, guild=object(), user=object(), channel=object(),
+            response=mock.AsyncMock(),
             followup=types.SimpleNamespace(send=mock.AsyncMock()),
             delete_original_response=mock.AsyncMock(),
         )
         for current_record in (object(), None):
             self.subject.catalog.get.return_value = current_record
-            view = cog.CommandResults(self.subject, self.interaction, "", ["pipes"], "")
+            view = cog.CommandResults(self.subject, self.interaction, "", [("pipes", "one")], "")
             await view.children[1].accessory.callback(click)
             self.assertTrue(click.followup.send.await_args.kwargs["ephemeral"])
             self.assertTrue(view.is_finished())
