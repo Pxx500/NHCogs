@@ -88,6 +88,10 @@ class CaptchaPreparation:
         self._sequence = 0
         self._closed = False
 
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
     def request(self, key: tuple, descriptors: list[dict], *, priority: int = 1) -> bool:
         if self._closed:
             return False

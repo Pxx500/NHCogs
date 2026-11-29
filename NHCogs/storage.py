@@ -80,9 +80,21 @@ def get_path_coordination(path: str | Path) -> types.SimpleNamespace:
                 in_flight=0,
                 wave_generations={},
                 wave_in_flight={},
+                settings_generations={},
+                settings_global_generation=0,
                 snapshot={},
             )
             state.entries[key] = entry
+        else:
+            for attr, default_factory in (
+                ("wave_generations", dict),
+                ("wave_in_flight", dict),
+                ("settings_generations", dict),
+                ("settings_global_generation", int),
+                ("snapshot", dict),
+            ):
+                if not hasattr(entry, attr):
+                    setattr(entry, attr, default_factory())
         return entry
 
 
@@ -109,10 +121,23 @@ async def finish_thread(callback: Callable[..., _T], *args: object) -> _T:
 
 async def close_sqlite_async(closer: Callable[[], None]) -> None:
     """Close a SQLite handle off the event loop when the executor is still active."""
+    loop = asyncio.get_running_loop()
     try:
-        await finish_thread(closer)
+        worker = loop.run_in_executor(None, closer)
     except RuntimeError:
         closer()
+        return
+    cancellation: asyncio.CancelledError | None = None
+    while True:
+        try:
+            await asyncio.shield(worker)
+            break
+        except asyncio.CancelledError as error:
+            if worker.cancelled():
+                raise
+            cancellation = error
+    if cancellation is not None:
+        raise cancellation
 
 
 def connect(

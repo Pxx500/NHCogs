@@ -368,7 +368,9 @@ class GitHubTicketsStore:
         self._caches_loaded = False
         self._cache_generation: int | None = None
         self._categories_cache: dict[int, tuple[Category, ...]] = {}
+        self._category_guild_gen: dict[int, int] = {}
         self._profiles_cache: dict[tuple[int, int], Profile] = {}
+        self._profile_entry_gen: dict[tuple[int, int], int] = {}
 
     async def initialize(self) -> None:
         async with self._lock:
@@ -393,13 +395,16 @@ class GitHubTicketsStore:
         with self._coord.state_lock:
             current_gen = self._coord.generation
         with self._cache_lock:
-            if self._caches_loaded and self._cache_generation == current_gen:
+            if self._caches_loaded and (
+                self._cache_generation == current_gen
+                or self._category_guild_gen.get(guild_id) == current_gen
+            ):
                 return self._categories_cache.get(guild_id, ())
             loaded = self._caches_loaded
         if loaded:
-            if self._sync_cache_from_snapshot():
-                with self._cache_lock:
-                    return self._categories_cache.get(guild_id, ())
+            hit, categories = self._read_guild_categories_from_snapshot(guild_id)
+            if hit:
+                return categories
             async with self._lock:
                 await finish_thread(self._refresh_stale_caches_sync)
             with self._cache_lock:
@@ -454,20 +459,24 @@ class GitHubTicketsStore:
             return await finish_thread(self._save_profile_sync, profile)
 
     async def get_profile(self, guild_id: int, user_id: int) -> Profile | None:
+        key = (guild_id, user_id)
         with self._coord.state_lock:
             current_gen = self._coord.generation
         with self._cache_lock:
-            if self._caches_loaded and self._cache_generation == current_gen:
-                return self._profiles_cache.get((guild_id, user_id))
+            if self._caches_loaded and (
+                self._cache_generation == current_gen
+                or self._profile_entry_gen.get(key) == current_gen
+            ):
+                return self._profiles_cache.get(key)
             loaded = self._caches_loaded
         if loaded:
-            if self._sync_cache_from_snapshot():
-                with self._cache_lock:
-                    return self._profiles_cache.get((guild_id, user_id))
+            hit, profile = self._read_profile_from_snapshot(guild_id, user_id)
+            if hit:
+                return profile
             async with self._lock:
                 await finish_thread(self._refresh_stale_caches_sync)
             with self._cache_lock:
-                return self._profiles_cache.get((guild_id, user_id))
+                return self._profiles_cache.get(key)
         async with self._lock:
             return await asyncio.to_thread(self._get_profile_sync, guild_id, user_id)
 
@@ -1006,33 +1015,53 @@ class GitHubTicketsStore:
                 update_local()
                 self._cache_generation = new_gen
 
-    def _sync_cache_from_snapshot(self) -> bool:
+    def _read_guild_categories_from_snapshot(
+        self, guild_id: int
+    ) -> tuple[bool, tuple[Category, ...]]:
         with self._coord.state_lock:
             current_gen = self._coord.generation
             raw_categories = self._coord.snapshot.get("categories")
-            raw_profiles = self._coord.snapshot.get("profiles")
-            if raw_categories is None or raw_profiles is None:
-                return False
-            categories_copy = dict(raw_categories)
-            profiles_copy = dict(raw_profiles)
-        unpacked_categories = {
-            guild_id: tuple(self._unpack_category(item) for item in items)
-            for guild_id, items in categories_copy.items()
-        }
-        unpacked_profiles = {
-            key: self._unpack_profile(item)
-            for key, item in profiles_copy.items()
-        }
+            if raw_categories is None:
+                return False, ()
+            packed = raw_categories.get(guild_id, ())
+        categories = tuple(self._unpack_category(item) for item in packed)
         with self._cache_lock:
             if self._caches_loaded and (
-                self._cache_generation is None or self._cache_generation < current_gen
+                self._category_guild_gen.get(guild_id, -1) < current_gen
+                and (
+                    self._cache_generation is None
+                    or self._cache_generation < current_gen
+                )
             ):
-                self._categories_cache.clear()
-                self._categories_cache.update(unpacked_categories)
-                self._profiles_cache.clear()
-                self._profiles_cache.update(unpacked_profiles)
-                self._cache_generation = current_gen
-        return True
+                self._apply_guild_categories(guild_id, categories)
+                self._category_guild_gen[guild_id] = current_gen
+        return True, categories
+
+    def _read_profile_from_snapshot(
+        self, guild_id: int, user_id: int
+    ) -> tuple[bool, Profile | None]:
+        key = (guild_id, user_id)
+        with self._coord.state_lock:
+            current_gen = self._coord.generation
+            raw_profiles = self._coord.snapshot.get("profiles")
+            if raw_profiles is None:
+                return False, None
+            packed = raw_profiles.get(key)
+        profile = None if packed is None else self._unpack_profile(packed)
+        with self._cache_lock:
+            if self._caches_loaded and (
+                self._profile_entry_gen.get(key, -1) < current_gen
+                and (
+                    self._cache_generation is None
+                    or self._cache_generation < current_gen
+                )
+            ):
+                if profile is None:
+                    self._profiles_cache.pop(key, None)
+                else:
+                    self._profiles_cache[key] = profile
+                self._profile_entry_gen[key] = current_gen
+        return True, profile
 
     def _apply_guild_categories(
         self, guild_id: int, categories: tuple[Category, ...]
@@ -1112,6 +1141,8 @@ class GitHubTicketsStore:
             )
             self._profiles_cache.clear()
             self._profiles_cache.update(profiles)
+            self._category_guild_gen.clear()
+            self._profile_entry_gen.clear()
             self._cache_generation = gen
             self._caches_loaded = True
 

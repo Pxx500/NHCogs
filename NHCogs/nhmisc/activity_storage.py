@@ -498,11 +498,15 @@ class ActivityStore:
         if self._pending.is_empty():
             return
         batch = self._pending
-        self._pending = _PendingActivityBatch()
         inflight = _InflightActivityFlush(batch=batch)
-        future = asyncio.get_running_loop().run_in_executor(
-            None, self._run_inflight_batch, inflight
-        )
+        try:
+            future = asyncio.get_running_loop().run_in_executor(
+                None, self._run_inflight_batch, inflight
+            )
+        except BaseException:
+            self._arm_flush_timer()
+            raise
+        self._pending = _PendingActivityBatch()
         inflight.future = future
         self._inflight_flush = inflight
 

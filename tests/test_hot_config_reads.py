@@ -926,3 +926,156 @@ class HotConfigReadTests(DetectionPipelineTestCase):
                 with self.assertRaises(asyncio.CancelledError):
                     await unload_task
                 self.assertTrue(cog.base_unloaded)
+
+    async def test_closed_captcha_preparation_pool_does_not_spin_fill_worker(self):
+        with TemporaryDirectory() as directory:
+            with _isolated_honeypot_modules(Path(directory)) as honeypot:
+                cog = honeypot.Honeypot(_Bot(), _operational_support())
+                await cog._joinwatch_verification.preparation.close()
+                entries = [((100, 1, "inc-1", 0), [])]
+                cog._joinwatch_verification._start_fill(entries)
+                self.assertEqual(cog._joinwatch_verification._fill_tasks, set())
+                await asyncio.wait_for(
+                    cog._joinwatch_verification._fill_preparation(entries),
+                    timeout=0.5,
+                )
+
+    async def test_cross_reload_config_write_and_all_context_invalidate_new_honeypot_cache(self):
+        with TemporaryDirectory() as directory:
+            with _isolated_honeypot_modules(Path(directory)) as honeypot:
+                values = {"enabled": True, "honeypot_channels": [400], **_filled_maps()}
+
+                class _AllCtx:
+                    async def __aenter__(self):
+                        return values
+
+                    async def __aexit__(self, exc_type, exc, tb):
+                        return False
+
+                async def set_enabled(new_value):
+                    values["enabled"] = new_value
+
+                enabled_attr = SimpleNamespace(set=set_enabled)
+                group = SimpleNamespace(
+                    all=_AllCtx,
+                    enabled=enabled_attr,
+                    get_attr=lambda name: enabled_attr if name == "enabled" else None,
+                )
+                shared_config = SimpleNamespace(guild=lambda guild: group)
+
+                old_cog = honeypot.Honeypot(_Bot(), _operational_support())
+                new_cog = honeypot.Honeypot(_Bot(), _operational_support())
+                old_cog.config = shared_config
+                new_cog.config = shared_config
+                new_cog._settings_cache_enabled = True
+                guild = SimpleNamespace(id=100)
+                loader = mock.AsyncMock(side_effect=lambda: values["enabled"])
+
+                self.assertIs(
+                    await new_cog._read_cached_hot_settings(guild, "enabled_flag", loader),
+                    True,
+                )
+                # Keyword guild= call on old instance invalidates new instance cache
+                await old_cog.config.guild(guild=guild).enabled.set(False)
+                self.assertIs(
+                    await new_cog._read_cached_hot_settings(guild, "enabled_flag", loader),
+                    False,
+                )
+                # async with group.all() invalidates cache too
+                async with old_cog.config.guild(guild).all() as raw:
+                    raw["enabled"] = True
+                self.assertIs(
+                    await new_cog._read_cached_hot_settings(guild, "enabled_flag", loader),
+                    True,
+                )
+                # group.get_attr("enabled").set(...) invalidates cache too
+                await old_cog.config.guild(guild).get_attr("enabled").set(False)
+                self.assertIs(
+                    await new_cog._read_cached_hot_settings(guild, "enabled_flag", loader),
+                    False,
+                )
+                self.assertEqual(loader.await_count, 4)
+
+    async def test_unloading_honeypot_skips_research_dump_and_image_scan(self):
+        with TemporaryDirectory() as directory:
+            with _isolated_honeypot_modules(Path(directory)) as honeypot:
+                cog = honeypot.Honeypot(_Bot(), _operational_support())
+                cog._unloading = True
+                ctx = SimpleNamespace(
+                    guild=SimpleNamespace(id=100, filesize_limit=1024),
+                    channel=SimpleNamespace(id=200),
+                    send=mock.AsyncMock(),
+                )
+                await cog._run_research_dump(ctx, [], SimpleNamespace())
+                ctx.send.assert_not_awaited()
+                self.assertEqual(cog._research_dump_jobs, {})
+
+                imagescan = importlib.import_module("NHCogs.honeypot.imagescan")
+                scans = await imagescan._scan_image_attachments(
+                    cog,
+                    SimpleNamespace(
+                        id=1,
+                        guild=SimpleNamespace(id=100),
+                        attachments=[
+                            SimpleNamespace(filename="a.png", content_type="image/png")
+                        ],
+                    ),
+                    (),
+                    10,
+                    stop_after_match=True,
+                )
+                self.assertEqual(scans, ())
+                self.assertEqual(cog._initial_image_scan_tasks, set())
+
+    async def test_first_unload_cancel_during_dump_cleanup_waits_for_cleanup_and_updates_status(self):
+        with TemporaryDirectory() as directory:
+            with _isolated_honeypot_modules(Path(directory)) as honeypot:
+                cog = honeypot.Honeypot(_Bot(), _operational_support())
+                cog.bot.user = SimpleNamespace(id=999)
+                cog._channel_is_private = mock.Mock(return_value=True)
+                status_updates: list[str] = []
+
+                async def record_status(_ctx, _msg, _prog, _started, status):
+                    status_updates.append(status)
+
+                cog._research_dump_update_status = record_status
+                cleanup_entered = threading.Event()
+                allow_cleanup = threading.Event()
+                cleanup_finished = threading.Event()
+
+                class _PausingTempDir:
+                    def __init__(self, **_kwargs):
+                        self.name = directory
+
+                    def cleanup(self):
+                        cleanup_entered.set()
+                        allow_cleanup.wait(5)
+                        cleanup_finished.set()
+
+                ctx = SimpleNamespace(
+                    guild=SimpleNamespace(id=100, filesize_limit=1024),
+                    channel=SimpleNamespace(id=200),
+                    send=mock.AsyncMock(return_value=SimpleNamespace(edit=mock.AsyncMock())),
+                )
+                fake_result = SimpleNamespace(archives=(), complete=True, failures=())
+                with (
+                    mock.patch.object(honeypot, "TemporaryDirectory", _PausingTempDir),
+                    mock.patch.object(
+                        honeypot.research_export,
+                        "dump_channels",
+                        new=mock.AsyncMock(return_value=fake_result),
+                    ),
+                ):
+                    dump_task = asyncio.create_task(
+                        cog._run_research_dump(ctx, [], SimpleNamespace())
+                    )
+                    await asyncio.to_thread(cleanup_entered.wait, 5)
+                    unload_task = asyncio.create_task(cog.cog_unload())
+                    await asyncio.sleep(0.02)
+                    self.assertFalse(unload_task.done())
+                    allow_cleanup.set()
+                    await unload_task
+                    await dump_task
+
+                self.assertTrue(cleanup_finished.is_set())
+                self.assertEqual(status_updates, ["complete"])

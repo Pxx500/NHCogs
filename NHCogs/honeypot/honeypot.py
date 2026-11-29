@@ -17,7 +17,7 @@ from redbot.core.bot import Red
 from redbot.core.data_manager import cog_data_path
 from redbot.core.i18n import Translator, cog_i18n
 
-from NHCogs.storage import close_sqlite_async
+from NHCogs.storage import close_sqlite_async, finish_thread, get_path_coordination
 
 from .. import command_overview
 from . import (
@@ -184,9 +184,30 @@ class _InvalidatingAsyncContext:
             self._invalidate(self._guild_id)
 
 
+class _InvalidatingAllProxy:
+    def __init__(
+        self,
+        raw_all: typing.Any,
+        guild_id: int,
+        invalidate: typing.Callable[[int], None],
+    ) -> None:
+        self._raw_all = raw_all
+        self._guild_id = guild_id
+        self._invalidate = invalidate
+
+    def __call__(self, *args: typing.Any, **kwargs: typing.Any) -> typing.Any:
+        result = self._raw_all(*args, **kwargs)
+        if hasattr(result, "__aenter__") and hasattr(result, "__aexit__"):
+            return _InvalidatingAsyncContext(result, self._guild_id, self._invalidate)
+        return result
+
+    def __getattr__(self, name: str) -> typing.Any:
+        return getattr(self._raw_all, name)
+
+
 class _InvalidatingGroupProxy:
     _WRITE_METHODS = frozenset({"set", "set_raw", "clear", "clear_raw"})
-    _DIRECT_READ_METHODS = frozenset({"all", "get_raw", "register_guild"})
+    _DIRECT_READ_METHODS = frozenset({"get_raw", "register_guild"})
 
     def __init__(
         self,
@@ -214,6 +235,15 @@ class _InvalidatingGroupProxy:
                     self._invalidate(self._guild_id)
 
             return _wrapped_write
+        if name == "all" and callable(attr):
+            return _InvalidatingAllProxy(attr, self._guild_id, self._invalidate)
+        if name == "get_attr" and callable(attr):
+            def _wrapped_get_attr(*args: typing.Any, **kwargs: typing.Any) -> typing.Any:
+                return _InvalidatingGroupProxy(
+                    attr(*args, **kwargs), self._guild_id, self._invalidate
+                )
+
+            return _wrapped_get_attr
         if (
             name.startswith("_")
             or name in self._DIRECT_READ_METHODS
@@ -232,18 +262,19 @@ class _InvalidatingCallableProxy:
     def __init__(
         self,
         raw_callable: typing.Any,
+        kwarg_name: str,
         guild_id_from_arg: typing.Callable[[typing.Any], int | None],
         invalidate: typing.Callable[[int | None], None],
     ) -> None:
         self._raw_callable = raw_callable
+        self._kwarg_name = kwarg_name
         self._guild_id_from_arg = guild_id_from_arg
         self._invalidate = invalidate
 
-    def __call__(
-        self, target: typing.Any, *args: typing.Any, **kwargs: typing.Any
-    ) -> typing.Any:
-        raw_group = self._raw_callable(target, *args, **kwargs)
-        guild_id = self._guild_id_from_arg(target)
+    def __call__(self, *args: typing.Any, **kwargs: typing.Any) -> typing.Any:
+        raw_group = self._raw_callable(*args, **kwargs)
+        target = args[0] if args else kwargs.get(self._kwarg_name)
+        guild_id = None if target is None else self._guild_id_from_arg(target)
         if guild_id is None:
             return raw_group
         return _InvalidatingGroupProxy(raw_group, guild_id, self._invalidate)
@@ -265,6 +296,7 @@ class _InvalidatingConfigProxy:
     def guild(self) -> typing.Any:
         return _InvalidatingCallableProxy(
             self._raw.guild,
+            "guild",
             lambda target: (
                 int(target.id) if getattr(target, "id", None) is not None else None
             ),
@@ -280,6 +312,7 @@ class _InvalidatingConfigProxy:
     def guild_from_id(self) -> typing.Any:
         return _InvalidatingCallableProxy(
             self._raw.guild_from_id,
+            "guild_id",
             int,
             self._invalidate,
         )
@@ -391,28 +424,40 @@ class Honeypot(Cog):
     def _init_settings_cache(self) -> None:
         self._unloading = False
         self._settings_cache_enabled = False
-        self._settings_cache: dict[tuple[int, int, str], tuple[float, typing.Any]] = {}
-        self._settings_cache_generation: dict[int, int] = {}
-        self._settings_cache_global_generation = 0
+        self._settings_coord = get_path_coordination(
+            cog_data_path(self) / "honeypot_settings"
+        )
+        self._settings_cache: dict[
+            tuple[int, int, str], tuple[float, tuple[int, int, int], typing.Any]
+        ] = {}
 
     def invalidate_settings_cache(self, guild_id: int | None = None) -> None:
-        if guild_id is None:
-            self._settings_cache_global_generation += 1
-            self._settings_cache.clear()
+        coord = getattr(self, "_settings_coord", None)
+        if coord is not None:
+            with coord.state_lock:
+                if guild_id is None:
+                    coord.settings_global_generation += 1
+                else:
+                    coord.settings_generations[guild_id] = (
+                        coord.settings_generations.get(guild_id, 0) + 1
+                    )
+        cache = getattr(self, "_settings_cache", None)
+        if cache is None:
             return
-        self._settings_cache_generation[guild_id] = (
-            self._settings_cache_generation.get(guild_id, 0) + 1
-        )
-        stale = [key for key in self._settings_cache if key[1] == guild_id]
+        if guild_id is None:
+            cache.clear()
+            return
+        stale = [key for key in cache if key[1] == guild_id]
         for key in stale:
-            self._settings_cache.pop(key, None)
+            cache.pop(key, None)
 
     def _settings_cache_token(self, guild_id: int) -> tuple[int, int, int]:
-        return (
-            id(self._raw_config),
-            self._settings_cache_global_generation,
-            self._settings_cache_generation.get(guild_id, 0),
-        )
+        with self._settings_coord.state_lock:
+            return (
+                id(self._raw_config),
+                self._settings_coord.settings_global_generation,
+                self._settings_coord.settings_generations.get(guild_id, 0),
+            )
 
     async def _read_cached_hot_settings(
         self,
@@ -426,8 +471,8 @@ class Honeypot(Cog):
         cache_key = (token[0], guild.id, bucket)
         now = time.monotonic()
         cached = self._settings_cache.get(cache_key)
-        if cached is not None and now < cached[0]:
-            return cached[1]
+        if cached is not None and cached[1] == token and now < cached[0]:
+            return cached[2]
         value = await loader()
         if (
             self._settings_cache_enabled
@@ -435,15 +480,17 @@ class Honeypot(Cog):
         ):
             self._settings_cache[cache_key] = (
                 time.monotonic() + HOT_SETTINGS_CACHE_TTL_SECONDS,
+                token,
                 value,
             )
         return value
 
     async def _hot_honeypot_channels(self, guild: typing.Any) -> typing.Sequence[int]:
         if self._settings_cache_enabled:
-            cached = self._settings_cache.get((id(self._raw_config), guild.id, "detection"))
-            if cached is not None and time.monotonic() < cached[0]:
-                _enabled, guild_settings = cached[1]
+            token = self._settings_cache_token(guild.id)
+            cached = self._settings_cache.get((token[0], guild.id, "detection"))
+            if cached is not None and cached[1] == token and time.monotonic() < cached[0]:
+                _enabled, guild_settings = cached[2]
                 if guild_settings is not None:
                     return guild_settings.honeypot_channels
         return await self._read_cached_hot_settings(
@@ -2003,6 +2050,8 @@ class Honeypot(Cog):
         await self._run_research_dump(ctx, channels, options)
 
     async def _run_research_dump(self, ctx, channels, options) -> None:
+        if getattr(self, "_unloading", False):
+            return
         mentions = discord.AllowedMentions.none()
         run = _ResearchDumpRun(
             asyncio.current_task(),
@@ -2032,6 +2081,9 @@ class Honeypot(Cog):
                 options=options,
             )
             for archive in result.archives:
+                if getattr(self, "_unloading", False):
+                    status = "cancelled"
+                    return
                 if not self._channel_is_private(ctx.guild, ctx.channel):
                     await ctx.send(
                         _("This channel is no longer private. The remaining dump wasn't sent"),
@@ -2056,7 +2108,9 @@ class Honeypot(Cog):
                 await asyncio.gather(heartbeat, return_exceptions=True)
             try:
                 if temporary is not None:
-                    await asyncio.to_thread(temporary.cleanup)
+                    await finish_thread(temporary.cleanup)
+            except asyncio.CancelledError:
+                pass
             finally:
                 self._research_dump_jobs.pop(ctx.guild.id, None)
             if status_message is not None:

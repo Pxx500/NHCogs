@@ -632,6 +632,36 @@ class ActivityStoreLeaderboardTests(unittest.IsolatedAsyncioTestCase):
             await close_task
             self.assertIsNone(store._db._connection)
 
+    async def test_flush_preserves_pending_batch_when_run_in_executor_fails(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "activity.sqlite3"
+            store = activity_storage.ActivityStore(path)
+            store.open(flush_interval=60.0)
+            try:
+                await store.initialize()
+                await store.record_message(
+                    guild_id=1,
+                    date_utc=date(2026, 11, 29),
+                    hour_utc=12,
+                    user_id=42,
+                    channel_id=100,
+                    thread_id=None,
+                    now_utc=datetime(2026, 11, 29, 12, 0, tzinfo=timezone.utc),
+                )
+                loop = asyncio.get_running_loop()
+                real_run_in_executor = loop.run_in_executor
+                loop.run_in_executor = lambda *_args, **_kwargs: (_ for _ in ()).throw(
+                    RuntimeError("Executor shutdown has been called")
+                )
+                try:
+                    with self.assertRaisesRegex(RuntimeError, "Executor shutdown"):
+                        await store.flush()
+                finally:
+                    loop.run_in_executor = real_run_in_executor
+                self.assertEqual(store._pending.event_count, 1)
+            finally:
+                await store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,3 +1,4 @@
+import asyncio
 import sqlite3
 import threading
 import unittest
@@ -175,6 +176,22 @@ class SharedStorageTests(unittest.TestCase):
             self.assertEqual(ids, [])
         finally:
             manager.close()
+
+    def test_close_sqlite_async_does_not_rerun_closer_on_closer_runtime_error(self):
+        storage = load_storage_module()
+        calls = 0
+
+        def failing_closer():
+            nonlocal calls
+            calls += 1
+            raise RuntimeError("closer failure")
+
+        async def run():
+            with self.assertRaisesRegex(RuntimeError, "closer failure"):
+                await storage.close_sqlite_async(failing_closer)
+
+        asyncio.run(run())
+        self.assertEqual(calls, 1)
 
 
 if __name__ == "__main__":

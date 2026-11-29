@@ -952,13 +952,36 @@ class GitHubTicketsStoreTests(unittest.IsolatedAsyncioTestCase):
                 updated_at=self.now + timedelta(minutes=1),
             )
             # Even while reloaded_store._lock is busy, modal reads serve from RAM snapshot
+            # and unpack only the requested entry instead of rebuilding all guilds.
+            await self.store.save_profile(
+                guild_id=101,
+                user_id=51,
+                github_username="bob",
+                category_ids=(),
+                automatic_pings=False,
+                updated_at=self.now + timedelta(minutes=2),
+            )
             reloaded_store._refresh_stale_caches_sync = lambda: self.fail(
                 "modal read should not query SQLite after cross-reload snapshot update"
             )
+            unpack_calls = 0
+            real_unpack = reloaded_store._unpack_profile
+
+            def counting_unpack(item):
+                nonlocal unpack_calls
+                unpack_calls += 1
+                return real_unpack(item)
+
+            reloaded_store._unpack_profile = counting_unpack
             async with reloaded_store._lock:
                 self.assertIsNone(
                     await asyncio.wait_for(reloaded_store.get_profile(100, 50), timeout=1.0)
                 )
+                self.assertEqual(unpack_calls, 0)
+                bob = await asyncio.wait_for(reloaded_store.get_profile(101, 51), timeout=1.0)
+                self.assertIsNotNone(bob)
+                self.assertEqual(bob.github_username, "bob")
+                self.assertEqual(unpack_calls, 1)
                 self.assertEqual(
                     await asyncio.wait_for(reloaded_store.list_categories(100), timeout=1.0),
                     (),
