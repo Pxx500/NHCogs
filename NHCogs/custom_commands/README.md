@@ -13,8 +13,7 @@ same field, for example `lookup copper pipe` for a command named `lookup`.
 
 Enter `list` to browse this channel's available commands privately, 20 per page.
 Commands with several visible responses show their count, for example `3 responses`.
-Other visible entries show a short response preview. For links, it shows the wiki page name, Discord attachment filename,
-or destination address. Select a name in **Run a command from this page**
+Other visible entries show a short response preview. Link previews show the URL, with the middle shortened when it exceeds the row's space. Select a name in **Run a command from this page**
 to execute it. **Search** checks names and visible response text across the whole catalog,
 showing name matches first. Name matches preview the first response, and text matches preview the first
 response containing the search term. When a link matches the search text, its preview shows the

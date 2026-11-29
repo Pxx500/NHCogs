@@ -61,15 +61,11 @@ catalog, migration_state = load_catalog_modules()
 
 
 class CustomCommandCatalogTests(unittest.IsolatedAsyncioTestCase):
-    def test_link_previews_identify_the_destination(self):
-        for url, expected in (
-            ("<https://cdn.discordapp.com/attachments/123/456/boiler%20setup.gif?ex=123>", "boiler setup.gif"),
-            ("https://wiki.gtnewhorizons.com/wiki/Applied_Energistics_2", "Applied Energistics 2"),
-            ("https://github.com/GTNewHorizons/Example/pull/12", "github.com/GTNewHorizons/Example/pull/12"),
-            ("https://example.org/", "example.org"),
-        ):
-            with self.subTest(url=url):
-                self.assertEqual(catalog.command_preview(url), expected)
+    def test_link_previews_preserve_the_address(self):
+        url = "https://cdn.discordapp.com/attachments/123/456/boiler%20setup.gif?ex=123#image"
+        for response in (url, f"<{url}>"):
+            with self.subTest(response=response):
+                self.assertEqual(catalog.command_preview(response), url)
 
     async def test_catalog_search_orders_names_before_visible_response_matches(self):
         with TemporaryDirectory() as directory:

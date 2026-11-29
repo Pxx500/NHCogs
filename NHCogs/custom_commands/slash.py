@@ -24,13 +24,24 @@ def clip_markdown(text, budget):
 def preview_line(name, preview, *, budget):
     label = discord.utils.escape_markdown(name)
     text = discord.utils.escape_markdown(preview)
-    line = f"**{label}** · {text}"
+    gap = "\u2003"
+    line = f"**{label}**{gap}{text}"
     if len(line.encode("utf-16-le")) <= budget * 2:
         return line
-    available = budget - len("**** · ")
+    available = budget - 4 - len(gap)
     label = clip_markdown(label, available - min(24, len(text.encode("utf-16-le")) // 2))
-    text = clip_markdown(text, available - len(label.encode("utf-16-le")) // 2)
-    return f"**{label}** · {text}"
+    remaining = available - len(label.encode("utf-16-le")) // 2
+    if preview.lower().startswith(("http://", "https://")) and " " not in preview:
+        encoded = preview.replace("`", "%60").encode("utf-16-le")
+        if len(encoded) > remaining * 2:
+            # Keep the destination recognizable without making a shortened URL clickable
+            head = (remaining - 3) // 2
+            tail = remaining - 3 - head
+            prefix = encoded[:2 * head].decode("utf-16-le", errors="ignore")
+            suffix = encoded[-2 * tail:].decode("utf-16-le", errors="ignore")
+            return f"**{label}**{gap}`{prefix}…{suffix}`"
+    return f"**{label}**{gap}{clip_markdown(text, remaining)}"
+
 
 
 class CatalogSearch(discord.ui.Modal):
