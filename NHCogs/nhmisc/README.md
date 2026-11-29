@@ -602,7 +602,8 @@ The result count must be between 1 and 20.
 ### Emoji Chart
 
 ```ini
-[p]emojichart [channel_or_thread] [summary|days] [amount] [all|messages|reactions]
+[p]emojichart <summary|days> [amount] [all|messages|reactions]
+[p]emojichart <channel_or_thread> [summary|days] [amount] [all|messages|reactions]
 ```
 
 Charts custom emoji belonging to this server. Unicode emoji, emoji from other servers,
@@ -610,8 +611,9 @@ and known bot reactions are ignored. Messages from bots and webhooks are ignored
 Animated server emoji are included. One message contributes at most one use per emoji,
 even if it repeats that emoji. Different emoji in the same message count separately.
 
-The command requires Manage Messages. With no arguments, it shows the server-wide
-`summary`, top 10 emoji, ranked by message uses plus reaction balance. `summary` covers
+The command requires Manage Messages. With no arguments, it shows command help.
+`[p]emojichart summary` shows the server-wide top 10 emoji ranked by message uses
+plus reaction balance. A channel or thread on its own shows its summary. `summary` covers
 all observations since tracking began. A numeric range accepts only 1 through 30 and
 includes today and the preceding UTC days. `amount` accepts 1 through 20.
 

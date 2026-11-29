@@ -6492,13 +6492,19 @@ class NHMisc(commands.Cog):
 
     @commands.command(
         name="emojichart",
-        usage="[channel_or_thread] [summary|days] [amount] [all|messages|reactions]",
+        usage=(
+            "<summary|days> [amount] [all|messages|reactions] | "
+            "<channel_or_thread> [summary|days] [amount] [all|messages|reactions]"
+        ),
     )
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
-    async def nhmisc_emojichart(self, ctx: commands.Context, *, arguments: str = "summary") -> None:
+    async def nhmisc_emojichart(self, ctx: commands.Context, *, arguments: str = "") -> None:
         """Chart server emoji usage since tracking began or over the last 1-30 days"""
         tokens = arguments.split()
+        if not tokens:
+            await ctx.send_help(ctx.command)
+            return
         target = None
         if tokens and (
             tokens[0].startswith("<#")
