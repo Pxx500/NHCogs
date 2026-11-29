@@ -269,7 +269,7 @@ Groups: `[p]honeypot research`, `[p]honeypot debug`, `[p]honeypot debug imagesca
 
 | Command | What it does |
 |---|---|
-| `[p]honeypot research dump <channel_id> [channel_ids...] [--limit N] [--after DATE/ID] [--before DATE/ID] [--order newest/oldest] [--author ID] [--has attachments/images/videos/embeds/links] [--attachments]` | Export selected history from one or more channels by ID |
+| `[p]honeypot research dump <channel_id> [channel_ids...] [--limit N] [--after DATE/ID] [--before DATE/ID] [--order newest/oldest] [--author ID] [--has attachments/images/videos/embeds/links] [--attachments]` | Export selected history from text channels or individual forum posts by ID |
 | `[p]honeypot research cancel` | Stop this server's dump and clean temporary files |
 | `[p]honeypot debug imagescan dump` | Export image-review events, sample files, and dates |
 | `[p]honeypot debug imagescan importtpzip` | Import TP images from ZIPs attached to the command |
@@ -279,7 +279,7 @@ Groups: `[p]honeypot research`, `[p]honeypot debug`, `[p]honeypot debug imagesca
 
 Run `[p]honeypot research dump` without arguments in a private moderator channel to see the full syntax and available options.
 
-To start an export, provide one or more text-channel IDs separated by spaces. Without options, every source is exported from oldest to newest, including all authors and message formats, up to the run's start time. Duplicate IDs are scanned once. Run it in a private moderator channel. The bot needs View Channel and Read Message History in every source, plus Attach Files in the destination. Only one dump can run per server.
+To start an export, provide one or more text channel or forum post IDs separated by spaces. For a forum post, use the post's own ID, including for archived posts. The export reads its opening message and replies. Without options, every source is exported from oldest to newest, including all authors and message formats, up to the run's start time. Duplicate IDs are scanned once. Run it in a private moderator channel. The bot needs View Channel and Read Message History in every source, plus Attach Files in the destination. Only one dump can run per server.
 
 | Option | Selection |
 |---|---|

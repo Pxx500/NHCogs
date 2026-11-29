@@ -68,6 +68,51 @@ class ResearchDumpCommandTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual([record["message_id"] for record in delivered], ["6", "4"])
 
+    async def test_forum_post_id_exports_starter_and_replies_even_when_archived(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
+            cog = object.__new__(honeypot.Honeypot)
+            cog.bot = SimpleNamespace(user=SimpleNamespace(id=BOT), get_channel=lambda _id: None)
+            cog._research_dump_jobs = {}
+            for archived in (False, True):
+                with self.subTest(archived=archived):
+                    ctx, source, _ = context()
+                    thread = LogChannel(50, [message(50, 1), message(51, 2)])
+                    thread.guild = ctx.guild
+                    thread.parent = honeypot.discord.ForumChannel()
+                    thread.permissions_for = source.permissions_for
+                    ctx.guild.get_thread = {}.get if archived else {50: thread}.get
+                    ctx.guild.fetch_channel = mock.AsyncMock(return_value=thread)
+                    delivered = []
+
+                    async def receive(*args, delivered=delivered, status=ctx.send.return_value, **kwargs):
+                        if "file" in kwargs:
+                            with ZipFile(kwargs["file"].fp) as archive:
+                                delivered.extend(json.loads(line)["message_id"]
+                                                 for line in archive.read("channel-50.jsonl").splitlines())
+                        return status
+
+                    ctx.send.side_effect = receive
+                    with (
+                        mock.patch.object(honeypot.discord, "TextChannel", type("TextChannel", (), {})),
+                        mock.patch.object(honeypot.discord, "Thread", LogChannel),
+                    ):
+                        await honeypot.Honeypot.research_dump.callback(cog, ctx, arguments="50")
+                    self.assertEqual(delivered, ["50", "51"])
+
+    async def test_unavailable_forum_post_rejects_the_whole_selection(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
+            cog = object.__new__(honeypot.Honeypot)
+            cog.bot = SimpleNamespace(get_channel=lambda _id: None)
+            for error in (honeypot.discord.InvalidData, honeypot.discord.Forbidden, honeypot.discord.NotFound):
+                with self.subTest(error=error):
+                    ctx, source, _ = context()
+                    ctx.guild.fetch_channel = mock.AsyncMock(side_effect=error("unavailable"))
+                    with mock.patch.object(honeypot.discord, "TextChannel", LogChannel):
+                        await honeypot.Honeypot.research_dump.callback(cog, ctx, arguments="20 50")
+                    self.assertFalse(source.history_calls)
+                    self.assertTrue(ctx.send.await_args.args[0])
+                    self.assertNotIn("file", ctx.send.await_args.kwargs)
+
     async def test_numeric_ids_export_one_or_many_channels(self):
         with (
             TemporaryDirectory() as directory,
@@ -185,6 +230,7 @@ class ResearchDumpCommandTests(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(honeypot.discord, "TextChannel", LogChannel),
         ):
             cog = object.__new__(honeypot.Honeypot)
+            cog.bot = SimpleNamespace(get_channel=lambda _id: None)
             cases = (
                 {"public": True},
                 {"source_permissions": False},

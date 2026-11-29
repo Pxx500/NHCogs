@@ -582,6 +582,7 @@ def _isolated_honeypot_modules(data_path: Path):
 
     discord.Object = _Object
     discord.ForumChannel = type("ForumChannel", (), {})
+    discord.InvalidData = type("InvalidData", (Exception,), {})
     discord.Forbidden = type("Forbidden", (Exception,), {})
     discord.HTTPException = type("HTTPException", (Exception,), {})
     discord.NotFound = type("NotFound", (discord.HTTPException,), {})
