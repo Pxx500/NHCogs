@@ -93,6 +93,18 @@ class AccessRules:
     def restricted(self) -> bool:
         return bool(self.user_ids or self.role_ids or self.channel_ids or self.private_only)
 
+    @classmethod
+    def from_row(cls, row: sqlite3.Row | None) -> AccessRules:
+        if row is None or row["user_ids"] is None:
+            return cls()
+        return cls(
+            user_ids=tuple(json.loads(row["user_ids"])),
+            role_ids=tuple(json.loads(row["role_ids"])),
+            channel_ids=tuple(json.loads(row["channel_ids"])),
+            private_only=bool(row["private_only"]),
+            hide_preview=bool(row["hide_preview"]),
+        )
+
     def allows(
         self, *, user_id: int, role_ids: set[int], channel_id: int, private: bool,
     ) -> bool:
@@ -578,15 +590,7 @@ class CustomCommandCatalog:
             """SELECT * FROM custom_command_access
                WHERE guild_id = ? AND command_name = ?""", (guild_id, name),
         ).fetchone()
-        access = (
-            AccessRules(
-                user_ids=tuple(json.loads(access_row["user_ids"])),
-                role_ids=tuple(json.loads(access_row["role_ids"])),
-                channel_ids=tuple(json.loads(access_row["channel_ids"])),
-                private_only=bool(access_row["private_only"]),
-                hide_preview=bool(access_row["hide_preview"]),
-            ) if access_row is not None else AccessRules()
-        )
+        access = AccessRules.from_row(access_row)
         created_at = _required_timestamp(row["created_at"], "creation")
         return CustomCommand(
             guild_id=row["guild_id"],
@@ -611,6 +615,31 @@ class CustomCommandCatalog:
             if not self._command_exists(connection, guild_id, name):
                 return None
             return self._read_command(connection, guild_id, name)
+
+    async def matching_names(
+        self, guild_id: int, query: str, *, user_id: int, role_ids: set[int],
+        channel_id: int, private: bool,
+    ) -> list[str]:
+        """Read names and access rules in one query without loading response bodies."""
+        def read() -> list[str]:
+            with closing(self._connect()) as connection:
+                rows = connection.execute(
+                    """SELECT c.name, a.user_ids, a.role_ids, a.channel_ids,
+                              a.private_only, a.hide_preview
+                       FROM custom_commands AS c LEFT JOIN custom_command_access AS a
+                       ON a.guild_id = c.guild_id AND a.command_name = c.name
+                       WHERE c.guild_id = ? AND c.name != 'list' AND instr(c.name, ?) > 0
+                       ORDER BY (instr(c.name, ?) = 1) DESC, c.name""",
+                    (guild_id, query, query),
+                )
+                return [
+                    row["name"] for row in rows
+                    if AccessRules.from_row(row).allows(
+                        user_id=user_id, role_ids=role_ids, channel_id=channel_id, private=private,
+                    )
+                ]
+
+        return await asyncio.to_thread(read)
 
     async def list_commands(self, guild_id: int) -> tuple[CustomCommand, ...]:
         return await asyncio.to_thread(self._list_commands_sync, guild_id)

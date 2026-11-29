@@ -29,6 +29,7 @@ from ..gateway_capabilities import available
 from ..operational_errors import OperationalErrorReporter, OperationalFailure
 from ..ranked_donut_chart import render_ranked_donut_chart
 from ..settings_store import GallerySettings, SettingsStore
+from ..slash_response import signed_slash_body
 from .command_inputs import parse_banchart_arguments
 from .history import NHModerationHistory
 from .history_export import write_archive
@@ -67,6 +68,19 @@ def has_gallery_link(content: str) -> bool:
         return bool(url.hostname and dot and extension.lower() in GALLERY_EXTENSIONS)
     except ValueError:
         return False
+
+
+def gallery_message_text(message: discord.Message, bot_user: discord.ClientUser | None) -> str:
+    content = message.content
+    if bot_user is None or message.author.id != bot_user.id:
+        return content
+    metadata = message.interaction_metadata
+    if metadata is None:
+        return content
+    if not content and len(message.components) == 1 and isinstance(message.components[0], discord.TextDisplay):
+        content = message.components[0].content
+    body = signed_slash_body(content, metadata.user.id)
+    return message.content if body is None else body
 
 
 class NHModeration(commands.Cog):
@@ -179,7 +193,7 @@ class NHModeration(commands.Cog):
         if settings is None or message.channel.id not in settings.channels:
             return
         if (message.attachments or message.is_system() or not available(self.bot, "message_content")
-                or has_gallery_link(message.content)):
+                or has_gallery_link(gallery_message_text(message, self.bot.user))):
             return
         # Discord also empties these fields when it withholds attachments
         if not (message.content or message.embeds or message.components or message.poll is not None):
@@ -263,6 +277,13 @@ class NHModeration(commands.Cog):
         phrases: tuple[str, ...],
     ) -> bool:
         texts = [message.content]
+        components = list(message.components)
+        while components:
+            component = components.pop()
+            if isinstance(component, discord.TextDisplay):
+                texts.append(component.content)
+            else:
+                components.extend(getattr(component, "children", ()))
         for embed in message.embeds:
             texts.extend((embed.title, embed.description))
             texts.extend(field.name for field in embed.fields)

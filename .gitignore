@@ -9,4 +9,6 @@ venv/
 /.worktrees/
 
 # Local documentation and working notes
-/docs/
+/docs/*
+!/docs/command-trees.md
+!/AGENTS.md

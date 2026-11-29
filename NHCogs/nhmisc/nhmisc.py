@@ -117,6 +117,7 @@ _InteractionResult = TypeVar("_InteractionResult")
 DEFAULT_VCJUMPING_VISIT_COUNT = 3
 DEFAULT_VCJUMPING_WINDOW_SECONDS = 30
 ACHIEVEMENT_INTERACTION_DB_TIMEOUT_SECONDS = 15
+MEMBER_EXPORT_TIMEOUT_SECONDS = 120
 DEFAULT_ACTIVITY_DETAIL_RETENTION_DAYS = 31
 DEFAULT_ACTIVITY_HISTORY_RETENTION_DAYS = -1
 RETENTION_CONFIRMATION = "I understand"
@@ -4131,6 +4132,60 @@ class NHMisc(commands.Cog):
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
+    @commands.command(name="userdump", ignore_extra=False)
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @commands.cooldown(1, 30, commands.BucketType.guild)
+    async def userdump(self, ctx: commands.Context) -> None:
+        """Export current server members, names and join dates as CSV"""
+        channel_check = {
+            "export_name": "Member export",
+            "feedback": "Member export requires a private channel where I can attach files",
+        }
+        self._require_private_export_channel(ctx, **channel_check)
+        try:
+            require(self.bot, "members")
+        except GatewayCapabilityUnavailable as error:
+            raise commands.UserFeedbackCheckFailure(
+                "Member export requires the Server Members intent"
+            ) from error
+
+        guild = ctx.guild
+        if not guild.unavailable and not guild.chunked:
+            try:
+                await asyncio.wait_for(guild.chunk(cache=True), timeout=MEMBER_EXPORT_TIMEOUT_SECONDS)
+            except asyncio.TimeoutError as error:
+                raise commands.UserFeedbackCheckFailure(
+                    "Fetching the member list timed out. Try again later"
+                ) from error
+        members = tuple(guild.members)
+        if guild.unavailable or not guild.chunked or len(members) != guild.member_count:
+            raise commands.UserFeedbackCheckFailure("Discord's member list is incomplete. Try again later")
+
+        rows = (
+            (
+                member.id, member.name, member.display_name, member.nick or "",
+                member.created_at.isoformat(),
+                member.joined_at.isoformat() if member.joined_at else "",
+            )
+            for member in members
+        )
+        try:
+            export = await asyncio.to_thread(
+                build_csv_export,
+                ("user_id", "handle", "display_name", "server_nickname", "account_created_at", "joined_at"),
+                rows, guild.filesize_limit, "userdump",
+            )
+        except ExportTooLarge:
+            await ctx.send("Member export is too large to upload")
+            return
+
+        self._require_private_export_channel(ctx, **channel_check)
+        await ctx.send(
+            file=discord.File(io.BytesIO(export.data), filename=export.filename),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
     @commands.command(name="roleusers")
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
@@ -6479,7 +6534,7 @@ class NHMisc(commands.Cog):
         if not counts:
             await ctx.send("No recorded server emoji usage for this selection")
             return
-        period_label = "Since tracking began" if days is None else f"Last {days} days (UTC)"
+        period_label = "All time" if days is None else f"Last {days} days (UTC)"
         location = f"#{target.name}" if target is not None else ctx.guild.name
         selected = counts[:amount]
         row_icons = await self._load_emoji_chart_icons(selected)
@@ -6493,19 +6548,17 @@ class NHMisc(commands.Cog):
             filename="emojichart.png",
             row_icons=row_icons,
         )
+        ranking = "\n".join(
+            f"**{index}.** {row.emoji.mention} Messages: {row.message_uses:,} | "
+            f"Reactions: {row.reaction_uses:,} | Total: {row.total:,}"
+            for index, row in enumerate(selected, start=1)
+        )
         embed = discord.Embed(
             title=f"Emoji usage - {location}",
             description=(f"{period_label}\nMessages count each emoji once per message. "
-                         "Reactions show additions minus removals, including super reactions."),
+                         f"Reactions show additions minus removals, including super reactions.\n\n{ranking}"),
             color=discord.Color.blue(),
         )
-        for index, row in enumerate(selected, start=1):
-            embed.add_field(
-                name=f"{index}. :{row.emoji.name}:",
-                value=(f"{row.emoji.mention}\nMessages: {row.message_uses:,} | "
-                       f"Reactions: {row.reaction_uses:,} | Total: {row.total:,}"),
-                inline=False,
-            )
         await ctx.send(embed=embed, file=file, allowed_mentions=discord.AllowedMentions.none())
 
     async def _load_emoji_chart_icons(self, rows: list[EmojiCount]) -> list[bytes | None]:
@@ -7576,7 +7629,8 @@ class NHMisc(commands.Cog):
         export_name: str,
         feedback: str,
     ) -> None:
-        if self._channel_is_public(ctx):
+        thread = ctx.channel if isinstance(ctx.channel, discord.Thread) else None
+        if not (thread and thread.is_private()) and self._channel_is_public(ctx):
             log.info(
                 "%s refused in public channel %s for guild %s",
                 export_name,
@@ -7592,7 +7646,7 @@ class NHMisc(commands.Cog):
             bot_permissions = ctx.channel.permissions_for(ctx.guild.me)
             missing_permissions = tuple(
                 name
-                for name in ("view_channel", "send_messages", "attach_files")
+                for name in ("view_channel", "send_messages_in_threads" if thread else "send_messages", "attach_files")
                 if not bool(getattr(bot_permissions, name, False))
             )
         if missing_permissions:

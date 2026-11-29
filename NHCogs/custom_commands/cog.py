@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import datetime, timedelta, timezone
+from http import HTTPStatus
 from io import BytesIO
 from typing import Literal
 
+import aiohttp
 import discord
 import rapidfuzz
 from redbot.core import Config, commands
@@ -15,6 +18,7 @@ from redbot.core.utils.chat_formatting import pagify
 from ..command_overview import send_group_overview
 from ..ranked_donut_chart import render_ranked_donut_chart
 from .catalog import (
+    MAX_NAME_LENGTH,
     CatalogError,
     CustomCommand,
     CustomCommandCatalog,
@@ -31,6 +35,7 @@ from .migration import (
 )
 from .presentation import build_response_transcript, present_exact_response
 from .runtime import CustomCommandRuntime
+from .slash import CommandResults
 from .workflows import WorkflowDraft, WorkflowManager
 
 log = logging.getLogger("red.NHCogs.CustomCommands")
@@ -428,6 +433,126 @@ class CustomCommands(commands.Cog):
 
     async def cog_unload(self) -> None:
         await self.workflows.close_all()
+
+    async def cc_available(self, interaction) -> bool:
+        if (interaction.guild is not None and isinstance(interaction.user, discord.Member)
+                and interaction.channel is not None and not isinstance(interaction.channel, discord.PartialMessageable)
+                and self.bot.get_cog(self.qualified_name) is self
+                and not await self.bot.cog_disabled_in_guild(self, interaction.guild)):
+            return True
+        if interaction.type != discord.InteractionType.autocomplete:
+            await interaction.followup.send("Custom commands are unavailable here.", ephemeral=True)
+        return False
+
+    async def cc_names(self, interaction, query):
+        return await self.catalog.matching_names(
+            interaction.guild_id, query,
+            **self.runtime.access_facts(interaction.guild, interaction.user, interaction.channel),
+        )
+
+    @discord.app_commands.command(name="cc", description="Run a custom command, search by name, or type list to browse.")
+    @discord.app_commands.guild_only()
+    @discord.app_commands.describe(name="Command name or part of it. Add any arguments after the name.")
+    async def slash_cc(self, interaction: discord.Interaction, name: str):
+        try:
+            await interaction.response.defer(ephemeral=True)
+            if not await self.cc_available(interaction):
+                return
+            words = name.strip().split(maxsplit=1)
+            query = words[0].casefold() if words else ""
+            arguments = words[1] if len(words) > 1 else ""
+            if not query or len(query) > MAX_NAME_LENGTH:
+                await interaction.edit_original_response(content="No matching custom commands.")
+                return
+            if query == "list":
+                if arguments:
+                    await interaction.edit_original_response(content="Use list on its own to browse custom commands.")
+                    return
+                query = ""
+            else:
+                command = await self.cc_lookup(interaction, query)
+                if command is not None:
+                    # Complete the private deferral before posting a public follow-up
+                    await interaction.edit_original_response(content="Running custom command…")
+                    await self.run_cc(interaction, interaction, command, arguments)
+                    await self.remove_cc_message(interaction)
+                    return
+            names = await self.cc_names(interaction, query)
+            if names:
+                await interaction.edit_original_response(
+                    view=CommandResults(self, interaction, query, names, arguments),
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+            else:
+                await interaction.edit_original_response(content="No matching custom commands.")
+        except Exception as error:
+            await self.cc_error(interaction, error)
+
+    @slash_cc.autocomplete("name")
+    async def cc_complete(self, interaction: discord.Interaction, current: str):
+        query = current.casefold().lstrip()
+        if not await self.cc_available(interaction) or any(char.isspace() for char in query):
+            return []
+        names = await self.cc_names(interaction, query)
+        choices = [discord.app_commands.Choice(name=name, value=name) for name in names[:25]]
+        if "list".startswith(query):
+            index = 1 if names and query == names[0] else 0
+            choices.insert(index, discord.app_commands.Choice(name="list · Browse commands", value="list"))
+        return choices[:25]
+
+    async def cc_lookup(self, interaction, name):
+        command = await self.catalog.get(interaction.guild_id, name)
+        if command and self.runtime.can_use(command, interaction.guild, interaction.user, interaction.channel):
+            return command
+        return None
+
+    async def run_cc(self, interaction, origin, command, arguments):
+        # Component interactions point to the bot's results message. Use the invoking member's context
+        ctx = await self.bot.get_context(origin)
+        ctx.interaction = interaction
+        ctx.message.author = interaction.user
+        ctx.invoked_with = command.name
+        ctx.view = type(ctx.view)(arguments)
+        ctx.message.content = f"/cc {command.name} {arguments}".rstrip()
+        return await self.runtime.execute(ctx, command, slash=True)
+
+    async def remove_cc_message(self, interaction):
+        for attempt in range(2):
+            try:
+                await interaction.delete_original_response()
+                return
+            except discord.NotFound:
+                return
+            except (discord.HTTPException, aiohttp.ClientConnectionError, OSError) as error:
+                if attempt == 0 and (
+                    not isinstance(error, discord.HTTPException) or error.status >= HTTPStatus.INTERNAL_SERVER_ERROR
+                ):
+                    await asyncio.sleep(1)
+                    continue
+                await self.support.report_operational_error(
+                    guild_id=interaction.guild_id, source="CustomCommands", action="remove private command message",
+                    error=error, channel_id=interaction.channel_id,
+                )
+                return
+
+    async def cc_error(self, interaction, error):
+        try:
+            if not interaction.response.is_done():
+                await interaction.response.send_message("Couldn't run this custom command.", ephemeral=True)
+            elif interaction.type == discord.InteractionType.application_command:
+                await interaction.edit_original_response(content="Couldn't run this custom command.")
+            else:
+                await interaction.followup.send("Couldn't run this custom command.", ephemeral=True)
+        except discord.HTTPException:
+            log.debug("Unable to deliver slash command error feedback", exc_info=True)
+        finally:
+            if interaction.guild_id is None:
+                log.error("Custom command interaction failed outside a guild", exc_info=error)
+            else:
+                await self.support.report_operational_error(
+                    guild_id=interaction.guild_id, source="CustomCommands", action="use slash command",
+                    error=error, channel_id=interaction.channel_id,
+                )
 
     async def red_delete_data_for_user(
         self,
