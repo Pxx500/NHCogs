@@ -270,7 +270,7 @@ class CustomCommandRuntime:
     async def execute(self, ctx, command: CustomCommand, *, slash: bool = False) -> bool:
         if not self.can_use(command, ctx.guild, ctx.author, ctx.channel):
             if slash:
-                await ctx.send("No matching custom command", ephemeral=True)
+                await self._send_private_feedback(ctx.interaction, "No matching custom command")
             return False
         channel_key = self._invocation_channel_key(command, ctx)
         if slash:
@@ -279,7 +279,9 @@ class CustomCommandRuntime:
                 return False
             now = time.monotonic()
             if self._cooldown_deadlines.get(channel_key, 0.0) > now:
-                await ctx.send("This command was just used here. Try again in a few seconds.", ephemeral=True)
+                await self._send_private_feedback(
+                    ctx.interaction, "This command was just used here. Try again in a few seconds."
+                )
                 return False
             try:
                 self._reserve_cooldowns(ctx, command, channel_key, now)
@@ -325,11 +327,12 @@ class CustomCommandRuntime:
                     raise commands.CheckFailure()
                 await fake_command.invoke(ctx)
             except commands.UserInputError as error:
-                await ctx.send(f"{error}\nUsage: /cc {ctx.invoked_with} {fake_command.signature}",
-                               ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+                await self._send_private_feedback(
+                    ctx.interaction, f"{error}\nUsage: /cc {ctx.invoked_with} {fake_command.signature}"
+                )
                 return False
             except commands.CheckFailure:
-                await ctx.send("You cannot use this command here.", ephemeral=True)
+                await self._send_private_feedback(ctx.interaction, "You cannot use this command here.")
                 return False
         else:
             await self._bot.invoke(ctx)
@@ -400,11 +403,20 @@ class CustomCommandRuntime:
             **cls.access_facts(guild, author, channel, check_private=access.private_only)
         )
 
+    @staticmethod
+    async def _send_private_feedback(interaction: discord.Interaction, content: str) -> None:
+        if not interaction.is_expired():
+            await interaction.followup.send(content, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+
     async def _send_cooldown_feedback(self, ctx: Any, retry_after: float, *, ephemeral: bool = False) -> None:
         seconds = max(1, int(retry_after + 0.999))
         unit = "second" if seconds == 1 else "seconds"
         try:
-            await ctx.send(f"Try again in {seconds} {unit}", **({"ephemeral": True} if ephemeral else {}))
+            content = f"Try again in {seconds} {unit}"
+            if ephemeral:
+                await self._send_private_feedback(ctx.interaction, content)
+            else:
+                await ctx.send(content)
         except Exception as error:
             await self._report(ctx, "send custom command cooldown", error)
 
