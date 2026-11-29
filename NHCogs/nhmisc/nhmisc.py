@@ -6493,8 +6493,8 @@ class NHMisc(commands.Cog):
             filename="emojichart.png",
             row_icons=row_icons,
         )
-        ranking = "\n\n".join(
-            f"**{index}.** {row.emoji.mention}\nMessages: {row.message_uses:,} | "
+        ranking = "\n".join(
+            f"**{index}.** {row.emoji.mention} Messages: {row.message_uses:,} | "
             f"Reactions: {row.reaction_uses:,} | Total: {row.total:,}"
             for index, row in enumerate(selected, start=1)
         )
