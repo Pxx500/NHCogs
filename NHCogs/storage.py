@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import sqlite3
+import sys
 import threading
+import types
+import weakref
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
@@ -14,11 +18,74 @@ ConnectionFactory: TypeAlias = Callable[..., sqlite3.Connection]
 Migration: TypeAlias = Callable[[sqlite3.Connection], None]
 Migrations: TypeAlias = Sequence[Migration]
 _T = TypeVar("_T")
+_COORDINATION_MODULE = "_nhcogs_storage_coordination"
+CLOSE_FLUSH_RETRY_DELAYS: tuple[float, ...] = (0.05, 0.1, 0.2, 0.4)
+
+
+def is_transient_sqlite_lock(error: BaseException) -> bool:
+    if not isinstance(error, sqlite3.OperationalError):
+        return False
+    message = str(error).lower()
+    return "locked" in message or "busy" in message
+
+
+async def wait_uninterruptible(delay: float) -> asyncio.CancelledError | None:
+    """Wait ``delay`` seconds using a plain Future so task cancellation cannot abort cleanup."""
+    loop = asyncio.get_running_loop()
+    sleep_future: asyncio.Future[None] = loop.create_future()
+
+    def _wake() -> None:
+        if not sleep_future.done():
+            sleep_future.set_result(None)
+
+    handle = loop.call_later(delay, _wake)
+    cancellation: asyncio.CancelledError | None = None
+    try:
+        while not sleep_future.done():
+            try:
+                await asyncio.shield(sleep_future)
+            except asyncio.CancelledError as error:
+                cancellation = error
+    finally:
+        handle.cancel()
+    return cancellation
+
+
+def get_path_coordination(path: str | Path) -> types.SimpleNamespace:
+    """Return process-wide coordination state for a SQLite path across module reloads.
+
+    Uses only stdlib objects stored outside the ``NHCogs.*`` module namespace so
+    extension reloads that purge ``NHCogs.*`` from ``sys.modules`` still share
+    write serialization and change generations for the same database file.
+    """
+    state = sys.modules.get(_COORDINATION_MODULE)
+    if state is None:
+        state = types.ModuleType(_COORDINATION_MODULE)
+        state.lock = threading.Lock()  # type: ignore[attr-defined]
+        state.entries = weakref.WeakValueDictionary()  # type: ignore[attr-defined]
+        state.entry_cls = type(  # type: ignore[attr-defined]
+            "PathCoordination",
+            (types.SimpleNamespace,),
+            {"__module__": _COORDINATION_MODULE},
+        )
+        sys.modules[_COORDINATION_MODULE] = state
+    key = os.path.normcase(os.path.realpath(str(path)))
+    with state.lock:
+        entry = state.entries.get(key)
+        if entry is None:
+            entry = state.entry_cls(
+                write_lock=threading.RLock(),
+                state_lock=threading.Lock(),
+                generation=0,
+                in_flight=0,
+            )
+            state.entries[key] = entry
+        return entry
 
 
 async def finish_thread(callback: Callable[..., _T], *args: object) -> _T:
     """Keep the caller's locks until a worker thread finishes, even after cancellation."""
-    worker = asyncio.create_task(asyncio.to_thread(callback, *args))
+    worker = asyncio.get_running_loop().run_in_executor(None, callback, *args)
     cancellation: asyncio.CancelledError | None = None
     while True:
         try:

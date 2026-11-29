@@ -5,13 +5,21 @@ from __future__ import annotations
 import asyncio
 import logging
 import sqlite3
+import threading
 from collections.abc import Callable, Collection
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TypeVar
 
-from NHCogs.storage import Migrations, SQLiteConnectionManager, apply_migrations
+from NHCogs.storage import (
+    CLOSE_FLUSH_RETRY_DELAYS,
+    Migrations,
+    SQLiteConnectionManager,
+    apply_migrations,
+    is_transient_sqlite_lock,
+    wait_uninterruptible,
+)
 
 log = logging.getLogger("red.Honeypot")
 _T = TypeVar("_T")
@@ -87,7 +95,19 @@ def _record_from_row(row: sqlite3.Row) -> MessageRecord:
     )
 
 
+@dataclass
+class _InflightRegistryFlush:
+    batch: dict[int, MessageRecord]
+    started: threading.Event = field(default_factory=threading.Event)
+    done: threading.Event = field(default_factory=threading.Event)
+    succeeded: bool = False
+    error: BaseException | None = None
+    future: asyncio.Future[None] | None = None
+
+
 class MessageRegistry:
+    CLOSE_FLUSH_RETRY_DELAYS = CLOSE_FLUSH_RETRY_DELAYS
+
     def __init__(self, database_path: str | Path) -> None:
         self.database_path = Path(database_path)
         self._db = SQLiteConnectionManager(self.database_path)
@@ -96,9 +116,7 @@ class MessageRegistry:
         self._flush_interval: float | None = None
         self._flush_handle: asyncio.TimerHandle | None = None
         self._flush_task: asyncio.Task[None] | None = None
-        self._inflight_flush: (
-            tuple[asyncio.Future[None], dict[int, MessageRecord]] | None
-        ) = None
+        self._inflight_flush: _InflightRegistryFlush | None = None
 
     def open(self, *, flush_interval: float | None = None) -> None:
         self._db.open()
@@ -126,6 +144,7 @@ class MessageRegistry:
                         cancellation = error
                     except Exception:
                         break
+            retry_index = 0
             while True:
                 try:
                     async with self._lock:
@@ -133,6 +152,17 @@ class MessageRegistry:
                     break
                 except asyncio.CancelledError as error:
                     cancellation = error
+                except sqlite3.OperationalError as error:
+                    if (
+                        not is_transient_sqlite_lock(error)
+                        or retry_index >= len(self.CLOSE_FLUSH_RETRY_DELAYS)
+                    ):
+                        raise
+                    delay = self.CLOSE_FLUSH_RETRY_DELAYS[retry_index]
+                    retry_index += 1
+                    sleep_cancel = await wait_uninterruptible(delay)
+                    if sleep_cancel is not None:
+                        cancellation = sleep_cancel
         finally:
             self._db.close()
         if cancellation is not None:
@@ -178,11 +208,23 @@ class MessageRegistry:
             restored.setdefault(message_id, record)
         self._pending = restored
 
-    def _on_inflight_done(self, future: asyncio.Future[None]) -> None:
-        if future.cancelled():
+    def _run_inflight_batch(self, inflight: _InflightRegistryFlush) -> None:
+        inflight.started.set()
+        try:
+            self._observe_batch_sync(tuple(inflight.batch.values()))
+            inflight.succeeded = True
+        except BaseException as error:
+            inflight.error = error
+            raise
+        finally:
+            inflight.done.set()
+
+    def _on_inflight_done(self, inflight: _InflightRegistryFlush) -> None:
+        future = inflight.future
+        if future is None or future.cancelled():
             return
         error = future.exception()
-        if self._inflight_flush is None or self._inflight_flush[0] is not future:
+        if self._inflight_flush is not inflight:
             return
         if error is None:
             self._inflight_flush = None
@@ -190,22 +232,37 @@ class MessageRegistry:
         self._arm_flush_timer()
 
     async def _settle_inflight_locked(self, *, suppress_error: bool = False) -> None:
-        if self._inflight_flush is None:
+        inflight = self._inflight_flush
+        if inflight is None or inflight.future is None:
             return
-        future, inflight_batch = self._inflight_flush
+        future = inflight.future
+        if future.cancelled():
+            if inflight.started.is_set() and not inflight.done.is_set():
+                await asyncio.get_running_loop().run_in_executor(
+                    None, inflight.done.wait
+                )
+            if self._inflight_flush is inflight:
+                self._inflight_flush = None
+                if not inflight.succeeded:
+                    self._restore_batch(inflight.batch)
+                    self._arm_flush_timer()
+                    if not suppress_error and inflight.error is not None:
+                        raise inflight.error
+            return
         try:
             await asyncio.shield(future)
         except asyncio.CancelledError:
             raise
         except Exception:
-            if self._inflight_flush is not None and self._inflight_flush[0] is future:
+            if self._inflight_flush is inflight:
                 self._inflight_flush = None
-                self._restore_batch(inflight_batch)
-                self._arm_flush_timer()
+                if not inflight.succeeded:
+                    self._restore_batch(inflight.batch)
+                    self._arm_flush_timer()
             if not suppress_error:
                 raise
             return
-        if self._inflight_flush is not None and self._inflight_flush[0] is future:
+        if self._inflight_flush is inflight:
             self._inflight_flush = None
 
     async def _flush_locked(self) -> None:
@@ -215,11 +272,17 @@ class MessageRegistry:
             return
         batch = self._pending
         self._pending = {}
-        future = asyncio.ensure_future(
-            asyncio.to_thread(self._observe_batch_sync, tuple(batch.values()))
+        inflight = _InflightRegistryFlush(batch=batch)
+        future = asyncio.get_running_loop().run_in_executor(
+            None, self._run_inflight_batch, inflight
         )
-        self._inflight_flush = (future, batch)
-        future.add_done_callback(self._on_inflight_done)
+        inflight.future = future
+        self._inflight_flush = inflight
+
+        def _done(_fut: asyncio.Future[None], item: _InflightRegistryFlush = inflight) -> None:
+            self._on_inflight_done(item)
+
+        future.add_done_callback(_done)
         await self._settle_inflight_locked()
 
     async def _run_sync(self, func: Callable[..., _T], *args: object) -> _T:

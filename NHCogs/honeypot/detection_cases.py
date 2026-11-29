@@ -3,7 +3,6 @@
 import json
 import logging
 import sqlite3
-import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -13,7 +12,12 @@ from pathlib import Path
 from types import MappingProxyType
 from uuid import uuid4
 
-from NHCogs.storage import SQLiteConnectionManager, apply_migrations, connect
+from NHCogs.storage import (
+    SQLiteConnectionManager,
+    apply_migrations,
+    connect,
+    get_path_coordination,
+)
 
 log = logging.getLogger(__name__)
 
@@ -609,9 +613,7 @@ class DetectionCaseStore:
             database_path,
             connection_factory=connection_factory,
         )
-        self._reconciliation_lock = threading.Lock()
-        self._reconciliation_version = 0
-        self._in_flight_transactions = 0
+        self._coord = get_path_coordination(database_path)
         self._idle_checked_version: int | None = None
 
     @property
@@ -631,18 +633,18 @@ class DetectionCaseStore:
         self._db.close()
 
     def should_run_reconciliation(self) -> bool:
-        with self._reconciliation_lock:
+        with self._coord.state_lock:
             return (
-                self._in_flight_transactions > 0
-                or self._idle_checked_version != self._reconciliation_version
+                self._coord.in_flight > 0
+                or self._idle_checked_version != self._coord.generation
             )
 
     def refresh_reconciliation_idle(self) -> bool:
-        with self._reconciliation_lock:
-            if self._in_flight_transactions > 0:
+        with self._coord.state_lock:
+            if self._coord.in_flight > 0:
                 self._idle_checked_version = None
                 return False
-            version = self._reconciliation_version
+            version = self._coord.generation
         with self._connection() as connection:
             busy = connection.execute(
                 """SELECT
@@ -658,11 +660,11 @@ class DetectionCaseStore:
                         WHERE status IN ('pending', 'resolving')
                     )"""
             ).fetchone()[0]
-        with self._reconciliation_lock:
+        with self._coord.state_lock:
             if (
                 not busy
-                and self._in_flight_transactions == 0
-                and self._reconciliation_version == version
+                and self._coord.in_flight == 0
+                and self._coord.generation == version
             ):
                 self._idle_checked_version = version
                 return True
@@ -682,16 +684,16 @@ class DetectionCaseStore:
 
     @contextmanager
     def _transaction(self) -> Iterator[sqlite3.Connection]:
-        with self._reconciliation_lock:
-            self._in_flight_transactions += 1
+        with self._coord.state_lock:
+            self._coord.in_flight += 1
             self._idle_checked_version = None
         try:
             with self._db.transaction() as connection:
                 yield connection
         finally:
-            with self._reconciliation_lock:
-                self._in_flight_transactions -= 1
-                self._reconciliation_version += 1
+            with self._coord.state_lock:
+                self._coord.in_flight -= 1
+                self._coord.generation += 1
                 self._idle_checked_version = None
 
     def initialize(self) -> None:

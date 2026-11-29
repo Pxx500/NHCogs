@@ -507,6 +507,93 @@ class ActivityStoreLeaderboardTests(unittest.IsolatedAsyncioTestCase):
                 conn.close()
             self.assertEqual(started_at, message_time.isoformat())
 
+    async def test_asyncio_run_shutdown_with_inflight_close_does_not_hang_or_double_count(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "activity.sqlite3"
+            day = date(2026, 11, 29)
+            entered = threading.Event()
+            proceed = threading.Event()
+
+            async def runner():
+                store = activity_storage.ActivityStore(path)
+                store.open(flush_interval=60.0)
+                await store.initialize()
+                await store.record_message(
+                    guild_id=1,
+                    date_utc=day,
+                    hour_utc=12,
+                    user_id=42,
+                    channel_id=100,
+                    thread_id=None,
+                    now_utc=datetime(2026, 11, 29, 12, 0, tzinfo=timezone.utc),
+                )
+                real_apply = store._apply_batch_sync
+
+                def slow_apply(batch):
+                    entered.set()
+                    proceed.wait(5)
+                    return real_apply(batch)
+
+                store._apply_batch_sync = slow_apply
+                asyncio.create_task(store.close())
+                await asyncio.to_thread(entered.wait, 5)
+                # Return immediately so asyncio.run() cancels all remaining tasks
+
+            def run_loop():
+                asyncio.run(runner())
+
+            thread = threading.Thread(target=run_loop)
+            thread.start()
+            self.assertTrue(await asyncio.to_thread(entered.wait, 5))
+            await asyncio.sleep(0.05)
+            proceed.set()
+            await asyncio.to_thread(thread.join, 5)
+            self.assertFalse(thread.is_alive())
+
+            reopened = activity_storage.ActivityStore(path)
+            rows = await reopened.get_guild_user_counts(
+                guild_id=1, end_date_utc=day, days=1, limit=10,
+            )
+            self.assertEqual([(row.user_id, row.message_count) for row in rows], [(42, 1)])
+
+    async def test_close_retries_transient_database_locked_and_persists_batch(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "activity.sqlite3"
+            store = activity_storage.ActivityStore(path)
+            store.CLOSE_FLUSH_RETRY_DELAYS = (0.01, 0.01)
+            store.open(flush_interval=60.0)
+            await store.initialize()
+            day = date(2026, 11, 29)
+            await store.record_message(
+                guild_id=1,
+                date_utc=day,
+                hour_utc=12,
+                user_id=42,
+                channel_id=100,
+                thread_id=None,
+                now_utc=datetime(2026, 11, 29, 12, 0, tzinfo=timezone.utc),
+            )
+            real_apply = store._apply_batch_sync
+            attempts = {"count": 0}
+
+            def fail_once_locked(batch):
+                attempts["count"] += 1
+                if attempts["count"] == 1:
+                    raise sqlite3.OperationalError("database is locked")
+                return real_apply(batch)
+
+            store._apply_batch_sync = fail_once_locked
+            await store.close()
+
+            self.assertEqual(attempts["count"], 2)
+            self.assertEqual(store._pending.event_count, 0)
+            self.assertIsNone(store._db._connection)
+            reopened = activity_storage.ActivityStore(path)
+            rows = await reopened.get_guild_user_counts(
+                guild_id=1, end_date_utc=day, days=1, limit=10,
+            )
+            self.assertEqual([(row.user_id, row.message_count) for row in rows], [(42, 1)])
+
 
 if __name__ == "__main__":
     unittest.main()

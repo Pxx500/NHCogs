@@ -44,7 +44,10 @@ class JoinwatchWaves:
         self.cog = cog
         self._locks: dict[int, asyncio.Lock] = {}
         self._tick_locks: dict[int, asyncio.Lock] = {}
-        self._idle_guilds: set[int] = set()
+        self._idle_guilds: dict[int, int] = {}
+
+    def _case_coord(self):
+        return getattr(self.cog._case_store, "_coord", None)
 
     def _lock(self, guild):
         return self._locks.setdefault(guild.id, asyncio.Lock())
@@ -65,12 +68,12 @@ class JoinwatchWaves:
     async def _save(self, guild, record):
         is_running = record.get("status") == "running"
         if is_running:
-            self._idle_guilds.discard(guild.id)
+            self._idle_guilds.pop(guild.id, None)
         try:
             await finish_thread(self.cog._case_store.save_joinwatch_wave, guild.id, record)
         finally:
             if is_running:
-                self._idle_guilds.discard(guild.id)
+                self._idle_guilds.pop(guild.id, None)
 
     async def status(self, guild, wave_id):
         record = (await self._records(guild)).get(wave_id)
@@ -222,7 +225,9 @@ class JoinwatchWaves:
             await self._save(guild, record)
 
     async def restore(self, guild):
+        coord = self._case_coord()
         async with self._lock(guild):
+            before_gen = self._snapshot_idle_generation(coord)
             records = await self._records(guild)
             for record in records.values():
                 if record["status"] in {"running", "rolling_back"}:
@@ -234,7 +239,10 @@ class JoinwatchWaves:
                         entry["status"] = "uncertain"
                         record["error"] = "Interrupted effect needs moderator reconciliation"
                 await self._save(guild, record)
-            self._idle_guilds.add(guild.id)
+            if not records:
+                self._mark_guild_idle(guild.id, coord, before_gen)
+            else:
+                self._idle_guilds.pop(guild.id, None)
             return list(records.values())
 
     async def _advance(self, guild, wave_id, uid, *, activate=True, now=None):
@@ -347,8 +355,35 @@ class JoinwatchWaves:
             await self._save(guild, record)
             return True
 
+    def _is_guild_idle(self, guild_id: int, coord) -> bool:
+        idle_gen = self._idle_guilds.get(guild_id)
+        if idle_gen is None:
+            return False
+        if coord is None:
+            return True
+        with coord.state_lock:
+            return coord.in_flight == 0 and coord.generation == idle_gen
+
+    @staticmethod
+    def _snapshot_idle_generation(coord) -> int | None:
+        if coord is None:
+            return -1
+        with coord.state_lock:
+            return coord.generation if coord.in_flight == 0 else None
+
+    def _mark_guild_idle(self, guild_id: int, coord, before_gen: int | None) -> None:
+        if before_gen is None:
+            return
+        if coord is None:
+            self._idle_guilds[guild_id] = -1
+            return
+        with coord.state_lock:
+            if coord.in_flight == 0 and coord.generation == before_gen:
+                self._idle_guilds[guild_id] = before_gen
+
     async def tick(self, guild, *, now=None):
-        if guild.id in self._idle_guilds:
+        coord = self._case_coord()
+        if self._is_guild_idle(guild.id, coord):
             return None
         tick_lock = self._tick_locks.setdefault(guild.id, asyncio.Lock())
         if tick_lock.locked():
@@ -356,10 +391,12 @@ class JoinwatchWaves:
         async with tick_lock:
             observed = now or datetime.now(timezone.utc)
             async with self._lock(guild):
+                before_gen = self._snapshot_idle_generation(coord)
                 record = next((wave for wave in (await self._records(guild)).values() if wave["status"] == "running"), None)
                 if record is None:
-                    self._idle_guilds.add(guild.id)
+                    self._mark_guild_idle(guild.id, coord, before_gen)
                     return None
+                self._idle_guilds.pop(guild.id, None)
                 cooling_down = bool(record.get("last_batch_at")) and (observed - utc_timestamp(record["last_batch_at"])).total_seconds() < WAVE_INTERVAL_SECONDS
                 if record["configuration"] != await self._configuration(guild):
                     record.update(status="paused", error="Verification settings changed")
@@ -468,8 +505,8 @@ class JoinwatchWaves:
 
     async def delete_guild(self, guild):
         async with self._lock(guild):
-            await asyncio.to_thread(self.cog._case_store.clear_joinwatch_auxiliary, guild.id)
-            self._idle_guilds.add(guild.id)
+            await finish_thread(self.cog._case_store.clear_joinwatch_auxiliary, guild.id)
+            self._idle_guilds.pop(guild.id, None)
 
     async def prune(self, guild, *, now=None):
         observed = now or datetime.now(timezone.utc)

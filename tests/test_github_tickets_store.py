@@ -917,3 +917,42 @@ class GitHubTicketsStoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(direct)
         self.assertEqual(cached.category_ids, (cat_b.category_id, cat_a.category_id))
         self.assertEqual(cached.category_ids, direct.category_ids)
+
+    async def test_reimported_store_sees_clear_profile_from_pre_reload_instance(self):
+        await self.store.initialize()
+        await self.store.save_profile(
+            guild_id=100,
+            user_id=50,
+            github_username="alice",
+            category_ids=(),
+            automatic_pings=False,
+            updated_at=self.now,
+        )
+
+        # Simulate Red cog reload purging NHCogs.* modules from sys.modules
+        saved_modules = {
+            name: sys.modules.pop(name)
+            for name in list(sys.modules)
+            if name in {"NHCogs.storage", "NHCogs.githubtickets.store", "NHCogs.githubtickets.models"}
+        }
+        try:
+            reloaded_store_module = importlib.import_module("NHCogs.githubtickets.store")
+            self.assertIsNot(reloaded_store_module, store_module)
+            reloaded_store = reloaded_store_module.GitHubTicketsStore(self.path)
+            await reloaded_store.initialize()
+            self.assertIsNotNone(await reloaded_store.get_profile(100, 50))
+
+            # Pre-reload view clears profile via the old store instance
+            await self.store.save_profile(
+                guild_id=100,
+                user_id=50,
+                github_username=None,
+                category_ids=(),
+                automatic_pings=False,
+                updated_at=self.now + timedelta(minutes=1),
+            )
+            self.assertIsNone(await reloaded_store.get_profile(100, 50))
+        finally:
+            for name in ("NHCogs.storage", "NHCogs.githubtickets.store", "NHCogs.githubtickets.models"):
+                sys.modules.pop(name, None)
+            sys.modules.update(saved_modules)

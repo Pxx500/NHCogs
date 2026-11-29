@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import sqlite3
+import threading
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -10,7 +11,12 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import TypeVar
 
-from NHCogs.storage import SQLiteConnectionManager
+from NHCogs.storage import (
+    CLOSE_FLUSH_RETRY_DELAYS,
+    SQLiteConnectionManager,
+    is_transient_sqlite_lock,
+    wait_uninterruptible,
+)
 
 log = logging.getLogger("red.NHMisc")
 _T = TypeVar("_T")
@@ -313,7 +319,19 @@ class _PendingActivityBatch:
         self.event_count += older.event_count
 
 
+@dataclass
+class _InflightActivityFlush:
+    batch: _PendingActivityBatch
+    started: threading.Event = field(default_factory=threading.Event)
+    done: threading.Event = field(default_factory=threading.Event)
+    succeeded: bool = False
+    error: BaseException | None = None
+    future: asyncio.Future[None] | None = None
+
+
 class ActivityStore:
+    CLOSE_FLUSH_RETRY_DELAYS = CLOSE_FLUSH_RETRY_DELAYS
+
     def __init__(self, path: Path) -> None:
         self._path = path
         self._db = SQLiteConnectionManager(path)
@@ -322,7 +340,7 @@ class ActivityStore:
         self._flush_interval: float | None = None
         self._flush_handle: asyncio.TimerHandle | None = None
         self._flush_task: asyncio.Task[None] | None = None
-        self._inflight_flush: tuple[asyncio.Future[None], _PendingActivityBatch] | None = None
+        self._inflight_flush: _InflightActivityFlush | None = None
 
     def open(self, *, flush_interval: float | None = None) -> None:
         self._db.open()
@@ -350,6 +368,7 @@ class ActivityStore:
                         cancellation = error
                     except Exception:
                         break
+            retry_index = 0
             while True:
                 try:
                     async with self._lock:
@@ -357,6 +376,17 @@ class ActivityStore:
                     break
                 except asyncio.CancelledError as error:
                     cancellation = error
+                except sqlite3.OperationalError as error:
+                    if (
+                        not is_transient_sqlite_lock(error)
+                        or retry_index >= len(self.CLOSE_FLUSH_RETRY_DELAYS)
+                    ):
+                        raise
+                    delay = self.CLOSE_FLUSH_RETRY_DELAYS[retry_index]
+                    retry_index += 1
+                    sleep_cancel = await wait_uninterruptible(delay)
+                    if sleep_cancel is not None:
+                        cancellation = sleep_cancel
         finally:
             self._db.close()
         if cancellation is not None:
@@ -395,11 +425,23 @@ class ActivityStore:
             if not self._pending.is_empty() or self._inflight_flush is not None:
                 self._arm_flush_timer()
 
-    def _on_inflight_done(self, future: asyncio.Future[None]) -> None:
-        if future.cancelled():
+    def _run_inflight_batch(self, inflight: _InflightActivityFlush) -> None:
+        inflight.started.set()
+        try:
+            self._apply_batch_sync(inflight.batch)
+            inflight.succeeded = True
+        except BaseException as error:
+            inflight.error = error
+            raise
+        finally:
+            inflight.done.set()
+
+    def _on_inflight_done(self, inflight: _InflightActivityFlush) -> None:
+        future = inflight.future
+        if future is None or future.cancelled():
             return
         error = future.exception()
-        if self._inflight_flush is None or self._inflight_flush[0] is not future:
+        if self._inflight_flush is not inflight:
             return
         if error is None:
             self._inflight_flush = None
@@ -407,22 +449,37 @@ class ActivityStore:
         self._arm_flush_timer()
 
     async def _settle_inflight_locked(self, *, suppress_error: bool = False) -> None:
-        if self._inflight_flush is None:
+        inflight = self._inflight_flush
+        if inflight is None or inflight.future is None:
             return
-        future, inflight_batch = self._inflight_flush
+        future = inflight.future
+        if future.cancelled():
+            if inflight.started.is_set() and not inflight.done.is_set():
+                await asyncio.get_running_loop().run_in_executor(
+                    None, inflight.done.wait
+                )
+            if self._inflight_flush is inflight:
+                self._inflight_flush = None
+                if not inflight.succeeded:
+                    self._pending.merge_front(inflight.batch)
+                    self._arm_flush_timer()
+                    if not suppress_error and inflight.error is not None:
+                        raise inflight.error
+            return
         try:
             await asyncio.shield(future)
         except asyncio.CancelledError:
             raise
         except Exception:
-            if self._inflight_flush is not None and self._inflight_flush[0] is future:
+            if self._inflight_flush is inflight:
                 self._inflight_flush = None
-                self._pending.merge_front(inflight_batch)
-                self._arm_flush_timer()
+                if not inflight.succeeded:
+                    self._pending.merge_front(inflight.batch)
+                    self._arm_flush_timer()
             if not suppress_error:
                 raise
             return
-        if self._inflight_flush is not None and self._inflight_flush[0] is future:
+        if self._inflight_flush is inflight:
             self._inflight_flush = None
 
     async def _flush_locked(self) -> None:
@@ -432,9 +489,17 @@ class ActivityStore:
             return
         batch = self._pending
         self._pending = _PendingActivityBatch()
-        future = asyncio.ensure_future(asyncio.to_thread(self._apply_batch_sync, batch))
-        self._inflight_flush = (future, batch)
-        future.add_done_callback(self._on_inflight_done)
+        inflight = _InflightActivityFlush(batch=batch)
+        future = asyncio.get_running_loop().run_in_executor(
+            None, self._run_inflight_batch, inflight
+        )
+        inflight.future = future
+        self._inflight_flush = inflight
+
+        def _done(_fut: asyncio.Future[None], item: _InflightActivityFlush = inflight) -> None:
+            self._on_inflight_done(item)
+
+        future.add_done_callback(_done)
         await self._settle_inflight_locked()
 
     async def _run_sync(self, func: Callable[..., _T], *args: object) -> _T:

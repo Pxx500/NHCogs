@@ -712,7 +712,7 @@ class HotConfigReadTests(DetectionPipelineTestCase):
                 self.assertIsNone(cog._case_store._db._connection)
                 self.assertTrue(cog.base_unloaded)
 
-    async def test_failed_super_before_invoke_does_not_disable_settings_cache(self):
+    async def test_failed_or_aborted_before_invoke_does_not_disable_settings_cache(self):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
                 cog = honeypot.Honeypot(_Bot(), _operational_support())
@@ -720,23 +720,10 @@ class HotConfigReadTests(DetectionPipelineTestCase):
                 guild = SimpleNamespace(id=100)
                 ctx = SimpleNamespace(guild=guild, command=None, command_failed=False)
 
-                base_cls = honeypot.Honeypot.__mro__[1]
-                original_before = getattr(base_cls, "cog_before_invoke", None)
+                # Simulate cog_before_invoke succeeding while Red's global before_invoke fails
+                # (so cog_after_invoke is never called).
+                await cog.cog_before_invoke(ctx)
 
-                async def failing_before(_self, _ctx):
-                    raise RuntimeError("typing failed")
-
-                base_cls.cog_before_invoke = failing_before
-                try:
-                    with self.assertRaisesRegex(RuntimeError, "typing failed"):
-                        await cog.cog_before_invoke(ctx)
-                finally:
-                    if original_before is None:
-                        delattr(base_cls, "cog_before_invoke")
-                    else:
-                        base_cls.cog_before_invoke = original_before
-
-                self.assertEqual(cog._settings_commands_in_flight, {})
                 loader = mock.AsyncMock(return_value=True)
                 self.assertIs(
                     await cog._read_cached_hot_settings(guild, "enabled_flag", loader),
@@ -747,3 +734,80 @@ class HotConfigReadTests(DetectionPipelineTestCase):
                     True,
                 )
                 loader.assert_awaited_once()
+
+    async def test_reloaded_honeypot_wakes_when_old_instance_writes_late(self):
+        with TemporaryDirectory() as directory:
+            with _isolated_honeypot_modules(Path(directory)) as honeypot:
+                old_cog = honeypot.Honeypot(_Bot(), _operational_support())
+                await old_cog._intent_backlog.initialize()
+                await asyncio.to_thread(old_cog._case_store.initialize)
+
+                new_cog = honeypot.Honeypot(_Bot(), _operational_support())
+                await new_cog._intent_backlog.initialize()
+                await asyncio.to_thread(new_cog._case_store.initialize)
+
+                guild = SimpleNamespace(id=100)
+                self.assertEqual(await new_cog._intent_backlog.due(now=10), ())
+                self.assertIsNone(await new_cog._joinwatch_waves.tick(guild))
+                self.assertTrue(new_cog._case_store.refresh_reconciliation_idle())
+                self.assertFalse(new_cog._case_store.should_run_reconciliation())
+
+                # Late writes through the old cog instance still wake the reloaded instance
+                await old_cog._intent_backlog.enqueue(100, 200, 305, now=10)
+                await old_cog._joinwatch_waves._save(
+                    guild,
+                    {"id": "w-reload", "status": "running", "configuration": {}, "entries": {}},
+                )
+
+                items = await new_cog._intent_backlog.due(now=10)
+                self.assertEqual([item.message_id for item in items], [305])
+                self.assertTrue(new_cog._case_store.should_run_reconciliation())
+                with mock.patch.object(
+                    new_cog._joinwatch_waves,
+                    "_records",
+                    wraps=new_cog._joinwatch_waves._records,
+                ) as records_spy:
+                    new_cog._joinwatch_waves._configuration = mock.AsyncMock(return_value={})
+                    new_cog._joinwatch_verification.check_configuration = mock.AsyncMock()
+                    await new_cog._joinwatch_waves.tick(guild)
+                    records_spy.assert_awaited()
+
+    async def test_cancelled_honeypot_unload_stops_post_ban_sweep_tasks(self):
+        with TemporaryDirectory() as directory:
+            with _isolated_honeypot_modules(Path(directory)) as honeypot:
+                cog = honeypot.Honeypot(_Bot(), _operational_support())
+                dump_cancelled = asyncio.Event()
+                sweep_cancelled = asyncio.Event()
+
+                async def slow_dump():
+                    try:
+                        await asyncio.sleep(60)
+                    except asyncio.CancelledError:
+                        dump_cancelled.set()
+                        await asyncio.sleep(0.02)
+                        raise
+
+                async def slow_sweep():
+                    try:
+                        await asyncio.sleep(60)
+                    except asyncio.CancelledError:
+                        sweep_cancelled.set()
+                        raise
+
+                dump_task = asyncio.create_task(slow_dump())
+                sweep_task = asyncio.create_task(slow_sweep())
+                cog._research_dump_jobs[100] = SimpleNamespace(
+                    task=dump_task, cancel=dump_task.cancel
+                )
+                cog._post_ban_sweep_tasks.add(sweep_task)
+
+                unload_task = asyncio.create_task(cog.cog_unload())
+                await dump_cancelled.wait()
+                unload_task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await unload_task
+
+                self.assertTrue(sweep_cancelled.is_set())
+                self.assertTrue(sweep_task.done())
+                self.assertTrue(dump_task.done())
+                self.assertTrue(cog.base_unloaded)

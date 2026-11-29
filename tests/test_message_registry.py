@@ -2,6 +2,7 @@ import asyncio
 import importlib
 import sqlite3
 import sys
+import threading
 import types
 import unittest
 from contextlib import closing
@@ -337,6 +338,65 @@ class MessageRegistryTests(unittest.IsolatedAsyncioTestCase):
         reopened = self.registry()
         persisted = await reopened.recent_by_author(10, 30)
         self.assertEqual([item.message_id for item in persisted], [501])
+
+    async def test_asyncio_run_shutdown_with_inflight_close_does_not_hang(self):
+        entered = threading.Event()
+        proceed = threading.Event()
+        record = self.record(601, minute=1)
+
+        async def runner():
+            registry = self.registry()
+            registry.open(flush_interval=60.0)
+            await registry.initialize()
+            await registry.observe(record)
+            real_apply = registry._observe_batch_sync
+
+            def slow_apply(records):
+                entered.set()
+                proceed.wait(5)
+                return real_apply(records)
+
+            registry._observe_batch_sync = slow_apply
+            asyncio.create_task(registry.close())
+            await asyncio.to_thread(entered.wait, 5)
+
+        thread = threading.Thread(target=lambda: asyncio.run(runner()))
+        thread.start()
+        self.assertTrue(await asyncio.to_thread(entered.wait, 5))
+        await asyncio.sleep(0.05)
+        proceed.set()
+        await asyncio.to_thread(thread.join, 5)
+        self.assertFalse(thread.is_alive())
+
+        reopened = self.registry()
+        persisted = await reopened.recent_by_author(10, 30)
+        self.assertEqual([item.message_id for item in persisted], [601])
+
+    async def test_close_retries_transient_database_locked_and_persists_batch(self):
+        registry = self.registry()
+        registry.CLOSE_FLUSH_RETRY_DELAYS = (0.01, 0.01)
+        registry.open(flush_interval=60.0)
+        await registry.initialize()
+        await registry.observe(self.record(602, minute=2))
+
+        real_apply = registry._observe_batch_sync
+        attempts = {"count": 0}
+
+        def fail_once_locked(records):
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                raise sqlite3.OperationalError("database is locked")
+            return real_apply(records)
+
+        registry._observe_batch_sync = fail_once_locked
+        await registry.close()
+
+        self.assertEqual(attempts["count"], 2)
+        self.assertEqual(len(registry._pending), 0)
+        self.assertIsNone(registry._db._connection)
+        reopened = self.registry()
+        persisted = await reopened.recent_by_author(10, 30)
+        self.assertEqual([item.message_id for item in persisted], [602])
 
 
 if __name__ == "__main__":

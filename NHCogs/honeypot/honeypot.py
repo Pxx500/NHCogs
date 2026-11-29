@@ -246,7 +246,6 @@ class Honeypot(Cog):
         self._settings_cache: dict[tuple[int, int, str], tuple[float, typing.Any]] = {}
         self._settings_cache_generation: dict[int, int] = {}
         self._settings_cache_global_generation = 0
-        self._settings_commands_in_flight: dict[int, int] = {}
 
     def invalidate_settings_cache(self, guild_id: int | None = None) -> None:
         if guild_id is None:
@@ -273,10 +272,7 @@ class Honeypot(Cog):
         bucket: str,
         loader: typing.Callable[[], typing.Awaitable[typing.Any]],
     ) -> typing.Any:
-        if (
-            not self._settings_cache_enabled
-            or self._settings_commands_in_flight.get(guild.id, 0) > 0
-        ):
+        if not self._settings_cache_enabled:
             return await loader()
         token = self._settings_cache_token(guild.id)
         cache_key = (token[0], guild.id, bucket)
@@ -287,7 +283,6 @@ class Honeypot(Cog):
         value = await loader()
         if (
             self._settings_cache_enabled
-            and self._settings_commands_in_flight.get(guild.id, 0) == 0
             and self._settings_cache_token(guild.id) == token
         ):
             self._settings_cache[cache_key] = (
@@ -297,10 +292,7 @@ class Honeypot(Cog):
         return value
 
     async def _hot_honeypot_channels(self, guild: typing.Any) -> typing.Sequence[int]:
-        if (
-            self._settings_cache_enabled
-            and self._settings_commands_in_flight.get(guild.id, 0) == 0
-        ):
+        if self._settings_cache_enabled:
             cached = self._settings_cache.get((id(self.config), guild.id, "detection"))
             if cached is not None and time.monotonic() < cached[0]:
                 _enabled, guild_settings = cached[1]
@@ -432,25 +424,11 @@ class Honeypot(Cog):
         if callable(before):
             await before(ctx)
         if getattr(ctx, "guild", None) is not None:
-            guild_id = ctx.guild.id
-            self._settings_commands_in_flight[guild_id] = (
-                self._settings_commands_in_flight.get(guild_id, 0) + 1
-            )
-            ctx._honeypot_settings_in_flight_guild_id = guild_id
-            self.invalidate_settings_cache(guild_id)
+            self.invalidate_settings_cache(ctx.guild.id)
 
     async def cog_after_invoke(self, ctx: commands.Context) -> commands.Context | None:
         """Finish command cleanup without AAA3A_utils' redundant success reaction."""
-        in_flight_guild_id = getattr(ctx, "_honeypot_settings_in_flight_guild_id", None)
-        if in_flight_guild_id is not None:
-            ctx._honeypot_settings_in_flight_guild_id = None
-            remaining = self._settings_commands_in_flight.get(in_flight_guild_id, 0) - 1
-            if remaining > 0:
-                self._settings_commands_in_flight[in_flight_guild_id] = remaining
-            else:
-                self._settings_commands_in_flight.pop(in_flight_guild_id, None)
-            self.invalidate_settings_cache(in_flight_guild_id)
-        elif getattr(ctx, "guild", None) is not None:
+        if getattr(ctx, "guild", None) is not None:
             self.invalidate_settings_cache(ctx.guild.id)
         if isinstance(ctx.command, commands.Group) and (
             ctx.invoked_subcommand is not None or not ctx.command.invoke_without_command
@@ -1110,7 +1088,6 @@ class Honeypot(Cog):
     async def cog_load(self) -> None:
         await super().cog_load()
         self.invalidate_settings_cache()
-        self._settings_commands_in_flight.clear()
         self._settings_cache_enabled = True
         try:
             await self._prune_unknown_guild_config()
@@ -1127,7 +1104,6 @@ class Honeypot(Cog):
         except BaseException:
             self._settings_cache_enabled = False
             self.invalidate_settings_cache()
-            self._settings_commands_in_flight.clear()
             try:
                 await self._close_stores()
             except BaseException as close_error:
@@ -1223,10 +1199,31 @@ class Honeypot(Cog):
             await asyncio.gather(*pending, return_exceptions=True)
         tasks_set.clear()
 
-    async def _stop_background_work(self) -> None:
-        await self._cancel_owned_task(self._intent_backlog_task)
-        self._intent_backlog_task = None
-        await self._stop_research_dumps()
+    def _cancel_all_background_work(self) -> list[asyncio.Task[typing.Any]]:
+        tasks_to_await: list[asyncio.Task[typing.Any]] = []
+        seen: set[int] = set()
+
+        def register(task: asyncio.Task[typing.Any] | None) -> None:
+            if task is None or id(task) in seen:
+                return
+            seen.add(id(task))
+            if not task.done():
+                task.cancel()
+            tasks_to_await.append(task)
+
+        for attr in (
+            "_intent_backlog_task",
+            "_joinwatch_restore_task",
+            "_case_restore_task",
+            "_daily_stats_task",
+        ):
+            register(getattr(self, attr))
+            setattr(self, attr, None)
+
+        for run in tuple(self._research_dump_jobs.values()):
+            run.cancel()
+            register(run.task)
+
         loops = (
             self.joinwatch_auto_role_loop,
             self.joinwatch_wave_loop,
@@ -1234,47 +1231,89 @@ class Honeypot(Cog):
             self.detection_case_loop,
             self.detection_reconciliation_loop,
         )
-        loop_tasks = tuple(
-            task for loop in loops if (task := loop.get_task()) is not None
-        )
         for loop in loops:
+            loop_task = loop.get_task()
             loop.cancel()
-        await self._cancel_owned_task(self._joinwatch_restore_task)
-        self._joinwatch_restore_task = None
-        await self._joinwatch_verification.close()
-        await self._manual_punishment.shutdown()
-        if loop_tasks:
-            await asyncio.gather(*loop_tasks, return_exceptions=True)
-        try:
-            await self._cancel_owned_task(self._case_restore_task)
-        finally:
-            self._case_restore_task = None
-        try:
-            await self._cancel_owned_task(self._daily_stats_task)
-        finally:
-            self._daily_stats_task = None
-        await self._cancel_task_group(self._gif_detector_tasks)
+            register(loop_task)
+
+        for task_group in (
+            self._gif_detector_tasks,
+            self._post_ban_sweep_tasks,
+            self._case_review_tasks,
+            self._initial_image_scan_tasks,
+        ):
+            for task in tuple(task_group):
+                register(task)
+            task_group.clear()
+
         self._gif_detector_animated_guilds.clear()
         self._gif_detector_hits.clear()
         self._gif_detector_active_mutes.clear()
         self._gif_detector_mutes_in_flight.clear()
         self._gif_detector_remote_media_in_flight.clear()
-        await self._cancel_task_group(self._post_ban_sweep_tasks)
-        await self._cancel_task_group(self._case_review_tasks)
-        await self._cancel_task_group(self._initial_image_scan_tasks)
         self._initial_image_scan_batches.clear()
+        return tasks_to_await
+
+    async def _await_cancelled_tasks(
+        self, tasks_to_await: list[asyncio.Task[typing.Any]]
+    ) -> asyncio.CancelledError | None:
+        cancellation: asyncio.CancelledError | None = None
+        for task in tasks_to_await:
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError as error:
+                    if task.cancelled():
+                        break
+                    cancellation = error
+                except Exception:
+                    break
+            if not task.cancelled():
+                task.exception()
+        return cancellation
+
+    async def _stop_background_work(self) -> asyncio.CancelledError | None:
+        tasks_to_await = self._cancel_all_background_work()
+        cancellation = await self._await_cancelled_tasks(tasks_to_await)
+        first_error: Exception | None = None
+        for closer in (
+            self._joinwatch_verification.close,
+            self._manual_punishment.shutdown,
+        ):
+            shutdown_task = asyncio.ensure_future(closer())
+            while not shutdown_task.done():
+                try:
+                    await asyncio.shield(shutdown_task)
+                except asyncio.CancelledError as error:
+                    if shutdown_task.cancelled():
+                        cancellation = error
+                        break
+                    cancellation = error
+                except Exception as error:
+                    if first_error is None:
+                        first_error = error
+                    break
+            if not shutdown_task.cancelled():
+                error = shutdown_task.exception()
+                if isinstance(error, Exception) and first_error is None:
+                    first_error = error
+        if first_error is not None:
+            raise first_error
+        return cancellation
 
     async def cog_unload(self) -> None:
+        cancellation: asyncio.CancelledError | None = None
         try:
-            await self._stop_background_work()
+            cancellation = await self._stop_background_work()
         finally:
             self._settings_cache_enabled = False
             self.invalidate_settings_cache()
-            self._settings_commands_in_flight.clear()
             try:
                 await self._close_stores()
             finally:
                 await super().cog_unload()
+        if cancellation is not None:
+            raise cancellation
 
     @tasks.loop(minutes=1)
     async def purge_cache_cleanup_loop(self) -> None:
