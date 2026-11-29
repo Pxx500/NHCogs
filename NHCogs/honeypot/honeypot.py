@@ -1605,7 +1605,7 @@ class Honeypot(Cog):
         ctx: commands.Context,
         *, arguments: str = "",
     ) -> None:
-        """Dump one or more text channels by ID, with progress updates"""
+        """Dump text channels or individual forum posts by ID, with progress updates"""
         mentions = discord.AllowedMentions.none()
         if not self._channel_is_private(ctx.guild, ctx.channel):
             await ctx.send(
@@ -1623,10 +1623,28 @@ class Honeypot(Cog):
             return
         channels = []
         for channel_id in channel_ids:
-            channel = ctx.guild.get_channel(channel_id)
-            if not isinstance(channel, discord.TextChannel) or channel.guild.id != ctx.guild.id:
+            try:
+                channel = await self._fetch_text_channel_or_thread(ctx.guild, channel_id)
+            except discord.InvalidData:
+                channel = None
+            except discord.Forbidden:
                 await ctx.send(
-                    _("{channel_id} isn't a text channel in this server").format(channel_id=channel_id),
+                    _("I don't have access to {channel_id}").format(channel_id=channel_id),
+                    allowed_mentions=mentions,
+                )
+                return
+            except discord.HTTPException:
+                await ctx.send(
+                    _("Discord couldn't fetch {channel_id}. Try again later.").format(channel_id=channel_id),
+                    allowed_mentions=mentions,
+                )
+                return
+            if channel is None or channel.guild.id != ctx.guild.id or not (
+                isinstance(channel, discord.TextChannel)
+                or isinstance(channel.parent, discord.ForumChannel)
+            ):
+                await ctx.send(
+                    _("{channel_id} isn't a text channel or forum post in this server").format(channel_id=channel_id),
                     allowed_mentions=mentions,
                 )
                 return
