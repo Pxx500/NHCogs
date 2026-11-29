@@ -151,8 +151,10 @@ class Catalog:
             raise ValueError("Clear the other channel list first")
         if add:
             selected.add(channel)
+        elif channel in selected:
+            selected.remove(channel)
         else:
-            selected.discard(channel)
+            raise ValueError(f"That channel is not on the {mode}")
 
     def forget_channel(self, channel):
         self.blacklist.discard(channel)
