@@ -142,10 +142,11 @@ class EmojiTrackingTests(unittest.IsolatedAsyncioTestCase):
                 session.get.return_value.__aenter__.return_value.status = 404
                 await nhmisc.NHMisc.nhmisc_emojichart.callback(cog, ctx, arguments="summary")
                 self.assertTrue(ctx.sent[0]["file"].data.startswith(b"\x89PNG"))
-                self.assertIn("Reactions: 2", ctx.sent[0]["embed"].fields[0].value)
+                self.assertTrue(ctx.sent[0]["embed"].description.startswith("All time\n"))
+                self.assertIn("Reactions: 2", ctx.sent[0]["embed"].description)
                 ctx.sent.clear()
                 await nhmisc.NHMisc.nhmisc_emojichart.callback(cog, ctx, arguments="1 reactions")
-                self.assertIn("Reactions: 1", ctx.sent[0]["embed"].fields[0].value)
+                self.assertIn("Reactions: 1", ctx.sent[0]["embed"].description)
                 ctx.sent.clear()
                 await nhmisc.NHMisc.nhmisc_emojichart.callback(
                     cog, ctx, arguments="<#100> 30 10 reactions")

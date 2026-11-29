@@ -119,5 +119,6 @@ class EmojiChartDownloadTests(unittest.IsolatedAsyncioTestCase):
             ):
                 await nhmisc.NHMisc.nhmisc_emojichart.callback(cog, ctx)
             self.assertTrue(ctx.sent[0]["file"].data.startswith(b"\x89PNG"))
-            self.assertEqual(ctx.sent[0]["embed"].fields[0].name, "1. :party:")
-            self.assertIn("Reactions: 1", ctx.sent[0]["embed"].fields[0].value)
+            description = ctx.sent[0]["embed"].description
+            self.assertIn("**1.** <:party:7>\nMessages: 0 | Reactions: 1 | Total: 1", description)
+            self.assertEqual(description.count(":party:"), 1)
