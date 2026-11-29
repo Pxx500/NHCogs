@@ -159,14 +159,12 @@ class CustomCommandRuntimeTests(unittest.TestCase):
                 object(),
                 logger=mock.Mock(),
             )
-            ctx = SimpleNamespace(send=mock.AsyncMock())
-
-            await engine._send_cooldown_feedback(ctx, 0.1)
-            ctx.send.assert_awaited_once_with("Try again in 1 second")
-
-            ctx.send.reset_mock()
-            await engine._send_cooldown_feedback(ctx, 14.1)
-            ctx.send.assert_awaited_once_with("Try again in 15 seconds")
+            followup = mock.AsyncMock()
+            ctx = SimpleNamespace(interaction=SimpleNamespace(followup=followup, is_expired=lambda: False))
+            for delay, expected in ((0.1, "Try again in 1 second"), (14.1, "Try again in 15 seconds")):
+                await engine._send_cooldown_feedback(ctx, delay)
+                followup.send.assert_awaited_once_with(expected, ephemeral=True, allowed_mentions=mock.sentinel.no_mentions)
+                followup.send.reset_mock()
 
         asyncio.run(run())
 
@@ -286,17 +284,23 @@ class CustomCommandRuntimeTests(unittest.TestCase):
 
 
 class CustomCommandInvocationTests(unittest.IsolatedAsyncioTestCase):
-    async def test_prefix_channel_cooldown_skips_even_a_broken_response(self):
-        ctx, _ = self.invocation_context()
-        report = mock.AsyncMock()
-        store = SimpleNamespace(record_usage=mock.AsyncMock())
-        engine = runtime.CustomCommandRuntime(SimpleNamespace(invoke=mock.AsyncMock()), store,
-                                              SimpleNamespace(report=report), logger=mock.Mock())
-        with mock.patch.object(runtime.time, "monotonic", return_value=1000):
-            self.assertTrue(await engine.execute(ctx, command_with_weights(100)))
-            self.assertFalse(await engine.execute(ctx, command_with_weights()))
-        ctx.send.assert_awaited_once_with("response 0")
-        report.assert_not_awaited()
+    async def test_prefix_redirects_only_an_accessible_stored_command(self):
+        ctx, message = self.invocation_context()
+        message.content += " private argument"
+        bot = SimpleNamespace(get_context=mock.AsyncMock(return_value=ctx),
+                              message_eligible_as_command=mock.AsyncMock(return_value=True))
+        store = SimpleNamespace(get=mock.AsyncMock(side_effect=[None, command_with_weights(), command_with_weights()]),
+                                record_usage=mock.AsyncMock())
+        engine = runtime.CustomCommandRuntime(bot, store, mock.Mock(), logger=mock.Mock())
+        await engine.handle_message(message)
+        ctx.send.assert_not_awaited()
+        await engine.handle_message(message)
+        ctx.send.assert_awaited_once_with("Use /cc")
+        ctx.send.reset_mock()
+        bot.message_eligible_as_command.return_value = False
+        await engine.handle_message(message)
+        ctx.send.assert_not_awaited()
+        store.record_usage.assert_not_awaited()
 
     async def test_public_slash_response_identifies_invoker_and_keeps_full_body(self):
         command = command_with_weights(100)
@@ -304,19 +308,20 @@ class CustomCommandInvocationTests(unittest.IsolatedAsyncioTestCase):
         ctx.author.name = "player"
         store = SimpleNamespace(record_usage=mock.AsyncMock())
         engine = runtime.CustomCommandRuntime(mock.Mock(), store, mock.Mock(), logger=mock.Mock())
-        header = "-# [@player](<https://discord.com/users/987>) used /cc weighted"
+        header = "-# player (987) used /cc"
         for body in ("💥 <@123>", "x" * 2000):
             with self.subTest(length=len(body)):
                 response = catalog.CustomResponse("response", 0, body, 100)
-                await engine._send_response(ctx, command, response, slash=True)
+                await engine._send_response(ctx, command, response)
+                ctx.send.assert_not_awaited()
                 expected = f"{header}\n{body}"
                 if len(body) == 2000:
-                    ctx.send.assert_awaited_once_with(view=mock.ANY)
-                    ctx.send.await_args.kwargs["view"].add_item.assert_called_once_with(expected)
+                    ctx.channel.send.assert_awaited_once_with(view=mock.ANY)
+                    ctx.channel.send.await_args.kwargs["view"].add_item.assert_called_once_with(expected)
                 else:
-                    ctx.send.assert_awaited_once_with(expected)
+                    ctx.channel.send.assert_awaited_once_with(expected)
                 store.record_usage.assert_awaited_once()
-                ctx.send.reset_mock()
+                ctx.channel.send.reset_mock()
                 store.record_usage.reset_mock()
 
     async def test_invalid_slash_arguments_do_not_block_a_corrected_invocation(self):
@@ -327,11 +332,11 @@ class CustomCommandInvocationTests(unittest.IsolatedAsyncioTestCase):
         command = command_with_weights(100)
         command = catalog.CustomCommand(**{**command.__dict__, "cooldowns": {"guild": 60}})
         with mock.patch.object(engine, "_parse_invocation", side_effect=[False, True, True]):
-            self.assertFalse(await engine.execute(ctx, command, slash=True))
-            self.assertTrue(await engine.execute(ctx, command, slash=True))
-            self.assertFalse(await engine.execute(ctx, command, slash=True))
+            self.assertFalse(await engine.execute(ctx, command))
+            self.assertTrue(await engine.execute(ctx, command))
+            self.assertFalse(await engine.execute(ctx, command))
         store.record_usage.assert_awaited_once()
-        self.assertTrue(any(call.args[0].endswith("\nresponse 0") for call in ctx.send.await_args_list))
+        self.assertTrue(any(call.args[0].endswith("\nresponse 0") for call in ctx.channel.send.await_args_list))
         ctx.interaction.followup.send.assert_awaited_once()
 
     async def test_slash_argument_error_is_only_sent_through_a_live_private_followup(self):
@@ -345,7 +350,7 @@ class CustomCommandInvocationTests(unittest.IsolatedAsyncioTestCase):
                 ctx, _ = self.invocation_context()
                 ctx.interaction = SimpleNamespace(is_expired=mock.Mock(return_value=expired), followup=mock.AsyncMock())
                 with mock.patch.object(runtime.commands, "command", return_value=lambda callback: parser):
-                    self.assertFalse(await engine.execute(ctx, command_with_weights(100), slash=True))
+                    self.assertFalse(await engine.execute(ctx, command_with_weights(100)))
                 ctx.send.assert_not_awaited()
                 if expired:
                     ctx.interaction.followup.send.assert_not_awaited()
@@ -372,7 +377,7 @@ class CustomCommandInvocationTests(unittest.IsolatedAsyncioTestCase):
                 stored = command_with_weights(100)
                 stored = catalog.CustomCommand(**{**stored.__dict__, "access": rules})
                 bot = SimpleNamespace(
-                    get_context=mock.AsyncMock(return_value=ctx), invoke=mock.AsyncMock(),
+                    get_context=mock.AsyncMock(return_value=ctx), message_eligible_as_command=mock.AsyncMock(return_value=True),
                 )
                 store = SimpleNamespace(
                     get=mock.AsyncMock(return_value=stored), record_usage=mock.AsyncMock(),
@@ -382,11 +387,11 @@ class CustomCommandInvocationTests(unittest.IsolatedAsyncioTestCase):
                 )
                 await engine.handle_message(message)
                 if allowed:
-                    ctx.send.assert_awaited_once()
-                    store.record_usage.assert_awaited_once()
+                    ctx.send.assert_awaited_once_with("Use /cc")
+                    store.record_usage.assert_not_awaited()
                 else:
                     ctx.send.assert_not_awaited()
-                    bot.invoke.assert_not_awaited()
+                    bot.message_eligible_as_command.assert_not_awaited()
                     store.record_usage.assert_not_awaited()
 
     async def test_private_channel_rule_includes_private_threads(self):
@@ -414,7 +419,7 @@ class CustomCommandInvocationTests(unittest.IsolatedAsyncioTestCase):
                     get=mock.AsyncMock(return_value=stored), record_usage=mock.AsyncMock(),
                 )
                 bot = SimpleNamespace(
-                    get_context=mock.AsyncMock(return_value=ctx), invoke=mock.AsyncMock(),
+                    get_context=mock.AsyncMock(return_value=ctx), message_eligible_as_command=mock.AsyncMock(return_value=True),
                 )
                 engine = runtime.CustomCommandRuntime(
                     bot, store, SimpleNamespace(report=mock.AsyncMock()), logger=mock.Mock(),
@@ -423,46 +428,27 @@ class CustomCommandInvocationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(ctx.send.await_count, int(allowed))
 
     async def test_accounting_failure_is_reported_without_resending_response(self):
-        ctx, message = self.invocation_context()
+        ctx, _ = self.invocation_context()
         failure = OSError("database unavailable")
         reporter = SimpleNamespace(report=mock.AsyncMock())
         engine = runtime.CustomCommandRuntime(
-            SimpleNamespace(get_context=mock.AsyncMock(return_value=ctx), invoke=mock.AsyncMock()),
-            SimpleNamespace(get=mock.AsyncMock(return_value=command_with_weights(100)),
-                            record_usage=mock.AsyncMock(side_effect=failure)),
-            reporter, logger=mock.Mock(),
+            mock.Mock(), SimpleNamespace(record_usage=mock.AsyncMock(side_effect=failure)), reporter, logger=mock.Mock(),
         )
-        await engine.handle_message(message)
-        ctx.send.assert_awaited_once_with("response 0")
+        command = command_with_weights(100)
+        await engine._send_response(ctx, command, command.responses[0])
+        ctx.channel.send.assert_awaited_once()
         self.assertEqual(reporter.report.call_args.kwargs["action"], "record custom command usage")
         self.assertIs(reporter.report.call_args.kwargs["error"], failure)
 
-    async def test_only_successful_sends_are_counted(self):
-        for failure in (None, "send", "arguments", "render"):
-            with self.subTest(failure=failure):
-                ctx, message = self.invocation_context()
-                ctx.command_failed = failure == "arguments"
-                if failure == "send":
-                    ctx.send.side_effect = RuntimeError("send failed")
-                store = SimpleNamespace(
-                    get=mock.AsyncMock(return_value=command_with_weights(100)),
-                    record_usage=mock.AsyncMock(),
-                )
-                engine = runtime.CustomCommandRuntime(
-                    SimpleNamespace(get_context=mock.AsyncMock(return_value=ctx),
-                                    invoke=mock.AsyncMock()),
-                    store, SimpleNamespace(report=mock.AsyncMock()), logger=mock.Mock(),
-                )
-                with mock.patch.object(
-                    engine, "render_response", return_value="response",
-                    side_effect=RuntimeError("render failed") if failure == "render" else None,
-                ):
-                    await engine.handle_message(message)
-                    await engine.handle_message(message)
-                if failure is None:
-                    store.record_usage.assert_awaited_once_with(100, 200, "weighted")
-                else:
-                    store.record_usage.assert_not_awaited()
+    async def test_failed_public_send_does_not_count_usage(self):
+        ctx, _ = self.invocation_context()
+        ctx.channel.send.side_effect = OSError("send failed")
+        store = SimpleNamespace(record_usage=mock.AsyncMock())
+        engine = runtime.CustomCommandRuntime(mock.Mock(), store, mock.Mock(), logger=mock.Mock())
+        command = command_with_weights(100)
+        with self.assertRaises(OSError):
+            await engine._send_response(ctx, command, command.responses[0])
+        store.record_usage.assert_not_awaited()
 
     @staticmethod
     def invocation_context(
@@ -475,7 +461,7 @@ class CustomCommandInvocationTests(unittest.IsolatedAsyncioTestCase):
             prefix="!",
             invoked_with=command_name,
             guild=SimpleNamespace(id=100),
-            channel=SimpleNamespace(id=channel_id),
+            channel=SimpleNamespace(id=channel_id, send=mock.AsyncMock()),
             author=SimpleNamespace(id=author_id, name="invoker"),
             args=[],
             kwargs={},
@@ -493,178 +479,30 @@ class CustomCommandInvocationTests(unittest.IsolatedAsyncioTestCase):
         ctx.args = [ctx]
         return ctx, message
 
-    async def test_runtime_invocation_preserves_public_mention_content(self):
+    async def test_slash_cooldowns_are_scoped_to_command_channel_and_member(self):
         command = command_with_weights(100)
-        command = catalog.CustomCommand(
-            **{
-                **command.__dict__,
-                "responses": (
-                    catalog.CustomResponse(
-                        "response-0",
-                        0,
-                        "Hello <@123>",
-                        100,
-                    ),
-                ),
-            }
-        )
-        store = SimpleNamespace(get=mock.AsyncMock(return_value=command), record_usage=mock.AsyncMock())
-        ctx = SimpleNamespace(
-            prefix="!",
-            invoked_with="weighted",
-            guild=SimpleNamespace(id=100),
-            channel=SimpleNamespace(id=200),
-            author=SimpleNamespace(id=300),
-            args=[],
-            kwargs={},
-            command_failed=False,
-            send=mock.AsyncMock(),
-        )
-        ctx.message = None
-        bot = SimpleNamespace(
-            get_context=mock.AsyncMock(return_value=ctx),
-            invoke=mock.AsyncMock(),
-        )
-        reporter = SimpleNamespace(report=mock.AsyncMock())
-        engine = runtime.CustomCommandRuntime(
-            bot,
-            store,
-            reporter,
-            random_index=lambda _total: 0,
-            logger=mock.Mock(),
-        )
-        message = SimpleNamespace(
-            guild=ctx.guild,
-            author=SimpleNamespace(bot=False),
-            channel=ctx.channel,
-            content="!weighted",
-        )
-        ctx.message = message
-        ctx.args = [ctx]
-
-        await engine.handle_message(message)
-
-        bot.invoke.assert_awaited_once_with(ctx)
-        ctx.send.assert_awaited_once_with("Hello <@123>")
-        reporter.report.assert_not_awaited()
-
-    async def test_repeated_command_is_silent_until_five_seconds_have_elapsed(self):
-        first_ctx, first_message = self.invocation_context(author_id=300)
-        second_ctx, second_message = self.invocation_context(author_id=301)
-        command = command_with_weights(100)
-        bot = SimpleNamespace(
-            get_context=mock.AsyncMock(
-                side_effect=(first_ctx, second_ctx, second_ctx)
-            ),
-            invoke=mock.AsyncMock(),
-        )
-        reporter = SimpleNamespace(report=mock.AsyncMock())
-        engine = runtime.CustomCommandRuntime(
-            bot,
-            SimpleNamespace(get=mock.AsyncMock(return_value=command), record_usage=mock.AsyncMock()),
-            reporter,
-            random_index=lambda _total: 0,
-            logger=mock.Mock(),
-        )
-
-        with mock.patch.object(
-            runtime.time,
-            "monotonic",
-            side_effect=(1_000, 1_000, 1_004.999, 1_005, 1_005),
+        command = catalog.CustomCommand(**{**command.__dict__, "cooldowns": {"member": 60}})
+        other = catalog.CustomCommand(**{**command.__dict__, "name": "other"})
+        store = SimpleNamespace(record_usage=mock.AsyncMock())
+        engine = runtime.CustomCommandRuntime(mock.Mock(), store, mock.Mock(), logger=mock.Mock())
+        for now, entry, channel, author, expected in (
+            (1000, command, 200, 300, True),
+            (1001, command, 200, 301, False),
+            (1002, command, 201, 301, True),
+            (1003, other, 200, 300, True),
+            (1006, command, 200, 300, False),
+            (1006, command, 200, 302, True),
         ):
-            await engine.handle_message(first_message)
-            await engine.handle_message(second_message)
-            await engine.handle_message(second_message)
-
-        self.assertEqual(bot.invoke.await_count, 2)
-        first_ctx.send.assert_awaited_once_with("response 0")
-        second_ctx.send.assert_awaited_once_with("response 0")
-        reporter.report.assert_not_awaited()
-
-    async def test_rejected_member_cooldown_does_not_reserve_the_channel(self):
-        first_ctx, first_message = self.invocation_context(author_id=300)
-        blocked_ctx, blocked_message = self.invocation_context(author_id=300)
-        other_ctx, other_message = self.invocation_context(author_id=301)
-        command = command_with_weights(100)
-        command = catalog.CustomCommand(
-            **{**command.__dict__, "cooldowns": {"member": 60}}
-        )
-        bot = SimpleNamespace(
-            get_context=mock.AsyncMock(
-                side_effect=(first_ctx, blocked_ctx, other_ctx)
-            ),
-            invoke=mock.AsyncMock(),
-        )
-        reporter = SimpleNamespace(report=mock.AsyncMock())
-        engine = runtime.CustomCommandRuntime(
-            bot,
-            SimpleNamespace(get=mock.AsyncMock(return_value=command), record_usage=mock.AsyncMock()),
-            reporter,
-            random_index=lambda _total: 0,
-            logger=mock.Mock(),
-        )
-
-        with mock.patch.object(
-            runtime.time,
-            "monotonic",
-            side_effect=(0, 0, 6, 6, 7, 7),
-        ):
-            await engine.handle_message(first_message)
-            await engine.handle_message(blocked_message)
-            await engine.handle_message(other_message)
-
-        self.assertEqual(bot.invoke.await_count, 2)
-        first_ctx.send.assert_awaited_once_with("response 0")
-        blocked_ctx.send.assert_awaited_once_with("Try again in 54 seconds")
-        other_ctx.send.assert_awaited_once_with("response 0")
-        reporter.report.assert_not_awaited()
-
-    async def test_invocation_cooldown_is_scoped_to_command_and_channel(self):
-        first_ctx, first_message = self.invocation_context()
-        other_channel_ctx, other_channel_message = self.invocation_context(
-            channel_id=201
-        )
-        other_command_ctx, other_command_message = self.invocation_context(
-            command_name="other"
-        )
-        other_command = command_with_weights(100)
-        other_command = catalog.CustomCommand(
-            **{**other_command.__dict__, "name": "other"}
-        )
-        bot = SimpleNamespace(
-            get_context=mock.AsyncMock(
-                side_effect=(first_ctx, other_channel_ctx, other_command_ctx)
-            ),
-            invoke=mock.AsyncMock(),
-        )
-        reporter = SimpleNamespace(report=mock.AsyncMock())
-        engine = runtime.CustomCommandRuntime(
-            bot,
-            SimpleNamespace(
-                get=mock.AsyncMock(
-                    side_effect=(
-                        command_with_weights(100),
-                        command_with_weights(100),
-                        other_command,
-                    )
-                ),
-                record_usage=mock.AsyncMock(),
-            ),
-            reporter,
-            random_index=lambda _total: 0,
-            logger=mock.Mock(),
-        )
-
-        with mock.patch.object(runtime.time, "monotonic", return_value=1_000):
-            await engine.handle_message(first_message)
-            await engine.handle_message(other_channel_message)
-            await engine.handle_message(other_command_message)
-
-        self.assertEqual(bot.invoke.await_count, 3)
-        first_ctx.send.assert_awaited_once_with("response 0")
-        other_channel_ctx.send.assert_awaited_once_with("response 0")
-        other_command_ctx.send.assert_awaited_once_with("response 0")
-        reporter.report.assert_not_awaited()
+            with self.subTest(now=now, command=entry.name, channel=channel, author=author):
+                ctx, _ = self.invocation_context(channel_id=channel, author_id=author)
+                ctx.interaction = SimpleNamespace(is_expired=lambda: False, followup=mock.AsyncMock())
+                with mock.patch.object(runtime.time, "monotonic", return_value=now), mock.patch.object(
+                    engine, "_parse_invocation", return_value=True
+                ):
+                    self.assertEqual(await engine.execute(ctx, entry), expected)
+                self.assertEqual(ctx.channel.send.await_count, int(expected))
+                self.assertEqual(ctx.interaction.followup.send.await_count, int(not expected))
+        self.assertEqual(store.record_usage.await_count, 4)
 
     async def test_uppercase_invocation_does_not_match_lowercase_custom_command(self):
         store = SimpleNamespace(get=mock.AsyncMock())
@@ -706,38 +544,16 @@ class CustomCommandInvocationTests(unittest.IsolatedAsyncioTestCase):
             "read stored custom command",
         )
 
-    async def test_render_failure_is_reported_privately(self):
-        ctx, message = self.invocation_context()
+    async def test_render_failure_does_not_publish_or_record_usage(self):
+        ctx, _ = self.invocation_context()
         command = command_with_weights(100)
-        command = catalog.CustomCommand(
-            **{
-                **command.__dict__,
-                "responses": (
-                    catalog.CustomResponse("response-0", 0, "{1.name}", 100),
-                ),
-            }
-        )
-        reporter = SimpleNamespace(report=mock.AsyncMock())
-        bot = SimpleNamespace(
-            get_context=mock.AsyncMock(return_value=ctx),
-            invoke=mock.AsyncMock(),
-        )
-        engine = runtime.CustomCommandRuntime(
-            bot,
-            SimpleNamespace(get=mock.AsyncMock(return_value=command), record_usage=mock.AsyncMock()),
-            reporter,
-            random_index=lambda _total: 0,
-            logger=mock.Mock(),
-        )
-
-        await engine.handle_message(message)
-
-        reporter.report.assert_awaited_once()
-        self.assertEqual(
-            reporter.report.await_args.kwargs["action"],
-            "render stored custom command",
-        )
-        ctx.send.assert_not_awaited()
+        response = catalog.CustomResponse("response-0", 0, "{1.name}", 100)
+        store = SimpleNamespace(record_usage=mock.AsyncMock())
+        engine = runtime.CustomCommandRuntime(mock.Mock(), store, mock.Mock(), logger=mock.Mock())
+        with self.assertRaises((IndexError, runtime.RuntimeArgumentError)):
+            await engine._send_response(ctx, command, response)
+        ctx.channel.send.assert_not_awaited()
+        store.record_usage.assert_not_awaited()
 
 
 if __name__ == "__main__":

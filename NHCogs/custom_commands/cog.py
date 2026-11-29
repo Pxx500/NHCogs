@@ -472,7 +472,7 @@ class CustomCommands(commands.Cog):
             else:
                 command = await self.cc_lookup(interaction, query)
                 if command is not None:
-                    # Complete the private deferral before posting a public follow-up
+                    # Complete the deferral so a private error follow-up survives placeholder deletion
                     await interaction.edit_original_response(content="Running custom command…")
                     await self.run_cc(interaction, interaction, command, arguments)
                     await self.remove_cc_message(interaction)
@@ -514,7 +514,7 @@ class CustomCommands(commands.Cog):
         ctx.invoked_with = command.name
         ctx.view = type(ctx.view)(arguments)
         ctx.message.content = f"/cc {command.name} {arguments}".rstrip()
-        return await self.runtime.execute(ctx, command, slash=True)
+        return await self.runtime.execute(ctx, command)
 
     async def remove_cc_message(self, interaction):
         for attempt in range(2):
@@ -914,9 +914,7 @@ class CustomCommands(commands.Cog):
                 if len(preview) > PREVIEW_LENGTH:
                     preview = preview[: PREVIEW_LENGTH - 3] + "..."
                 preview = discord.utils.escape_markdown(preview)
-            name = discord.utils.escape_markdown(
-                f"{ctx.clean_prefix}{command.name}"
-            )
+            name = discord.utils.escape_markdown(f"/cc {command.name}")
             line = f"**{name}**"
             if preview:
                 line = f"{line} - {preview}"
