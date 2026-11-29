@@ -433,8 +433,10 @@ class CustomCommands(commands.Cog):
         await self.catalog.initialize()
 
     async def cog_unload(self) -> None:
-        await self.workflows.close_all()
-        self.catalog.close()
+        try:
+            await self.workflows.close_all()
+        finally:
+            self.catalog.close()
 
     async def cc_available(self, interaction) -> bool:
         if (interaction.guild is not None and isinstance(interaction.user, discord.Member)

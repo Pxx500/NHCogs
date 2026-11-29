@@ -2,16 +2,39 @@
 
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 import threading
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
-from typing import TypeAlias
+from typing import TypeAlias, TypeVar
 
 ConnectionFactory: TypeAlias = Callable[..., sqlite3.Connection]
 Migration: TypeAlias = Callable[[sqlite3.Connection], None]
 Migrations: TypeAlias = Sequence[Migration]
+_T = TypeVar("_T")
+
+
+async def finish_thread(callback: Callable[..., _T], *args: object) -> _T:
+    """Keep the caller's locks until a worker thread finishes, even after cancellation."""
+    worker = asyncio.create_task(asyncio.to_thread(callback, *args))
+    cancellation: asyncio.CancelledError | None = None
+    while True:
+        try:
+            result = await asyncio.shield(worker)
+            break
+        except asyncio.CancelledError as error:
+            if worker.cancelled():
+                raise
+            cancellation = error
+        except Exception:
+            if cancellation is not None:
+                raise cancellation from None
+            raise
+    if cancellation is not None:
+        raise cancellation
+    return result
 
 
 def connect(
@@ -89,6 +112,7 @@ class SQLiteConnectionManager:
         self._connection: sqlite3.Connection | None = None
         self._wal_configured = False
         self._depth = 0
+        self._transaction_depth = 0
 
     @property
     def connection_factory(self) -> ConnectionFactory:
@@ -194,5 +218,32 @@ class SQLiteConnectionManager:
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
-        with self.connection() as conn, conn:
-            yield conn
+        with self.connection() as conn:
+            if self._depth == 0:
+                with conn:
+                    yield conn
+                return
+            self._transaction_depth += 1
+            try:
+                if self._transaction_depth == 1:
+                    with conn:
+                        yield conn
+                elif conn.in_transaction:
+                    savepoint = f"nhcogs_sp_{self._transaction_depth}"
+                    conn.execute(f"SAVEPOINT {savepoint}")
+                    try:
+                        yield conn
+                    except BaseException:
+                        conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+                        conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+                        raise
+                    else:
+                        conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+                else:
+                    try:
+                        yield conn
+                    except BaseException:
+                        self._rollback_quietly_locked(conn)
+                        raise
+            finally:
+                self._transaction_depth -= 1

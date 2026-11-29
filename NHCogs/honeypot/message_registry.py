@@ -111,14 +111,32 @@ class MessageRegistry:
     async def close(self) -> None:
         self._cancel_flush_timer()
         self._flush_interval = None
-        if self._flush_task is not None:
-            await asyncio.gather(self._flush_task, return_exceptions=True)
-            self._flush_task = None
+        cancellation: asyncio.CancelledError | None = None
         try:
-            async with self._lock:
-                await self._flush_locked()
+            flush_task = self._flush_task
+            self._flush_task = None
+            if flush_task is not None:
+                while True:
+                    try:
+                        await asyncio.shield(flush_task)
+                        break
+                    except asyncio.CancelledError as error:
+                        if flush_task.cancelled():
+                            break
+                        cancellation = error
+                    except Exception:
+                        break
+            while True:
+                try:
+                    async with self._lock:
+                        await self._flush_locked()
+                    break
+                except asyncio.CancelledError as error:
+                    cancellation = error
         finally:
             self._db.close()
+        if cancellation is not None:
+            raise cancellation
 
     def _cancel_flush_timer(self) -> None:
         if self._flush_handle is not None:

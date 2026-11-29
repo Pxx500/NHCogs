@@ -288,8 +288,14 @@ class _PendingActivityBatch:
 
     def merge_front(self, older: _PendingActivityBatch) -> None:
         self.emoji_tracking.update(older.emoji_tracking)
-        self.open_day_started.update(older.open_day_started)
+        for guild_id, started in older.open_day_started.items():
+            self.open_day_started[guild_id] = started
+            newer = self.open_day_messages.get(guild_id)
+            if newer is not None and guild_id not in older.open_day_messages:
+                self.open_day_messages[guild_id] = (newer[0], started[1], newer[2])
         for guild_id, (date_key, started_at, last_seen) in older.open_day_messages.items():
+            if guild_id not in older.open_day_started:
+                self.open_day_started.pop(guild_id, None)
             newer = self.open_day_messages.get(guild_id)
             self.open_day_messages[guild_id] = (
                 (date_key, started_at, last_seen)
@@ -329,14 +335,32 @@ class ActivityStore:
     async def close(self) -> None:
         self._cancel_flush_timer()
         self._flush_interval = None
-        if self._flush_task is not None:
-            await asyncio.gather(self._flush_task, return_exceptions=True)
-            self._flush_task = None
+        cancellation: asyncio.CancelledError | None = None
         try:
-            async with self._lock:
-                await self._flush_locked()
+            flush_task = self._flush_task
+            self._flush_task = None
+            if flush_task is not None:
+                while True:
+                    try:
+                        await asyncio.shield(flush_task)
+                        break
+                    except asyncio.CancelledError as error:
+                        if flush_task.cancelled():
+                            break
+                        cancellation = error
+                    except Exception:
+                        break
+            while True:
+                try:
+                    async with self._lock:
+                        await self._flush_locked()
+                    break
+                except asyncio.CancelledError as error:
+                    cancellation = error
         finally:
             self._db.close()
+        if cancellation is not None:
+            raise cancellation
 
     def _cancel_flush_timer(self) -> None:
         if self._flush_handle is not None:

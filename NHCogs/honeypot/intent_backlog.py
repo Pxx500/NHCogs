@@ -12,7 +12,7 @@ from pathlib import Path
 
 import discord
 
-from NHCogs.storage import SQLiteConnectionManager
+from NHCogs.storage import SQLiteConnectionManager, finish_thread
 
 from ..gateway_capabilities import available
 
@@ -48,7 +48,7 @@ class IntentBacklog:
 
     async def initialize(self) -> None:
         async with self._lock:
-            self._has_pending = await asyncio.to_thread(self._initialize_sync)
+            self._has_pending = await finish_thread(self._initialize_sync)
 
     def _initialize_sync(self) -> bool:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -70,7 +70,12 @@ class IntentBacklog:
         timestamp = int(time.time() if now is None else now)
         async with self._lock:
             self._has_pending = True
-            await asyncio.to_thread(self._enqueue_sync, guild_id, channel_id, message_id, timestamp)
+            try:
+                await finish_thread(
+                    self._enqueue_sync, guild_id, channel_id, message_id, timestamp
+                )
+            finally:
+                self._has_pending = True
 
     def _enqueue_sync(self, guild_id: int, channel_id: int, message_id: int, now: int) -> None:
         with self._db.transaction() as connection:
@@ -85,7 +90,7 @@ class IntentBacklog:
         async with self._lock:
             if not self._has_pending:
                 return ()
-            items, has_remaining = await asyncio.to_thread(self._due_sync, timestamp, limit)
+            items, has_remaining = await finish_thread(self._due_sync, timestamp, limit)
             self._has_pending = has_remaining
             return items
 
@@ -108,7 +113,7 @@ class IntentBacklog:
 
     async def acknowledge(self, message: PendingMessage) -> None:
         async with self._lock:
-            await asyncio.to_thread(self._acknowledge_sync, message)
+            await finish_thread(self._acknowledge_sync, message)
 
     def _acknowledge_sync(self, message: PendingMessage) -> None:
         with self._db.transaction() as connection:
@@ -120,7 +125,7 @@ class IntentBacklog:
     async def retry(self, message: PendingMessage, *, now=None) -> None:
         timestamp = int(time.time() if now is None else now)
         async with self._lock:
-            await asyncio.to_thread(self._retry_sync, message, timestamp)
+            await finish_thread(self._retry_sync, message, timestamp)
 
     def _retry_sync(self, message: PendingMessage, now: int) -> None:
         with self._db.transaction() as connection:

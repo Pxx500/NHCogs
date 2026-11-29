@@ -885,24 +885,26 @@ class NHMisc(commands.Cog):
         bot_proxy_shutdown = (
             asyncio.create_task(bot_proxy.shutdown()) if bot_proxy is not None else None
         )
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
-        for state in self._achievement_reconciliations.values():
-            if state.task is not None and state.message is not None:
-                content = state.message.content.rsplit("\n", 1)[0] + "\nRetry cancelled"
-                await self._publish_achievement_reconciliation(state.message.guild, state, content)
-        self._achievement_reconciliations.clear()
-        await analytics_shutdown
-        if bot_proxy_shutdown is not None:
-            await bot_proxy_shutdown
-        self._audit_log_tasks.clear()
-        self._activity_task = None
-        self._role_analytics_startup_task = None
-        self._role_analytics_daily_task = None
-        self._gate_increment_recovery_task = None
-        activity_store = getattr(self, "_activity_store", None)
-        if activity_store is not None:
-            await activity_store.close()
+        try:
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            for state in self._achievement_reconciliations.values():
+                if state.task is not None and state.message is not None:
+                    content = state.message.content.rsplit("\n", 1)[0] + "\nRetry cancelled"
+                    await self._publish_achievement_reconciliation(state.message.guild, state, content)
+            self._achievement_reconciliations.clear()
+            await analytics_shutdown
+            if bot_proxy_shutdown is not None:
+                await bot_proxy_shutdown
+        finally:
+            self._audit_log_tasks.clear()
+            self._activity_task = None
+            self._role_analytics_startup_task = None
+            self._role_analytics_daily_task = None
+            self._gate_increment_recovery_task = None
+            activity_store = getattr(self, "_activity_store", None)
+            if activity_store is not None:
+                await activity_store.close()
 
     def _register_gate_increment_context_menu(self) -> None:
         command_type = discord.AppCommandType.message

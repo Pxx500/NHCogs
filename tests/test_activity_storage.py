@@ -403,6 +403,110 @@ class ActivityStoreLeaderboardTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual([(row.user_id, row.message_count) for row in rows], [(42, 1)])
 
+    async def test_cancelled_close_still_flushes_and_releases_sqlite_handle(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "activity.sqlite3"
+            store = activity_storage.ActivityStore(path)
+            store.open(flush_interval=0.01)
+            await store.initialize()
+            day = date(2026, 11, 29)
+            await store.record_message(
+                guild_id=1,
+                date_utc=day,
+                hour_utc=12,
+                user_id=42,
+                channel_id=100,
+                thread_id=None,
+                now_utc=datetime(2026, 11, 29, 12, 0, tzinfo=timezone.utc),
+            )
+
+            entered = threading.Event()
+            proceed = threading.Event()
+            real_apply = store._apply_batch_sync
+
+            def slow_apply(batch):
+                entered.set()
+                proceed.wait(5)
+                return real_apply(batch)
+
+            store._apply_batch_sync = slow_apply
+            await asyncio.to_thread(entered.wait, 5)
+
+            close_task = asyncio.create_task(store.close())
+            await asyncio.sleep(0)
+            close_task.cancel()
+            await asyncio.sleep(0)
+            proceed.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await close_task
+
+            self.assertIsNone(store._db._connection)
+            reopened = activity_storage.ActivityStore(path)
+            rows = await reopened.get_guild_user_counts(
+                guild_id=1, end_date_utc=day, days=1, limit=10,
+            )
+            self.assertEqual([(row.user_id, row.message_count) for row in rows], [(42, 1)])
+            path.unlink()
+
+    async def test_failed_flush_merge_preserves_earlier_message_started_at_over_later_reaction(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "activity.sqlite3"
+            store = activity_storage.ActivityStore(path)
+            store.open(flush_interval=60.0)
+            await store.initialize()
+            day = date(2026, 11, 29)
+            message_time = datetime(2026, 11, 29, 12, 23, tzinfo=timezone.utc)
+            await store.record_message(
+                guild_id=1,
+                date_utc=day,
+                hour_utc=12,
+                user_id=42,
+                channel_id=100,
+                thread_id=None,
+                now_utc=message_time,
+            )
+
+            entered = threading.Event()
+            proceed = threading.Event()
+            real_apply = store._apply_batch_sync
+            calls = {"count": 0}
+
+            def fail_first(batch):
+                calls["count"] += 1
+                if calls["count"] == 1:
+                    entered.set()
+                    proceed.wait(5)
+                    raise sqlite3.OperationalError("transient busy")
+                return real_apply(batch)
+
+            store._apply_batch_sync = fail_first
+            try:
+                flush_task = asyncio.create_task(store.flush())
+                await asyncio.to_thread(entered.wait, 5)
+                flush_task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await flush_task
+
+                await store.record_emoji_reaction(
+                    guild_id=1,
+                    date_utc=day,
+                    channel_id=100,
+                    emoji=activity_storage.EmojiInfo(emoji_id=9001, name="spark", animated=False),
+                    delta=1,
+                )
+            finally:
+                proceed.set()
+                await store.close()
+
+            conn = sqlite3.connect(path)
+            try:
+                started_at = conn.execute(
+                    "SELECT started_at_utc FROM activity_open_day WHERE guild_id = 1"
+                ).fetchone()[0]
+            finally:
+                conn.close()
+            self.assertEqual(started_at, message_time.isoformat())
+
 
 if __name__ == "__main__":
     unittest.main()

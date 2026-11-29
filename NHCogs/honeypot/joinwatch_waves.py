@@ -11,6 +11,8 @@ from datetime import datetime, timedelta, timezone
 
 import discord
 
+from NHCogs.storage import finish_thread
+
 from . import joinwatch_state
 from .captcha_views import VerifyPanelView
 from .joinwatch_groups import (
@@ -61,9 +63,14 @@ class JoinwatchWaves:
         return await asyncio.to_thread(self.cog._case_store.all_observations, guild.id)
 
     async def _save(self, guild, record):
-        if record.get("status") == "running":
+        is_running = record.get("status") == "running"
+        if is_running:
             self._idle_guilds.discard(guild.id)
-        await asyncio.to_thread(self.cog._case_store.save_joinwatch_wave, guild.id, record)
+        try:
+            await finish_thread(self.cog._case_store.save_joinwatch_wave, guild.id, record)
+        finally:
+            if is_running:
+                self._idle_guilds.discard(guild.id)
 
     async def status(self, guild, wave_id):
         record = (await self._records(guild)).get(wave_id)

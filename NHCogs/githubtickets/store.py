@@ -1,15 +1,17 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import secrets
 import sqlite3
 import threading
+import weakref
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from NHCogs.storage import ConnectionFactory, apply_migrations, connect
+from NHCogs.storage import ConnectionFactory, apply_migrations, connect, finish_thread
 
 from .models import (
     CandidateHistory,
@@ -347,6 +349,30 @@ def _minimize_persisted_data(connection: sqlite3.Connection) -> None:
 MIGRATIONS = (_create_schema, _minimize_persisted_data)
 
 
+class _SharedReadCache:
+    def __init__(self) -> None:
+        self.write_lock = threading.RLock()
+        self.cache_lock = threading.Lock()
+        self.categories: dict[int, tuple[Category, ...]] = {}
+        self.profiles: dict[tuple[int, int], Profile] = {}
+
+
+_SHARED_CACHE_REGISTRY_LOCK = threading.Lock()
+_SHARED_READ_CACHES: weakref.WeakValueDictionary[str, _SharedReadCache] = (
+    weakref.WeakValueDictionary()
+)
+
+
+def _get_shared_read_cache(path: Path) -> _SharedReadCache:
+    key = os.path.normcase(os.path.realpath(str(path)))
+    with _SHARED_CACHE_REGISTRY_LOCK:
+        cache = _SHARED_READ_CACHES.get(key)
+        if cache is None:
+            cache = _SharedReadCache()
+            _SHARED_READ_CACHES[key] = cache
+        return cache
+
+
 class GitHubTicketsStore:
     def __init__(
         self,
@@ -357,14 +383,15 @@ class GitHubTicketsStore:
         self._path = Path(path)
         self._connection_factory = connection_factory
         self._lock = asyncio.Lock()
-        self._cache_lock = threading.Lock()
+        self._shared_cache = _get_shared_read_cache(self._path)
+        self._cache_lock = self._shared_cache.cache_lock
         self._caches_loaded = False
-        self._categories_cache: dict[int, tuple[Category, ...]] = {}
-        self._profiles_cache: dict[tuple[int, int], Profile] = {}
+        self._categories_cache = self._shared_cache.categories
+        self._profiles_cache = self._shared_cache.profiles
 
     async def initialize(self) -> None:
         async with self._lock:
-            await asyncio.to_thread(self._initialize_sync)
+            await finish_thread(self._initialize_sync)
 
     async def add_category(
         self,
@@ -374,7 +401,7 @@ class GitHubTicketsStore:
     ) -> Category:
         normalized = _normalize_category_name(name)
         async with self._lock:
-            return await asyncio.to_thread(
+            return await finish_thread(
                 self._add_category_sync,
                 guild_id,
                 normalized,
@@ -397,7 +424,7 @@ class GitHubTicketsStore:
         normalized_old_name = old_name.strip().lower()
         normalized_new_name = _normalize_category_name(new_name)
         async with self._lock:
-            return await asyncio.to_thread(
+            return await finish_thread(
                 self._rename_category_sync,
                 guild_id,
                 normalized_old_name,
@@ -406,7 +433,7 @@ class GitHubTicketsStore:
 
     async def delete_category(self, category_id: int) -> bool:
         async with self._lock:
-            return await asyncio.to_thread(self._delete_category_sync, category_id)
+            return await finish_thread(self._delete_category_sync, category_id)
 
     async def save_profile(
         self,
@@ -432,7 +459,7 @@ class GitHubTicketsStore:
             updated_at=updated_at,
         )
         async with self._lock:
-            return await asyncio.to_thread(self._save_profile_sync, profile)
+            return await finish_thread(self._save_profile_sync, profile)
 
     async def get_profile(self, guild_id: int, user_id: int) -> Profile | None:
         with self._cache_lock:
@@ -463,7 +490,7 @@ class GitHubTicketsStore:
 
     async def delete_profile(self, guild_id: int, user_id: int) -> bool:
         async with self._lock:
-            return await asyncio.to_thread(self._delete_profile_sync, guild_id, user_id)
+            return await finish_thread(self._delete_profile_sync, guild_id, user_id)
 
     async def list_profiles_for_category(
         self,
@@ -818,7 +845,7 @@ class GitHubTicketsStore:
 
     async def delete_guild_state(self, guild_id: int) -> bool:
         async with self._lock:
-            return await asyncio.to_thread(self._delete_guild_state_sync, guild_id)
+            return await finish_thread(self._delete_guild_state_sync, guild_id)
 
     async def list_authored_tickets(self, user_id: int) -> tuple[Ticket, ...]:
         async with self._lock:
@@ -856,7 +883,7 @@ class GitHubTicketsStore:
     ) -> tuple[Ticket, ...]:
         deadlines = dict(protection_until_by_guild)
         async with self._lock:
-            return await asyncio.to_thread(
+            return await finish_thread(
                 self._redact_user_sync,
                 user_id,
                 deadlines,
@@ -896,6 +923,33 @@ class GitHubTicketsStore:
         ).fetchall()
         return tuple(_decode_category(row) for row in rows)
 
+    def _load_guild_profiles_with_conn(
+        self, connection: sqlite3.Connection, guild_id: int
+    ) -> tuple[Profile, ...]:
+        rows = connection.execute(
+            "SELECT * FROM profiles WHERE guild_id = ?",
+            (guild_id,),
+        ).fetchall()
+        return tuple(_decode_profile(connection, row) for row in rows)
+
+    def _store_guild_categories_cache(
+        self, guild_id: int, categories: tuple[Category, ...]
+    ) -> None:
+        with self._cache_lock:
+            if categories:
+                self._categories_cache[guild_id] = categories
+            else:
+                self._categories_cache.pop(guild_id, None)
+
+    def _store_guild_profiles_cache(
+        self, guild_id: int, profiles: tuple[Profile, ...]
+    ) -> None:
+        with self._cache_lock:
+            for key in [k for k in self._profiles_cache if k[0] == guild_id]:
+                self._profiles_cache.pop(key, None)
+            for profile in profiles:
+                self._profiles_cache[(profile.guild_id, profile.user_id)] = profile
+
     def _reload_caches_with_conn(self, connection: sqlite3.Connection) -> None:
         categories_by_guild: dict[int, list[Category]] = {}
         for row in connection.execute(
@@ -908,42 +962,20 @@ class GitHubTicketsStore:
             profile = _decode_profile(connection, row)
             profiles[(profile.guild_id, profile.user_id)] = profile
         with self._cache_lock:
-            self._categories_cache = {
-                guild_id: tuple(items)
-                for guild_id, items in categories_by_guild.items()
-            }
-            self._profiles_cache = profiles
+            self._categories_cache.clear()
+            self._categories_cache.update(
+                {
+                    guild_id: tuple(items)
+                    for guild_id, items in categories_by_guild.items()
+                }
+            )
+            self._profiles_cache.clear()
+            self._profiles_cache.update(profiles)
             self._caches_loaded = True
-
-    def _refresh_guild_categories_cache(
-        self, connection: sqlite3.Connection, guild_id: int
-    ) -> None:
-        categories = self._load_guild_categories_with_conn(connection, guild_id)
-        with self._cache_lock:
-            if categories:
-                self._categories_cache[guild_id] = categories
-            else:
-                self._categories_cache.pop(guild_id, None)
-
-    def _refresh_guild_profiles_cache(
-        self, connection: sqlite3.Connection, guild_id: int
-    ) -> None:
-        rows = connection.execute(
-            "SELECT * FROM profiles WHERE guild_id = ?",
-            (guild_id,),
-        ).fetchall()
-        refreshed = [
-            _decode_profile(connection, row) for row in rows
-        ]
-        with self._cache_lock:
-            for key in [k for k in self._profiles_cache if k[0] == guild_id]:
-                self._profiles_cache.pop(key, None)
-            for profile in refreshed:
-                self._profiles_cache[(profile.guild_id, profile.user_id)] = profile
 
     def _initialize_sync(self) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        with closing(self._connect()) as connection:
+        with self._shared_cache.write_lock, closing(self._connect()) as connection:
             apply_migrations(connection, MIGRATIONS, label="GitHub Tickets")
             with connection:
                 _minimize_persisted_data(connection)
@@ -955,42 +987,47 @@ class GitHubTicketsStore:
         name: str,
         created_at: datetime,
     ) -> Category:
-        with closing(self._connect()) as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            try:
-                existing = connection.execute(
-                    "SELECT 1 FROM categories WHERE guild_id = ? AND name = ?",
-                    (guild_id, name),
-                ).fetchone()
-                if existing is not None:
-                    raise CategoryAlreadyExists(name)
-                count = int(
-                    connection.execute(
-                        "SELECT COUNT(*) FROM categories WHERE guild_id = ?",
-                        (guild_id,),
-                    ).fetchone()[0]
-                )
-                if count >= MAX_CATEGORIES:
-                    raise CategoryLimitReached(guild_id)
-                cursor = connection.execute(
-                    """
-                    INSERT INTO categories (guild_id, name, created_at)
-                    VALUES (?, ?, ?)
-                    """,
-                    (guild_id, name, _serialize_datetime(created_at)),
-                )
-                row = connection.execute(
-                    "SELECT * FROM categories WHERE category_id = ?",
-                    (cursor.lastrowid,),
-                ).fetchone()
-                connection.commit()
-            except Exception:
-                connection.rollback()
-                raise
-            self._refresh_guild_categories_cache(connection, guild_id)
-        if row is None:
-            raise RuntimeError("created category could not be loaded")
-        return _decode_category(row)
+        with self._shared_cache.write_lock:
+            with closing(self._connect()) as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                try:
+                    existing = connection.execute(
+                        "SELECT 1 FROM categories WHERE guild_id = ? AND name = ?",
+                        (guild_id, name),
+                    ).fetchone()
+                    if existing is not None:
+                        raise CategoryAlreadyExists(name)
+                    count = int(
+                        connection.execute(
+                            "SELECT COUNT(*) FROM categories WHERE guild_id = ?",
+                            (guild_id,),
+                        ).fetchone()[0]
+                    )
+                    if count >= MAX_CATEGORIES:
+                        raise CategoryLimitReached(guild_id)
+                    cursor = connection.execute(
+                        """
+                        INSERT INTO categories (guild_id, name, created_at)
+                        VALUES (?, ?, ?)
+                        """,
+                        (guild_id, name, _serialize_datetime(created_at)),
+                    )
+                    row = connection.execute(
+                        "SELECT * FROM categories WHERE category_id = ?",
+                        (cursor.lastrowid,),
+                    ).fetchone()
+                    if row is None:
+                        raise RuntimeError("created category could not be loaded")
+                    created = _decode_category(row)
+                    categories = self._load_guild_categories_with_conn(
+                        connection, guild_id
+                    )
+                    connection.commit()
+                except Exception:
+                    connection.rollback()
+                    raise
+                self._store_guild_categories_cache(guild_id, categories)
+            return created
 
     def _list_categories_sync(self, guild_id: int) -> tuple[Category, ...]:
         with closing(self._connect()) as connection:
@@ -1002,42 +1039,49 @@ class GitHubTicketsStore:
         old_name: str,
         new_name: str,
     ) -> Category | None:
-        with closing(self._connect()) as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            try:
-                row = connection.execute(
-                    "SELECT * FROM categories WHERE guild_id = ? AND name = ?",
-                    (guild_id, old_name),
-                ).fetchone()
-                if row is None:
-                    connection.rollback()
-                    return None
-                if old_name != new_name:
-                    existing = connection.execute(
-                        "SELECT 1 FROM categories WHERE guild_id = ? AND name = ?",
-                        (guild_id, new_name),
-                    ).fetchone()
-                    if existing is not None:
-                        raise CategoryAlreadyExists(new_name)
-                    connection.execute(
-                        "UPDATE categories SET name = ? WHERE category_id = ?",
-                        (new_name, row["category_id"]),
-                    )
+        with self._shared_cache.write_lock:
+            with closing(self._connect()) as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                try:
                     row = connection.execute(
-                        "SELECT * FROM categories WHERE category_id = ?",
-                        (row["category_id"],),
+                        "SELECT * FROM categories WHERE guild_id = ? AND name = ?",
+                        (guild_id, old_name),
                     ).fetchone()
-                connection.commit()
-            except Exception:
-                connection.rollback()
-                raise
-            self._refresh_guild_categories_cache(connection, guild_id)
-        if row is None:
-            raise RuntimeError("renamed category could not be loaded")
-        return _decode_category(row)
+                    if row is None:
+                        connection.rollback()
+                        return None
+                    if old_name != new_name:
+                        existing = connection.execute(
+                            "SELECT 1 FROM categories WHERE guild_id = ? AND name = ?",
+                            (guild_id, new_name),
+                        ).fetchone()
+                        if existing is not None:
+                            raise CategoryAlreadyExists(new_name)
+                        connection.execute(
+                            "UPDATE categories SET name = ? WHERE category_id = ?",
+                            (new_name, row["category_id"]),
+                        )
+                        row = connection.execute(
+                            "SELECT * FROM categories WHERE category_id = ?",
+                            (row["category_id"],),
+                        ).fetchone()
+                    if row is None:
+                        raise RuntimeError("renamed category could not be loaded")
+                    renamed = _decode_category(row)
+                    categories = self._load_guild_categories_with_conn(
+                        connection, guild_id
+                    )
+                    profiles = self._load_guild_profiles_with_conn(connection, guild_id)
+                    connection.commit()
+                except Exception:
+                    connection.rollback()
+                    raise
+                self._store_guild_categories_cache(guild_id, categories)
+                self._store_guild_profiles_cache(guild_id, profiles)
+            return renamed
 
     def _delete_category_sync(self, category_id: int) -> bool:
-        with closing(self._connect()) as connection:
+        with self._shared_cache.write_lock, closing(self._connect()) as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 existing = connection.execute(
@@ -1050,35 +1094,45 @@ class GitHubTicketsStore:
                 )
                 connection.execute(
                     """
-                    UPDATE profiles
-                    SET automatic_pings = 0
-                    WHERE automatic_pings = 1
-                      AND NOT EXISTS (
-                          SELECT 1 FROM profile_categories AS pc
-                          WHERE pc.guild_id = profiles.guild_id
-                            AND pc.user_id = profiles.user_id
-                      )
-                    """
+                        UPDATE profiles
+                        SET automatic_pings = 0
+                        WHERE automatic_pings = 1
+                          AND NOT EXISTS (
+                              SELECT 1 FROM profile_categories AS pc
+                              WHERE pc.guild_id = profiles.guild_id
+                                AND pc.user_id = profiles.user_id
+                          )
+                        """
                 )
                 connection.execute(
                     """
-                    DELETE FROM profiles
-                    WHERE github_username IS NULL AND automatic_pings = 0
-                      AND NOT EXISTS (
-                          SELECT 1 FROM profile_categories AS pc
-                          WHERE pc.guild_id = profiles.guild_id
-                            AND pc.user_id = profiles.user_id
-                      )
-                    """
+                        DELETE FROM profiles
+                        WHERE github_username IS NULL AND automatic_pings = 0
+                          AND NOT EXISTS (
+                              SELECT 1 FROM profile_categories AS pc
+                              WHERE pc.guild_id = profiles.guild_id
+                                AND pc.user_id = profiles.user_id
+                          )
+                        """
                 )
+                refreshed_guild_id: int | None = None
+                categories: tuple[Category, ...] = ()
+                profiles: tuple[Profile, ...] = ()
+                if existing is not None and cursor.rowcount > 0:
+                    refreshed_guild_id = int(existing["guild_id"])
+                    categories = self._load_guild_categories_with_conn(
+                        connection, refreshed_guild_id
+                    )
+                    profiles = self._load_guild_profiles_with_conn(
+                        connection, refreshed_guild_id
+                    )
                 connection.commit()
             except Exception:
                 connection.rollback()
                 raise
-            if existing is not None and cursor.rowcount > 0:
-                guild_id = int(existing["guild_id"])
-                self._refresh_guild_categories_cache(connection, guild_id)
-                self._refresh_guild_profiles_cache(connection, guild_id)
+            if refreshed_guild_id is not None:
+                self._store_guild_categories_cache(refreshed_guild_id, categories)
+                self._store_guild_profiles_cache(refreshed_guild_id, profiles)
             return cursor.rowcount > 0
 
     def _save_profile_sync(self, profile: Profile) -> Profile | None:
@@ -1088,7 +1142,7 @@ class GitHubTicketsStore:
         category_ids = profile.category_ids
         automatic_pings = profile.automatic_pings
         updated_at = profile.updated_at
-        with closing(self._connect()) as connection:
+        with self._shared_cache.write_lock, closing(self._connect()) as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 if github_username is None and not category_ids and not automatic_pings:
@@ -1113,14 +1167,14 @@ class GitHubTicketsStore:
 
                 connection.execute(
                     """
-                    INSERT INTO profiles (
-                        guild_id, user_id, github_username, automatic_pings, updated_at
-                    ) VALUES (?, ?, ?, ?, ?)
-                    ON CONFLICT (guild_id, user_id) DO UPDATE SET
-                        github_username = excluded.github_username,
-                        automatic_pings = excluded.automatic_pings,
-                        updated_at = excluded.updated_at
-                    """,
+                        INSERT INTO profiles (
+                            guild_id, user_id, github_username, automatic_pings, updated_at
+                        ) VALUES (?, ?, ?, ?, ?)
+                        ON CONFLICT (guild_id, user_id) DO UPDATE SET
+                            github_username = excluded.github_username,
+                            automatic_pings = excluded.automatic_pings,
+                            updated_at = excluded.updated_at
+                        """,
                     (
                         guild_id,
                         user_id,
@@ -1135,22 +1189,22 @@ class GitHubTicketsStore:
                 )
                 connection.executemany(
                     """
-                    INSERT INTO profile_categories (guild_id, user_id, category_id)
-                    VALUES (?, ?, ?)
-                    """,
+                        INSERT INTO profile_categories (guild_id, user_id, category_id)
+                        VALUES (?, ?, ?)
+                        """,
                     ((guild_id, user_id, category_id) for category_id in category_ids),
                 )
                 row = connection.execute(
                     "SELECT * FROM profiles WHERE guild_id = ? AND user_id = ?",
                     (guild_id, user_id),
                 ).fetchone()
+                if row is None:
+                    raise RuntimeError("saved profile could not be loaded")
+                saved = _decode_profile(connection, row)
                 connection.commit()
             except Exception:
                 connection.rollback()
                 raise
-            if row is None:
-                raise RuntimeError("saved profile could not be loaded")
-            saved = _decode_profile(connection, row)
             with self._cache_lock:
                 self._profiles_cache[(guild_id, user_id)] = saved
             return saved
@@ -1191,7 +1245,7 @@ class GitHubTicketsStore:
             return tuple(_decode_profile(connection, row) for row in rows)
 
     def _delete_profile_sync(self, guild_id: int, user_id: int) -> bool:
-        with closing(self._connect()) as connection:
+        with self._shared_cache.write_lock, closing(self._connect()) as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 cursor = connection.execute(
@@ -2197,7 +2251,7 @@ class GitHubTicketsStore:
                 raise
 
     def _delete_guild_state_sync(self, guild_id: int) -> bool:
-        with closing(self._connect()) as connection:
+        with self._shared_cache.write_lock, closing(self._connect()) as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 changed = 0
@@ -2277,6 +2331,19 @@ class GitHubTicketsStore:
         return tuple(int(row["ticket_id"]) for row in rows)
 
     def _redact_user_sync(
+        self,
+        user_id: int,
+        protection_until_by_guild: dict[int, datetime],
+        updated_at: datetime,
+    ) -> tuple[Ticket, ...]:
+        with self._shared_cache.write_lock:
+            return self._redact_user_locked(
+                user_id,
+                protection_until_by_guild,
+                updated_at,
+            )
+
+    def _redact_user_locked(
         self,
         user_id: int,
         protection_until_by_guild: dict[int, datetime],

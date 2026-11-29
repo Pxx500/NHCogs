@@ -428,26 +428,30 @@ class Honeypot(Cog):
         self.invalidate_settings_cache(role.guild.id)
 
     async def cog_before_invoke(self, ctx: commands.Context) -> None:
+        before = getattr(super(), "cog_before_invoke", None)
+        if callable(before):
+            await before(ctx)
         if getattr(ctx, "guild", None) is not None:
             guild_id = ctx.guild.id
             self._settings_commands_in_flight[guild_id] = (
                 self._settings_commands_in_flight.get(guild_id, 0) + 1
             )
+            ctx._honeypot_settings_in_flight_guild_id = guild_id
             self.invalidate_settings_cache(guild_id)
-        before = getattr(super(), "cog_before_invoke", None)
-        if callable(before):
-            await before(ctx)
 
     async def cog_after_invoke(self, ctx: commands.Context) -> commands.Context | None:
         """Finish command cleanup without AAA3A_utils' redundant success reaction."""
-        if getattr(ctx, "guild", None) is not None:
-            guild_id = ctx.guild.id
-            remaining = self._settings_commands_in_flight.get(guild_id, 0) - 1
+        in_flight_guild_id = getattr(ctx, "_honeypot_settings_in_flight_guild_id", None)
+        if in_flight_guild_id is not None:
+            ctx._honeypot_settings_in_flight_guild_id = None
+            remaining = self._settings_commands_in_flight.get(in_flight_guild_id, 0) - 1
             if remaining > 0:
-                self._settings_commands_in_flight[guild_id] = remaining
+                self._settings_commands_in_flight[in_flight_guild_id] = remaining
             else:
-                self._settings_commands_in_flight.pop(guild_id, None)
-            self.invalidate_settings_cache(guild_id)
+                self._settings_commands_in_flight.pop(in_flight_guild_id, None)
+            self.invalidate_settings_cache(in_flight_guild_id)
+        elif getattr(ctx, "guild", None) is not None:
+            self.invalidate_settings_cache(ctx.guild.id)
         if isinstance(ctx.command, commands.Group) and (
             ctx.invoked_subcommand is not None or not ctx.command.invoke_without_command
         ):
@@ -1077,26 +1081,29 @@ class Honeypot(Cog):
             )
 
     async def _close_stores(self) -> None:
-        first_error: Exception | None = None
+        first_error: BaseException | None = None
         try:
             await self._message_registry.close()
-        except Exception as error:
+        except BaseException as error:
             first_error = error
-            log.exception("Failed to close Honeypot message registry")
+            if not isinstance(error, asyncio.CancelledError):
+                log.exception("Failed to close Honeypot message registry")
         try:
             self._intent_backlog.close()
-        except Exception as error:
+        except BaseException as error:
             if first_error is None:
                 first_error = error
-            log.exception("Failed to close Honeypot intent backlog")
+            if not isinstance(error, asyncio.CancelledError):
+                log.exception("Failed to close Honeypot intent backlog")
         close_case_store = getattr(self._case_store, "close", None)
         if callable(close_case_store):
             try:
                 close_case_store()
-            except Exception as error:
+            except BaseException as error:
                 if first_error is None:
                     first_error = error
-                log.exception("Failed to close Honeypot detection case store")
+                if not isinstance(error, asyncio.CancelledError):
+                    log.exception("Failed to close Honeypot detection case store")
         if first_error is not None:
             raise first_error
 
@@ -1123,8 +1130,9 @@ class Honeypot(Cog):
             self._settings_commands_in_flight.clear()
             try:
                 await self._close_stores()
-            except Exception:
-                log.exception("Failed to close Honeypot stores after startup error")
+            except BaseException as close_error:
+                if not isinstance(close_error, asyncio.CancelledError):
+                    log.exception("Failed to close Honeypot stores after startup error")
             raise
         await joinwatch_state.cutover_live_state(self)
         await self._run_detection_reconciliation()
@@ -1215,7 +1223,7 @@ class Honeypot(Cog):
             await asyncio.gather(*pending, return_exceptions=True)
         tasks_set.clear()
 
-    async def cog_unload(self) -> None:
+    async def _stop_background_work(self) -> None:
         await self._cancel_owned_task(self._intent_backlog_task)
         self._intent_backlog_task = None
         await self._stop_research_dumps()
@@ -1255,13 +1263,18 @@ class Honeypot(Cog):
         await self._cancel_task_group(self._case_review_tasks)
         await self._cancel_task_group(self._initial_image_scan_tasks)
         self._initial_image_scan_batches.clear()
-        self._settings_cache_enabled = False
-        self.invalidate_settings_cache()
-        self._settings_commands_in_flight.clear()
+
+    async def cog_unload(self) -> None:
         try:
-            await self._close_stores()
+            await self._stop_background_work()
         finally:
-            await super().cog_unload()
+            self._settings_cache_enabled = False
+            self.invalidate_settings_cache()
+            self._settings_commands_in_flight.clear()
+            try:
+                await self._close_stores()
+            finally:
+                await super().cog_unload()
 
     @tasks.loop(minutes=1)
     async def purge_cache_cleanup_loop(self) -> None:

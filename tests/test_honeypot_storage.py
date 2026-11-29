@@ -158,6 +158,24 @@ class SharedStorageTests(unittest.TestCase):
         self.assertFalse(manager.is_persistent)
         self.assertIsNone(manager._connection)
 
+    def test_nested_transaction_rolls_back_together_with_outer_transaction(self):
+        storage = load_storage_module()
+        manager = storage.SQLiteConnectionManager(self.database_path, persistent=True)
+        try:
+            with manager.transaction() as conn:
+                conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+            with self.assertRaisesRegex(RuntimeError, "abort outer"):
+                with manager.transaction() as outer:
+                    outer.execute("INSERT INTO items VALUES (1)")
+                    with manager.transaction() as inner:
+                        inner.execute("INSERT INTO items VALUES (2)")
+                    raise RuntimeError("abort outer")
+            with manager.connection() as verify:
+                ids = [row["id"] for row in verify.execute("SELECT id FROM items")]
+            self.assertEqual(ids, [])
+        finally:
+            manager.close()
+
 
 if __name__ == "__main__":
     unittest.main()
