@@ -10,7 +10,7 @@ from datetime import date, datetime, timezone
 from itertools import chain, groupby
 from pathlib import Path
 from types import MappingProxyType
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 from uuid import uuid4
 
 from NHCogs.storage import SQLiteConnectionManager
@@ -18,6 +18,7 @@ from NHCogs.storage import SQLiteConnectionManager
 from .arguments import ArgumentSignatureError, argument_signature
 from .migration_state import MigrationPhase
 
+LINK_PREVIEW_LENGTH = 60
 MAX_NAME_LENGTH = 100
 MAX_RESPONSE_LENGTH = 2_000
 MAX_ACCESS_IDS = 25
@@ -50,8 +51,19 @@ def command_preview(content: str | None, match_start: int | None = None) -> str:
         try:
             url = urlsplit(text.removeprefix("<").removesuffix(">"))
             if url.hostname:
-                kind = "GIF" if url.path.lower().endswith(".gif") else "Link"
-                return f"{kind} · {url.hostname}"[:60]
+                path = unquote(url.path.rstrip("/"))
+                destination = url.hostname + path
+                if url.hostname in {"cdn.discordapp.com", "media.discordapp.net"} and path.startswith("/attachments/"):
+                    destination = path.rsplit("/", 1)[-1]
+                elif path.startswith("/wiki/"):
+                    destination = path.removeprefix("/wiki/").replace("_", " ")
+                if url.fragment:
+                    destination += "#" + unquote(url.fragment)
+                destination = " ".join(destination.split())
+                if len(destination) > LINK_PREVIEW_LENGTH:
+                    half = LINK_PREVIEW_LENGTH // 2
+                    return destination[:half - 1] + "…" + destination[-half:]
+                return destination
         except ValueError:
             pass
     start = max(0, (match_start or 0) - 15)

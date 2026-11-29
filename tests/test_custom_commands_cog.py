@@ -820,11 +820,13 @@ class CustomCommandSlashTests(unittest.IsolatedAsyncioTestCase):
         first = self.interaction.edit_original_response.await_args.kwargs["view"]
         self.assertEqual(len(first.select.options), 20)
         self.assertIn("preview 19", first.children[1].content)
+        navigation = first.children[-1].children
+        self.assertEqual([button.label for button in navigation], ["Previous", "Search", "Next"])
         click = mock.AsyncMock()
-        await first.children[-1].children[1].callback(click)
+        await navigation[2].callback(click)
         last = click.edit_original_response.await_args.kwargs["view"]
         self.assertEqual([option.value for option in last.select.options], ["cmd20"])
-        await last.children[-1].children[-1].callback(click)
+        await last.children[-1].children[1].callback(click)
         modal = click.response.send_modal.await_args.args[0]
         self.assertIsNotNone(modal.timeout)
         self.assertFalse(modal.term.required)

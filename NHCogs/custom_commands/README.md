@@ -12,7 +12,8 @@ channel. For commands with placeholders, type the arguments after the name in th
 same field, for example `lookup copper pipe` for a command named `lookup`.
 
 Enter `list` to browse this channel's available commands privately, 20 per page.
-Each entry shows a short response preview. Select a name in **Run a command from this page**
+Each entry shows a short response preview. For links, it shows the wiki page name, Discord attachment filename,
+or destination address. Select a name in **Run a command from this page**
 to execute it. **Search** checks names and visible response text across the whole catalog,
 showing name matches first. When a link matches the search text, its preview shows the
 matching part of the address. **Clear search** or submitting an empty search returns to

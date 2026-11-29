@@ -88,18 +88,21 @@ class CommandResults(discord.ui.LayoutView):
         if pages > 1 or catalog:
             navigation = discord.ui.ActionRow()
             if pages > 1:
-                for label, target in (("Previous", page - 1), ("Next", page + 1)):
-                    button = discord.ui.Button(label=label, disabled=not 0 <= target < pages)
-                    button.callback = partial(self.turn, page=target)
-                    navigation.add_item(button)
+                previous = discord.ui.Button(label="Previous", disabled=page == 0)
+                previous.callback = partial(self.turn, page=page - 1)
+                navigation.add_item(previous)
             if catalog:
                 search = discord.ui.Button(label="Search", style=discord.ButtonStyle.primary)
                 search.callback = self.search
                 navigation.add_item(search)
-                if query:
-                    clear = discord.ui.Button(label="Clear search")
-                    clear.callback = partial(self.turn, page=0, query="")
-                    navigation.add_item(clear)
+            if pages > 1:
+                next_page = discord.ui.Button(label="Next", disabled=page == pages - 1)
+                next_page.callback = partial(self.turn, page=page + 1)
+                navigation.add_item(next_page)
+            if catalog and query:
+                clear = discord.ui.Button(label="Clear search")
+                clear.callback = partial(self.turn, page=0, query="")
+                navigation.add_item(clear)
             self.add_item(navigation)
 
     async def interaction_check(self, interaction):
