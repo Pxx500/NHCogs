@@ -42,9 +42,7 @@ def _boundary(value: str) -> datetime | int:
     return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
 
 
-def _has_content(message, kind: str | None) -> bool:
-    if kind is None:
-        return True
+def _has_content(message, kind: str) -> bool:
     if kind == "attachments":
         return bool(message.attachments)
     if kind == "embeds":
@@ -113,7 +111,11 @@ class DumpOptions:
             value = message.id if isinstance(boundary, int) else message.created_at
             if (after and value <= boundary) or (not after and value >= boundary):
                 return False
-        return (self.author_id is None or message.author.id == self.author_id) and _has_content(message, self.has)
+        if self.author_id is not None and message.author.id != self.author_id:
+            return False
+        return self.has is None or any(
+            _has_content(part, self.has) for part in (message, *message.message_snapshots)
+        )
 
     def metadata(self) -> dict:
         return {
@@ -228,20 +230,11 @@ def _json_line(value: dict) -> bytes:
     return (json.dumps(value, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
 
 
-def _message_record(message, channel_id: int) -> dict:
-    reference = message.reference
+def _content_record(message) -> dict:
     return {
-        "message_id": str(message.id),
-        "channel_id": str(channel_id),
         "message_created_at": message.created_at.isoformat(),
         "message_edited_at": message.edited_at.isoformat() if message.edited_at else None,
         "message_type": message.type.value,
-        "author": {
-            "id": str(message.author.id),
-            "name": message.author.name,
-            "display_name": message.author.display_name,
-            "bot": message.author.bot,
-        },
         "content": message.content,
         "embeds": [embed.to_dict() for embed in message.embeds],
         "attachments": [
@@ -255,9 +248,26 @@ def _message_record(message, channel_id: int) -> dict:
             }
             for attachment in message.attachments
         ],
+    }
+
+
+def _message_record(message, channel_id: int) -> dict:
+    reference = message.reference
+    return {
+        "message_id": str(message.id),
+        "channel_id": str(channel_id),
+        "author": {
+            "id": str(message.author.id),
+            "name": message.author.name,
+            "display_name": message.author.display_name,
+            "bot": message.author.bot,
+        },
+        **_content_record(message),
+        "message_snapshots": [_content_record(snapshot) for snapshot in message.message_snapshots],
         "reference": None
         if reference is None
         else {
+            "type": reference.type.value,
             "message_id": str(reference.message_id) if reference.message_id else None,
             "channel_id": str(reference.channel_id),
             "guild_id": str(reference.guild_id) if reference.guild_id else None,
@@ -305,12 +315,18 @@ class _AttachmentFiles:
     async def capture(self, message, record):
         self.progress.phase = "attachments"
         try:
-            for index, (attachment, item) in enumerate(zip(message.attachments, record["attachments"], strict=True), 1):
-                leaf = attachment.filename.replace("\\", "/").rsplit("/", 1)[-1]
-                safe = re.sub(r"[^A-Za-z0-9._-]", "_", leaf)[:150] or "attachment"
-                item.update(await self._download(attachment, f"{message.id}_{index:02d}_{safe}"))
+            await self._capture_files(message, record, str(message.id))
+            snapshots = zip(message.message_snapshots, record["message_snapshots"], strict=True)
+            for index, (snapshot, snapshot_record) in enumerate(snapshots, 1):
+                await self._capture_files(snapshot, snapshot_record, f"{message.id}_forward{index:02d}")
         finally:
             self.progress.phase = "reading"
+
+    async def _capture_files(self, message, record, prefix):
+        for index, (attachment, item) in enumerate(zip(message.attachments, record["attachments"], strict=True), 1):
+            leaf = attachment.filename.replace("\\", "/").rsplit("/", 1)[-1]
+            safe = re.sub(r"[^A-Za-z0-9._-]", "_", leaf)[:150] or "attachment"
+            item.update(await self._download(attachment, f"{prefix}_{index:02d}_{safe}"))
 
     async def _download(self, attachment, stem):
         for attempt in range(_ATTACHMENT_DOWNLOAD_ATTEMPTS):
@@ -524,7 +540,7 @@ async def dump_channels(
             files.extend(downloads.files)
     progress.phase = "packaging"
     metadata = {
-        "format_version": 2,
+        "format_version": 3,
         "export_type": "channel_history_dump",
         "complete": not failures and not progress.attachments_failed,
         "attachment_errors": progress.attachments_failed,
