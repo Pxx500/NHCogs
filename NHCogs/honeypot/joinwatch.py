@@ -296,6 +296,11 @@ async def _apply_joinwatch_assignment_actions_locked(
             if data.get("test"):
                 await joinwatch_state.delete_pending_assignment(cog, guild, member_id)
                 continue
+            owner = getattr(cog, "_joinwatch_verification", None)
+            if owner is not None and owner.timers_blocked(guild):
+                continue
+            if data.get("startup_grace_until") and now < datetime.fromisoformat(data["expires_at"]):
+                continue
             action_label, failed = await _execute_joinwatch_action(
                 cog,
                 guild,
@@ -409,6 +414,10 @@ async def _apply_joinwatch_assignment_actions_locked(
             expires_at = datetime.fromisoformat(typing.cast(str, data["expires_at"]))
         except (KeyError, TypeError, ValueError):
             expires_at = now + timedelta(minutes=guild_settings.joinwatch_auto_role_timer_minutes)
+        if data.get("startup_grace_until") and not data.get("restore_incident"):
+            expires_at = max(
+                expires_at, now + timedelta(minutes=guild_settings.joinwatch_auto_role_timer_minutes)
+            )
         await joinwatch_state.store_pending_role(
             cog,
             member,
@@ -663,6 +672,8 @@ async def joinwatch_auto_role_loop(cog) -> None:
         try:
             owner = getattr(cog, "_joinwatch_verification", None)
             if owner is not None:
+                if not await owner.prepare_timers(guild):
+                    continue
                 await owner.settle_history(guild)
             guild_settings = await read_guild_settings(
                 cog.config.guild(guild), keys=JOINWATCH_SETTING_KEYS
