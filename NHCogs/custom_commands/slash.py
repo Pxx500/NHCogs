@@ -24,13 +24,24 @@ def clip_markdown(text, budget):
 def preview_line(name, preview, *, budget):
     label = discord.utils.escape_markdown(name)
     text = discord.utils.escape_markdown(preview)
-    line = f"**{label}** · {text}"
+    gap = "\u2003"
+    line = f"**{label}**{gap}{text}"
     if len(line.encode("utf-16-le")) <= budget * 2:
         return line
-    available = budget - len("**** · ")
+    available = budget - 4 - len(gap)
     label = clip_markdown(label, available - min(24, len(text.encode("utf-16-le")) // 2))
-    text = clip_markdown(text, available - len(label.encode("utf-16-le")) // 2)
-    return f"**{label}** · {text}"
+    remaining = available - len(label.encode("utf-16-le")) // 2
+    if preview.lower().startswith(("http://", "https://")) and " " not in preview:
+        encoded = preview.replace("`", "%60").encode("utf-16-le")
+        if len(encoded) > remaining * 2:
+            # Keep the destination recognizable without making a shortened URL clickable
+            head = (remaining - 3) // 2
+            tail = remaining - 3 - head
+            prefix = encoded[:2 * head].decode("utf-16-le", errors="ignore")
+            suffix = encoded[-2 * tail:].decode("utf-16-le", errors="ignore")
+            return f"**{label}**{gap}`{prefix}…{suffix}`"
+    return f"**{label}**{gap}{clip_markdown(text, remaining)}"
+
 
 
 class CatalogSearch(discord.ui.Modal):
@@ -88,18 +99,21 @@ class CommandResults(discord.ui.LayoutView):
         if pages > 1 or catalog:
             navigation = discord.ui.ActionRow()
             if pages > 1:
-                for label, target in (("Previous", page - 1), ("Next", page + 1)):
-                    button = discord.ui.Button(label=label, disabled=not 0 <= target < pages)
-                    button.callback = partial(self.turn, page=target)
-                    navigation.add_item(button)
+                previous = discord.ui.Button(label="Previous", disabled=page == 0)
+                previous.callback = partial(self.turn, page=page - 1)
+                navigation.add_item(previous)
             if catalog:
                 search = discord.ui.Button(label="Search", style=discord.ButtonStyle.primary)
                 search.callback = self.search
                 navigation.add_item(search)
-                if query:
-                    clear = discord.ui.Button(label="Clear search")
-                    clear.callback = partial(self.turn, page=0, query="")
-                    navigation.add_item(clear)
+            if pages > 1:
+                next_page = discord.ui.Button(label="Next", disabled=page == pages - 1)
+                next_page.callback = partial(self.turn, page=page + 1)
+                navigation.add_item(next_page)
+            if catalog and query:
+                clear = discord.ui.Button(label="Clear search")
+                clear.callback = partial(self.turn, page=0, query="")
+                navigation.add_item(clear)
             self.add_item(navigation)
 
     async def interaction_check(self, interaction):

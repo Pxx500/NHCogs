@@ -10,7 +10,6 @@ from datetime import date, datetime, timezone
 from itertools import chain, groupby
 from pathlib import Path
 from types import MappingProxyType
-from urllib.parse import urlsplit
 from uuid import uuid4
 
 from NHCogs.storage import SQLiteConnectionManager
@@ -18,6 +17,7 @@ from NHCogs.storage import SQLiteConnectionManager
 from .arguments import ArgumentSignatureError, argument_signature
 from .migration_state import MigrationPhase
 
+PREVIEW_LENGTH = 56
 MAX_NAME_LENGTH = 100
 MAX_RESPONSE_LENGTH = 2_000
 MAX_ACCESS_IDS = 25
@@ -46,16 +46,11 @@ def command_preview(content: str | None, match_start: int | None = None) -> str:
     if content is None:
         return "[redacted]"
     text = " ".join(content.split())
-    if match_start is None and " " not in text and text.lstrip("<").lower().startswith(("http://", "https://")):
-        try:
-            url = urlsplit(text.removeprefix("<").removesuffix(">"))
-            if url.hostname:
-                kind = "GIF" if url.path.lower().endswith(".gif") else "Link"
-                return f"{kind} · {url.hostname}"[:60]
-        except ValueError:
-            pass
+    address = text.removeprefix("<").removesuffix(">")
+    if (match_start is None or len(text) <= PREVIEW_LENGTH) and " " not in address and address.lower().startswith(("http://", "https://")):
+        return address
     start = max(0, (match_start or 0) - 15)
-    end = start + 56
+    end = start + PREVIEW_LENGTH
     return ("…" if start else "") + text[start:end] + ("…" if end < len(text) else "")
 
 
@@ -698,7 +693,10 @@ class CustomCommandCatalog:
                     name_offset = name.find(folded_query)
                     if name_offset >= 0:
                         rank = int(name_offset != 0)
-                        preview = command_preview(first["content"])
+                        extra_responses = 0
+                        if not folded_query and first["content"] is not None:
+                            extra_responses = sum(1 for _ in responses)
+                        preview = f"{1 + extra_responses} responses" if extra_responses else command_preview(first["content"])
                     elif search_text and first["content"] is not None:
                         for row in chain((first,), responses):
                             text = " ".join(row["content"].split())

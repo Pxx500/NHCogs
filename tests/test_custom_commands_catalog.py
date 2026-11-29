@@ -61,6 +61,12 @@ catalog, migration_state = load_catalog_modules()
 
 
 class CustomCommandCatalogTests(unittest.IsolatedAsyncioTestCase):
+    def test_link_previews_preserve_the_address(self):
+        url = "https://cdn.discordapp.com/attachments/123/456/boiler%20setup.gif?ex=123#image"
+        for response in (url, f"<{url}>"):
+            with self.subTest(response=response):
+                self.assertEqual(catalog.command_preview(response), url)
+
     async def test_catalog_search_orders_names_before_visible_response_matches(self):
         with TemporaryDirectory() as directory:
             store = catalog.CustomCommandCatalog(Path(directory) / "commands.sqlite")
@@ -74,12 +80,14 @@ class CustomCommandCatalogTests(unittest.IsolatedAsyncioTestCase):
                     responses=(catalog.ResponseDraft("first"), catalog.ResponseDraft("intro " * 20 + "Railcraft boiler")),
                 )
             facts = {"user_id": 2, "role_ids": set(), "channel_id": 4, "private": False}
+            await store.create(guild_id=1, name="hello", author_id=2, author_name="Mod",
+                               responses=(catalog.ResponseDraft("Hi!"),))
             hits = await store.browse(1, "RAILCRAFT", search_text=True, **facts)
             self.assertEqual([name for name, _ in hits], ["railcraft", "boiler"])
             self.assertIn("Railcraft boiler", hits[1][1])
             self.assertEqual(await store.browse(1, "railcraft", search_text=False, **facts), [("railcraft", "first")])
             self.assertEqual(dict(await store.browse(1, "", search_text=True, **facts)),
-                             {"boiler": "first", "hidden": "[redacted]", "railcraft": "first"})
+                             {"boiler": "2 responses", "hello": "Hi!", "hidden": "[redacted]", "railcraft": "2 responses"})
 
     async def test_search_normalizes_names_and_shows_matching_response_text(self):
         with TemporaryDirectory() as directory:
@@ -91,7 +99,7 @@ class CustomCommandCatalogTests(unittest.IsolatedAsyncioTestCase):
                            catalog.ResponseDraft("ß" * 75 + " Große\n Straße")),
             )
             facts = {"user_id": 2, "role_ids": set(), "channel_id": 4, "private": False}
-            for term, excerpt in (("Straße", "Link · wiki.gtnh.eu"), ("stargate", "Stargate"),
+            for term, excerpt in (("Straße", "Stargate"), ("stargate", "Stargate"),
                                   ("GROSSE  STRASSE", "Große Straße")):
                 with self.subTest(query=term):
                     hits = await store.browse(1, term, search_text=True, **facts)

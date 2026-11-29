@@ -702,7 +702,7 @@ class CustomCommandSlashTests(unittest.IsolatedAsyncioTestCase):
         await first.children[-1].children[1].callback(click)
         edit = click.edit_original_response.await_args.kwargs
         self.assertIn("allowed_mentions", edit)
-        self.assertEqual(edit["view"].children[1].text, "**pipes6** · preview")
+        self.assertEqual(edit["view"].children[1].text, "**pipes6**\u2003preview")
         await first.children[1].accessory.callback(mock.AsyncMock())
         self.subject.run_cc.assert_not_awaited()
         await first.on_timeout()
@@ -772,7 +772,7 @@ class CustomCommandSlashTests(unittest.IsolatedAsyncioTestCase):
         message = self.interaction.edit_original_response.await_args.kwargs
         self.interaction.response.defer.assert_awaited_once_with(ephemeral=True)
         section = message["view"].children[1]
-        self.assertEqual(section.text, "**pipes** · example")
+        self.assertEqual(section.text, "**pipes**\u2003example")
         click = mock.AsyncMock()
         await section.accessory.callback(click)
         self.subject.run_cc.assert_awaited_once_with(click, self.interaction, self.pipes, "")
@@ -807,9 +807,21 @@ class CustomCommandSlashTests(unittest.IsolatedAsyncioTestCase):
         lines = view.children[1].content.splitlines()
         self.assertEqual(len(lines), 20)
         for line, option, (name, _) in zip(lines, view.select.options, entries, strict=True):
-            self.assertIn("** · " + r"\*", line)
+            self.assertIn("**\u2003" + r"\*", line)
             self.assertFalse(line.endswith("\\…"))
             self.assertEqual(option.value, name)
+        displays = view.children[0].content + view.children[1].content
+        self.assertLessEqual(len(displays.encode("utf-16-le")) // 2, 4000)
+
+    async def test_catalog_clips_long_urls_as_text_with_both_ends_visible(self):
+        url = "https://example.org/" + "path/" * 80 + "boiler.gif"
+        entries = [(str(i), url) for i in range(20)]
+        view = cog.CommandResults(self.subject, self.interaction, "", entries, "", catalog=True)
+        lines = view.children[1].content.splitlines()
+        self.assertEqual(len(lines), 20)
+        self.assertTrue(lines[0].startswith("**0**\u2003`https://example.org/"))
+        self.assertTrue(lines[0].endswith("boiler.gif`"))
+        self.assertIn("\u2026", lines[0])
         displays = view.children[0].content + view.children[1].content
         self.assertLessEqual(len(displays.encode("utf-16-le")) // 2, 4000)
 
@@ -820,11 +832,13 @@ class CustomCommandSlashTests(unittest.IsolatedAsyncioTestCase):
         first = self.interaction.edit_original_response.await_args.kwargs["view"]
         self.assertEqual(len(first.select.options), 20)
         self.assertIn("preview 19", first.children[1].content)
+        navigation = first.children[-1].children
+        self.assertEqual([button.label for button in navigation], ["Previous", "Search", "Next"])
         click = mock.AsyncMock()
-        await first.children[-1].children[1].callback(click)
+        await navigation[2].callback(click)
         last = click.edit_original_response.await_args.kwargs["view"]
         self.assertEqual([option.value for option in last.select.options], ["cmd20"])
-        await last.children[-1].children[-1].callback(click)
+        await last.children[-1].children[1].callback(click)
         modal = click.response.send_modal.await_args.args[0]
         self.assertIsNotNone(modal.timeout)
         self.assertFalse(modal.term.required)
