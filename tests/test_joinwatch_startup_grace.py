@@ -28,6 +28,7 @@ class _Clock(datetime):
 async def _saved_runtime(honeypot, *, expires_at=NOW - timedelta(days=7)):
     runtime, channels = _configured_group_runtime(honeypot)
     member, cog = runtime.member, runtime.cog
+    cog.bot.uptime = NOW.replace(tzinfo=None)
     member.roles.append(runtime.role)
     member.guild.me = SimpleNamespace(id=999)
     member.guild.ban = mock.AsyncMock()
@@ -85,6 +86,34 @@ def _running(honeypot, runtime):
 
 
 class JoinwatchStartupGraceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cog_update_preserves_deadlines_until_red_restarts(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
+            runtime, channels = await _saved_runtime(honeypot)
+            cog, guild = runtime.cog, runtime.member.guild
+            with _running(honeypot, runtime):
+                await runtime.owner.restore()
+                _Clock.current += timedelta(hours=2)
+                newcomer = copy.copy(runtime.member)
+                newcomer.id += 1
+                normal_deadline = _Clock.current + timedelta(minutes=30)
+                await honeypot.joinwatch_state.store_pending_role(cog, newcomer, runtime.role.id, normal_deadline)
+                await runtime.owner.close()
+                reloaded = runtime.module.JoinwatchVerification(cog)
+                cog._joinwatch_verification = reloaded
+                self.addAsyncCleanup(reloaded.close)
+                await reloaded.restore()
+                for member, expected in ((runtime.member, NOW + timedelta(days=1)), (newcomer, normal_deadline)):
+                    entry = await honeypot.joinwatch_state.read_row(cog, guild, member.id, "pending_role")
+                    self.assertEqual(datetime.fromisoformat(entry["expires_at"]), expected)
+                channels[89].send.assert_awaited_once()
+
+                _Clock.current += timedelta(minutes=10)
+                cog.bot.uptime = _Clock.current.replace(tzinfo=None)
+                await reloaded.restore()
+                for member in (runtime.member, newcomer):
+                    entry = await honeypot.joinwatch_state.read_row(cog, guild, member.id, "pending_role")
+                    self.assertEqual(datetime.fromisoformat(entry["expires_at"]), _Clock.current + timedelta(days=1))
+
     async def test_late_role_application_starts_a_full_normal_timer_and_keeps_grace(self):
         for minutes in (30, 1440):
             with self.subTest(minutes=minutes), TemporaryDirectory() as directory:

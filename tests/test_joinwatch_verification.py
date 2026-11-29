@@ -128,7 +128,7 @@ def _runtime(honeypot):
         setattr(config, key, lambda key=key: _Value(raw[key]))
     cog = SimpleNamespace(
         config=SimpleNamespace(guild=lambda _guild: config),
-        bot=SimpleNamespace(guilds=[guild], get_cog=lambda _name: None),
+        bot=SimpleNamespace(guilds=[guild], get_cog=lambda _name: None, uptime=now.replace(tzinfo=None)),
         _is_protected_member=mock.AsyncMock(return_value=False),
         _punitive_effect_allowed=mock.AsyncMock(return_value=True),
         _missing_role_assignment_permission=mock.Mock(return_value=None),
@@ -643,7 +643,7 @@ class VerificationLifecycleTests(unittest.IsolatedAsyncioTestCase):
             runtime = _runtime(honeypot)
             deadline = runtime.now + timedelta(hours=1)
             runtime.raw["joinwatch_pending_roles"]["20"] = {
-                "role_id": 51, "applied_at": runtime.now.isoformat(),
+                "role_id": 51, "applied_at": (runtime.now - timedelta(hours=1)).isoformat(),
                 "expires_at": deadline.isoformat(),
             }
             captcha = importlib.import_module(f"{honeypot.__package__}.captcha")
