@@ -296,6 +296,11 @@ async def _apply_joinwatch_assignment_actions_locked(
             if data.get("test"):
                 await joinwatch_state.delete_pending_assignment(cog, guild, member_id)
                 continue
+            owner = getattr(cog, "_joinwatch_verification", None)
+            if owner is not None and owner.timers_blocked(guild):
+                continue
+            if data.get("startup_grace_until") and now < datetime.fromisoformat(data["expires_at"]):
+                continue
             action_label, failed = await _execute_joinwatch_action(
                 cog,
                 guild,

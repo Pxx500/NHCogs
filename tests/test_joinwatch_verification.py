@@ -165,7 +165,7 @@ def _configured_group_runtime(honeypot):
     ])])
     channels = {
         88: SimpleNamespace(id=88, fetch_message=mock.AsyncMock(return_value=panel),
-                            permissions_for=lambda _role: SimpleNamespace(view_channel=True)),
+                            permissions_for=lambda _role: SimpleNamespace(view_channel=True, read_message_history=True)),
         89: SimpleNamespace(id=89, send=mock.AsyncMock()),
     }
     runtime.raw.update(joinwatch_groups_enabled=True, joinwatch_group_admission_times=[],

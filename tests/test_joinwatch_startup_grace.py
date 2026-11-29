@@ -51,6 +51,7 @@ async def _saved_runtime(honeypot, *, expires_at=NOW - timedelta(days=7)):
         applied_at=NOW - timedelta(days=8),
         incident={
             "incident_id": "saved-incident",
+            "history": {"enrolled_at": (NOW - timedelta(days=8)).isoformat()},
             "member_id": member.id,
             "captcha_enabled": True,
             "verification_state": "active",
@@ -96,7 +97,8 @@ class JoinwatchStartupGraceTests(unittest.IsolatedAsyncioTestCase):
                     await honeypot.joinwatch_state.store_pending_assignment(
                         runtime.cog, runtime.member, runtime.role.id, NOW - timedelta(days=7),
                         expires_at=NOW - timedelta(days=6),
-                        incident={"incident_id": "delayed-incident", "captcha_enabled": True,
+                        incident={"incident_id": "delayed-incident",
+                                  "history": {"enrolled_at": (NOW - timedelta(days=7)).isoformat()}, "captcha_enabled": True,
                                   "member_id": runtime.member.id, "source": "join"},
                     )
                     with _running(honeypot, runtime):
@@ -109,6 +111,131 @@ class JoinwatchStartupGraceTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn(runtime.role, runtime.member.roles)
                     guild.ban.assert_not_awaited()
                     await runtime.owner.close()
+
+    async def test_absent_member_with_due_assignment_waits_for_protected_deadline(self):
+        for existing in (None, NOW + timedelta(days=3)):
+            with self.subTest(existing=existing), TemporaryDirectory() as directory:
+                with _isolated_honeypot_modules(Path(directory)) as honeypot:
+                    runtime, _ = await _saved_runtime(honeypot)
+                    member, cog = runtime.member, runtime.cog
+                    await honeypot.joinwatch_state.delete_row(cog, member.guild, member.id, "pending_role")
+                    assignment = {"role_id": runtime.role.id, "apply_at": (NOW - timedelta(days=7)).isoformat()}
+                    if existing:
+                        assignment["expires_at"] = existing.isoformat()
+                    await honeypot.joinwatch_state.write_row(cog, member.guild, member.id, "pending_assignment", assignment)
+                    cog._get_member_or_fetch = mock.AsyncMock(return_value=None)
+                    with _running(honeypot, runtime):
+                        await runtime.owner.restore()
+                        deadline = existing or NOW + timedelta(days=1)
+                        _Clock.current = deadline - timedelta(seconds=1)
+                        await honeypot.joinwatch.joinwatch_auto_role_loop(cog)
+                        member.guild.ban.assert_not_awaited()
+                        _Clock.current = deadline
+                        await honeypot.joinwatch.joinwatch_auto_role_loop(cog)
+                        await honeypot.joinwatch.joinwatch_auto_role_loop(cog)
+                        member.guild.ban.assert_awaited_once()
+                    await runtime.owner.close()
+
+    async def test_unreadable_panel_for_original_role_blocks_timers_and_new_cases_keep_normal_deadlines(self):
+        with TemporaryDirectory() as directory:
+            with _isolated_honeypot_modules(Path(directory)) as honeypot:
+                runtime, channels = await _saved_runtime(honeypot)
+                self.addAsyncCleanup(runtime.owner.close)
+                member, cog = runtime.member, runtime.cog
+                new_role = SimpleNamespace(id=52)
+                member.guild.get_role = {51: runtime.role, 52: new_role}.get
+                runtime.raw["joinwatch_auto_role_id"] = new_role.id
+                channels[88].permissions_for = lambda role: SimpleNamespace(view_channel=True, read_message_history=role == new_role)
+                with _running(honeypot, runtime):
+                    await runtime.owner.restore()
+                    await honeypot.joinwatch.joinwatch_auto_role_loop(cog)
+                    member.guild.ban.assert_not_awaited()
+                    _Clock.current += timedelta(hours=3)
+                    newcomer = copy.copy(member)
+                    newcomer.id += 1
+                    normal_deadline = _Clock.current + timedelta(minutes=30)
+                    await honeypot.joinwatch_state.store_pending_role(cog, newcomer, new_role.id, normal_deadline)
+                    channels[88].permissions_for = lambda role: SimpleNamespace(view_channel=True, read_message_history=True)
+                    self.assertTrue(await runtime.owner.prepare_timers(member.guild))
+                    old = await honeypot.joinwatch_state.read_row(cog, member.guild, member.id, "pending_role")
+                    new = await honeypot.joinwatch_state.read_row(cog, member.guild, newcomer.id, "pending_role")
+                    self.assertEqual(datetime.fromisoformat(old["expires_at"]), _Clock.current + timedelta(days=1))
+                    self.assertEqual(datetime.fromisoformat(new["expires_at"]), normal_deadline)
+
+    async def test_deleted_role_settles_only_its_own_case_after_guild_is_available(self):
+        with TemporaryDirectory() as directory:
+            with _isolated_honeypot_modules(Path(directory)) as honeypot:
+                runtime, _ = await _saved_runtime(honeypot)
+                self.addAsyncCleanup(runtime.owner.close)
+                cog, member = runtime.cog, runtime.member
+                guild = member.guild
+                state = honeypot.joinwatch_state
+                entry = await state.read_row(cog, guild, member.id, "pending_role")
+                await state.write_row(cog, guild, 99, "pending_role", {
+                    **entry, "incident_id": "deleted-role", "role_id": 999,
+                })
+                with _running(honeypot, runtime):
+                    guild.unavailable = True
+                    await runtime.owner.restore()
+                    self.assertIsNotNone(await state.read_row(cog, guild, 99, "pending_role"))
+                    guild.unavailable = False
+                    self.assertTrue(await runtime.owner.prepare_timers(guild))
+                    self.assertIsNone(await state.read_row(cog, guild, 99, "pending_role"))
+                    active = await state.read_row(cog, guild, member.id, "pending_role")
+                    self.assertEqual(datetime.fromisoformat(active["expires_at"]), NOW + timedelta(days=1))
+                    guild.ban.assert_not_awaited()
+
+    async def test_initial_read_failure_is_retried_per_guild(self):
+        with TemporaryDirectory() as directory:
+            with _isolated_honeypot_modules(Path(directory)) as honeypot:
+                runtime, _ = await _saved_runtime(honeypot)
+                self.addAsyncCleanup(runtime.owner.close)
+                guild = runtime.member.guild
+                other = SimpleNamespace(id=11, get_member=lambda _: None)
+                runtime.cog.bot.guilds.append(other)
+                settle = runtime.owner.settle_history
+                first = True
+
+                async def fail_once(target, **kwargs):
+                    nonlocal first
+                    if target is guild and first:
+                        first = False
+                        raise sqlite3.OperationalError("database is locked")
+                    await settle(target, **kwargs)
+
+                with _running(honeypot, runtime), mock.patch.object(runtime.owner, "settle_history", side_effect=fail_once):
+                    await runtime.owner.restore()
+                    self.assertTrue(runtime.owner.timers_blocked(guild))
+                    self.assertFalse(runtime.owner.timers_blocked(other))
+                    _Clock.current += timedelta(hours=4)
+                    self.assertTrue(await runtime.owner.prepare_timers(guild))
+                    saved = await honeypot.joinwatch_state.read_row(runtime.cog, guild, runtime.member.id, "pending_role")
+                    self.assertEqual(datetime.fromisoformat(saved["expires_at"]), _Clock.current + timedelta(days=1))
+
+    async def test_incident_moved_while_checking_panel_gets_protected_in_current_row(self):
+        with TemporaryDirectory() as directory:
+            with _isolated_honeypot_modules(Path(directory)) as honeypot:
+                runtime, channels = await _saved_runtime(honeypot)
+                self.addAsyncCleanup(runtime.owner.close)
+                cog, member = runtime.cog, runtime.member
+                state = honeypot.joinwatch_state
+                entry = await state.read_row(cog, member.guild, member.id, "pending_role")
+                await state.delete_row(cog, member.guild, member.id, "pending_role")
+                await state.write_row(cog, member.guild, member.id, "pending_assignment", entry)
+                panel = channels[88].fetch_message.return_value
+
+                async def rejoin(_message_id):
+                    await state.write_row(cog, member.guild, member.id, "pending_role", entry)
+                    await state.delete_row(cog, member.guild, member.id, "pending_assignment")
+                    return panel
+
+                channels[88].fetch_message.side_effect = rejoin
+                with _running(honeypot, runtime):
+                    await runtime.owner.restore()
+                    await honeypot.joinwatch.joinwatch_auto_role_loop(cog)
+                member.guild.ban.assert_not_awaited()
+                saved = await state.read_row(cog, member.guild, member.id, "pending_role")
+                self.assertEqual(datetime.fromisoformat(saved["expires_at"]), NOW + timedelta(days=1))
 
     async def test_future_deadlines_get_at_least_24_hours_without_shortening_later_ones(self):
         for remaining in (timedelta(hours=1), timedelta(days=3)):

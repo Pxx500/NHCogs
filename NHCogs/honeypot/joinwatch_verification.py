@@ -34,6 +34,13 @@ class VerificationResult:
     incident_id: str | None = None
 
 
+@dataclass
+class _StartupTimers:
+    started: datetime
+    restored: bool = False
+    error: str | None = None
+
+
 class JoinwatchVerification:
     """Keep eligibility in the existing active-penalty register, not in sessions."""
 
@@ -45,7 +52,7 @@ class JoinwatchVerification:
         self._deleted_challenges: set[tuple] = set()
         self._group_locks: dict[int, asyncio.Lock] = {}
         self._cancelled_waves: set[tuple[int, str]] = set()
-        self._startup_grace_pending: dict[int, str | None] = {}
+        self._startup_grace_pending: dict[int, _StartupTimers] = {}
 
     async def capture_enrollment(self, member, entry):
         """Capture available context before restriction without fetching Discord data."""
@@ -820,7 +827,7 @@ class JoinwatchVerification:
             self.cog, member.guild, entry, role_status, destination=channel, member=member,
         )
 
-    async def configuration_issues(self, guild, *, require_panel=True) -> tuple[str, ...]:
+    async def configuration_issues(self, guild, *, require_panel=True, restored_roles=()) -> tuple[str, ...]:
         settings = await self._settings(guild)
         issues = []
         role_id = settings.get("joinwatch_auto_role_id")
@@ -851,8 +858,14 @@ class JoinwatchVerification:
             )
             if missing:
                 issues.append(missing)
-            if not private and role is not None and not channel.permissions_for(role).view_channel:
-                issues.append("The JoinWatch role must be able to view the CAPTCHA channel")
+            if not private:
+                for required_id in {role_id, *restored_roles} - {None}:
+                    required_role = guild.get_role(required_id)
+                    if required_role is None:
+                        continue
+                    access = channel.permissions_for(required_role)
+                    if not (access.view_channel and access.read_message_history):
+                        issues.append(f"JoinWatch role {required_id} must be able to view the CAPTCHA channel and read its history")
         if require_panel and (issue := await self._panel_issue(guild, settings)):
             issues.append(issue)
         return tuple(issues)
@@ -880,26 +893,32 @@ class JoinwatchVerification:
             raise ValueError("\n".join(issues))
 
     async def restore(self):
-        self._startup_grace_pending = dict.fromkeys(guild.id for guild in self.cog.bot.guilds)
-        queued = []
-        for guild in self.cog.bot.guilds:
-            await self.settle_history(guild, adopt=True)
-            pending = (await joinwatch_state.open_maps(self.cog, guild))["pending_role"]
-            for user_id, entry in pending.items():
-                if entry.get("history_terminal"):
-                    continue
-                member = guild.get_member(int(user_id))
-                if member is None:
-                    continue
-                if entry.get("verification_state") == "release_pending":
-                    await self.start(member)
-                elif entry.get("challenge") and entry.get("incident_id"):
-                    queued.append((self._key(member, entry), entry["challenge"]))
-                if entry.get("effect_at"):
-                    await self._record_enrollment(guild, entry)
-        self._start_fill(queued)
+        started = datetime.now(timezone.utc)
+        self._startup_grace_pending = {guild.id: _StartupTimers(started) for guild in self.cog.bot.guilds}
         for guild in self.cog.bot.guilds:
             await self.prepare_timers(guild)
+
+    async def _restore_guild(self, guild):
+        queued = []
+        await self.settle_history(guild, adopt=True)
+        pending = (await joinwatch_state.open_maps(self.cog, guild))["pending_role"]
+        for user_id, entry in pending.items():
+            if entry.get("history_terminal"):
+                continue
+            member = guild.get_member(int(user_id))
+            if member is None:
+                continue
+            if entry.get("verification_state") == "release_pending":
+                await self.start(member)
+            elif entry.get("challenge") and entry.get("incident_id"):
+                queued.append((self._key(member, entry), entry["challenge"]))
+            if entry.get("effect_at"):
+                await self._record_enrollment(guild, entry)
+        self._start_fill(queued)
+
+    def timers_blocked(self, guild):
+        restore = getattr(self.cog, "_joinwatch_restore_task", None)
+        return guild.id in self._startup_grace_pending or (restore is not None and not restore.done())
 
     @staticmethod
     def _unfinished(entry):
@@ -909,29 +928,45 @@ class JoinwatchVerification:
             or entry.get("verification_state") == "release_pending"
         )
 
+    async def _startup_incidents(self, guild, started):
+        open_cases = await joinwatch_state.open_maps(self.cog, guild)
+        incidents = {}
+        captcha_roles = set()
+        for kind in ("pending_role", "pending_assignment"):
+            for user_key, entry in open_cases[kind].items():
+                if not self._unfinished(entry):
+                    continue
+                enrolled_at = (entry.get("history") or {}).get("enrolled_at")
+                if enrolled_at and datetime.fromisoformat(enrolled_at) > started:
+                    continue
+                incidents.setdefault(int(user_key), set()).add(entry["incident_id"])
+                if entry.get("captcha_enabled") and guild.get_role(entry["role_id"]) is not None:
+                    captcha_roles.add(entry["role_id"])
+        return incidents, captcha_roles
+
     async def prepare_timers(self, guild) -> bool:
         """Keep restored timers blocked until CAPTCHA and durable grace are ready."""
-        if guild.id not in self._startup_grace_pending:
+        startup = self._startup_grace_pending.get(guild.id)
+        if startup is None:
             return True
+        if getattr(guild, "unavailable", False):
+            return False
         try:
-            open_cases = await joinwatch_state.open_maps(self.cog, guild)
-            if any(
-                entry.get("captcha_enabled")
-                for kind in ("pending_role", "pending_assignment")
-                for entry in open_cases[kind].values()
-                if self._unfinished(entry)
-            ):
-                issues = await self.configuration_issues(guild)
+            if not startup.restored:
+                await self._restore_guild(guild)
+                startup.restored = True
+            incidents, captcha_roles = await self._startup_incidents(guild, startup.started)
+            if captcha_roles:
+                issues = await self.configuration_issues(guild, restored_roles=captcha_roles)
                 if issues:
                     raise ValueError(", ".join(issues))
             grace_until = datetime.now(timezone.utc) + STARTUP_GRACE
-            protected = await self._protect_startup_deadlines(guild, open_cases, grace_until)
+            protected = await self._protect_startup_deadlines(guild, incidents, grace_until)
         except Exception as error:
-            log.exception("JoinWatch timer startup is blocked for guild %s", guild.id)
             reason = str(error)
-            previous = self._startup_grace_pending[guild.id]
-            self._startup_grace_pending[guild.id] = reason
-            if previous != reason:
+            if startup.error != reason:
+                startup.error = reason
+                log.exception("JoinWatch timer startup is blocked for guild %s", guild.id)
                 try:
                     await self.cog._record_operational_failure(
                         guild.id, "joinwatch_startup_grace", f"JoinWatch timer startup is blocked: {reason}"
@@ -946,18 +981,24 @@ class JoinwatchVerification:
             await self._publish_startup_grace(guild, len(protected), grace_until)
         return True
 
-    async def _protect_startup_deadlines(self, guild, open_cases, grace_until):
+    async def _protect_startup_deadlines(self, guild, incidents, grace_until):
         protected = set()
-        for store_name in ("joinwatch_pending_roles", "joinwatch_pending_role_assignments"):
-            kind = joinwatch_state.kind_for_store(store_name)
-            for user_key in open_cases[kind]:
-                user_id = int(user_key)
-                async with joinwatch_state.member_lock(self.cog, guild.id, user_id):
-                    entry = await joinwatch_state.read_row(self.cog, guild, user_id, kind)
-                    if not self._unfinished(entry):
+        for user_id, incident_ids in incidents.items():
+            async with joinwatch_state.member_lock(self.cog, guild.id, user_id):
+                rows = await joinwatch_state.rows_for_member(self.cog, guild, user_id)
+                for kind, store_name in (("pending_role", "joinwatch_pending_roles"),
+                                         ("pending_assignment", "joinwatch_pending_role_assignments")):
+                    entry = rows.get(kind)
+                    if not self._unfinished(entry) or entry.get("incident_id") not in incident_ids:
                         continue
-                    old_deadline = datetime.fromisoformat(entry["expires_at"])
-                    entry["expires_at"] = max(old_deadline, grace_until).isoformat()
+                    if entry.get("captcha_enabled") and guild.get_role(entry["role_id"]) is None:
+                        if not await self.finish(guild, user_id, entry, "role_missing", store_name=store_name):
+                            raise RuntimeError("Could not close a restored JoinWatch case with a deleted role")
+                        continue
+                    deadline = grace_until
+                    if entry.get("expires_at"):
+                        deadline = max(deadline, datetime.fromisoformat(entry["expires_at"]))
+                    entry["expires_at"] = deadline.isoformat()
                     entry["startup_grace_until"] = grace_until.isoformat()
                     self.event(entry, "startup_grace", now=grace_until - STARTUP_GRACE)
                     if not await self.persist_history(guild, user_id, entry, store_name=store_name):
