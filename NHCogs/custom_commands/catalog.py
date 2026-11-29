@@ -710,7 +710,10 @@ class CustomCommandCatalog:
                     name_offset = name.find(folded_query)
                     if name_offset >= 0:
                         rank = int(name_offset != 0)
-                        preview = command_preview(first["content"])
+                        extra_responses = 0
+                        if not folded_query and first["content"] is not None:
+                            extra_responses = sum(1 for _ in responses)
+                        preview = f"{1 + extra_responses} responses" if extra_responses else command_preview(first["content"])
                     elif search_text and first["content"] is not None:
                         for row in chain((first,), responses):
                             text = " ".join(row["content"].split())
