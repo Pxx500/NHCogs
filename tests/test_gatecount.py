@@ -87,6 +87,7 @@ class _Cog:
 def _load_nhmisc():
     load_shared_storage()
     discord = types.ModuleType("discord")
+    discord.Thread = type("Thread", (), {})
     discord.Color = _Color
     discord.Embed = _Embed
     discord.AllowedMentions = _AllowedMentions

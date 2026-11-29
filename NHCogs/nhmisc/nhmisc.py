@@ -117,6 +117,7 @@ _InteractionResult = TypeVar("_InteractionResult")
 DEFAULT_VCJUMPING_VISIT_COUNT = 3
 DEFAULT_VCJUMPING_WINDOW_SECONDS = 30
 ACHIEVEMENT_INTERACTION_DB_TIMEOUT_SECONDS = 15
+MEMBER_EXPORT_TIMEOUT_SECONDS = 120
 DEFAULT_ACTIVITY_DETAIL_RETENTION_DAYS = 31
 DEFAULT_ACTIVITY_HISTORY_RETENTION_DAYS = -1
 RETENTION_CONFIRMATION = "I understand"
@@ -4150,9 +4151,14 @@ class NHMisc(commands.Cog):
             ) from error
 
         guild = ctx.guild
-        if not guild.chunked:
-            await guild.chunk(cache=True)
-        members = guild.members
+        if not guild.unavailable and not guild.chunked:
+            try:
+                await asyncio.wait_for(guild.chunk(cache=True), timeout=MEMBER_EXPORT_TIMEOUT_SECONDS)
+            except asyncio.TimeoutError as error:
+                raise commands.UserFeedbackCheckFailure(
+                    "Fetching the member list timed out. Try again later"
+                ) from error
+        members = tuple(guild.members)
         if guild.unavailable or not guild.chunked or len(members) != guild.member_count:
             raise commands.UserFeedbackCheckFailure("Discord's member list is incomplete. Try again later")
 
@@ -4165,7 +4171,8 @@ class NHMisc(commands.Cog):
             for member in members
         )
         try:
-            export = build_csv_export(
+            export = await asyncio.to_thread(
+                build_csv_export,
                 ("user_id", "handle", "display_name", "server_nickname", "account_created_at", "joined_at"),
                 rows, guild.filesize_limit, "userdump",
             )
@@ -7622,7 +7629,8 @@ class NHMisc(commands.Cog):
         export_name: str,
         feedback: str,
     ) -> None:
-        if self._channel_is_public(ctx):
+        thread = ctx.channel if isinstance(ctx.channel, discord.Thread) else None
+        if not (thread and thread.is_private()) and self._channel_is_public(ctx):
             log.info(
                 "%s refused in public channel %s for guild %s",
                 export_name,
@@ -7638,7 +7646,7 @@ class NHMisc(commands.Cog):
             bot_permissions = ctx.channel.permissions_for(ctx.guild.me)
             missing_permissions = tuple(
                 name
-                for name in ("view_channel", "send_messages", "attach_files")
+                for name in ("view_channel", "send_messages_in_threads" if thread else "send_messages", "attach_files")
                 if not bool(getattr(bot_permissions, name, False))
             )
         if missing_permissions:

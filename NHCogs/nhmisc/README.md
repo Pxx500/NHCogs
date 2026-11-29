@@ -706,10 +706,11 @@ Moderators use the CSV from `[p]userdump` to automate the analysis of suspected 
 waves and the banning of confirmed bots. Account creation and server join times help
 identify groups for review, and the exported user IDs identify which accounts to ban.
 
-Run `[p]userdump` in a channel hidden from `@everyone` to download a UTF-8 CSV of
+Run `[p]userdump` in a channel hidden from `@everyone` or a private thread to download a UTF-8 CSV of
 all current server members, including bot accounts. It requires Manage Messages,
 the Server Members intent, and permission for the bot to view the channel, send
-messages and attach files. It can run independently of role analytics.
+messages and attach files in that destination. It can run independently of role analytics.
+If Discord does not return the member list within two minutes, no partial file is sent.
 
 Each row contains `user_id`, `handle`, `display_name` (the name shown on the server),
 `server_nickname` (blank if unset), `account_created_at` and `joined_at`. Both dates
