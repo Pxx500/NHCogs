@@ -1457,7 +1457,7 @@ class Honeypot(Cog):
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message) -> None:
         if await intent_backlog.queue_if_unavailable(self, message):
-            return None
+            return
         admission_lock = None
         if (
             message.guild is not None
@@ -1470,15 +1470,21 @@ class Honeypot(Cog):
             await admission_lock.acquire()
         try:
             gif_detected = await gif_detector.on_message(self, message)
-            result = await detection.on_message(
+            detected = await detection.on_message(
                 self, message, admission_lock=admission_lock
             )
         finally:
             if admission_lock is not None:
                 admission_lock.release()
         if not gif_detected:
-            await gif_detector.schedule_remote_media_fallback(self, message)
-        return result
+            gif_detected = await gif_detector.schedule_remote_media_fallback(self, message)
+        if admission_lock is None or detected or gif_detected or intent_backlog.REPLAY_ADMITTED_AT.get() is not None:
+            return
+        trigger = self.bot.get_cog("MessageTriggers")
+        if trigger is not None and trigger.has_rules(message.guild.id):
+            traps = await self.config.guild(message.guild).get_raw("honeypot_channels", default=[])
+            if message.channel.id not in traps:
+                await trigger.respond(message)
 
     @tasks.loop(minutes=1)
     async def joinwatch_auto_role_loop(self) -> None:
@@ -1557,6 +1563,7 @@ class Honeypot(Cog):
         phases = {
             "starting": "Preparing channel dump",
             "reading": f"Reading #{progress.channel_name}",
+            "attachments": f"Downloading attachments from #{progress.channel_name}",
             "packaging": "Packing ZIP files",
             "uploading": "Uploading ZIP files",
         }
@@ -1565,15 +1572,18 @@ class Honeypot(Cog):
             f"**Research dump: {status}**\n"
             f"Stage: {phases[progress.phase]}\n"
             f"Source channels: {len(progress.counts)}\n"
-            f"Messages read: {sum(progress.counts.values()):,}\n"
+            f"Messages exported: {sum(progress.counts.values()):,}\n"
             f"Current log date: {current}\n"
             f"Elapsed: {hours:02}:{minutes:02}:{seconds:02}"
         )
         if progress.retry_until is not None:
             remaining = max(0, int(progress.retry_until - asyncio.get_running_loop().time()))
             text += f"\nWaiting for Discord, retry in {remaining}s"
+        if progress.attachments_downloaded or progress.attachments_failed or progress.phase == "attachments":
+            text += (f"\nAttachments: {progress.attachments_downloaded} downloaded, "
+                     f"{progress.attachments_failed} failed, {progress.attachment_bytes / (1024 ** 2):.1f} MiB received")
         if status == "incomplete":
-            text += "\nSome history couldn't be read. The ZIP contains the fetched data and error metadata"
+            text += "\nSome history or attachments couldn't be read. See the error metadata in the ZIP"
         return text
 
     async def _research_dump_update_status(self, ctx, message, progress, started, status="running") -> bool:
@@ -1598,11 +1608,11 @@ class Honeypot(Cog):
             if not await self._research_dump_update_status(ctx, message, progress, started):
                 return
 
-    @research.command(name="dump", usage="<channel_id> [channel_ids...]", ignore_extra=False)
+    @research.command(name="dump", usage="<channel_id> [channel_ids...] [--limit N] [--after DATE/ID] [--before DATE/ID] [--order newest/oldest] [--author ID] [--has attachments/images/videos/embeds/links] [--attachments]", ignore_extra=False)
     async def research_dump(
         self,
         ctx: commands.Context,
-        *channel_ids: int,
+        *, arguments: str = "",
     ) -> None:
         """Dump one or more text channels by ID, with progress updates"""
         mentions = discord.AllowedMentions.none()
@@ -1612,11 +1622,16 @@ class Honeypot(Cog):
                 allowed_mentions=mentions,
             )
             return
-        if not channel_ids:
-            await ctx.send(_("Provide at least one channel ID"), allowed_mentions=mentions)
+        if not arguments.strip():
+            await ctx.send_help(ctx.command)
+            return
+        try:
+            channel_ids, options = research_export.parse_arguments(arguments)
+        except ValueError as error:
+            await ctx.send(str(error), allowed_mentions=mentions)
             return
         channels = []
-        for channel_id in dict.fromkeys(channel_ids):
+        for channel_id in channel_ids:
             channel = ctx.guild.get_channel(channel_id)
             if not isinstance(channel, discord.TextChannel) or channel.guild.id != ctx.guild.id:
                 await ctx.send(
@@ -1644,9 +1659,9 @@ class Honeypot(Cog):
             )
             return
 
-        await self._run_research_dump(ctx, channels)
+        await self._run_research_dump(ctx, channels, options)
 
-    async def _run_research_dump(self, ctx, channels) -> None:
+    async def _run_research_dump(self, ctx, channels, options) -> None:
         mentions = discord.AllowedMentions.none()
         run = _ResearchDumpRun(
             asyncio.current_task(),
@@ -1673,6 +1688,7 @@ class Honeypot(Cog):
                 upload_limit=ctx.guild.filesize_limit,
                 cutoff=cutoff,
                 progress=run.progress,
+                options=options,
             )
             for archive in result.archives:
                 if not self._channel_is_private(ctx.guild, ctx.channel):

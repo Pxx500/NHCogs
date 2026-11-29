@@ -6527,7 +6527,7 @@ class NHMisc(commands.Cog):
         if not counts:
             await ctx.send("No recorded server emoji usage for this selection")
             return
-        period_label = "Since tracking began" if days is None else f"Last {days} days (UTC)"
+        period_label = "All time" if days is None else f"Last {days} days (UTC)"
         location = f"#{target.name}" if target is not None else ctx.guild.name
         selected = counts[:amount]
         row_icons = await self._load_emoji_chart_icons(selected)
@@ -6541,19 +6541,17 @@ class NHMisc(commands.Cog):
             filename="emojichart.png",
             row_icons=row_icons,
         )
+        ranking = "\n".join(
+            f"**{index}.** {row.emoji.mention} Messages: {row.message_uses:,} | "
+            f"Reactions: {row.reaction_uses:,} | Total: {row.total:,}"
+            for index, row in enumerate(selected, start=1)
+        )
         embed = discord.Embed(
             title=f"Emoji usage - {location}",
             description=(f"{period_label}\nMessages count each emoji once per message. "
-                         "Reactions show additions minus removals, including super reactions."),
+                         f"Reactions show additions minus removals, including super reactions.\n\n{ranking}"),
             color=discord.Color.blue(),
         )
-        for index, row in enumerate(selected, start=1):
-            embed.add_field(
-                name=f"{index}. :{row.emoji.name}:",
-                value=(f"{row.emoji.mention}\nMessages: {row.message_uses:,} | "
-                       f"Reactions: {row.reaction_uses:,} | Total: {row.total:,}"),
-                inline=False,
-            )
         await ctx.send(embed=embed, file=file, allowed_mentions=discord.AllowedMentions.none())
 
     async def _load_emoji_chart_icons(self, rows: list[EmojiCount]) -> list[bytes | None]:

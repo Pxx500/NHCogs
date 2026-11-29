@@ -22,6 +22,31 @@ from tests.harness import (
 
 
 class DetectionAdmissionTests(DetectionPipelineTestCase):
+    async def test_only_fresh_unflagged_messages_outside_traps_reach_triggers(self):
+        with TemporaryDirectory() as directory:
+            with _isolated_honeypot_modules(Path(directory)) as honeypot:
+                bot = _Bot()
+                trigger = SimpleNamespace(has_rules=lambda guild_id: True, respond=mock.AsyncMock())
+                bot.get_cog = lambda name: trigger if name == "MessageTriggers" else None
+                cog = honeypot.Honeypot(bot, _operational_support())
+                message = self._message(honeypot, attachment_count=0)
+                settings = {"enabled": False, "honeypot_channels": []}
+                self._configure_public_boundary(cog, settings)
+                await cog.on_message(message)
+                trigger.respond.assert_awaited_once_with(message)
+                trigger.respond.reset_mock()
+                settings["honeypot_channels"].append(message.channel.id)
+                await cog.on_message(message)
+                settings["honeypot_channels"].clear()
+                token = honeypot.intent_backlog.REPLAY_ADMITTED_AT.set(datetime.now(timezone.utc))
+                try:
+                    await cog.on_message(message)
+                finally:
+                    honeypot.intent_backlog.REPLAY_ADMITTED_AT.reset(token)
+                with mock.patch.object(honeypot.detection, "on_message", return_value=True):
+                    await cog.on_message(message)
+                trigger.respond.assert_not_awaited()
+
     async def test_bot_messages_are_registered_before_detection_filters(self):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
