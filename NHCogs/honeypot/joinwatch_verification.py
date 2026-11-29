@@ -1080,7 +1080,11 @@ class JoinwatchVerification:
         return count
 
     def _start_fill(self, entries):
-        if not entries:
+        if (
+            not entries
+            or self.preparation.closed
+            or getattr(self.cog, "_unloading", False)
+        ):
             return
         task = asyncio.create_task(self._fill_preparation(entries))
         self._fill_tasks.add(task)
@@ -1088,10 +1092,25 @@ class JoinwatchVerification:
 
     async def _fill_preparation(self, entries):
         for key, descriptors in entries:
+            if (
+                self.preparation.closed
+                or getattr(self.cog, "_unloading", False)
+            ):
+                return
             if key in self._deleted_challenges:
                 continue
             while not self.preparation.request(key, descriptors):
+                if (
+                    self.preparation.closed
+                    or getattr(self.cog, "_unloading", False)
+                ):
+                    return
                 await self.preparation.wait()
+                if (
+                    self.preparation.closed
+                    or getattr(self.cog, "_unloading", False)
+                ):
+                    return
                 if key in self._deleted_challenges:
                     break
 

@@ -1,5 +1,7 @@
 import asyncio
 import logging
+import time
+import types
 import typing
 from collections import defaultdict, deque
 from dataclasses import dataclass
@@ -14,6 +16,8 @@ from redbot.core import Config, commands, modlog
 from redbot.core.bot import Red
 from redbot.core.data_manager import cog_data_path
 from redbot.core.i18n import Translator, cog_i18n
+
+from NHCogs.storage import close_sqlite_async, finish_thread, get_path_coordination
 
 from .. import command_overview
 from . import (
@@ -111,6 +115,7 @@ IMAGE_SCAN_EXTENSIONS = imagescan.IMAGE_SCAN_EXTENSIONS
 IMAGE_SCAN_MAX_ATTACHMENTS = imagescan.IMAGE_SCAN_MAX_ATTACHMENTS
 DETECTION_ATTACHMENT_TIMEOUT_SECONDS = detection_runtime.DETECTION_ATTACHMENT_TIMEOUT_SECONDS
 DETECTION_HEARTBEAT_INTERVAL_SECONDS = 60.0
+HOT_SETTINGS_CACHE_TTL_SECONDS = 10.0
 RESEARCH_DUMP_PROGRESS_INTERVAL_SECONDS = 30.0
 JOINWATCH_PRUNE_INTERVAL_SECONDS = 24 * 60 * 60
 
@@ -155,6 +160,172 @@ IMAGE_ATTACHMENT_EXTENSIONS = imagescan.IMAGE_ATTACHMENT_EXTENSIONS
 
 
 
+class _InvalidatingAsyncContext:
+    def __init__(
+        self,
+        wrapped: typing.Any,
+        guild_id: int,
+        invalidate: typing.Callable[[int], None],
+    ) -> None:
+        self._wrapped = wrapped
+        self._guild_id = guild_id
+        self._invalidate = invalidate
+
+    def __await__(self):
+        return self._wrapped.__await__()
+
+    async def __aenter__(self):
+        return await self._wrapped.__aenter__()
+
+    async def __aexit__(self, exc_type, exc, tb):
+        try:
+            return await self._wrapped.__aexit__(exc_type, exc, tb)
+        finally:
+            self._invalidate(self._guild_id)
+
+
+class _InvalidatingAllProxy:
+    def __init__(
+        self,
+        raw_all: typing.Any,
+        guild_id: int,
+        invalidate: typing.Callable[[int], None],
+    ) -> None:
+        self._raw_all = raw_all
+        self._guild_id = guild_id
+        self._invalidate = invalidate
+
+    def __call__(self, *args: typing.Any, **kwargs: typing.Any) -> typing.Any:
+        result = self._raw_all(*args, **kwargs)
+        if hasattr(result, "__aenter__") and hasattr(result, "__aexit__"):
+            return _InvalidatingAsyncContext(result, self._guild_id, self._invalidate)
+        return result
+
+    def __getattr__(self, name: str) -> typing.Any:
+        return getattr(self._raw_all, name)
+
+
+class _InvalidatingGroupProxy:
+    _WRITE_METHODS = frozenset({"set", "set_raw", "clear", "clear_raw"})
+    _DIRECT_READ_METHODS = frozenset({"get_raw", "register_guild", "stats"})
+
+    def __init__(
+        self,
+        raw: typing.Any,
+        guild_id: int,
+        invalidate: typing.Callable[[int], None],
+    ) -> None:
+        self._raw = raw
+        self._guild_id = guild_id
+        self._invalidate = invalidate
+
+    def __call__(self, *args: typing.Any, **kwargs: typing.Any) -> typing.Any:
+        result = self._raw(*args, **kwargs)
+        if hasattr(result, "__aenter__") and hasattr(result, "__aexit__"):
+            return _InvalidatingAsyncContext(result, self._guild_id, self._invalidate)
+        return result
+
+    def __getattr__(self, name: str) -> typing.Any:
+        attr = getattr(self._raw, name)
+        if name in self._WRITE_METHODS and callable(attr):
+            async def _wrapped_write(*args: typing.Any, **kwargs: typing.Any) -> typing.Any:
+                try:
+                    return await attr(*args, **kwargs)
+                finally:
+                    self._invalidate(self._guild_id)
+
+            return _wrapped_write
+        if name == "all" and callable(attr):
+            return _InvalidatingAllProxy(attr, self._guild_id, self._invalidate)
+        if name == "get_attr" and callable(attr):
+            def _wrapped_get_attr(*args: typing.Any, **kwargs: typing.Any) -> typing.Any:
+                return _InvalidatingGroupProxy(
+                    attr(*args, **kwargs), self._guild_id, self._invalidate
+                )
+
+            return _wrapped_get_attr
+        if (
+            name.startswith("_")
+            or name in self._DIRECT_READ_METHODS
+            or isinstance(
+                attr,
+                (types.MethodType, types.FunctionType, types.BuiltinFunctionType),
+            )
+        ):
+            return attr
+        if any(callable(getattr(attr, method, None)) for method in self._WRITE_METHODS):
+            return _InvalidatingGroupProxy(attr, self._guild_id, self._invalidate)
+        return attr
+
+
+class _InvalidatingCallableProxy:
+    def __init__(
+        self,
+        raw_callable: typing.Any,
+        kwarg_name: str,
+        guild_id_from_arg: typing.Callable[[typing.Any], int | None],
+        invalidate: typing.Callable[[int | None], None],
+    ) -> None:
+        self._raw_callable = raw_callable
+        self._kwarg_name = kwarg_name
+        self._guild_id_from_arg = guild_id_from_arg
+        self._invalidate = invalidate
+
+    def __call__(self, *args: typing.Any, **kwargs: typing.Any) -> typing.Any:
+        raw_group = self._raw_callable(*args, **kwargs)
+        target = args[0] if args else kwargs.get(self._kwarg_name)
+        guild_id = None if target is None else self._guild_id_from_arg(target)
+        if guild_id is None:
+            return raw_group
+        return _InvalidatingGroupProxy(raw_group, guild_id, self._invalidate)
+
+    def __getattr__(self, name: str) -> typing.Any:
+        return getattr(self._raw_callable, name)
+
+
+class _InvalidatingConfigProxy:
+    def __init__(
+        self,
+        raw: typing.Any,
+        invalidate: typing.Callable[[int | None], None],
+    ) -> None:
+        self._raw = raw
+        self._invalidate = invalidate
+
+    @property
+    def guild(self) -> typing.Any:
+        return _InvalidatingCallableProxy(
+            self._raw.guild,
+            "guild",
+            lambda target: (
+                int(target.id) if getattr(target, "id", None) is not None else None
+            ),
+            self._invalidate,
+        )
+
+    @guild.setter
+    def guild(self, value: typing.Any) -> None:
+        self._raw.guild = value
+        self._invalidate(None)
+
+    @property
+    def guild_from_id(self) -> typing.Any:
+        return _InvalidatingCallableProxy(
+            self._raw.guild_from_id,
+            "guild_id",
+            int,
+            self._invalidate,
+        )
+
+    @guild_from_id.setter
+    def guild_from_id(self, value: typing.Any) -> None:
+        self._raw.guild_from_id = value
+        self._invalidate(None)
+
+    def __getattr__(self, name: str) -> typing.Any:
+        return getattr(self._raw, name)
+
+
 @cog_i18n(_)
 class Honeypot(Cog):
     """Detect and review suspicious activity with honeypot channels, image scanning, and join monitoring."""
@@ -176,8 +347,9 @@ class Honeypot(Cog):
     def __init__(self, bot: Red, support) -> None:
         super().__init__(bot=bot)
         self._support = support
+        self._init_settings_cache()
 
-        self.config: Config = Config.get_conf(
+        self.config = Config.get_conf(
             self,
             identifier=self.CONFIG_IDENTIFIER,
             force_registration=True,
@@ -238,6 +410,95 @@ class Honeypot(Cog):
         self._detection_heartbeat_interval_seconds = DETECTION_HEARTBEAT_INTERVAL_SECONDS
         self._detection_operation_handlers = OperationHandlerRegistry()
 
+    @property
+    def config(self) -> typing.Any:
+        return self._config_proxy
+
+    @config.setter
+    def config(self, value: typing.Any) -> None:
+        self._raw_config = value
+        self._config_proxy = _InvalidatingConfigProxy(
+            value, self.invalidate_settings_cache
+        )
+
+    def _init_settings_cache(self) -> None:
+        self._unloading = False
+        self._settings_cache_enabled = False
+        self._settings_coord = get_path_coordination(
+            cog_data_path(self) / "honeypot_settings"
+        )
+        self._settings_cache: dict[
+            tuple[int, int, str], tuple[float, tuple[int, int, int], typing.Any]
+        ] = {}
+
+    def invalidate_settings_cache(self, guild_id: int | None = None) -> None:
+        coord = getattr(self, "_settings_coord", None)
+        if coord is not None:
+            with coord.state_lock:
+                if guild_id is None:
+                    coord.settings_global_generation += 1
+                else:
+                    coord.settings_generations[guild_id] = (
+                        coord.settings_generations.get(guild_id, 0) + 1
+                    )
+        cache = getattr(self, "_settings_cache", None)
+        if cache is None:
+            return
+        if guild_id is None:
+            cache.clear()
+            return
+        stale = [key for key in cache if key[1] == guild_id]
+        for key in stale:
+            cache.pop(key, None)
+
+    def _settings_cache_token(self, guild_id: int) -> tuple[int, int, int]:
+        with self._settings_coord.state_lock:
+            return (
+                id(self._raw_config),
+                self._settings_coord.settings_global_generation,
+                self._settings_coord.settings_generations.get(guild_id, 0),
+            )
+
+    async def _read_cached_hot_settings(
+        self,
+        guild: typing.Any,
+        bucket: str,
+        loader: typing.Callable[[], typing.Awaitable[typing.Any]],
+    ) -> typing.Any:
+        if not self._settings_cache_enabled:
+            return await loader()
+        token = self._settings_cache_token(guild.id)
+        cache_key = (token[0], guild.id, bucket)
+        now = time.monotonic()
+        cached = self._settings_cache.get(cache_key)
+        if cached is not None and cached[1] == token and now < cached[0]:
+            return cached[2]
+        value = await loader()
+        if (
+            self._settings_cache_enabled
+            and self._settings_cache_token(guild.id) == token
+        ):
+            self._settings_cache[cache_key] = (
+                time.monotonic() + HOT_SETTINGS_CACHE_TTL_SECONDS,
+                token,
+                value,
+            )
+        return value
+
+    async def _hot_honeypot_channels(self, guild: typing.Any) -> typing.Sequence[int]:
+        if self._settings_cache_enabled:
+            token = self._settings_cache_token(guild.id)
+            cached = self._settings_cache.get((token[0], guild.id, "detection"))
+            if cached is not None and cached[1] == token and time.monotonic() < cached[0]:
+                _enabled, guild_settings = cached[2]
+                if guild_settings is not None:
+                    return guild_settings.honeypot_channels
+        return await self._read_cached_hot_settings(
+            guild,
+            "honeypot_channels",
+            lambda: self.config.guild(guild).get_raw("honeypot_channels", default=[]),
+        )
+
     async def red_delete_data_for_user(
         self, *, requester: typing.Any, user_id: int
     ) -> None:
@@ -270,6 +531,7 @@ class Honeypot(Cog):
         await self._joinwatch_groups.delete_guild(guild)
         await self._joinwatch_waves.delete_guild(guild)
         self._joinwatch_last_prune.pop(guild.id, None)
+        self.invalidate_settings_cache(guild.id)
         config = self.config.guild(guild)
         await config.set_raw("captcha_panel_channel_id", value=None)
         await config.set_raw("captcha_panel_message_id", value=None)
@@ -338,19 +600,31 @@ class Honeypot(Cog):
         await self._message_registry.forget_channel(channel.guild.id, channel.id)
         await channel_routing.clear_deleted_channel(self, channel)
         await manual_punishment.clear_deleted_channel(self, channel)
+        self.invalidate_settings_cache(channel.guild.id)
 
     @commands.Cog.listener()
     async def on_thread_delete(self, thread: typing.Any) -> None:
         await self._message_registry.forget_channel(thread.guild.id, thread.id)
         await channel_routing.clear_deleted_channel(self, thread)
         await manual_punishment.clear_deleted_channel(self, thread)
+        self.invalidate_settings_cache(thread.guild.id)
 
     @commands.Cog.listener()
     async def on_guild_role_delete(self, role: typing.Any) -> None:
         await manual_punishment.clear_deleted_role(self, role)
+        self.invalidate_settings_cache(role.guild.id)
+
+    async def cog_before_invoke(self, ctx: commands.Context) -> None:
+        before = getattr(super(), "cog_before_invoke", None)
+        if callable(before):
+            await before(ctx)
+        if getattr(ctx, "guild", None) is not None:
+            self.invalidate_settings_cache(ctx.guild.id)
 
     async def cog_after_invoke(self, ctx: commands.Context) -> commands.Context | None:
         """Finish command cleanup without AAA3A_utils' redundant success reaction."""
+        if getattr(ctx, "guild", None) is not None:
+            self.invalidate_settings_cache(ctx.guild.id)
         if isinstance(ctx.command, commands.Group) and (
             ctx.invoked_subcommand is not None or not ctx.command.invoke_without_command
         ):
@@ -979,14 +1253,59 @@ class Honeypot(Cog):
                 ", ".join(unknown_keys),
             )
 
+    async def _close_stores(self) -> None:
+        first_error: BaseException | None = None
+        try:
+            await self._message_registry.close()
+        except BaseException as error:
+            first_error = error
+            if not isinstance(error, asyncio.CancelledError):
+                log.exception("Failed to close Honeypot message registry")
+        try:
+            await close_sqlite_async(self._intent_backlog.close)
+        except BaseException as error:
+            if first_error is None:
+                first_error = error
+            if not isinstance(error, asyncio.CancelledError):
+                log.exception("Failed to close Honeypot intent backlog")
+        close_case_store = getattr(self._case_store, "close", None)
+        if callable(close_case_store):
+            try:
+                await close_sqlite_async(close_case_store)
+            except BaseException as error:
+                if first_error is None:
+                    first_error = error
+                if not isinstance(error, asyncio.CancelledError):
+                    log.exception("Failed to close Honeypot detection case store")
+        if first_error is not None:
+            raise first_error
+
     async def cog_load(self) -> None:
         await super().cog_load()
-        await self._prune_unknown_guild_config()
-        await self._init_imagescan_store()
-        await self._message_registry.initialize()
-        await self._intent_backlog.initialize()
-        self._detection_case_files_path.mkdir(parents=True, exist_ok=True)
-        await asyncio.to_thread(self._case_store.initialize)
+        self._unloading = False
+        self.invalidate_settings_cache()
+        self._settings_cache_enabled = True
+        try:
+            await self._prune_unknown_guild_config()
+            await self._init_imagescan_store()
+            self._message_registry.open(flush_interval=1.0)
+            await self._message_registry.initialize()
+            self._intent_backlog.open()
+            await self._intent_backlog.initialize()
+            self._detection_case_files_path.mkdir(parents=True, exist_ok=True)
+            open_case_store = getattr(self._case_store, "open", None)
+            if callable(open_case_store):
+                open_case_store()
+            await asyncio.to_thread(self._case_store.initialize)
+        except BaseException:
+            self._settings_cache_enabled = False
+            self.invalidate_settings_cache()
+            try:
+                await self._close_stores()
+            except BaseException as close_error:
+                if not isinstance(close_error, asyncio.CancelledError):
+                    log.exception("Failed to close Honeypot stores after startup error")
+            raise
         await joinwatch_state.cutover_live_state(self)
         await self._run_detection_reconciliation()
         await captcha_commands.restore_panels(self)
@@ -1068,10 +1387,41 @@ class Honeypot(Cog):
             run.cancel()
         await asyncio.gather(*(run.task for run in dump_runs), return_exceptions=True)
 
-    async def cog_unload(self) -> None:
-        await self._cancel_owned_task(self._intent_backlog_task)
-        self._intent_backlog_task = None
-        await self._stop_research_dumps()
+    async def _cancel_task_group(self, tasks_set: set[asyncio.Task]) -> None:
+        pending = tuple(tasks_set)
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        tasks_set.clear()
+
+    def _cancel_all_background_work(self) -> list[asyncio.Task[typing.Any]]:
+        tasks_to_await: list[asyncio.Task[typing.Any]] = []
+        seen: set[int] = set()
+
+        def register(
+            task: asyncio.Task[typing.Any] | None, *, cancel_task: bool = True
+        ) -> None:
+            if task is None or id(task) in seen:
+                return
+            seen.add(id(task))
+            if cancel_task and not task.done():
+                task.cancel()
+            tasks_to_await.append(task)
+
+        for attr in (
+            "_intent_backlog_task",
+            "_joinwatch_restore_task",
+            "_case_restore_task",
+            "_daily_stats_task",
+        ):
+            register(getattr(self, attr))
+            setattr(self, attr, None)
+
+        for run in tuple(self._research_dump_jobs.values()):
+            run.cancel()
+            register(run.task, cancel_task=False)
+
         loops = (
             self.joinwatch_auto_role_loop,
             self.joinwatch_wave_loop,
@@ -1079,56 +1429,79 @@ class Honeypot(Cog):
             self.detection_case_loop,
             self.detection_reconciliation_loop,
         )
-        loop_tasks = tuple(
-            task for loop in loops if (task := loop.get_task()) is not None
-        )
         for loop in loops:
+            loop_task = loop.get_task()
             loop.cancel()
-        await self._cancel_owned_task(self._joinwatch_restore_task)
-        self._joinwatch_restore_task = None
-        await self._joinwatch_verification.close()
-        await self._manual_punishment.shutdown()
-        if loop_tasks:
-            await asyncio.gather(*loop_tasks, return_exceptions=True)
-        try:
-            await self._cancel_owned_task(self._case_restore_task)
-        finally:
-            self._case_restore_task = None
-        try:
-            await self._cancel_owned_task(self._daily_stats_task)
-        finally:
-            self._daily_stats_task = None
-        pending_gif_tasks = tuple(self._gif_detector_tasks)
-        for task in pending_gif_tasks:
-            task.cancel()
-        if pending_gif_tasks:
-            await asyncio.gather(*pending_gif_tasks, return_exceptions=True)
-        self._gif_detector_tasks.clear()
+            register(loop_task)
+
+        for task_group in (
+            self._gif_detector_tasks,
+            self._post_ban_sweep_tasks,
+            self._case_review_tasks,
+            self._initial_image_scan_tasks,
+        ):
+            for task in tuple(task_group):
+                register(task)
+            task_group.clear()
+
         self._gif_detector_animated_guilds.clear()
         self._gif_detector_hits.clear()
         self._gif_detector_active_mutes.clear()
         self._gif_detector_mutes_in_flight.clear()
         self._gif_detector_remote_media_in_flight.clear()
-        pending_sweeps = tuple(self._post_ban_sweep_tasks)
-        for task in pending_sweeps:
-            task.cancel()
-        if pending_sweeps:
-            await asyncio.gather(*pending_sweeps, return_exceptions=True)
-        self._post_ban_sweep_tasks.clear()
-        pending_case_reviews = tuple(self._case_review_tasks)
-        for task in pending_case_reviews:
-            task.cancel()
-        if pending_case_reviews:
-            await asyncio.gather(*pending_case_reviews, return_exceptions=True)
-        self._case_review_tasks.clear()
-        pending_scans = tuple(self._initial_image_scan_tasks)
-        for task in pending_scans:
-            task.cancel()
-        if pending_scans:
-            await asyncio.gather(*pending_scans, return_exceptions=True)
-        self._initial_image_scan_tasks.clear()
         self._initial_image_scan_batches.clear()
-        await super().cog_unload()
+        return tasks_to_await
+
+    async def _await_cancelled_tasks(
+        self, tasks_to_await: list[asyncio.Task[typing.Any]]
+    ) -> asyncio.CancelledError | None:
+        cancellation: asyncio.CancelledError | None = None
+        for task in tasks_to_await:
+            while not task.done():
+                try:
+                    await asyncio.wait({task})
+                except asyncio.CancelledError as error:
+                    cancellation = error
+            if not task.cancelled():
+                task.exception()
+        return cancellation
+
+    async def _stop_background_work(self) -> asyncio.CancelledError | None:
+        tasks_to_await = self._cancel_all_background_work()
+        cancellation = await self._await_cancelled_tasks(tasks_to_await)
+        first_error: Exception | None = None
+        for closer in (
+            self._joinwatch_verification.close,
+            self._manual_punishment.shutdown,
+        ):
+            shutdown_task = asyncio.ensure_future(closer())
+            while not shutdown_task.done():
+                try:
+                    await asyncio.wait({shutdown_task})
+                except asyncio.CancelledError as error:
+                    cancellation = error
+            if not shutdown_task.cancelled():
+                error = shutdown_task.exception()
+                if isinstance(error, Exception) and first_error is None:
+                    first_error = error
+        if first_error is not None:
+            raise first_error
+        return cancellation
+
+    async def cog_unload(self) -> None:
+        self._unloading = True
+        cancellation: asyncio.CancelledError | None = None
+        try:
+            cancellation = await self._stop_background_work()
+        finally:
+            self._settings_cache_enabled = False
+            self.invalidate_settings_cache()
+            try:
+                await self._close_stores()
+            finally:
+                await super().cog_unload()
+        if cancellation is not None:
+            raise cancellation
 
     @tasks.loop(minutes=1)
     async def purge_cache_cleanup_loop(self) -> None:
@@ -1136,6 +1509,9 @@ class Honeypot(Cog):
 
     @tasks.loop(minutes=1)
     async def detection_case_loop(self) -> None:
+        should_run = getattr(self._case_store, "should_run_reconciliation", None)
+        if callable(should_run) and not should_run():
+            return None
         return await detection.detection_case_loop(self)
 
     @detection_case_loop.before_loop
@@ -1144,6 +1520,9 @@ class Honeypot(Cog):
 
     @tasks.loop(seconds=DETECTION_FAST_RETRY_SECONDS)
     async def detection_reconciliation_loop(self) -> None:
+        should_run = getattr(self._case_store, "should_run_reconciliation", None)
+        if callable(should_run) and not should_run():
+            return
         await self._run_detection_reconciliation()
 
     @detection_reconciliation_loop.before_loop
@@ -1474,7 +1853,7 @@ class Honeypot(Cog):
             return
         trigger = self.bot.get_cog("MessageTriggers")
         if trigger is not None and trigger.has_rules(message.guild.id):
-            traps = await self.config.guild(message.guild).get_raw("honeypot_channels", default=[])
+            traps = await self._hot_honeypot_channels(message.guild)
             if message.channel.id not in traps:
                 await trigger.respond(message)
 
@@ -1671,6 +2050,8 @@ class Honeypot(Cog):
         await self._run_research_dump(ctx, channels, options)
 
     async def _run_research_dump(self, ctx, channels, options) -> None:
+        if getattr(self, "_unloading", False):
+            return
         mentions = discord.AllowedMentions.none()
         run = _ResearchDumpRun(
             asyncio.current_task(),
@@ -1700,6 +2081,9 @@ class Honeypot(Cog):
                 options=options,
             )
             for archive in result.archives:
+                if getattr(self, "_unloading", False):
+                    status = "cancelled"
+                    return
                 if not self._channel_is_private(ctx.guild, ctx.channel):
                     await ctx.send(
                         _("This channel is no longer private. The remaining dump wasn't sent"),
@@ -1719,16 +2103,50 @@ class Honeypot(Cog):
         except asyncio.CancelledError:
             status = "cancelled"
         finally:
+            await self._finalize_research_dump(
+                ctx, heartbeat, temporary, status_message, run.progress, started, status
+            )
+
+    async def _finalize_research_dump(
+        self,
+        ctx,
+        heartbeat: asyncio.Task[typing.Any] | None,
+        temporary: TemporaryDirectory | None,
+        status_message,
+        progress,
+        started: float,
+        status: str,
+    ) -> None:
+        try:
             if heartbeat is not None:
                 heartbeat.cancel()
-                await asyncio.gather(heartbeat, return_exceptions=True)
-            try:
-                if temporary is not None:
-                    await asyncio.to_thread(temporary.cleanup)
-            finally:
-                self._research_dump_jobs.pop(ctx.guild.id, None)
+                while not heartbeat.done():
+                    try:
+                        await asyncio.wait({heartbeat})
+                    except asyncio.CancelledError:
+                        pass
+                if not heartbeat.cancelled():
+                    heartbeat.exception()
+            if temporary is not None:
+                try:
+                    await finish_thread(temporary.cleanup)
+                except asyncio.CancelledError:
+                    pass
             if status_message is not None:
-                await self._research_dump_update_status(ctx, status_message, run.progress, started, status)
+                update_task = asyncio.create_task(
+                    self._research_dump_update_status(
+                        ctx, status_message, progress, started, status
+                    )
+                )
+                while not update_task.done():
+                    try:
+                        await asyncio.wait({update_task})
+                    except asyncio.CancelledError:
+                        pass
+                if not update_task.cancelled():
+                    update_task.exception()
+        finally:
+            self._research_dump_jobs.pop(ctx.guild.id, None)
 
     @research.command(name="cancel")
     async def research_cancel(self, ctx: commands.Context) -> None:

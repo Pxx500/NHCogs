@@ -657,6 +657,9 @@ def _remember_message(cog: Any, key: tuple[int, int]) -> bool:
 
 
 def _spawn(cog: Any, coroutine: Any) -> None:
+    if getattr(cog, "_unloading", False):
+        coroutine.close()
+        return
     task = asyncio.create_task(coroutine)
     cog._gif_detector_tasks.add(task)
 
@@ -822,18 +825,33 @@ async def _eligible_settings(cog: Any, message: Any) -> GuildSettings | None:
         or await cog.bot.cog_disabled_in_guild(cog, guild)
     ):
         return None
-    group = cog.config.guild(guild)
-    if await group.get_raw("gif_detector_enabled", default=False) is not True:
-        return None
-    channels = await group.get_raw("gif_detector_channels", default=())
-    if not isinstance(channels, list) or channel_scope_id(message.channel) not in channels:
-        return None
-    configured = await settings.read_guild_settings(
-        group, keys=settings.GIF_DETECTOR_SETTING_KEYS
+    channel_scope = channel_scope_id(message.channel)
+    cache_enabled = bool(getattr(cog, "_settings_cache_enabled", False))
+
+    async def _load_gif_settings() -> GuildSettings | None:
+        group = cog.config.guild(guild)
+        if await group.get_raw("gif_detector_enabled", default=False) is not True:
+            return None
+        channels = await group.get_raw("gif_detector_channels", default=())
+        if not isinstance(channels, list) or not channels:
+            return None
+        if not cache_enabled and channel_scope not in channels:
+            return None
+        loaded = await settings.read_guild_settings(
+            group, keys=settings.GIF_DETECTOR_SETTING_KEYS
+        )
+        return loaded if loaded.gif_detector_enabled else None
+
+    read_cached = getattr(cog, "_read_cached_hot_settings", None)
+    configured = (
+        await read_cached(guild, "gif_detector", _load_gif_settings)
+        if callable(read_cached)
+        else await _load_gif_settings()
     )
     if (
-        not configured.gif_detector_enabled
-        or channel_scope_id(message.channel) not in configured.gif_detector_channels
+        configured is None
+        or not configured.gif_detector_enabled
+        or channel_scope not in configured.gif_detector_channels
         or await cog._is_protected_member(message.author, guild)
     ):
         return None

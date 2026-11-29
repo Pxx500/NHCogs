@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -23,6 +24,8 @@ from .settings import (
     ManualPunishmentRoleSettings,
 )
 
+log = logging.getLogger("red.Honeypot")
+UNKNOWN_INTERACTION_CODE = 10062
 MAX_MUTE_SECONDS = 28 * 24 * 60 * 60
 PREVIEW_LENGTH = 1200
 MAX_REASON_LENGTH = publication.MAX_REASON_LENGTH
@@ -369,6 +372,13 @@ class ManualPunishmentController:
                 ephemeral=True,
             )
             return
+        try:
+            await interaction.response.defer(ephemeral=True, thinking=True)
+        except discord.NotFound as error:
+            if getattr(error, "code", None) != UNKNOWN_INTERACTION_CODE:
+                raise
+            log.warning("Manual punishment interaction expired before defer")
+            return
         settings = GuildSettings.from_mapping(await self.cog.config.guild(guild).all())
         evidence_channel = (
             guild.get_channel(settings.manual_evidence_channel)
@@ -376,21 +386,18 @@ class ManualPunishmentController:
             else None
         )
         if evidence_channel is None:
-            await interaction.response.send_message(
-                "The manual evidence channel is not configured",
-                ephemeral=True,
+            await interaction.edit_original_response(
+                content="The manual evidence channel is not configured",
             )
             return
         if evidence_channel.id == source_message.channel.id:
-            await interaction.response.send_message(
-                "Messages in the manual evidence channel cannot be punished here",
-                ephemeral=True,
+            await interaction.edit_original_response(
+                content="Messages in the manual evidence channel cannot be punished here",
             )
             return
         if not self.cog._channel_is_private(guild, evidence_channel):
-            await interaction.response.send_message(
-                "The manual evidence channel must be private",
-                ephemeral=True,
+            await interaction.edit_original_response(
+                content="The manual evidence channel must be private",
             )
             return
         missing = self.cog._missing_channel_permissions(
@@ -408,7 +415,7 @@ class ManualPunishmentController:
                 manage_messages=True,
             )
         if missing is not None:
-            await interaction.response.send_message(missing, ephemeral=True)
+            await interaction.edit_original_response(content=missing)
             return
 
         roles = self._applicable_roles(guild, source_message.channel, settings)
@@ -421,15 +428,14 @@ class ManualPunishmentController:
             moderator_id=interaction.user.id,
             roles=tuple(role for role, _entry in roles),
         )
-        await interaction.response.send_message(
-            (
+        await interaction.edit_original_response(
+            content=(
                 "Punish this message?\n\n"
                 f"Author: {source_message.author.display_name} "
                 f"({source_message.author.id})\n"
                 f"Channel: {source_message.channel.mention}\n\n"
                 f"{preview}"
             ),
-            ephemeral=True,
             view=view,
             allowed_mentions=discord.AllowedMentions.none(),
         )

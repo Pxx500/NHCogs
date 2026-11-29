@@ -9,10 +9,13 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from tests.storage_loader import load_shared_storage
+
 PACKAGE_PATH = Path(__file__).parents[1] / "NHCogs" / "custom_commands"
 
 
 def load_catalog_modules():
+    load_shared_storage()
     package_name = "custom_commands_catalog_subject"
     package = types.ModuleType(package_name)
     package.__path__ = [str(PACKAGE_PATH)]

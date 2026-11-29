@@ -625,6 +625,8 @@ async def _scan_image_attachments(
         }
 
     if stop_after_match:
+        if getattr(cog, "_unloading", False):
+            return ()
         tasks = {
             position: asyncio.create_task(
                 scan_one(position, image_position, attachment)

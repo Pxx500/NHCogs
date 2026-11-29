@@ -421,32 +421,43 @@ class ManualPunishmentControllerTests(unittest.IsolatedAsyncioTestCase):
                     ),
                 )
                 source = _source_message(channel=source_channel, guild=guild)
+                events: list[str] = []
+
+                async def record_defer(*_args, **_kwargs):
+                    events.append("defer")
+
+                async def record_config_all():
+                    events.append("config")
+                    return {
+                        "manual_evidence_channel": 900,
+                        "manual_punishment_roles": {
+                            "500": {
+                                "source_channel_ids": [100],
+                                "notification_channel_id": None,
+                            }
+                        },
+                    }
+
                 cog = SimpleNamespace(
                     bot=SimpleNamespace(tree=_CommandTree()),
                     config=SimpleNamespace(
                         guild=lambda guild: SimpleNamespace(
-                            all=mock.AsyncMock(
-                                return_value={
-                                    "manual_evidence_channel": 900,
-                                    "manual_punishment_roles": {
-                                        "500": {
-                                            "source_channel_ids": [100],
-                                            "notification_channel_id": None,
-                                        }
-                                    },
-                                }
-                            )
+                            all=mock.AsyncMock(side_effect=record_config_all)
                         )
                     ),
                     _channel_is_private=mock.Mock(return_value=True),
                     _missing_channel_permissions=mock.Mock(return_value=None),
                 )
-                response = SimpleNamespace(send_message=mock.AsyncMock())
+                response = SimpleNamespace(
+                    send_message=mock.AsyncMock(),
+                    defer=mock.AsyncMock(side_effect=record_defer),
+                )
                 interaction = SimpleNamespace(
                     guild=guild,
                     permissions=SimpleNamespace(manage_messages=True),
                     user=SimpleNamespace(id=10),
                     response=response,
+                    edit_original_response=mock.AsyncMock(),
                 )
 
                 await module.ManualPunishmentController(cog).open(
@@ -454,7 +465,9 @@ class ManualPunishmentControllerTests(unittest.IsolatedAsyncioTestCase):
                     source,
                 )
 
-                view = response.send_message.await_args.kwargs["view"]
+                self.assertEqual(events, ["defer", "config"])
+                response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
+                view = interaction.edit_original_response.await_args.kwargs["view"]
                 self.assertEqual(view.roles, (role,))
 
     async def test_combined_dry_run_checks_once_and_applies_no_effects(self):

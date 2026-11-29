@@ -1,4 +1,6 @@
+import asyncio
 import sqlite3
+import threading
 import unittest
 from contextlib import closing
 from pathlib import Path
@@ -72,6 +74,124 @@ class SharedStorageTests(unittest.TestCase):
                 ValueError, "sample storage schema version 2 is newer than supported version 1"
             ):
                 storage.apply_migrations(connection, (lambda _connection: None,), label="sample storage")
+
+    def test_connection_manager_reuses_persistent_connection_and_releases_on_close(self):
+        storage = load_storage_module()
+        manager = storage.SQLiteConnectionManager(self.database_path)
+        manager.open()
+        try:
+            with manager.transaction() as first:
+                first.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL)")
+                first.execute("INSERT INTO items VALUES (1, 'alpha')")
+            with manager.connection() as second:
+                row = second.execute("SELECT name FROM items WHERE id = 1").fetchone()
+            self.assertIs(first, second)
+            self.assertEqual(row["name"], "alpha")
+        finally:
+            manager.close()
+
+        self.assertFalse(manager.is_persistent)
+        with manager.connection() as third:
+            row = third.execute("SELECT name FROM items WHERE id = 1").fetchone()
+        self.assertIsNot(first, third)
+        self.assertEqual(row["name"], "alpha")
+
+    def test_connection_manager_rolls_back_failed_transaction_without_poisoning_connection(self):
+        storage = load_storage_module()
+        manager = storage.SQLiteConnectionManager(self.database_path, persistent=True)
+        try:
+            with manager.transaction() as conn:
+                conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+                conn.execute("INSERT INTO items VALUES (1)")
+            with self.assertRaises(RuntimeError):
+                with manager.transaction() as conn:
+                    conn.execute("INSERT INTO items VALUES (2)")
+                    raise RuntimeError("boom")
+            with manager.connection() as conn:
+                ids = [row["id"] for row in conn.execute("SELECT id FROM items ORDER BY id")]
+            self.assertEqual(ids, [1])
+        finally:
+            manager.close()
+
+    def test_nested_connection_inside_transaction_preserves_uncommitted_writes(self):
+        storage = load_storage_module()
+        manager = storage.SQLiteConnectionManager(self.database_path, persistent=True)
+        try:
+            with manager.transaction() as conn:
+                conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+            with manager.transaction() as outer:
+                outer.execute("INSERT INTO items VALUES (1)")
+                with manager.connection() as inner:
+                    self.assertIs(outer, inner)
+                    count = inner.execute("SELECT COUNT(*) FROM items").fetchone()[0]
+                    self.assertEqual(count, 1)
+            with manager.connection() as verify:
+                ids = [row["id"] for row in verify.execute("SELECT id FROM items")]
+            self.assertEqual(ids, [1])
+        finally:
+            manager.close()
+
+    def test_close_prevents_waiting_worker_from_reopening_persistent_connection(self):
+        storage = load_storage_module()
+        manager = storage.SQLiteConnectionManager(self.database_path, persistent=True)
+        with manager.transaction() as conn:
+            conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+            conn.execute("INSERT INTO items VALUES (7)")
+
+        worker_started = threading.Event()
+        worker_results: list[int] = []
+
+        def worker():
+            worker_started.set()
+            with manager.connection() as conn:
+                worker_results.append(
+                    conn.execute("SELECT id FROM items").fetchone()["id"]
+                )
+
+        with manager._lock:
+            thread = threading.Thread(target=worker)
+            thread.start()
+            self.assertTrue(worker_started.wait(timeout=5))
+            manager.close()
+
+        thread.join(timeout=5)
+        self.assertEqual(worker_results, [7])
+        self.assertFalse(manager.is_persistent)
+        self.assertIsNone(manager._connection)
+
+    def test_nested_transaction_rolls_back_together_with_outer_transaction(self):
+        storage = load_storage_module()
+        manager = storage.SQLiteConnectionManager(self.database_path, persistent=True)
+        try:
+            with manager.transaction() as conn:
+                conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+            with self.assertRaisesRegex(RuntimeError, "abort outer"):
+                with manager.transaction() as outer:
+                    outer.execute("INSERT INTO items VALUES (1)")
+                    with manager.transaction() as inner:
+                        inner.execute("INSERT INTO items VALUES (2)")
+                    raise RuntimeError("abort outer")
+            with manager.connection() as verify:
+                ids = [row["id"] for row in verify.execute("SELECT id FROM items")]
+            self.assertEqual(ids, [])
+        finally:
+            manager.close()
+
+    def test_close_sqlite_async_does_not_rerun_closer_on_closer_runtime_error(self):
+        storage = load_storage_module()
+        calls = 0
+
+        def failing_closer():
+            nonlocal calls
+            calls += 1
+            raise RuntimeError("closer failure")
+
+        async def run():
+            with self.assertRaisesRegex(RuntimeError, "closer failure"):
+                await storage.close_sqlite_async(failing_closer)
+
+        asyncio.run(run())
+        self.assertEqual(calls, 1)
 
 
 if __name__ == "__main__":

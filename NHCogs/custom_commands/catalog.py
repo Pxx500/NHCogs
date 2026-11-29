@@ -5,7 +5,6 @@ import json
 import re
 import sqlite3
 from collections.abc import Mapping, Sequence
-from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from itertools import chain, groupby
@@ -13,6 +12,8 @@ from pathlib import Path
 from types import MappingProxyType
 from urllib.parse import urlsplit
 from uuid import uuid4
+
+from NHCogs.storage import SQLiteConnectionManager
 
 from .arguments import ArgumentSignatureError, argument_signature
 from .migration_state import MigrationPhase
@@ -186,21 +187,20 @@ class CustomCommandCatalog:
 
     def __init__(self, database_path: Path):
         self._database_path = Path(database_path)
+        self._db = SQLiteConnectionManager(self._database_path)
+
+    def open(self) -> None:
+        self._db.open()
+
+    def close(self) -> None:
+        self._db.close()
 
     async def initialize(self) -> None:
         await asyncio.to_thread(self._initialize_sync)
 
-    def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self._database_path, timeout=5)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA foreign_keys = ON")
-        connection.execute("PRAGMA busy_timeout = 5000")
-        connection.execute("PRAGMA journal_mode = WAL")
-        return connection
-
     def _initialize_sync(self) -> None:
         self._database_path.parent.mkdir(parents=True, exist_ok=True)
-        with closing(self._connect()) as connection, connection:
+        with self._db.transaction() as connection:
             connection.executescript(
                 """CREATE TABLE IF NOT EXISTS custom_commands (
                        guild_id INTEGER NOT NULL,
@@ -285,7 +285,7 @@ class CustomCommandCatalog:
     def _record_usage_sync(
         self, guild_id: int, channel_id: int, command_name: str, day: str,
     ) -> None:
-        with closing(self._connect()) as connection, connection:
+        with self._db.transaction() as connection:
             connection.execute(
                 """INSERT INTO custom_command_usage VALUES (?, ?, ?, ?, 1)
                    ON CONFLICT (guild_id, day, channel_id, command_name)
@@ -317,7 +317,7 @@ class CustomCommandCatalog:
             query += " AND channel_id = ?"
             parameters.append(channel_id)
         query += " GROUP BY command_name ORDER BY total DESC, command_name ASC"
-        with closing(self._connect()) as connection:
+        with self._db.connection() as connection:
             return [(row[0], row[1]) for row in connection.execute(query, parameters)]
 
     @staticmethod
@@ -424,7 +424,7 @@ class CustomCommandCatalog:
         access: AccessRules,
         created_at: datetime,
     ) -> CustomCommand:
-        with closing(self._connect()) as connection, connection:
+        with self._db.transaction() as connection:
             connection.execute("BEGIN IMMEDIATE")
             if self._command_exists(connection, guild_id, name):
                 raise CommandExists(name)
@@ -645,7 +645,7 @@ class CustomCommandCatalog:
         return await asyncio.to_thread(self._get_sync, guild_id, normalized)
 
     def _get_sync(self, guild_id: int, name: str) -> CustomCommand | None:
-        with closing(self._connect()) as connection:
+        with self._db.connection() as connection:
             if not self._command_exists(connection, guild_id, name):
                 return None
             return self._read_command(connection, guild_id, name)
@@ -656,7 +656,7 @@ class CustomCommandCatalog:
     ) -> list[str]:
         """Read names and access rules in one query without loading response bodies."""
         def read() -> list[str]:
-            with closing(self._connect()) as connection:
+            with self._db.connection() as connection:
                 rows = connection.execute(
                     """SELECT c.name, a.user_ids, a.role_ids, a.channel_ids,
                               a.private_only, a.hide_preview
@@ -681,7 +681,7 @@ class CustomCommandCatalog:
 
         def read():
             results = []
-            with closing(self._connect()) as connection:
+            with self._db.connection() as connection:
                 rows = connection.execute(
                     """SELECT c.name, a.user_ids, a.role_ids, a.channel_ids, a.private_only, a.hide_preview,
                               CASE WHEN a.hide_preview = 1 THEN NULL ELSE r.content END AS content
@@ -720,7 +720,7 @@ class CustomCommandCatalog:
         return await asyncio.to_thread(self._list_commands_sync, guild_id)
 
     def _list_commands_sync(self, guild_id: int) -> tuple[CustomCommand, ...]:
-        with closing(self._connect()) as connection:
+        with self._db.connection() as connection:
             names = tuple(
                 row["name"]
                 for row in connection.execute(
@@ -776,7 +776,7 @@ class CustomCommandCatalog:
         access: AccessRules | None,
         edited_at: datetime,
     ) -> CustomCommand:
-        with closing(self._connect()) as connection, connection:
+        with self._db.transaction() as connection:
             connection.execute("BEGIN IMMEDIATE")
             current = connection.execute(
                 "SELECT revision FROM custom_commands WHERE guild_id = ? AND name = ?",
@@ -830,7 +830,7 @@ class CustomCommandCatalog:
         )
 
     def _delete_sync(self, guild_id: int, name: str, expected_revision: int) -> None:
-        with closing(self._connect()) as connection, connection:
+        with self._db.transaction() as connection:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
                 "SELECT revision FROM custom_commands WHERE guild_id = ? AND name = ?",
@@ -850,7 +850,7 @@ class CustomCommandCatalog:
         return await asyncio.to_thread(self._redact_user_sync, user_id, redact_access)
 
     def _redact_user_sync(self, user_id: int, redact_access: bool) -> int:
-        with closing(self._connect()) as connection, connection:
+        with self._db.transaction() as connection:
             author_result = connection.execute(
                 """UPDATE custom_commands SET author_id = ?, author_name = ?
                    WHERE author_id = ?""",
@@ -989,7 +989,7 @@ class CustomCommandCatalog:
             sorted(commands, key=lambda command: (command.guild_id, command.name))
         ):
             raise RuntimeError("Imported custom commands changed during validation")
-        with closing(self._connect()) as connection, connection:
+        with self._db.transaction() as connection:
             connection.execute("BEGIN IMMEDIATE")
             if migration_digests is not None:
                 source_digest, _destination_digest = migration_digests

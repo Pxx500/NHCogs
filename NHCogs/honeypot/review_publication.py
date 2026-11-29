@@ -1708,6 +1708,8 @@ async def _case_review_rerender_safely(cog, case_id: str) -> None:
 
 
 def _schedule_case_review_followup(cog, case_id: str) -> None:
+    if getattr(cog, "_unloading", False):
+        return
     task = asyncio.create_task(_run_case_review_followup(cog, case_id))
     cog._case_review_tasks.add(task)
     task.add_done_callback(cog._case_review_tasks.discard)

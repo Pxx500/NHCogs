@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import sqlite3
 import time
-from contextlib import closing
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
 import discord
+
+from NHCogs.storage import (
+    SQLiteConnectionManager,
+    finish_thread,
+    get_path_coordination,
+)
 
 from ..gateway_capabilities import available
 
@@ -36,66 +40,107 @@ class PendingMessage:
 class IntentBacklog:
     def __init__(self, path: Path):
         self.path = path
+        self._db = SQLiteConnectionManager(path)
+        self._coord = get_path_coordination(path)
         self._lock = asyncio.Lock()
+        self._has_pending = True
+        self._idle_generation: int | None = None
 
-    def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.path, timeout=5)
-        connection.row_factory = sqlite3.Row
-        return connection
+    def open(self) -> None:
+        self._db.open()
+
+    def close(self) -> None:
+        self._db.close()
 
     async def initialize(self) -> None:
         async with self._lock:
-            await asyncio.to_thread(self._initialize_sync)
+            has_pending, gen = await finish_thread(self._initialize_sync)
+            self._has_pending = has_pending
+            self._idle_generation = None if has_pending else gen
 
-    def _initialize_sync(self) -> None:
+    def _initialize_sync(self) -> tuple[bool, int]:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with closing(self._connect()) as connection, connection:
-            connection.execute("PRAGMA journal_mode = WAL")
-            connection.execute(
-                """CREATE TABLE IF NOT EXISTS pending_content_messages (
-                    guild_id INTEGER NOT NULL, channel_id INTEGER NOT NULL,
-                    message_id INTEGER NOT NULL, enqueued_at INTEGER NOT NULL,
-                    attempts INTEGER NOT NULL DEFAULT 0, retry_at INTEGER NOT NULL,
-                    PRIMARY KEY (guild_id, channel_id, message_id)
-                )"""
-            )
+        with self._coord.write_lock:
+            with self._coord.state_lock:
+                gen = self._coord.generation
+            with self._db.transaction() as connection:
+                connection.execute(
+                    """CREATE TABLE IF NOT EXISTS pending_content_messages (
+                        guild_id INTEGER NOT NULL, channel_id INTEGER NOT NULL,
+                        message_id INTEGER NOT NULL, enqueued_at INTEGER NOT NULL,
+                        attempts INTEGER NOT NULL DEFAULT 0, retry_at INTEGER NOT NULL,
+                        PRIMARY KEY (guild_id, channel_id, message_id)
+                    )"""
+                )
+                row = connection.execute(
+                    "SELECT EXISTS(SELECT 1 FROM pending_content_messages)"
+                ).fetchone()
+        return bool(row[0]), gen
 
     async def enqueue(self, guild_id: int, channel_id: int, message_id: int, *, now=None) -> None:
         timestamp = int(time.time() if now is None else now)
         async with self._lock:
-            await asyncio.to_thread(self._enqueue_sync, guild_id, channel_id, message_id, timestamp)
+            self._has_pending = True
+            self._idle_generation = None
+            try:
+                await finish_thread(
+                    self._enqueue_sync, guild_id, channel_id, message_id, timestamp
+                )
+            finally:
+                self._has_pending = True
+                self._idle_generation = None
 
     def _enqueue_sync(self, guild_id: int, channel_id: int, message_id: int, now: int) -> None:
-        with closing(self._connect()) as connection, connection:
-            connection.execute(
-                "INSERT OR IGNORE INTO pending_content_messages "
-                "(guild_id, channel_id, message_id, enqueued_at, retry_at) VALUES (?, ?, ?, ?, ?)",
-                (guild_id, channel_id, message_id, now, now),
-            )
+        with self._coord.write_lock:
+            try:
+                with self._db.transaction() as connection:
+                    connection.execute(
+                        "INSERT OR IGNORE INTO pending_content_messages "
+                        "(guild_id, channel_id, message_id, enqueued_at, retry_at) VALUES (?, ?, ?, ?, ?)",
+                        (guild_id, channel_id, message_id, now, now),
+                    )
+            finally:
+                with self._coord.state_lock:
+                    self._coord.generation += 1
 
     async def due(self, *, now=None, limit=DRAIN_BATCH_SIZE) -> tuple[PendingMessage, ...]:
         timestamp = int(time.time() if now is None else now)
         async with self._lock:
-            return await asyncio.to_thread(self._due_sync, timestamp, limit)
+            with self._coord.state_lock:
+                current_gen = self._coord.generation
+            if not self._has_pending and self._idle_generation == current_gen:
+                return ()
+            items, has_remaining, gen = await finish_thread(self._due_sync, timestamp, limit)
+            self._has_pending = has_remaining
+            self._idle_generation = None if has_remaining else gen
+            return items
 
-    def _due_sync(self, now: int, limit: int) -> tuple[PendingMessage, ...]:
-        with closing(self._connect()) as connection, connection:
-            connection.execute(
-                "DELETE FROM pending_content_messages WHERE enqueued_at <= ?",
-                (now - RETENTION_SECONDS,),
-            )
-            rows = connection.execute(
-                "SELECT * FROM pending_content_messages WHERE retry_at <= ? "
-                "ORDER BY retry_at, enqueued_at, message_id LIMIT ?", (now, limit),
-            ).fetchall()
-        return tuple(PendingMessage(**dict(row)) for row in rows)
+    def _due_sync(self, now: int, limit: int) -> tuple[tuple[PendingMessage, ...], bool, int]:
+        with self._coord.write_lock:
+            with self._coord.state_lock:
+                gen = self._coord.generation
+            with self._db.transaction() as connection:
+                connection.execute(
+                    "DELETE FROM pending_content_messages WHERE enqueued_at <= ?",
+                    (now - RETENTION_SECONDS,),
+                )
+                rows = connection.execute(
+                    "SELECT * FROM pending_content_messages WHERE retry_at <= ? "
+                    "ORDER BY retry_at, enqueued_at, message_id LIMIT ?", (now, limit),
+                ).fetchall()
+                has_remaining = bool(rows) or bool(
+                    connection.execute(
+                        "SELECT EXISTS(SELECT 1 FROM pending_content_messages)"
+                    ).fetchone()[0]
+                )
+        return tuple(PendingMessage(**dict(row)) for row in rows), has_remaining, gen
 
     async def acknowledge(self, message: PendingMessage) -> None:
         async with self._lock:
-            await asyncio.to_thread(self._acknowledge_sync, message)
+            await finish_thread(self._acknowledge_sync, message)
 
     def _acknowledge_sync(self, message: PendingMessage) -> None:
-        with closing(self._connect()) as connection, connection:
+        with self._db.transaction() as connection:
             connection.execute(
                 "DELETE FROM pending_content_messages WHERE guild_id = ? AND channel_id = ? AND message_id = ?",
                 (message.guild_id, message.channel_id, message.message_id),
@@ -104,10 +149,10 @@ class IntentBacklog:
     async def retry(self, message: PendingMessage, *, now=None) -> None:
         timestamp = int(time.time() if now is None else now)
         async with self._lock:
-            await asyncio.to_thread(self._retry_sync, message, timestamp)
+            await finish_thread(self._retry_sync, message, timestamp)
 
     def _retry_sync(self, message: PendingMessage, now: int) -> None:
-        with closing(self._connect()) as connection, connection:
+        with self._db.transaction() as connection:
             connection.execute(
                 "UPDATE pending_content_messages SET attempts = attempts + 1, retry_at = ? "
                 "WHERE guild_id = ? AND channel_id = ? AND message_id = ?",
@@ -135,7 +180,7 @@ async def queue_if_unavailable(cog, message) -> bool:
 
 async def drain_once(cog) -> int:
     pending_messages = await cog._intent_backlog.due()
-    if not available(cog.bot, "message_content"):
+    if not pending_messages or not available(cog.bot, "message_content"):
         return 0
     is_ready = getattr(cog.bot, "is_ready", None)
     if callable(is_ready) and not is_ready():

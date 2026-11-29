@@ -15,6 +15,8 @@ from redbot.core.data_manager import cog_data_path
 from redbot.core.utils import menus
 from redbot.core.utils.chat_formatting import pagify
 
+from NHCogs.storage import close_sqlite_async
+
 from ..command_overview import send_group_overview
 from ..ranked_donut_chart import render_ranked_donut_chart
 from .catalog import (
@@ -429,10 +431,14 @@ class CustomCommands(commands.Cog):
         self.workflows = WorkflowManager(self.catalog, support, logger=log)
 
     async def cog_load(self) -> None:
+        self.catalog.open()
         await self.catalog.initialize()
 
     async def cog_unload(self) -> None:
-        await self.workflows.close_all()
+        try:
+            await self.workflows.close_all()
+        finally:
+            await close_sqlite_async(self.catalog.close)
 
     async def cc_available(self, interaction) -> bool:
         if (interaction.guild is not None and isinstance(interaction.user, discord.Member)

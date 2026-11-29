@@ -1026,6 +1026,15 @@ async def drain_background_work(*cogs) -> None:
             break
         await asyncio.gather(*outstanding, return_exceptions=True)
     await asyncio.get_running_loop().shutdown_default_executor()
+    for cog in cogs:
+        for attr in ("_message_registry", "_activity_store"):
+            store = getattr(cog, attr, None)
+            if store is not None and callable(getattr(store, "close", None)):
+                await store.close()
+        for attr in ("_case_store", "_intent_backlog", "catalog"):
+            store = getattr(cog, attr, None)
+            if store is not None and callable(getattr(store, "close", None)):
+                store.close()
 
 
 class DetectionPipelineTestCase(unittest.IsolatedAsyncioTestCase):

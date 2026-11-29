@@ -4,6 +4,7 @@ import asyncio
 import importlib
 import sqlite3
 import sys
+import threading
 import types
 import unittest
 from contextlib import closing
@@ -751,3 +752,252 @@ class GitHubTicketsStoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.store.delete_ticket(ticket.ticket_id))
         self.assertIsNone(await self.store.get_ticket(ticket.ticket_id))
         self.assertFalse(await self.store.delete_ticket(ticket.ticket_id))
+
+    async def test_warm_category_and_profile_caches_serve_modals_while_store_lock_is_busy(self):
+        await self.store.initialize()
+        category = await self.store.add_category(100, "rendering", self.now)
+        await self.store.save_profile(
+            guild_id=100,
+            user_id=50,
+            github_username="alice",
+            category_ids=(category.category_id,),
+            automatic_pings=True,
+            updated_at=self.now,
+        )
+
+        # Fresh store instance warmed by initialize() serves immediately even under a busy lock
+        reopened = store_module.GitHubTicketsStore(self.path)
+        await reopened.initialize()
+        async with reopened._lock:
+            categories = await asyncio.wait_for(reopened.list_categories(100), timeout=1.0)
+            profile = await asyncio.wait_for(reopened.get_profile(100, 50), timeout=1.0)
+        self.assertEqual([c.name for c in categories], ["rendering"])
+        self.assertIsNotNone(profile)
+        self.assertEqual(profile.github_username, "alice")
+
+    async def test_cancelled_category_mutation_still_updates_cache_after_commit(self):
+        await self.store.initialize()
+        self.assertEqual(await self.store.list_categories(100), ())
+
+        entered = threading.Event()
+        proceed = threading.Event()
+        real_add = self.store._add_category_sync
+
+        def slow_add(guild_id, name, created_at):
+            created = real_add(guild_id, name, created_at)
+            entered.set()
+            proceed.wait(5)
+            return created
+
+        self.store._add_category_sync = slow_add
+        task = asyncio.create_task(self.store.add_category(100, "mixins", self.now))
+        await asyncio.to_thread(entered.wait, 5)
+        task.cancel()
+        await asyncio.sleep(0)
+        proceed.set()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+
+        categories = await self.store.list_categories(100)
+        self.assertEqual([c.name for c in categories], ["mixins"])
+
+    async def test_cancelled_save_profile_cannot_revive_redacted_profile_in_cache(self):
+        await self.store.initialize()
+        entered = threading.Event()
+        proceed = threading.Event()
+        real_connect = self.store._connect
+
+        class PausingCommitConnection(sqlite3.Connection):
+            def commit(self):
+                super().commit()
+                entered.set()
+                proceed.wait(5)
+
+        self.store._connection_factory = lambda path, **kwargs: sqlite3.connect(
+            path, factory=PausingCommitConnection, **kwargs
+        )
+        save_task = asyncio.create_task(
+            self.store.save_profile(
+                guild_id=100,
+                user_id=50,
+                github_username="alice",
+                category_ids=(),
+                automatic_pings=False,
+                updated_at=self.now,
+            )
+        )
+        await asyncio.to_thread(entered.wait, 5)
+        self.store._connection_factory = sqlite3.connect
+        self.store._connect = real_connect
+
+        save_task.cancel()
+        await asyncio.sleep(0)
+        redact_task = asyncio.create_task(
+            self.store.redact_user(
+                50,
+                protection_until_by_guild={},
+                updated_at=self.now + timedelta(minutes=1),
+            )
+        )
+        await asyncio.sleep(0)
+        self.assertFalse(redact_task.done())
+        proceed.set()
+
+        with self.assertRaises(asyncio.CancelledError):
+            await save_task
+        await redact_task
+
+        self.assertIsNone(await self.store.get_profile(100, 50))
+        self.assertIsNone(self.store._get_profile_sync(100, 50))
+
+    async def test_stale_store_instance_mutation_updates_reloaded_store_cache(self):
+        await self.store.initialize()
+        await self.store.save_profile(
+            guild_id=100,
+            user_id=50,
+            github_username="alice",
+            category_ids=(),
+            automatic_pings=False,
+            updated_at=self.now,
+        )
+
+        reloaded = store_module.GitHubTicketsStore(self.path)
+        await reloaded.initialize()
+        self.assertIsNotNone(await reloaded.get_profile(100, 50))
+
+        # Simulate a pre-reload view clearing the profile via the old store instance
+        await self.store.save_profile(
+            guild_id=100,
+            user_id=50,
+            github_username=None,
+            category_ids=(),
+            automatic_pings=False,
+            updated_at=self.now + timedelta(minutes=1),
+        )
+        self.assertIsNone(await reloaded.get_profile(100, 50))
+
+    async def test_failed_category_reload_rolls_back_instead_of_leaving_stale_cache(self):
+        await self.store.initialize()
+        real_load = self.store._load_guild_categories_with_conn
+        failed_once = {"done": False}
+
+        def fail_once(connection, guild_id):
+            if not failed_once["done"]:
+                failed_once["done"] = True
+                raise sqlite3.OperationalError("transient read failure")
+            return real_load(connection, guild_id)
+
+        self.store._load_guild_categories_with_conn = fail_once
+        with self.assertRaises(sqlite3.OperationalError):
+            await self.store.add_category(100, "rendering", self.now)
+
+        # Transaction rolled back, so cache and DB match and retry succeeds cleanly
+        self.assertEqual(await self.store.list_categories(100), ())
+        created = await self.store.add_category(100, "rendering", self.now)
+        self.assertEqual(created.name, "rendering")
+        self.assertEqual([c.name for c in await self.store.list_categories(100)], ["rendering"])
+
+    async def test_rename_category_updates_cached_profile_category_order(self):
+        await self.store.initialize()
+        cat_a = await self.store.add_category(100, "a", self.now)
+        cat_b = await self.store.add_category(100, "b", self.now)
+        await self.store.save_profile(
+            guild_id=100,
+            user_id=50,
+            github_username="alice",
+            category_ids=(cat_a.category_id, cat_b.category_id),
+            automatic_pings=True,
+            updated_at=self.now,
+        )
+
+        await self.store.rename_category(100, "a", "z")
+        cached = await self.store.get_profile(100, 50)
+        direct = self.store._get_profile_sync(100, 50)
+        self.assertIsNotNone(cached)
+        self.assertIsNotNone(direct)
+        self.assertEqual(cached.category_ids, (cat_b.category_id, cat_a.category_id))
+        self.assertEqual(cached.category_ids, direct.category_ids)
+
+    async def test_reimported_store_sees_clear_profile_from_pre_reload_instance(self):
+        await self.store.initialize()
+        await self.store.save_profile(
+            guild_id=100,
+            user_id=50,
+            github_username="alice",
+            category_ids=(),
+            automatic_pings=False,
+            updated_at=self.now,
+        )
+
+        # Simulate Red cog reload purging NHCogs.* modules from sys.modules
+        saved_modules = {
+            name: sys.modules.pop(name)
+            for name in list(sys.modules)
+            if name in {"NHCogs.storage", "NHCogs.githubtickets.store", "NHCogs.githubtickets.models"}
+        }
+        try:
+            reloaded_store_module = importlib.import_module("NHCogs.githubtickets.store")
+            self.assertIsNot(reloaded_store_module, store_module)
+            reloaded_store = reloaded_store_module.GitHubTicketsStore(self.path)
+            await reloaded_store.initialize()
+            self.assertIsNotNone(await reloaded_store.get_profile(100, 50))
+
+            # Pre-reload view clears profile via the old store instance
+            await self.store.save_profile(
+                guild_id=100,
+                user_id=50,
+                github_username=None,
+                category_ids=(),
+                automatic_pings=False,
+                updated_at=self.now + timedelta(minutes=1),
+            )
+            # Even while reloaded_store._lock is busy, modal reads serve from RAM snapshot
+            # and unpack only the requested entry instead of rebuilding all guilds.
+            await self.store.save_profile(
+                guild_id=101,
+                user_id=51,
+                github_username="bob",
+                category_ids=(),
+                automatic_pings=False,
+                updated_at=self.now + timedelta(minutes=2),
+            )
+            reloaded_store._refresh_stale_caches_sync = lambda: self.fail(
+                "modal read should not query SQLite after cross-reload snapshot update"
+            )
+            unpack_calls = 0
+            real_unpack = reloaded_store._unpack_profile
+
+            def counting_unpack(item):
+                nonlocal unpack_calls
+                unpack_calls += 1
+                return real_unpack(item)
+
+            reloaded_store._unpack_profile = counting_unpack
+            async with reloaded_store._lock:
+                self.assertIsNone(
+                    await asyncio.wait_for(reloaded_store.get_profile(100, 50), timeout=1.0)
+                )
+                self.assertIsNone(
+                    await asyncio.wait_for(reloaded_store.get_profile(100, 999), timeout=1.0)
+                )
+                self.assertNotIn((100, 999), reloaded_store._profile_entry_gen)
+                self.assertEqual(unpack_calls, 0)
+                bob = await asyncio.wait_for(reloaded_store.get_profile(101, 51), timeout=1.0)
+                self.assertIsNotNone(bob)
+                self.assertEqual(bob.github_username, "bob")
+                self.assertEqual(unpack_calls, 1)
+                self.assertEqual(
+                    await asyncio.wait_for(reloaded_store.list_categories(100), timeout=1.0),
+                    (),
+                )
+            # Redaction on reloaded_store evicts local RAM even when _cache_generation lags
+            await reloaded_store.redact_user(
+                51,
+                protection_until_by_guild={},
+                updated_at=self.now + timedelta(minutes=3),
+            )
+            self.assertNotIn((101, 51), reloaded_store._profiles_cache)
+        finally:
+            for name in ("NHCogs.storage", "NHCogs.githubtickets.store", "NHCogs.githubtickets.models"):
+                sys.modules.pop(name, None)
+            sys.modules.update(saved_modules)
