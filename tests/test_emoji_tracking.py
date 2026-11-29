@@ -1,3 +1,4 @@
+import asyncio
 import csv
 import io
 import unittest
@@ -79,6 +80,8 @@ class EmojiTrackingTests(unittest.IsolatedAsyncioTestCase):
             cog.bot = SimpleNamespace(get_guild=lambda guild_id: guild)
             cog._bot_proxy = None
             cog._activity_store = store
+            cog._activity_checked_day = {}
+            cog._activity_guild_locks = {}
             cog._close_stale_activity_days_for_guild = mock.AsyncMock()
             message = SimpleNamespace(
                 guild=guild, author=member, webhook_id=None, type=0,
@@ -128,6 +131,8 @@ class EmojiTrackingTests(unittest.IsolatedAsyncioTestCase):
             ctx = FakeContext(guild)
             cog = object.__new__(nhmisc.NHMisc)
             cog._activity_store = store
+            cog._activity_checked_day = {}
+            cog._activity_guild_locks = {}
             cog._close_stale_activity_days_for_guild = mock.AsyncMock()
             cog._utc_today = lambda: today
             cog.bot = SimpleNamespace(intents=SimpleNamespace(
@@ -174,7 +179,10 @@ class EmojiTrackingTests(unittest.IsolatedAsyncioTestCase):
             guild = SimpleNamespace(id=1, name="Test", member_count=100, emojis=[])
             report_channel = SimpleNamespace(send=mock.AsyncMock())
             cog = object.__new__(nhmisc.NHMisc)
+            cog.bot = SimpleNamespace(get_guild=lambda _guild_id: guild)
             cog._activity_store = store
+            cog._activity_checked_day = {}
+            cog._activity_guild_locks = {}
             cog._bot_proxy = None
             cog._utc_today = lambda: today
             cog.config = SimpleNamespace(guild=lambda _: SimpleNamespace(all=mock.AsyncMock(return_value={
@@ -202,8 +210,208 @@ class EmojiTrackingTests(unittest.IsolatedAsyncioTestCase):
             await store.record_emoji_reaction(1, today, 100, emoji, 1)
             await store.record_emoji_reaction(2, today, 200, emoji, 1)
             cog = object.__new__(nhmisc.NHMisc)
+            cog.bot = SimpleNamespace(get_guild=lambda _guild_id: None)
             cog._activity_store = store
+            cog._activity_checked_day = {1: today, 2: today}
+            cog._activity_guild_locks = {}
             await cog.on_emoji_guild_remove(SimpleNamespace(id=1))
+            self.assertNotIn(1, cog._activity_checked_day)
+            self.assertIn(2, cog._activity_checked_day)
             self.assertEqual(await store.get_emoji_counts(1, today, None), [])
             self.assertEqual(await store.get_emoji_counts(1, today, 30), [])
             self.assertEqual(len(await store.get_emoji_counts(2, today, None)), 1)
+
+    async def test_reaction_crossing_utc_midnight_records_under_post_close_date(self):
+        with TemporaryDirectory() as directory:
+            store = nhmisc.ActivityStore(Path(directory) / "activity.sqlite3")
+            await store.initialize()
+            member = SimpleNamespace(id=42, bot=False)
+            guild = SimpleNamespace(
+                id=1,
+                emojis=[SimpleNamespace(id=7, name="party", animated=False)],
+                get_member=lambda _user_id: member,
+            )
+            cog = object.__new__(nhmisc.NHMisc)
+            cog.bot = SimpleNamespace(get_guild=lambda _guild_id: guild)
+            cog._activity_store = store
+            cog._activity_checked_day = {}
+            cog._activity_guild_locks = {}
+            current_day = [date(2026, 11, 28)]
+            cog._utc_today = lambda: current_day[0]
+
+            async def close_and_cross_midnight(_guild, *, send_reports):
+                del send_reports
+                current_day[0] = date(2026, 11, 29)
+
+            cog._close_stale_activity_days_for_guild = close_and_cross_midnight
+            payload = SimpleNamespace(
+                guild_id=1,
+                channel_id=200,
+                user_id=42,
+                member=member,
+                emoji=SimpleNamespace(id=7),
+                burst=False,
+            )
+            await cog.on_raw_reaction_add(payload)
+            day_28 = await store.get_emoji_counts(1, date(2026, 11, 28), 1)
+            day_29 = await store.get_emoji_counts(1, date(2026, 11, 29), 1)
+            self.assertEqual(day_28, [])
+            self.assertEqual([(row.emoji_id, row.reaction_uses) for row in day_29], [(7, 1)])
+
+    async def test_concurrent_message_and_reaction_across_midnight_publishes_both_days(self):
+        with TemporaryDirectory() as directory:
+            store = nhmisc.ActivityStore(Path(directory) / "activity.sqlite3")
+            await store.initialize()
+            day_27 = date(2026, 11, 27)
+            day_28 = date(2026, 11, 28)
+            await store.record_message(
+                1,
+                day_27,
+                12,
+                42,
+                100,
+                None,
+                datetime(2026, 11, 27, 12, 0, tzinfo=timezone.utc),
+            )
+            member = SimpleNamespace(id=42, bot=False)
+            guild = SimpleNamespace(
+                id=1,
+                name="Test",
+                member_count=100,
+                emojis=[SimpleNamespace(id=7, name="party", animated=False)],
+                get_member=lambda _user_id: member,
+            )
+            reported_dates: list[date] = []
+            entered_first_close = asyncio.Event()
+            release_first_close = asyncio.Event()
+
+            cog = object.__new__(nhmisc.NHMisc)
+            cog.bot = SimpleNamespace(get_guild=lambda _guild_id: guild)
+            cog._bot_proxy = None
+            cog._activity_store = store
+            cog._activity_checked_day = {}
+            cog._activity_guild_locks = {}
+            current_now = [datetime(2026, 11, 28, 23, 59, 59, tzinfo=timezone.utc)]
+
+            def current_day():
+                return current_now[0].date()
+
+            cog._utc_today = current_day
+            cog.config = SimpleNamespace(
+                guild=lambda _: SimpleNamespace(
+                    all=mock.AsyncMock(
+                        return_value={
+                            "activity_channel": 300,
+                            "activity_history_retention_days": -1,
+                            "activity_detail_retention_days": 31,
+                        }
+                    )
+                )
+            )
+            cog._support = SimpleNamespace(get_log_channel=lambda *_: object())
+
+            async def record_report(_channel, summary):
+                reported_dates.append(summary.date_utc)
+
+            cog._send_activity_summary = record_report
+            original_close = nhmisc.NHMisc._close_stale_activity_days_for_guild
+            first_call = [True]
+
+            async def gated_close(g, *, send_reports):
+                if first_call[0]:
+                    first_call[0] = False
+                    entered_first_close.set()
+                    await release_first_close.wait()
+                await original_close(cog, g, send_reports=send_reports)
+
+            cog._close_stale_activity_days_for_guild = gated_close
+
+            class FakeDateTime(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    del tz
+                    return current_now[0]
+
+            msg_28 = SimpleNamespace(
+                guild=guild,
+                author=member,
+                webhook_id=None,
+                type=0,
+                content="late 28",
+                channel=SimpleNamespace(id=100),
+            )
+            msg_29 = SimpleNamespace(
+                guild=guild,
+                author=member,
+                webhook_id=None,
+                type=0,
+                content="morning 29",
+                channel=SimpleNamespace(id=100),
+            )
+            reaction_29 = SimpleNamespace(
+                guild_id=1,
+                channel_id=200,
+                user_id=42,
+                member=member,
+                emoji=SimpleNamespace(id=7),
+                burst=False,
+            )
+
+            with mock.patch.object(nhmisc, "datetime", FakeDateTime):
+                msg_task = asyncio.create_task(cog.on_message(msg_28))
+                await entered_first_close.wait()
+                current_now[0] = datetime(2026, 11, 29, 0, 0, 1, tzinfo=timezone.utc)
+                react_task = asyncio.create_task(cog.on_raw_reaction_add(reaction_29))
+                await asyncio.sleep(0)
+                release_first_close.set()
+                await asyncio.gather(msg_task, react_task)
+                await cog.on_message(msg_29)
+
+            self.assertEqual(reported_dates, [day_27, day_28])
+
+    async def test_in_flight_reaction_does_not_restore_cache_after_guild_remove(self):
+        with TemporaryDirectory() as directory:
+            store = nhmisc.ActivityStore(Path(directory) / "activity.sqlite3")
+            await store.initialize()
+            member = SimpleNamespace(id=42, bot=False)
+            guild = SimpleNamespace(
+                id=1,
+                emojis=[SimpleNamespace(id=7, name="party", animated=False)],
+                get_member=lambda _user_id: member,
+            )
+            present_guilds: dict[int, object] = {1: guild}
+            entered_close = asyncio.Event()
+            release_close = asyncio.Event()
+
+            cog = object.__new__(nhmisc.NHMisc)
+            cog.bot = SimpleNamespace(get_guild=present_guilds.get)
+            cog._activity_store = store
+            cog._activity_checked_day = {}
+            cog._activity_guild_locks = {}
+            cog._utc_today = lambda: date(2026, 11, 29)
+
+            async def paused_close(_guild, *, send_reports):
+                del send_reports
+                entered_close.set()
+                await release_close.wait()
+
+            cog._close_stale_activity_days_for_guild = paused_close
+            payload = SimpleNamespace(
+                guild_id=1,
+                channel_id=200,
+                user_id=42,
+                member=member,
+                emoji=SimpleNamespace(id=7),
+                burst=False,
+            )
+            react_task = asyncio.create_task(cog.on_raw_reaction_add(payload))
+            await entered_close.wait()
+            present_guilds.pop(1)
+            remove_task = asyncio.create_task(cog.on_emoji_guild_remove(guild))
+            await asyncio.sleep(0)
+            release_close.set()
+            await asyncio.gather(react_task, remove_task)
+
+            self.assertNotIn(1, cog._activity_checked_day)
+            self.assertNotIn(1, cog._activity_guild_locks)
+            self.assertEqual(await store.get_emoji_counts(1, date(2026, 11, 29), None), [])

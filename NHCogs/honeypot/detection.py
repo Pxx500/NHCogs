@@ -67,6 +67,7 @@ from .settings import (
     CORE_ACTION_OPTIONS,
     DEFAULT_ATTACHMENT_PATTERNS,
     DEFAULT_STATS,
+    DETECTION_SETTING_KEYS,
     FALLBACK_ACTION_OPTIONS,
     REVIEW_KICK_FAIL_WARNING_MODES,
     SCAM_KEYWORDS,
@@ -1757,7 +1758,9 @@ async def on_message(
             group = cog.config.guild(message.guild)
             if await group.get_raw("enabled", default=False) is False:
                 return False
-            guild_settings = await read_guild_settings(group)
+            guild_settings = await read_guild_settings(
+                group, keys=DETECTION_SETTING_KEYS
+            )
             if not guild_settings.enabled:
                 return False
             if await cog._is_protected_member(message.author, message.guild):
