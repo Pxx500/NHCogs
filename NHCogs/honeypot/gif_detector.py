@@ -657,6 +657,9 @@ def _remember_message(cog: Any, key: tuple[int, int]) -> bool:
 
 
 def _spawn(cog: Any, coroutine: Any) -> None:
+    if getattr(cog, "_unloading", False):
+        coroutine.close()
+        return
     task = asyncio.create_task(coroutine)
     cog._gif_detector_tasks.add(task)
 

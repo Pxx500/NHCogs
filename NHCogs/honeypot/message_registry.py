@@ -17,6 +17,8 @@ from NHCogs.storage import (
     Migrations,
     SQLiteConnectionManager,
     apply_migrations,
+    close_sqlite_async,
+    finish_thread,
     is_transient_sqlite_lock,
     wait_uninterruptible,
 )
@@ -126,24 +128,29 @@ class MessageRegistry:
         async with self._lock:
             await self._flush_locked()
 
+    async def _await_flush_task(self) -> asyncio.CancelledError | None:
+        flush_task = self._flush_task
+        self._flush_task = None
+        if flush_task is None:
+            return None
+        cancellation: asyncio.CancelledError | None = None
+        while not flush_task.done():
+            try:
+                await asyncio.wait({flush_task})
+            except asyncio.CancelledError as error:
+                cancellation = error
+        if not flush_task.cancelled():
+            flush_task.exception()
+        return cancellation
+
     async def close(self) -> None:
         self._cancel_flush_timer()
         self._flush_interval = None
         cancellation: asyncio.CancelledError | None = None
         try:
-            flush_task = self._flush_task
-            self._flush_task = None
-            if flush_task is not None:
-                while True:
-                    try:
-                        await asyncio.shield(flush_task)
-                        break
-                    except asyncio.CancelledError as error:
-                        if flush_task.cancelled():
-                            break
-                        cancellation = error
-                    except Exception:
-                        break
+            task_cancel = await self._await_flush_task()
+            if task_cancel is not None:
+                cancellation = task_cancel
             retry_index = 0
             while True:
                 try:
@@ -164,7 +171,10 @@ class MessageRegistry:
                     if sleep_cancel is not None:
                         cancellation = sleep_cancel
         finally:
-            self._db.close()
+            try:
+                await close_sqlite_async(self._db.close)
+            except asyncio.CancelledError as error:
+                cancellation = error
         if cancellation is not None:
             raise cancellation
 
@@ -288,7 +298,7 @@ class MessageRegistry:
     async def _run_sync(self, func: Callable[..., _T], *args: object) -> _T:
         async with self._lock:
             await self._flush_locked()
-            return await asyncio.to_thread(func, *args)
+            return await finish_thread(func, *args)
 
     async def initialize(self) -> None:
         await self._run_sync(self._initialize_sync)

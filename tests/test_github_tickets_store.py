@@ -951,7 +951,18 @@ class GitHubTicketsStoreTests(unittest.IsolatedAsyncioTestCase):
                 automatic_pings=False,
                 updated_at=self.now + timedelta(minutes=1),
             )
-            self.assertIsNone(await reloaded_store.get_profile(100, 50))
+            # Even while reloaded_store._lock is busy, modal reads serve from RAM snapshot
+            reloaded_store._refresh_stale_caches_sync = lambda: self.fail(
+                "modal read should not query SQLite after cross-reload snapshot update"
+            )
+            async with reloaded_store._lock:
+                self.assertIsNone(
+                    await asyncio.wait_for(reloaded_store.get_profile(100, 50), timeout=1.0)
+                )
+                self.assertEqual(
+                    await asyncio.wait_for(reloaded_store.list_categories(100), timeout=1.0),
+                    (),
+                )
         finally:
             for name in ("NHCogs.storage", "NHCogs.githubtickets.store", "NHCogs.githubtickets.models"):
                 sys.modules.pop(name, None)

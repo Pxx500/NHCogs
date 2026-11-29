@@ -811,3 +811,118 @@ class HotConfigReadTests(DetectionPipelineTestCase):
                 self.assertTrue(sweep_task.done())
                 self.assertTrue(dump_task.done())
                 self.assertTrue(cog.base_unloaded)
+
+    async def test_config_write_invalidates_settings_cache_before_command_finishes(self):
+        with TemporaryDirectory() as directory:
+            with _isolated_honeypot_modules(Path(directory)) as honeypot:
+                values = {"enabled": True, "honeypot_channels": [400], **_filled_maps()}
+                cog, message, group = self._message_cog(honeypot, values)
+                cog._settings_cache_enabled = True
+
+                async def set_enabled(new_value):
+                    values["enabled"] = new_value
+
+                group.enabled = SimpleNamespace(set=set_enabled)
+                loader = mock.AsyncMock(side_effect=lambda: values["enabled"])
+
+                self.assertIs(
+                    await cog._read_cached_hot_settings(message.guild, "enabled_flag", loader),
+                    True,
+                )
+                self.assertEqual(loader.await_count, 1)
+
+                # Writing through cog.config invalidates immediately, before cog_after_invoke
+                await cog.config.guild(message.guild).enabled.set(False)
+                self.assertIs(
+                    await cog._read_cached_hot_settings(message.guild, "enabled_flag", loader),
+                    False,
+                )
+                self.assertEqual(loader.await_count, 2)
+
+    async def test_unloading_cog_ignores_new_post_ban_sweep_tasks(self):
+        with TemporaryDirectory() as directory:
+            with _isolated_honeypot_modules(Path(directory)) as honeypot:
+                cog = honeypot.Honeypot(_Bot(), _operational_support())
+                cog._unloading = True
+                cog._schedule_post_ban_sweep(SimpleNamespace(id=100), 42)
+                self.assertEqual(cog._post_ban_sweep_tasks, set())
+
+    async def test_non_wave_activity_on_one_guild_does_not_wake_other_idle_guilds(self):
+        with TemporaryDirectory() as directory:
+            with _isolated_honeypot_modules(Path(directory)) as honeypot:
+                cog = honeypot.Honeypot(_Bot(), _operational_support())
+                await asyncio.to_thread(cog._case_store.initialize)
+                guild_active = SimpleNamespace(id=100)
+                guild_idle = SimpleNamespace(id=200)
+
+                self.assertIsNone(await cog._joinwatch_waves.tick(guild_active))
+                self.assertIsNone(await cog._joinwatch_waves.tick(guild_idle))
+
+                # Non-wave write and wave write on guild 100 must not wake guild 200
+                await asyncio.to_thread(
+                    cog._case_store.record_daily_stat,
+                    100,
+                    datetime(2026, 11, 29, tzinfo=timezone.utc),
+                    "detections",
+                )
+                await cog._joinwatch_waves._save(
+                    guild_active,
+                    {"id": "w-100", "status": "running", "configuration": {}, "entries": {}},
+                )
+
+                with mock.patch.object(
+                    cog._joinwatch_waves,
+                    "_records",
+                    side_effect=AssertionError("idle guild 200 should not query SQLite"),
+                ):
+                    self.assertIsNone(await cog._joinwatch_waves.tick(guild_idle))
+
+    async def test_unload_does_not_recancel_already_cancelled_research_dump(self):
+        with TemporaryDirectory() as directory:
+            with _isolated_honeypot_modules(Path(directory)) as honeypot:
+                cog = honeypot.Honeypot(_Bot(), _operational_support())
+                cleanup_started = asyncio.Event()
+                allow_cleanup = asyncio.Event()
+                finished_cleanly = False
+
+                async def dump_cleaning_up():
+                    nonlocal finished_cleanly
+                    cleanup_started.set()
+                    await allow_cleanup.wait()
+                    finished_cleanly = True
+
+                dump_task = asyncio.create_task(dump_cleaning_up())
+                await cleanup_started.wait()
+                cancel_spy = mock.Mock(wraps=dump_task.cancel)
+                dump_task.cancel = cancel_spy
+                run = honeypot._ResearchDumpRun(
+                    task=dump_task,
+                    progress=SimpleNamespace(),
+                    cancellation_requested=True,
+                )
+                cog._research_dump_jobs[100] = run
+
+                unload_task = asyncio.create_task(cog.cog_unload())
+                await asyncio.sleep(0)
+                allow_cleanup.set()
+                await unload_task
+
+                cancel_spy.assert_not_called()
+                self.assertTrue(finished_cleanly)
+
+    async def test_unload_preserves_external_cancellation_when_child_finishes_cancelled(self):
+        with TemporaryDirectory() as directory:
+            with _isolated_honeypot_modules(Path(directory)) as honeypot:
+                cog = honeypot.Honeypot(_Bot(), _operational_support())
+
+                async def child():
+                    await asyncio.sleep(60)
+
+                child_task = asyncio.create_task(child())
+                cog._daily_stats_task = child_task
+                unload_task = asyncio.create_task(cog.cog_unload())
+                child_task.add_done_callback(lambda _t: unload_task.cancel())
+
+                with self.assertRaises(asyncio.CancelledError):
+                    await unload_task
+                self.assertTrue(cog.base_unloaded)

@@ -595,5 +595,43 @@ class ActivityStoreLeaderboardTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([(row.user_id, row.message_count) for row in rows], [(42, 1)])
 
 
+    async def test_cancelled_sync_operation_close_does_not_block_event_loop(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "activity.sqlite3"
+            store = activity_storage.ActivityStore(path)
+            store.open(flush_interval=60.0)
+            await store.initialize()
+
+            entered = threading.Event()
+            proceed = threading.Event()
+            real_close_stale = store._close_stale_days_sync
+
+            def slow_close_stale(*args):
+                entered.set()
+                proceed.wait(5)
+                return real_close_stale(*args)
+
+            store._close_stale_days_sync = slow_close_stale
+            op_task = asyncio.create_task(
+                store.close_stale_days(
+                    guild_id=1, current_date_utc=date(2026, 11, 30), member_count=10
+                )
+            )
+            await asyncio.to_thread(entered.wait, 5)
+            op_task.cancel()
+            await asyncio.sleep(0)
+
+            close_task = asyncio.create_task(store.close())
+            tick_fired = asyncio.Event()
+            asyncio.get_running_loop().call_later(0.01, tick_fired.set)
+            # Event loop stays responsive while close() waits for the cancelled worker
+            await asyncio.wait_for(tick_fired.wait(), timeout=0.2)
+            proceed.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await op_task
+            await close_task
+            self.assertIsNone(store._db._connection)
+
+
 if __name__ == "__main__":
     unittest.main()

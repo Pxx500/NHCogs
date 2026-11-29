@@ -696,6 +696,26 @@ class DetectionCaseStore:
                 self._coord.generation += 1
                 self._idle_checked_version = None
 
+    @contextmanager
+    def _wave_transaction(self, guild_id: int) -> Iterator[sqlite3.Connection]:
+        with self._coord.state_lock:
+            self._coord.wave_in_flight[guild_id] = (
+                self._coord.wave_in_flight.get(guild_id, 0) + 1
+            )
+        try:
+            with self._transaction() as connection:
+                yield connection
+        finally:
+            with self._coord.state_lock:
+                remaining = self._coord.wave_in_flight.get(guild_id, 0) - 1
+                if remaining > 0:
+                    self._coord.wave_in_flight[guild_id] = remaining
+                else:
+                    self._coord.wave_in_flight.pop(guild_id, None)
+                self._coord.wave_generations[guild_id] = (
+                    self._coord.wave_generations.get(guild_id, 0) + 1
+                )
+
     def initialize(self) -> None:
         def migrate_schema_0(connection: sqlite3.Connection) -> None:
             _execute_script(
@@ -1613,7 +1633,7 @@ class DetectionCaseStore:
         if not isinstance(wave_id, str) or not wave_id:
             raise ValueError("wave identity must be a non-empty string")
         serialized = json.dumps(_json_value(record), separators=(",", ":"))
-        with self._transaction() as connection:
+        with self._wave_transaction(guild_id) as connection:
             connection.execute(
                 """INSERT INTO joinwatch_waves (guild_id, wave_id, record)
                    VALUES (?, ?, ?)
@@ -1648,7 +1668,7 @@ class DetectionCaseStore:
             )
 
     def delete_joinwatch_wave(self, guild_id: int, wave_id: str) -> None:
-        with self._transaction() as connection:
+        with self._wave_transaction(guild_id) as connection:
             connection.execute(
                 "DELETE FROM joinwatch_waves WHERE guild_id = ? AND wave_id = ?",
                 (guild_id, wave_id),
@@ -1656,7 +1676,7 @@ class DetectionCaseStore:
 
     def clear_joinwatch_auxiliary(self, guild_id: int) -> None:
         """Delete auxiliary history and waves, leaving punishments and stats alone."""
-        with self._transaction() as connection:
+        with self._wave_transaction(guild_id) as connection:
             connection.execute("DELETE FROM joinwatch_observations WHERE guild_id = ?", (guild_id,))
             connection.execute("DELETE FROM joinwatch_history_sources WHERE guild_id = ?", (guild_id,))
             connection.execute("DELETE FROM joinwatch_history_meta WHERE guild_id = ?", (guild_id,))

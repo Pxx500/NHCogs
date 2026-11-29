@@ -78,6 +78,9 @@ def get_path_coordination(path: str | Path) -> types.SimpleNamespace:
                 state_lock=threading.Lock(),
                 generation=0,
                 in_flight=0,
+                wave_generations={},
+                wave_in_flight={},
+                snapshot={},
             )
             state.entries[key] = entry
         return entry
@@ -102,6 +105,14 @@ async def finish_thread(callback: Callable[..., _T], *args: object) -> _T:
     if cancellation is not None:
         raise cancellation
     return result
+
+
+async def close_sqlite_async(closer: Callable[[], None]) -> None:
+    """Close a SQLite handle off the event loop when the executor is still active."""
+    try:
+        await finish_thread(closer)
+    except RuntimeError:
+        closer()
 
 
 def connect(

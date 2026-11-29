@@ -227,7 +227,7 @@ class JoinwatchWaves:
     async def restore(self, guild):
         coord = self._case_coord()
         async with self._lock(guild):
-            before_gen = self._snapshot_idle_generation(coord)
+            before_gen = self._snapshot_idle_generation(guild.id, coord)
             records = await self._records(guild)
             for record in records.values():
                 if record["status"] in {"running", "rolling_back"}:
@@ -362,14 +362,19 @@ class JoinwatchWaves:
         if coord is None:
             return True
         with coord.state_lock:
-            return coord.in_flight == 0 and coord.generation == idle_gen
+            return (
+                coord.wave_in_flight.get(guild_id, 0) == 0
+                and coord.wave_generations.get(guild_id, 0) == idle_gen
+            )
 
     @staticmethod
-    def _snapshot_idle_generation(coord) -> int | None:
+    def _snapshot_idle_generation(guild_id: int, coord) -> int | None:
         if coord is None:
             return -1
         with coord.state_lock:
-            return coord.generation if coord.in_flight == 0 else None
+            if coord.wave_in_flight.get(guild_id, 0) > 0:
+                return None
+            return coord.wave_generations.get(guild_id, 0)
 
     def _mark_guild_idle(self, guild_id: int, coord, before_gen: int | None) -> None:
         if before_gen is None:
@@ -378,7 +383,10 @@ class JoinwatchWaves:
             self._idle_guilds[guild_id] = -1
             return
         with coord.state_lock:
-            if coord.in_flight == 0 and coord.generation == before_gen:
+            if (
+                coord.wave_in_flight.get(guild_id, 0) == 0
+                and coord.wave_generations.get(guild_id, 0) == before_gen
+            ):
                 self._idle_guilds[guild_id] = before_gen
 
     async def tick(self, guild, *, now=None):
@@ -391,7 +399,7 @@ class JoinwatchWaves:
         async with tick_lock:
             observed = now or datetime.now(timezone.utc)
             async with self._lock(guild):
-                before_gen = self._snapshot_idle_generation(coord)
+                before_gen = self._snapshot_idle_generation(guild.id, coord)
                 record = next((wave for wave in (await self._records(guild)).values() if wave["status"] == "running"), None)
                 if record is None:
                     self._mark_guild_idle(guild.id, coord, before_gen)

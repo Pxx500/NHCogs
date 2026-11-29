@@ -1450,6 +1450,8 @@ async def _cached_purge_user_messages(
 
 def _schedule_post_ban_sweep(cog, guild: discord.Guild, user_id: int) -> None:
     """After a ban, delete recent cached messages that Discord may have missed."""
+    if getattr(cog, "_unloading", False):
+        return
     task = cog.bot.loop.create_task(
         _post_ban_message_sweep(cog, guild.id, user_id),
         name=f"honeypot-post-ban-sweep-{guild.id}-{user_id}",

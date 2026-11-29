@@ -397,6 +397,9 @@ class GitHubTicketsStore:
                 return self._categories_cache.get(guild_id, ())
             loaded = self._caches_loaded
         if loaded:
+            if self._sync_cache_from_snapshot():
+                with self._cache_lock:
+                    return self._categories_cache.get(guild_id, ())
             async with self._lock:
                 await finish_thread(self._refresh_stale_caches_sync)
             with self._cache_lock:
@@ -458,6 +461,9 @@ class GitHubTicketsStore:
                 return self._profiles_cache.get((guild_id, user_id))
             loaded = self._caches_loaded
         if loaded:
+            if self._sync_cache_from_snapshot():
+                with self._cache_lock:
+                    return self._profiles_cache.get((guild_id, user_id))
             async with self._lock:
                 await finish_thread(self._refresh_stale_caches_sync)
             with self._cache_lock:
@@ -929,15 +935,104 @@ class GitHubTicketsStore:
         ).fetchall()
         return tuple(_decode_profile(connection, row) for row in rows)
 
-    def _publish_mutation(self, update: Callable[[], object]) -> None:
+    @staticmethod
+    def _pack_category(category: Category) -> tuple[int, int, str, str]:
+        return (
+            category.category_id,
+            category.guild_id,
+            category.name,
+            _serialize_datetime(category.created_at),
+        )
+
+    @staticmethod
+    def _unpack_category(item: tuple[int, int, str, str]) -> Category:
+        return Category(
+            category_id=item[0],
+            guild_id=item[1],
+            name=item[2],
+            created_at=_deserialize_datetime(item[3]),
+        )
+
+    @staticmethod
+    def _pack_profile(
+        profile: Profile,
+    ) -> tuple[int, int, str | None, bool, tuple[int, ...], str]:
+        return (
+            profile.guild_id,
+            profile.user_id,
+            profile.github_username,
+            profile.automatic_pings,
+            profile.category_ids,
+            _serialize_datetime(profile.updated_at),
+        )
+
+    @staticmethod
+    def _unpack_profile(
+        item: tuple[int, int, str | None, bool, tuple[int, ...], str],
+    ) -> Profile:
+        return Profile(
+            guild_id=item[0],
+            user_id=item[1],
+            github_username=item[2],
+            automatic_pings=item[3],
+            category_ids=item[4],
+            updated_at=_deserialize_datetime(item[5]),
+        )
+
+    def _publish_mutation(
+        self,
+        update_local: Callable[[], object],
+        update_snapshot: Callable[
+            [
+                dict[int, tuple[tuple[int, int, str, str], ...]],
+                dict[
+                    tuple[int, int],
+                    tuple[int, int, str | None, bool, tuple[int, ...], str],
+                ],
+            ],
+            object,
+        ],
+    ) -> None:
         with self._coord.state_lock:
             prev_gen = self._coord.generation
             self._coord.generation = prev_gen + 1
             new_gen = self._coord.generation
+            raw_categories = self._coord.snapshot.get("categories")
+            raw_profiles = self._coord.snapshot.get("profiles")
+            if raw_categories is not None and raw_profiles is not None:
+                update_snapshot(raw_categories, raw_profiles)
         with self._cache_lock:
             if self._caches_loaded and self._cache_generation == prev_gen:
-                update()
+                update_local()
                 self._cache_generation = new_gen
+
+    def _sync_cache_from_snapshot(self) -> bool:
+        with self._coord.state_lock:
+            current_gen = self._coord.generation
+            raw_categories = self._coord.snapshot.get("categories")
+            raw_profiles = self._coord.snapshot.get("profiles")
+            if raw_categories is None or raw_profiles is None:
+                return False
+            categories_copy = dict(raw_categories)
+            profiles_copy = dict(raw_profiles)
+        unpacked_categories = {
+            guild_id: tuple(self._unpack_category(item) for item in items)
+            for guild_id, items in categories_copy.items()
+        }
+        unpacked_profiles = {
+            key: self._unpack_profile(item)
+            for key, item in profiles_copy.items()
+        }
+        with self._cache_lock:
+            if self._caches_loaded and (
+                self._cache_generation is None or self._cache_generation < current_gen
+            ):
+                self._categories_cache.clear()
+                self._categories_cache.update(unpacked_categories)
+                self._profiles_cache.clear()
+                self._profiles_cache.update(unpacked_profiles)
+                self._cache_generation = current_gen
+        return True
 
     def _apply_guild_categories(
         self, guild_id: int, categories: tuple[Category, ...]
@@ -947,6 +1042,19 @@ class GitHubTicketsStore:
         else:
             self._categories_cache.pop(guild_id, None)
 
+    def _apply_guild_categories_snapshot(
+        self,
+        raw_categories: dict[int, tuple[tuple[int, int, str, str], ...]],
+        guild_id: int,
+        categories: tuple[Category, ...],
+    ) -> None:
+        if categories:
+            raw_categories[guild_id] = tuple(
+                self._pack_category(item) for item in categories
+            )
+        else:
+            raw_categories.pop(guild_id, None)
+
     def _apply_guild_profiles(
         self, guild_id: int, profiles: tuple[Profile, ...]
     ) -> None:
@@ -955,9 +1063,23 @@ class GitHubTicketsStore:
         for profile in profiles:
             self._profiles_cache[(profile.guild_id, profile.user_id)] = profile
 
+    def _apply_guild_profiles_snapshot(
+        self,
+        raw_profiles: dict[
+            tuple[int, int],
+            tuple[int, int, str | None, bool, tuple[int, ...], str],
+        ],
+        guild_id: int,
+        profiles: tuple[Profile, ...],
+    ) -> None:
+        for key in [k for k in raw_profiles if k[0] == guild_id]:
+            raw_profiles.pop(key, None)
+        for profile in profiles:
+            raw_profiles[(profile.guild_id, profile.user_id)] = self._pack_profile(
+                profile
+            )
+
     def _reload_caches_with_conn(self, connection: sqlite3.Connection) -> None:
-        with self._coord.state_lock:
-            gen = self._coord.generation
         categories_by_guild: dict[int, list[Category]] = {}
         for row in connection.execute(
             "SELECT * FROM categories ORDER BY guild_id, name, category_id"
@@ -968,6 +1090,18 @@ class GitHubTicketsStore:
         for row in connection.execute("SELECT * FROM profiles").fetchall():
             profile = _decode_profile(connection, row)
             profiles[(profile.guild_id, profile.user_id)] = profile
+        packed_categories = {
+            guild_id: tuple(self._pack_category(item) for item in items)
+            for guild_id, items in categories_by_guild.items()
+        }
+        packed_profiles = {
+            key: self._pack_profile(profile)
+            for key, profile in profiles.items()
+        }
+        with self._coord.state_lock:
+            gen = self._coord.generation
+            self._coord.snapshot["categories"] = packed_categories
+            self._coord.snapshot["profiles"] = packed_profiles
         with self._cache_lock:
             self._categories_cache.clear()
             self._categories_cache.update(
@@ -1044,7 +1178,10 @@ class GitHubTicketsStore:
                 connection.rollback()
                 raise
             self._publish_mutation(
-                lambda: self._apply_guild_categories(guild_id, categories)
+                lambda: self._apply_guild_categories(guild_id, categories),
+                lambda raw_cats, _raw_profs: self._apply_guild_categories_snapshot(
+                    raw_cats, guild_id, categories
+                ),
             )
             return created
 
@@ -1099,7 +1236,11 @@ class GitHubTicketsStore:
                 self._apply_guild_categories(guild_id, categories)
                 self._apply_guild_profiles(guild_id, profiles)
 
-            self._publish_mutation(_apply)
+            def _apply_snapshot(raw_cats, raw_profs) -> None:
+                self._apply_guild_categories_snapshot(raw_cats, guild_id, categories)
+                self._apply_guild_profiles_snapshot(raw_profs, guild_id, profiles)
+
+            self._publish_mutation(_apply, _apply_snapshot)
             return renamed
 
     def _delete_category_sync(self, category_id: int) -> bool:
@@ -1159,7 +1300,15 @@ class GitHubTicketsStore:
                     self._apply_guild_categories(guild_id_to_update, categories)
                     self._apply_guild_profiles(guild_id_to_update, profiles)
 
-                self._publish_mutation(_apply)
+                def _apply_snapshot(raw_cats, raw_profs) -> None:
+                    self._apply_guild_categories_snapshot(
+                        raw_cats, guild_id_to_update, categories
+                    )
+                    self._apply_guild_profiles_snapshot(
+                        raw_profs, guild_id_to_update, profiles
+                    )
+
+                self._publish_mutation(_apply, _apply_snapshot)
             return cursor.rowcount > 0
 
     def _save_profile_sync(self, profile: Profile) -> Profile | None:
@@ -1179,7 +1328,10 @@ class GitHubTicketsStore:
                     )
                     connection.commit()
                     self._publish_mutation(
-                        lambda: self._profiles_cache.pop((guild_id, user_id), None)
+                        lambda: self._profiles_cache.pop((guild_id, user_id), None),
+                        lambda _raw_cats, raw_profs: raw_profs.pop(
+                            (guild_id, user_id), None
+                        ),
                     )
                     return None
 
@@ -1237,7 +1389,12 @@ class GitHubTicketsStore:
             def _apply() -> None:
                 self._profiles_cache[(guild_id, user_id)] = saved
 
-            self._publish_mutation(_apply)
+            packed_saved = self._pack_profile(saved)
+
+            def _apply_snapshot(_raw_cats, raw_profs) -> None:
+                raw_profs[(guild_id, user_id)] = packed_saved
+
+            self._publish_mutation(_apply, _apply_snapshot)
             return saved
 
     def _get_profile_sync(self, guild_id: int, user_id: int) -> Profile | None:
@@ -1288,7 +1445,8 @@ class GitHubTicketsStore:
                 connection.rollback()
                 raise
             self._publish_mutation(
-                lambda: self._profiles_cache.pop((guild_id, user_id), None)
+                lambda: self._profiles_cache.pop((guild_id, user_id), None),
+                lambda _raw_cats, raw_profs: raw_profs.pop((guild_id, user_id), None),
             )
             return cursor.rowcount > 0
 
@@ -2309,7 +2467,12 @@ class GitHubTicketsStore:
                 for key in [k for k in self._profiles_cache if k[0] == guild_id]:
                     self._profiles_cache.pop(key, None)
 
-            self._publish_mutation(_apply)
+            def _apply_snapshot(raw_cats, raw_profs) -> None:
+                raw_cats.pop(guild_id, None)
+                for key in [k for k in raw_profs if k[0] == guild_id]:
+                    raw_profs.pop(key, None)
+
+            self._publish_mutation(_apply, _apply_snapshot)
             return changed > 0
 
     def _list_authored_tickets_sync(self, user_id: int) -> tuple[Ticket, ...]:
@@ -2609,7 +2772,11 @@ class GitHubTicketsStore:
                 for key in [k for k in self._profiles_cache if k[1] == user_id]:
                     self._profiles_cache.pop(key, None)
 
-            self._publish_mutation(_apply)
+            def _apply_snapshot(_raw_cats, raw_profs) -> None:
+                for key in [k for k in raw_profs if k[1] == user_id]:
+                    raw_profs.pop(key, None)
+
+            self._publish_mutation(_apply, _apply_snapshot)
             return affected
 
     def _begin_authored_ticket_cleanup_sync(
