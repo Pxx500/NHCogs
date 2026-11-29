@@ -480,21 +480,24 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
             await subject._settings_store.initialize()
             await subject._set_gallery_channel(guild, 20, enabled=True)
             subject._delete_moderated_message = mock.AsyncMock()
-            header = "-# [@member](<https://discord.com/users/60>) used /cc cat\n"
+            slash_response_header = importlib.import_module("NHCogs.slash_response").slash_response_header
+            user = SimpleNamespace(id=60, name="member")
             media = "https://media.test/cat.png"
-            for author_id, component, body, accepted in (
-                (50, False, media, True),
-                (50, True, "x" * 1950 + " " + media, True),
-                (50, False, media + " https://other.test", False),
-                (50, True, "plain text", False),
-                (61, False, media, False),
+            for command, argument, author_id, invoker_id, component, body, accepted in (
+                ("/cc", "cat", 50, 60, False, media, True),
+                ("/cc", "cat", 50, 60, True, "x" * 1950 + " " + media, True),
+                ("/image", "", 50, 60, False, media, True),
+                ("/cc", "cat", 50, 60, False, media + " https://other.test", False),
+                ("/cc", "cat", 50, 60, True, "plain text", False),
+                ("/image", "", 61, 60, False, media, False),
+                ("/image", "", 50, 61, False, media, False),
             ):
-                with self.subTest(author=author_id, component=component, accepted=accepted):
-                    signed = header + body
+                with self.subTest(command=command, author=author_id, invoker=invoker_id, component=component):
+                    signed = f"{slash_response_header(command, user, argument)}\n{body}"
                     message = SimpleNamespace(
                         author=SimpleNamespace(id=author_id), guild=guild,
                         channel=SimpleNamespace(id=20), is_system=lambda: False, attachments=[], embeds=[],
-                        interaction_metadata=SimpleNamespace(user=SimpleNamespace(id=60)),
+                        interaction_metadata=SimpleNamespace(user=SimpleNamespace(id=invoker_id)),
                         content="" if component else signed,
                         components=[SimpleNamespace(content=signed)] if component else [],
                     )

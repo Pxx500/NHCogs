@@ -12,6 +12,7 @@ from redbot.core import commands
 from redbot.core.commands import Parameter
 from redbot.core.utils.chat_formatting import humanize_list
 
+from ..slash_response import slash_response_header
 from .arguments import (
     MAX_ARGUMENT_INDEX,
     PLACEHOLDER_PATTERN,
@@ -370,9 +371,7 @@ class CustomCommandRuntime:
 
     @staticmethod
     async def _send_slash_response(ctx, name: str, rendered: str) -> None:
-        username = discord.utils.escape_markdown(ctx.author.name)
-        command_name = discord.utils.escape_mentions(discord.utils.escape_markdown(name, ignore_links=False))
-        header = f"-# [@{username}](<https://discord.com/users/{ctx.author.id}>) used /cc {command_name}"
+        header = slash_response_header("/cc", ctx.author, name)
         content = f"{header}\n{rendered}"
         if len(content.encode("utf-16-le")) <= 2 * MAX_RESPONSE_LENGTH:
             await ctx.send(content)
