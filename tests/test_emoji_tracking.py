@@ -140,6 +140,10 @@ class EmojiTrackingTests(unittest.IsolatedAsyncioTestCase):
                 session = mock.MagicMock()
                 session_factory.return_value.__aenter__.return_value = session
                 session.get.return_value.__aenter__.return_value.status = 404
+                ctx.command = nhmisc.NHMisc.nhmisc_emojichart
+                await ctx.command.callback(cog, ctx)
+                ctx.send_help.assert_awaited_once_with(ctx.command)
+                self.assertFalse(ctx.sent)
                 await nhmisc.NHMisc.nhmisc_emojichart.callback(cog, ctx, arguments="summary")
                 self.assertTrue(ctx.sent[0]["file"].data.startswith(b"\x89PNG"))
                 self.assertTrue(ctx.sent[0]["embed"].description.startswith("All time\n"))

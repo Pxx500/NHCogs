@@ -45,6 +45,7 @@ class TriggerInteractionTests(unittest.IsolatedAsyncioTestCase):
         message.channel = self.channel
         self.ctx = commands.Context(message=message, bot=self.bot, prefix="!", view=StringView(""))
         self.ctx.send = AsyncMock()
+        self.ctx.send_help = AsyncMock()
 
     async def test_invalid_cooldown_from_prefix_parser_leaves_settings_intact(self):
         catalog = self.cog.catalog(self.guild)
@@ -65,6 +66,87 @@ class TriggerInteractionTests(unittest.IsolatedAsyncioTestCase):
                     ("Enter whole seconds from 0 to 86400 for both cooldowns",),
                 )
                 self.assertEqual((catalog.any_reply, catalog.same_trigger), (10, 60))
+
+    async def invoke_setting(self, name, arguments=""):
+        cmd = self.bot.get_command(f"trigger {name}")
+        self.ctx.command = cmd
+        self.ctx.view = StringView(arguments)
+        self.ctx.send.reset_mock()
+        await cmd._parse_arguments(self.ctx)
+        await cmd.callback(*self.ctx.args, **self.ctx.kwargs)
+
+    async def test_bare_settings_read_saved_values_without_writing(self):
+        await self.invoke_setting("cooldown", "10 60")
+        self.guild.get_channel.return_value = self.channel
+        self.channel.mention = f"<#{self.channel.id}>"
+        self.channel.id = 123456789012345678
+        await self.invoke_setting("global-filter whitelist add", "<#123456789012345678>")
+        with patch.object(self.cog, "change", new_callable=AsyncMock) as change:
+            await self.invoke_setting("cooldown")
+            self.assertEqual(
+                self.ctx.send.await_args.args[0].splitlines(),
+                [
+                    "Between any trigger replies in a channel: 10 s",
+                    "Between repeats of the same trigger in a channel: 60 s",
+                    "`!trigger cooldown <any_reply> <same_trigger>`",
+                ],
+            )
+            await self.invoke_setting("global-filter")
+            values, overview = self.ctx.send.await_args_list
+            self.assertIn(f"Server whitelist: {self.channel.mention}", values.args[0])
+            self.assertIn("Server blacklist: No channels", values.args[0])
+            choices = overview.kwargs["embed"].fields[0].value
+            self.assertIn("!trigger global-filter blacklist`", choices)
+            self.assertNotIn("blacklist remove", choices)
+            with self.assertRaises(commands.MissingRequiredArgument):
+                await self.invoke_setting("cooldown", "0")
+            with self.assertRaises(commands.MissingRequiredArgument):
+                await self.invoke_setting("global-filter blacklist remove")
+            change.assert_not_awaited()
+
+    async def test_prefix_dispatch_shows_direct_children_and_routes_filter_actions(self):
+        self.guild.text_channels = []
+        self.guild.get_channel.return_value = None
+        self.ctx.me.id = 100
+
+        async def invoke(arguments):
+            self.ctx.view = StringView(arguments)
+            self.ctx.invoked_with = "trigger"
+            self.ctx.send.reset_mock()
+            self.ctx.send_help.reset_mock()
+            # The test bot has no Red permission service
+            with patch.object(
+                commands.Command, "can_run", new_callable=AsyncMock, return_value=True
+            ):
+                try:
+                    await self.cog.trigger.invoke(self.ctx)
+                except commands.CommandError as error:
+                    with patch.object(self.bot, "dispatch"):
+                        await self.ctx.command.dispatch_error(self.ctx, error)
+            if self.ctx.send_help.await_count:
+                self.ctx.send_help.assert_awaited_once_with(self.ctx.command)
+                self.ctx.send.assert_not_awaited()
+                return self.ctx.send_help.await_args
+            return self.ctx.send.await_args
+
+        root = (await invoke("")).kwargs["embed"]
+        overview = next(f.value for f in root.fields if f.name == "Commands")
+        self.assertIn("!trigger global-filter`", overview)
+        self.assertNotIn("whitelist add", overview)
+        nested = (await invoke("global-filter whitelist")).kwargs["embed"]
+        self.assertIn(
+            "!trigger global-filter whitelist add <channel or ID>", nested.fields[0].value
+        )
+        self.assertEqual(
+            (await invoke("global-filter whitelist add nowhere")).args,
+            ("That channel does not exist",),
+        )
+        for name in ("global-filter whitelist add", "show", "edit", "delete"):
+            self.assertEqual((await invoke(name)).args, (self.bot.get_command(f"trigger {name}"),))
+        self.assertEqual(
+            (await invoke("cooldown 10")).args, ("Missing required argument `same_trigger`",)
+        )
+        self.assertIn("0 s", (await invoke("cooldown")).args[0])
 
     async def test_failed_editor_cleanup_reports_once(self):
         forbidden = discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "denied")
@@ -105,7 +187,7 @@ class TriggerInteractionTests(unittest.IsolatedAsyncioTestCase):
         )
         await self.cog.status(self.ctx)
         self.assertIn("Server whitelist: `42`", self.ctx.send.await_args.args[0])
-        await self.cog.change_filter(self.ctx, "whitelist", "remove", "42")
+        await self.invoke_setting("global-filter whitelist remove", "42")
         self.assertFalse(self.cog.catalog(self.guild).whitelist)
 
     async def test_expired_delete_prompt_removes_buttons_and_keeps_rule(self):

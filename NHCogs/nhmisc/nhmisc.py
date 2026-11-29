@@ -4243,7 +4243,6 @@ class NHMisc(commands.Cog):
         *,
         title: str,
         current: tuple[str, ...] | None = None,
-        include_descendants: bool = True,
     ) -> None:
         async def send_configuration() -> None:
             if not current:
@@ -4259,7 +4258,6 @@ class NHMisc(commands.Cog):
         await send_group_overview(
             ctx,
             send_configuration if current else None,
-            include_descendants=include_descendants,
             title=title,
         )
 
@@ -4531,7 +4529,7 @@ class NHMisc(commands.Cog):
     @commands.has_permissions(manage_messages=True)
     async def nhmisc(self, ctx: commands.Context) -> None:
         """Configuration, activity, and moderation tools"""
-        await send_group_overview(ctx, title="NHMisc", include_descendants=False)
+        await send_group_overview(ctx, title="NHMisc")
 
     @nhmisc.group(name="roleanalytics", invoke_without_command=True)
     @commands.has_permissions(manage_messages=True)
@@ -6492,13 +6490,19 @@ class NHMisc(commands.Cog):
 
     @commands.command(
         name="emojichart",
-        usage="[channel_or_thread] [summary|days] [amount] [all|messages|reactions]",
+        usage=(
+            "<summary|days> [amount] [all|messages|reactions] | "
+            "<channel_or_thread> [summary|days] [amount] [all|messages|reactions]"
+        ),
     )
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
-    async def nhmisc_emojichart(self, ctx: commands.Context, *, arguments: str = "summary") -> None:
+    async def nhmisc_emojichart(self, ctx: commands.Context, *, arguments: str = "") -> None:
         """Chart server emoji usage since tracking began or over the last 1-30 days"""
         tokens = arguments.split()
+        if not tokens:
+            await ctx.send_help(ctx.command)
+            return
         target = None
         if tokens and (
             tokens[0].startswith("<#")

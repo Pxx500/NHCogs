@@ -106,7 +106,7 @@ class EmojiChartDownloadTests(unittest.IsolatedAsyncioTestCase):
                 mock.patch.object(aiohttp, "ClientSession", return_value=client),
                 mock.patch.object(nhmisc.discord, "Embed", Embed),
             ):
-                await nhmisc.NHMisc.nhmisc_emojichart.callback(cog, ctx)
+                await nhmisc.NHMisc.nhmisc_emojichart.callback(cog, ctx, arguments="summary")
             with Image.open(io.BytesIO(ctx.sent[0]["file"].data)) as image:
                 self.assertGreater(image.convert("RGBA").tobytes().count(bytes(colour)), 100)
             self.assertEqual(client.urls, [
@@ -117,7 +117,7 @@ class EmojiChartDownloadTests(unittest.IsolatedAsyncioTestCase):
                 mock.patch.object(aiohttp, "ClientSession", return_value=client),
                 mock.patch.object(nhmisc.discord, "Embed", Embed),
             ):
-                await nhmisc.NHMisc.nhmisc_emojichart.callback(cog, ctx)
+                await nhmisc.NHMisc.nhmisc_emojichart.callback(cog, ctx, arguments="summary")
             self.assertTrue(ctx.sent[0]["file"].data.startswith(b"\x89PNG"))
             description = ctx.sent[0]["embed"].description
             self.assertIn("**1.** <:party:7> Messages: 0 | Reactions: 1 | Total: 1", description)

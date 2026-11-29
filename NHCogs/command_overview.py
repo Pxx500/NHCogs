@@ -50,17 +50,15 @@ def public_usage(command: typing.Any) -> str:
     return signature.strip() if isinstance(signature, str) else ""
 
 
-def descendant_leaf_commands(parent: commands.Group) -> typing.Iterator[typing.Any]:
-    """Yield the command lines for a nested group. See docs/command-trees.md."""
+def overview_commands(parent: commands.Group) -> typing.Iterator[typing.Any]:
+    """Follow each visible path up to its next branch."""
     for child in _visible_children(parent):
-        usage = public_usage(child)
-        visible_descendants = _visible_children(child)
-        if usage:
-            yield child
-        if visible_descendants:
-            yield from descendant_leaf_commands(child)
-        elif not usage:
-            yield child
+        command = child
+        while len(children := _visible_children(command)) == 1:
+            if public_usage(command):
+                yield command
+            command = children[0]
+        yield command
 
 
 def overview_embeds(
@@ -103,7 +101,6 @@ async def send_group_overview(
     ctx: commands.Context,
     config_sender: ConfigurationSender | None = None,
     *,
-    include_descendants: bool = True,
     title: str | None = None,
     extra_fields: typing.Sequence[tuple[str, str]] = (),
     translate: Translate = lambda text: text,
@@ -115,10 +112,11 @@ async def send_group_overview(
     command = ctx.command
     overview_title = title or command.name.replace("_", " ").title()
     description = getattr(command, "short_doc", "") or ""
-    if not include_descendants:
+    children = list(overview_commands(command))
+    if any(len(_visible_children(child)) > 1 for child in children):
         description = (
             f"{description}\n\n"
-            + translate("Run a category below to see its complete command list")
+            + translate("Run a category below to see its commands")
         )
     fields: list[tuple[str, str]] = []
     if not private and config_sender is not None:
@@ -132,15 +130,9 @@ async def send_group_overview(
             )
         )
 
-    children = (
-        descendant_leaf_commands(command)
-        if include_descendants
-        else iter(getattr(command, "commands", ()))
-    )
+    fields.extend(extra_fields)
     command_lines = []
     for child in children:
-        if getattr(child, "hidden", False):
-            continue
         signature = public_usage(child)
         short_doc = getattr(child, "short_doc", "") or ""
         usage = f"{ctx.clean_prefix}{child.qualified_name}"
@@ -170,7 +162,6 @@ async def send_group_overview(
             )
         )
 
-    fields.extend(extra_fields)
     for embed in overview_embeds(overview_title, description, fields):
         await ctx.send(
             embed=embed,

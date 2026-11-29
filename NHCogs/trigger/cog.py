@@ -4,17 +4,30 @@ import asyncio
 import io
 from collections import defaultdict
 from time import monotonic
-from typing import Literal
 
 import discord
 from redbot.core import Config, commands
 
+from ..command_feedback import respond_to_command_error
 from ..command_overview import send_group_overview
 from ..gateway_capabilities import available
 from .editor import QUIET, Editor, channel_list, notice, rule_embed
-from .rules import COOLDOWN_ERROR, ID_DIGITS, MAX_SECONDS, Catalog, Rule
+from .rules import COOLDOWN_ERROR, MAX_SECONDS, Catalog, Rule
 
 DISCORD_TEXT_LIMIT = 2000
+
+
+def filter_lines(guild, catalog, lists=("whitelist", "blacklist")):
+    return [
+        f"Server {name}: {channel_list(guild, getattr(catalog, name))}" for name in lists
+    ]
+
+
+def cooldown_lines(catalog):
+    return [
+        f"Between any trigger replies in a channel: {catalog.any_reply} s",
+        f"Between repeats of the same trigger in a channel: {catalog.same_trigger} s",
+    ]
 
 
 async def listing(ctx, lines):
@@ -247,10 +260,8 @@ class MessageTriggers(commands.Cog):
         permissions = ctx.channel.permissions_for(ctx.me)
         lines = [
             f"Triggers: {len(catalog.rules)}",
-            f"Server whitelist: {channel_list(ctx.guild, catalog.whitelist)}",
-            f"Server blacklist: {channel_list(ctx.guild, catalog.blacklist)}",
-            f"Between any trigger replies in a channel: {catalog.any_reply} s",
-            f"Between repeats of the same trigger in a channel: {catalog.same_trigger} s",
+            *filter_lines(ctx.guild, catalog),
+            *cooldown_lines(catalog),
         ]
         if not available(self.bot, "message_content"):
             lines.append("Message Content is unavailable")
@@ -258,37 +269,63 @@ class MessageTriggers(commands.Cog):
             lines.append("I need View Channel and Send Messages here")
         await listing(ctx, lines)
 
-    @trigger.command(
-        name="global-filter",
-        help="Add or remove a channel from the filter for all triggers on this server",
-        usage="<whitelist|blacklist> <add|remove> <channel_id>",
-    )
-    async def change_filter(
-        self,
-        ctx: commands.Context,
-        mode: Literal["whitelist", "blacklist"],
-        action: Literal["add", "remove"],
-        channel_id: str,
-    ):
-        guild = ctx.guild
-        if not channel_id.isascii() or not channel_id.isdecimal() or len(channel_id) > ID_DIGITS:
-            await ctx.send("Enter a numeric channel ID", allowed_mentions=QUIET)
-            return
-        target = int(channel_id)
-        if action == "add" and not isinstance(guild.get_channel(target), discord.TextChannel):
-            await ctx.send("Choose a text channel on this server", allowed_mentions=QUIET)
-            return
+    @trigger.group(name="global-filter", invoke_without_command=True, ignore_extra=False)
+    async def global_filter(self, ctx: commands.Context):
+        """Show and manage the channel filter for all triggers on this server"""
+        await listing(ctx, filter_lines(ctx.guild, self.catalog(ctx.guild)))
+        await send_group_overview(ctx)
+
+    @global_filter.group(name="whitelist", invoke_without_command=True, ignore_extra=False)
+    async def whitelist(self, ctx: commands.Context):
+        """Show and manage channels where triggers can reply"""
+        await listing(ctx, filter_lines(ctx.guild, self.catalog(ctx.guild), ("whitelist",)))
+        await send_group_overview(ctx)
+
+    @global_filter.group(name="blacklist", invoke_without_command=True, ignore_extra=False)
+    async def blacklist(self, ctx: commands.Context):
+        """Show and manage channels where triggers cannot reply"""
+        await listing(ctx, filter_lines(ctx.guild, self.catalog(ctx.guild), ("blacklist",)))
+        await send_group_overview(ctx)
+
+    @whitelist.command(name="add", usage="<channel or ID>", ignore_extra=False)
+    async def whitelist_add(self, ctx: commands.Context, channel: discord.TextChannel):
+        """Allow triggers in a text channel"""
+        await self.change_filter(ctx, "whitelist", channel, add=True)
+
+    @whitelist.command(name="remove", usage="<channel or ID>", ignore_extra=False)
+    async def whitelist_remove(self, ctx: commands.Context, channel: discord.TextChannel | int):
+        """Remove a channel from the whitelist by channel or saved ID"""
+        await self.change_filter(ctx, "whitelist", channel, add=False)
+
+    @blacklist.command(name="add", usage="<channel or ID>", ignore_extra=False)
+    async def blacklist_add(self, ctx: commands.Context, channel: discord.TextChannel):
+        """Block triggers in a text channel"""
+        await self.change_filter(ctx, "blacklist", channel, add=True)
+
+    @blacklist.command(name="remove", usage="<channel or ID>", ignore_extra=False)
+    async def blacklist_remove(self, ctx: commands.Context, channel: discord.TextChannel | int):
+        """Remove a channel from the blacklist by channel or saved ID"""
+        await self.change_filter(ctx, "blacklist", channel, add=False)
+
+    async def change_filter(self, ctx, mode, channel, *, add):
+        if isinstance(channel, int):
+            channel_id = channel
+        else:
+            if channel.guild.id != ctx.guild.id:
+                raise commands.UserFeedbackCheckFailure("Choose a text channel on this server")
+            channel_id = channel.id
         try:
-            await self.change(guild, lambda c: c.change_filter(mode, target, add=action == "add"))
+            await self.change(ctx.guild, lambda c: c.change_filter(mode, channel_id, add=add))
         except ValueError as error:
-            await ctx.send(str(error), allowed_mentions=QUIET)
-            return
+            raise commands.UserFeedbackCheckFailure(str(error)) from error
         await ctx.send("Server channel filter saved", allowed_mentions=QUIET)
 
     @trigger.command(
         name="cooldown",
+        usage="[any_reply same_trigger]",
+        ignore_extra=False,
         help=(
-            "Set reply cooldowns for all triggers on this server\n\n"
+            "Show or set reply cooldowns for all triggers on this server\n\n"
             "any_reply: seconds between any trigger replies in the same channel\n"
             "same_trigger: seconds before the same trigger can reply again in that channel\n"
             "Use 0 to disable either cooldown or up to 86400 seconds"
@@ -297,21 +334,54 @@ class MessageTriggers(commands.Cog):
     async def set_cooldowns(
         self,
         ctx: commands.Context,
-        any_reply: commands.Range[int, 0, MAX_SECONDS],
-        same_trigger: commands.Range[int, 0, MAX_SECONDS],
+        any_reply: int | None = commands.parameter(
+            default=None, converter=commands.Range[int, 0, MAX_SECONDS]
+        ),
+        same_trigger: int | None = commands.parameter(
+            default=None, converter=commands.Range[int, 0, MAX_SECONDS]
+        ),
     ):
+        if any_reply is None:
+            await listing(ctx, [
+                *cooldown_lines(self.catalog(ctx.guild)),
+                f"`{ctx.clean_prefix}{ctx.command.qualified_name} <any_reply> <same_trigger>`",
+            ])
+            return
+        if same_trigger is None:
+            raise commands.MissingRequiredArgument(ctx.command.clean_params["same_trigger"])
         await self.change(ctx.guild, lambda c: c.set_cooldowns(any_reply, same_trigger))
         await ctx.send(
             f"Cooldowns saved · Any reply: {any_reply} s · Same trigger: {same_trigger} s",
             allowed_mentions=QUIET,
         )
 
-    @set_cooldowns.error
-    async def cooldown_input_error(self, ctx, error):
-        if isinstance(error, commands.BadArgument):
-            await ctx.send(COOLDOWN_ERROR, allowed_mentions=QUIET)
-        else:
-            await ctx.bot.on_command_error(ctx, error, unhandled_by_cog=True)
+    async def cog_command_error(self, ctx, error):
+        if isinstance(error, commands.MissingRequiredArgument) and ctx.command is not self.set_cooldowns:
+            await ctx.send_help(ctx.command)
+            return
+        if ctx.command is self.set_cooldowns and isinstance(error, commands.BadArgument):
+            error = commands.UserFeedbackCheckFailure(COOLDOWN_ERROR)
+        elif isinstance(
+            error, (commands.ChannelNotFound, commands.BadUnionArgument)
+        ) and ctx.command in (
+            self.whitelist_add,
+            self.whitelist_remove,
+            self.blacklist_add,
+            self.blacklist_remove,
+        ):
+            error = commands.UserFeedbackCheckFailure("That channel does not exist")
+
+        async def report(original):
+            await self.support.report_operational_error(
+                guild_id=ctx.guild.id,
+                source="MessageTriggers",
+                action=ctx.command.qualified_name,
+                channel_id=ctx.channel.id,
+                message_id=ctx.message.id,
+                error=original,
+            )
+
+        await respond_to_command_error(ctx, error, report=report)
 
     @commands.Cog.listener()
     async def on_guild_channel_delete(self, channel):

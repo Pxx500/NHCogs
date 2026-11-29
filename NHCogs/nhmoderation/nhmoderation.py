@@ -8,7 +8,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 import discord
@@ -694,7 +694,7 @@ class NHModeration(commands.Cog):
     async def nhmod(self, ctx: commands.Context) -> None:
         """Manage moderation history and message rules"""
         self._require_private_channel(ctx)
-        await send_group_overview(ctx, include_descendants=False)
+        await send_group_overview(ctx)
         await self._mark_operational_recovered(ctx.guild, "nhmod")
 
     @nhmod.group(name="gallery", invoke_without_command=True)
@@ -715,13 +715,25 @@ class NHModeration(commands.Cog):
         )
         await send_group_overview(ctx, extra_fields=fields)
 
-    @nhmod_gallery.command(name="role")
-    async def nhmod_gallery_role(self, ctx: commands.Context, *, role: discord.Role = None) -> None:
-        """Exempt one role from every gallery or omit the role to clear it"""
-        if role is not None and role.guild.id != ctx.guild.id:
+    @nhmod_gallery.command(name="role", usage="[role|clear]")
+    async def nhmod_gallery_role(
+        self, ctx: commands.Context, *, role: Literal["clear"] | discord.Role = None
+    ) -> None:
+        """Show, set, or clear the role exempt from every gallery"""
+        if role is None:
+            role_id = self._galleries.get(ctx.guild.id, GallerySettings()).role_id
+            current = f"<@&{role_id}>" if role_id else "none"
+            await ctx.send(
+                f"Exempt gallery role: {current}\n"
+                f"`{ctx.clean_prefix}nhmod gallery role <role|clear>`",
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+        if role != "clear" and role.guild.id != ctx.guild.id:
             raise commands.UserFeedbackCheckFailure("Choose a role in this server")
-        await self._update_gallery(ctx.guild.id, lambda s: replace(s, role_id=role.id if role else None))
-        await ctx.send(f"Exempt gallery role: {role.mention if role else 'none'}", allowed_mentions=discord.AllowedMentions.none())
+        role_id = None if role == "clear" else role.id
+        await self._update_gallery(ctx.guild.id, lambda s: replace(s, role_id=role_id))
+        await ctx.send(f"Exempt gallery role: {'none' if role == 'clear' else role.mention}", allowed_mentions=discord.AllowedMentions.none())
 
     @nhmod_gallery.command(name="time")
     async def nhmod_gallery_time(self, ctx: commands.Context, seconds: int) -> None:
