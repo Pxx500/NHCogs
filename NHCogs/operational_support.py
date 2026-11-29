@@ -232,7 +232,7 @@ class OperationalSupport(commands.Cog):
             return
         if word == "off":
             await loop_lag.disable(self.config)
-            await ctx.send("Loop lag measurement is off")
+            await ctx.send(loop_lag.summary_text())
             return
         raise commands.UserFeedbackCheckFailure("Use on or off")
 

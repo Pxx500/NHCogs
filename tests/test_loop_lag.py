@@ -249,6 +249,29 @@ class LoopLagTests(unittest.IsolatedAsyncioTestCase):
             ["Loop lag: tests.test_loop_lag.marker took 150 ms"],
         )
 
+    async def test_timer_delay_attributes_a_burst_of_short_callbacks(self):
+        loop = asyncio.get_running_loop()
+        original_time = loop.time
+
+        def short_step():
+            CLOCK.now += 0.02
+
+        with mock.patch.object(loop, "time", lambda: original_time() + CLOCK.now):
+            _, config, _ = await self._enable()
+            self.messages.clear()
+            for _ in range(70):
+                loop.call_soon(short_step)
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            await loop_lag.disable(config)
+        summary = loop_lag.summary_text()
+        self.assertIn("Worst timer delay", summary)
+        self.assertIn("short_step", summary)
+        self.assertIn("1400 ms across 70 calls", summary)
+        self.assertTrue(self._lines_for("Event-loop timer late by"))
+        self.assertFalse(self._lines_for("Loop lag:"))
+
     async def test_bound_method_names_its_cog(self):
         await self._enable()
         self.messages.clear()
@@ -508,7 +531,8 @@ class LoopLagTests(unittest.IsolatedAsyncioTestCase):
 
             ctx.send.reset_mock()
             await module.OperationalSupport.lag.callback(support, ctx, "off")
-            self.assertEqual(ctx.send.await_args.args[0], "Loop lag measurement is off")
+            self.assertIn("Loop lag measurement is off", ctx.send.await_args.args[0])
+            self.assertIn("max 420 ms", ctx.send.await_args.args[0])
             self.assertFalse(loop_lag.active())
             self.assertIsNone(await support.config.loop_lag_until())
             self.assertEqual(module.OperationalSupport.lag.parent, module.OperationalSupport.nhcogs)

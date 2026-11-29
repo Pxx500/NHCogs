@@ -45,7 +45,19 @@ sizes are logged once when the window starts. After cutover those counts are the
 SQLite rows. Nothing is posted to the error channel.
 
 `[p]nhcogs lag` with no argument replies with the slowest callbacks seen in this
-process.
+process. Turning the measurement off also returns its summary.
+
+A one-second timer measures scheduling delay across the bot's event loop. The
+summary shows the worst delay and the five callback labels with the most total
+execution time between that timer firing and its previous sample. Counts help
+identify bursts of short steps. Steps below 1 ms share a bucket. Additional labels
+beyond the per-sample limit share an overflow bucket. Each delay above 100 ms is
+also written to the process log with that sample's callback totals.
+
+The totals measure elapsed time during callback execution. They exclude time spent
+suspended on an await. A late timer with little recorded callback time can also
+reflect a process that was descheduled. Use the measurement on the bot that
+experienced the slowdown.
 
 A size line looks like:
 
