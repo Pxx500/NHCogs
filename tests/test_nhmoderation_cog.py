@@ -476,7 +476,9 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
             bot = SimpleNamespace(user=SimpleNamespace(id=50), intents=SimpleNamespace(message_content=True),
                                   application_flags=SimpleNamespace(gateway_message_content=True))
             subject = module.NHModeration(bot, _operational_support())
-            subject._gallery_channels = {10: {20}}
+            guild = SimpleNamespace(id=10)
+            await subject._settings_store.initialize()
+            await subject._set_gallery_channel(guild, 20, enabled=True)
             subject._delete_moderated_message = mock.AsyncMock()
             header = "-# [@member](<https://discord.com/users/60>) used /cc cat\n"
             media = "https://media.test/cat.png"
@@ -490,7 +492,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
                 with self.subTest(author=author_id, component=component, accepted=accepted):
                     signed = header + body
                     message = SimpleNamespace(
-                        author=SimpleNamespace(id=author_id), guild=SimpleNamespace(id=10),
+                        author=SimpleNamespace(id=author_id), guild=guild,
                         channel=SimpleNamespace(id=20), is_system=lambda: False, attachments=[], embeds=[],
                         interaction_metadata=SimpleNamespace(user=SimpleNamespace(id=60)),
                         content="" if component else signed,
