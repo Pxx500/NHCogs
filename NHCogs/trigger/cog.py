@@ -17,6 +17,20 @@ from .rules import COOLDOWN_ERROR, ID_DIGITS, MAX_SECONDS, Catalog, Rule
 DISCORD_TEXT_LIMIT = 2000
 
 
+def filter_lines(guild, catalog):
+    return [
+        f"Server whitelist: {channel_list(guild, catalog.whitelist)}",
+        f"Server blacklist: {channel_list(guild, catalog.blacklist)}",
+    ]
+
+
+def cooldown_lines(catalog):
+    return [
+        f"Between any trigger replies in a channel: {catalog.any_reply} s",
+        f"Between repeats of the same trigger in a channel: {catalog.same_trigger} s",
+    ]
+
+
 async def listing(ctx, lines):
     content = "\n".join(lines)
     if len(content) <= DISCORD_TEXT_LIMIT:
@@ -247,10 +261,8 @@ class MessageTriggers(commands.Cog):
         permissions = ctx.channel.permissions_for(ctx.me)
         lines = [
             f"Triggers: {len(catalog.rules)}",
-            f"Server whitelist: {channel_list(ctx.guild, catalog.whitelist)}",
-            f"Server blacklist: {channel_list(ctx.guild, catalog.blacklist)}",
-            f"Between any trigger replies in a channel: {catalog.any_reply} s",
-            f"Between repeats of the same trigger in a channel: {catalog.same_trigger} s",
+            *filter_lines(ctx.guild, catalog),
+            *cooldown_lines(catalog),
         ]
         if not available(self.bot, "message_content"):
             lines.append("Message Content is unavailable")
@@ -260,17 +272,26 @@ class MessageTriggers(commands.Cog):
 
     @trigger.command(
         name="global-filter",
-        help="Add or remove a channel from the filter for all triggers on this server",
-        usage="<whitelist|blacklist> <add|remove> <channel_id>",
+        help="Show the server channel filter or add or remove a channel",
+        usage="[<whitelist|blacklist> <add|remove> <channel_id>]",
+        ignore_extra=False,
     )
     async def change_filter(
         self,
         ctx: commands.Context,
-        mode: Literal["whitelist", "blacklist"],
-        action: Literal["add", "remove"],
-        channel_id: str,
+        mode: str | None = commands.parameter(
+            default=None, converter=Literal["whitelist", "blacklist"]
+        ),
+        action: str | None = commands.parameter(default=None, converter=Literal["add", "remove"]),
+        channel_id: str | None = None,
     ):
         guild = ctx.guild
+        if mode is None:
+            await listing(ctx, filter_lines(guild, self.catalog(guild)))
+            return
+        if action is None or channel_id is None:
+            await ctx.send_help()
+            return
         if not channel_id.isascii() or not channel_id.isdecimal() or len(channel_id) > ID_DIGITS:
             await ctx.send("Enter a numeric channel ID", allowed_mentions=QUIET)
             return
@@ -287,8 +308,10 @@ class MessageTriggers(commands.Cog):
 
     @trigger.command(
         name="cooldown",
+        usage="[<any_reply> <same_trigger>]",
+        ignore_extra=False,
         help=(
-            "Set reply cooldowns for all triggers on this server\n\n"
+            "Show or set reply cooldowns for all triggers on this server\n\n"
             "any_reply: seconds between any trigger replies in the same channel\n"
             "same_trigger: seconds before the same trigger can reply again in that channel\n"
             "Use 0 to disable either cooldown or up to 86400 seconds"
@@ -297,9 +320,19 @@ class MessageTriggers(commands.Cog):
     async def set_cooldowns(
         self,
         ctx: commands.Context,
-        any_reply: commands.Range[int, 0, MAX_SECONDS],
-        same_trigger: commands.Range[int, 0, MAX_SECONDS],
+        any_reply: int | None = commands.parameter(
+            default=None, converter=commands.Range[int, 0, MAX_SECONDS]
+        ),
+        same_trigger: int | None = commands.parameter(
+            default=None, converter=commands.Range[int, 0, MAX_SECONDS]
+        ),
     ):
+        if any_reply is None:
+            await listing(ctx, cooldown_lines(self.catalog(ctx.guild)))
+            return
+        if same_trigger is None:
+            await ctx.send_help()
+            return
         await self.change(ctx.guild, lambda c: c.set_cooldowns(any_reply, same_trigger))
         await ctx.send(
             f"Cooldowns saved · Any reply: {any_reply} s · Same trigger: {same_trigger} s",

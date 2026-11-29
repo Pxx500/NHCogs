@@ -66,6 +66,43 @@ class TriggerInteractionTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual((catalog.any_reply, catalog.same_trigger), (10, 60))
 
+    async def invoke_setting(self, name, arguments=""):
+        cmd = self.bot.get_command(f"trigger {name}")
+        self.ctx.command = cmd
+        self.ctx.view = StringView(arguments)
+        self.ctx.send.reset_mock()
+        await cmd._parse_arguments(self.ctx)
+        await cmd.callback(*self.ctx.args, **self.ctx.kwargs)
+
+    async def test_bare_settings_read_saved_values_without_writing(self):
+        await self.invoke_setting("cooldown", "10 60")
+        self.guild.get_channel.return_value = self.channel
+        self.channel.mention = "<#42>"
+        await self.invoke_setting("global-filter", "whitelist add 42")
+        with patch.object(self.cog, "change", new_callable=AsyncMock) as change:
+            await self.invoke_setting("cooldown")
+            self.assertEqual(
+                self.ctx.send.await_args.args[0].splitlines(),
+                [
+                    "Between any trigger replies in a channel: 10 s",
+                    "Between repeats of the same trigger in a channel: 60 s",
+                ],
+            )
+            await self.invoke_setting("global-filter")
+            self.assertEqual(
+                self.ctx.send.await_args.args[0].splitlines(),
+                [
+                    "Server whitelist: <#42>",
+                    "Server blacklist: No channels",
+                ],
+            )
+            self.ctx.send_help = AsyncMock()
+            for name, arguments in (("cooldown", "0"), ("global-filter", "blacklist remove")):
+                await self.invoke_setting(name, arguments)
+                self.ctx.send_help.assert_awaited()
+                self.ctx.send_help.reset_mock()
+            change.assert_not_awaited()
+
     async def test_failed_editor_cleanup_reports_once(self):
         forbidden = discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "denied")
         thread = self.channel.create_thread.return_value
