@@ -573,6 +573,7 @@ DETECTION_SETTING_KEYS = frozenset(
         "dry_run",
         "honeypot_channels",
         "mute_role",
+        "joinwatch_auto_role_id",
         "purge_backward_seconds",
         "purge_forward_seconds",
         "whitelisted_roles",
@@ -590,6 +591,39 @@ DETECTION_SETTING_KEYS = frozenset(
         "whitelist_mode",
         "scam_keywords",
         "attachment_patterns",
+    }
+)
+GIF_DETECTOR_SETTING_KEYS = frozenset(
+    {
+        "gif_detector_enabled",
+        "gif_detector_debug_enabled",
+        "gif_detector_debug_channel",
+        "gif_detector_animation_enabled",
+        "gif_detector_channels",
+        "gif_detector_secondary_message",
+        "gif_detector_retention_seconds",
+        "gif_detector_threshold",
+        "gif_detector_window_seconds",
+        "gif_detector_mute_duration_seconds",
+    }
+)
+JOINWATCH_SETTING_KEYS = frozenset(
+    {
+        "action",
+        "automated_kick_fail_warning",
+        "purge_forward_seconds",
+        "joinwatch_enabled",
+        "joinwatch_alert_enabled",
+        "joinwatch_channel",
+        "joinwatch_min_age_hours",
+        "joinwatch_auto_role_enabled",
+        "joinwatch_auto_role_id",
+        "joinwatch_auto_role_timer_minutes",
+        "joinwatch_auto_role_action",
+        "joinwatch_auto_role_random_delay_enabled",
+        "joinwatch_auto_role_random_delay_min_minutes",
+        "joinwatch_auto_role_random_delay_max_minutes",
+        "joinwatch_captcha_enabled",
     }
 )
 

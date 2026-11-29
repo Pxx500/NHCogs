@@ -155,6 +155,61 @@ class HotConfigReadTests(DetectionPipelineTestCase):
                 self.assertEqual(group.all_calls, 0)
                 self.assertEqual(group.full_map_reads(), [])
 
+    async def test_honeypot_on_message_preserves_joinwatch_second_strike_escalation(self):
+        with TemporaryDirectory() as directory:
+            with _isolated_honeypot_modules(Path(directory)) as honeypot:
+                values = {
+                    "enabled": True,
+                    "action": "review",
+                    "fallback_action": "review",
+                    "honeypot_channels": [400],
+                    "joinwatch_auto_role_id": 77,
+                    **_filled_maps(),
+                }
+                cog, message, group = self._message_cog(honeypot, values)
+                message.channel.id = 400
+                message.author.roles = [SimpleNamespace(id=77)]
+                cog._is_protected_member = mock.AsyncMock(return_value=False)
+                captured = {}
+
+                async def process(_message, _guild_settings, signals, **_kwargs):
+                    captured["signals"] = signals
+
+                cog._process_detected_message = process
+
+                await cog.on_message(message)
+
+                self.assertEqual(len(captured["signals"]), 1)
+                signal = captured["signals"][0]
+                self.assertEqual(signal.action, honeypot.ActionIntent.BAN)
+                self.assertTrue(signal.metadata["second_strike"])
+                self.assertIn(("joinwatch_auto_role_id",), group.reads)
+                self.assertEqual(group.all_calls, 0)
+                self.assertEqual(group.full_map_reads(), [])
+
+    async def test_gif_detector_enabled_reads_only_gif_keys(self):
+        with TemporaryDirectory() as directory:
+            with _isolated_honeypot_modules(Path(directory)) as honeypot:
+                gif_detector = importlib.import_module("NHCogs.honeypot.gif_detector")
+                cog, message, group = self._message_cog(
+                    honeypot,
+                    {
+                        "gif_detector_enabled": True,
+                        "gif_detector_channels": [400],
+                        **_filled_maps(),
+                    },
+                )
+                message.channel.id = 400
+                cog._is_protected_member = mock.AsyncMock(return_value=False)
+
+                result = await gif_detector._eligible_settings(cog, message)
+
+                self.assertIsNotNone(result)
+                self.assertEqual(group.all_calls, 0)
+                self.assertEqual(group.full_map_reads(), [])
+                self.assertNotIn(("stats",), group.reads)
+                self.assertNotIn(("joinwatch_enabled",), group.reads)
+
     async def test_intent_backlog_queue_reads_only_detector_toggles_without_all(self):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:

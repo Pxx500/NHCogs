@@ -79,6 +79,7 @@ class EmojiTrackingTests(unittest.IsolatedAsyncioTestCase):
             cog.bot = SimpleNamespace(get_guild=lambda guild_id: guild)
             cog._bot_proxy = None
             cog._activity_store = store
+            cog._activity_checked_day = {}
             cog._close_stale_activity_days_for_guild = mock.AsyncMock()
             message = SimpleNamespace(
                 guild=guild, author=member, webhook_id=None, type=0,
@@ -128,6 +129,7 @@ class EmojiTrackingTests(unittest.IsolatedAsyncioTestCase):
             ctx = FakeContext(guild)
             cog = object.__new__(nhmisc.NHMisc)
             cog._activity_store = store
+            cog._activity_checked_day = {}
             cog._close_stale_activity_days_for_guild = mock.AsyncMock()
             cog._utc_today = lambda: today
             cog.bot = SimpleNamespace(intents=SimpleNamespace(
@@ -175,6 +177,7 @@ class EmojiTrackingTests(unittest.IsolatedAsyncioTestCase):
             report_channel = SimpleNamespace(send=mock.AsyncMock())
             cog = object.__new__(nhmisc.NHMisc)
             cog._activity_store = store
+            cog._activity_checked_day = {}
             cog._bot_proxy = None
             cog._utc_today = lambda: today
             cog.config = SimpleNamespace(guild=lambda _: SimpleNamespace(all=mock.AsyncMock(return_value={
@@ -203,7 +206,46 @@ class EmojiTrackingTests(unittest.IsolatedAsyncioTestCase):
             await store.record_emoji_reaction(2, today, 200, emoji, 1)
             cog = object.__new__(nhmisc.NHMisc)
             cog._activity_store = store
+            cog._activity_checked_day = {1: today, 2: today}
             await cog.on_emoji_guild_remove(SimpleNamespace(id=1))
+            self.assertNotIn(1, cog._activity_checked_day)
+            self.assertIn(2, cog._activity_checked_day)
             self.assertEqual(await store.get_emoji_counts(1, today, None), [])
             self.assertEqual(await store.get_emoji_counts(1, today, 30), [])
             self.assertEqual(len(await store.get_emoji_counts(2, today, None)), 1)
+
+    async def test_reaction_crossing_utc_midnight_records_under_post_close_date(self):
+        with TemporaryDirectory() as directory:
+            store = nhmisc.ActivityStore(Path(directory) / "activity.sqlite3")
+            await store.initialize()
+            member = SimpleNamespace(id=42, bot=False)
+            guild = SimpleNamespace(
+                id=1,
+                emojis=[SimpleNamespace(id=7, name="party", animated=False)],
+                get_member=lambda _user_id: member,
+            )
+            cog = object.__new__(nhmisc.NHMisc)
+            cog.bot = SimpleNamespace(get_guild=lambda _guild_id: guild)
+            cog._activity_store = store
+            cog._activity_checked_day = {}
+            current_day = [date(2026, 11, 28)]
+            cog._utc_today = lambda: current_day[0]
+
+            async def close_and_cross_midnight(_guild, *, send_reports):
+                del send_reports
+                current_day[0] = date(2026, 11, 29)
+
+            cog._close_stale_activity_days_for_guild = close_and_cross_midnight
+            payload = SimpleNamespace(
+                guild_id=1,
+                channel_id=200,
+                user_id=42,
+                member=member,
+                emoji=SimpleNamespace(id=7),
+                burst=False,
+            )
+            await cog.on_raw_reaction_add(payload)
+            day_28 = await store.get_emoji_counts(1, date(2026, 11, 28), 1)
+            day_29 = await store.get_emoji_counts(1, date(2026, 11, 29), 1)
+            self.assertEqual(day_28, [])
+            self.assertEqual([(row.emoji_id, row.reaction_uses) for row in day_29], [(7, 1)])

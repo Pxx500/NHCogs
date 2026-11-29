@@ -6666,8 +6666,7 @@ class NHMisc(commands.Cog):
             await ctx.send(f"No retained activity data for this channel in the last {days} days")
             return
 
-        file = await asyncio.to_thread(
-            self._build_chatchart_file,
+        file = await self._build_chatchart_file(
             ctx.guild,
             counts,
             days,
@@ -7102,11 +7101,9 @@ class NHMisc(commands.Cog):
 
         now = datetime.now(timezone.utc)
         today = now.date()
-        checked_days = getattr(self, "_activity_checked_day", None)
-        if checked_days is None or checked_days.get(guild.id) != today:
+        if self._activity_checked_day.get(guild.id) != today:
             await self._close_stale_activity_days_for_guild(guild, send_reports=True)
-            if checked_days is not None:
-                checked_days[guild.id] = today
+            self._activity_checked_day[guild.id] = today
         emoji_ids = {int(value) for value in CUSTOM_EMOJI_PATTERN.findall(message.content)}
         emojis = tuple(
             EmojiInfo(emoji.id, emoji.name, emoji.animated)
@@ -7146,18 +7143,17 @@ class NHMisc(commands.Cog):
         if emoji is None:
             return
         today = self._utc_today()
-        checked_days = getattr(self, "_activity_checked_day", None)
-        if checked_days is None or checked_days.get(guild.id) != today:
+        if self._activity_checked_day.get(guild.id) != today:
             await self._close_stale_activity_days_for_guild(guild, send_reports=True)
-            if checked_days is not None:
-                checked_days[guild.id] = today
+            self._activity_checked_day[guild.id] = today
         await self._activity_store.record_emoji_reaction(
-            guild.id, today, payload.channel_id,
+            guild.id, self._utc_today(), payload.channel_id,
             EmojiInfo(emoji.id, emoji.name, emoji.animated), delta,
         )
 
     @commands.Cog.listener("on_guild_remove")
     async def on_emoji_guild_remove(self, guild: discord.Guild) -> None:
+        self._activity_checked_day.pop(guild.id, None)
         await self._activity_store.delete_emoji_guild(guild.id)
 
     @commands.Cog.listener("on_guild_join")
@@ -8513,7 +8509,7 @@ class NHMisc(commands.Cog):
         parent_name = getattr(getattr(channel, "parent", None), "name", None)
         return f"#{parent_name} / {name}" if parent_name else name
 
-    def _build_chatchart_file(
+    async def _build_chatchart_file(
         self,
         guild: discord.Guild,
         counts: list[ChannelUserCount],
@@ -8529,7 +8525,8 @@ class NHMisc(commands.Cog):
             name = member.display_name if member is not None else str(count.user_id)
             rows.append((name, count.message_count))
         try:
-            return render_ranked_donut_chart(
+            return await asyncio.to_thread(
+                render_ranked_donut_chart,
                 rows,
                 other_count=other_count,
                 title=f"Messages by user - last {days} days",

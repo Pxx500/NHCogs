@@ -304,7 +304,7 @@ class ChatChartCommandTests(unittest.IsolatedAsyncioTestCase):
                 return_value=[types.SimpleNamespace(user_id=1, message_count=100)]
             )
         )
-        cog._build_chatchart_file = mock.Mock(return_value=object())
+        cog._build_chatchart_file = mock.AsyncMock(return_value=object())
         return cog, ctx
 
     async def test_explicit_channel_queries_target_and_posts_in_invocation_channel(self):

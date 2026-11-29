@@ -828,7 +828,9 @@ async def _eligible_settings(cog: Any, message: Any) -> GuildSettings | None:
     channels = await group.get_raw("gif_detector_channels", default=())
     if not isinstance(channels, list) or channel_scope_id(message.channel) not in channels:
         return None
-    configured = await settings.read_guild_settings(group)
+    configured = await settings.read_guild_settings(
+        group, keys=settings.GIF_DETECTOR_SETTING_KEYS
+    )
     if (
         not configured.gif_detector_enabled
         or channel_scope_id(message.channel) not in configured.gif_detector_channels

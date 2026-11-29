@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import replace
 from datetime import datetime, timedelta
 
@@ -59,7 +60,7 @@ def _matches_action_evidence(
 def _same_transition(
     left: StoredObservation,
     right: StoredObservation,
-    opposite_keys: list[tuple[datetime, int]],
+    opposite_keys: Sequence[tuple[datetime, int]],
 ) -> bool:
     transition = _transition_kind(left)
     if transition is None or transition != _transition_kind(right):
