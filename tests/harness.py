@@ -943,6 +943,7 @@ class _AppCommandTree:
 
 class _Bot:
     def __init__(self, ready=True):
+        self.uptime = datetime.now(timezone.utc).replace(tzinfo=None)
         self.intents = SimpleNamespace(members=True, presences=True, message_content=True)
         self.application_flags = SimpleNamespace(
             gateway_guild_members=True, gateway_guild_members_limited=False,

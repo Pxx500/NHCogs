@@ -893,7 +893,8 @@ class JoinwatchVerification:
             raise ValueError("\n".join(issues))
 
     async def restore(self):
-        started = datetime.now(timezone.utc)
+        # Red records its first ready event in UTC and keeps it across cog reloads
+        started = self.cog.bot.uptime.replace(tzinfo=timezone.utc)
         self._startup_grace_pending = {guild.id: _StartupTimers(started) for guild in self.cog.bot.guilds}
         for guild in self.cog.bot.guilds:
             await self.prepare_timers(guild)
@@ -937,11 +938,14 @@ class JoinwatchVerification:
                 if not self._unfinished(entry):
                     continue
                 enrolled_at = (entry.get("history") or {}).get("enrolled_at")
-                if enrolled_at and datetime.fromisoformat(enrolled_at) > started:
+                if enrolled_at and datetime.fromisoformat(enrolled_at) >= started:
                     continue
-                incidents.setdefault(int(user_key), set()).add(entry["incident_id"])
                 if entry.get("captcha_enabled") and guild.get_role(entry["role_id"]) is not None:
                     captcha_roles.add(entry["role_id"])
+                grace_until = entry.get("startup_grace_until")
+                if grace_until and datetime.fromisoformat(grace_until) >= started + STARTUP_GRACE:
+                    continue
+                incidents.setdefault(int(user_key), set()).add(entry["incident_id"])
         return incidents, captcha_roles
 
     async def prepare_timers(self, guild) -> bool:

@@ -135,7 +135,7 @@ def _cog(honeypot, directory, values, guild_id=100):
         _case_store=store,
         config=config,
         failures=[],
-        bot=SimpleNamespace(guilds=[], get_cog=lambda _name: None),
+        bot=SimpleNamespace(guilds=[], get_cog=lambda _name: None, uptime=datetime.now(timezone.utc).replace(tzinfo=None)),
         _punitive_effect_allowed=mock.AsyncMock(return_value=True),
         _missing_role_assignment_permission=mock.Mock(return_value=None),
         _is_protected_member=mock.AsyncMock(return_value=False),
