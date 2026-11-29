@@ -659,7 +659,8 @@ class CustomCommands(commands.Cog):
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
-        chart = render_ranked_donut_chart(
+        chart = await asyncio.to_thread(
+            render_ranked_donut_chart,
             rows[:10],
             other_count=sum(count for _, count in rows[10:]),
             title=f"Custom commands | {days} days",

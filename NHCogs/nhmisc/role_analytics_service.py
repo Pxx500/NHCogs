@@ -123,10 +123,7 @@ class RoleAnalyticsService:
 
                 self._require_complete_members(guild)
                 default_role_id = int(guild.default_role.id)
-                members = tuple(
-                    self._snapshot_member(member, default_role_id)
-                    for member in tuple(guild.members)
-                )
+                members = await self._snapshot_guild_members(guild, default_role_id)
                 await self._store.write_generation(
                     guild_id,
                     generation,
@@ -158,6 +155,17 @@ class RoleAnalyticsService:
                     "members_unavailable" if isinstance(error, MemberIntentRequiredError) else "sync_failed",
                 )
                 raise
+
+    async def _snapshot_guild_members(
+        self, guild: Any, default_role_id: int
+    ) -> tuple[MemberSnapshot, ...]:
+        raw_members = tuple(guild.members)
+        snapshots: list[MemberSnapshot] = []
+        for index, member in enumerate(raw_members, start=1):
+            snapshots.append(self._snapshot_member(member, default_role_id))
+            if index % 1000 == 0:
+                await asyncio.sleep(0)
+        return tuple(snapshots)
 
     def _require_complete_members(self, guild: Any) -> None:
         try:

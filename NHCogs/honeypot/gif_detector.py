@@ -815,16 +815,25 @@ async def _record_gif_hit(cog: Any, message: Any, configured: GuildSettings) -> 
 
 async def _eligible_settings(cog: Any, message: Any) -> GuildSettings | None:
     guild = message.guild
-    if guild is None or message.author.bot or message.webhook_id is not None:
+    if (
+        guild is None
+        or message.author.bot
+        or message.webhook_id is not None
+        or await cog.bot.cog_disabled_in_guild(cog, guild)
+    ):
         return None
-    if await cog.bot.cog_disabled_in_guild(cog, guild):
+    group = cog.config.guild(guild)
+    if await group.get_raw("gif_detector_enabled", default=False) is not True:
         return None
-    configured = GuildSettings.from_mapping(await cog.config.guild(guild).all())
-    if not configured.gif_detector_enabled:
+    channels = await group.get_raw("gif_detector_channels", default=())
+    if not isinstance(channels, list) or channel_scope_id(message.channel) not in channels:
         return None
-    if channel_scope_id(message.channel) not in configured.gif_detector_channels:
-        return None
-    if await cog._is_protected_member(message.author, guild):
+    configured = await settings.read_guild_settings(group)
+    if (
+        not configured.gif_detector_enabled
+        or channel_scope_id(message.channel) not in configured.gif_detector_channels
+        or await cog._is_protected_member(message.author, guild)
+    ):
         return None
     return configured
 

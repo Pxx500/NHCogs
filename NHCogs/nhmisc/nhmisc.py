@@ -630,6 +630,7 @@ class NHMisc(commands.Cog):
             self.config, alert_sender=self._send_forum_autopin_alert, logger=log
         )
         self._activity_store = ActivityStore(cog_data_path(self) / "activity.sqlite")
+        self._activity_checked_day: dict[int, date] = {}
         self._sticky_roles = StickyRoleStore(cog_data_path(self) / "sticky_roles.sqlite")
         self._role_analytics_store = RoleAnalyticsStore(
             cog_data_path(self) / "role_analytics.sqlite"
@@ -4226,7 +4227,9 @@ class NHMisc(commands.Cog):
             for member in members
         )
         try:
-            payload = build_role_export(export_members, ctx.guild.filesize_limit)
+            payload = await asyncio.to_thread(
+                build_role_export, export_members, ctx.guild.filesize_limit
+            )
         except ExportTooLarge:
             await ctx.send("Export is too large to upload")
             return
@@ -6542,7 +6545,8 @@ class NHMisc(commands.Cog):
         location = f"#{target.name}" if target is not None else ctx.guild.name
         selected = counts[:amount]
         row_icons = await self._load_emoji_chart_icons(selected)
-        file = render_ranked_donut_chart(
+        file = await asyncio.to_thread(
+            render_ranked_donut_chart,
             [(f":{row.emoji.name}:", self._emoji_chart_value(row, mode)) for row in selected],
             other_count=sum(self._emoji_chart_value(row, mode) for row in counts[amount:]),
             title=f"Server emoji usage - {period_label}",
@@ -6662,7 +6666,8 @@ class NHMisc(commands.Cog):
             await ctx.send(f"No retained activity data for this channel in the last {days} days")
             return
 
-        file = self._build_chatchart_file(
+        file = await asyncio.to_thread(
+            self._build_chatchart_file,
             ctx.guild,
             counts,
             days,
@@ -6885,8 +6890,10 @@ class NHMisc(commands.Cog):
     async def on_achievement_member_update(
         self, before: discord.Member, after: discord.Member
     ) -> None:
-        if after.bot or not await self._achievement_store.is_bootstrapped(
-            after.guild.id
+        if (
+            after.bot
+            or {role.id for role in before.roles} == {role.id for role in after.roles}
+            or not await self._achievement_store.is_bootstrapped(after.guild.id)
         ):
             return
         before_role_ids = {role.id for role in before.roles}
@@ -7095,7 +7102,11 @@ class NHMisc(commands.Cog):
 
         now = datetime.now(timezone.utc)
         today = now.date()
-        await self._close_stale_activity_days_for_guild(guild, send_reports=True)
+        checked_days = getattr(self, "_activity_checked_day", None)
+        if checked_days is None or checked_days.get(guild.id) != today:
+            await self._close_stale_activity_days_for_guild(guild, send_reports=True)
+            if checked_days is not None:
+                checked_days[guild.id] = today
         emoji_ids = {int(value) for value in CUSTOM_EMOJI_PATTERN.findall(message.content)}
         emojis = tuple(
             EmojiInfo(emoji.id, emoji.name, emoji.animated)
@@ -7134,9 +7145,14 @@ class NHMisc(commands.Cog):
         emoji = next((emoji for emoji in guild.emojis if emoji.id == payload.emoji.id), None)
         if emoji is None:
             return
-        await self._close_stale_activity_days_for_guild(guild, send_reports=True)
+        today = self._utc_today()
+        checked_days = getattr(self, "_activity_checked_day", None)
+        if checked_days is None or checked_days.get(guild.id) != today:
+            await self._close_stale_activity_days_for_guild(guild, send_reports=True)
+            if checked_days is not None:
+                checked_days[guild.id] = today
         await self._activity_store.record_emoji_reaction(
-            guild.id, self._utc_today(), payload.channel_id,
+            guild.id, today, payload.channel_id,
             EmojiInfo(emoji.id, emoji.name, emoji.animated), delta,
         )
 

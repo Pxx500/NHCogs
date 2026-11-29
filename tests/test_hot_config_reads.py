@@ -136,6 +136,43 @@ class HotConfigReadTests(DetectionPipelineTestCase):
                 self.assertEqual(group.full_map_reads(), [])
                 self.assertIn(("enabled",), group.reads)
                 self.assertIn(("spam_enabled",), group.reads)
+                self.assertNotIn(("stats",), group.reads)
+                self.assertNotIn(("joinwatch_enabled",), group.reads)
+                self.assertNotIn(("gif_detector_enabled",), group.reads)
+
+    async def test_gif_detector_disabled_reads_only_toggle_without_all(self):
+        with TemporaryDirectory() as directory:
+            with _isolated_honeypot_modules(Path(directory)) as honeypot:
+                gif_detector = importlib.import_module("NHCogs.honeypot.gif_detector")
+                cog, message, group = self._message_cog(
+                    honeypot, {"gif_detector_enabled": False, **_filled_maps()}
+                )
+
+                result = await gif_detector._eligible_settings(cog, message)
+
+                self.assertIsNone(result)
+                self.assertEqual(group.reads, [("gif_detector_enabled",)])
+                self.assertEqual(group.all_calls, 0)
+                self.assertEqual(group.full_map_reads(), [])
+
+    async def test_intent_backlog_queue_reads_only_detector_toggles_without_all(self):
+        with TemporaryDirectory() as directory:
+            with _isolated_honeypot_modules(Path(directory)) as honeypot:
+                intent_backlog = importlib.import_module("NHCogs.honeypot.intent_backlog")
+                cog, message, group = self._message_cog(
+                    honeypot,
+                    {"enabled": False, "gif_detector_enabled": False, **_filled_maps()},
+                )
+                with mock.patch.object(intent_backlog, "available", return_value=False):
+                    queued = await intent_backlog.queue_if_unavailable(cog, message)
+
+                self.assertTrue(queued)
+                self.assertEqual(
+                    group.reads,
+                    [("enabled",), ("gif_detector_enabled",)],
+                )
+                self.assertEqual(group.all_calls, 0)
+                self.assertEqual(group.full_map_reads(), [])
 
     async def test_member_update_without_a_role_change_reads_no_config(self):
         with TemporaryDirectory() as directory:

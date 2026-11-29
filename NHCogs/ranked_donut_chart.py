@@ -142,10 +142,8 @@ def render_ranked_donut_chart(
     filename: str,
     row_icons: Sequence[bytes | None] | None = None,
 ) -> discord.File:
-    import matplotlib
-
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
 
     labels = [_bounded_label(label) for label, _value in rows]
     values = [value for _label, value in rows]
@@ -157,40 +155,38 @@ def render_ranked_donut_chart(
 
     bar_colors = list(SERIES_COLORS[: len(values)])
     figure_height = max(5.5, 1.5 + len(rows) * 0.5)
-    figure = plt.figure(figsize=(13, figure_height))
-    try:
-        grid = figure.add_gridspec(1, 2, width_ratios=(3, 1.35), wspace=0.02)
-        ranking_axis = figure.add_subplot(grid[0, 0])
-        donut_axis = figure.add_subplot(grid[0, 1])
+    figure = Figure(figsize=(13, figure_height))
+    FigureCanvasAgg(figure)
+    grid = figure.add_gridspec(1, 2, width_ratios=(3, 1.35), wspace=0.02)
+    ranking_axis = figure.add_subplot(grid[0, 0])
+    donut_axis = figure.add_subplot(grid[0, 1])
 
-        _draw_ranking(ranking_axis, labels, values, bar_colors, total_count)
-        if row_icons is not None and any(row_icons):
-            _draw_row_icons(ranking_axis, row_icons)
-        _draw_donut(
-            donut_axis,
-            values=values,
-            colors=bar_colors,
-            other_count=other_count,
-            total_count=total_count,
-            center_unit=center_unit,
-            title=donut_title,
+    _draw_ranking(ranking_axis, labels, values, bar_colors, total_count)
+    if row_icons is not None and any(row_icons):
+        _draw_row_icons(ranking_axis, row_icons)
+    _draw_donut(
+        donut_axis,
+        values=values,
+        colors=bar_colors,
+        other_count=other_count,
+        total_count=total_count,
+        center_unit=center_unit,
+        title=donut_title,
+    )
+
+    title_y = 0.97
+    figure.suptitle(title, fontsize=16, y=title_y, va="center")
+    if context_label is not None:
+        figure.text(
+            0.008,
+            title_y,
+            context_label,
+            ha="left",
+            va="center",
+            fontsize=12,
+            color="#52514e",
         )
-
-        title_y = 0.97
-        figure.suptitle(title, fontsize=16, y=title_y, va="center")
-        if context_label is not None:
-            figure.text(
-                0.008,
-                title_y,
-                context_label,
-                ha="left",
-                va="center",
-                fontsize=12,
-                color="#52514e",
-            )
-        buffer = io.BytesIO()
-        figure.savefig(buffer, format="png", bbox_inches="tight", dpi=160)
-        buffer.seek(0)
-        return discord.File(buffer, filename=filename)
-    finally:
-        plt.close(figure)
+    buffer = io.BytesIO()
+    figure.savefig(buffer, format="png", bbox_inches="tight", dpi=160)
+    buffer.seek(0)
+    return discord.File(buffer, filename=filename)

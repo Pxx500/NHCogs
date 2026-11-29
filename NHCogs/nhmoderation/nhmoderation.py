@@ -667,7 +667,8 @@ class NHModeration(commands.Cog):
             rows.append((label, row.count))
         period = "all retained history" if parsed.days is None else f"last {parsed.days} days"
         try:
-            chart = render_ranked_donut_chart(
+            chart = await asyncio.to_thread(
+                render_ranked_donut_chart,
                 rows,
                 other_count=data.other_count,
                 title=f"Bans by moderator - {period}",

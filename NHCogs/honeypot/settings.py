@@ -565,11 +565,45 @@ _JOINWATCH_MEMBER_MAPS = frozenset(
 _UNSET = object()
 
 
-async def read_guild_settings(group) -> GuildSettings:
+DETECTION_SETTING_KEYS = frozenset(
+    {
+        "enabled",
+        "action",
+        "fallback_action",
+        "dry_run",
+        "honeypot_channels",
+        "mute_role",
+        "purge_backward_seconds",
+        "purge_forward_seconds",
+        "whitelisted_roles",
+        "spam_enabled",
+        "spam_action",
+        "spam_window_seconds",
+        "spam_min_channels",
+        "imagescan_detector_enabled",
+        "imagescan_detector_action",
+        "imagescan_detector_threshold",
+        "review_enabled",
+        "review_channel",
+        "review_kick_fail_warning",
+        "automated_kick_fail_warning",
+        "whitelist_mode",
+        "scam_keywords",
+        "attachment_patterns",
+    }
+)
+
+
+async def read_guild_settings(
+    group, *, keys: frozenset[str] | None = None
+) -> GuildSettings:
     """Settings for a hot path, without the JoinWatch member maps."""
     raw = {}
     for key, default in DEFAULTS.items():
         if key in _JOINWATCH_MEMBER_MAPS:
+            continue
+        if keys is not None and key not in keys:
+            raw[key] = default
             continue
         value = await group.get_raw(key, default=_UNSET)
         raw[key] = default if value is _UNSET else value

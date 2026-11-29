@@ -125,7 +125,7 @@ class NHModerationHistory:
 
     async def _rebuild_unlocked(self, guild_id: int) -> None:
         observations = await self._store.observations(guild_id)
-        actions = project_actions(observations)
+        actions = await asyncio.to_thread(project_actions, observations)
         await self._store.replace_projection(guild_id, actions, PROJECTION_VERSION)
 
     async def get_ban_chart(self, query: BanChartQuery) -> BanChartData:
