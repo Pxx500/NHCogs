@@ -302,6 +302,11 @@ def _remove_files(paths: list[Path], cancel: Event) -> None:
         path.unlink(missing_ok=True)
 
 
+class _AttachmentSizeMismatch(ValueError):
+    def __init__(self, expected, received):
+        super().__init__(f"Expected {expected} bytes, received {received}")
+
+
 class _AttachmentFiles:
     """Stream selected files to bounded ZIP entries and retain their provenance."""
 
@@ -332,7 +337,7 @@ class _AttachmentFiles:
         for attempt in range(_ATTACHMENT_DOWNLOAD_ATTEMPTS):
             paths = []
             try:
-                checksum = await self._stream(attachment, stem, paths)
+                checksum, size = await self._stream(attachment, stem, paths)
             except Exception as error:
                 await _file_operation(_remove_files, paths, cancel=self.cancel)
                 delay = _retry_delay(error, attempt)
@@ -344,11 +349,13 @@ class _AttachmentFiles:
                         self.progress.retry_until = None
                     continue
                 self.progress.attachments_failed += 1
-                return {"download_status": "failed", "local_files": [],
-                        "download_error": {"type": type(error).__name__, "status": getattr(error, "status", None)}}
+                detail = {"type": type(error).__name__, "status": getattr(error, "status", None)}
+                if isinstance(error, _AttachmentSizeMismatch):
+                    detail["reason"] = str(error)
+                return {"download_status": "failed", "local_files": [], "download_error": detail}
             self.files.extend(paths)
             self.progress.attachments_downloaded += 1
-            return {"download_status": "downloaded", "sha256": checksum,
+            return {"download_status": "downloaded", "sha256": checksum, "downloaded_size": size,
                     "local_files": [path.relative_to(self.directory.parent).as_posix() for path in paths]}
         raise AssertionError("unreachable")
 
@@ -358,18 +365,22 @@ class _AttachmentFiles:
             raise ValueError("Attachment URL is not on Discord's CDN")
         checksum = hashlib.sha256()
         size = part_size = 0
-        split = attachment.size > self.budget
         async with self.session.get(attachment.url, allow_redirects=False) as response:
             if response.status != HTTPStatus.OK:
                 raise aiohttp.ClientResponseError(
                     response.request_info, response.history, status=response.status,
                     message="Expected HTTP 200 for attachment", headers=response.headers,
                 )
+            # Discord can describe a different rendition than the one served by the CDN.
+            expected = attachment.size
+            if response.content_length is not None and response.headers.get("Content-Encoding", "identity").lower() == "identity":
+                expected = response.content_length
+            split = expected > self.budget
             async for received in response.content.iter_chunked(_FILE_CHUNK_SIZE):
                 data = received
                 size += len(data)
-                if size > attachment.size:
-                    raise ValueError("Attachment is larger than its Discord metadata")
+                if size > expected:
+                    raise _AttachmentSizeMismatch(expected, size)
                 checksum.update(data)
                 self.progress.attachment_bytes += len(data)
                 while data:
@@ -380,12 +391,12 @@ class _AttachmentFiles:
                     chunk, data = data[:self.budget - part_size], data[self.budget - part_size:]
                     await _file_operation(_append_bytes, paths[-1], chunk, cancel=self.cancel)
                     part_size += len(chunk)
-        if size != attachment.size:
-            raise ValueError("Attachment download is incomplete")
+        if size != expected:
+            raise _AttachmentSizeMismatch(expected, size)
         if not paths:
             paths.append(self.directory / stem)
             await _file_operation(_append_bytes, paths[-1], b"", cancel=self.cancel)
-        return checksum.hexdigest()
+        return checksum.hexdigest(), size
 
 
 async def _collect_channel(
@@ -527,6 +538,7 @@ async def dump_channels(
     async with AsyncExitStack() as stack:
         if options.download_attachments:
             session = await stack.enter_async_context(aiohttp.ClientSession(
+                headers={"Accept-Encoding": "identity"},
                 timeout=aiohttp.ClientTimeout(total=600, connect=15, sock_read=30),
             ))
             downloads = _AttachmentFiles(output_directory, upload_limit, session, progress, cancel)
