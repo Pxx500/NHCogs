@@ -89,6 +89,15 @@ class StargateProofAssignment:
     proof: StargateProof
 
 
+@dataclass(frozen=True, slots=True)
+class HistoricalGateRestore:
+    before: int
+    after: int
+    proofs: tuple[StargateProof, ...]
+    missing_proofs: tuple[StargateProof, ...]
+    awards: tuple[AchievementAward, ...]
+
+
 class GateProofConflict(RuntimeError):
     """A selected Gate can no longer accept the requested proof."""
 
@@ -274,6 +283,79 @@ class AchievementStore:
                 guild_id,
                 tuple(replacements),
             )
+
+    async def review_gate_restore(
+        self, guild_id: int, user_id: int, proofs: tuple[StargateProof, ...], tier_limit: int,
+    ) -> HistoricalGateRestore:
+        async with self._lock:
+            return await asyncio.to_thread(
+                self._historical_gates_sync, guild_id, user_id, proofs, tier_limit, None
+            )
+
+    async def apply_gate_restore(
+        self, guild_id: int, user_id: int, review: HistoricalGateRestore, tier_limit: int,
+    ) -> None:
+        async with self._lock:
+            await asyncio.to_thread(
+                self._historical_gates_sync, guild_id, user_id, review.proofs, tier_limit, review
+            )
+
+    def _historical_gates_sync(
+        self, guild_id: int, user_id: int, proofs: tuple[StargateProof, ...],
+        tier_limit: int, expected: HistoricalGateRestore | None,
+    ) -> HistoricalGateRestore:
+        with self._connection() as connection:
+            if expected is not None:
+                connection.execute("BEGIN IMMEDIATE")
+            rows = connection.execute(
+                """SELECT * FROM achievement_awards WHERE guild_id = ? AND user_id = ?
+                   AND achievement_key = ? AND state IN ('active', 'pending') ORDER BY ordinal""",
+                (guild_id, user_id, STARGATE_COMPLETED_KEY),
+            ).fetchall()
+            if any(row["state"] == "pending" for row in rows):
+                raise GateProofConflict("A Gate increment is pending")
+            awards = tuple(self._award_from_row(row) for row in rows)
+            before = len(awards)
+            if [award.ordinal for award in awards] != list(range(1, before + 1)):
+                raise GateProofConflict("Existing Gate numbering has gaps")
+            if not proofs or any(not 1 <= proof.ordinal <= tier_limit for proof in proofs):
+                raise GateProofConflict("Gate outside the configured tiers")
+            after = max(before, *(proof.ordinal for proof in proofs))
+            if after > tier_limit:
+                raise GateProofConflict("Existing count exceeds the configured tiers")
+            by_source = {a.source_message_id: a.ordinal for a in awards if a.source_message_id}
+            missing = []
+            for proof in proofs:
+                if by_source.setdefault(proof.source_message_id, proof.ordinal) != proof.ordinal:
+                    raise GateProofConflict("Same proof used for different Gates")
+                award = awards[proof.ordinal - 1] if proof.ordinal <= before else None
+                if award is None or award.source_message_id is None:
+                    missing.append(proof)
+                elif (award.source_channel_id, award.source_message_id) != (
+                    proof.source_channel_id, proof.source_message_id
+                ):
+                    raise GateProofConflict(f"Gate {proof.ordinal} already has another proof")
+            result = HistoricalGateRestore(before, after, proofs, tuple(missing), awards)
+            if expected is None:
+                return result
+            if result != expected:
+                raise GateProofConflict("Gate history changed since review")
+            now = datetime.now(timezone.utc).isoformat()
+            connection.executemany(
+                """INSERT INTO achievement_awards
+                   (guild_id, user_id, achievement_key, ordinal, awarded_at, state)
+                   VALUES (?, ?, ?, ?, ?, 'active')""",
+                [(guild_id, user_id, STARGATE_COMPLETED_KEY, n, now) for n in range(before + 1, after + 1)],
+            )
+            connection.executemany(
+                """UPDATE achievement_awards SET source_channel_id = ?, source_message_id = ?
+                   WHERE guild_id = ? AND user_id = ? AND achievement_key = ? AND ordinal = ?
+                   AND state = 'active'""",
+                [(p.source_channel_id, p.source_message_id, guild_id, user_id,
+                  STARGATE_COMPLETED_KEY, p.ordinal) for p in missing],
+            )
+            connection.commit()
+            return result
 
     async def missing_stargate_proofs(
         self,
