@@ -471,6 +471,41 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
                         await subject.nhmod_gallery_time.callback(subject, ctx, seconds)
                     self.assertEqual((await subject._settings_store.load_galleries()).get(10, module.GallerySettings()).delay, 3600)
 
+    async def test_gallery_checks_the_body_of_our_signed_slash_responses(self):
+        with loaded_nhmoderation() as module:
+            bot = SimpleNamespace(user=SimpleNamespace(id=50), intents=SimpleNamespace(message_content=True),
+                                  application_flags=SimpleNamespace(gateway_message_content=True))
+            subject = module.NHModeration(bot, _operational_support())
+            guild = SimpleNamespace(id=10)
+            await subject._settings_store.initialize()
+            await subject._set_gallery_channel(guild, 20, enabled=True)
+            subject._delete_moderated_message = mock.AsyncMock()
+            slash_response_header = importlib.import_module("NHCogs.slash_response").slash_response_header
+            user = SimpleNamespace(id=60, name="member")
+            media = "https://media.test/cat.png"
+            for command, argument, author_id, invoker_id, component, body, accepted in (
+                ("/cc", "cat", 50, 60, False, media, True),
+                ("/cc", "cat", 50, 60, True, "x" * 1950 + " " + media, True),
+                ("/image", "", 50, 60, False, media, True),
+                ("/cc", "cat", 50, 60, False, media + " https://other.test", False),
+                ("/cc", "cat", 50, 60, True, "plain text", False),
+                ("/image", "", 61, 60, False, media, False),
+                ("/image", "", 50, 61, False, media, False),
+            ):
+                with self.subTest(command=command, author=author_id, invoker=invoker_id, component=component):
+                    signed = f"{slash_response_header(command, user, argument)}\n{body}"
+                    message = SimpleNamespace(
+                        author=SimpleNamespace(id=author_id), guild=guild,
+                        channel=SimpleNamespace(id=20), is_system=lambda: False, attachments=[], embeds=[],
+                        interaction_metadata=SimpleNamespace(user=SimpleNamespace(id=invoker_id)),
+                        content="" if component else signed,
+                        components=[SimpleNamespace(content=signed)] if component else [],
+                    )
+                    subject._delete_moderated_message.reset_mock()
+                    with mock.patch.object(module.discord, "TextDisplay", SimpleNamespace, create=True):
+                        await subject.on_message(message)
+                    self.assertEqual(subject._delete_moderated_message.await_count, int(not accepted))
+
     async def test_gallery_judges_each_message_and_keeps_filtering_phrases(self):
         with loaded_nhmoderation() as module:
             class Member(SimpleNamespace):
@@ -507,7 +542,8 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
                     with self.subTest(author=author.id, content=content):
                         message = SimpleNamespace(
                             guild=SimpleNamespace(id=10), channel=channel, author=author, webhook_id=webhook,
-                            content=content, attachments=attachments, embeds=[], is_system=lambda: False,
+                            interaction_metadata=None,
+                            content=content, attachments=attachments, embeds=[], components=[], is_system=lambda: False,
                             delete=mock.AsyncMock(),
                         )
                         subject._mark_operational_recovered.reset_mock()
@@ -523,7 +559,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone((await subject._settings_store.load_galleries())[10].role_id)
             await subject.nhmod_gallery_time.callback(subject, ctx, 5)
             message = SimpleNamespace(guild=guild, channel=channel, author=Member(id=63, bot=False),
-                                      content="plain text", embeds=[], attachments=[], is_system=lambda: False,
+                                      content="plain text", embeds=[], components=[], attachments=[], is_system=lambda: False,
                                       delete=mock.AsyncMock())
             with mock.patch.object(module.asyncio, "sleep", new_callable=mock.AsyncMock) as sleep:
                 await subject.on_message(message)
@@ -541,7 +577,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
                 guild=SimpleNamespace(id=10),
                 channel=SimpleNamespace(id=20),
                 content="prefixBLOCKED PHRASEsuffix",
-                embeds=(),
+                components=(), embeds=(),
                 author=SimpleNamespace(bot=True),
                 webhook_id=40,
                 delete=mock.AsyncMock(),
@@ -593,7 +629,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
                         guild=SimpleNamespace(id=10),
                         channel=SimpleNamespace(id=20),
                         content="",
-                        embeds=(embed,),
+                        components=(), embeds=(embed,),
                         author=SimpleNamespace(id=60, bot=True),
                         webhook_id=40,
                         delete=mock.AsyncMock(),
@@ -615,6 +651,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
                 guild=SimpleNamespace(id=10),
                 channel=SimpleNamespace(id=20),
                 content="allowed",
+                components=(),
                 embeds=(
                     SimpleNamespace(
                         title=None,
@@ -631,6 +668,30 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
 
             after.delete.assert_awaited_once_with()
 
+    async def test_message_filter_checks_top_level_and_nested_text_displays(self):
+        class TextDisplay(SimpleNamespace):
+            pass
+
+        with loaded_nhmoderation() as module, mock.patch.object(module.discord, "TextDisplay", TextDisplay, create=True):
+            subject = module.NHModeration(SimpleNamespace(), _operational_support())
+            subject._message_filter_groups = {10: {"default": {"phrases": ["blocked"], "mode": "all", "channels": []}}}
+            subject._delete_moderated_message = mock.AsyncMock()
+            text = TextDisplay(content="-# member used /cc example\n" + "x" * 2000 + "BLOCKED")
+            message = SimpleNamespace(guild=SimpleNamespace(id=10), channel=SimpleNamespace(id=20),
+                                      content="", embeds=[], components=[text])
+            await subject.on_message(message)
+            subject._delete_moderated_message.assert_awaited_once_with(message, "delete filtered message")
+
+            subject._delete_moderated_message.reset_mock()
+            message.components = [SimpleNamespace(children=[SimpleNamespace(children=[text])])]
+            await subject.on_message_edit(None, message)
+            subject._delete_moderated_message.assert_awaited_once_with(message, "delete filtered message")
+
+            subject._delete_moderated_message.reset_mock()
+            message.components = [SimpleNamespace(custom_id="blocked"), TextDisplay(content="allowed")]
+            await subject.on_message_edit(None, message)
+            subject._delete_moderated_message.assert_not_awaited()
+
     async def test_message_filter_preserves_its_own_configuration_embed(self):
         with loaded_nhmoderation() as module:
             subject = module.NHModeration(SimpleNamespace(user=SimpleNamespace(id=50)), _operational_support())
@@ -643,6 +704,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
                 channel=SimpleNamespace(id=20),
                 content="",
                 author=SimpleNamespace(id=50),
+                components=(),
                 embeds=(
                     SimpleNamespace(
                         title="Message filter",
@@ -716,7 +778,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
                 guild=SimpleNamespace(id=10),
                 channel=SimpleNamespace(id=20),
                 content="blocked",
-                embeds=(),
+                components=(), embeds=(),
                 delete=mock.AsyncMock(side_effect=error),
             )
 
@@ -745,6 +807,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
                 guild=SimpleNamespace(id=10),
                 channel=SimpleNamespace(id=20),
                 content="allowed",
+                components=(),
                 embeds=(
                     SimpleNamespace(
                         title="allowed",
@@ -763,7 +826,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
                 guild=SimpleNamespace(id=10),
                 channel=SimpleNamespace(id=20),
                 content="blocked",
-                embeds=(),
+                components=(), embeds=(),
                 delete=mock.AsyncMock(side_effect=module.discord.NotFound()),
             )
 
@@ -870,7 +933,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
                     message = SimpleNamespace(
                         guild=SimpleNamespace(id=10),
                         channel=SimpleNamespace(id=channel_id, parent_id=parent_id),
-                        content="BLOCKED", embeds=(), delete=mock.AsyncMock(),
+                        content="BLOCKED", components=(), embeds=(), delete=mock.AsyncMock(),
                     )
                     await subject.on_message(message)
                     self.assertEqual(message.delete.await_count, int(expected))

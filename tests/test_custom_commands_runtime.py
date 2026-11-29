@@ -14,17 +14,26 @@ PACKAGE_PATH = Path(__file__).parents[1] / "NHCogs" / "custom_commands"
 
 
 def load_runtime_modules():
-    package_name = "custom_commands_runtime_subject"
+    root_name = "custom_commands_runtime_subject"
+    root = types.ModuleType(root_name)
+    root.__path__ = [str(PACKAGE_PATH.parent)]
+    sys.modules[root_name] = root
+    package_name = f"{root_name}.custom_commands"
     package = types.ModuleType(package_name)
     package.__path__ = [str(PACKAGE_PATH)]
     sys.modules[package_name] = package
     discord = types.ModuleType("discord")
+    discord.utils = SimpleNamespace(escape_markdown=lambda value, **kwargs: value,
+                                    escape_mentions=lambda value: value)
+    discord.ui = SimpleNamespace(LayoutView=mock.Mock, TextDisplay=lambda content: content)
+    discord.AllowedMentions = SimpleNamespace(none=lambda: mock.sentinel.no_mentions)
     discord.member = types.ModuleType("discord.member")
     discord.Member = type("Member", (), {})
     discord.PartialMessageable = type("PartialMessageable", (), {})
     discord.Thread = type("Thread", (), {})
     commands = types.ModuleType("redbot.core.commands")
     commands.Parameter = inspect.Parameter
+    commands.UserInputError = type("UserInputError", (Exception,), {})
     commands.MemberConverter = object
 
     class DynamicCommand:
@@ -277,6 +286,76 @@ class CustomCommandRuntimeTests(unittest.TestCase):
 
 
 class CustomCommandInvocationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_prefix_channel_cooldown_skips_even_a_broken_response(self):
+        ctx, _ = self.invocation_context()
+        report = mock.AsyncMock()
+        store = SimpleNamespace(record_usage=mock.AsyncMock())
+        engine = runtime.CustomCommandRuntime(SimpleNamespace(invoke=mock.AsyncMock()), store,
+                                              SimpleNamespace(report=report), logger=mock.Mock())
+        with mock.patch.object(runtime.time, "monotonic", return_value=1000):
+            self.assertTrue(await engine.execute(ctx, command_with_weights(100)))
+            self.assertFalse(await engine.execute(ctx, command_with_weights()))
+        ctx.send.assert_awaited_once_with("response 0")
+        report.assert_not_awaited()
+
+    async def test_public_slash_response_identifies_invoker_and_keeps_full_body(self):
+        command = command_with_weights(100)
+        ctx, _ = self.invocation_context(author_id=987)
+        ctx.author.name = "player"
+        store = SimpleNamespace(record_usage=mock.AsyncMock())
+        engine = runtime.CustomCommandRuntime(mock.Mock(), store, mock.Mock(), logger=mock.Mock())
+        header = "-# [@player](<https://discord.com/users/987>) used /cc weighted"
+        for body in ("💥 <@123>", "x" * 2000):
+            with self.subTest(length=len(body)):
+                response = catalog.CustomResponse("response", 0, body, 100)
+                await engine._send_response(ctx, command, response, slash=True)
+                expected = f"{header}\n{body}"
+                if len(body) == 2000:
+                    ctx.send.assert_awaited_once_with(view=mock.ANY)
+                    ctx.send.await_args.kwargs["view"].add_item.assert_called_once_with(expected)
+                else:
+                    ctx.send.assert_awaited_once_with(expected)
+                store.record_usage.assert_awaited_once()
+                ctx.send.reset_mock()
+                store.record_usage.reset_mock()
+
+    async def test_invalid_slash_arguments_do_not_block_a_corrected_invocation(self):
+        ctx, _ = self.invocation_context()
+        ctx.interaction = SimpleNamespace(is_expired=lambda: False, followup=mock.AsyncMock())
+        store = SimpleNamespace(record_usage=mock.AsyncMock())
+        engine = runtime.CustomCommandRuntime(mock.Mock(), store, mock.Mock(), logger=mock.Mock())
+        command = command_with_weights(100)
+        command = catalog.CustomCommand(**{**command.__dict__, "cooldowns": {"guild": 60}})
+        with mock.patch.object(engine, "_parse_invocation", side_effect=[False, True, True]):
+            self.assertFalse(await engine.execute(ctx, command, slash=True))
+            self.assertTrue(await engine.execute(ctx, command, slash=True))
+            self.assertFalse(await engine.execute(ctx, command, slash=True))
+        store.record_usage.assert_awaited_once()
+        self.assertTrue(any(call.args[0].endswith("\nresponse 0") for call in ctx.send.await_args_list))
+        ctx.interaction.followup.send.assert_awaited_once()
+
+    async def test_slash_argument_error_is_only_sent_through_a_live_private_followup(self):
+        bot = SimpleNamespace(can_run=mock.AsyncMock(return_value=True))
+        store = SimpleNamespace(record_usage=mock.AsyncMock())
+        engine = runtime.CustomCommandRuntime(bot, store, mock.Mock(), logger=mock.Mock())
+        parser = mock.Mock(signature="<member>")
+        parser.invoke = mock.AsyncMock(side_effect=runtime.commands.UserInputError("private input"))
+        for expired in (False, True):
+            with self.subTest(expired=expired):
+                ctx, _ = self.invocation_context()
+                ctx.interaction = SimpleNamespace(is_expired=mock.Mock(return_value=expired), followup=mock.AsyncMock())
+                with mock.patch.object(runtime.commands, "command", return_value=lambda callback: parser):
+                    self.assertFalse(await engine.execute(ctx, command_with_weights(100), slash=True))
+                ctx.send.assert_not_awaited()
+                if expired:
+                    ctx.interaction.followup.send.assert_not_awaited()
+                else:
+                    ctx.interaction.followup.send.assert_awaited_once_with(
+                        "private input\nUsage: /cc weighted <member>", ephemeral=True,
+                        allowed_mentions=mock.sentinel.no_mentions,
+                    )
+                store.record_usage.assert_not_awaited()
+
     async def test_restricted_invocations_require_an_allowed_actor_and_channel(self):
         rules = catalog.AccessRules(user_ids=(300,), role_ids=(700,), channel_ids=(200,))
         for author_id, roles, channel_id, allowed in (
@@ -397,7 +476,7 @@ class CustomCommandInvocationTests(unittest.IsolatedAsyncioTestCase):
             invoked_with=command_name,
             guild=SimpleNamespace(id=100),
             channel=SimpleNamespace(id=channel_id),
-            author=SimpleNamespace(id=author_id),
+            author=SimpleNamespace(id=author_id, name="invoker"),
             args=[],
             kwargs={},
             command_failed=False,

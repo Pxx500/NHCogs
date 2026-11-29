@@ -12,13 +12,14 @@ from redbot.core import commands
 from redbot.core.commands import Parameter
 from redbot.core.utils.chat_formatting import humanize_list
 
+from ..slash_response import slash_response_header
 from .arguments import (
     MAX_ARGUMENT_INDEX,
     PLACEHOLDER_PATTERN,
     normalized_converter_name,
     numeric_placeholders,
 )
-from .catalog import CustomCommand, CustomCommandCatalog, CustomResponse
+from .catalog import MAX_RESPONSE_LENGTH, CustomCommand, CustomCommandCatalog, CustomResponse
 
 MIN_PREFIX_MESSAGE_LENGTH = 2
 INVOCATION_CHANNEL_COOLDOWN_SECONDS = 5
@@ -264,78 +265,158 @@ class CustomCommandRuntime:
             return
         if command is None:
             return
+        await self.execute(ctx, command)
+
+    async def execute(self, ctx, command: CustomCommand, *, slash: bool = False) -> bool:
         if not self.can_use(command, ctx.guild, ctx.author, ctx.channel):
-            return
+            if slash:
+                await self._send_private_feedback(ctx.interaction, "No matching custom command")
+            return False
+        channel_key = self._invocation_channel_key(command, ctx)
+        if slash:
+            response = self.choose_response(command)
+            if not await self._parse_invocation(ctx, self.prepare_args(response.content), slash=True):
+                return False
+            now = time.monotonic()
+            if self._cooldown_deadlines.get(channel_key, 0.0) > now:
+                await self._send_private_feedback(
+                    ctx.interaction, "This command was just used here. Try again in a few seconds."
+                )
+                return False
+            try:
+                self._reserve_cooldowns(ctx, command, channel_key, now)
+            except CustomCommandOnCooldown as error:
+                await self._send_cooldown_feedback(ctx, error.retry_after, ephemeral=True)
+                return False
+        else:
+            response = await self._prepare_prefix_invocation(ctx, command, channel_key)
+            if response is None:
+                return False
+        return await self._send_response(ctx, command, response, slash=slash)
+
+    async def _prepare_prefix_invocation(self, ctx, command, channel_key) -> CustomResponse | None:
         now = time.monotonic()
-        invocation_channel_key = self._invocation_channel_key(command, ctx)
-        if self._cooldown_deadlines.get(invocation_channel_key, 0.0) > now:
-            return
+        if self._cooldown_deadlines.get(channel_key, 0.0) > now:
+            return None
         try:
             response = self.choose_response(command)
-            self.check_cooldowns(command, ctx)
-            self._cooldown_deadlines[invocation_channel_key] = (
-                now + INVOCATION_CHANNEL_COOLDOWN_SECONDS
-            )
+            self._reserve_cooldowns(ctx, command, channel_key, now)
             parameters = self.prepare_args(response.content)
         except CustomCommandOnCooldown as error:
             await self._send_cooldown_feedback(ctx, error.retry_after)
-            return
+            return None
         except Exception as error:
             await self._report(ctx, "prepare stored custom command", error)
-            return
+            return None
+        if await self._parse_invocation(ctx, parameters, slash=False):
+            return response
+        return None
 
+    def _reserve_cooldowns(self, ctx, command, channel_key, now) -> None:
+        self.check_cooldowns(command, ctx)
+        self._cooldown_deadlines[channel_key] = now + INVOCATION_CHANNEL_COOLDOWN_SECONDS
+
+    async def _parse_invocation(self, ctx, parameters, *, slash: bool) -> bool:
         fake_command = commands.command(name=ctx.invoked_with)(self._callback)
         fake_command.params = parameters
         fake_command.requires.ready_event.set()
         ctx.command = fake_command
-        await self._bot.invoke(ctx)
-        if ctx.command_failed:
-            return
+        if slash:
+            try:
+                if not await self._bot.can_run(ctx, call_once=True):
+                    raise commands.CheckFailure()
+                await fake_command.invoke(ctx)
+            except commands.UserInputError as error:
+                await self._send_private_feedback(
+                    ctx.interaction, f"{error}\nUsage: /cc {ctx.invoked_with} {fake_command.signature}"
+                )
+                return False
+            except commands.CheckFailure:
+                await self._send_private_feedback(ctx.interaction, "You cannot use this command here.")
+                return False
+        else:
+            await self._bot.invoke(ctx)
+        return not ctx.command_failed
+
+    async def _send_response(self, ctx, command, response, *, slash: bool) -> bool:
         arguments = (*ctx.args[1:], *ctx.kwargs.values())
         try:
             rendered = self.render_response(ctx.message, response.content, arguments)
         except Exception as error:
+            if slash:
+                raise
             await self._report(ctx, "render stored custom command", error)
-            return
+            return False
         if not rendered:
+            if slash:
+                raise InvalidStoredResponse("Custom command rendered an empty response")
             await self._report(
                 ctx,
                 "send custom command response",
                 InvalidStoredResponse("Custom command rendered an empty response"),
             )
-            return
+            return False
         try:
-            await ctx.send(rendered)
+            if slash:
+                await self._send_slash_response(ctx, command.name, rendered)
+            else:
+                await ctx.send(rendered)
         except Exception as error:
+            if slash:
+                raise
             await self._report(ctx, "send custom command response", error)
-            return
+            return False
         try:
-            await self._catalog.record_usage(message.guild.id, message.channel.id, command.name)
+            await self._catalog.record_usage(ctx.guild.id, ctx.channel.id, command.name)
         except Exception as error:
             await self._report(ctx, "record custom command usage", error)
+        return True
 
     @staticmethod
-    def can_use(command, guild, author, channel) -> bool:
+    async def _send_slash_response(ctx, name: str, rendered: str) -> None:
+        header = slash_response_header("/cc", ctx.author, name)
+        content = f"{header}\n{rendered}"
+        if len(content.encode("utf-16-le")) <= 2 * MAX_RESPONSE_LENGTH:
+            await ctx.send(content)
+        else:
+            view = discord.ui.LayoutView(timeout=None)
+            view.add_item(discord.ui.TextDisplay(content))
+            await ctx.send(view=view)
+
+    @staticmethod
+    def access_facts(guild, author, channel, *, check_private=True):
+        private = check_private and (
+            (isinstance(channel, discord.Thread) and channel.is_private())
+            or not channel.permissions_for(guild.default_role).view_channel
+        )
+        return {
+            "user_id": author.id,
+            "role_ids": {role.id for role in author.roles},
+            "channel_id": channel.id,
+            "private": private,
+        }
+
+    @classmethod
+    def can_use(cls, command, guild, author, channel) -> bool:
         access = command.access
-        if not access.restricted:
-            return True
-        private = False
-        if access.private_only:
-            private = (
-                isinstance(channel, discord.Thread) and channel.is_private()
-            ) or not channel.permissions_for(guild.default_role).view_channel
-        return access.allows(
-            user_id=author.id,
-            role_ids={role.id for role in author.roles},
-            channel_id=channel.id,
-            private=private,
+        return not access.restricted or access.allows(
+            **cls.access_facts(guild, author, channel, check_private=access.private_only)
         )
 
-    async def _send_cooldown_feedback(self, ctx: Any, retry_after: float) -> None:
+    @staticmethod
+    async def _send_private_feedback(interaction: discord.Interaction, content: str) -> None:
+        if not interaction.is_expired():
+            await interaction.followup.send(content, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+
+    async def _send_cooldown_feedback(self, ctx: Any, retry_after: float, *, ephemeral: bool = False) -> None:
         seconds = max(1, int(retry_after + 0.999))
         unit = "second" if seconds == 1 else "seconds"
         try:
-            await ctx.send(f"Try again in {seconds} {unit}")
+            content = f"Try again in {seconds} {unit}"
+            if ephemeral:
+                await self._send_private_feedback(ctx.interaction, content)
+            else:
+                await ctx.send(content)
         except Exception as error:
             await self._report(ctx, "send custom command cooldown", error)
 

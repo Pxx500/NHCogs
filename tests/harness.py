@@ -545,6 +545,7 @@ def _isolated_honeypot_modules(data_path: Path):
         "NHCogs",
         "NHCogs.command_overview",
         "NHCogs.command_feedback",
+        "NHCogs.slash_response",
         "NHCogs.account_snapshot",
         "NHCogs.storage",
         package_name,
@@ -599,6 +600,8 @@ def _isolated_honeypot_modules(data_path: Path):
     discord.TextStyle = SimpleNamespace(short=1, paragraph=2)
     discord.Permissions = SimpleNamespace
     discord.utils = SimpleNamespace(
+        escape_markdown=lambda value, **kwargs: value,
+        escape_mentions=lambda value: value,
         snowflake_time=lambda snowflake_id: datetime.fromtimestamp(
             ((snowflake_id >> 22) + 1_420_070_400_000) / 1000,
             timezone.utc,
@@ -875,6 +878,7 @@ def _isolated_honeypot_modules(data_path: Path):
             sys.modules.pop(name, None)
         sys.modules.pop("NHCogs.command_overview", None)
         sys.modules.pop("NHCogs.command_feedback", None)
+        sys.modules.pop("NHCogs.slash_response", None)
         sys.modules.pop("NHCogs.account_snapshot", None)
         sys.modules.update(
             {

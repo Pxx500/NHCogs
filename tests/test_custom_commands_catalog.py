@@ -58,6 +58,21 @@ catalog, migration_state = load_catalog_modules()
 
 
 class CustomCommandCatalogTests(unittest.IsolatedAsyncioTestCase):
+    async def test_name_search_checks_access_before_sorting_matches(self):
+        with TemporaryDirectory() as directory:
+            store = catalog.CustomCommandCatalog(Path(directory) / "commands.sqlite")
+            await store.initialize()
+            for name in ("pipes", "fluidpipes", "pip", "pipsecret", "list"):
+                await store.create(
+                    guild_id=1, name=name, author_id=2, author_name="Mod",
+                    responses=(catalog.ResponseDraft("response"),),
+                    access=catalog.AccessRules(user_ids=(3,)) if name == "pipsecret" else None,
+                )
+            visible = {"user_id": 2, "role_ids": set(), "channel_id": 4, "private": False}
+            self.assertEqual(await store.matching_names(1, "pip", **visible),
+                             ["pip", "pipes", "fluidpipes"])
+            self.assertNotIn("list", await store.matching_names(1, "", **visible))
+
     async def test_access_rules_survive_create_edit_and_reopen(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "commands.sqlite"
