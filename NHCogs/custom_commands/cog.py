@@ -441,12 +441,19 @@ class CustomCommands(commands.Cog):
                 and not await self.bot.cog_disabled_in_guild(self, interaction.guild)):
             return True
         if interaction.type != discord.InteractionType.autocomplete:
-            await interaction.followup.send("Custom commands are unavailable here.", ephemeral=True)
+            send = interaction.followup.send if interaction.response.is_done() else interaction.response.send_message
+            await send("Custom commands are unavailable here.", ephemeral=True)
         return False
 
     async def cc_names(self, interaction, query):
         return await self.catalog.matching_names(
             interaction.guild_id, query,
+            **self.runtime.access_facts(interaction.guild, interaction.user, interaction.channel),
+        )
+
+    async def cc_entries(self, interaction, query, *, catalog):
+        return await self.catalog.browse(
+            interaction.guild_id, query, search_text=catalog,
             **self.runtime.access_facts(interaction.guild, interaction.user, interaction.channel),
         )
 
@@ -477,10 +484,11 @@ class CustomCommands(commands.Cog):
                     await self.run_cc(interaction, interaction, command, arguments)
                     await self.remove_cc_message(interaction)
                     return
-            names = await self.cc_names(interaction, query)
-            if names:
+            catalog = not query
+            entries = await self.cc_entries(interaction, query, catalog=catalog)
+            if entries:
                 await interaction.edit_original_response(
-                    view=CommandResults(self, interaction, query, names, arguments),
+                    view=CommandResults(self, interaction, query, entries, arguments, catalog=catalog),
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
             else:

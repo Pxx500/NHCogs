@@ -58,6 +58,43 @@ catalog, migration_state = load_catalog_modules()
 
 
 class CustomCommandCatalogTests(unittest.IsolatedAsyncioTestCase):
+    async def test_catalog_search_orders_names_before_visible_response_matches(self):
+        with TemporaryDirectory() as directory:
+            store = catalog.CustomCommandCatalog(Path(directory) / "commands.sqlite")
+            await store.initialize()
+            for name, access in (
+                ("boiler", None), ("railcraft", None), ("hidden", catalog.AccessRules(hide_preview=True)),
+                ("private", catalog.AccessRules(user_ids=(3,))), ("list", None),
+            ):
+                await store.create(
+                    guild_id=1, name=name, author_id=2, author_name="Mod", access=access,
+                    responses=(catalog.ResponseDraft("first"), catalog.ResponseDraft("intro " * 20 + "Railcraft boiler")),
+                )
+            facts = {"user_id": 2, "role_ids": set(), "channel_id": 4, "private": False}
+            hits = await store.browse(1, "RAILCRAFT", search_text=True, **facts)
+            self.assertEqual([name for name, _ in hits], ["railcraft", "boiler"])
+            self.assertIn("Railcraft boiler", hits[1][1])
+            self.assertEqual(await store.browse(1, "railcraft", search_text=False, **facts), [("railcraft", "first")])
+            self.assertEqual(dict(await store.browse(1, "", search_text=True, **facts)),
+                             {"boiler": "first", "hidden": "[redacted]", "railcraft": "first"})
+
+    async def test_search_normalizes_names_and_shows_matching_response_text(self):
+        with TemporaryDirectory() as directory:
+            store = catalog.CustomCommandCatalog(Path(directory) / "commands.sqlite")
+            await store.initialize()
+            await store.create(
+                guild_id=1, name="straße", author_id=2, author_name="Mod",
+                responses=(catalog.ResponseDraft("https://wiki.gtnh.eu/wiki/Stargate"),
+                           catalog.ResponseDraft("ß" * 75 + " Große\n Straße")),
+            )
+            facts = {"user_id": 2, "role_ids": set(), "channel_id": 4, "private": False}
+            for term, excerpt in (("Straße", "Link · wiki.gtnh.eu"), ("stargate", "Stargate"),
+                                  ("GROSSE  STRASSE", "Große Straße")):
+                with self.subTest(query=term):
+                    hits = await store.browse(1, term, search_text=True, **facts)
+                    self.assertEqual([name for name, _ in hits], ["strasse"])
+                    self.assertIn(excerpt, hits[0][1])
+
     async def test_name_search_checks_access_before_sorting_matches(self):
         with TemporaryDirectory() as directory:
             store = catalog.CustomCommandCatalog(Path(directory) / "commands.sqlite")

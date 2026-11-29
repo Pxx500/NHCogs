@@ -8,8 +8,10 @@ from collections.abc import Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
+from itertools import chain, groupby
 from pathlib import Path
 from types import MappingProxyType
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from .arguments import ArgumentSignatureError, argument_signature
@@ -24,6 +26,36 @@ COOLDOWN_SCOPES = frozenset(("member", "channel", "guild"))
 DELETED_USER_ID = 0xDE1
 DELETED_USER_NAME = "Deleted User"
 COMMAND_NAME_PATTERN = re.compile(r"^[^\s]+$")
+
+
+def response_match_start(text: str, folded_query: str) -> int:
+    folded = text.casefold()
+    offset = folded.find(folded_query)
+    if offset < 0 or len(folded) == len(text):
+        return offset
+    # Expansions such as ß -> ss shift the excerpt in the original response
+    for index, char in enumerate(text):
+        offset -= len(char.casefold())
+        if offset < 0:
+            return index
+    return -1
+
+
+def command_preview(content: str | None, match_start: int | None = None) -> str:
+    if content is None:
+        return "[redacted]"
+    text = " ".join(content.split())
+    if match_start is None and " " not in text and text.lstrip("<").lower().startswith(("http://", "https://")):
+        try:
+            url = urlsplit(text.removeprefix("<").removesuffix(">"))
+            if url.hostname:
+                kind = "GIF" if url.path.lower().endswith(".gif") else "Link"
+                return f"{kind} · {url.hostname}"[:60]
+        except ValueError:
+            pass
+    start = max(0, (match_start or 0) - 15)
+    end = start + 56
+    return ("…" if start else "") + text[start:end] + ("…" if end < len(text) else "")
 
 
 class CatalogError(Exception):
@@ -640,6 +672,47 @@ class CustomCommandCatalog:
                         user_id=user_id, role_ids=role_ids, channel_id=channel_id, private=private,
                     )
                 ]
+
+        return await asyncio.to_thread(read)
+
+    async def browse(self, guild_id: int, query: str, *, search_text: bool, **access) -> list[tuple[str, str]]:
+        """Return accessible names and excerpts, with name hits first."""
+        folded_query = " ".join(query.split()).casefold()
+
+        def read():
+            results = []
+            with closing(self._connect()) as connection:
+                rows = connection.execute(
+                    """SELECT c.name, a.user_ids, a.role_ids, a.channel_ids, a.private_only, a.hide_preview,
+                              CASE WHEN a.hide_preview = 1 THEN NULL ELSE r.content END AS content
+                       FROM custom_commands c JOIN custom_command_responses r
+                         ON r.guild_id = c.guild_id AND r.command_name = c.name
+                       LEFT JOIN custom_command_access a ON a.guild_id = c.guild_id AND a.command_name = c.name
+                       WHERE c.guild_id = ? AND c.name != 'list' ORDER BY c.name, r.display_order""",
+                    (guild_id,),
+                )
+                for name, responses in groupby(rows, key=lambda row: row["name"]):
+                    first = next(responses)
+                    if not AccessRules.from_row(first).allows(**access):
+                        continue
+                    name_offset = name.find(folded_query)
+                    if name_offset >= 0:
+                        rank = int(name_offset != 0)
+                        preview = command_preview(first["content"])
+                    elif search_text and first["content"] is not None:
+                        for row in chain((first,), responses):
+                            text = " ".join(row["content"].split())
+                            offset = response_match_start(text, folded_query)
+                            if offset >= 0:
+                                preview = command_preview(text, offset)
+                                break
+                        else:
+                            continue
+                        rank = 2
+                    else:
+                        continue
+                    results.append((rank, name, preview))
+            return [(name, preview) for _, name, preview in sorted(results)]
 
         return await asyncio.to_thread(read)
 
