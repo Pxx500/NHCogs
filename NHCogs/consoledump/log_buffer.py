@@ -176,12 +176,14 @@ def _render_dump_header(
     minimum_level: int | None,
     now: datetime,
     matching_count: int,
-    included: list[CapturedLogEntry],
+    included_count: int,
+    oldest_entry: CapturedLogEntry | None,
+    newest_entry: CapturedLogEntry | None,
     omitted_count: int,
 ) -> str:
     level_name = "all" if minimum_level is None else logging.getLevelName(minimum_level).lower()
-    oldest = included[0].created_at.isoformat() if included else "none"
-    newest = included[-1].created_at.isoformat() if included else "none"
+    oldest = oldest_entry.created_at.isoformat() if oldest_entry is not None else "none"
+    newest = newest_entry.created_at.isoformat() if newest_entry is not None else "none"
     return (
         "Read-only Python logging dump\n"
         f"scope: {scope}\n"
@@ -190,7 +192,7 @@ def _render_dump_header(
         f"generated at: {now.isoformat()}\n"
         f"capture started at: {snapshot.started_at.isoformat()}\n"
         f"matching records: {matching_count}\n"
-        f"included records: {len(included)}\n"
+        f"included records: {included_count}\n"
         f"records evicted before request: {snapshot.evicted_count}\n"
         f"older matching records omitted: {omitted_count}\n"
         f"oldest included: {oldest}\n"
@@ -224,35 +226,40 @@ def build_log_dump(
     ]
 
     first_included = 0
-    included = matches
-    body_size = sum(entry.byte_size for entry in included)
-    if included:
-        body_size += 2 * (len(included) - 1)
+    total_matches = len(matches)
+    body_size = sum(entry.byte_size for entry in matches)
+    if matches:
+        body_size += 2 * (total_matches - 1)
     empty_body = "No matching log records are available."
 
     while True:
+        remaining = total_matches - first_included
         omitted_count = first_included
+        oldest_entry = matches[first_included] if remaining else None
+        newest_entry = matches[-1] if remaining else None
         header = _render_dump_header(
             snapshot,
             scope=scope,
             hours=hours,
             minimum_level=minimum_level,
             now=now,
-            matching_count=len(matches),
-            included=included,
+            matching_count=total_matches,
+            included_count=remaining,
+            oldest_entry=oldest_entry,
+            newest_entry=newest_entry,
             omitted_count=omitted_count,
         )
-        rendered_body_size = body_size if included else len(empty_body.encode("utf-8"))
+        rendered_body_size = body_size if remaining else len(empty_body.encode("utf-8"))
         rendered_size = len(header.encode("utf-8")) + rendered_body_size + 1
-        if rendered_size <= upload_limit or not included:
+        if rendered_size <= upload_limit or not remaining:
             break
-        removed = included[0]
+        removed = matches[first_included]
         first_included += 1
-        included = matches[first_included:]
         body_size -= removed.byte_size
-        if included:
+        if first_included < total_matches:
             body_size -= 2
 
+    included = matches[first_included:]
     body = "\n\n".join(entry.text for entry in included) if included else empty_body
     content = (header + body + "\n").encode("utf-8")
     return LogDump(

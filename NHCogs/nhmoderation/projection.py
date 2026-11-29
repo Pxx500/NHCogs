@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from bisect import bisect_right
+from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import replace
 from datetime import datetime, timedelta
 
@@ -57,18 +60,14 @@ def _matches_action_evidence(
 def _same_transition(
     left: StoredObservation,
     right: StoredObservation,
-    ordered: list[StoredObservation],
+    opposite_keys: Sequence[tuple[datetime, int]],
 ) -> bool:
     transition = _transition_kind(left)
     if transition is None or transition != _transition_kind(right):
         return False
     lower, upper = sorted((_order_key(left), _order_key(right)))
-    return not any(
-        item.target_user_id == left.target_user_id
-        and _transition_kind(item) not in {None, transition}
-        and lower < _order_key(item) < upper
-        for item in ordered
-    )
+    pos = bisect_right(opposite_keys, lower)
+    return not (pos < len(opposite_keys) and opposite_keys[pos] < upper)
 
 
 def _best_attribution(
@@ -197,18 +196,48 @@ def _apply_lifecycle(actions: list[ProjectedAction]) -> list[ProjectedAction]:
     return projected
 
 
+def _index_by_target(
+    ordered: list[StoredObservation],
+) -> tuple[
+    dict[int, list[StoredObservation]],
+    dict[int, list[tuple[datetime, int]]],
+    dict[int, list[tuple[datetime, int]]],
+]:
+    by_target: defaultdict[int, list[StoredObservation]] = defaultdict(list)
+    ban_keys: defaultdict[int, list[tuple[datetime, int]]] = defaultdict(list)
+    unban_keys: defaultdict[int, list[tuple[datetime, int]]] = defaultdict(list)
+    for item in ordered:
+        target_id = item.target_user_id
+        if target_id is None:
+            continue
+        by_target[target_id].append(item)
+        kind = _transition_kind(item)
+        if kind == "ban":
+            ban_keys[target_id].append(_order_key(item))
+        elif kind == "unban":
+            unban_keys[target_id].append(_order_key(item))
+    return by_target, ban_keys, unban_keys
+
+
 def project_actions(observations: list[StoredObservation]) -> list[ProjectedAction]:
     ordered = sorted(
         observations,
         key=_order_key,
     )
+    by_target, ban_keys_by_target, unban_keys_by_target = _index_by_target(ordered)
+
     used: set[int] = set()
     actions: list[ProjectedAction] = []
 
     for softban in (item for item in ordered if item.action_hint == "softban"):
+        target_items = (
+            by_target[softban.target_user_id]
+            if softban.target_user_id is not None
+            else ()
+        )
         evidence = [
             item
-            for item in ordered
+            for item in target_items
             if item.observation_id not in used
             and item.action_hint in {"ban", "unban"}
             and _matches(softban, item)
@@ -228,9 +257,20 @@ def project_actions(observations: list[StoredObservation]) -> list[ProjectedActi
         if anchor.action_hint not in {"ban", "hackban", "tempban", "unban"}:
             continue
         compatible = {"ban", "hackban", "tempban"} if anchor.action_hint != "unban" else {"unban"}
+        target_id = anchor.target_user_id
+        target_items = by_target[target_id] if target_id is not None else ()
+        opposite_keys = (
+            ()
+            if target_id is None
+            else (
+                unban_keys_by_target[target_id]
+                if anchor.action_hint != "unban"
+                else ban_keys_by_target[target_id]
+            )
+        )
         candidates = [
             item
-            for item in ordered
+            for item in target_items
             if item.observation_id not in used
             and item.observation_id != anchor.observation_id
             and item.action_hint in compatible
@@ -240,7 +280,7 @@ def project_actions(observations: list[StoredObservation]) -> list[ProjectedActi
                 in {"discord_gateway", "discord_ban_snapshot"}
             )
             and _matches_action_evidence(anchor, item)
-            and _same_transition(anchor, item, ordered)
+            and _same_transition(anchor, item, opposite_keys)
         ]
         evidence = []
         for source_kind in ("red_modlog", "discord_audit", "discord_gateway", "discord_ban_snapshot"):

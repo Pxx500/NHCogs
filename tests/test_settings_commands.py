@@ -550,14 +550,16 @@ class GroupOverviewTests(unittest.IsolatedAsyncioTestCase):
                     rendered,
                 )
                 self.assertIn(
-                    "`??honeypot channels honeypot add <channel>` - Register an existing channel as a honeypot channel",
+                    "`??honeypot channels honeypot` - Configure channels used as honeypot detection sources",
                     rendered,
                 )
                 self.assertIn(
-                    "`??honeypot channels gif-detector remove [channel]` - Remove a channel from the GIF detector scope",
+                    "`??honeypot channels gif-detector` - Configure channels monitored for GIFs",
                     rendered,
                 )
                 self.assertNotIn("Review: Not configured", rendered)
+                self.assertNotIn("channels honeypot add", rendered)
+                self.assertNotIn("channels gif-detector remove", rendered)
 
     async def test_channels_overview_uses_names_without_repeating_channel_ids(self):
         with TemporaryDirectory() as directory:

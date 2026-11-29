@@ -67,6 +67,7 @@ from .settings import (
     CORE_ACTION_OPTIONS,
     DEFAULT_ATTACHMENT_PATTERNS,
     DEFAULT_STATS,
+    DETECTION_SETTING_KEYS,
     FALLBACK_ACTION_OPTIONS,
     REVIEW_KICK_FAIL_WARNING_MODES,
     SCAM_KEYWORDS,
@@ -1723,9 +1724,9 @@ async def on_message(
     message: discord.Message,
     *,
     admission_lock: _AdmissionLease | None = None,
-) -> None:
+) -> bool:
     if message.guild is None:
-        return
+        return False
     track_admission = not message.author.bot and message.webhook_id is None
     pipeline_started = perf_counter()
     if track_admission and admission_lock is None:
@@ -1737,7 +1738,7 @@ async def on_message(
     try:
         queue_wait_ms = (perf_counter() - pipeline_started) * 1000
         if await cog.bot.cog_disabled_in_guild(cog, message.guild):
-            return
+            return False
         try:
             await cog._observe_message(message)
         except Exception as error:
@@ -1751,17 +1752,19 @@ async def on_message(
             except Exception:
                 log.exception("Failed to record message registry observation error")
         if not track_admission:
-            return
+            return False
         batch_key = (message.guild.id, message.id)
         try:
             group = cog.config.guild(message.guild)
             if await group.get_raw("enabled", default=False) is False:
-                return
-            guild_settings = await read_guild_settings(group)
+                return False
+            guild_settings = await read_guild_settings(
+                group, keys=DETECTION_SETTING_KEYS
+            )
             if not guild_settings.enabled:
-                return
+                return False
             if await cog._is_protected_member(message.author, message.guild):
-                return
+                return False
             signals_started = perf_counter()
             signals = await cog._collect_detection_signals(
                 message, guild_settings
@@ -1771,7 +1774,7 @@ async def on_message(
                 "signals_ms": (perf_counter() - signals_started) * 1000,
             }
             if not signals:
-                return
+                return False
             admission_lock_owned = False
             await cog._process_detected_message(
                 message,
@@ -1780,12 +1783,12 @@ async def on_message(
                 timings=timings,
                 admission_lock=admission_lock,
             )
+            return True
         finally:
             cog._initial_image_scan_batches.pop(batch_key, None)
     finally:
         if admission_lock_owned:
             admission_lock.release()
-    return
 
 
 async def honeypot_toggle(cog, ctx: commands.Context, value: bool = None) -> None:

@@ -13,6 +13,8 @@ log = logging.getLogger("red.NHCogs.loop_lag")
 # scheduled call. This wrapper saves shallow task identity before each step.
 # It inspects the await chain only when a callback is slow.
 THRESHOLD_SECONDS = 0.1
+PROBE_SECONDS = 1.0
+MIN_ATTRIBUTED_SECONDS = 0.001
 WINDOW_SECONDS = 48 * 60 * 60
 SUMMARY_LIMIT = 5
 MAX_LABELS = 32
@@ -35,6 +37,11 @@ class _Measurement:
         self.generation = 0
         self.stop_task: asyncio.Task | None = None
         self.sizes_logged = False
+        self.probe: asyncio.TimerHandle | None = None
+        self.window: dict[str, tuple[int, float]] = {}
+        self.worst_delay = 0.0
+        self.worst_window: list[tuple[str, tuple[int, float]]] = []
+        self.samples = 0
         self.records: dict[str, list[float]] = {}
 
 
@@ -61,12 +68,17 @@ def summary_text() -> str:
     rows = sorted(
         _measurement.records.items(), key=lambda item: (-item[1][2], -item[1][0], item[0])
     )
+    if _measurement.samples:
+        lines.append(f"Worst timer delay: {_measurement.worst_delay * MS_PER_SECOND:.0f} ms "
+                     f"across {_measurement.samples} samples")
+        for label, (count, duration) in _measurement.worst_window:
+            lines.append(f"{_clip(label, 125)}: {duration * MS_PER_SECOND:.0f} ms across {count} calls")
+    else:
+        lines.append("No timer samples yet")
     if not rows:
-        if _measurement.active:
-            lines.append("No slow callbacks yet")
-        return "\n".join(lines)
+        lines.append("No callbacks recorded over 100 ms")
     for label, row in rows[:SUMMARY_LIMIT]:
-        lines.append(f"{label}: {row[0]:.0f}, max {row[2]:.0f} ms")
+        lines.append(f"{_clip(label, 160)}: {row[0]:.0f}, max {row[2]:.0f} ms")
     return "\n".join(lines)
 
 
@@ -75,6 +87,9 @@ async def enable(bot, config) -> float:
     deadline = wall_time() + WINDOW_SECONDS
     await config.loop_lag_until.set(deadline)
     _measurement.records.clear()
+    _measurement.samples = 0
+    _measurement.worst_delay = 0.0
+    _measurement.worst_window.clear()
     _measurement.sizes_logged = False
     _begin(config, deadline, resumed=False)
     await _log_sizes_once(bot, report_missing=True)
@@ -137,7 +152,34 @@ def _open(deadline: float) -> int:
     _measurement.active_until = deadline
     _measurement.active = True
     _install()
+    _schedule_probe(asyncio.get_running_loop())
     return _measurement.generation
+
+
+def _schedule_probe(loop: asyncio.AbstractEventLoop) -> None:
+    if _measurement.probe is not None:
+        _measurement.probe.cancel()
+    _measurement.window.clear()
+    deadline = loop.time() + PROBE_SECONDS
+    _measurement.probe = loop.call_at(deadline, _sample_delay, loop, deadline)
+
+
+def _sample_delay(loop: asyncio.AbstractEventLoop, deadline: float) -> None:
+    delay = max(0.0, loop.time() - deadline)
+    _measurement.samples += 1
+    if delay > _measurement.worst_delay or delay > THRESHOLD_SECONDS:
+        busiest = sorted(_measurement.window.items(), key=lambda item: item[1][1], reverse=True)[:SUMMARY_LIMIT]
+        if delay > _measurement.worst_delay:
+            _measurement.worst_delay = delay
+            _measurement.worst_window = busiest
+        if delay > THRESHOLD_SECONDS:
+            details = ", ".join(
+                f"{label} {total * MS_PER_SECOND:.0f} ms/{count} calls"
+                for label, (count, total) in busiest
+            )
+            log.warning("Event-loop timer late by %.0f ms. Callback totals: %s",
+                        delay * MS_PER_SECOND, details or "none recorded")
+    _schedule_probe(loop)
 
 
 def _disarm() -> None:
@@ -149,6 +191,10 @@ def _disarm() -> None:
 def _deactivate() -> None:
     _measurement.active = False
     _uninstall()
+    if _measurement.probe is not None:
+        _measurement.probe.cancel()
+        _measurement.probe = None
+    _measurement.window.clear()
 
 
 def _cancel_stop_task() -> None:
@@ -227,14 +273,33 @@ def _timed_run(self):
     )
     if not _measurement.active or original is None:
         return None if original is None else original(self)
+    probe = _measurement.probe
     task_label = _capture_task_label(self)
     started = perf_counter()
     try:
         return original(self)
     finally:
         elapsed = perf_counter() - started
+        if probe is not None and probe is _measurement.probe and self._loop is probe._loop:
+            try:
+                _collect_window_time(self, elapsed, task_label)
+            except Exception:
+                log.exception("Loop lag sampler failed to identify callback")
         if elapsed > THRESHOLD_SECONDS:
             _record(self, elapsed, task_label=task_label)
+
+
+def _collect_window_time(handle, elapsed: float, task_label: str | None) -> None:
+    window = _measurement.window
+    if elapsed < MIN_ATTRIBUTED_SECONDS:
+        label = "Callbacks under 1 ms"
+    else:
+        callback = handle._callback
+        label = task_label or _clip(_describe_callback(callback, getattr(callback, "__self__", None)))
+        if len(window) >= MAX_LABELS and label not in window:
+            label = "Other callbacks"
+    count, total = window.get(label, (0, 0.0))
+    window[label] = (count + 1, total + elapsed)
 
 
 def _record(handle, elapsed: float, *, task_label: str | None = None) -> None:
@@ -396,10 +461,10 @@ def _task_name(task) -> str:
     return name
 
 
-def _clip(label: str) -> str:
-    if len(label) <= LABEL_LIMIT:
+def _clip(label: str, limit: int = LABEL_LIMIT) -> str:
+    if len(label) <= limit:
         return label
-    return label[: LABEL_LIMIT - 3] + "..."
+    return label[: limit - 3] + "..."
 
 
 def _honeypot(bot):

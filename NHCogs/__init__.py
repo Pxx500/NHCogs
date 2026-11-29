@@ -159,6 +159,8 @@ async def setup(bot: Red) -> None:
             loaded.append(githubtickets)
         if nhmoderation := await _load_subcog(bot, ".nhmoderation", "NHModeration", support):
             loaded.append(nhmoderation)
+        if triggers := await _load_subcog(bot, ".trigger", "MessageTriggers", support):
+            loaded.append(triggers)
         if custom_commands := await _load_custom_commands(bot, support):
             loaded.append(custom_commands)
         await loop_lag.note_suite_loaded(bot)

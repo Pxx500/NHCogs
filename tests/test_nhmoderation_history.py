@@ -1,5 +1,6 @@
 import json
 import sqlite3
+import threading
 import unittest
 from contextlib import closing
 from dataclasses import replace
@@ -12,6 +13,7 @@ from tests.storage_loader import load_shared_storage
 
 load_shared_storage()
 
+from NHCogs.nhmoderation import history as history_module  # noqa: E402
 from NHCogs.nhmoderation import store as store_module  # noqa: E402
 from NHCogs.nhmoderation.history import NHModerationHistory  # noqa: E402
 from NHCogs.nhmoderation.models import (  # noqa: E402
@@ -19,7 +21,10 @@ from NHCogs.nhmoderation.models import (  # noqa: E402
     ModerationObservation,
     StoredObservation,  # noqa: E402
 )
-from NHCogs.nhmoderation.projection import PROJECTION_VERSION  # noqa: E402
+from NHCogs.nhmoderation.projection import (  # noqa: E402
+    PROJECTION_VERSION,
+    project_actions,
+)
 from NHCogs.nhmoderation.store import ModerationStore  # noqa: E402
 
 NOW = datetime(2026, 8, 28, 12, 0, tzinfo=timezone.utc)
@@ -604,3 +609,93 @@ class ModerationHistoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             [(row.moderator_user_id, row.count) for row in chart.rows], [(55, 2)]
         )
+
+    async def test_rebuild_offloads_projection_and_skips_duplicate_source_key(self):
+      with TemporaryDirectory() as directory:
+        history = NHModerationHistory(Path(directory) / "moderation.sqlite")
+        await history.initialize()
+        loop_thread = threading.get_ident()
+        projection_threads: list[int] = []
+        original_project = history_module.project_actions
+
+        def traced_project(observations):
+            projection_threads.append(threading.get_ident())
+            return original_project(observations)
+
+        item = observation(source_kind="discord_audit", source_key="audit-1")
+        with mock.patch.object(history_module, "project_actions", traced_project):
+            first = await history.observe(item)
+            second = await history.observe(item)
+
+        self.assertTrue(first)
+        self.assertFalse(second)
+        self.assertEqual(len(projection_threads), 1)
+        self.assertNotEqual(projection_threads[0], loop_thread)
+
+    def test_projection_edge_cases_preserve_ordering_evidence_and_state(self):
+        def stored(
+            observation_id: int,
+            action_hint: str,
+            target_user_id: int | None,
+            *,
+            source_kind: str = "discord_audit",
+            dt_sec: int = 0,
+            occurred: bool = True,
+            mod: int | None = 55,
+            attr: str | None = "human_direct",
+            expiry_sec: int | None = None,
+        ) -> StoredObservation:
+            when = NOW + timedelta(seconds=dt_sec)
+            return StoredObservation(
+                observation_id=observation_id,
+                guild_id=1,
+                source_kind=source_kind,
+                source_key=None if source_kind == "discord_gateway" else f"{source_kind}-{observation_id}",
+                action_hint=action_hint,
+                target_user_id=target_user_id,
+                executor_user_id=mod,
+                credited_moderator_hint=mod,
+                attribution_hint=attr,
+                occurred_at=when if occurred else None,
+                observed_at=when,
+                expiry_at=(NOW + timedelta(seconds=expiry_sec)) if expiry_sec is not None else None,
+            )
+
+        items = [
+            # ban -> unban -> ban within 5 minutes
+            stored(1, "ban", 10, source_kind="discord_gateway", dt_sec=0, mod=None, attr=None),
+            stored(2, "ban", 10, source_kind="discord_audit", dt_sec=2, mod=51),
+            stored(3, "unban", 10, source_kind="discord_gateway", dt_sec=30, mod=None, attr=None),
+            stored(4, "ban", 10, source_kind="red_modlog", dt_sec=60, mod=52),
+            # softban + tempban + missing target_user_id
+            stored(5, "ban", 20, source_kind="discord_gateway", dt_sec=0, mod=None, attr=None),
+            stored(6, "softban", 20, source_kind="red_modlog", dt_sec=2, mod=53),
+            stored(7, "unban", 20, source_kind="discord_audit", dt_sec=3, mod=53),
+            stored(8, "tempban", 30, source_kind="red_modlog", dt_sec=10, mod=54, expiry_sec=600),
+            stored(9, "ban", None, source_kind="discord_audit", dt_sec=10, mod=55),
+            stored(10, "ban", None, source_kind="red_modlog", dt_sec=10, mod=56),
+            # late audit outside window vs inside window
+            stored(11, "ban", 40, source_kind="discord_gateway", dt_sec=0, mod=None, attr=None),
+            stored(12, "ban", 40, source_kind="discord_audit", dt_sec=301, mod=57),
+            # snapshot outside window without vs with intervening unban
+            stored(13, "ban", 50, source_kind="red_modlog", dt_sec=0, mod=58),
+            stored(14, "ban", 50, source_kind="discord_ban_snapshot", dt_sec=86400, occurred=False, mod=None, attr=None),
+            stored(15, "ban", 51, source_kind="red_modlog", dt_sec=0, mod=58),
+            stored(16, "unban", 51, source_kind="discord_audit", dt_sec=600, mod=59),
+            stored(17, "ban", 51, source_kind="discord_ban_snapshot", dt_sec=86400, occurred=False, mod=None, attr=None),
+        ]
+
+        actions = project_actions(items)
+        by_ids = {action.observation_ids: action for action in actions}
+
+        self.assertEqual(by_ids[(1, 2)].current_state, "ended")
+        self.assertEqual(by_ids[(4,)].current_state, "active")
+        self.assertEqual(by_ids[(5, 6, 7)].action_kind, "softban")
+        self.assertEqual(by_ids[(8,)].action_kind, "tempban")
+        self.assertIn((9,), by_ids)
+        self.assertIn((10,), by_ids)
+        self.assertIn((11,), by_ids)
+        self.assertIn((12,), by_ids)
+        self.assertEqual(by_ids[(13, 14)].current_state, "active")
+        self.assertEqual(by_ids[(15,)].current_state, "ended")
+        self.assertEqual(by_ids[(17,)].current_state, "active")

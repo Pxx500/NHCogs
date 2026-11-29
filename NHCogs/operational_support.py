@@ -214,7 +214,7 @@ class OperationalSupport(commands.Cog):
     @commands.has_permissions(manage_messages=True)
     async def nhcogs(self, ctx: commands.Context) -> None:
         """Configure shared NHCogs settings"""
-        await send_group_overview(ctx, title="NHCogs", include_descendants=False)
+        await send_group_overview(ctx, title="NHCogs")
 
     @nhcogs.command(name="lag", usage="[on|off]")
     async def lag(self, ctx: commands.Context, state: str | None = None) -> None:
@@ -232,7 +232,7 @@ class OperationalSupport(commands.Cog):
             return
         if word == "off":
             await loop_lag.disable(self.config)
-            await ctx.send("Loop lag measurement is off")
+            await ctx.send(loop_lag.summary_text())
             return
         raise commands.UserFeedbackCheckFailure("Use on or off")
 

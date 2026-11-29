@@ -565,11 +565,73 @@ _JOINWATCH_MEMBER_MAPS = frozenset(
 _UNSET = object()
 
 
-async def read_guild_settings(group) -> GuildSettings:
+DETECTION_SETTING_KEYS = frozenset(
+    {
+        "enabled",
+        "action",
+        "fallback_action",
+        "dry_run",
+        "honeypot_channels",
+        "mute_role",
+        "joinwatch_auto_role_id",
+        "whitelisted_roles",
+        "spam_enabled",
+        "spam_action",
+        "spam_window_seconds",
+        "spam_min_channels",
+        "imagescan_detector_enabled",
+        "imagescan_detector_action",
+        "imagescan_detector_threshold",
+        "review_enabled",
+        "review_channel",
+        "whitelist_mode",
+        "scam_keywords",
+        "attachment_patterns",
+    }
+)
+GIF_DETECTOR_SETTING_KEYS = frozenset(
+    {
+        "gif_detector_enabled",
+        "gif_detector_debug_enabled",
+        "gif_detector_debug_channel",
+        "gif_detector_animation_enabled",
+        "gif_detector_channels",
+        "gif_detector_secondary_message",
+        "gif_detector_retention_seconds",
+        "gif_detector_threshold",
+        "gif_detector_window_seconds",
+        "gif_detector_mute_duration_seconds",
+    }
+)
+JOINWATCH_SETTING_KEYS = frozenset(
+    {
+        "automated_kick_fail_warning",
+        "joinwatch_enabled",
+        "joinwatch_alert_enabled",
+        "joinwatch_channel",
+        "joinwatch_min_age_hours",
+        "joinwatch_auto_role_enabled",
+        "joinwatch_auto_role_id",
+        "joinwatch_auto_role_timer_minutes",
+        "joinwatch_auto_role_action",
+        "joinwatch_auto_role_random_delay_enabled",
+        "joinwatch_auto_role_random_delay_min_minutes",
+        "joinwatch_auto_role_random_delay_max_minutes",
+        "joinwatch_captcha_enabled",
+    }
+)
+
+
+async def read_guild_settings(
+    group, *, keys: frozenset[str] | None = None
+) -> GuildSettings:
     """Settings for a hot path, without the JoinWatch member maps."""
     raw = {}
     for key, default in DEFAULTS.items():
         if key in _JOINWATCH_MEMBER_MAPS:
+            continue
+        if keys is not None and key not in keys:
+            raw[key] = default
             continue
         value = await group.get_raw(key, default=_UNSET)
         raw[key] = default if value is _UNSET else value

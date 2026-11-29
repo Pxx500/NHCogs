@@ -122,8 +122,11 @@ async def queue_if_unavailable(cog, message) -> bool:
         return False
     if await cog.bot.cog_disabled_in_guild(cog, message.guild):
         return True
-    config = await cog.config.guild(message.guild).all()
-    if config.get("enabled", False) or config.get("gif_detector_enabled", False):
+    group = cog.config.guild(message.guild)
+    if (
+        await group.get_raw("enabled", default=False)
+        or await group.get_raw("gif_detector_enabled", default=False)
+    ):
         await cog._intent_backlog.enqueue(message.guild.id, message.channel.id, message.id)
     # Return even when both detectors are disabled, so redacted content isn't
     # accidentally observed as an empty-message fingerprint.

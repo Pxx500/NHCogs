@@ -588,11 +588,10 @@ class ConfigurationStatusTests(unittest.IsolatedAsyncioTestCase):
         embed = self.ctx.send.await_args.kwargs["embed"]
         fields = {field.name: field.value for field in embed.fields}
         self.assertEqual(embed.title, "NHMisc")
-        self.assertIn("Run a category below to see its complete command list", embed.description)
+        self.assertIn("Run a category below to see its commands", embed.description)
         commands = fields["Commands"]
         self.assertIn("!nhmisc log", commands)
-        self.assertIn("!nhmisc roleanalytics", commands)
-        self.assertNotIn("disable", commands)
+        self.assertIn("`!nhmisc roleanalytics disable`", commands)
         self.assertIn("!nhmisc activity", commands)
         self.assertNotIn("retention", commands)
         self.ctx.send_help.assert_not_awaited()

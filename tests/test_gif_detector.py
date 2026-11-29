@@ -1435,7 +1435,7 @@ class GifDetectorCommandTests(unittest.IsolatedAsyncioTestCase):
                         ):
                             await command(cog, ctx, invalid)
 
-    async def test_root_group_shows_leaf_commands_without_section_rows(self):
+    async def test_overview_stops_at_channel_branch_and_shows_linear_message_reset(self):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
                 self.assertTrue(honeypot.Honeypot.gif_detector_message_set.hidden)
@@ -1516,16 +1516,15 @@ class GifDetectorCommandTests(unittest.IsolatedAsyncioTestCase):
                 configure.assert_awaited_once_with(cog, ctx)
                 embed = ctx.send.await_args.kwargs["embed"]
                 rendered = "\n".join(field.value for field in embed.fields)
-                self.assertIn("?honeypot gifdetector channel add [channel]", rendered)
-                self.assertIn("?honeypot gifdetector channel remove [channel]", rendered)
+                self.assertIn("`?honeypot gifdetector channel`", rendered)
+                self.assertNotIn("?honeypot gifdetector channel add", rendered)
+                self.assertNotIn("?honeypot gifdetector channel remove", rendered)
                 self.assertIn(
                     "`?honeypot gifdetector message [text]` - Show or set the static GIF warning",
                     rendered,
                 )
                 self.assertIn("?honeypot gifdetector message reset", rendered)
                 self.assertNotIn("message set", rendered)
-                self.assertNotIn("`?honeypot gifdetector channel` —", rendered)
-                self.assertNotIn("`?honeypot gifdetector message` —", rendered)
 
     async def test_configuration_summary_shows_current_values_and_channels(self):
         with TemporaryDirectory() as directory:

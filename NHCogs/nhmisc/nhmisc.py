@@ -117,6 +117,7 @@ _InteractionResult = TypeVar("_InteractionResult")
 DEFAULT_VCJUMPING_VISIT_COUNT = 3
 DEFAULT_VCJUMPING_WINDOW_SECONDS = 30
 ACHIEVEMENT_INTERACTION_DB_TIMEOUT_SECONDS = 15
+MEMBER_EXPORT_TIMEOUT_SECONDS = 120
 DEFAULT_ACTIVITY_DETAIL_RETENTION_DAYS = 31
 DEFAULT_ACTIVITY_HISTORY_RETENTION_DAYS = -1
 RETENTION_CONFIRMATION = "I understand"
@@ -629,6 +630,7 @@ class NHMisc(commands.Cog):
             self.config, alert_sender=self._send_forum_autopin_alert, logger=log
         )
         self._activity_store = ActivityStore(cog_data_path(self) / "activity.sqlite")
+        self._init_activity_coordination()
         self._sticky_roles = StickyRoleStore(cog_data_path(self) / "sticky_roles.sqlite")
         self._role_analytics_store = RoleAnalyticsStore(
             cog_data_path(self) / "role_analytics.sqlite"
@@ -707,6 +709,10 @@ class NHMisc(commands.Cog):
         )
         self._add_gate_proof_context_menu.guild_only = True
         self._achievement_commands_registered = False
+
+    def _init_activity_coordination(self) -> None:
+        self._activity_checked_day: dict[int, date] = {}
+        self._activity_guild_locks: dict[int, asyncio.Lock] = {}
 
     async def cog_load(self) -> None:
         await self._activity_store.initialize()
@@ -4131,6 +4137,60 @@ class NHMisc(commands.Cog):
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
+    @commands.command(name="userdump", ignore_extra=False)
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @commands.cooldown(1, 30, commands.BucketType.guild)
+    async def userdump(self, ctx: commands.Context) -> None:
+        """Export current server members, names and join dates as CSV"""
+        channel_check = {
+            "export_name": "Member export",
+            "feedback": "Member export requires a private channel where I can attach files",
+        }
+        self._require_private_export_channel(ctx, **channel_check)
+        try:
+            require(self.bot, "members")
+        except GatewayCapabilityUnavailable as error:
+            raise commands.UserFeedbackCheckFailure(
+                "Member export requires the Server Members intent"
+            ) from error
+
+        guild = ctx.guild
+        if not guild.unavailable and not guild.chunked:
+            try:
+                await asyncio.wait_for(guild.chunk(cache=True), timeout=MEMBER_EXPORT_TIMEOUT_SECONDS)
+            except asyncio.TimeoutError as error:
+                raise commands.UserFeedbackCheckFailure(
+                    "Fetching the member list timed out. Try again later"
+                ) from error
+        members = tuple(guild.members)
+        if guild.unavailable or not guild.chunked or len(members) != guild.member_count:
+            raise commands.UserFeedbackCheckFailure("Discord's member list is incomplete. Try again later")
+
+        rows = (
+            (
+                member.id, member.name, member.display_name, member.nick or "",
+                member.created_at.isoformat(),
+                member.joined_at.isoformat() if member.joined_at else "",
+            )
+            for member in members
+        )
+        try:
+            export = await asyncio.to_thread(
+                build_csv_export,
+                ("user_id", "handle", "display_name", "server_nickname", "account_created_at", "joined_at"),
+                rows, guild.filesize_limit, "userdump",
+            )
+        except ExportTooLarge:
+            await ctx.send("Member export is too large to upload")
+            return
+
+        self._require_private_export_channel(ctx, **channel_check)
+        await ctx.send(
+            file=discord.File(io.BytesIO(export.data), filename=export.filename),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
     @commands.command(name="roleusers")
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
@@ -4171,7 +4231,9 @@ class NHMisc(commands.Cog):
             for member in members
         )
         try:
-            payload = build_role_export(export_members, ctx.guild.filesize_limit)
+            payload = await asyncio.to_thread(
+                build_role_export, export_members, ctx.guild.filesize_limit
+            )
         except ExportTooLarge:
             await ctx.send("Export is too large to upload")
             return
@@ -4188,7 +4250,6 @@ class NHMisc(commands.Cog):
         *,
         title: str,
         current: tuple[str, ...] | None = None,
-        include_descendants: bool = True,
     ) -> None:
         async def send_configuration() -> None:
             if not current:
@@ -4204,7 +4265,6 @@ class NHMisc(commands.Cog):
         await send_group_overview(
             ctx,
             send_configuration if current else None,
-            include_descendants=include_descendants,
             title=title,
         )
 
@@ -4476,7 +4536,7 @@ class NHMisc(commands.Cog):
     @commands.has_permissions(manage_messages=True)
     async def nhmisc(self, ctx: commands.Context) -> None:
         """Configuration, activity, and moderation tools"""
-        await send_group_overview(ctx, title="NHMisc", include_descendants=False)
+        await send_group_overview(ctx, title="NHMisc")
 
     @nhmisc.group(name="roleanalytics", invoke_without_command=True)
     @commands.has_permissions(manage_messages=True)
@@ -6437,13 +6497,19 @@ class NHMisc(commands.Cog):
 
     @commands.command(
         name="emojichart",
-        usage="[channel_or_thread] [summary|days] [amount] [all|messages|reactions]",
+        usage=(
+            "<summary|days> [amount] [all|messages|reactions] | "
+            "<channel_or_thread> [summary|days] [amount] [all|messages|reactions]"
+        ),
     )
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
-    async def nhmisc_emojichart(self, ctx: commands.Context, *, arguments: str = "summary") -> None:
+    async def nhmisc_emojichart(self, ctx: commands.Context, *, arguments: str = "") -> None:
         """Chart server emoji usage since tracking began or over the last 1-30 days"""
         tokens = arguments.split()
+        if not tokens:
+            await ctx.send_help(ctx.command)
+            return
         target = None
         if tokens and (
             tokens[0].startswith("<#")
@@ -6479,11 +6545,12 @@ class NHMisc(commands.Cog):
         if not counts:
             await ctx.send("No recorded server emoji usage for this selection")
             return
-        period_label = "Since tracking began" if days is None else f"Last {days} days (UTC)"
+        period_label = "All time" if days is None else f"Last {days} days (UTC)"
         location = f"#{target.name}" if target is not None else ctx.guild.name
         selected = counts[:amount]
         row_icons = await self._load_emoji_chart_icons(selected)
-        file = render_ranked_donut_chart(
+        file = await asyncio.to_thread(
+            render_ranked_donut_chart,
             [(f":{row.emoji.name}:", self._emoji_chart_value(row, mode)) for row in selected],
             other_count=sum(self._emoji_chart_value(row, mode) for row in counts[amount:]),
             title=f"Server emoji usage - {period_label}",
@@ -6493,19 +6560,17 @@ class NHMisc(commands.Cog):
             filename="emojichart.png",
             row_icons=row_icons,
         )
+        ranking = "\n".join(
+            f"**{index}.** {row.emoji.mention} Messages: {row.message_uses:,} | "
+            f"Reactions: {row.reaction_uses:,} | Total: {row.total:,}"
+            for index, row in enumerate(selected, start=1)
+        )
         embed = discord.Embed(
             title=f"Emoji usage - {location}",
             description=(f"{period_label}\nMessages count each emoji once per message. "
-                         "Reactions show additions minus removals, including super reactions."),
+                         f"Reactions show additions minus removals, including super reactions.\n\n{ranking}"),
             color=discord.Color.blue(),
         )
-        for index, row in enumerate(selected, start=1):
-            embed.add_field(
-                name=f"{index}. :{row.emoji.name}:",
-                value=(f"{row.emoji.mention}\nMessages: {row.message_uses:,} | "
-                       f"Reactions: {row.reaction_uses:,} | Total: {row.total:,}"),
-                inline=False,
-            )
         await ctx.send(embed=embed, file=file, allowed_mentions=discord.AllowedMentions.none())
 
     async def _load_emoji_chart_icons(self, rows: list[EmojiCount]) -> list[bytes | None]:
@@ -6605,7 +6670,7 @@ class NHMisc(commands.Cog):
             await ctx.send(f"No retained activity data for this channel in the last {days} days")
             return
 
-        file = self._build_chatchart_file(
+        file = await self._build_chatchart_file(
             ctx.guild,
             counts,
             days,
@@ -6828,13 +6893,15 @@ class NHMisc(commands.Cog):
     async def on_achievement_member_update(
         self, before: discord.Member, after: discord.Member
     ) -> None:
-        if after.bot or not await self._achievement_store.is_bootstrapped(
-            after.guild.id
-        ):
-            return
         before_role_ids = {role.id for role in before.roles}
         after_role_ids = {role.id for role in after.roles}
         changed_role_ids = before_role_ids ^ after_role_ids
+        if (
+            after.bot
+            or not changed_role_ids
+            or not await self._achievement_store.is_bootstrapped(after.guild.id)
+        ):
+            return
         definitions = tuple(
             definition
             for definition in await self._achievement_store.list_definitions(
@@ -7036,24 +7103,28 @@ class NHMisc(commands.Cog):
         if message.type not in {discord.MessageType.default, discord.MessageType.reply}:
             return
 
-        now = datetime.now(timezone.utc)
-        today = now.date()
-        await self._close_stale_activity_days_for_guild(guild, send_reports=True)
         emoji_ids = {int(value) for value in CUSTOM_EMOJI_PATTERN.findall(message.content)}
         emojis = tuple(
             EmojiInfo(emoji.id, emoji.name, emoji.animated)
             for emoji in guild.emojis if emoji.id in emoji_ids
         ) if emoji_ids else ()
-        await self._activity_store.record_message(
-            guild.id,
-            today,
-            now.hour,
-            message.author.id,
-            self._activity_parent_channel_id(message.channel),
-            self._activity_thread_id(message.channel),
-            now,
-            emojis=emojis,
-        )
+        async with self._activity_guild_locks.setdefault(guild.id, asyncio.Lock()):
+            now = datetime.now(timezone.utc)
+            today = now.date()
+            if self._activity_checked_day.get(guild.id) != today:
+                await self._close_stale_activity_days_for_guild(guild, send_reports=True)
+                if self.bot.get_guild(guild.id) is guild:
+                    self._activity_checked_day[guild.id] = today
+            await self._activity_store.record_message(
+                guild.id,
+                today,
+                now.hour,
+                message.author.id,
+                self._activity_parent_channel_id(message.channel),
+                self._activity_thread_id(message.channel),
+                now,
+                emojis=emojis,
+            )
 
     @commands.Cog.listener()
     async def on_raw_reaction_add(self, payload: discord.RawReactionActionEvent) -> None:
@@ -7077,15 +7148,29 @@ class NHMisc(commands.Cog):
         emoji = next((emoji for emoji in guild.emojis if emoji.id == payload.emoji.id), None)
         if emoji is None:
             return
-        await self._close_stale_activity_days_for_guild(guild, send_reports=True)
-        await self._activity_store.record_emoji_reaction(
-            guild.id, self._utc_today(), payload.channel_id,
-            EmojiInfo(emoji.id, emoji.name, emoji.animated), delta,
-        )
+        async with self._activity_guild_locks.setdefault(guild.id, asyncio.Lock()):
+            today = self._utc_today()
+            if self._activity_checked_day.get(guild.id) != today:
+                await self._close_stale_activity_days_for_guild(guild, send_reports=True)
+                if self.bot.get_guild(guild.id) is guild:
+                    self._activity_checked_day[guild.id] = today
+            await self._activity_store.record_emoji_reaction(
+                guild.id, self._utc_today(), payload.channel_id,
+                EmojiInfo(emoji.id, emoji.name, emoji.animated), delta,
+            )
 
     @commands.Cog.listener("on_guild_remove")
     async def on_emoji_guild_remove(self, guild: discord.Guild) -> None:
-        await self._activity_store.delete_emoji_guild(guild.id)
+        lock = self._activity_guild_locks.get(guild.id)
+        if lock is not None:
+            async with lock:
+                self._activity_checked_day.pop(guild.id, None)
+                await self._activity_store.delete_emoji_guild(guild.id)
+                if self.bot.get_guild(guild.id) is not guild:
+                    self._activity_guild_locks.pop(guild.id, None)
+        else:
+            self._activity_checked_day.pop(guild.id, None)
+            await self._activity_store.delete_emoji_guild(guild.id)
 
     @commands.Cog.listener("on_guild_join")
     async def on_emoji_guild_join(self, guild: discord.Guild) -> None:
@@ -7576,7 +7661,8 @@ class NHMisc(commands.Cog):
         export_name: str,
         feedback: str,
     ) -> None:
-        if self._channel_is_public(ctx):
+        thread = ctx.channel if isinstance(ctx.channel, discord.Thread) else None
+        if not (thread and thread.is_private()) and self._channel_is_public(ctx):
             log.info(
                 "%s refused in public channel %s for guild %s",
                 export_name,
@@ -7592,7 +7678,7 @@ class NHMisc(commands.Cog):
             bot_permissions = ctx.channel.permissions_for(ctx.guild.me)
             missing_permissions = tuple(
                 name
-                for name in ("view_channel", "send_messages", "attach_files")
+                for name in ("view_channel", "send_messages_in_threads" if thread else "send_messages", "attach_files")
                 if not bool(getattr(bot_permissions, name, False))
             )
         if missing_permissions:
@@ -8439,7 +8525,7 @@ class NHMisc(commands.Cog):
         parent_name = getattr(getattr(channel, "parent", None), "name", None)
         return f"#{parent_name} / {name}" if parent_name else name
 
-    def _build_chatchart_file(
+    async def _build_chatchart_file(
         self,
         guild: discord.Guild,
         counts: list[ChannelUserCount],
@@ -8455,7 +8541,8 @@ class NHMisc(commands.Cog):
             name = member.display_name if member is not None else str(count.user_id)
             rows.append((name, count.message_count))
         try:
-            return render_ranked_donut_chart(
+            return await asyncio.to_thread(
+                render_ranked_donut_chart,
                 rows,
                 other_count=other_count,
                 title=f"Messages by user - last {days} days",

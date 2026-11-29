@@ -1,8 +1,33 @@
 # Custom Commands
 
 Custom Commands stores server-owned text commands in SQLite. Regular members invoke them
-with the normal bot prefix. The management group is `[p]customcom`, with `[p]cc` as an
+with `/cc`. When a member uses the old bot prefix with an accessible custom command,
+the bot replies `Use /cc`. The management group is `[p]customcom`, with `[p]cc` as an
 alias.
+
+## Slash command
+
+`/cc` has one text field, **name**. Enter a full name to post its response in the
+channel. For commands with placeholders, type the arguments after the name in the
+same field, for example `lookup copper pipe` for a command named `lookup`.
+
+Enter `list` to browse this channel's available commands, or enter part of a
+name, such as `pip`, to see matching names. Results appear privately with a
+**Use** button beside each name and page buttons for longer lists. Clicking
+**Use** closes the private list as soon as the selection is made. The bot
+checks access again and posts the selected response to the channel if it succeeds.
+Unused lists disappear after three minutes of inactivity.
+The bot posts a standalone channel message with a small attribution line,
+for example `pxx500 (324806409155903499) used /cc xu_tps`. The line shows the
+selected command name and omits any arguments supplied to that command.
+If an argument is missing or invalid, the bot shows the syntax privately.
+You can correct the input immediately without consuming the command's cooldown.
+An exact match runs immediately. Even a single partial match waits for a click.
+`list` is reserved for browsing in the slash interface. Autocomplete also
+suggests accessible names, up to 25 choices per request.
+
+After loading the cog, the bot owner can enable `cc` with `[p]slash enable cc`
+and publish enabled application commands with `[p]slash sync`.
 
 ## Inspect commands
 
@@ -22,7 +47,7 @@ commands the caller can use in the channel where they requested the list. A comm
 restricted to another channel does not appear there. Direct `show` and `raw` requests
 for inaccessible commands use the normal not-found message.
 Lists and previews disable mentions. `list` and `search` show 15 commands per page. Each
-entry uses one logical line in the form `[p]command - short preview`, with whitespace and
+entry uses one logical line in the form `/cc command - short preview`, with whitespace and
 markdown normalized for compact display. The invoker navigates with Previous and Next
 and closes the list with the red X button. Temporary list, raw, and delete controls expire
 after 30 seconds.

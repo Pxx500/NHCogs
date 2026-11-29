@@ -16,7 +16,12 @@ from NHCogs.account_snapshot import account_snapshot
 
 from . import joinwatch_publication, joinwatch_state
 from .effects import EffectStatus, ModerationOrigin
-from .settings import GuildSettings, JoinwatchAutoRoleActionOption, read_guild_settings
+from .settings import (
+    JOINWATCH_SETTING_KEYS,
+    GuildSettings,
+    JoinwatchAutoRoleActionOption,
+    read_guild_settings,
+)
 
 _ = Translator("Honeypot", __file__)
 log = logging.getLogger("red.Honeypot")
@@ -665,8 +670,9 @@ async def joinwatch_auto_role_loop(cog) -> None:
                 if not await owner.prepare_timers(guild):
                     continue
                 await owner.settle_history(guild)
-            raw_config = await cog.config.guild(guild).all()
-            guild_settings = GuildSettings.from_mapping(raw_config)
+            guild_settings = await read_guild_settings(
+                cog.config.guild(guild), keys=JOINWATCH_SETTING_KEYS
+            )
             open_cases = await joinwatch_state.open_maps(cog, guild)
             selected = joinwatch_state.select_due_joinwatch_assignments(
                 now=now,
@@ -725,8 +731,9 @@ async def _on_member_join_locked(cog, member: discord.Member) -> None:
         return
     if member.bot:
         return
-    raw_config = await cog.config.guild(member.guild).all()
-    guild_settings = GuildSettings.from_mapping(raw_config)
+    guild_settings = await read_guild_settings(
+        cog.config.guild(member.guild), keys=JOINWATCH_SETTING_KEYS
+    )
     owner = getattr(cog, "_joinwatch_verification", None)
     member_key = str(member.id)
     member_rows = await joinwatch_state.rows_for_member(cog, member.guild, member.id)
@@ -765,7 +772,7 @@ async def _on_member_join_locked(cog, member: discord.Member) -> None:
             account_age_hours=hours,
             existing=existing_incident,
         )
-        incident.setdefault("captcha_enabled", bool(raw_config.get("joinwatch_captcha_enabled")))
+        incident.setdefault("captcha_enabled", guild_settings.joinwatch_captcha_enabled)
         if owner is not None:
             incident.setdefault("source", "join")
             incident.setdefault("reasons", ["age"])

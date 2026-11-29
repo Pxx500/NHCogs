@@ -602,7 +602,8 @@ The result count must be between 1 and 20.
 ### Emoji Chart
 
 ```ini
-[p]emojichart [channel_or_thread] [summary|days] [amount] [all|messages|reactions]
+[p]emojichart <summary|days> [amount] [all|messages|reactions]
+[p]emojichart <channel_or_thread> [summary|days] [amount] [all|messages|reactions]
 ```
 
 Charts custom emoji belonging to this server. Unicode emoji, emoji from other servers,
@@ -610,8 +611,9 @@ and known bot reactions are ignored. Messages from bots and webhooks are ignored
 Animated server emoji are included. One message contributes at most one use per emoji,
 even if it repeats that emoji. Different emoji in the same message count separately.
 
-The command requires Manage Messages. With no arguments, it shows the server-wide
-`summary`, top 10 emoji, ranked by message uses plus reaction balance. `summary` covers
+The command requires Manage Messages. With no arguments, it shows command help.
+`[p]emojichart summary` shows the server-wide top 10 emoji ranked by message uses
+plus reaction balance. A channel or thread on its own shows its summary. `summary` covers
 all observations since tracking began. A numeric range accepts only 1 through 30 and
 includes today and the preceding UTC days. `amount` accepts 1 through 20.
 
@@ -699,6 +701,23 @@ Shows the caller's own simplified activity for the last 7 retained days:
 - top 1 channel.
 
 This command has no arguments and only shows the caller's own data.
+
+## Server member export
+
+Moderators use the CSV from `[p]userdump` to automate the analysis of suspected bot
+waves and the banning of confirmed bots. Account creation and server join times help
+identify groups for review, and the exported user IDs identify which accounts to ban.
+
+Run `[p]userdump` in a channel hidden from `@everyone` or a private thread to download a UTF-8 CSV of
+all current server members, including bot accounts. It requires Manage Messages,
+the Server Members intent, and permission for the bot to view the channel, send
+messages and attach files in that destination. It can run independently of role analytics.
+If Discord does not return the member list within two minutes, no partial file is sent.
+
+Each row contains `user_id`, `handle`, `display_name` (the name shown on the server),
+`server_nickname` (blank if unset), `account_created_at` and `joined_at`. Both dates
+are ISO timestamps in UTC. The latter is the current membership's join time and is
+blank if unavailable. A CSV above the server upload limit is compressed into a ZIP.
 
 ## Role Analytics
 
