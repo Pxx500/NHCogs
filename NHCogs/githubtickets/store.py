@@ -356,9 +356,11 @@ class GitHubTicketsStore:
         self._path = Path(path)
         self._connection_factory = connection_factory
         self._lock = asyncio.Lock()
+        self._categories_cache: dict[int, tuple[Category, ...]] = {}
 
     async def initialize(self) -> None:
         async with self._lock:
+            self._categories_cache.clear()
             await asyncio.to_thread(self._initialize_sync)
 
     async def add_category(
@@ -369,16 +371,26 @@ class GitHubTicketsStore:
     ) -> Category:
         normalized = _normalize_category_name(name)
         async with self._lock:
-            return await asyncio.to_thread(
+            created = await asyncio.to_thread(
                 self._add_category_sync,
                 guild_id,
                 normalized,
                 created_at,
             )
+            self._categories_cache.pop(guild_id, None)
+            return created
 
     async def list_categories(self, guild_id: int) -> tuple[Category, ...]:
+        cached = self._categories_cache.get(guild_id)
+        if cached is not None:
+            return cached
         async with self._lock:
-            return await asyncio.to_thread(self._list_categories_sync, guild_id)
+            cached = self._categories_cache.get(guild_id)
+            if cached is not None:
+                return cached
+            loaded = await asyncio.to_thread(self._list_categories_sync, guild_id)
+            self._categories_cache[guild_id] = loaded
+            return loaded
 
     async def rename_category(
         self,
@@ -389,16 +401,21 @@ class GitHubTicketsStore:
         normalized_old_name = old_name.strip().lower()
         normalized_new_name = _normalize_category_name(new_name)
         async with self._lock:
-            return await asyncio.to_thread(
+            renamed = await asyncio.to_thread(
                 self._rename_category_sync,
                 guild_id,
                 normalized_old_name,
                 normalized_new_name,
             )
+            self._categories_cache.pop(guild_id, None)
+            return renamed
 
     async def delete_category(self, category_id: int) -> bool:
         async with self._lock:
-            return await asyncio.to_thread(self._delete_category_sync, category_id)
+            deleted = await asyncio.to_thread(self._delete_category_sync, category_id)
+            if deleted:
+                self._categories_cache.clear()
+            return deleted
 
     async def save_profile(
         self,
@@ -807,7 +824,9 @@ class GitHubTicketsStore:
 
     async def delete_guild_state(self, guild_id: int) -> bool:
         async with self._lock:
-            return await asyncio.to_thread(self._delete_guild_state_sync, guild_id)
+            deleted = await asyncio.to_thread(self._delete_guild_state_sync, guild_id)
+            self._categories_cache.pop(guild_id, None)
+            return deleted
 
     async def list_authored_tickets(self, user_id: int) -> tuple[Ticket, ...]:
         async with self._lock:

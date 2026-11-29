@@ -42,6 +42,7 @@ class JoinwatchWaves:
         self.cog = cog
         self._locks: dict[int, asyncio.Lock] = {}
         self._tick_locks: dict[int, asyncio.Lock] = {}
+        self._idle_guilds: set[int] = set()
 
     def _lock(self, guild):
         return self._locks.setdefault(guild.id, asyncio.Lock())
@@ -61,6 +62,8 @@ class JoinwatchWaves:
 
     async def _save(self, guild, record):
         await asyncio.to_thread(self.cog._case_store.save_joinwatch_wave, guild.id, record)
+        if record.get("status") == "running":
+            self._idle_guilds.discard(guild.id)
 
     async def status(self, guild, wave_id):
         record = (await self._records(guild)).get(wave_id)
@@ -224,6 +227,7 @@ class JoinwatchWaves:
                         entry["status"] = "uncertain"
                         record["error"] = "Interrupted effect needs moderator reconciliation"
                 await self._save(guild, record)
+            self._idle_guilds.add(guild.id)
             return list(records.values())
 
     async def _advance(self, guild, wave_id, uid, *, activate=True, now=None):
@@ -337,6 +341,8 @@ class JoinwatchWaves:
             return True
 
     async def tick(self, guild, *, now=None):
+        if guild.id in self._idle_guilds:
+            return None
         tick_lock = self._tick_locks.setdefault(guild.id, asyncio.Lock())
         if tick_lock.locked():
             return None
@@ -345,6 +351,7 @@ class JoinwatchWaves:
             async with self._lock(guild):
                 record = next((wave for wave in (await self._records(guild)).values() if wave["status"] == "running"), None)
                 if record is None:
+                    self._idle_guilds.add(guild.id)
                     return None
                 cooling_down = bool(record.get("last_batch_at")) and (observed - utc_timestamp(record["last_batch_at"])).total_seconds() < WAVE_INTERVAL_SECONDS
                 if record["configuration"] != await self._configuration(guild):
@@ -455,6 +462,7 @@ class JoinwatchWaves:
     async def delete_guild(self, guild):
         async with self._lock(guild):
             await asyncio.to_thread(self.cog._case_store.clear_joinwatch_auxiliary, guild.id)
+            self._idle_guilds.add(guild.id)
 
     async def prune(self, guild, *, now=None):
         observed = now or datetime.now(timezone.utc)

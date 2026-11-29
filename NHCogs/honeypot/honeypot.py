@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import time
 import typing
 from collections import defaultdict, deque
 from dataclasses import dataclass
@@ -111,6 +112,7 @@ IMAGE_SCAN_EXTENSIONS = imagescan.IMAGE_SCAN_EXTENSIONS
 IMAGE_SCAN_MAX_ATTACHMENTS = imagescan.IMAGE_SCAN_MAX_ATTACHMENTS
 DETECTION_ATTACHMENT_TIMEOUT_SECONDS = detection_runtime.DETECTION_ATTACHMENT_TIMEOUT_SECONDS
 DETECTION_HEARTBEAT_INTERVAL_SECONDS = 60.0
+HOT_SETTINGS_CACHE_TTL_SECONDS = 10.0
 RESEARCH_DUMP_PROGRESS_INTERVAL_SECONDS = 30.0
 JOINWATCH_PRUNE_INTERVAL_SECONDS = 24 * 60 * 60
 
@@ -237,6 +239,49 @@ class Honeypot(Cog):
         self._detection_publication_locks = tuple(asyncio.Lock() for _ in range(64))
         self._detection_heartbeat_interval_seconds = DETECTION_HEARTBEAT_INTERVAL_SECONDS
         self._detection_operation_handlers = OperationHandlerRegistry()
+        self._settings_cache_enabled = False
+        self._settings_cache: dict[tuple[int, int, str], tuple[float, typing.Any]] = {}
+
+    def invalidate_settings_cache(self, guild_id: int | None = None) -> None:
+        if guild_id is None:
+            self._settings_cache.clear()
+            return
+        stale = [key for key in self._settings_cache if key[1] == guild_id]
+        for key in stale:
+            self._settings_cache.pop(key, None)
+
+    async def _read_cached_hot_settings(
+        self,
+        guild: typing.Any,
+        bucket: str,
+        loader: typing.Callable[[], typing.Awaitable[typing.Any]],
+    ) -> typing.Any:
+        if not self._settings_cache_enabled:
+            return await loader()
+        cache_key = (id(self.config), guild.id, bucket)
+        now = time.monotonic()
+        cached = self._settings_cache.get(cache_key)
+        if cached is not None and now < cached[0]:
+            return cached[1]
+        value = await loader()
+        self._settings_cache[cache_key] = (
+            now + HOT_SETTINGS_CACHE_TTL_SECONDS,
+            value,
+        )
+        return value
+
+    async def _hot_honeypot_channels(self, guild: typing.Any) -> typing.Sequence[int]:
+        if self._settings_cache_enabled:
+            cached = self._settings_cache.get((id(self.config), guild.id, "detection"))
+            if cached is not None and time.monotonic() < cached[0]:
+                _enabled, guild_settings = cached[1]
+                if guild_settings is not None:
+                    return guild_settings.honeypot_channels
+        return await self._read_cached_hot_settings(
+            guild,
+            "honeypot_channels",
+            lambda: self.config.guild(guild).get_raw("honeypot_channels", default=[]),
+        )
 
     async def red_delete_data_for_user(
         self, *, requester: typing.Any, user_id: int
@@ -270,6 +315,7 @@ class Honeypot(Cog):
         await self._joinwatch_groups.delete_guild(guild)
         await self._joinwatch_waves.delete_guild(guild)
         self._joinwatch_last_prune.pop(guild.id, None)
+        self.invalidate_settings_cache(guild.id)
         config = self.config.guild(guild)
         await config.set_raw("captcha_panel_channel_id", value=None)
         await config.set_raw("captcha_panel_message_id", value=None)
@@ -338,19 +384,24 @@ class Honeypot(Cog):
         await self._message_registry.forget_channel(channel.guild.id, channel.id)
         await channel_routing.clear_deleted_channel(self, channel)
         await manual_punishment.clear_deleted_channel(self, channel)
+        self.invalidate_settings_cache(channel.guild.id)
 
     @commands.Cog.listener()
     async def on_thread_delete(self, thread: typing.Any) -> None:
         await self._message_registry.forget_channel(thread.guild.id, thread.id)
         await channel_routing.clear_deleted_channel(self, thread)
         await manual_punishment.clear_deleted_channel(self, thread)
+        self.invalidate_settings_cache(thread.guild.id)
 
     @commands.Cog.listener()
     async def on_guild_role_delete(self, role: typing.Any) -> None:
         await manual_punishment.clear_deleted_role(self, role)
+        self.invalidate_settings_cache(role.guild.id)
 
     async def cog_after_invoke(self, ctx: commands.Context) -> commands.Context | None:
         """Finish command cleanup without AAA3A_utils' redundant success reaction."""
+        if getattr(ctx, "guild", None) is not None:
+            self.invalidate_settings_cache(ctx.guild.id)
         if isinstance(ctx.command, commands.Group) and (
             ctx.invoked_subcommand is not None or not ctx.command.invoke_without_command
         ):
@@ -981,12 +1032,29 @@ class Honeypot(Cog):
 
     async def cog_load(self) -> None:
         await super().cog_load()
-        await self._prune_unknown_guild_config()
-        await self._init_imagescan_store()
-        await self._message_registry.initialize()
-        await self._intent_backlog.initialize()
-        self._detection_case_files_path.mkdir(parents=True, exist_ok=True)
-        await asyncio.to_thread(self._case_store.initialize)
+        self._settings_cache.clear()
+        self._settings_cache_enabled = True
+        try:
+            await self._prune_unknown_guild_config()
+            await self._init_imagescan_store()
+            self._message_registry.open(flush_interval=1.0)
+            await self._message_registry.initialize()
+            self._intent_backlog.open()
+            await self._intent_backlog.initialize()
+            self._detection_case_files_path.mkdir(parents=True, exist_ok=True)
+            open_case_store = getattr(self._case_store, "open", None)
+            if callable(open_case_store):
+                open_case_store()
+            await asyncio.to_thread(self._case_store.initialize)
+        except BaseException:
+            self._settings_cache_enabled = False
+            self._settings_cache.clear()
+            await self._message_registry.close()
+            self._intent_backlog.close()
+            close_case_store = getattr(self._case_store, "close", None)
+            if callable(close_case_store):
+                close_case_store()
+            raise
         await joinwatch_state.cutover_live_state(self)
         await self._run_detection_reconciliation()
         await captcha_commands.restore_panels(self)
@@ -1068,6 +1136,14 @@ class Honeypot(Cog):
             run.cancel()
         await asyncio.gather(*(run.task for run in dump_runs), return_exceptions=True)
 
+    async def _cancel_task_group(self, tasks_set: set[asyncio.Task]) -> None:
+        pending = tuple(tasks_set)
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        tasks_set.clear()
+
     async def cog_unload(self) -> None:
         await self._cancel_owned_task(self._intent_backlog_task)
         self._intent_backlog_task = None
@@ -1098,36 +1174,23 @@ class Honeypot(Cog):
             await self._cancel_owned_task(self._daily_stats_task)
         finally:
             self._daily_stats_task = None
-        pending_gif_tasks = tuple(self._gif_detector_tasks)
-        for task in pending_gif_tasks:
-            task.cancel()
-        if pending_gif_tasks:
-            await asyncio.gather(*pending_gif_tasks, return_exceptions=True)
-        self._gif_detector_tasks.clear()
+        await self._cancel_task_group(self._gif_detector_tasks)
         self._gif_detector_animated_guilds.clear()
         self._gif_detector_hits.clear()
         self._gif_detector_active_mutes.clear()
         self._gif_detector_mutes_in_flight.clear()
         self._gif_detector_remote_media_in_flight.clear()
-        pending_sweeps = tuple(self._post_ban_sweep_tasks)
-        for task in pending_sweeps:
-            task.cancel()
-        if pending_sweeps:
-            await asyncio.gather(*pending_sweeps, return_exceptions=True)
-        self._post_ban_sweep_tasks.clear()
-        pending_case_reviews = tuple(self._case_review_tasks)
-        for task in pending_case_reviews:
-            task.cancel()
-        if pending_case_reviews:
-            await asyncio.gather(*pending_case_reviews, return_exceptions=True)
-        self._case_review_tasks.clear()
-        pending_scans = tuple(self._initial_image_scan_tasks)
-        for task in pending_scans:
-            task.cancel()
-        if pending_scans:
-            await asyncio.gather(*pending_scans, return_exceptions=True)
-        self._initial_image_scan_tasks.clear()
+        await self._cancel_task_group(self._post_ban_sweep_tasks)
+        await self._cancel_task_group(self._case_review_tasks)
+        await self._cancel_task_group(self._initial_image_scan_tasks)
         self._initial_image_scan_batches.clear()
+        self._settings_cache_enabled = False
+        self._settings_cache.clear()
+        await self._message_registry.close()
+        self._intent_backlog.close()
+        close_case_store = getattr(self._case_store, "close", None)
+        if callable(close_case_store):
+            close_case_store()
         await super().cog_unload()
 
     @tasks.loop(minutes=1)
@@ -1136,6 +1199,9 @@ class Honeypot(Cog):
 
     @tasks.loop(minutes=1)
     async def detection_case_loop(self) -> None:
+        should_run = getattr(self._case_store, "should_run_reconciliation", None)
+        if callable(should_run) and not should_run():
+            return None
         return await detection.detection_case_loop(self)
 
     @detection_case_loop.before_loop
@@ -1144,6 +1210,9 @@ class Honeypot(Cog):
 
     @tasks.loop(seconds=DETECTION_FAST_RETRY_SECONDS)
     async def detection_reconciliation_loop(self) -> None:
+        should_run = getattr(self._case_store, "should_run_reconciliation", None)
+        if callable(should_run) and not should_run():
+            return
         await self._run_detection_reconciliation()
 
     @detection_reconciliation_loop.before_loop
@@ -1474,7 +1543,7 @@ class Honeypot(Cog):
             return
         trigger = self.bot.get_cog("MessageTriggers")
         if trigger is not None and trigger.has_rules(message.guild.id):
-            traps = await self.config.guild(message.guild).get_raw("honeypot_channels", default=[])
+            traps = await self._hot_honeypot_channels(message.guild)
             if message.channel.id not in traps:
                 await trigger.respond(message)
 

@@ -142,6 +142,7 @@ async def send_developer_profile(
     guild_id: int,
     user_id: int,
 ) -> None:
+    await interaction.response.defer(ephemeral=True, thinking=True)
     profile = await store.get_profile(guild_id, user_id)
     category_names: tuple[str, ...] = ()
     if profile is not None:
@@ -160,16 +161,17 @@ async def send_developer_profile(
         github_username=profile.github_username if profile is not None else None,
         categories=category_names,
     )
-    kwargs = {
-        "ephemeral": True,
-        "allowed_mentions": discord.AllowedMentions.none(),
-    }
+    allowed = discord.AllowedMentions.none()
     if len(content) <= presentation.DISCORD_MESSAGE_LIMIT:
-        await interaction.response.send_message(content, **kwargs)
+        await interaction.edit_original_response(
+            content=content,
+            allowed_mentions=allowed,
+        )
         return
-    await interaction.response.send_message(
+    await interaction.edit_original_response(
+        content=None,
         embed=discord.Embed(description=content),
-        **kwargs,
+        allowed_mentions=allowed,
     )
 
 
@@ -701,6 +703,7 @@ class ClearProfileConfirmation(_DashboardView):
         return await _check_participant(interaction, self._actor_factory)
 
     async def _clear(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer()
         actor = self._actor_factory(interaction)
         await self._store.save_profile(
             guild_id=self._guild_id,
@@ -710,7 +713,6 @@ class ClearProfileConfirmation(_DashboardView):
             automatic_pings=False,
             updated_at=self._clock(),
         )
-        await interaction.response.defer()
         await interaction.delete_original_response()
 
 
@@ -961,15 +963,16 @@ class GitHubTicketsDashboard(_DashboardView):
         )
 
     async def _browse_categories(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer()
         categories = await self._store.list_categories(self._guild_id)
         if not categories:
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 presentation.NO_CATEGORIES_CONFIGURED,
                 ephemeral=True,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
-        await interaction.response.edit_message(
+        await interaction.edit_original_response(
             content=presentation.BROWSE_CATEGORIES,
             view=CategoryBrowser(
                 self._store,

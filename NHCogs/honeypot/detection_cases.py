@@ -3,8 +3,8 @@
 import json
 import logging
 import sqlite3
-from collections.abc import Callable, Iterable, Mapping
-from contextlib import closing
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from enum import Enum
@@ -12,7 +12,7 @@ from pathlib import Path
 from types import MappingProxyType
 from uuid import uuid4
 
-from NHCogs.storage import apply_migrations, connect
+from NHCogs.storage import SQLiteConnectionManager, apply_migrations, connect
 
 log = logging.getLogger(__name__)
 
@@ -604,13 +604,79 @@ class DetectionCaseStore:
         connection_factory: Callable[..., sqlite3.Connection] = sqlite3.connect,
     ):
         self.database_path = str(database_path)
-        self.connection_factory = connection_factory
+        self._db = SQLiteConnectionManager(
+            database_path,
+            connection_factory=connection_factory,
+        )
+        self._reconciliation_version = 0
+        self._idle_checked_version: int | None = None
+
+    @property
+    def connection_factory(self) -> Callable[..., sqlite3.Connection]:
+        return self._db.connection_factory
+
+    @connection_factory.setter
+    def connection_factory(
+        self, factory: Callable[..., sqlite3.Connection]
+    ) -> None:
+        self._db.connection_factory = factory
+
+    def open(self) -> None:
+        self._db.open()
+
+    def close(self) -> None:
+        self._db.close()
+
+    def should_run_reconciliation(self) -> bool:
+        return self._idle_checked_version != self._reconciliation_version
+
+    def refresh_reconciliation_idle(self) -> bool:
+        with self._connection() as connection:
+            version = self._reconciliation_version
+            busy = connection.execute(
+                """SELECT
+                    EXISTS(SELECT 1 FROM detection_orphan_publications)
+                    OR EXISTS(SELECT 1 FROM detection_case_deletion_jobs)
+                    OR EXISTS(
+                        SELECT 1 FROM detection_operations
+                        WHERE status IN ('pending', 'running', 'failed')
+                    )
+                    OR EXISTS(
+                        SELECT 1 FROM detection_cases
+                        WHERE status IN ('pending', 'resolving')
+                    )"""
+            ).fetchone()[0]
+            if not busy and self._reconciliation_version == version:
+                self._idle_checked_version = version
+                return True
+            self._idle_checked_version = None
+            return False
 
     def _connect(self) -> sqlite3.Connection:
         return connect(
             self.database_path,
             connection_factory=self.connection_factory,
         )
+
+    @contextmanager
+    def _connection(self) -> Iterator[sqlite3.Connection]:
+        if "_connect" in self.__dict__:
+            with closing(self._connect()) as connection:
+                yield connection
+            return
+        with self._db.connection() as connection:
+            yield connection
+
+    @contextmanager
+    def _transaction(self) -> Iterator[sqlite3.Connection]:
+        self._reconciliation_version += 1
+        self._idle_checked_version = None
+        if "_connect" in self.__dict__:
+            with closing(self._connect()) as connection, connection:
+                yield connection
+            return
+        with self._db.transaction() as connection:
+            yield connection
 
     def initialize(self) -> None:
         def migrate_schema_0(connection: sqlite3.Connection) -> None:
@@ -1051,7 +1117,7 @@ class DetectionCaseStore:
                    )"""
             )
 
-        with closing(self._connect()) as connection:
+        with self._connection() as connection:
             apply_migrations(
                 connection,
                 (migrate_schema_0, migrate_schema_1, migrate_schema_2,
@@ -1062,7 +1128,7 @@ class DetectionCaseStore:
 
     def save_verification_history(self, incident: Mapping, events: Iterable[Mapping]) -> None:
         """Atomically retain an incident projection and idempotent factual events."""
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             connection.execute(
                 """INSERT INTO verification_incidents(incident_id, guild_id, user_id, record)
                    VALUES (?, ?, ?, ?) ON CONFLICT(incident_id)
@@ -1081,7 +1147,7 @@ class DetectionCaseStore:
             )
 
     def export_verification_history(self, guild_id: int) -> dict:
-        with closing(self._connect()) as connection:
+        with self._connection() as connection:
             connection.execute("BEGIN")
             incidents = [{**json.loads(row["record"]), "incident_id": row["incident_id"],
                           "guild_id": str(row["guild_id"]), "user_id": str(row["user_id"])}
@@ -1104,7 +1170,7 @@ class DetectionCaseStore:
 
     def redact_verification_user_context(self, user_id: int) -> None:
         """Remove optional profile/activity snapshots, retaining verification facts."""
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             connection.execute(
                 """UPDATE verification_incidents
                    SET record = json_set(record, '$.profile', NULL, '$.activity', NULL)
@@ -1115,7 +1181,7 @@ class DetectionCaseStore:
     def delete_verification_history(self, *, user_id: int | None = None, guild_id: int | None = None) -> None:
         if (user_id is None) == (guild_id is None):
             raise ValueError("specify exactly one privacy scope")
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             if guild_id is not None:
                 connection.execute("DELETE FROM verification_incidents WHERE guild_id = ?", (guild_id,))
             else:
@@ -1135,7 +1201,7 @@ class DetectionCaseStore:
 
     def export_detection_history(self, guild_id: int) -> list[dict]:
         """Export retained case context without message content or media."""
-        with closing(self._connect()) as connection:
+        with self._connection() as connection:
             connection.execute("BEGIN")
             records = []
             for row in connection.execute(
@@ -1271,7 +1337,7 @@ class DetectionCaseStore:
         """Record a member's earliest live join. See Honeypot stored data."""
         stamp = _canonical_join_time(joined_at)
         member_id = int(user_id)
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             existing = connection.execute(
                 "SELECT 1 FROM joinwatch_observations WHERE guild_id = ? AND user_id = ?",
                 (guild_id, member_id),
@@ -1302,7 +1368,7 @@ class DetectionCaseStore:
     ) -> tuple[tuple[int, str], ...]:
         """Return joins at or after `since`, ordered by time. See Honeypot stored data."""
         stamp = _canonical_join_time(since)
-        with closing(self._connect()) as connection:
+        with self._connection() as connection:
             rows = connection.execute(
                 """SELECT user_id, first_joined_at FROM joinwatch_observations
                    WHERE guild_id = ? AND first_joined_at >= ?
@@ -1313,7 +1379,7 @@ class DetectionCaseStore:
 
     def count_observations(self, guild_id: int) -> int:
         """Count retained joins without loading the history payloads."""
-        with closing(self._connect()) as connection:
+        with self._connection() as connection:
             return connection.execute(
                 "SELECT COUNT(*) FROM joinwatch_observations WHERE guild_id = ?",
                 (guild_id,),
@@ -1321,7 +1387,7 @@ class DetectionCaseStore:
 
     def all_observations(self, guild_id: int) -> dict:
         """Assemble the history document from rows. See Honeypot stored data."""
-        with closing(self._connect()) as connection:
+        with self._connection() as connection:
             meta = connection.execute(
                 "SELECT revision, import_revision FROM joinwatch_history_meta WHERE guild_id = ?",
                 (guild_id,),
@@ -1350,7 +1416,7 @@ class DetectionCaseStore:
         """Merge a normalized import. See Honeypot stored data."""
         incoming_sources = list(normalized["sources"])
         incoming_observations = dict(normalized["observations"])
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             meta = self._ensure_history_meta(connection, guild_id)
             changed = False
             sources = self._history_sources(connection, guild_id)
@@ -1439,7 +1505,7 @@ class DetectionCaseStore:
     def prune_live_observations(self, guild_id: int, cutoff: datetime) -> int:
         """Delete non-imported joins older than `cutoff`. See Honeypot stored data."""
         stamp = _canonical_join_time(cutoff)
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             deleted = connection.execute(
                 """DELETE FROM joinwatch_observations
                    WHERE guild_id = ? AND imported = 0 AND first_joined_at < ?""",
@@ -1456,7 +1522,7 @@ class DetectionCaseStore:
     def delete_observation(self, guild_id: int, user_id: int) -> None:
         """Delete one account's first join. See Honeypot stored data."""
         member_id = int(user_id)
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             deleted = connection.execute(
                 "DELETE FROM joinwatch_observations WHERE guild_id = ? AND user_id = ?",
                 (guild_id, member_id),
@@ -1506,7 +1572,7 @@ class DetectionCaseStore:
 
     def get_joinwatch_observation(self, guild_id: int, user_id: int) -> dict | None:
         """Read one retained join. See Honeypot stored data."""
-        with closing(self._connect()) as connection:
+        with self._connection() as connection:
             row = connection.execute(
                 """SELECT first_joined_at, imported FROM joinwatch_observations
                    WHERE guild_id = ? AND user_id = ?""",
@@ -1517,7 +1583,7 @@ class DetectionCaseStore:
         return {"first_joined_at": row["first_joined_at"], "imported": bool(row["imported"])}
 
     def get_joinwatch_waves(self, guild_id: int) -> dict[str, dict]:
-        with closing(self._connect()) as connection:
+        with self._connection() as connection:
             rows = connection.execute(
                 "SELECT wave_id, record FROM joinwatch_waves WHERE guild_id = ?",
                 (guild_id,),
@@ -1529,7 +1595,7 @@ class DetectionCaseStore:
         if not isinstance(wave_id, str) or not wave_id:
             raise ValueError("wave identity must be a non-empty string")
         serialized = json.dumps(_json_value(record), separators=(",", ":"))
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             connection.execute(
                 """INSERT INTO joinwatch_waves (guild_id, wave_id, record)
                    VALUES (?, ?, ?)
@@ -1564,7 +1630,7 @@ class DetectionCaseStore:
             )
 
     def delete_joinwatch_wave(self, guild_id: int, wave_id: str) -> None:
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             connection.execute(
                 "DELETE FROM joinwatch_waves WHERE guild_id = ? AND wave_id = ?",
                 (guild_id, wave_id),
@@ -1572,7 +1638,7 @@ class DetectionCaseStore:
 
     def clear_joinwatch_auxiliary(self, guild_id: int) -> None:
         """Delete auxiliary history and waves, leaving punishments and stats alone."""
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             connection.execute("DELETE FROM joinwatch_observations WHERE guild_id = ?", (guild_id,))
             connection.execute("DELETE FROM joinwatch_history_sources WHERE guild_id = ?", (guild_id,))
             connection.execute("DELETE FROM joinwatch_history_meta WHERE guild_id = ?", (guild_id,))
@@ -1581,7 +1647,7 @@ class DetectionCaseStore:
 
     def cutover_source(self, guild_id: int) -> str | None:
         """Read the per-guild live-state marker. See Honeypot stored data."""
-        with closing(self._connect()) as connection:
+        with self._connection() as connection:
             row = connection.execute(
                 "SELECT source FROM joinwatch_cutover WHERE guild_id = ?",
                 (guild_id,),
@@ -1590,14 +1656,14 @@ class DetectionCaseStore:
 
     def clear_cutover(self, guild_id: int) -> None:
         """Return one guild to Config as the live-state source. See Honeypot stored data."""
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             connection.execute("DELETE FROM joinwatch_live_state WHERE guild_id = ?", (guild_id,))
             connection.execute("DELETE FROM joinwatch_cutover WHERE guild_id = ?", (guild_id,))
 
     def get(self, guild_id: int, user_id: int, kind: str) -> dict | None:
         """Read one JoinWatch live row. See Honeypot stored data."""
         _require_live_kind(kind)
-        with closing(self._connect()) as connection:
+        with self._connection() as connection:
             row = connection.execute(
                 """SELECT payload FROM joinwatch_live_state
                    WHERE guild_id = ? AND user_id = ? AND kind = ?""",
@@ -1607,7 +1673,7 @@ class DetectionCaseStore:
 
     def rows_for_member(self, guild_id: int, user_id: int) -> dict[str, dict]:
         """Read every live row for one member. See Honeypot stored data."""
-        with closing(self._connect()) as connection:
+        with self._connection() as connection:
             rows = connection.execute(
                 """SELECT kind, payload FROM joinwatch_live_state
                    WHERE guild_id = ? AND user_id = ?""",
@@ -1617,7 +1683,7 @@ class DetectionCaseStore:
 
     def is_verified(self, guild_id: int, user_id: int) -> bool:
         """Report whether this member has a verified row. See Honeypot stored data."""
-        with closing(self._connect()) as connection:
+        with self._connection() as connection:
             row = connection.execute(
                 """SELECT 1 FROM joinwatch_live_state
                    WHERE guild_id = ? AND user_id = ? AND kind = 'verified'""",
@@ -1638,7 +1704,7 @@ class DetectionCaseStore:
         """Write one live row. A compare refuses a different incident. See Honeypot stored data."""
         _require_live_kind(kind)
         incident_id, role_id, due_at, encoded = _live_columns(kind, payload)
-        with closing(self._connect()) as connection:
+        with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 if compare:
@@ -1677,7 +1743,7 @@ class DetectionCaseStore:
     ) -> bool:
         """Delete one live row. A compare refuses a different incident. See Honeypot stored data."""
         _require_live_kind(kind)
-        with closing(self._connect()) as connection:
+        with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 if compare:
@@ -1703,7 +1769,7 @@ class DetectionCaseStore:
     def list_open(self, guild_id: int) -> dict[str, dict[str, dict]]:
         """List pending rows for the timer and restore. See Honeypot stored data."""
         maps = {kind: {} for kind in _OPEN_KINDS}
-        with closing(self._connect()) as connection:
+        with self._connection() as connection:
             rows = connection.execute(
                 """SELECT user_id, kind, payload FROM joinwatch_live_state
                    WHERE guild_id = ? AND kind IN ('pending_role', 'pending_assignment')
@@ -1717,7 +1783,7 @@ class DetectionCaseStore:
     def counts(self, guild_id: int) -> dict[str, int]:
         """Count live rows by kind. See Honeypot stored data."""
         totals = dict.fromkeys(_LIVE_KINDS, 0)
-        with closing(self._connect()) as connection:
+        with self._connection() as connection:
             rows = connection.execute(
                 """SELECT kind, COUNT(*) AS total FROM joinwatch_live_state
                    WHERE guild_id = ? GROUP BY kind""",
@@ -1731,7 +1797,7 @@ class DetectionCaseStore:
     def config_maps(self, guild_id: int) -> dict[str, dict[str, dict]]:
         """Return the three Config-shaped live maps. See Honeypot stored data."""
         maps = {kind: {} for kind in _LIVE_KINDS}
-        with closing(self._connect()) as connection:
+        with self._connection() as connection:
             rows = connection.execute(
                 """SELECT user_id, kind, payload FROM joinwatch_live_state
                    WHERE guild_id = ? ORDER BY kind, user_id""",
@@ -1743,7 +1809,7 @@ class DetectionCaseStore:
 
     def live_guild_ids(self, user_id: int) -> list[int]:
         """List guilds that still have live rows for one member. See Honeypot stored data."""
-        with closing(self._connect()) as connection:
+        with self._connection() as connection:
             rows = connection.execute(
                 """SELECT DISTINCT guild_id FROM joinwatch_live_state
                    WHERE user_id = ? ORDER BY guild_id""",
@@ -1753,7 +1819,7 @@ class DetectionCaseStore:
 
     def pending_guild_ids(self) -> list[int]:
         """List guilds that still have pending live rows. See Honeypot stored data."""
-        with closing(self._connect()) as connection:
+        with self._connection() as connection:
             rows = connection.execute(
                 """SELECT DISTINCT guild_id FROM joinwatch_live_state
                    WHERE kind IN ('pending_role', 'pending_assignment')
@@ -1763,7 +1829,7 @@ class DetectionCaseStore:
 
     def delete_guild(self, guild_id: int) -> None:
         """Delete one guild's live rows, marker, and backup. See Honeypot stored data."""
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             connection.execute(
                 "DELETE FROM joinwatch_live_state WHERE guild_id = ?",
                 (guild_id,),
@@ -1790,7 +1856,7 @@ class DetectionCaseStore:
             separators=(",", ":"),
             sort_keys=True,
         )
-        with closing(self._connect()) as connection:
+        with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 connection.execute(
@@ -1833,7 +1899,7 @@ class DetectionCaseStore:
     # Update backup-only tests and stored-data docs/info.json.
     def live_backup(self, guild_id: int) -> dict | None:
         """Read the one-time Config backup for one guild. See Honeypot stored data."""
-        with closing(self._connect()) as connection:
+        with self._connection() as connection:
             row = connection.execute(
                 "SELECT payload FROM joinwatch_live_backup WHERE guild_id = ?",
                 (guild_id,),
@@ -1843,7 +1909,7 @@ class DetectionCaseStore:
     def expire_live_backups(self, now: datetime) -> int:
         """Delete Config backups older than the retention window. See Honeypot stored data."""
         cutoff = _to_timestamp(now - timedelta(days=JOINWATCH_LIVE_BACKUP_RETENTION_DAYS))
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             result = connection.execute(
                 "DELETE FROM joinwatch_live_backup WHERE written_at < ?",
                 (cutoff,),
@@ -1852,7 +1918,7 @@ class DetectionCaseStore:
 
     def redact_joinwatch_live_user_context(self, user_id: int) -> None:
         """Clear optional live and rollback snapshots without changing backup age."""
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             connection.execute(
                 """UPDATE joinwatch_live_state
                    SET payload = json_set(payload, '$.history.profile', NULL,
@@ -1879,7 +1945,7 @@ class DetectionCaseStore:
             raise ValueError(f"unknown daily statistic: {metric}")
         _to_timestamp(occurred_at)
         date_key = occurred_at.astimezone(timezone.utc).date().isoformat()
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             connection.execute(
                 f"""INSERT INTO public_daily_stats (guild_id, date_utc, {metric})
                     VALUES (?, ?, 1)
@@ -1903,7 +1969,7 @@ class DetectionCaseStore:
             raise ValueError("wave enrollment identity must not be empty")
         timestamp = _to_timestamp(occurred_at)
         date_key = occurred_at.astimezone(timezone.utc).date().isoformat()
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             inserted = connection.execute(
                 """INSERT INTO public_wave_enrollments
                    (guild_id, enrollment_id, occurred_at) VALUES (?, ?, ?)
@@ -1922,7 +1988,7 @@ class DetectionCaseStore:
         return True
 
     def observe_daily_stats_day(self, guild_id: int, date_utc: date) -> None:
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             connection.execute(
                 """INSERT INTO public_daily_stats (guild_id, date_utc)
                    VALUES (?, ?)
@@ -1931,7 +1997,7 @@ class DetectionCaseStore:
             )
 
     def get_daily_stats(self, guild_id: int, date_utc: date) -> DailyStatsSnapshot:
-        with closing(self._connect()) as connection:
+        with self._connection() as connection:
             row = connection.execute(
                 """SELECT * FROM public_daily_stats
                    WHERE guild_id = ? AND date_utc = ?""",
@@ -1968,7 +2034,7 @@ class DetectionCaseStore:
         message_id: int,
     ) -> None:
         published_timestamp = _to_timestamp(published_at)
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             connection.execute(
                 """INSERT INTO public_daily_stats
                        (guild_id, date_utc, published_at,
@@ -2006,7 +2072,7 @@ class DetectionCaseStore:
         return key
 
     def ensure_projection_endpoint(self, case_id: str) -> ProjectionEndpointRecord:
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             if connection.execute(
                 "SELECT 1 FROM detection_case_deletions WHERE case_id = ?",
                 (case_id,),
@@ -2037,7 +2103,7 @@ class DetectionCaseStore:
         verified_at: datetime,
     ) -> ProjectionEndpointRecord:
         self.ensure_projection_endpoint(case_id)
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             cursor = connection.execute(
                 """UPDATE detection_projection_endpoints
                    SET parent_channel_id = ?, summary_message_id = ?, thread_id = ?,
@@ -2076,7 +2142,7 @@ class DetectionCaseStore:
         logical_key = self._timeline_logical_key(
             case_id, kind, message_sequence, chunk_index
         )
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             if connection.execute(
                 "SELECT 1 FROM detection_case_deletions WHERE case_id = ?",
                 (case_id,),
@@ -2106,7 +2172,7 @@ class DetectionCaseStore:
         revision: int,
         render_fingerprint: str | None = None,
     ) -> TimelinePublicationRecord:
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             cursor = connection.execute(
                 """UPDATE detection_timeline_publications
                    SET state = 'published', revision = ?, channel_id = ?, message_id = ?,
@@ -2143,7 +2209,7 @@ class DetectionCaseStore:
         revision: int,
         render_fingerprint: str,
     ) -> bool:
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             cursor = connection.execute(
                 """UPDATE detection_timeline_publications
                    SET revision = MAX(revision, ?), render_fingerprint = ?
@@ -2155,7 +2221,7 @@ class DetectionCaseStore:
     def invalidate_timeline_publications(
         self, channel_id: int, message_ids: Iterable[int]
     ) -> int:
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             cursor = connection.executemany(
                 """UPDATE detection_timeline_publications
                    SET render_fingerprint = NULL
@@ -2165,7 +2231,7 @@ class DetectionCaseStore:
             return cursor.rowcount
 
     def invalidate_case_timeline_renders(self, case_id: str) -> int:
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             cursor = connection.execute(
                 """UPDATE detection_timeline_publications
                    SET render_fingerprint = NULL
@@ -2184,7 +2250,7 @@ class DetectionCaseStore:
     ) -> TimelinePublicationRecord | None:
         token = str(uuid4())
         stale_before = _to_timestamp(now - timedelta(minutes=5))
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
                 """SELECT publication.*,
@@ -2231,7 +2297,7 @@ class DetectionCaseStore:
     def release_timeline_publication_claim(
         self, logical_key: str, claim_token: str
     ) -> bool:
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             cursor = connection.execute(
                 """UPDATE detection_timeline_publications
                    SET claim_token = NULL, claimed_at = NULL
@@ -2243,7 +2309,7 @@ class DetectionCaseStore:
     def list_timeline_publications(
         self, case_id: str
     ) -> tuple[TimelinePublicationRecord, ...]:
-        with closing(self._connect()) as connection:
+        with self._connection() as connection:
             rows = connection.execute(
                 """SELECT * FROM detection_timeline_publications
                    WHERE case_id = ?
@@ -2256,7 +2322,7 @@ class DetectionCaseStore:
         """Raise when the case database cannot complete a disposable write/read cycle."""
         self.initialize()
         probe_case_id = f"healthcheck:{uuid4()}"
-        with closing(self._connect()) as connection:
+        with self._connection() as connection:
             connection.execute("BEGIN")
             try:
                 connection.execute(
@@ -2285,7 +2351,7 @@ class DetectionCaseStore:
         *,
         admitted_at: datetime | None = None,
     ) -> AppendResult | None:
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             connection.execute("BEGIN IMMEDIATE")
             while True:
                 existing = connection.execute(
@@ -2514,7 +2580,7 @@ class DetectionCaseStore:
             )
 
     def get_case(self, case_id: str) -> CaseSnapshot | None:
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             connection.execute("BEGIN")
             case_row = connection.execute(
                 "SELECT * FROM detection_cases WHERE case_id = ?", (case_id,)
@@ -2538,7 +2604,7 @@ class DetectionCaseStore:
         if min(reserved_bytes, max_attachment_bytes, max_case_bytes) < 0:
             raise ValueError("evidence byte limits must be non-negative")
         key = AttachmentKey(case_id, message_sequence, position)
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             connection.execute("BEGIN IMMEDIATE")
             attachment = connection.execute(
                 """SELECT detection_attachments.capture_status
@@ -2672,7 +2738,7 @@ class DetectionCaseStore:
         max_attachment_bytes: int,
         max_case_bytes: int,
     ) -> str | None:
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             connection.execute("BEGIN IMMEDIATE")
             reservation = connection.execute(
                 """SELECT * FROM detection_evidence_reservations
@@ -2796,7 +2862,7 @@ class DetectionCaseStore:
         *,
         error: str | None,
     ) -> bool:
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             connection.execute("BEGIN IMMEDIATE")
             released = connection.execute(
                 """UPDATE detection_evidence_reservations
@@ -2835,7 +2901,7 @@ class DetectionCaseStore:
         read. Pass stale_before to leave those rows pending. Claims at or
         before stale_before are abandoned, matching reserve_attachment_capture.
         """
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             connection.execute("BEGIN IMMEDIATE")
             if stale_before is None:
                 failed = connection.execute(
@@ -2897,7 +2963,7 @@ class DetectionCaseStore:
         position: int,
         error: str | None,
     ) -> bool:
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             result = connection.execute(
                 """UPDATE detection_attachments SET publication_error = ?
                    WHERE case_id = ? AND message_sequence = ? AND position = ?
@@ -2917,7 +2983,7 @@ class DetectionCaseStore:
         match_metadata: Mapping[str, object],
         error: str | None,
     ) -> bool:
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             result = connection.execute(
                 """UPDATE detection_attachments
                    SET sha256 = ?, perceptual_hash = ?, match_metadata = ?,
@@ -2951,7 +3017,7 @@ class DetectionCaseStore:
     ) -> bool:
         """Persist stable-key image decisions and optionally resolve the case atomically."""
 
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             connection.execute("BEGIN IMMEDIATE")
             case_row = connection.execute(
                 "SELECT status, resolution FROM detection_cases WHERE case_id = ?",
@@ -3008,7 +3074,7 @@ class DetectionCaseStore:
 
     def claim_publication(self, case_id: str, slot: str, now: datetime) -> str | None:
         token = str(uuid4())
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             connection.execute("BEGIN IMMEDIATE")
             if connection.execute(
                 "SELECT 1 FROM detection_case_deletions WHERE case_id = ?",
@@ -3040,7 +3106,7 @@ class DetectionCaseStore:
     def complete_primary_publication(
         self, case_id: str, token: str, channel_id: int, message_id: int
     ) -> bool:
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             connection.execute("BEGIN IMMEDIATE")
             claim = connection.execute(
                 """DELETE FROM detection_publication_claims
@@ -3075,7 +3141,7 @@ class DetectionCaseStore:
         )
 
     def release_publication_claim(self, case_id: str, slot: str, token: str) -> bool:
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             result = connection.execute(
                 """DELETE FROM detection_publication_claims
                    WHERE case_id = ? AND slot = ? AND claim_token = ?""",
@@ -3086,7 +3152,7 @@ class DetectionCaseStore:
     def renew_publication_claim(
         self, case_id: str, slot: str, token: str, now: datetime
     ) -> bool:
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             result = connection.execute(
                 """UPDATE detection_publication_claims SET claimed_at = ?
                    WHERE case_id = ? AND slot = ? AND claim_token = ?""",
@@ -3103,7 +3169,7 @@ class DetectionCaseStore:
         error: str | None,
         needs_attention: bool,
     ) -> bool:
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             connection.execute("BEGIN IMMEDIATE")
             result = connection.execute(
                 """UPDATE detection_messages SET delete_status = ?, error = ?
@@ -3125,7 +3191,7 @@ class DetectionCaseStore:
     ) -> bool:
         if status not in {DeleteStatus.DELETED, DeleteStatus.ALREADY_GONE}:
             raise ValueError("a message delete retry must finish successfully")
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             result = connection.execute(
                 """UPDATE detection_messages SET delete_status = ?, error = NULL
                    WHERE case_id = ? AND sequence = ?
@@ -3135,7 +3201,7 @@ class DetectionCaseStore:
             return result.rowcount == 1
 
     def mark_case_needs_attention(self, case_id: str) -> bool:
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             result = connection.execute(
                 """UPDATE detection_cases SET needs_attention = 1
                    WHERE case_id = ? AND needs_attention = 0""",
@@ -3147,7 +3213,7 @@ class DetectionCaseStore:
     def clear_review_message(
         self, case_id: str, channel_id: int, message_id: int
     ) -> bool:
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             result = connection.execute(
                 """UPDATE detection_cases
                    SET review_channel_id = NULL, review_message_id = NULL
@@ -3158,7 +3224,7 @@ class DetectionCaseStore:
 
 
     def list_open_cases(self) -> tuple[CaseSnapshot, ...]:
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             connection.execute("BEGIN")
             return tuple(
                 self._snapshot(connection, row)
@@ -3172,7 +3238,7 @@ class DetectionCaseStore:
         self, guild_id: int, now: datetime, stale_before: datetime
     ) -> Mapping[str, int]:
         """Return durable detection-case health counters for one guild."""
-        with closing(self._connect()) as connection:
+        with self._connection() as connection:
             row = connection.execute(
                 """SELECT
                        COUNT(*) FILTER (WHERE status IN ('pending', 'resolving')) AS active_cases,
@@ -3220,7 +3286,7 @@ class DetectionCaseStore:
 
     def redact_user_case_context(self, user_id: int) -> None:
         """Preserve case evidence and operations while erasing optional user context."""
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             connection.execute(
                 """UPDATE detection_case_subjects
                    SET display_name = NULL, avatar_url = NULL,
@@ -3241,7 +3307,7 @@ class DetectionCaseStore:
 
     def compact_terminal_case(self, case_id: str) -> bool:
         """Drop detailed terminal state while preserving its deletion endpoint."""
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             connection.execute("BEGIN IMMEDIATE")
             case = connection.execute(
                 """SELECT 1 FROM detection_cases
@@ -3301,7 +3367,7 @@ class DetectionCaseStore:
         if column not in {"user_id", "guild_id"}:
             raise ValueError("unsupported detection case deletion scope")
         requested_at = _to_timestamp(datetime.now(timezone.utc))
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             connection.execute("BEGIN IMMEDIATE")
             cases = connection.execute(
                 f"""SELECT case_id, guild_id, review_channel_id, review_message_id
@@ -3363,7 +3429,7 @@ class DetectionCaseStore:
             )
 
     def list_planned_case_deletions(self) -> tuple[tuple[int, str], ...]:
-        with closing(self._connect()) as connection:
+        with self._connection() as connection:
             return tuple(
                 (int(row[0]), str(row[1]))
                 for row in connection.execute(
@@ -3373,7 +3439,7 @@ class DetectionCaseStore:
             )
 
     def get_case_deletion_job(self, case_id: str) -> CaseDeletionJob | None:
-        with closing(self._connect()) as connection:
+        with self._connection() as connection:
             row = connection.execute(
                 "SELECT * FROM detection_case_deletion_jobs WHERE case_id = ?",
                 (case_id,),
@@ -3385,7 +3451,7 @@ class DetectionCaseStore:
     def mark_case_deletion_remote(
         self, case_id: str, *, error: str | None = None
     ) -> bool:
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             cursor = connection.execute(
                 """UPDATE detection_case_deletion_jobs
                    SET remote_deleted = CASE WHEN ? IS NULL THEN 1 ELSE remote_deleted END,
@@ -3397,7 +3463,7 @@ class DetectionCaseStore:
             return cursor.rowcount == 1
 
     def mark_case_deletion_local(self, case_id: str) -> bool:
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             cursor = connection.execute(
                 """UPDATE detection_case_deletion_jobs
                    SET local_deleted = 1 WHERE case_id = ?""",
@@ -3409,7 +3475,7 @@ class DetectionCaseStore:
         stale_before = _to_timestamp(
             datetime.now(timezone.utc) - timedelta(minutes=5)
         )
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             connection.execute(
                 """DELETE FROM detection_publication_claims
                    WHERE case_id = ? AND claimed_at <= ?""",
@@ -3436,7 +3502,7 @@ class DetectionCaseStore:
     def add_case_deletion_publication(
         self, case_id: str, channel_id: int, message_id: int
     ) -> bool:
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
                 """SELECT legacy_publications FROM detection_case_deletion_jobs
@@ -3470,7 +3536,7 @@ class DetectionCaseStore:
         now: datetime | None = None,
     ) -> bool:
         created_at = _to_timestamp(now or datetime.now(timezone.utc))
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             cursor = connection.execute(
                 """INSERT OR IGNORE INTO detection_orphan_publications
                    (case_id, channel_id, message_id, created_at)
@@ -3488,7 +3554,7 @@ class DetectionCaseStore:
     def list_orphan_publications(
         self,
     ) -> tuple[tuple[str, int, int, int], ...]:
-        with closing(self._connect()) as connection:
+        with self._connection() as connection:
             rows = connection.execute(
                 """SELECT orphan.case_id, detection_case.guild_id,
                           orphan.channel_id, orphan.message_id
@@ -3510,7 +3576,7 @@ class DetectionCaseStore:
     def complete_orphan_publication(
         self, case_id: str, channel_id: int, message_id: int
     ) -> bool:
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             cursor = connection.execute(
                 """DELETE FROM detection_orphan_publications
                    WHERE case_id = ? AND channel_id = ? AND message_id = ?""",
@@ -3519,7 +3585,7 @@ class DetectionCaseStore:
             return cursor.rowcount == 1
 
     def case_accepts_evidence(self, guild_id: int, case_id: str) -> bool:
-        with closing(self._connect()) as connection:
+        with self._connection() as connection:
             row = connection.execute(
                 """SELECT 1 FROM detection_cases
                    WHERE guild_id = ? AND case_id = ?
@@ -3547,7 +3613,7 @@ class DetectionCaseStore:
 
     def finalize_case_deletion(self, guild_id: int, case_id: str) -> bool:
         """Delete personal rows while preserving the non-personal retry job."""
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             connection.execute("BEGIN IMMEDIATE")
             job = connection.execute(
                 """SELECT 1 FROM detection_case_deletion_jobs
@@ -3568,7 +3634,7 @@ class DetectionCaseStore:
             return result.rowcount == 1
 
     def complete_case_deletion_job(self, case_id: str) -> bool:
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             cursor = connection.execute(
                 """DELETE FROM detection_case_deletion_jobs
                    WHERE case_id = ? AND remote_deleted = 1
@@ -3579,7 +3645,7 @@ class DetectionCaseStore:
 
     def pause_case_for_unavailable_capture(self, case_id: str, now: datetime) -> bool:
         """Persist a wait before automatic expiry can race the first worker."""
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             connection.execute("BEGIN IMMEDIATE")
             pending = connection.execute(
                 """SELECT 1 FROM detection_cases
@@ -3616,7 +3682,7 @@ class DetectionCaseStore:
         self, operation_id: str, token: str, now: datetime,
     ) -> bool:
         """Give recovered evidence a fresh review window once per durable wait."""
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             connection.execute("BEGIN IMMEDIATE")
             operation = connection.execute(
                 """SELECT operation.case_id FROM detection_operations operation
@@ -3644,7 +3710,7 @@ class DetectionCaseStore:
             return True
 
     def list_due_cases(self, now: datetime) -> tuple[CaseRecord, ...]:
-        with closing(self._connect()) as connection:
+        with self._connection() as connection:
             return tuple(
                 self._case_from_row(row)
                 for row in connection.execute(
@@ -3663,7 +3729,7 @@ class DetectionCaseStore:
     def list_reconcilable_cases(
         self, now: datetime, stale_before: datetime
     ) -> tuple[CaseRecord, ...]:
-        with closing(self._connect()) as connection:
+        with self._connection() as connection:
             return tuple(
                 self._case_from_row(row)
                 for row in connection.execute(
@@ -3699,7 +3765,7 @@ class DetectionCaseStore:
     ) -> ResolutionLease | None:
         now_value = _to_timestamp(now)
         token = str(uuid4())
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             connection.execute("BEGIN IMMEDIATE")
             if stale_before is None:
                 result = connection.execute(
@@ -3757,7 +3823,7 @@ class DetectionCaseStore:
             return ResolutionLease(case_id, token, now) if result.rowcount == 1 else None
 
     def release_resolution(self, lease: ResolutionLease) -> bool:
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             result = connection.execute(
                 """UPDATE detection_cases
                    SET status = 'pending', resolving_since = NULL, resolving_token = NULL
@@ -3780,7 +3846,7 @@ class DetectionCaseStore:
     ) -> bool:
         if status not in (CaseStatus.RESOLVED, CaseStatus.EXPIRED):
             raise ValueError("status must be resolved or expired")
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             connection.execute("BEGIN IMMEDIATE")
             owned = connection.execute(
                 f"""SELECT 1 FROM detection_cases
@@ -3872,7 +3938,7 @@ class DetectionCaseStore:
             raise ValueError("unsupported moderator action")
         idempotency_key = f"moderator-action:{case_id}"
         now_value = _to_timestamp(now)
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             connection.execute("BEGIN IMMEDIATE")
             case = connection.execute(
                 "SELECT status, resolving_token FROM detection_cases WHERE case_id = ?",
@@ -3945,7 +4011,7 @@ class DetectionCaseStore:
         self, operation_id: str, token: str, now: datetime, result: str
     ) -> bool:
         now_value = _to_timestamp(now)
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             connection.execute("BEGIN IMMEDIATE")
             operation = connection.execute(
                 """SELECT * FROM detection_operations
@@ -3980,7 +4046,7 @@ class DetectionCaseStore:
     ) -> OperationRecord | None:
         now_value = _to_timestamp(now)
         operation_id = str(uuid4())
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             connection.execute("BEGIN IMMEDIATE")
             claimed = connection.execute(
                 """UPDATE detection_cases
@@ -4017,7 +4083,7 @@ class DetectionCaseStore:
         self, now: datetime, *, case_id: str | None = None
     ) -> tuple[str, ...]:
         now_value = _to_timestamp(now)
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             connection.execute("BEGIN IMMEDIATE")
             if case_id is not None:
                 return (
@@ -4168,7 +4234,7 @@ class DetectionCaseStore:
         actor_id: int | None = None,
     ) -> OperationRecord:
         created_at = _to_timestamp(datetime.now(timezone.utc))
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             connection.execute("BEGIN IMMEDIATE")
             connection.execute(
                 """INSERT OR IGNORE INTO detection_operations
@@ -4195,7 +4261,7 @@ class DetectionCaseStore:
         if limit <= 0:
             return ()
         now_value = _to_timestamp(now)
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             connection.execute("BEGIN IMMEDIATE")
             operation_ids = tuple(
                 row["operation_id"]
@@ -4296,7 +4362,7 @@ class DetectionCaseStore:
         now: datetime,
     ) -> str | None:
         expected_key = f"role-apply:{case_id}:{role_id}"
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             connection.execute("BEGIN IMMEDIATE")
             operation = connection.execute(
                 """SELECT detection_cases.status AS case_status
@@ -4347,7 +4413,7 @@ class DetectionCaseStore:
         now: datetime,
     ) -> bool:
         expected_key = f"role-apply:{case_id}:{role_id}"
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             connection.execute("BEGIN IMMEDIATE")
             operation = connection.execute(
                 """SELECT 1 FROM detection_operations
@@ -4393,7 +4459,7 @@ class DetectionCaseStore:
             return result.rowcount == 1
 
     def owned_role_ids(self, case_id: str) -> tuple[int, ...]:
-        with closing(self._connect()) as connection:
+        with self._connection() as connection:
             return tuple(
                 int(row[0])
                 for row in connection.execute(
@@ -4403,7 +4469,7 @@ class DetectionCaseStore:
             )
 
     def role_owner_case(self, guild_id: int, user_id: int, role_id: int) -> str | None:
-        with closing(self._connect()) as connection:
+        with self._connection() as connection:
             row = connection.execute(
                 """SELECT case_id FROM detection_role_ownership
                    WHERE guild_id = ? AND user_id = ? AND role_id = ?""",
@@ -4413,7 +4479,7 @@ class DetectionCaseStore:
 
     def role_required_by_case(self, guild_id: int, user_id: int, role_id: int) -> bool:
         """Include active reviews that inherited an existing JoinWatch role."""
-        with closing(self._connect()) as connection:
+        with self._connection() as connection:
             if connection.execute(
                 """SELECT 1 FROM detection_role_ownership
                    WHERE guild_id = ? AND user_id = ? AND role_id = ? LIMIT 1""",
@@ -4434,7 +4500,7 @@ class DetectionCaseStore:
             ).fetchone() is not None
 
     def release_role_ownership(self, case_id: str, role_id: int) -> bool:
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             result = connection.execute(
                 "DELETE FROM detection_role_ownership WHERE case_id = ? AND role_id = ?",
                 (case_id, role_id),
@@ -4445,7 +4511,7 @@ class DetectionCaseStore:
         self, guild_id: int, user_id: int, role_id: int, now: datetime
     ) -> str | None:
         """Keep actual bot ownership when JoinWatch settles before queued review work."""
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             connection.execute("BEGIN IMMEDIATE")
             owner = connection.execute(
                 """SELECT case_id FROM detection_role_ownership
@@ -4497,7 +4563,7 @@ class DetectionCaseStore:
     def claim_operation(self, operation_id: str, now: datetime) -> OperationRecord | None:
         now_value = _to_timestamp(now)
         token = str(uuid4())
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             connection.execute("BEGIN IMMEDIATE")
             result = connection.execute(
                 """UPDATE detection_operations SET status = 'running',
@@ -4534,7 +4600,7 @@ class DetectionCaseStore:
         now: datetime,
         result: str | None = None,
     ) -> bool:
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             result = connection.execute(
                 """UPDATE detection_operations
                    SET status = 'succeeded', updated_at = ?, retry_at = NULL, last_error = NULL,
@@ -4545,7 +4611,7 @@ class DetectionCaseStore:
             return result.rowcount == 1
 
     def renew_operation_claim(self, operation_id: str, token: str, now: datetime) -> bool:
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             result = connection.execute(
                 """UPDATE detection_operations SET updated_at = ?, claimed_at = ?
                    WHERE operation_id = ? AND status = 'running' AND claim_token = ?""",
@@ -4554,7 +4620,7 @@ class DetectionCaseStore:
             return result.rowcount == 1
 
     def start_operation_effect(self, operation_id: str, token: str, now: datetime) -> bool:
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             result = connection.execute(
                 """UPDATE detection_operations SET effect_started_at = COALESCE(effect_started_at, ?)
                    WHERE operation_id = ? AND status = 'running' AND claim_token = ?""",
@@ -4565,7 +4631,7 @@ class DetectionCaseStore:
     def start_role_apply_effect(
         self, operation_id: str, token: str, now: datetime
     ) -> bool:
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             result = connection.execute(
                 """UPDATE detection_operations
                    SET effect_started_at = COALESCE(effect_started_at, ?)
@@ -4589,7 +4655,7 @@ class DetectionCaseStore:
         now: datetime,
     ) -> bool:
         expected_key = f"role-release:{case_id}:{role_id}"
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             connection.execute("BEGIN IMMEDIATE")
             result = connection.execute(
                 """UPDATE detection_operations
@@ -4615,7 +4681,7 @@ class DetectionCaseStore:
             return result.rowcount == 1
 
     def operation_effect_started(self, operation_id: str) -> bool:
-        with closing(self._connect()) as connection:
+        with self._connection() as connection:
             row = connection.execute(
                 "SELECT effect_started_at FROM detection_operations WHERE operation_id = ?",
                 (operation_id,),
@@ -4626,7 +4692,7 @@ class DetectionCaseStore:
         self, operation_id: str, now: datetime, token: str, capability: str,
     ) -> bool:
         """Keep unavailable-data work pending without spending a retry attempt."""
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             result = connection.execute(
                 """UPDATE detection_operations
                    SET status = 'pending', updated_at = ?, retry_at = ?,
@@ -4653,7 +4719,7 @@ class DetectionCaseStore:
             if retry_at is not None or terminal_failure
             else OperationStatus.ABANDONED
         )
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             result = connection.execute(
                 """UPDATE detection_operations
                    SET status = ?, updated_at = ?, retry_at = ?, last_error = ?,
@@ -4682,7 +4748,7 @@ class DetectionCaseStore:
         operation_id: str | None = None,
     ) -> OperationalFailureRecord:
         source_value = source.value if isinstance(source, OperationType) else source
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
                 """SELECT * FROM operational_failures
@@ -4730,7 +4796,7 @@ class DetectionCaseStore:
     def resolve_operational_failure(
         self, operation_id: str, resolved_at: datetime
     ) -> bool:
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             result = connection.execute(
                 """UPDATE operational_failures SET resolved_at = ?
                    WHERE operation_id = ? AND resolved_at IS NULL""",
@@ -4744,7 +4810,7 @@ class DetectionCaseStore:
         where = "guild_id = ? AND acknowledged_at IS NULL"
         if not include_resolved:
             where += " AND resolved_at IS NULL"
-        with closing(self._connect()) as connection:
+        with self._connection() as connection:
             return tuple(
                 self._operational_failure_from_row(row)
                 for row in connection.execute(
@@ -4755,7 +4821,7 @@ class DetectionCaseStore:
             )
 
     def clear_operational_failures(self, guild_id: int, acknowledged_at: datetime) -> int:
-        with closing(self._connect()) as connection, connection:
+        with self._transaction() as connection:
             result = connection.execute(
                 """UPDATE operational_failures SET acknowledged_at = ?
                    WHERE guild_id = ? AND acknowledged_at IS NULL""",

@@ -488,3 +488,77 @@ class HotConfigReadTests(DetectionPipelineTestCase):
         group = _RecordingGroup(values)
         cog.config = SimpleNamespace(guild=lambda _guild: group)
         return cog, group, before, after
+
+    async def test_hot_settings_cache_skips_repeat_reads_and_invalidates_on_command(self):
+        with TemporaryDirectory() as directory:
+            with _isolated_honeypot_modules(Path(directory)) as honeypot:
+                values = {"enabled": True, "honeypot_channels": [400], **_filled_maps()}
+                cog, message, group = self._message_cog(honeypot, values)
+                cog._settings_cache_enabled = True
+                cog._collect_detection_signals = mock.AsyncMock(return_value=())
+                cog._is_protected_member = mock.AsyncMock(return_value=False)
+
+                await cog.on_message(message)
+                reads_after_first = len(group.reads)
+                self.assertGreater(reads_after_first, 0)
+
+                await cog.on_message(message)
+                self.assertEqual(len(group.reads), reads_after_first)
+
+                cog.invalidate_settings_cache(message.guild.id)
+                await cog.on_message(message)
+                self.assertGreater(len(group.reads), reads_after_first)
+
+    async def test_idle_detection_reconciliation_skips_polling_until_database_changes(self):
+        with TemporaryDirectory() as directory:
+            with _isolated_honeypot_modules(Path(directory)) as honeypot:
+                cog = honeypot.Honeypot(_Bot(), _operational_support())
+                await asyncio.to_thread(cog._case_store.initialize)
+
+                self.assertTrue(cog._case_store.should_run_reconciliation())
+                await cog._run_detection_reconciliation()
+                self.assertFalse(cog._case_store.should_run_reconciliation())
+
+                with mock.patch.object(
+                    cog, "_run_detection_reconciliation", new=mock.AsyncMock()
+                ) as run_reconcile:
+                    await cog.detection_reconciliation_loop.function(cog)
+                    run_reconcile.assert_not_awaited()
+
+                cog._case_store.record_daily_stat(
+                    100, datetime.now(timezone.utc), "detections"
+                )
+                self.assertTrue(cog._case_store.should_run_reconciliation())
+
+    async def test_joinwatch_wave_tick_skips_sqlite_once_guild_is_idle(self):
+        with TemporaryDirectory() as directory:
+            with _isolated_honeypot_modules(Path(directory)) as honeypot:
+                cog = honeypot.Honeypot(_Bot(), _operational_support())
+                await asyncio.to_thread(cog._case_store.initialize)
+                guild = SimpleNamespace(id=100)
+
+                self.assertIsNone(await cog._joinwatch_waves.tick(guild))
+                with mock.patch.object(
+                    cog._case_store,
+                    "get_joinwatch_waves",
+                    side_effect=AssertionError("idle guild should not query SQLite"),
+                ):
+                    self.assertIsNone(await cog._joinwatch_waves.tick(guild))
+
+    async def test_intent_backlog_skips_sqlite_when_empty_and_wakes_on_enqueue(self):
+        with TemporaryDirectory() as directory:
+            with _isolated_honeypot_modules(Path(directory)) as honeypot:
+                cog = honeypot.Honeypot(_Bot(), _operational_support())
+                await cog._intent_backlog.initialize()
+
+                with mock.patch.object(
+                    cog._intent_backlog,
+                    "_due_sync",
+                    side_effect=AssertionError("empty backlog should not query SQLite"),
+                ):
+                    self.assertEqual(await cog._intent_backlog.due(), ())
+
+                await cog._intent_backlog.enqueue(100, 200, 300, now=10)
+                items = await cog._intent_backlog.due(now=10)
+                self.assertEqual(len(items), 1)
+                self.assertEqual(items[0].message_id, 300)

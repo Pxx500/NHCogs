@@ -715,6 +715,7 @@ class NHMisc(commands.Cog):
         self._activity_guild_locks: dict[int, asyncio.Lock] = {}
 
     async def cog_load(self) -> None:
+        self._activity_store.open(flush_interval=1.5)
         await self._activity_store.initialize()
         await self._sticky_roles.initialize()
         await self._role_analytics_store.initialize()
@@ -899,6 +900,9 @@ class NHMisc(commands.Cog):
         self._role_analytics_startup_task = None
         self._role_analytics_daily_task = None
         self._gate_increment_recovery_task = None
+        activity_store = getattr(self, "_activity_store", None)
+        if activity_store is not None:
+            await activity_store.close()
 
     def _register_gate_increment_context_menu(self) -> None:
         command_type = discord.AppCommandType.message
@@ -1448,6 +1452,15 @@ class NHMisc(commands.Cog):
         except discord.NotFound as error:
             if error.code != 10062:
                 raise
+            created_at = getattr(interaction, "created_at", None)
+            if isinstance(created_at, datetime):
+                age_ms = (datetime.now(timezone.utc) - created_at).total_seconds() * 1000
+                log.warning(
+                    "Achievement interaction expired before defer (code=10062, age=%.0fms)",
+                    age_ms,
+                )
+            else:
+                log.warning("Achievement interaction expired before defer (code=10062)")
             return False
         return True
 

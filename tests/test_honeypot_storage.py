@@ -73,6 +73,44 @@ class SharedStorageTests(unittest.TestCase):
             ):
                 storage.apply_migrations(connection, (lambda _connection: None,), label="sample storage")
 
+    def test_connection_manager_reuses_persistent_connection_and_releases_on_close(self):
+        storage = load_storage_module()
+        manager = storage.SQLiteConnectionManager(self.database_path)
+        manager.open()
+        try:
+            with manager.transaction() as first:
+                first.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL)")
+                first.execute("INSERT INTO items VALUES (1, 'alpha')")
+            with manager.connection() as second:
+                row = second.execute("SELECT name FROM items WHERE id = 1").fetchone()
+            self.assertIs(first, second)
+            self.assertEqual(row["name"], "alpha")
+        finally:
+            manager.close()
+
+        self.assertFalse(manager.is_persistent)
+        with manager.connection() as third:
+            row = third.execute("SELECT name FROM items WHERE id = 1").fetchone()
+        self.assertIsNot(first, third)
+        self.assertEqual(row["name"], "alpha")
+
+    def test_connection_manager_rolls_back_failed_transaction_without_poisoning_connection(self):
+        storage = load_storage_module()
+        manager = storage.SQLiteConnectionManager(self.database_path, persistent=True)
+        try:
+            with manager.transaction() as conn:
+                conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+                conn.execute("INSERT INTO items VALUES (1)")
+            with self.assertRaises(RuntimeError):
+                with manager.transaction() as conn:
+                    conn.execute("INSERT INTO items VALUES (2)")
+                    raise RuntimeError("boom")
+            with manager.connection() as conn:
+                ids = [row["id"] for row in conn.execute("SELECT id FROM items ORDER BY id")]
+            self.assertEqual(ids, [1])
+        finally:
+            manager.close()
+
 
 if __name__ == "__main__":
     unittest.main()

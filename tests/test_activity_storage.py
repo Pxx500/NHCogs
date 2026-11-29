@@ -5,6 +5,9 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from tests.storage_loader import load_shared_storage
+
+load_shared_storage()
 MODULE_PATH = Path(__file__).parents[1] / "NHCogs" / "nhmisc" / "activity_storage.py"
 SPEC = importlib.util.spec_from_file_location("nhmisc_activity_storage_test", MODULE_PATH)
 activity_storage = importlib.util.module_from_spec(SPEC)
@@ -256,6 +259,59 @@ class ActivityStoreLeaderboardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(deleted_distribution.total_messages, 0)
         self.assertEqual(deleted_distribution.top_locations, [])
         self.assertEqual(remaining_distribution.total_messages, 1)
+
+    async def test_batched_writes_aggregate_in_memory_and_flush_on_read_and_close(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "activity.sqlite3"
+            store = activity_storage.ActivityStore(path)
+            store.open(flush_interval=60.0)
+            try:
+                await store.initialize()
+                day = date(2026, 7, 25)
+                emoji = activity_storage.EmojiInfo(77, "wave", False)
+                for minute in range(3):
+                    await store.record_message(
+                        guild_id=1,
+                        date_utc=day,
+                        hour_utc=12,
+                        user_id=42,
+                        channel_id=100,
+                        thread_id=None,
+                        now_utc=datetime(2026, 7, 25, 12, minute, tzinfo=timezone.utc),
+                        emojis=(emoji,),
+                    )
+                await store.record_emoji_reaction(1, day, 100, emoji, 1)
+
+                # Still buffered before a read or explicit flush
+                self.assertEqual(store._pending.event_count, 4)
+
+                # Reading flushes buffered counters atomically
+                rows = await store.get_guild_user_counts(
+                    guild_id=1, end_date_utc=day, days=1, limit=10,
+                )
+                counts = await store.get_emoji_counts(1, day, days=1)
+                self.assertEqual(store._pending.event_count, 0)
+                self.assertEqual([(row.user_id, row.message_count) for row in rows], [(42, 3)])
+                self.assertEqual([(c.message_uses, c.reaction_uses) for c in counts], [(3, 1)])
+
+                # Another buffered write is flushed automatically on close()
+                await store.record_message(
+                    guild_id=1,
+                    date_utc=day,
+                    hour_utc=13,
+                    user_id=42,
+                    channel_id=100,
+                    thread_id=None,
+                    now_utc=datetime(2026, 7, 25, 13, 0, tzinfo=timezone.utc),
+                )
+            finally:
+                await store.close()
+
+            reopened = activity_storage.ActivityStore(path)
+            rows_after = await reopened.get_guild_user_counts(
+                guild_id=1, end_date_utc=day, days=1, limit=10,
+            )
+            self.assertEqual([(row.user_id, row.message_count) for row in rows_after], [(42, 4)])
 
 
 if __name__ == "__main__":

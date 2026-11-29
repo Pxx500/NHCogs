@@ -194,6 +194,7 @@ class FakeResponse:
         self.modals = []
         self.edits = []
         self.defer_calls = 0
+        self.defer_kwargs = []
 
     async def send_message(self, content=None, **kwargs):
         self.messages.append((content, kwargs))
@@ -207,8 +208,9 @@ class FakeResponse:
     async def edit_message(self, **kwargs):
         self.edits.append(kwargs)
 
-    async def defer(self):
+    async def defer(self, **kwargs):
         self.defer_calls += 1
+        self.defer_kwargs.append(kwargs)
 
 
 class FakeInteraction:
@@ -217,6 +219,10 @@ class FakeInteraction:
         self.followup = types.SimpleNamespace(send=mock.AsyncMock())
         self.guild_id = 100
         self.deleted_original_responses = 0
+        self.original_edits = []
+
+    async def edit_original_response(self, **kwargs):
+        self.original_edits.append(kwargs)
 
     async def delete_original_response(self):
         self.deleted_original_responses += 1
@@ -421,7 +427,7 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
 
         browse_open = FakeInteraction()
         await dashboard.children[1].callback(browse_open)
-        category_browser = browse_open.response.edits[0]["view"]
+        category_browser = browse_open.original_edits[0]["view"]
 
         current_actor[0] = coordinator.TicketActor(10, False, False)
 
@@ -468,13 +474,17 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
             user_id=10,
         )
 
-        content, kwargs = interaction.response.messages[0]
-        self.assertIsNone(content)
+        self.assertEqual(interaction.response.defer_calls, 1)
+        self.assertEqual(
+            interaction.response.defer_kwargs[0],
+            {"ephemeral": True, "thinking": True},
+        )
+        kwargs = interaction.original_edits[0]
+        self.assertIsNone(kwargs["content"])
         self.assertLessEqual(
             len(kwargs["embed"].description),
             presentation.DISCORD_EMBED_DESCRIPTION_LIMIT,
         )
-        self.assertTrue(kwargs["ephemeral"])
 
     async def test_dashboard_error_boundary_returns_only_generic_copy(self):
         view, _store, _actor = self.make_dashboard()
@@ -668,9 +678,16 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
 
         await view.children[1].callback(interaction)
 
-        self.assertEqual(interaction.response.messages[0][0], presentation.NO_CATEGORIES_CONFIGURED)
-        self.assertTrue(interaction.response.messages[0][1]["ephemeral"])
-        self.assertFalse(interaction.response.messages[0][1]["allowed_mentions"].users)
+        self.assertEqual(interaction.response.defer_calls, 1)
+        interaction.followup.send.assert_awaited_once()
+        self.assertEqual(
+            interaction.followup.send.await_args.args[0],
+            presentation.NO_CATEGORIES_CONFIGURED,
+        )
+        self.assertTrue(interaction.followup.send.await_args.kwargs["ephemeral"])
+        self.assertFalse(
+            interaction.followup.send.await_args.kwargs["allowed_mentions"].users
+        )
 
     async def test_category_browser_filters_cached_participants_before_pagination(self):
         store = FakeStore()
@@ -712,8 +729,9 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
 
         await dashboard.children[1].callback(open_interaction)
 
-        self.assertEqual(len(open_interaction.response.edits), 1)
-        initial = open_interaction.response.edits[0]
+        self.assertEqual(open_interaction.response.defer_calls, 1)
+        self.assertEqual(len(open_interaction.original_edits), 1)
+        initial = open_interaction.original_edits[0]
         self.assertEqual(initial["content"], presentation.BROWSE_CATEGORIES)
         browser = initial["view"]
         self.assertEqual(browser.children[0].placeholder, presentation.SELECT_A_CATEGORY)
@@ -782,8 +800,9 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
             guild_id=100,
             user_id=41,
         )
-        self.assertEqual(missing_interaction.response.messages[0][0], presentation.NO_PROFILE)
-        self.assertFalse(missing_interaction.response.messages[0][1]["allowed_mentions"].users)
+        self.assertEqual(missing_interaction.response.defer_calls, 1)
+        self.assertEqual(missing_interaction.original_edits[0]["content"], presentation.NO_PROFILE)
+        self.assertFalse(missing_interaction.original_edits[0]["allowed_mentions"].users)
 
         store.profiles[(100, 42)] = models.Profile(
             100,
@@ -800,8 +819,13 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
             guild_id=100,
             user_id=42,
         )
+        self.assertEqual(profile_interaction.response.defer_calls, 1)
         self.assertEqual(
-            profile_interaction.response.messages[0][0],
+            profile_interaction.response.defer_kwargs[0],
+            {"ephemeral": True, "thinking": True},
+        )
+        self.assertEqual(
+            profile_interaction.original_edits[0]["content"],
             presentation.developer_profile(
                 mention="<@42>",
                 has_profile=True,
@@ -809,8 +833,7 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
                 categories=("rendering", "performance"),
             ),
         )
-        self.assertTrue(profile_interaction.response.messages[0][1]["ephemeral"])
-        self.assertFalse(profile_interaction.response.messages[0][1]["allowed_mentions"].users)
+        self.assertFalse(profile_interaction.original_edits[0]["allowed_mentions"].users)
 
     async def test_new_ticket_modal_has_all_five_exact_components_at_once(self):
         store = FakeStore()

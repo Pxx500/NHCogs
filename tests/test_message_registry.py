@@ -274,6 +274,37 @@ class MessageRegistryTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "newer than supported"):
             await self.registry().initialize()
 
+    async def test_batched_observations_flush_on_query_and_close(self):
+        registry = self.registry()
+        registry.open(flush_interval=60.0)
+        try:
+            await registry.initialize()
+            first = self.record(101, minute=1, fingerprint="spam")
+            second = self.record(102, channel_id=21, minute=2, fingerprint="spam")
+            await registry.observe(first)
+            await registry.observe(second)
+            self.assertEqual(len(registry._pending), 2)
+
+            # Querying flushes pending records immediately
+            channels = await registry.matching_channel_count(
+                10,
+                30,
+                "spam",
+                since_utc=datetime(2026, 7, 30, 8, 0, tzinfo=timezone.utc),
+            )
+            self.assertEqual(channels, 2)
+            self.assertEqual(len(registry._pending), 0)
+
+            third = self.record(103, minute=3)
+            await registry.observe(third)
+            self.assertEqual(len(registry._pending), 1)
+        finally:
+            await registry.close()
+
+        reopened = self.registry()
+        persisted = await reopened.recent_by_author(10, 30)
+        self.assertEqual([item.message_id for item in persisted], [103, 102, 101])
+
 
 if __name__ == "__main__":
     unittest.main()

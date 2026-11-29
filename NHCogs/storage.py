@@ -1,7 +1,11 @@
 """Shared synchronous SQLite plumbing for NHCogs stores."""
 
+from __future__ import annotations
+
 import sqlite3
-from collections.abc import Callable, Sequence
+import threading
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TypeAlias
 
@@ -14,12 +18,22 @@ def connect(
     path: str | Path,
     *,
     connection_factory: ConnectionFactory = sqlite3.connect,
+    enable_wal: bool = True,
+    check_same_thread: bool = True,
 ) -> sqlite3.Connection:
-    connection = connection_factory(str(path), timeout=5)
+    if connection_factory is sqlite3.connect:
+        connection = connection_factory(
+            str(path),
+            timeout=5,
+            check_same_thread=check_same_thread,
+        )
+    else:
+        connection = connection_factory(str(path), timeout=5)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")
     connection.execute("PRAGMA busy_timeout = 5000")
-    connection.execute("PRAGMA journal_mode = WAL")
+    if enable_wal:
+        connection.execute("PRAGMA journal_mode = WAL")
     return connection
 
 
@@ -48,3 +62,129 @@ def apply_migrations(
         except Exception as error:
             connection.rollback()
             raise RuntimeError(f"{label} migration {index} failed") from error
+
+
+class SQLiteConnectionManager:
+    """Serialized SQLite access with optional persistent connection reuse.
+
+    Call ``open()`` during cog load to reuse a single WAL connection across
+    worker threads without repeating ``connect()`` and PRAGMA setup on hot
+    paths, and call ``close()`` during cog unload to release file handles.
+    When ``open()`` has not been called, connections are closed at context exit
+    while still skipping redundant ``PRAGMA journal_mode = WAL`` writes after
+    initial setup.
+    """
+
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        connection_factory: ConnectionFactory = sqlite3.connect,
+        persistent: bool = False,
+    ) -> None:
+        self.path = Path(path)
+        self._connection_factory = connection_factory
+        self._lock = threading.RLock()
+        self._persistent = persistent and connection_factory is sqlite3.connect
+        self._connection: sqlite3.Connection | None = None
+        self._wal_configured = False
+
+    @property
+    def connection_factory(self) -> ConnectionFactory:
+        return self._connection_factory
+
+    @connection_factory.setter
+    def connection_factory(self, factory: ConnectionFactory) -> None:
+        with self._lock:
+            self._connection_factory = factory
+            if factory is not sqlite3.connect:
+                self._close_persistent_locked()
+                self._persistent = False
+
+    @property
+    def is_persistent(self) -> bool:
+        return self._persistent
+
+    def open(self) -> None:
+        with self._lock:
+            self._persistent = self._connection_factory is sqlite3.connect
+
+    def close(self) -> None:
+        with self._lock:
+            self._persistent = False
+            self._close_persistent_locked()
+
+    def _close_persistent_locked(self) -> None:
+        connection = self._connection
+        self._connection = None
+        if connection is None:
+            return
+        try:
+            if connection.in_transaction:
+                connection.rollback()
+        except sqlite3.Error:
+            pass
+        try:
+            connection.close()
+        except sqlite3.Error:
+            pass
+
+    def _ensure_persistent_locked(self) -> sqlite3.Connection:
+        if self._connection is None:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self._connection = connect(
+                self.path,
+                connection_factory=self._connection_factory,
+                enable_wal=True,
+                check_same_thread=False,
+            )
+            self._wal_configured = True
+        return self._connection
+
+    def _open_ephemeral(self) -> sqlite3.Connection:
+        need_wal = (
+            self._connection_factory is not sqlite3.connect
+            or not self._wal_configured
+            or not self.path.exists()
+        )
+        connection = connect(
+            self.path,
+            connection_factory=self._connection_factory,
+            enable_wal=need_wal,
+        )
+        if need_wal and self._connection_factory is sqlite3.connect:
+            self._wal_configured = True
+        return connection
+
+    def _rollback_quietly_locked(self, connection: sqlite3.Connection) -> None:
+        try:
+            if connection.in_transaction:
+                connection.rollback()
+        except sqlite3.Error:
+            self._close_persistent_locked()
+
+    @contextmanager
+    def connection(self) -> Iterator[sqlite3.Connection]:
+        if not self._persistent or self._connection_factory is not sqlite3.connect:
+            ephemeral = self._open_ephemeral()
+            try:
+                yield ephemeral
+            finally:
+                ephemeral.close()
+            return
+
+        with self._lock:
+            conn = self._ensure_persistent_locked()
+            try:
+                yield conn
+            except BaseException:
+                self._rollback_quietly_locked(conn)
+                raise
+            finally:
+                if self._connection is conn and conn.in_transaction:
+                    self._rollback_quietly_locked(conn)
+
+    @contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        with self.connection() as conn, conn:
+            yield conn

@@ -35,6 +35,13 @@ class FakeInteractionResponse:
     def __init__(self):
         self.messages = []
         self.modals = []
+        self.defer_calls = 0
+
+    def is_done(self):
+        return self.defer_calls > 0 or bool(self.messages) or bool(self.modals)
+
+    async def defer(self, **_kwargs):
+        self.defer_calls += 1
 
     async def send_message(self, content, **kwargs):
         self.messages.append((content, kwargs))
@@ -68,6 +75,10 @@ class FakeInteraction:
             guild_permissions=SimpleNamespace(manage_messages=manage_messages),
         )
         self.response = FakeInteractionResponse()
+        self.original_edits = []
+
+    async def edit_original_response(self, **kwargs):
+        self.original_edits.append(kwargs)
 
 
 class CachedMessage:
@@ -302,8 +313,9 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 target = SimpleNamespace(id=500)
                 profile_interaction = FakeInteraction(manage_messages=True)
                 await context_profile_command.callback(profile_interaction, target)
+                self.assertEqual(profile_interaction.response.defer_calls, 1)
                 self.assertEqual(
-                    profile_interaction.response.messages[0][0],
+                    profile_interaction.original_edits[0]["content"],
                     modules.presentation.NO_PROFILE,
                 )
             finally:

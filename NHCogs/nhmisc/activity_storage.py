@@ -1,12 +1,20 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import sqlite3
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from typing import TypeVar
+
+from NHCogs.storage import SQLiteConnectionManager
+
+log = logging.getLogger("red.NHMisc")
+_T = TypeVar("_T")
+MAX_BUFFERED_ACTIVITY_EVENTS = 256
 
 
 @dataclass(frozen=True)
@@ -162,18 +170,228 @@ NO_THREAD_ID = 0
 EMOJI_HISTORY_DAYS = 30
 
 
+@dataclass
+class _PendingActivityBatch:
+    emoji_tracking: dict[int, date] = field(default_factory=dict)
+    open_day_started: dict[int, tuple[str, str]] = field(default_factory=dict)
+    open_day_messages: dict[int, tuple[str, str, str]] = field(default_factory=dict)
+    user_day: dict[tuple[int, str, int], int] = field(default_factory=dict)
+    channel_day: dict[tuple[int, str, int, int], int] = field(default_factory=dict)
+    hour_day: dict[tuple[int, str, int], int] = field(default_factory=dict)
+    user_channel_day: dict[tuple[int, str, int, int, int], int] = field(default_factory=dict)
+    emoji_metadata: dict[tuple[int, int], tuple[str, int]] = field(default_factory=dict)
+    emoji_day: dict[tuple[int, str, int, int], list[int]] = field(default_factory=dict)
+    emoji_total: dict[tuple[int, int, int], list[int]] = field(default_factory=dict)
+    event_count: int = 0
+
+    def is_empty(self) -> bool:
+        return self.event_count == 0
+
+    def add_message(
+        self,
+        guild_id: int,
+        date_utc: date,
+        hour_utc: int,
+        user_id: int,
+        channel_id: int,
+        thread_id: int | None,
+        now_utc: datetime,
+        emojis: Sequence[EmojiInfo],
+    ) -> None:
+        date_key = date_utc.isoformat()
+        stored_thread_id = thread_id or NO_THREAD_ID
+        now_key = now_utc.isoformat()
+
+        self.emoji_tracking.setdefault(guild_id, date_utc)
+        existing_open = self.open_day_messages.get(guild_id)
+        if existing_open is None:
+            started_at = self.open_day_started.get(guild_id, (date_key, now_key))[1]
+            self.open_day_messages[guild_id] = (date_key, started_at, now_key)
+        else:
+            self.open_day_messages[guild_id] = (date_key, existing_open[1], now_key)
+
+        user_key = (guild_id, date_key, user_id)
+        self.user_day[user_key] = self.user_day.get(user_key, 0) + 1
+
+        channel_key = (guild_id, date_key, channel_id, stored_thread_id)
+        self.channel_day[channel_key] = self.channel_day.get(channel_key, 0) + 1
+
+        hour_key = (guild_id, date_key, hour_utc)
+        self.hour_day[hour_key] = self.hour_day.get(hour_key, 0) + 1
+
+        user_channel_key = (guild_id, date_key, user_id, channel_id, stored_thread_id)
+        self.user_channel_day[user_channel_key] = (
+            self.user_channel_day.get(user_channel_key, 0) + 1
+        )
+
+        emoji_location = thread_id or channel_id
+        for emoji in {item.emoji_id: item for item in emojis}.values():
+            self._add_emoji(guild_id, date_key, emoji_location, emoji, 1, 0)
+
+        self.event_count += 1
+
+    def add_emoji_reaction(
+        self,
+        guild_id: int,
+        day: date,
+        channel_id: int,
+        emoji: EmojiInfo,
+        delta: int,
+    ) -> None:
+        date_key = day.isoformat()
+        self.emoji_tracking.setdefault(guild_id, day)
+        if guild_id not in self.open_day_messages:
+            self.open_day_started.setdefault(guild_id, (date_key, date_key))
+        self._add_emoji(guild_id, date_key, channel_id, emoji, 0, delta)
+        self.event_count += 1
+
+    def _add_emoji(
+        self,
+        guild_id: int,
+        date_key: str,
+        channel_id: int,
+        emoji: EmojiInfo,
+        message_uses: int,
+        reaction_delta: int,
+    ) -> None:
+        self.emoji_metadata[(guild_id, emoji.emoji_id)] = (emoji.name, int(emoji.animated))
+        day_key = (guild_id, date_key, channel_id, emoji.emoji_id)
+        day_counts = self.emoji_day.get(day_key)
+        if day_counts is None:
+            self.emoji_day[day_key] = [message_uses, reaction_delta]
+        else:
+            day_counts[0] += message_uses
+            day_counts[1] += reaction_delta
+
+        total_key = (guild_id, channel_id, emoji.emoji_id)
+        total_counts = self.emoji_total.get(total_key)
+        if total_counts is None:
+            self.emoji_total[total_key] = [message_uses, reaction_delta]
+        else:
+            total_counts[0] += message_uses
+            total_counts[1] += reaction_delta
+
+    @staticmethod
+    def _merge_int_counts(target: dict, source: dict) -> None:
+        for key, count in source.items():
+            target[key] = target.get(key, 0) + count
+
+    @staticmethod
+    def _merge_pair_counts(target: dict, source: dict) -> None:
+        for key, counts in source.items():
+            existing = target.get(key)
+            if existing is None:
+                target[key] = [counts[0], counts[1]]
+            else:
+                existing[0] += counts[0]
+                existing[1] += counts[1]
+
+    def merge_front(self, older: _PendingActivityBatch) -> None:
+        self.emoji_tracking.update(older.emoji_tracking)
+        self.open_day_started.update(older.open_day_started)
+        for guild_id, (date_key, started_at, last_seen) in older.open_day_messages.items():
+            newer = self.open_day_messages.get(guild_id)
+            self.open_day_messages[guild_id] = (
+                (date_key, started_at, last_seen)
+                if newer is None
+                else (newer[0], started_at, newer[2])
+            )
+        self._merge_int_counts(self.user_day, older.user_day)
+        self._merge_int_counts(self.channel_day, older.channel_day)
+        self._merge_int_counts(self.hour_day, older.hour_day)
+        self._merge_int_counts(self.user_channel_day, older.user_channel_day)
+        for key, meta in older.emoji_metadata.items():
+            self.emoji_metadata.setdefault(key, meta)
+        self._merge_pair_counts(self.emoji_day, older.emoji_day)
+        self._merge_pair_counts(self.emoji_total, older.emoji_total)
+        self.event_count += older.event_count
+
+
 class ActivityStore:
     def __init__(self, path: Path) -> None:
         self._path = path
+        self._db = SQLiteConnectionManager(path)
         self._lock = asyncio.Lock()
+        self._pending = _PendingActivityBatch()
+        self._flush_interval: float | None = None
+        self._flush_handle: asyncio.TimerHandle | None = None
+        self._flush_task: asyncio.Task[None] | None = None
+
+    def open(self, *, flush_interval: float | None = None) -> None:
+        self._db.open()
+        self._flush_interval = flush_interval
+
+    async def flush(self) -> None:
+        async with self._lock:
+            await self._flush_locked()
+
+    async def close(self) -> None:
+        self._cancel_flush_timer()
+        self._flush_interval = None
+        if self._flush_task is not None:
+            await asyncio.gather(self._flush_task, return_exceptions=True)
+            self._flush_task = None
+        try:
+            async with self._lock:
+                await self._flush_locked()
+        finally:
+            self._db.close()
+
+    def _cancel_flush_timer(self) -> None:
+        if self._flush_handle is not None:
+            self._flush_handle.cancel()
+            self._flush_handle = None
+
+    def _arm_flush_timer(self) -> None:
+        if self._flush_interval is None or self._flush_handle is not None:
+            return
+        loop = asyncio.get_running_loop()
+        self._flush_handle = loop.call_later(
+            self._flush_interval,
+            self._trigger_scheduled_flush,
+        )
+
+    def _trigger_scheduled_flush(self) -> None:
+        self._flush_handle = None
+        if self._pending.is_empty():
+            return
+        if self._flush_task is not None and not self._flush_task.done():
+            return
+        self._flush_task = asyncio.create_task(self._background_flush())
+
+    async def _background_flush(self) -> None:
+        try:
+            async with self._lock:
+                await self._flush_locked()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("Failed to flush buffered activity counters")
+            if not self._pending.is_empty():
+                self._arm_flush_timer()
+
+    async def _flush_locked(self) -> None:
+        self._cancel_flush_timer()
+        if self._pending.is_empty():
+            return
+        batch = self._pending
+        self._pending = _PendingActivityBatch()
+        try:
+            await asyncio.to_thread(self._apply_batch_sync, batch)
+        except BaseException:
+            self._pending.merge_front(batch)
+            raise
+
+    async def _run_sync(self, func: Callable[..., _T], *args: object) -> _T:
+        async with self._lock:
+            await self._flush_locked()
+            return await asyncio.to_thread(func, *args)
 
     async def initialize(self) -> None:
-        async with self._lock:
-            await asyncio.to_thread(self._initialize_sync)
+        await self._run_sync(self._initialize_sync)
 
     async def delete_user_everywhere(self, user_id: int) -> None:
-        async with self._lock:
-            await asyncio.to_thread(self._delete_user_everywhere_sync, user_id)
+        await self._run_sync(self._delete_user_everywhere_sync, user_id)
 
     async def record_message(
         self,
@@ -188,8 +406,7 @@ class ActivityStore:
         emojis: Sequence[EmojiInfo] = (),
     ) -> None:
         async with self._lock:
-            await asyncio.to_thread(
-                self._record_message_sync,
+            self._pending.add_message(
                 guild_id,
                 date_utc,
                 hour_utc,
@@ -199,6 +416,13 @@ class ActivityStore:
                 now_utc,
                 emojis,
             )
+            if (
+                self._flush_interval is None
+                or self._pending.event_count >= MAX_BUFFERED_ACTIVITY_EVENTS
+            ):
+                await self._flush_locked()
+            else:
+                self._arm_flush_timer()
 
     async def record_emoji_reaction(
         self, guild_id: int, date_utc: date, channel_id: int, emoji: EmojiInfo, delta: int
@@ -206,21 +430,22 @@ class ActivityStore:
         if delta not in {-1, 1}:
             raise ValueError("Reaction change must be -1 or 1")
         async with self._lock:
-            await asyncio.to_thread(
-                self._record_emoji_reaction_sync, guild_id, date_utc, channel_id, emoji, delta
-            )
+            self._pending.add_emoji_reaction(guild_id, date_utc, channel_id, emoji, delta)
+            if (
+                self._flush_interval is None
+                or self._pending.event_count >= MAX_BUFFERED_ACTIVITY_EVENTS
+            ):
+                await self._flush_locked()
+            else:
+                self._arm_flush_timer()
 
     async def begin_emoji_tracking(self, guild_id: int, started_on: date) -> None:
-        async with self._lock:
-            await asyncio.to_thread(self._begin_emoji_tracking_sync, guild_id, started_on)
+        await self._run_sync(self._begin_emoji_tracking_sync, guild_id, started_on)
 
     async def get_emoji_report(
         self, guild_id: int, end_date_utc: date, catalog: Sequence[tuple[EmojiInfo, date]],
     ) -> list[EmojiUsageRate]:
-        async with self._lock:
-            return await asyncio.to_thread(
-                self._get_emoji_report_sync, guild_id, end_date_utc, catalog
-            )
+        return await self._run_sync(self._get_emoji_report_sync, guild_id, end_date_utc, catalog)
 
     async def get_emoji_counts(
         self, guild_id: int, end_date_utc: date, days: int | None,
@@ -228,62 +453,51 @@ class ActivityStore:
     ) -> list[EmojiCount]:
         if days is not None and not 1 <= days <= EMOJI_HISTORY_DAYS:
             raise ValueError("Emoji range must be from 1 through 30 days")
-        async with self._lock:
-            return await asyncio.to_thread(
-                self._get_emoji_counts_sync, guild_id, end_date_utc, days, channel_id
-            )
+        return await self._run_sync(
+            self._get_emoji_counts_sync, guild_id, end_date_utc, days, channel_id
+        )
 
     async def prune_emoji_history(self, guild_id: int, today: date) -> None:
-        async with self._lock:
-            await asyncio.to_thread(self._prune_emoji_history_sync, guild_id, today)
+        await self._run_sync(self._prune_emoji_history_sync, guild_id, today)
 
     async def delete_emoji_guild(self, guild_id: int) -> None:
-        async with self._lock:
-            await asyncio.to_thread(self._delete_emoji_guild_sync, guild_id)
+        await self._run_sync(self._delete_emoji_guild_sync, guild_id)
 
     async def close_stale_days(
         self, guild_id: int, current_date_utc: date, member_count: int
     ) -> list[DailySummary]:
-        async with self._lock:
-            return await asyncio.to_thread(
-                self._close_stale_days_sync, guild_id, current_date_utc, member_count
-            )
+        return await self._run_sync(
+            self._close_stale_days_sync, guild_id, current_date_utc, member_count
+        )
 
     async def build_current_summary(
         self, guild_id: int, date_utc: date, member_count: int
     ) -> DailySummary | None:
-        async with self._lock:
-            return await asyncio.to_thread(
-                self._build_summary_from_open_tables_sync, guild_id, date_utc, member_count
-            )
+        return await self._run_sync(
+            self._build_summary_from_open_tables_sync, guild_id, date_utc, member_count
+        )
 
     async def get_latest_summary(self, guild_id: int) -> DailySummary | None:
-        async with self._lock:
-            return await asyncio.to_thread(self._get_latest_summary_sync, guild_id)
+        return await self._run_sync(self._get_latest_summary_sync, guild_id)
 
     async def get_timeline(
         self, guild_id: int, end_date_utc: date, days: int
     ) -> list[TimelineDay]:
-        async with self._lock:
-            return await asyncio.to_thread(
-                self._get_timeline_sync, guild_id, end_date_utc, days
-            )
+        return await self._run_sync(self._get_timeline_sync, guild_id, end_date_utc, days)
 
     async def get_timeline_top_channels(
         self, guild_id: int, end_date_utc: date, days: int, limit: int = 5
     ) -> list[TopChannel]:
-        async with self._lock:
-            return await asyncio.to_thread(
-                self._get_timeline_top_channels_sync, guild_id, end_date_utc, days, limit
-            )
+        return await self._run_sync(
+            self._get_timeline_top_channels_sync, guild_id, end_date_utc, days, limit
+        )
 
     async def get_user_stats(
         self, guild_id: int, user_id: int, end_date_utc: date, days: int
     ) -> UserStats:
-        async with self._lock:
-            return await asyncio.to_thread(
-                self._get_user_stats_sync, guild_id, user_id, end_date_utc, days
-            )
+        return await self._run_sync(
+            self._get_user_stats_sync, guild_id, user_id, end_date_utc, days
+        )
 
     async def get_member_activity_summary(
         self,
@@ -294,14 +508,13 @@ class ActivityStore:
         end_date_utc: date,
     ) -> dict:
         """Summarize retained observations, not a member's lifetime activity."""
-        async with self._lock:
-            return await asyncio.to_thread(
-                self._get_member_activity_summary_sync,
-                guild_id,
-                user_id,
-                start_date_utc,
-                end_date_utc,
-            )
+        return await self._run_sync(
+            self._get_member_activity_summary_sync,
+            guild_id,
+            user_id,
+            start_date_utc,
+            end_date_utc,
+        )
 
     async def get_user_channel_stats(
         self,
@@ -313,17 +526,16 @@ class ActivityStore:
         end_date_utc: date,
         days: int,
     ) -> UserStats:
-        async with self._lock:
-            return await asyncio.to_thread(
-                self._get_user_channel_stats_sync,
-                guild_id,
-                user_id,
-                channel_id,
-                thread_id,
-                include_threads,
-                end_date_utc,
-                days,
-            )
+        return await self._run_sync(
+            self._get_user_channel_stats_sync,
+            guild_id,
+            user_id,
+            channel_id,
+            thread_id,
+            include_threads,
+            end_date_utc,
+            days,
+        )
 
     async def get_user_channel_distribution(
         self,
@@ -333,15 +545,14 @@ class ActivityStore:
         days: int,
         limit: int = 10,
     ) -> UserChannelDistribution:
-        async with self._lock:
-            return await asyncio.to_thread(
-                self._get_user_channel_distribution_sync,
-                guild_id,
-                user_id,
-                end_date_utc,
-                days,
-                limit,
-            )
+        return await self._run_sync(
+            self._get_user_channel_distribution_sync,
+            guild_id,
+            user_id,
+            end_date_utc,
+            days,
+            limit,
+        )
 
     async def get_channel_user_counts(
         self,
@@ -351,15 +562,14 @@ class ActivityStore:
         end_date_utc: date,
         days: int,
     ) -> list[ChannelUserCount]:
-        async with self._lock:
-            return await asyncio.to_thread(
-                self._get_channel_user_counts_sync,
-                guild_id,
-                channel_id,
-                thread_id,
-                end_date_utc,
-                days,
-            )
+        return await self._run_sync(
+            self._get_channel_user_counts_sync,
+            guild_id,
+            channel_id,
+            thread_id,
+            end_date_utc,
+            days,
+        )
 
     async def get_guild_user_counts(
         self,
@@ -368,14 +578,13 @@ class ActivityStore:
         days: int,
         limit: int,
     ) -> list[ChannelUserCount]:
-        async with self._lock:
-            return await asyncio.to_thread(
-                self._get_guild_user_counts_sync,
-                guild_id,
-                end_date_utc,
-                days,
-                limit,
-            )
+        return await self._run_sync(
+            self._get_guild_user_counts_sync,
+            guild_id,
+            end_date_utc,
+            days,
+            limit,
+        )
 
     async def get_channel_timeline(
         self,
@@ -385,85 +594,66 @@ class ActivityStore:
         end_date_utc: date,
         days: int,
     ) -> list[ChannelTimelineDay]:
-        async with self._lock:
-            return await asyncio.to_thread(
-                self._get_channel_timeline_sync,
-                guild_id,
-                channel_id,
-                thread_id,
-                end_date_utc,
-                days,
-            )
+        return await self._run_sync(
+            self._get_channel_timeline_sync,
+            guild_id,
+            channel_id,
+            thread_id,
+            end_date_utc,
+            days,
+        )
 
     async def verify_open_day_consistency(
         self, guild_id: int, date_utc: date
     ) -> ActivityConsistencyReport:
-        async with self._lock:
-            return await asyncio.to_thread(
-                self._verify_open_day_consistency_sync,
-                guild_id,
-                date_utc,
-            )
+        return await self._run_sync(
+            self._verify_open_day_consistency_sync,
+            guild_id,
+            date_utc,
+        )
 
     async def get_database_stats(self) -> ActivityDatabaseStats:
-        async with self._lock:
-            return await asyncio.to_thread(self._get_database_stats_sync)
+        return await self._run_sync(self._get_database_stats_sync)
 
     async def count_detail_rows_older_than(self, guild_id: int, cutoff_date_utc: date) -> int:
-        async with self._lock:
-            return await asyncio.to_thread(
-                self._count_rows_older_than_sync,
-                "activity_user_channel_day",
-                guild_id,
-                cutoff_date_utc,
-            )
+        return await self._run_sync(
+            self._count_rows_older_than_sync,
+            "activity_user_channel_day",
+            guild_id,
+            cutoff_date_utc,
+        )
 
     async def prune_detail_rows_older_than(self, guild_id: int, cutoff_date_utc: date) -> int:
-        async with self._lock:
-            return await asyncio.to_thread(
-                self._prune_rows_older_than_sync,
-                "activity_user_channel_day",
-                guild_id,
-                cutoff_date_utc,
-            )
+        return await self._run_sync(
+            self._prune_rows_older_than_sync,
+            "activity_user_channel_day",
+            guild_id,
+            cutoff_date_utc,
+        )
 
     async def count_history_rows_older_than(
         self, guild_id: int, cutoff_date_utc: date
     ) -> tuple[int, int, int]:
-        async with self._lock:
-            return await asyncio.to_thread(
-                self._count_history_rows_older_than_sync, guild_id, cutoff_date_utc
-            )
+        return await self._run_sync(
+            self._count_history_rows_older_than_sync, guild_id, cutoff_date_utc
+        )
 
     async def prune_history_rows_older_than(
         self, guild_id: int, cutoff_date_utc: date
     ) -> tuple[int, int, int]:
-        async with self._lock:
-            return await asyncio.to_thread(
-                self._prune_history_rows_older_than_sync, guild_id, cutoff_date_utc
-            )
+        return await self._run_sync(
+            self._prune_history_rows_older_than_sync, guild_id, cutoff_date_utc
+        )
 
     async def delete_history_for_date(self, guild_id: int, date_utc: date) -> tuple[int, int, int]:
-        async with self._lock:
-            return await asyncio.to_thread(
-                self._delete_history_for_date_sync, guild_id, date_utc
-            )
-
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self._path, timeout=5)
-        conn.execute("PRAGMA foreign_keys = ON")
-        conn.execute("PRAGMA busy_timeout = 5000")
-        conn.execute("PRAGMA journal_mode = WAL")
-        return conn
+        return await self._run_sync(
+            self._delete_history_for_date_sync, guild_id, date_utc
+        )
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
-        conn = self._connect()
-        try:
-            with conn:
-                yield conn
-        finally:
-            conn.close()
+        with self._db.transaction() as conn:
+            yield conn
 
     def _delete_user_everywhere_sync(self, user_id: int) -> None:
         with self._connection() as conn:
@@ -610,106 +800,124 @@ class ActivityStore:
                 """
             )
 
-    def _record_message_sync(
-        self,
-        guild_id: int,
-        date_utc: date,
-        hour_utc: int,
-        user_id: int,
-        channel_id: int,
-        thread_id: int | None,
-        now_utc: datetime,
-        emojis: Sequence[EmojiInfo],
-    ) -> None:
-        date_key = date_utc.isoformat()
-        stored_thread_id = thread_id or NO_THREAD_ID
-        now_key = now_utc.isoformat()
+    def _apply_batch_sync(self, batch: _PendingActivityBatch) -> None:
         with self._connection() as conn:
-            self._begin_emoji_tracking_with_conn(conn, guild_id, date_utc)
-            conn.execute(
-                """
-                INSERT INTO activity_open_day
-                    (guild_id, date_utc, started_at_utc, last_seen_at_utc)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(guild_id) DO UPDATE SET
-                    date_utc = excluded.date_utc,
-                    last_seen_at_utc = excluded.last_seen_at_utc
-                """,
-                (guild_id, date_key, now_key, now_key),
-            )
-            self._increment_counter(
-                conn,
-                "activity_user_day",
-                ("guild_id", "date_utc", "user_id"),
-                (guild_id, date_key, user_id),
-            )
-            self._increment_counter(
-                conn,
-                "activity_channel_day",
-                ("guild_id", "date_utc", "channel_id", "thread_id"),
-                (guild_id, date_key, channel_id, stored_thread_id),
-            )
-            self._increment_counter(
-                conn,
-                "activity_hour_day",
-                ("guild_id", "date_utc", "hour_utc"),
-                (guild_id, date_key, hour_utc),
-            )
-            self._increment_counter(
-                conn,
-                "activity_user_channel_day",
-                ("guild_id", "date_utc", "user_id", "channel_id", "thread_id"),
-                (guild_id, date_key, user_id, channel_id, stored_thread_id),
-            )
-            for emoji in {emoji.emoji_id: emoji for emoji in emojis}.values():
-                self._record_emoji_with_conn(
-                    conn, guild_id, date_utc, thread_id or channel_id, emoji, 1, 0
+            if batch.emoji_tracking:
+                conn.executemany(
+                    "INSERT INTO activity_emoji_tracking VALUES (?, ?) "
+                    "ON CONFLICT(guild_id) DO NOTHING",
+                    [
+                        (guild_id, started_on.isoformat())
+                        for guild_id, started_on in batch.emoji_tracking.items()
+                    ],
                 )
-
-    def _record_emoji_with_conn(
-        self, conn: sqlite3.Connection, guild_id: int, day: date, channel_id: int,
-        emoji: EmojiInfo, message_uses: int, reaction_delta: int,
-    ) -> None:
-        conn.execute(
-            """
-            INSERT INTO activity_emoji_metadata VALUES (?, ?, ?, ?)
-            ON CONFLICT(guild_id, emoji_id) DO UPDATE SET
-                name = excluded.name, animated = excluded.animated
-            """,
-            (guild_id, emoji.emoji_id, emoji.name, int(emoji.animated)),
-        )
-        conn.execute(
-            """
-            INSERT INTO activity_emoji_day VALUES (?, ?, ?, ?, ?, ?)
-            ON CONFLICT(guild_id, date_utc, channel_id, emoji_id) DO UPDATE SET
-                message_uses = message_uses + excluded.message_uses,
-                reaction_delta = reaction_delta + excluded.reaction_delta
-            """,
-            (guild_id, day.isoformat(), channel_id, emoji.emoji_id, message_uses, reaction_delta),
-        )
-        conn.execute(
-            """
-            INSERT INTO activity_emoji_total VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(guild_id, channel_id, emoji_id) DO UPDATE SET
-                message_uses = message_uses + excluded.message_uses,
-                reaction_delta = reaction_delta + excluded.reaction_delta
-            """,
-            (guild_id, channel_id, emoji.emoji_id, message_uses, reaction_delta),
-        )
-
-    def _record_emoji_reaction_sync(
-        self, guild_id: int, day: date, channel_id: int, emoji: EmojiInfo, delta: int
-    ) -> None:
-        with self._connection() as conn:
-            self._begin_emoji_tracking_with_conn(conn, guild_id, day)
-            self._record_emoji_with_conn(conn, guild_id, day, channel_id, emoji, 0, delta)
-            conn.execute(
-                """
-                INSERT INTO activity_open_day VALUES (?, ?, ?, ?)
-                ON CONFLICT(guild_id) DO NOTHING
-                """,
-                (guild_id, day.isoformat(), day.isoformat(), day.isoformat()),
-            )
+            if batch.open_day_started:
+                conn.executemany(
+                    """
+                    INSERT INTO activity_open_day VALUES (?, ?, ?, ?)
+                    ON CONFLICT(guild_id) DO NOTHING
+                    """,
+                    [
+                        (guild_id, date_key, started_at, started_at)
+                        for guild_id, (date_key, started_at) in batch.open_day_started.items()
+                    ],
+                )
+            if batch.open_day_messages:
+                conn.executemany(
+                    """
+                    INSERT INTO activity_open_day
+                        (guild_id, date_utc, started_at_utc, last_seen_at_utc)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(guild_id) DO UPDATE SET
+                        date_utc = excluded.date_utc,
+                        last_seen_at_utc = excluded.last_seen_at_utc
+                    """,
+                    [
+                        (guild_id, date_key, started_at, last_seen)
+                        for guild_id, (date_key, started_at, last_seen)
+                        in batch.open_day_messages.items()
+                    ],
+                )
+            if batch.user_day:
+                conn.executemany(
+                    """
+                    INSERT INTO activity_user_day (guild_id, date_utc, user_id, message_count)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(guild_id, date_utc, user_id) DO UPDATE SET
+                        message_count = message_count + excluded.message_count
+                    """,
+                    [(*key, count) for key, count in batch.user_day.items()],
+                )
+            if batch.channel_day:
+                conn.executemany(
+                    """
+                    INSERT INTO activity_channel_day
+                        (guild_id, date_utc, channel_id, thread_id, message_count)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(guild_id, date_utc, channel_id, thread_id) DO UPDATE SET
+                        message_count = message_count + excluded.message_count
+                    """,
+                    [(*key, count) for key, count in batch.channel_day.items()],
+                )
+            if batch.hour_day:
+                conn.executemany(
+                    """
+                    INSERT INTO activity_hour_day (guild_id, date_utc, hour_utc, message_count)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(guild_id, date_utc, hour_utc) DO UPDATE SET
+                        message_count = message_count + excluded.message_count
+                    """,
+                    [(*key, count) for key, count in batch.hour_day.items()],
+                )
+            if batch.user_channel_day:
+                conn.executemany(
+                    """
+                    INSERT INTO activity_user_channel_day
+                        (guild_id, date_utc, user_id, channel_id, thread_id, message_count)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(guild_id, date_utc, user_id, channel_id, thread_id) DO UPDATE SET
+                        message_count = message_count + excluded.message_count
+                    """,
+                    [(*key, count) for key, count in batch.user_channel_day.items()],
+                )
+            if batch.emoji_metadata:
+                conn.executemany(
+                    """
+                    INSERT INTO activity_emoji_metadata VALUES (?, ?, ?, ?)
+                    ON CONFLICT(guild_id, emoji_id) DO UPDATE SET
+                        name = excluded.name, animated = excluded.animated
+                    """,
+                    [
+                        (guild_id, emoji_id, name, animated)
+                        for (guild_id, emoji_id), (name, animated) in batch.emoji_metadata.items()
+                    ],
+                )
+            if batch.emoji_day:
+                conn.executemany(
+                    """
+                    INSERT INTO activity_emoji_day VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(guild_id, date_utc, channel_id, emoji_id) DO UPDATE SET
+                        message_uses = message_uses + excluded.message_uses,
+                        reaction_delta = reaction_delta + excluded.reaction_delta
+                    """,
+                    [
+                        (*key, counts[0], counts[1])
+                        for key, counts in batch.emoji_day.items()
+                    ],
+                )
+            if batch.emoji_total:
+                conn.executemany(
+                    """
+                    INSERT INTO activity_emoji_total VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(guild_id, channel_id, emoji_id) DO UPDATE SET
+                        message_uses = message_uses + excluded.message_uses,
+                        reaction_delta = reaction_delta + excluded.reaction_delta
+                    """,
+                    [
+                        (*key, counts[0], counts[1])
+                        for key, counts in batch.emoji_total.items()
+                    ],
+                )
 
     def _begin_emoji_tracking_with_conn(
         self, conn: sqlite3.Connection, guild_id: int, started_on: date,
@@ -798,25 +1006,6 @@ class ActivityStore:
         with self._connection() as conn:
             for table in EMOJI_ACTIVITY_TABLES:
                 conn.execute(f"DELETE FROM {table} WHERE guild_id = ?", (guild_id,))
-
-    def _increment_counter(
-        self,
-        conn: sqlite3.Connection,
-        table: str,
-        key_columns: tuple[str, ...],
-        key_values: tuple[object, ...],
-    ) -> None:
-        columns = (*key_columns, "message_count")
-        placeholders = ", ".join("?" for _ in columns)
-        assignments = "message_count = message_count + 1"
-        conn.execute(
-            f"""
-            INSERT INTO {table} ({", ".join(columns)})
-            VALUES ({placeholders})
-            ON CONFLICT({", ".join(key_columns)}) DO UPDATE SET {assignments}
-            """,
-            (*key_values, 1),
-        )
 
     def _close_stale_days_sync(
         self, guild_id: int, current_date_utc: date, member_count: int
