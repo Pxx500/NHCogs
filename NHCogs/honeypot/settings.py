@@ -574,8 +574,6 @@ DETECTION_SETTING_KEYS = frozenset(
         "honeypot_channels",
         "mute_role",
         "joinwatch_auto_role_id",
-        "purge_backward_seconds",
-        "purge_forward_seconds",
         "whitelisted_roles",
         "spam_enabled",
         "spam_action",
@@ -586,8 +584,6 @@ DETECTION_SETTING_KEYS = frozenset(
         "imagescan_detector_threshold",
         "review_enabled",
         "review_channel",
-        "review_kick_fail_warning",
-        "automated_kick_fail_warning",
         "whitelist_mode",
         "scam_keywords",
         "attachment_patterns",
@@ -609,9 +605,7 @@ GIF_DETECTOR_SETTING_KEYS = frozenset(
 )
 JOINWATCH_SETTING_KEYS = frozenset(
     {
-        "action",
         "automated_kick_fail_warning",
-        "purge_forward_seconds",
         "joinwatch_enabled",
         "joinwatch_alert_enabled",
         "joinwatch_channel",

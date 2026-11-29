@@ -5,6 +5,7 @@ import copy
 import importlib
 import logging
 from collections.abc import Mapping
+from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -209,6 +210,72 @@ class HotConfigReadTests(DetectionPipelineTestCase):
                 self.assertEqual(group.full_map_reads(), [])
                 self.assertNotIn(("stats",), group.reads)
                 self.assertNotIn(("joinwatch_enabled",), group.reads)
+
+    async def test_joinwatch_timer_and_member_join_read_only_joinwatch_keys(self):
+        with TemporaryDirectory() as directory:
+            with _isolated_honeypot_modules(Path(directory)) as honeypot:
+                joinwatch = importlib.import_module("NHCogs.honeypot.joinwatch")
+                settings_mod = importlib.import_module("NHCogs.honeypot.settings")
+
+                cog = honeypot.Honeypot(_Bot(), _operational_support())
+                cog.bot.cog_disabled_in_guild = mock.AsyncMock(return_value=False)
+                await asyncio.to_thread(cog._case_store.initialize)
+                cog._case_store.cutover_source = lambda _gid: "sqlite"
+                guild = SimpleNamespace(
+                    id=100,
+                    get_role=lambda _role_id: None,
+                    get_channel=lambda _channel_id: None,
+                    get_thread=lambda _thread_id: None,
+                )
+                cog.bot.guilds = [guild]
+                group = _RecordingGroup(
+                    {
+                        "joinwatch_enabled": True,
+                        "joinwatch_captcha_enabled": True,
+                        "joinwatch_min_age_hours": 24,
+                        **_filled_maps(),
+                    }
+                )
+                cog.config = SimpleNamespace(guild=lambda _guild: group)
+                cog._joinwatch_verification = None
+
+                await joinwatch.joinwatch_auto_role_loop(cog)
+
+                loop_keys = {read[0] for read in group.reads}
+                self.assertEqual(group.all_calls, 0)
+                self.assertEqual(group.full_map_reads(), [])
+                self.assertTrue(loop_keys.issubset(settings_mod.JOINWATCH_SETTING_KEYS))
+
+                group.reads.clear()
+                member = SimpleNamespace(
+                    id=200,
+                    guild=guild,
+                    bot=False,
+                    roles=[],
+                    name="Newbie",
+                    display_name="Newbie",
+                    mention="<@200>",
+                    display_avatar=None,
+                    created_at=datetime.now(timezone.utc),
+                    joined_at=None,
+                )
+                published = {}
+
+                async def capture_publish(_cog, _guild, incident, *_args, **_kwargs):
+                    published["incident"] = incident
+
+                with mock.patch.object(
+                    joinwatch.joinwatch_publication,
+                    "publish_joinwatch_incident",
+                    capture_publish,
+                ):
+                    await joinwatch._on_member_join_locked(cog, member)
+
+                join_keys = {read[0] for read in group.reads}
+                self.assertEqual(group.all_calls, 0)
+                self.assertEqual(group.full_map_reads(), [])
+                self.assertTrue(join_keys.issubset(settings_mod.JOINWATCH_SETTING_KEYS))
+                self.assertTrue(published["incident"]["captcha_enabled"])
 
     async def test_intent_backlog_queue_reads_only_detector_toggles_without_all(self):
         with TemporaryDirectory() as directory:
