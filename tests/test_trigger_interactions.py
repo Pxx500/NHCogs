@@ -104,6 +104,41 @@ class TriggerInteractionTests(unittest.IsolatedAsyncioTestCase):
                 await self.invoke_setting("global-filter blacklist remove")
             change.assert_not_awaited()
 
+    async def test_root_summary_and_cooldown_help_use_the_live_prefix_and_saved_settings(self):
+        self.ctx.prefix = "??"
+        self.ctx.me.id = 100
+        self.ctx.command = self.cog.trigger
+        await self.cog.trigger.callback(self.cog, self.ctx)
+        fields = self.ctx.send.await_args.kwargs["embed"].fields
+        self.assertIn("0 enabled, 0 disabled", fields[0].value)
+        self.assertIn("Server filter: off", fields[0].value)
+        self.assertEqual(fields[0].value.count("0 s (off)"), 2)
+
+        catalog = self.cog.catalog(self.guild)
+        catalog.save(Rule(name="on", phrase="one", response="yes"))
+        catalog.save(Rule(name="off", phrase="two", response="no", enabled=False))
+        catalog.set_cooldowns(10, 60)
+        for mode in ("whitelist", "blacklist"):
+            catalog.change_filter(mode, 42, add=True)
+            self.ctx.command = self.cog.trigger
+            await self.cog.trigger.callback(self.cog, self.ctx)
+            summary, menu = self.ctx.send.await_args.kwargs["embed"].fields
+            self.assertIn("1 enabled, 1 disabled", summary.value)
+            self.assertIn(f"Server filter: {mode} (1 channel)", summary.value)
+            self.assertIn("10 s", summary.value)
+            self.assertIn("60 s", summary.value)
+            catalog.change_filter(mode, 42, add=False)
+
+        read = "`??trigger cooldown`"
+        write = "`??trigger cooldown <any_reply> <same_trigger>`"
+        self.assertIn(read, menu.value)
+        self.assertIn(write, menu.value)
+        await self.invoke_setting("cooldown")
+        self.assertIn(write, self.ctx.send.await_args.args[0])
+        help_text = self.ctx.command.format_help_for_context(self.ctx)
+        self.assertIn(read, help_text)
+        self.assertIn(write, help_text)
+
     async def test_prefix_dispatch_shows_direct_children_and_routes_filter_actions(self):
         self.guild.text_channels = []
         self.guild.get_channel.return_value = None

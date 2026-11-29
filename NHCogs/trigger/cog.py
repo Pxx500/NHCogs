@@ -15,6 +15,9 @@ from .editor import QUIET, Editor, channel_list, notice, rule_embed
 from .rules import COOLDOWN_ERROR, MAX_SECONDS, Catalog, Rule
 
 DISCORD_TEXT_LIMIT = 2000
+COOLDOWN_ARGUMENTS = "<any_reply> <same_trigger>"
+COOLDOWN_READ_HELP = "Show both cooldowns"
+COOLDOWN_WRITE_HELP = "Set both cooldowns in seconds"
 
 
 def filter_lines(guild, catalog, lists=("whitelist", "blacklist")):
@@ -24,9 +27,12 @@ def filter_lines(guild, catalog, lists=("whitelist", "blacklist")):
 
 
 def cooldown_lines(catalog):
+    def interval(seconds):
+        return f"{seconds} s" if seconds else "0 s (off)"
+
     return [
-        f"Between any trigger replies in a channel: {catalog.any_reply} s",
-        f"Between repeats of the same trigger in a channel: {catalog.same_trigger} s",
+        f"Between any trigger replies in a channel: {interval(catalog.any_reply)}",
+        f"Between repeats of the same trigger in a channel: {interval(catalog.same_trigger)}",
     ]
 
 
@@ -138,7 +144,20 @@ class MessageTriggers(commands.Cog):
     @commands.guild_only()
     async def trigger(self, ctx: commands.Context):
         """Manage automatic replies to server messages"""
-        await send_group_overview(ctx)
+        catalog = self.catalog(ctx.guild)
+        enabled = sum(rule.enabled for rule in catalog.rules.values())
+        filter_summary = "off"
+        for mode, channels in (("whitelist", catalog.whitelist), ("blacklist", catalog.blacklist)):
+            if channels:
+                count = len(channels)
+                filter_summary = f"{mode} ({count} {'channel' if count == 1 else 'channels'})"
+                break
+        summary = "\n".join([
+            f"Triggers: {enabled} enabled, {len(catalog.rules) - enabled} disabled",
+            f"Server filter: {filter_summary}",
+            *cooldown_lines(catalog),
+        ])
+        await send_group_overview(ctx, extra_fields=[("Current settings", summary)])
 
     def catalog(self, guild):
         if guild.id not in self.catalogs:
@@ -322,10 +341,14 @@ class MessageTriggers(commands.Cog):
 
     @trigger.command(
         name="cooldown",
-        usage="[any_reply same_trigger]",
+        usage=COOLDOWN_ARGUMENTS,
+        brief=COOLDOWN_WRITE_HELP,
+        extras={"read_help": COOLDOWN_READ_HELP},
         ignore_extra=False,
         help=(
             "Show or set reply cooldowns for all triggers on this server\n\n"
+            f"`[p]trigger cooldown` - {COOLDOWN_READ_HELP}\n"
+            f"`[p]trigger cooldown {COOLDOWN_ARGUMENTS}` - {COOLDOWN_WRITE_HELP}\n\n"
             "any_reply: seconds between any trigger replies in the same channel\n"
             "same_trigger: seconds before the same trigger can reply again in that channel\n"
             "Use 0 to disable either cooldown or up to 86400 seconds"
@@ -344,7 +367,7 @@ class MessageTriggers(commands.Cog):
         if any_reply is None:
             await listing(ctx, [
                 *cooldown_lines(self.catalog(ctx.guild)),
-                f"`{ctx.clean_prefix}{ctx.command.qualified_name} <any_reply> <same_trigger>`",
+                f"`{ctx.clean_prefix}{ctx.command.qualified_name} {ctx.command.usage}`",
             ])
             return
         if same_trigger is None:

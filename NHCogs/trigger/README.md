@@ -1,6 +1,8 @@
 # Message triggers
 
-Moderators with server-wide Manage Messages can configure automatic replies to words and phrases. `[p]` is the active Redbot prefix. Run `[p]trigger` for the command overview.
+Moderators with server-wide Manage Messages can configure automatic replies to words and phrases. `[p]` is the active Redbot prefix.
+
+Run `[p]trigger` to see how many triggers are enabled or disabled, the active server filter and its channel count, and both cooldowns in seconds. An empty server filter shows `off`. A cooldown of `0 s (off)` allows replies without waiting for that interval. The available commands appear below these settings.
 
 | Command | What it does |
 |---|---|

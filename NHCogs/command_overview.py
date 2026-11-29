@@ -136,6 +136,9 @@ async def send_group_overview(
         signature = public_usage(child)
         short_doc = getattr(child, "short_doc", "") or ""
         usage = f"{ctx.clean_prefix}{child.qualified_name}"
+        read_help = getattr(child, "extras", {}).get("read_help")
+        if read_help:
+            command_lines.append(f"`{usage}` - {read_help}")
         if isinstance(signature, str) and signature.strip():
             usage = f"{usage} {signature.strip()}"
         command_lines.append(f"`{usage}` - {short_doc}")

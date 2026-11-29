@@ -10,11 +10,17 @@ When a moderator runs a command group without arguments, show each available pat
 - If a path reaches a group with multiple visible subcommands, show how to invoke that group and stop there. Running the group shows the next set of choices.
 - Ignore hidden subcommands when identifying branches and building the overview.
 
-In a private moderator channel an overview may also show current values. In a public channel it shows syntax only and says to run the command in a private moderator channel. Overview output does not ping anyone.
+Show a short state summary before the command list when it helps moderators understand how the feature currently behaves. The next-branch rule limits command paths. A summary can include settings from deeper in the tree.
+
+Show short values with their units and explain special values such as `0 s (off)`. For collections, show a count in the parent and the entries in the command that manages them. For example, the trigger overview shows enabled and disabled counts, the active server filter and its channel count, and both cooldowns.
+
+Apply the same visibility rules to a summary as to the underlying settings. Show private settings in a private moderator channel. In a public channel, keep private values and counts hidden and direct moderators to a private channel. Overview output does not ping anyone.
 
 Each listed line is `` `{prefix}{qualified name} {usage}` - {short help} ``. The public usage string wins over the callback parameter name. A nullable setting documents `[channel|clear]` even when the parameter is only named `channel`.
 
 ## Missing and omitted arguments
+
+Use the same argument names, order and brackets in the overview, command help, setting readout and cog README. Define the runtime syntax once. If one invocation reads a setting and another requires several arguments together, list both forms separately. For example, `[p]trigger cooldown` reads both intervals and `[p]trigger cooldown <any_reply> <same_trigger>` sets them together. Repeat the write form below the saved values. Set the command's `usage` to the write arguments, `brief` to its write description and `extras["read_help"]` to its read description to display both overview lines.
 
 When a command requires arguments and is invoked without any, show its help with the full syntax. Include the active prefix, required arguments, optional arguments, and each supported invocation form. For example, both `chatchart` and `emojichart` should show their own syntax when invoked without arguments.
 
