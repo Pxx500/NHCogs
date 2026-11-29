@@ -835,13 +835,13 @@ async def _admit_message(
     *,
     event_source: str,
     evidence_source: str,
-) -> None:
+) -> bool:
     configured = await _eligible_settings(cog, message)
     if configured is None:
-        return
+        return False
     guild = message.guild
     if not _remember_message(cog, (guild.id, message.id)):
-        return
+        return True
     animated = (
         configured.gif_detector_animation_enabled
         and guild.id not in cog._gif_detector_animated_guilds
@@ -878,6 +878,7 @@ async def _admit_message(
             ),
         )
     await _record_gif_hit(cog, message, configured)
+    return True
 
 
 async def on_message(cog: Any, message: Any) -> bool:
@@ -887,13 +888,13 @@ async def on_message(cog: Any, message: Any) -> bool:
         content=getattr(message, "content", ""),
     )
     if evidence_source is not None:
-        await _admit_message(
+        return await _admit_message(
             cog,
             message,
             event_source="create",
             evidence_source=evidence_source,
         )
-    return evidence_source is not None
+    return False
 
 
 async def schedule_remote_media_fallback(
@@ -902,7 +903,7 @@ async def schedule_remote_media_fallback(
     *,
     candidate: str | None = None,
     event_source: str = "create",
-) -> None:
+) -> bool:
     """Schedule final remote animation classification for supported images."""
 
     message_candidates = tuple(_remote_media_candidates(message))
@@ -910,13 +911,13 @@ async def schedule_remote_media_fallback(
         (candidate, *message_candidates) if candidate is not None else message_candidates
     )
     if not candidates:
-        return
+        return False
     if await _eligible_settings(cog, message) is None:
-        return
+        return False
     key = (message.guild.id, message.id)
     async with cog._gif_detector_rate_lock:
         if key in cog._gif_detector_remote_media_in_flight:
-            return
+            return True
         cog._gif_detector_remote_media_in_flight.add(key)
 
     async def inspect() -> None:
@@ -957,6 +958,7 @@ async def schedule_remote_media_fallback(
                 cog._gif_detector_remote_media_in_flight.discard(key)
 
     _spawn(cog, inspect())
+    return True
 
 
 async def on_raw_message_edit(cog: Any, payload: Any) -> None:

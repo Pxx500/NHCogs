@@ -292,17 +292,36 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
             )
             subject = module.NHModeration(bot, _operational_support())
             subject._mark_operational_recovered = mock.AsyncMock()
+            config = subject.config.guild(guild)
+            await config.set_raw("message_filter_groups", value={"ads": {"phrases": ["spam"]}})
+            overview_discord = module.send_group_overview.__globals__["discord"]
+            with (
+                mock.patch.object(overview_discord, "Embed", _OverviewEmbed),
+                mock.patch.object(type(config), "all", side_effect=AssertionError("gallery read unrelated settings")),
+            ):
+                await subject.nhmod_gallery.callback(subject, ctx)
+            ctx.send.assert_awaited_once()
+            fields = {field.name: field.value for field in ctx.send.await_args.kwargs["embed"].fields}
+            self.assertIn("No gallery channels configured", fields["Gallery channels"])
+            for subcommand in ("add", "remove", "role", "time"):
+                self.assertIn(f"!nhmod gallery {subcommand}", fields["Commands"])
+            self.assertIn("none", fields["Exempt role"])
+            self.assertEqual(fields["Deletion delay"], "0s")
+
+            await subject._settings_store.initialize()
+            await subject.nhmod_gallery_role.callback(subject, ctx, role=SimpleNamespace(id=42, mention="<@&42>", guild=guild))
+            await subject.nhmod_gallery_time.callback(subject, ctx, 7)
             await subject.nhmod_gallery_add.callback(subject, ctx, gallery)
 
             ctx.send.reset_mock()
-            overview_discord = module.send_group_overview.__globals__["discord"]
             with mock.patch.object(overview_discord, "Embed", _OverviewEmbed):
                 await subject.nhmod_gallery.callback(subject, ctx)
-            self.assertIn(("<#20>",), [call.args for call in ctx.send.await_args_list])
-            overview = ctx.send.await_args.kwargs["embed"]
-            commands = "\n".join(field.value for field in overview.fields)
-            self.assertIn("!nhmod gallery add", commands)
-            self.assertIn("!nhmod gallery remove", commands)
+            fields = {field.name: field.value for field in ctx.send.await_args.kwargs["embed"].fields}
+            self.assertEqual(fields["Gallery channels"], "<#20>")
+            self.assertEqual(fields["Exempt role"], "<@&42>")
+            self.assertEqual(fields["Deletion delay"], "7s")
+            await subject.nhmod_gallery_role.callback(subject, ctx)
+            await subject.nhmod_gallery_time.callback(subject, ctx, 0)
 
             for channel, attachments, deleted in (
                 (gallery, (), True),
@@ -323,16 +342,42 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
             ctx.send.reset_mock()
             with mock.patch.object(overview_discord, "Embed", _OverviewEmbed):
                 await subject.nhmod_gallery.callback(subject, ctx)
-            self.assertIn("20", ctx.send.await_args_list[0].args[0])
-            self.assertNotIn("<#20>", ctx.send.await_args_list[0].args[0])
+            fields = {field.name: field.value for field in ctx.send.await_args.kwargs["embed"].fields}
+            self.assertEqual(fields["Gallery channels"], "Unavailable channel: 20")
             with self.assertRaises(module.commands.UserFeedbackCheckFailure):
                 await subject.nhmod_gallery_remove.callback(subject, ctx, 999)
             await subject.nhmod_gallery_remove.callback(subject, ctx, gallery.id)
-            self.assertEqual(await subject.config.guild(guild).get_raw("gallery_channel_ids"), [])
+            self.assertEqual(await subject._settings_store.load_galleries(), {})
             message = SimpleNamespace(guild=guild, channel=gallery, author=SimpleNamespace(id=60),
                                       attachments=(), delete=mock.AsyncMock())
             await subject.on_message(message)
             message.delete.assert_not_awaited()
+
+    async def test_gallery_settings_survive_reload_and_cleanup_is_scoped_to_the_guild(self):
+        with loaded_nhmoderation() as module:
+            guild = SimpleNamespace(id=10)
+            ctx = SimpleNamespace(guild=guild, send=mock.AsyncMock())
+            subject = module.NHModeration(SimpleNamespace(), _operational_support())
+            await subject._settings_store.initialize()
+            await asyncio.gather(
+                subject._set_gallery_channel(guild, 20, enabled=True),
+                subject.nhmod_gallery_role.callback(subject, ctx, role=SimpleNamespace(id=30, guild=guild, mention="<@&30>")),
+                subject.nhmod_gallery_time.callback(subject, ctx, 15),
+            )
+            await subject._set_gallery_channel(SimpleNamespace(id=11), 21, enabled=True)
+
+            restarted = module.NHModeration(SimpleNamespace(), _operational_support())
+            restarted._weekly_scheduler = mock.AsyncMock()
+            restarted._startup_catchup = mock.AsyncMock()
+            await restarted.cog_load()
+            try:
+                self.assertEqual(restarted._galleries[10], module.GallerySettings(frozenset({20}), 30, 15))
+                await restarted.on_guild_remove(guild)
+                self.assertEqual(await restarted._settings_store.load_galleries(), {
+                    11: module.GallerySettings(frozenset({21})),
+                })
+            finally:
+                await restarted.cog_unload()
 
     async def test_saved_gallery_pauses_when_message_content_grant_is_lost(self):
         with loaded_nhmoderation() as module:
@@ -345,7 +390,8 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
                 application_flags=flags,
             )
             subject = module.NHModeration(bot, _operational_support())
-            await subject.config.guild_from_id(10).set_raw("gallery_channel_ids", value=[20])
+            await subject._settings_store.initialize()
+            await subject._settings_store.save_gallery(10, module.GallerySettings(frozenset({20})))
             subject.history.initialize = mock.AsyncMock()
             subject._operational_errors.initialize = mock.AsyncMock()
             subject._weekly_scheduler = mock.AsyncMock()
@@ -415,15 +461,15 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
         with loaded_nhmoderation() as module:
             subject = module.NHModeration(SimpleNamespace(), _operational_support())
             ctx = SimpleNamespace(guild=SimpleNamespace(id=10), send=mock.AsyncMock())
-            config = subject.config.guild(ctx.guild)
+            await subject._settings_store.initialize()
             for seconds in (0, 3600):
                 await subject.nhmod_gallery_time.callback(subject, ctx, seconds)
-                self.assertEqual(await config.get_raw("gallery_delay"), seconds)
+                self.assertEqual((await subject._settings_store.load_galleries()).get(10, module.GallerySettings()).delay, seconds)
             for seconds in (-1, 3601, 123456789012345678):
                 with self.subTest(seconds=seconds):
                     with self.assertRaises(module.commands.UserFeedbackCheckFailure):
                         await subject.nhmod_gallery_time.callback(subject, ctx, seconds)
-                    self.assertEqual(await config.get_raw("gallery_delay"), 3600)
+                    self.assertEqual((await subject._settings_store.load_galleries()).get(10, module.GallerySettings()).delay, 3600)
 
     async def test_gallery_checks_the_body_of_our_signed_slash_responses(self):
         with loaded_nhmoderation() as module:
@@ -467,8 +513,9 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
             )
             subject = module.NHModeration(bot, _operational_support())
             subject._mark_operational_recovered = mock.AsyncMock()
-            subject._gallery_channels = {10: {20}}
             guild = SimpleNamespace(id=10)
+            await subject._settings_store.initialize()
+            await subject._set_gallery_channel(guild, 20, enabled=True)
             ctx = SimpleNamespace(guild=guild, send=mock.AsyncMock())
             await subject.nhmod_gallery_role.callback(subject, ctx, role=SimpleNamespace(id=80, guild=guild, mention="<@&80>"))
             subject._message_filter_groups = {10: {"default": {"phrases": ["blocked"], "mode": "all", "channels": []}}}
@@ -495,6 +542,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
                             delete=mock.AsyncMock(),
                         )
                         subject._mark_operational_recovered.reset_mock()
+                        self.assertTrue(subject.blocks_trigger(message))
                         await subject.on_message(message)
                         if action:
                             message.delete.assert_awaited_once()
@@ -503,7 +551,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
                             message.delete.assert_not_awaited()
 
             await subject.nhmod_gallery_role.callback(subject, ctx)
-            self.assertIsNone(await subject.config.guild(guild).get_raw("gallery_role"))
+            self.assertIsNone((await subject._settings_store.load_galleries())[10].role_id)
             await subject.nhmod_gallery_time.callback(subject, ctx, 5)
             message = SimpleNamespace(guild=guild, channel=channel, author=Member(id=63, bot=False),
                                       content="plain text", embeds=[], components=[], attachments=[], is_system=lambda: False,
@@ -530,7 +578,10 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
                 delete=mock.AsyncMock(),
             )
 
+            self.assertTrue(subject.blocks_trigger(message))
             await module.NHModeration.on_message(subject, message)
+            message.content = "allowed phrase"
+            self.assertFalse(subject.blocks_trigger(message))
 
             message.delete.assert_awaited_once_with()
             subject.report_operational_error.assert_not_awaited()

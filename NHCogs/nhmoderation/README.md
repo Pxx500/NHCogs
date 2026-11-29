@@ -74,8 +74,8 @@ The `nhmod` root, all maintenance commands, and BanChart require Manage Messages
 
 | Command | Description |
 |---|---|
-| `[p]nhmod gallery` | List gallery channels |
-| `[p]nhmod gallery add <channel>` | Require an attachment or a single media link in a text channel |
+| `[p]nhmod gallery` | Show gallery commands, configured channels, exempt role, and deletion delay |
+| `[p]nhmod gallery add <channel or ID>` | Require an attachment or a single media link in a text channel |
 | `[p]nhmod gallery remove <channel or ID>` | Remove a gallery, including a deleted channel whose ID is still listed |
 | `[p]nhmod gallery role [role]` | Exempt one role across this server's galleries, or omit it to clear the exemption |
 | `[p]nhmod gallery time <seconds>` | Set the deletion delay for all galleries on this server, from 0 to 3600 seconds (default: 0, immediate) |
@@ -135,6 +135,8 @@ operational errors. Public output never includes raw exceptions, audit IDs, case
 source keys, reasons, or database identifiers.
 
 ## Stored data and deletion
+
+Gallery channel IDs, the exempt role ID, and the deletion delay are stored per server in the `gallery` table of the shared `NHCogs/settings.sqlite` database. The gallery does not store messages or attachments.
 
 NHModeration stores immutable source observations and rebuildable canonical actions. Stored fields may include guild, target, technical executor, credited moderator, and channel IDs, action type, timestamps, reasons, expiry, source identity, migration identity, attribution, synchronization cursors, and operational failures. Message filter groups, phrases, modes, and channel IDs are stored per guild in Red Config.
 
