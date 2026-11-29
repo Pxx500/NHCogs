@@ -1178,15 +1178,15 @@ class CustomCommandsListTests(unittest.IsolatedAsyncioTestCase):
         )
         await cog.CustomCommands.public_commands.callback(subject, ctx)
         description = ctx.send.call_args.kwargs["embed"].description
-        self.assertIn("!open", description)
-        self.assertIn("!allowed", description)
+        self.assertIn("/cc open", description)
+        self.assertIn("/cc allowed", description)
         self.assertNotIn("blocked", description)
-        self.assertIn("!hidden** - [redacted]", description)
-        self.assertNotIn("**!hidden** - hidden", description)
+        self.assertIn("/cc hidden** - [redacted]", description)
+        self.assertNotIn("**/cc hidden** - hidden", description)
         ctx.send.reset_mock()
         ctx.channel.id = 11
         await cog.CustomCommands.public_commands.callback(subject, ctx)
-        self.assertNotIn("!allowed", ctx.send.call_args.kwargs["embed"].description)
+        self.assertNotIn("/cc allowed", ctx.send.call_args.kwargs["embed"].description)
 
     @staticmethod
     def _subject_and_ctx(command_count=16, *, stored=None):
@@ -1249,7 +1249,7 @@ class CustomCommandsListTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first_page.footer, "Page 1/2")
         self.assertTrue(
             first_page.description.startswith(
-                r"**!command00** - \*\*first\*\* second "
+                r"**/cc command00** - \*\*first\*\* second "
             )
         )
         self.assertNotIn("simple", first_page.description)

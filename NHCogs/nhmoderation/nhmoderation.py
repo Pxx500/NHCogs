@@ -29,7 +29,6 @@ from ..gateway_capabilities import available
 from ..operational_errors import OperationalErrorReporter, OperationalFailure
 from ..ranked_donut_chart import render_ranked_donut_chart
 from ..settings_store import GallerySettings, SettingsStore
-from ..slash_response import signed_slash_body
 from .command_inputs import parse_banchart_arguments
 from .history import NHModerationHistory
 from .history_export import write_archive
@@ -74,13 +73,9 @@ def gallery_message_text(message: discord.Message, bot_user: discord.ClientUser 
     content = message.content
     if bot_user is None or message.author.id != bot_user.id:
         return content
-    metadata = message.interaction_metadata
-    if metadata is None:
-        return content
     if not content and len(message.components) == 1 and isinstance(message.components[0], discord.TextDisplay):
-        content = message.components[0].content
-    body = signed_slash_body(content, metadata.user.id)
-    return message.content if body is None else body
+        return message.components[0].content
+    return content
 
 
 class NHModeration(commands.Cog):

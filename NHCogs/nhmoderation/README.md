@@ -84,7 +84,7 @@ These commands require Manage Messages and can run in public channels. The bot n
 
 A gallery keeps a new message if it contains any attached file, or if its text contains exactly one plain HTTP(S) URL to an image or video. Captions, URL query strings, and fragments are allowed. Post the URL outside spoilers, angle brackets, parentheses, or Markdown links, and separate it from sentence punctuation with a space. For example, `photo: https://cdn.example.org/photo.png?v=1` qualifies, but `<https://cdn.example.org/photo.png?v=1>` does not. Supported extensions are JPG, JPEG, TIFF, PNG, GIF, BMP, MP4, MOV, WEBM, AVI, MKV, and WEBP, regardless of case. An embed on its own does not count.
 
-For the bot's public `/cc` responses, the gallery checks the command's output below the attribution line. A response with one plain media URL qualifies even when the bot uses a text component for a long response.
+The gallery checks the text of the bot's own messages, including long `/cc` responses sent in a single text component. The plain attribution line counts as a caption.
 
 The gallery checks the author of each message separately. A moderator's text command and a bot's text reply are both removed unless their respective authors hold the exempt role. A bot or webhook posting a file can keep it even when an ordinary user triggered the command. To keep management replies visible, run the commands outside the gallery. Discord system notices, messages inside threads, edits, and existing history are outside the gallery rule. The phrase filter still applies independently, without a gallery delay or role exemption.
 
