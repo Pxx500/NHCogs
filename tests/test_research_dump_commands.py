@@ -84,12 +84,12 @@ class ResearchDumpCommandTests(unittest.IsolatedAsyncioTestCase):
                     ctx.guild.fetch_channel = mock.AsyncMock(return_value=thread)
                     delivered = []
 
-                    async def receive(*args, **kwargs):
+                    async def receive(*args, delivered=delivered, status=ctx.send.return_value, **kwargs):
                         if "file" in kwargs:
                             with ZipFile(kwargs["file"].fp) as archive:
                                 delivered.extend(json.loads(line)["message_id"]
                                                  for line in archive.read("channel-50.jsonl").splitlines())
-                        return ctx.send.return_value
+                        return status
 
                     ctx.send.side_effect = receive
                     with (
