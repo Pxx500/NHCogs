@@ -4,13 +4,23 @@ Prefix command groups share one overview helper, `NHCogs/command_overview.py`. C
 
 ## Overviews
 
-A bare root group takes no arguments. It lists only its direct children and tells the moderator to open a category for the full list.
+When a moderator runs a command group without arguments, show each available path up to its next branch. Apply this rule at every level of the tree.
 
-A bare nested group lists every visible command under it. In a private moderator channel it may also show current values. In a public channel it shows syntax only and says to run the command in a private moderator channel. Overview output does not ping anyone.
+- If a path leads to a final command without branching, show its full invocation, including required and optional arguments.
+- If a path reaches a group with multiple visible subcommands, show how to invoke that group and stop there. Running the group shows the next set of choices.
+- Ignore hidden subcommands when identifying branches and building the overview.
 
-Hidden commands are left out of every overview.
+In a private moderator channel an overview may also show current values. In a public channel it shows syntax only and says to run the command in a private moderator channel. Overview output does not ping anyone.
 
 Each listed line is `` `{prefix}{qualified name} {usage}` - {short help} ``. The public usage string wins over the callback parameter name. A nullable setting documents `[channel|clear]` even when the parameter is only named `channel`.
+
+## Missing and omitted arguments
+
+When a command requires arguments and is invoked without any, show its help with the full syntax. Include the active prefix, required arguments, optional arguments, and each supported invocation form. For example, both `chatchart` and `emojichart` should show their own syntax when invoked without arguments.
+
+If omitting an argument is a valid invocation, perform the documented action, then show the available arguments or subcommands below the result. For a setting that supports both reading and writing, show the current value first, followed by the syntax for changing it. Include `clear` if the setting can be cleared.
+
+For example, running `!honeypot gifdetector` in a private moderator channel shows the current detector settings first, including whether detection is enabled and which channels it covers. A separate command overview follows. Under the branching rule above, that overview lists `!honeypot gifdetector channel`; running it reveals `add`, `list`, and `remove`.
 
 ## Nullable values
 
@@ -23,8 +33,6 @@ A single nullable value is one public command:
 `set` is not a documented command. A hidden `set` subcommand may keep an older longer path working, and overviews do not list it.
 
 If that command also has a real sibling, such as `reset`, the overview lists the value command and that sibling. `reset` restores a default. It is not `clear`.
-
-An argument-free group is only a category. The overview lists its visible descendants instead of the group itself.
 
 ## Stored users
 
