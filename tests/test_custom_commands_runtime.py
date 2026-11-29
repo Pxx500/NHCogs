@@ -308,7 +308,9 @@ class CustomCommandInvocationTests(unittest.IsolatedAsyncioTestCase):
         ctx.author.name = "player"
         store = SimpleNamespace(record_usage=mock.AsyncMock())
         engine = runtime.CustomCommandRuntime(mock.Mock(), store, mock.Mock(), logger=mock.Mock())
-        header = "-# player (987) used /cc"
+        ctx.invoked_with = "wei"
+        ctx.message.content = "/cc wei private argument"
+        header = "-# player (987) used /cc weighted"
         for body in ("💥 <@123>", "x" * 2000):
             with self.subTest(length=len(body)):
                 response = catalog.CustomResponse("response", 0, body, 100)

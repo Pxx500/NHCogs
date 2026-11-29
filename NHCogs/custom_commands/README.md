@@ -18,7 +18,8 @@ name, such as `pip`, to see matching names. Results appear privately with a
 checks access again and posts the selected response to the channel if it succeeds.
 Unused lists disappear after three minutes of inactivity.
 The bot posts a standalone channel message with a small attribution line,
-for example `pxx500 (324806409155903499) used /cc`.
+for example `pxx500 (324806409155903499) used /cc xu_tps`. The line shows the
+selected command name and omits any arguments supplied to that command.
 If an argument is missing or invalid, the bot shows the syntax privately.
 You can correct the input immediately without consuming the command's cooldown.
 An exact match runs immediately. Even a single partial match waits for a click.

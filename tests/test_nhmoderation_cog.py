@@ -509,7 +509,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
                 (61, True, media, False),
             ):
                 with self.subTest(author=author_id, component=component, body=body):
-                    signed = f"{slash_response_header('/cc', user)}\n{body}"
+                    signed = f"{slash_response_header('/cc', user, 'cat')}\n{body}"
                     message = SimpleNamespace(
                         author=SimpleNamespace(id=author_id), guild=guild,
                         channel=SimpleNamespace(id=20), is_system=lambda: False, attachments=[], embeds=[],

@@ -313,7 +313,7 @@ class CustomCommandRuntime:
         rendered = self.render_response(ctx.message, response.content, arguments)
         if not rendered:
             raise InvalidStoredResponse("Custom command rendered an empty response")
-        await self._send_slash_response(ctx, rendered)
+        await self._send_slash_response(ctx, command.name, rendered)
         try:
             await self._catalog.record_usage(ctx.guild.id, ctx.channel.id, command.name)
         except Exception as error:
@@ -321,8 +321,8 @@ class CustomCommandRuntime:
         return True
 
     @staticmethod
-    async def _send_slash_response(ctx, rendered: str) -> None:
-        header = slash_response_header("/cc", ctx.author)
+    async def _send_slash_response(ctx, name: str, rendered: str) -> None:
+        header = slash_response_header("/cc", ctx.author, name)
         content = f"{header}\n{rendered}"
         if len(content.encode("utf-16-le")) <= 2 * MAX_RESPONSE_LENGTH:
             await ctx.channel.send(content)
