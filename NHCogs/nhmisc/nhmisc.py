@@ -1396,7 +1396,7 @@ class NHMisc(commands.Cog):
                         "Achievement initialization is required\n\n"
                         "The achievement database has not been initialized from the "
                         "current Discord roles.\n"
-                        "Run `!rolesync discord`.",
+                        "Run `!rolesync discord`",
                         ping=False,
                     )
                     continue
@@ -4138,7 +4138,7 @@ class NHMisc(commands.Cog):
             if snapshot is None:
                 await ctx.send(
                     "Role analytics is not ready. Run `!rolesync` first, then run "
-                    "`!rolesync discord` again."
+                    "`!rolesync discord` again"
                 )
                 return
 
@@ -4172,7 +4172,7 @@ class NHMisc(commands.Cog):
             if fresh_snapshot != snapshot:
                 await self._support.send_log_message(
                     error_channel,
-                    "Role analytics changed. Run `!rolesync discord` again.",
+                    "Role analytics changed. Run `!rolesync discord` again",
                 )
                 return
 
@@ -4185,7 +4185,7 @@ class NHMisc(commands.Cog):
             if fresh_bootstrapped != bootstrapped or fresh_summary != summary:
                 await self._support.send_log_message(
                     error_channel,
-                    "Achievement data changed. Run `!rolesync discord` again.",
+                    "Achievement data changed. Run `!rolesync discord` again",
                 )
                 return
 
@@ -6155,7 +6155,7 @@ class NHMisc(commands.Cog):
             raise commands.UserFeedbackCheckFailure("That role does not exist on this server")
         if not self._can_restore_role(ctx.guild, discord_role):
             raise commands.UserFeedbackCheckFailure(
-                "I cannot restore that role. Check Manage Roles and role hierarchy."
+                "I cannot restore that role. Check Manage Roles and role hierarchy"
             )
 
         added = await self._sticky_roles.add_sticky_role(ctx.guild.id, role_id)
@@ -6224,7 +6224,7 @@ class NHMisc(commands.Cog):
 
         await ctx.send(
             f"Found {len(orphaned_roles)} sticky role DB entries that need review. "
-            "I will ask about them one by one."
+            "I will ask about them one by one"
         )
         for role_id, config_exists, saved_rows in orphaned_roles:
             await self._prompt_sticky_role_db_action(
@@ -6424,7 +6424,7 @@ class NHMisc(commands.Cog):
                 (
                     f"Changing detail retention to {days} days will permanently delete "
                     f"{rows_to_delete} user/channel detail rows older than {cutoff.isoformat()}.\n"
-                    f"Reply with `{RETENTION_CONFIRMATION}` to continue."
+                    f"Reply with `{RETENTION_CONFIRMATION}` to continue"
                 ),
             )
             if not confirmed:
@@ -6460,7 +6460,7 @@ class NHMisc(commands.Cog):
                     f"{summary_rows} daily summary rows, {top_rows} top-channel rows, "
                     f"and {channel_rows} channel summary rows "
                     f"older than {cutoff.isoformat()}.\n"
-                    f"Reply with `{RETENTION_CONFIRMATION}` to continue."
+                    f"Reply with `{RETENTION_CONFIRMATION}` to continue"
                 ),
             )
             if not confirmed:
@@ -6609,7 +6609,7 @@ class NHMisc(commands.Cog):
             description=(
                 f"Current server emoji: {len(rows):,}\nZero recorded uses: {len(unused):,}\n"
                 "The CSV lists all emoji, least used first. Rates include messages and the "
-                "reaction balance. Days start at tracking, or creation for newer emoji (UTC)."
+                "reaction balance. Days start at tracking, or creation for newer emoji (UTC)"
             ),
             color=discord.Color.blue(),
         )
@@ -6858,7 +6858,7 @@ class NHMisc(commands.Cog):
                 (
                     "Sticky role snapshot write skipped\n"
                     f"User: {member.mention} (`{member.id}`)\n"
-                    "Reason: no sticky roles are configured on this server."
+                    "Reason: no sticky roles are configured on this server"
                 ),
             )
             return
@@ -6890,7 +6890,7 @@ class NHMisc(commands.Cog):
                     "Sticky role snapshot read\n"
                     f"User: {member.mention} (`{member.id}`)\n"
                     "Saved roles: none\n"
-                    "Result: nothing to restore."
+                    "Result: nothing to restore"
                 ),
             )
             return
@@ -6913,7 +6913,7 @@ class NHMisc(commands.Cog):
                     f"Saved roles: {self._format_role_id_set(member.guild, saved_role_ids)}\n"
                     "Restorable roles: none\n"
                     f"Skipped roles: {self._format_role_id_set(member.guild, skipped_role_ids)}\n"
-                    "Result: nothing restorable."
+                    "Result: nothing restorable"
                 ),
             )
             return
@@ -6943,7 +6943,7 @@ class NHMisc(commands.Cog):
                 f"Saved roles: {self._format_role_id_set(member.guild, saved_role_ids)}\n"
                 f"Restorable roles: {self._format_role_id_set(member.guild, restorable_role_ids)}\n"
                 f"Skipped roles: {self._format_role_id_set(member.guild, skipped_role_ids)}\n"
-                f"Result: {result}."
+                f"Result: {result}"
             ),
         )
 
@@ -7385,7 +7385,7 @@ class NHMisc(commands.Cog):
                 (
                     f"{member.mention} is VC jumping "
                     f"({config['vcjumping_visit_count']} channel entries in "
-                    f"{config['vcjumping_window_seconds']} seconds)."
+                    f"{config['vcjumping_window_seconds']} seconds)"
                 ),
             )
 
@@ -7919,7 +7919,7 @@ class NHMisc(commands.Cog):
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                await channel.send("Sticky role DB decision timed out. No changes were made.")
+                await channel.send("Sticky role DB decision timed out, so no changes were made")
                 return
 
             def check(message: discord.Message) -> bool:
@@ -7933,7 +7933,7 @@ class NHMisc(commands.Cog):
             try:
                 message = await self.bot.wait_for("message", check=check, timeout=remaining)
             except asyncio.TimeoutError:
-                await channel.send("Sticky role DB decision timed out. No changes were made.")
+                await channel.send("Sticky role DB decision timed out, so no changes were made")
                 return
 
             if not await self._can_answer_sticky_db_prompt(message, guild, requester):
@@ -7968,7 +7968,7 @@ class NHMisc(commands.Cog):
 
             await channel.send(
                 f"Invalid response. Use `remove {role_id}`, `keep {role_id}`, or "
-                f"`change {role_id} <role mention or ID>`."
+                f"`change {role_id} <role mention or ID>`"
             )
 
     async def _can_answer_sticky_db_prompt(
@@ -7996,7 +7996,7 @@ class NHMisc(commands.Cog):
         role_argument: str,
     ) -> None:
         if not role_argument:
-            await channel.send("Missing replacement role. No changes were made.")
+            await channel.send("Missing replacement role, no changes made")
             return
 
         try:
@@ -8006,17 +8006,17 @@ class NHMisc(commands.Cog):
             return
 
         if new_role_id == old_role_id:
-            await channel.send("Replacement role is the same role ID. No changes were made.")
+            await channel.send("Replacement role has the same ID, so no changes were made")
             return
 
         new_role = guild.get_role(new_role_id)
         if new_role is None:
-            await channel.send("Replacement role does not exist on this server. No changes were made.")
+            await channel.send("Replacement role does not exist on this server, so no changes were made")
             return
         if not self._can_restore_role(guild, new_role):
             await channel.send(
                 "I cannot restore the replacement role. Check Manage Roles and role hierarchy. "
-                "No changes were made."
+                "No changes were made"
             )
             return
 

@@ -14,7 +14,7 @@ import discord
 from .captcha import generate_challenge, render_challenge
 
 VERIFY_CUSTOM_ID = "honeypot:captcha:verify"
-PANEL_TEXT = "Complete the quick check below to lift your account restriction."
+PANEL_TEXT = "Complete the quick check below to lift your account restriction"
 log = logging.getLogger("red.Honeypot.captcha")
 
 
@@ -61,8 +61,8 @@ def _deadline_text(result) -> str:
     if deadline is None:
         return ""
     return (
-        f" Your existing ban deadline still applies: <t:{int(deadline.timestamp())}:F>."
-        " Contacting a moderator does not pause it"
+        f"\nYour existing ban deadline still applies: <t:{int(deadline.timestamp())}:F>,"
+        " even if you contact a moderator"
     )
 
 
@@ -77,12 +77,12 @@ async def show_result(cog, interaction, result) -> None:  # noqa: PLR0912 - expl
         embed = payload["embed"]
         view = CaptchaQuestionView(cog, interaction.guild.id, interaction.user.id, result)
     elif result.status == "incorrect":
-        content = "That answer wasn't correct. You can try one more full check."
+        content = "That answer wasn't correct, but you can try one more full check"
         view = CaptchaRetryView(cog, interaction.guild.id, interaction.user.id)
     elif result.status == "locked":
-        content = "You've used both attempts. Please DM a moderator for help." + _deadline_text(result)
+        content = "You've used both attempts, so please DM a moderator for help" + _deadline_text(result)
     elif result.status == "preparing":
-        content = "Your check is preparing. Please try again shortly."
+        content = "We're preparing your check, so please try again shortly"
         view = CaptchaRetryView(cog, interaction.guild.id, interaction.user.id, label="Check again")
     elif result.status == "complete":
         try:
@@ -93,18 +93,18 @@ async def show_result(cog, interaction, result) -> None:  # noqa: PLR0912 - expl
             log.warning("Could not dismiss completed CAPTCHA: interaction=%s", interaction.id, exc_info=True)
         return
     elif result.status == "complete_restricted":
-        content = "You passed the check, but your restriction still requires moderator review. Please DM a moderator."
+        content = "You passed the check, but your restriction still requires moderator review. Please DM a moderator"
     elif result.status == "release_pending":
-        content = "Your answers are correct, but we couldn't finish lifting the restriction yet. Please try again shortly."
+        content = "Your answers are correct, but we couldn't finish lifting the restriction yet. Please try again shortly"
         view = CaptchaRetryView(cog, interaction.guild.id, interaction.user.id, label="Check again")
     elif result.status == "dry_run":
-        content = "This test is running in preview mode. Your roles haven't changed."
+        content = "This test is running in preview mode, so your roles haven't changed"
     elif result.status == "stale":
-        content = "This check is no longer active. Use Verify to open your current check."
+        content = "Use Verify to open your current check because this one is no longer active"
     elif result.status in {"error", "protected", "ambiguous"}:
-        content = "We couldn't complete your check. Please DM a moderator for help." + _deadline_text(result)
+        content = "We couldn't complete your check, so please DM a moderator for help" + _deadline_text(result)
     else:
-        content = "A check isn't available for your restriction. Please DM a moderator for help."
+        content = "A check isn't available for your restriction, so please DM a moderator for help"
     await _edit_response(interaction,
         content=content,
         embed=embed,
@@ -136,7 +136,7 @@ class CaptchaView(discord.ui.View):
         log.error("CAPTCHA handler failed: interaction=%s", interaction.id,
                   exc_info=(type(error), error, error.__traceback__))
         self.cog._support.schedule_error(source="Honeypot", action="CAPTCHA interaction", error=error)
-        await _edit_response(interaction, content="We couldn't complete your check. Please DM a moderator for help", view=None, attachments=[], embed=None, allowed_mentions=discord.AllowedMentions.none())
+        await _edit_response(interaction, content="We couldn't complete your check, so please DM a moderator for help", view=None, attachments=[], embed=None, allowed_mentions=discord.AllowedMentions.none())
 
 
 class CaptchaPracticeView(CaptchaView):
@@ -214,7 +214,7 @@ class VerifyPanelView(CaptchaView):
         # thinking=True creates a private reply rather than updating the public panel.
         await _acknowledge(interaction, thinking=True)
         if interaction.guild is None:
-            await _edit_response(interaction, content="Use Verify in the server.")
+            await _edit_response(interaction, content="Use Verify in the server")
             return
         await _start(interaction)
 

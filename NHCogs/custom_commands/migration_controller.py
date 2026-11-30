@@ -101,7 +101,7 @@ class CustomCommandsMigration(commands.Cog):
             raise commands.UserFeedbackCheckFailure("Migration is already complete")
         if state.phase is MigrationPhase.IMPORTED_NOT_ACTIVE:
             raise commands.UserFeedbackCheckFailure(
-                "The import is already verified. Run apply confirm to retry cutover."
+                "The import is already verified. Run apply confirm to retry cutover"
             )
         plan = await self._build_plan()
         artifact_directory = await asyncio.to_thread(self._write_artifacts, plan)
@@ -174,7 +174,7 @@ class CustomCommandsMigration(commands.Cog):
         await ctx.send(
             f"Forgot {active_count} legacy CustomCom {noun} for orphaned guild "
             f"`{guild_id}`. Run `{ctx.clean_prefix}nhcustomcom migrate plan` again "
-            "before apply."
+            "before apply"
         )
 
     async def _apply_confirmed(self, ctx: commands.Context) -> None:
@@ -209,7 +209,7 @@ class CustomCommandsMigration(commands.Cog):
                 message_id=ctx.message.id,
             )
             raise commands.UserFeedbackCheckFailure(
-                "Migration failed. Review the private operational error alert."
+                "Migration failed. Review the private operational error alert"
             ) from error
         await ctx.send("Custom Commands migration completed")
         try:
@@ -235,7 +235,7 @@ class CustomCommandsMigration(commands.Cog):
         plan = await self._build_plan()
         if plan.source_digest != state.source_digest:
             raise commands.UserFeedbackCheckFailure(
-                "Legacy CustomCom data changed after the plan. Run plan again."
+                "Legacy CustomCom data changed after the plan. Run plan again"
             )
         if not plan.can_apply:
             raise commands.UserFeedbackCheckFailure(

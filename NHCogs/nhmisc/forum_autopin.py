@@ -137,7 +137,7 @@ def _not_forum_message(channel, argument: str) -> str:
         isinstance(type_name, str) and type_name.casefold() in _THREAD_TYPE_NAMES
     )
     if is_thread:
-        return f"{label} is not a forum channel. Choose the forum channel, not a post."
+        return f"{label} is not a forum channel. Choose the forum channel, not a post"
     return f"{label} is not a forum channel"
 
 
@@ -398,7 +398,7 @@ class ForumAutopinService:
             guild,
             (
                 f"Forum autopin cannot {missing} in {forum_label}. "
-                "New posts will not be pinned until the permission is restored."
+                "New posts will not be pinned until the permission is restored"
             ),
             ping=True,
         )

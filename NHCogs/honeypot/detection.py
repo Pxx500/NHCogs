@@ -1008,19 +1008,19 @@ def _public_moderation_reason(
     if owning_signal.detector == "spam":
         return "Same message in multiple channels"
     if owning_signal.detector == "firstpost":
-        return "Suspicious first observed message."
+        return "Suspicious first observed message"
     if owning_signal.detector == "image":
         return "Honeypot"
     if owning_signal.detector == "honeypot":
         if owning_signal.metadata.get("review_fallback"):
-            return "Message in the honeypot channel without a matching scam pattern."
+            return "Message in the honeypot channel without a matching scam pattern"
         if owning_signal.metadata.get("second_strike"):
             return "Suspicious Activity"
         if owning_signal.metadata.get("reasons") and not owning_signal.metadata.get(
             "force_fallback"
         ):
-            return "Suspicious message in the honeypot channel."
-        return "Message in the honeypot channel without a matching scam pattern."
+            return "Suspicious message in the honeypot channel"
+        return "Message in the honeypot channel without a matching scam pattern"
     return "Honeypot"
 
 
@@ -1915,7 +1915,7 @@ async def create(cog, ctx: commands.Context) -> None:
                 view_channel=True, read_messages=True, send_messages=True,
             ),
         },
-        reason=_("Honeypot channel requested by {author}.").format(author=ctx.author),
+        reason=_("Honeypot channel requested by {author}").format(author=ctx.author),
     )
     async with cog.config.guild(ctx.guild).honeypot_channels() as channel_ids:
         if honeypot_channel.id not in channel_ids:

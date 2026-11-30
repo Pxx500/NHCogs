@@ -879,7 +879,7 @@ async def imagescan_dropfile(cog, ctx: commands.Context, identifier: str) -> Non
             return
     await _imagescan_update_sample_file(cog, ctx.guild.id, str(sample["sample_id"]), None, 0)
     await ctx.send(
-        _("Sample file dropped: `{sample_id}` (`{sha}`). File deleted: {deleted}. Hash retained.").format(
+        _("Sample file dropped: `{sample_id}` (`{sha}`). File deleted: {deleted}. Hash retained").format(
             sample_id=sample["sample_id"],
             sha=str(sample["sha256"])[:12],
             deleted=str(deleted).lower(),
@@ -1052,7 +1052,7 @@ async def imagescan_dump(cog, ctx: commands.Context) -> None:
         if not archives:
             await ctx.send(_("No image scan dump files were created"))
             return
-        await ctx.send(_("Image scan dump created. Sending {count} file(s).").format(count=len(archives)))
+        await ctx.send(_("Image scan dump created, sending {count} file(s)").format(count=len(archives)))
         for archive in archives:
             await ctx.send(file=discord.File(archive))
     finally:
@@ -1163,7 +1163,7 @@ async def imagescan_import_tp_zip(cog, ctx: commands.Context) -> None:
             ctx.guild.id,
             guild_settings.imagescan_detector_threshold,
         )
-        await progress.edit(content=_("Rejected: TP/FP overlap.\nModel unchanged."))
+        await progress.edit(content=_("Rejected: TP/FP overlap.\nModel unchanged"))
         return
     final_message = _(
         "Import finished: {inserted} added, {duplicates} already known, "

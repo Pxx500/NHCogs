@@ -69,7 +69,7 @@ async def _role_release_locked(cog: Honeypot, context: OperationContext) -> Oper
         removed = await cog._remove_review_mute_role(
             member,
             role,
-            "Detection case resolved; removing pending mute.",
+            "Detection case resolved; removing pending mute",
         )
         if not removed:
             raise RuntimeError("failed to release detection case role")

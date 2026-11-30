@@ -7,7 +7,7 @@ import discord
 
 CATALOG_PAGE_SIZE = 20
 MATCH_PAGE_SIZE = 6
-STALE_PAGE_MESSAGE = "This catalog page has changed or expired. Open /cc list again."
+STALE_PAGE_MESSAGE = "Open /cc list again because this catalog page has changed or expired"
 
 
 def clip_markdown(text, budget):
@@ -78,7 +78,7 @@ class CommandResults(discord.ui.LayoutView):
         heading = f"**Custom commands** · {len(entries)} results · {page + 1}/{pages}"
         if catalog and query:
             heading += f"\nSearch: {discord.utils.escape_markdown(query)}"
-        self.add_item(discord.ui.TextDisplay(heading if entries else heading + "\nNo matching custom commands."))
+        self.add_item(discord.ui.TextDisplay(heading if entries else heading + "\nNo matching custom commands"))
         if catalog and visible:
             budget = (4000 - len(heading.encode("utf-16-le")) // 2 - len(visible)) // len(visible)
             lines = [preview_line(name, preview, budget=budget) for name, preview in visible]
@@ -118,7 +118,7 @@ class CommandResults(discord.ui.LayoutView):
 
     async def interaction_check(self, interaction):
         if interaction.user.id != self.origin.user.id:
-            await interaction.response.send_message("These results belong to another user.", ephemeral=True)
+            await interaction.response.send_message("These results belong to another user", ephemeral=True)
             return False
         if not await self.cog.bot.tree.interaction_check(interaction):
             return False
@@ -171,7 +171,7 @@ class CommandResults(discord.ui.LayoutView):
         try:
             command = await self.cog.cc_lookup(interaction, name)
             if command is None:
-                await interaction.followup.send("No matching custom command.", ephemeral=True)
+                await interaction.followup.send("No matching custom command", ephemeral=True)
             else:
                 await self.cog.run_cc(interaction, self.origin, command, self.arguments)
         finally:

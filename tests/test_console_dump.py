@@ -314,6 +314,6 @@ class LogDumpTests(unittest.TestCase):
         )
 
         text = dump.content.decode("utf-8")
-        self.assertIn("No matching log records are available.", text)
+        self.assertIn("No matching log records are available", text)
         self.assertEqual(dump.matching_count, 0)
         self.assertEqual(dump.included_count, 0)

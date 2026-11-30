@@ -671,7 +671,7 @@ class RoleAnalyticsCommandTests(unittest.IsolatedAsyncioTestCase):
 
         ctx.send.assert_awaited_once_with(
             "Role analytics is not ready. Run `!rolesync` first, then run "
-            "`!rolesync discord` again."
+            "`!rolesync discord` again"
         )
         cog._achievement_store.bootstrap_guild.assert_not_awaited()
         self.assertNotIn(guild.id, cog._achievement_syncing_guilds)
@@ -869,7 +869,7 @@ class RoleAnalyticsCommandTests(unittest.IsolatedAsyncioTestCase):
             cog._support.send_log_message.await_args_list[-1].args,
             (
                 ctx.channel,
-                "Achievement data changed. Run `!rolesync discord` again.",
+                "Achievement data changed. Run `!rolesync discord` again",
             ),
         )
         cog._achievement_store.apply_discord_snapshot.assert_not_awaited()

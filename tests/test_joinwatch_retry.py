@@ -216,7 +216,7 @@ class JoinwatchRetryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(effects, [("add-role", 201), ("kick", 202)])
                 assignment_member.add_roles.assert_awaited_once_with(
                     role,
-                    reason="Automated account status update.",
+                    reason="Automated account status update",
                 )
                 active_member.kick.assert_awaited_once_with(reason="Suspicious Account")
                 self.assertEqual(assignments, {})

@@ -336,7 +336,7 @@ class DeleteConfirmationView(discord.ui.View):
             )
         except StaleRevision:
             await interaction.followup.send(
-                "This command changed after the prompt opened. Start again.",
+                "This command changed after the prompt opened, so start again",
                 ephemeral=True,
             )
             return
@@ -388,12 +388,12 @@ class DeleteConfirmationView(discord.ui.View):
         try:
             if interaction.response.is_done():
                 await interaction.followup.send(
-                    "Delete failed. Check the private error channel.",
+                    "Delete failed. Check the private error channel",
                     ephemeral=True,
                 )
             else:
                 await interaction.response.send_message(
-                    "Delete failed. Check the private error channel.",
+                    "Delete failed. Check the private error channel",
                     ephemeral=True,
                 )
         except Exception:
@@ -448,7 +448,7 @@ class CustomCommands(commands.Cog):
             return True
         if interaction.type != discord.InteractionType.autocomplete:
             send = interaction.followup.send if interaction.response.is_done() else interaction.response.send_message
-            await send("Custom commands are unavailable here.", ephemeral=True)
+            await send("Custom commands are unavailable here", ephemeral=True)
         return False
 
     async def cc_names(self, interaction, query):
@@ -463,9 +463,9 @@ class CustomCommands(commands.Cog):
             **self.runtime.access_facts(interaction.guild, interaction.user, interaction.channel),
         )
 
-    @discord.app_commands.command(name="cc", description="Run a custom command, search by name, or type list to browse.")
+    @discord.app_commands.command(name="cc", description="Run a custom command, search by name, or type list to browse")
     @discord.app_commands.guild_only()
-    @discord.app_commands.describe(name="Command name or part of it. Add any arguments after the name.")
+    @discord.app_commands.describe(name="Enter all or part of the command name, followed by any arguments")
     async def slash_cc(self, interaction: discord.Interaction, name: str):
         try:
             await interaction.response.defer(ephemeral=True)
@@ -475,11 +475,11 @@ class CustomCommands(commands.Cog):
             query = words[0].casefold() if words else ""
             arguments = words[1] if len(words) > 1 else ""
             if not query or len(query) > MAX_NAME_LENGTH:
-                await interaction.edit_original_response(content="No matching custom commands.")
+                await interaction.edit_original_response(content="No matching custom commands")
                 return
             if query == "list":
                 if arguments:
-                    await interaction.edit_original_response(content="Use list on its own to browse custom commands.")
+                    await interaction.edit_original_response(content="Use list on its own to browse custom commands")
                     return
                 query = ""
             else:
@@ -498,7 +498,7 @@ class CustomCommands(commands.Cog):
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
             else:
-                await interaction.edit_original_response(content="No matching custom commands.")
+                await interaction.edit_original_response(content="No matching custom commands")
         except Exception as error:
             await self.cc_error(interaction, error)
 
@@ -552,11 +552,11 @@ class CustomCommands(commands.Cog):
     async def cc_error(self, interaction, error):
         try:
             if not interaction.response.is_done():
-                await interaction.response.send_message("Couldn't run this custom command.", ephemeral=True)
+                await interaction.response.send_message("Couldn't run this custom command", ephemeral=True)
             elif interaction.type == discord.InteractionType.application_command:
-                await interaction.edit_original_response(content="Couldn't run this custom command.")
+                await interaction.edit_original_response(content="Couldn't run this custom command")
             else:
-                await interaction.followup.send("Couldn't run this custom command.", ephemeral=True)
+                await interaction.followup.send("Couldn't run this custom command", ephemeral=True)
         except discord.HTTPException:
             log.debug("Unable to deliver slash command error feedback", exc_info=True)
         finally:
@@ -772,11 +772,11 @@ class CustomCommands(commands.Cog):
             )
             state_label = "present" if status.migration_state_present else "absent"
             if status.is_clean:
-                next_step = "No legacy data remains."
+                next_step = "No legacy data remains"
             else:
                 next_step = (
                     "This permanently deletes only the legacy surfaces above.\n"
-                    f"Run `{ctx.clean_prefix}customcom purgelegacy confirm` to continue."
+                    f"Run `{ctx.clean_prefix}customcom purgelegacy confirm` to continue"
                 )
             embed = discord.Embed(
                 title="Legacy CustomCom cleanup",
@@ -817,7 +817,7 @@ class CustomCommands(commands.Cog):
                 title="Legacy CustomCom data removed",
                 description=(
                     "Legacy Config, local migration artifacts, and the migration-state "
-                    "table are gone. Run the command again to verify zero remaining targets."
+                    "table are gone. Run the command again to verify zero remaining targets"
                 ),
             ),
             allowed_mentions=discord.AllowedMentions.none(),
@@ -895,7 +895,7 @@ class CustomCommands(commands.Cog):
         if not stored:
             await ctx.send(
                 f"There are no custom commands. Use "
-                f"`{ctx.clean_prefix}customcom create <name>` to add one."
+                f"`{ctx.clean_prefix}customcom create <name>` to add one"
             )
             return
         visible = self._listed_commands(ctx, stored)
@@ -1082,7 +1082,7 @@ class CustomCommands(commands.Cog):
         if await self.catalog.get(ctx.guild.id, normalized) is not None:
             await ctx.send(
                 f"This command already exists. Use "
-                f"`{ctx.clean_prefix}customcom edit {normalized}`."
+                f"`{ctx.clean_prefix}customcom edit {normalized}`"
             )
             return
         draft = WorkflowDraft(name=normalized)
@@ -1152,7 +1152,7 @@ class CustomCommands(commands.Cog):
             )
         except StaleRevision as error:
             raise commands.UserFeedbackCheckFailure(
-                "This command changed while the cooldown was being edited. Try again."
+                "This command changed while the cooldown was being edited. Try again"
             ) from error
         await self._log_moderation_action(
             ctx.guild,

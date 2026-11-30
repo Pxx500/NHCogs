@@ -163,7 +163,7 @@ class RoleReleaseHandlerTests(unittest.IsolatedAsyncioTestCase):
                     [
                         (
                             role.id,
-                            "Detection case resolved; removing pending mute.",
+                            "Detection case resolved; removing pending mute",
                         )
                     ],
                 )

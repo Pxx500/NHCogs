@@ -469,7 +469,7 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
             "Achievement initialization is required\n\n"
             "The achievement database has not been initialized from the current "
             "Discord roles.\n"
-            "Run `!rolesync discord`.",
+            "Run `!rolesync discord`",
             ping=False,
         )
 

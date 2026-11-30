@@ -367,7 +367,7 @@ class JoinwatchVerification:
             )
             role = member.guild.get_role(entry["role_id"])
             try:
-                await member.add_roles(role, reason="Automated account status update.")
+                await member.add_roles(role, reason="Automated account status update")
             except discord.HTTPException as error:
                 if getattr(error, "status", None) in (400, 403, 404):
                     await joinwatch_state.delete_pending_assignment(self.cog, member.guild, member.id, outcome="action_failed")
@@ -679,7 +679,7 @@ class JoinwatchVerification:
                 await self._infrastructure_failure(member, entry, "release_failed")
                 return self._result("release_pending", entry)
             try:
-                await member.remove_roles(role, reason="Account verification completed.")
+                await member.remove_roles(role, reason="Account verification completed")
             except discord.HTTPException:
                 await self._infrastructure_failure(member, entry, "release_failed")
                 await self._audit(member, entry, "Restriction release failed")
@@ -1018,7 +1018,7 @@ class JoinwatchVerification:
                 await channel.send(
                     f"JoinWatch restarted. {count} active verification deadline(s) "
                     f"are protected until at least {grace_until:%Y-%m-%d %H:%M UTC}. "
-                    "Later deadlines were preserved.",
+                    "Later deadlines were preserved",
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
         except Exception:

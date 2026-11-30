@@ -254,7 +254,7 @@ class StickyRolePromptTests(unittest.IsolatedAsyncioTestCase):
                 errors,
                 [
                     "Invalid response. Use `remove 606`, `keep 606`, or "
-                    "`change 606 <role mention or ID>`."
+                    "`change 606 <role mention or ID>`"
                 ],
             )
             sticky_roles.remove_sticky_role.assert_not_awaited()

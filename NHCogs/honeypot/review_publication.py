@@ -1441,7 +1441,7 @@ async def _publish_detection_case_serial(
         review_channel, discord.TextChannel
     ):
         raise RuntimeError(
-            "The configured review destination must be a text channel."
+            "The configured review destination must be a text channel"
         )
     channel = review_channel
     has_persisted_primary = bool(
@@ -1449,7 +1449,7 @@ async def _publish_detection_case_serial(
     )
     if channel is None and not has_persisted_primary:
         raise RuntimeError(
-            "No configured detection case publication destination is available."
+            "No configured detection case publication destination is available"
         )
     projection = render_case(snapshot)
     def projection_embed():
@@ -1534,7 +1534,7 @@ async def _publish_detection_case_serial(
             return
     if channel is None:
         raise RuntimeError(
-            "No configured detection case publication destination is available."
+            "No configured detection case publication destination is available"
         )
     summary_message = None
     token = await asyncio.to_thread(
@@ -1978,7 +1978,7 @@ async def _case_review_moderation_interaction(
             OperationStatus.SUCCEEDED,
         }:
             await _case_review_rerender_safely(cog, case_id)
-            raise ValueError("Moderator action failed. Check the maintainer error channel.")
+            raise ValueError("Moderator action failed. Check the maintainer error channel")
         return True
     except (KeyError, ValueError) as error:
         await _case_review_error(interaction, str(error))

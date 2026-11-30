@@ -369,7 +369,7 @@ def _public_content(
         elif role_label is not None and mute is not None:
             sentence = (
                 f"<@{target.id}> received {role_label} and was muted "
-                f"by <@{moderator.id}> for {mute.duration_label}."
+                f"by <@{moderator.id}> for {mute.duration_label}"
             )
         elif role_label is not None:
             sentence = (
@@ -378,7 +378,7 @@ def _public_content(
         elif mute is not None:
             sentence = (
                 f"<@{target.id}> was muted by <@{moderator.id}> for "
-                f"{mute.duration_label}."
+                f"{mute.duration_label}"
             )
         else:
             return None

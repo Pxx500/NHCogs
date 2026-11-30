@@ -1031,11 +1031,11 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
             for state, expected in (
                 (
                     "running",
-                    "Initial migration is currently running. Try banchart again after it completes.",
+                    "Initial migration is currently running. Try banchart again after it completes",
                 ),
                 (
                     "pending",
-                    "Run `!nhmod migrate run` before using banchart.",
+                    "Run `!nhmod migrate run` before using banchart",
                 ),
             ):
                 with self.subTest(state=state):
@@ -1177,7 +1177,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(ctx.send.await_count, 1)
                 self.assertEqual(
                     ctx.send.await_args.args[0],
-                    "Migration started. I will post the result here when it completes.",
+                    "Migration started, I'll post the result here when it's done",
                 )
             finally:
                 finish_import.set()
@@ -1186,7 +1186,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(ctx.send.await_count, 2)
             self.assertEqual(
                 ctx.send.await_args_list[1].args[0],
-                "Migration complete. Imported 4 new observations.",
+                "Migration complete, imported 4 new observations",
             )
 
     async def test_status_reports_possible_historical_gap(self):
@@ -1285,7 +1285,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
             ctx.send.assert_awaited_once()
             self.assertEqual(
                 ctx.send.await_args.args[0],
-                "Something went wrong while running this command. The error was logged.",
+                "Something went wrong while running this command, and the error was logged",
             )
 
     async def test_permission_check_failure_returns_user_feedback(self):
