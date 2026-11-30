@@ -336,7 +336,7 @@ class DeleteConfirmationView(discord.ui.View):
             )
         except StaleRevision:
             await interaction.followup.send(
-                "This command changed after the prompt opened, so start again",
+                "This command changed after the prompt opened, start again",
                 ephemeral=True,
             )
             return
@@ -376,8 +376,9 @@ class DeleteConfirmationView(discord.ui.View):
         error: Exception,
         _item: discord.ui.Item[DeleteConfirmationView],
     ) -> None:
+        message = "Delete failed"
         if interaction.guild is not None:
-            await self._cog.support.report_operational_error(
+            failure = await self._cog.support.report_operational_error(
                 guild_id=interaction.guild.id,
                 source="CustomCommands",
                 action="delete custom command",
@@ -385,17 +386,13 @@ class DeleteConfirmationView(discord.ui.View):
                 channel_id=getattr(interaction.channel, "id", None),
                 message_id=getattr(interaction.message, "id", None),
             )
+            if failure is not None:
+                message = "Delete failed and the error was logged"
         try:
             if interaction.response.is_done():
-                await interaction.followup.send(
-                    "Delete failed. Check the private error channel",
-                    ephemeral=True,
-                )
+                await interaction.followup.send(message, ephemeral=True)
             else:
-                await interaction.response.send_message(
-                    "Delete failed. Check the private error channel",
-                    ephemeral=True,
-                )
+                await interaction.response.send_message(message, ephemeral=True)
         except Exception:
             log.exception("Failed to send CustomCommands delete error feedback")
 
@@ -1152,7 +1149,7 @@ class CustomCommands(commands.Cog):
             )
         except StaleRevision as error:
             raise commands.UserFeedbackCheckFailure(
-                "This command changed while the cooldown was being edited. Try again"
+                "This command changed while you were editing the cooldown, try again"
             ) from error
         await self._log_moderation_action(
             ctx.guild,

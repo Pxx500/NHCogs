@@ -869,7 +869,7 @@ class RoleAnalyticsCommandTests(unittest.IsolatedAsyncioTestCase):
             cog._support.send_log_message.await_args_list[-1].args,
             (
                 ctx.channel,
-                "Achievement data changed. Run `!rolesync discord` again",
+                "Achievement data changed, run `!rolesync discord` again",
             ),
         )
         cog._achievement_store.apply_discord_snapshot.assert_not_awaited()

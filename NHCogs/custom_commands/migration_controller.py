@@ -101,7 +101,7 @@ class CustomCommandsMigration(commands.Cog):
             raise commands.UserFeedbackCheckFailure("Migration is already complete")
         if state.phase is MigrationPhase.IMPORTED_NOT_ACTIVE:
             raise commands.UserFeedbackCheckFailure(
-                "The import is already verified. Run apply confirm to retry cutover"
+                "The import is already verified, run apply confirm to retry cutover"
             )
         plan = await self._build_plan()
         artifact_directory = await asyncio.to_thread(self._write_artifacts, plan)
@@ -209,7 +209,7 @@ class CustomCommandsMigration(commands.Cog):
                 message_id=ctx.message.id,
             )
             raise commands.UserFeedbackCheckFailure(
-                "Migration failed. Review the private operational error alert"
+                "Migration failed and the error was logged"
             ) from error
         await ctx.send("Custom Commands migration completed")
         try:
@@ -235,7 +235,7 @@ class CustomCommandsMigration(commands.Cog):
         plan = await self._build_plan()
         if plan.source_digest != state.source_digest:
             raise commands.UserFeedbackCheckFailure(
-                "Legacy CustomCom data changed after the plan. Run plan again"
+                "Legacy CustomCom data changed after the plan, run plan again"
             )
         if not plan.can_apply:
             raise commands.UserFeedbackCheckFailure(

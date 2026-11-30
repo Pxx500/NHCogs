@@ -356,7 +356,7 @@ class OperationalErrorReporterTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(ctx.send.await_count, 1)
             self.assertEqual(
                 ctx.send.await_args.args[0],
-                "Something went wrong while running this command, and the error was logged",
+                "Something went wrong while running this command and the error was logged",
             )
             self.assertEqual(await support.operational_errors.active_count(guild.id), 1)
 

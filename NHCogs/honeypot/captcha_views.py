@@ -80,9 +80,9 @@ async def show_result(cog, interaction, result) -> None:  # noqa: PLR0912 - expl
         content = "That answer wasn't correct, but you can try one more full check"
         view = CaptchaRetryView(cog, interaction.guild.id, interaction.user.id)
     elif result.status == "locked":
-        content = "You've used both attempts, so please DM a moderator for help" + _deadline_text(result)
+        content = "You've used both attempts, DM a moderator for help" + _deadline_text(result)
     elif result.status == "preparing":
-        content = "We're preparing your check, so please try again shortly"
+        content = "We're preparing your check, try again shortly"
         view = CaptchaRetryView(cog, interaction.guild.id, interaction.user.id, label="Check again")
     elif result.status == "complete":
         try:
@@ -93,18 +93,18 @@ async def show_result(cog, interaction, result) -> None:  # noqa: PLR0912 - expl
             log.warning("Could not dismiss completed CAPTCHA: interaction=%s", interaction.id, exc_info=True)
         return
     elif result.status == "complete_restricted":
-        content = "You passed the check, but your restriction still requires moderator review. Please DM a moderator"
+        content = "You passed the check, DM a moderator to review your restriction"
     elif result.status == "release_pending":
-        content = "Your answers are correct, but we couldn't finish lifting the restriction yet. Please try again shortly"
+        content = "Your answers are correct but your restriction is still in place, try again shortly"
         view = CaptchaRetryView(cog, interaction.guild.id, interaction.user.id, label="Check again")
     elif result.status == "dry_run":
-        content = "This test is running in preview mode, so your roles haven't changed"
+        content = "Preview mode leaves your roles unchanged"
     elif result.status == "stale":
         content = "Use Verify to open your current check because this one is no longer active"
     elif result.status in {"error", "protected", "ambiguous"}:
-        content = "We couldn't complete your check, so please DM a moderator for help" + _deadline_text(result)
+        content = "We couldn't complete your check, DM a moderator for help" + _deadline_text(result)
     else:
-        content = "A check isn't available for your restriction, so please DM a moderator for help"
+        content = "A check isn't available for your restriction, DM a moderator for help"
     await _edit_response(interaction,
         content=content,
         embed=embed,
@@ -136,7 +136,7 @@ class CaptchaView(discord.ui.View):
         log.error("CAPTCHA handler failed: interaction=%s", interaction.id,
                   exc_info=(type(error), error, error.__traceback__))
         self.cog._support.schedule_error(source="Honeypot", action="CAPTCHA interaction", error=error)
-        await _edit_response(interaction, content="We couldn't complete your check, so please DM a moderator for help", view=None, attachments=[], embed=None, allowed_mentions=discord.AllowedMentions.none())
+        await _edit_response(interaction, content="We couldn't complete your check, DM a moderator for help", view=None, attachments=[], embed=None, allowed_mentions=discord.AllowedMentions.none())
 
 
 class CaptchaPracticeView(CaptchaView):

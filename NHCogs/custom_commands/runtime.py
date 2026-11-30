@@ -278,7 +278,7 @@ class CustomCommandRuntime:
         channel_key = self._invocation_channel_key(command, ctx)
         if self._cooldown_deadlines.get(channel_key, 0.0) > now:
             await self._send_private_feedback(
-                ctx.interaction, "This command was just used here, so try again in a few seconds"
+                ctx.interaction, "This command was just used here, try again in a few seconds"
             )
             return False
         try:

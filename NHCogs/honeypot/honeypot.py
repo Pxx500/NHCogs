@@ -2014,7 +2014,7 @@ class Honeypot(Cog):
                 return
             except discord.HTTPException:
                 await ctx.send(
-                    _("Discord couldn't fetch {channel_id}. Try again later").format(channel_id=channel_id),
+                    _("Discord couldn't fetch {channel_id}, try again later").format(channel_id=channel_id),
                     allowed_mentions=mentions,
                 )
                 return

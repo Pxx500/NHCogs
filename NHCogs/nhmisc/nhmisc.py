@@ -4172,7 +4172,7 @@ class NHMisc(commands.Cog):
             if fresh_snapshot != snapshot:
                 await self._support.send_log_message(
                     error_channel,
-                    "Role analytics changed. Run `!rolesync discord` again",
+                    "Role analytics changed, run `!rolesync discord` again",
                 )
                 return
 
@@ -4185,7 +4185,7 @@ class NHMisc(commands.Cog):
             if fresh_bootstrapped != bootstrapped or fresh_summary != summary:
                 await self._support.send_log_message(
                     error_channel,
-                    "Achievement data changed. Run `!rolesync discord` again",
+                    "Achievement data changed, run `!rolesync discord` again",
                 )
                 return
 
@@ -7919,7 +7919,7 @@ class NHMisc(commands.Cog):
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                await channel.send("Sticky role DB decision timed out, so no changes were made")
+                await channel.send("Sticky role DB decision timed out, no changes made")
                 return
 
             def check(message: discord.Message) -> bool:
@@ -7933,7 +7933,7 @@ class NHMisc(commands.Cog):
             try:
                 message = await self.bot.wait_for("message", check=check, timeout=remaining)
             except asyncio.TimeoutError:
-                await channel.send("Sticky role DB decision timed out, so no changes were made")
+                await channel.send("Sticky role DB decision timed out, no changes made")
                 return
 
             if not await self._can_answer_sticky_db_prompt(message, guild, requester):
@@ -8006,12 +8006,12 @@ class NHMisc(commands.Cog):
             return
 
         if new_role_id == old_role_id:
-            await channel.send("Replacement role has the same ID, so no changes were made")
+            await channel.send("Replacement role has the same ID, no changes made")
             return
 
         new_role = guild.get_role(new_role_id)
         if new_role is None:
-            await channel.send("Replacement role does not exist on this server, so no changes were made")
+            await channel.send("Replacement role does not exist on this server, no changes made")
             return
         if not self._can_restore_role(guild, new_role):
             await channel.send(

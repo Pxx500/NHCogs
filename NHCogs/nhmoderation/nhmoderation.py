@@ -620,7 +620,7 @@ class NHModeration(commands.Cog):
         state = await self.history.status(ctx.guild.id)
         if state.migration_state != "complete":
             message = (
-                "Initial migration is currently running. Try banchart again after it completes"
+                "Initial migration is running, try banchart again when it finishes"
                 if state.migration_state == "running"
                 else f"Run `{ctx.clean_prefix}nhmod migrate run` before using banchart"
             )

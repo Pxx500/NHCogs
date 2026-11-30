@@ -1031,7 +1031,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
             for state, expected in (
                 (
                     "running",
-                    "Initial migration is currently running. Try banchart again after it completes",
+                    "Initial migration is running, try banchart again when it finishes",
                 ),
                 (
                     "pending",
@@ -1285,7 +1285,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
             ctx.send.assert_awaited_once()
             self.assertEqual(
                 ctx.send.await_args.args[0],
-                "Something went wrong while running this command, and the error was logged",
+                "Something went wrong while running this command and the error was logged",
             )
 
     async def test_permission_check_failure_returns_user_feedback(self):

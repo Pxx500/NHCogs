@@ -222,7 +222,7 @@ class Cleanup(commands.Cog):
                 channel_id=ctx.channel.id,
                 message_id=ctx.message.id,
             )
-            await ctx.send("Cleanup failed. Check the private error channel and try again")
+            await ctx.send("Cleanup failed and the error was logged, try again")
             return
         await ctx.send(
             result.public_message,
