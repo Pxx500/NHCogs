@@ -183,10 +183,29 @@ only in their highest Gate tier, and tiers with no members are still displayed. 
 count is labeled with a non-pinging role mention. This command can be used by any
 server member.
 
+## Stargate message menu
+
+Choose **Apps → Stargate** on a completion message or historical batch. Only the
+moderator who opens the menu sees its three buttons. Each opens a review for that message.
+
+After updating and reloading the cog, disable any former Gate message commands still
+marked as enabled in `[p]slash list`. For an installation with both proof and increment
+enabled, run each of these commands separately:
+
+```text
+[p]slash disable "Add Gate Proof" message
+[p]slash disable "Increment Gate roles" message
+[p]slash enable Stargate message
+[p]slash sync
+```
+
+If `Restore historical Gates` was also enabled as a message command, disable it before
+enabling `Stargate`.
+
 ## Gate Increment
 
 ```ini
-Apps → Increment Gate roles
+Apps → Stargate → Increment Gate roles
 ```
 
 Use the completion message's Apps menu to review a one-tier Gate increment for its
@@ -243,14 +262,14 @@ a new correction message through the normal Gate increment action.
 
 ## Restore historical Gates
 
-Paste the historical batch into a private moderator channel. Copy the link to that batch message and run `[p]achievement restore <message_link>` in the same channel. Each line contains the recorded Gate number, the original completion message link, and one or more explicit member IDs. The review lists each member's stored count, resulting count and proofs to attach. Confirm the batch once. The action requires Manage Messages and a configured private moderation log.
+Paste the historical batch into a moderator channel, then choose **Apps → Stargate → Restore historical Gates** on that message. Each line contains the recorded Gate number, the original completion message link, and one or more explicit member IDs. The review lists each member's stored count, resulting count and proofs to attach. Confirm the batch once. The action requires Manage Messages and a configured private moderation log.
 
 The recorded number is cumulative. Restoring Gate 3 on an empty profile creates Gates 1 through 3 and attaches the supplied proof to Gate 3. Earlier Gates keep empty proofs unless the batch supplies their links. Higher existing counts and unrelated roles are preserved. Conflicting evidence, pending increments, gaps in existing numbering and unavailable members are reported individually. Reopen the same batch to retry a failed role update without adding another Gate. Solo Gater and Quest Master are granted separately.
 
 ## Add Gate Proof
 
 ```ini
-Apps → Add Gate Proof
+Apps → Stargate → Add Gate Proof
 [p]achievement proof <message_link>
 ```
 
@@ -300,7 +319,6 @@ without the normal review and confirmation.
 Apps → View achievements
 Apps → Grant achievements
 [p]achievement proof <message_link>
-[p]achievement restore <message_link>
 [p]achievement create <display name>
 [p]achievement list
 [p]achievement missingproofs
@@ -347,7 +365,7 @@ stable keys required by these commands. Because keys are internal identifiers, `
 Gate without a proof link. It previews the first 20 affected members and attaches the full
 result as CSV, or as a ZIP when needed. The command requires a complete member cache and
 is unavailable in channels visible to `@everyone`. Attach missing proofs with
-`achievement proof <message_link>` or Apps → Add Gate Proof.
+`achievement proof <message_link>` or Apps → Stargate → Add Gate Proof.
 
 Gate increments, proof attachments and revokes, achievement grants and revokes,
 achievement definition changes, and role binding changes are recorded in the configured

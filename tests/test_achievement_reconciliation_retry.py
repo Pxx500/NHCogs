@@ -294,7 +294,6 @@ class AchievementReconciliationRetryTests(unittest.IsolatedAsyncioTestCase):
         self.cog._role_analytics_startup_task = None
         self.cog._role_analytics_daily_task = None
         self.cog._gate_increment_recovery_task = None
-        self.cog._gate_increment_context_registered = False
         self.cog._achievement_commands_registered = False
         self.cog._role_analytics.shutdown = mock.AsyncMock()
 

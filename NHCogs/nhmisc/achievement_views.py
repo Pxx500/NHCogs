@@ -1291,6 +1291,33 @@ class GateProofBatchView(discord.ui.View):
             view=None,
         )
 
+
+class StargateActionsView(discord.ui.View):
+    def __init__(self, cog: NHMisc, opener_id: int, source_message: discord.Message) -> None:
+        super().__init__(timeout=300)
+        self.cog = cog
+        self.opener_id = opener_id
+        self.source_message = source_message
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id == self.opener_id and interaction.permissions.manage_messages:
+            return True
+        await interaction.response.send_message("Only the moderator who opened this menu can use it", ephemeral=True)
+        return False
+
+    @discord.ui.button(label="Add Gate Proof", style=discord.ButtonStyle.secondary)
+    async def add_proof(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self.cog._add_gate_proof_context_action(interaction, self.source_message)
+
+    @discord.ui.button(label="Increment Gate roles", style=discord.ButtonStyle.secondary)
+    async def increment(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self.cog._gate_increment_context_action(interaction, self.source_message)
+
+    @discord.ui.button(label="Restore historical Gates", style=discord.ButtonStyle.secondary)
+    async def restore(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self.cog._restore_historical_gates_action(interaction, self.source_message)
+
+
 class HistoricalGateRestoreView(discord.ui.View):
     def __init__(self, cog, opener_id, source_message, reviews, skipped):
         super().__init__(timeout=300)

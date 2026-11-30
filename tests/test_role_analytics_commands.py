@@ -363,7 +363,6 @@ class RoleAnalyticsCommandTests(unittest.IsolatedAsyncioTestCase):
         cog._role_analytics_startup_task = None
         cog._role_analytics_daily_task = None
         cog._gate_increment_recovery_task = None
-        cog._unregister_gate_increment_context_menu = mock.Mock()
         cog._unregister_achievement_commands = mock.Mock()
         cog._role_analytics = types.SimpleNamespace(
             cancel=mock.Mock(),

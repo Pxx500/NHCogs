@@ -601,7 +601,8 @@ class GateProofViewTests(unittest.IsolatedAsyncioTestCase):
 
 
 class GateProofEntryPointTests(unittest.IsolatedAsyncioTestCase):
-    def test_restore_does_not_consume_a_message_menu_slot(self):
+    async def test_stargate_menu_opens_each_review_for_the_selected_message(self):
+        views, _ = _load_achievement_views()
         cog = object.__new__(nhmisc.NHMisc)
         cog.bot = SimpleNamespace(tree=mock.Mock())
         constructors = SimpleNamespace(ContextMenu=SimpleNamespace, Command=SimpleNamespace)
@@ -610,18 +611,37 @@ class GateProofEntryPointTests(unittest.IsolatedAsyncioTestCase):
         ):
             cog._init_gate_commands()
             cog._register_achievement_commands()
-        registered = {call.args[0].name for call in cog.bot.tree.add_command.call_args_list}
-        self.assertIn("Add Gate Proof", registered)
-        self.assertNotIn("Restore historical Gates", registered)
-
-    async def test_restore_rejects_links_outside_the_invocation_channel_before_fetch(self):
-        cog = object.__new__(nhmisc.NHMisc)
-        guild = SimpleNamespace(id=1, default_role=object(), get_channel_or_thread=mock.Mock())
-        channel = SimpleNamespace(id=20, permissions_for=lambda role: SimpleNamespace(view_channel=False))
-        ctx = SimpleNamespace(guild=guild, channel=channel)
-        with self.assertRaisesRegex(nhmisc.commands.UserFeedbackCheckFailure, "channel containing the batch"):
-            await cog.achievement_restore(ctx, "https://discord.com/channels/1/21/100")
-        guild.get_channel_or_thread.assert_not_called()
+        registered = {call.args[0].name: call.args[0] for call in cog.bot.tree.add_command.call_args_list}
+        self.assertIn("Stargate", registered)
+        self.assertTrue(registered.keys().isdisjoint({"Add Gate Proof", "Increment Gate roles", "Restore historical Gates"}))
+        message = SimpleNamespace(id=100)
+        opener = SimpleNamespace(
+            guild=object(), user=SimpleNamespace(id=99), permissions=SimpleNamespace(manage_messages=True),
+            response=SimpleNamespace(send_message=mock.AsyncMock()),
+        )
+        with mock.patch.dict(sys.modules, {"_gatecount_root.nhmisc.achievement_views": views}):
+            await registered["Stargate"].callback(opener, message)
+        response = opener.response.send_message.await_args.kwargs
+        self.assertTrue(response["ephemeral"])
+        view = response["view"]
+        click = SimpleNamespace(user=opener.user, permissions=opener.permissions, response=opener.response)
+        self.assertTrue(await view.interaction_check(click))
+        buttons = {button.label: button for button in view.children}
+        actions = {
+            "Add Gate Proof": "_add_gate_proof_context_action",
+            "Increment Gate roles": "_gate_increment_context_action",
+            "Restore historical Gates": "_restore_historical_gates_action",
+        }
+        self.assertEqual(buttons.keys(), actions.keys())
+        for label, handler in actions.items():
+            with mock.patch.object(cog, handler, new_callable=mock.AsyncMock) as review:
+                await buttons[label].callback(click)
+                review.assert_awaited_once_with(click, message)
+        click.user = SimpleNamespace(id=1000)
+        self.assertFalse(await view.interaction_check(click))
+        click.user = opener.user
+        click.permissions = SimpleNamespace(manage_messages=False)
+        self.assertFalse(await view.interaction_check(click))
 
     async def test_historical_batch_restores_roles_and_proofs_only_after_confirmation(self):
         views, _ = _load_achievement_views()
@@ -643,13 +663,6 @@ class GateProofEntryPointTests(unittest.IsolatedAsyncioTestCase):
                                      permissions=SimpleNamespace(manage_messages=True),
                                      response=SimpleNamespace(defer=mock.AsyncMock()),
                                      edit_original_response=mock.AsyncMock())
-        link = "https://discord.com/channels/1/20/100"
-        channel = SimpleNamespace(
-            id=20, fetch_message=mock.AsyncMock(return_value=message),
-            permissions_for=lambda role: SimpleNamespace(view_channel=False),
-        )
-        guild.get_channel_or_thread = lambda channel_id: channel if channel_id == 20 else None
-        ctx = SimpleNamespace(guild=guild, channel=channel, author=interaction.user, send=mock.AsyncMock())
         cog = object.__new__(nhmisc.NHMisc)
         cog._gate_revoke_locks = {}
         cog._require_private_moderation_log_channel = mock.AsyncMock()
@@ -661,17 +674,16 @@ class GateProofEntryPointTests(unittest.IsolatedAsyncioTestCase):
             store = cog._achievement_store = nhmisc.AchievementStore(Path(directory) / "gates.sqlite")
             await store.initialize()
             await store.bootstrap_guild(1, gate_tiers={}, boolean_definitions=(), boolean_users={})
-            await cog.achievement_restore(ctx, link)
-            preview = ctx.send.await_args.kwargs
-            channel.fetch_message.assert_awaited_once_with(100)
+            await cog._restore_historical_gates_action(interaction, message)
+            preview = interaction.edit_original_response.await_args.kwargs
             self.assertIn("11: skipped", preview["content"])
             self.assertEqual((await store.get_profile(1, 10)).stargate_count, 0)
             member.edit.side_effect = nhmisc.discord.Forbidden("role temporarily unavailable")
             await preview["view"].confirm.callback(interaction)
             self.assertIn("history saved; reopen to retry role", interaction.edit_original_response.await_args.kwargs["content"])
             member.edit.side_effect = None
-            await cog.achievement_restore(ctx, link)
-            await ctx.send.await_args.kwargs["view"].confirm.callback(interaction)
+            await cog._restore_historical_gates_action(interaction, message)
+            await interaction.edit_original_response.await_args.kwargs["view"].confirm.callback(interaction)
             self.assertEqual((await store.get_profile(1, 10)).stargate_count, 2)
             self.assertEqual((await store.get_profile(1, 10)).stargate_proofs, (nhmisc.StargateProof(2, 30, 40),))
             self.assertEqual(member.edit.await_args.kwargs["roles"], [roles[nhmisc.GATE_TIER_ROLE_IDS[1]]])

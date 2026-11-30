@@ -623,8 +623,8 @@ class ConfigurationStatusTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("/achievements", embed.description)
         self.assertIn("Apps → View achievements", embed.description)
         self.assertIn("Apps → Grant achievements", embed.description)
-        self.assertIn("Apps → Increment Gate roles", embed.description)
-        self.assertIn("Apps → Add Gate Proof", embed.description)
+        self.assertIn("Apps → Stargate → Increment Gate roles", embed.description)
+        self.assertIn("Apps → Stargate → Add Gate Proof", embed.description)
         self.assertIn("/gaterevoke", embed.description)
         self.assertIn("Apps → Revoke Gate", embed.description)
         self.assertIn("!achievement proof <message_link>", embed.description)
@@ -637,7 +637,8 @@ class ConfigurationStatusTests(unittest.IsolatedAsyncioTestCase):
         )
         self.ctx.send_help.assert_not_awaited()
 
-    async def test_gate_proof_commands_reject_members_without_manage_messages(self):
+    async def test_achievement_proof_rejects_members_without_manage_messages(self):
+        command = nhmisc.NHMisc.achievement_proof
         denied = types.SimpleNamespace(
             author=types.SimpleNamespace(
                 guild_permissions=types.SimpleNamespace(manage_messages=False)
@@ -649,10 +650,8 @@ class ConfigurationStatusTests(unittest.IsolatedAsyncioTestCase):
             )
         )
 
-        for command in (nhmisc.NHMisc.achievement_proof, nhmisc.NHMisc.achievement_restore):
-            with self.subTest(command=command):
-                self.assertFalse(await command.can_run(denied))
-                self.assertTrue(await command.can_run(allowed))
+        self.assertFalse(await command.can_run(denied))
+        self.assertTrue(await command.can_run(allowed))
 
     async def test_achievement_role_group_lists_its_direct_commands(self):
         self.ctx.command = types.SimpleNamespace(
