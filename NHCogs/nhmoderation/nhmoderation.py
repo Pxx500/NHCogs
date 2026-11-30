@@ -620,9 +620,9 @@ class NHModeration(commands.Cog):
         state = await self.history.status(ctx.guild.id)
         if state.migration_state != "complete":
             message = (
-                "Initial migration is currently running. Try banchart again after it completes."
+                "Initial migration is running, try banchart again when it finishes"
                 if state.migration_state == "running"
-                else f"Run `{ctx.clean_prefix}nhmod migrate run` before using banchart."
+                else f"Run `{ctx.clean_prefix}nhmod migrate run` before using banchart"
             )
             await ctx.send(
                 message,
@@ -1047,7 +1047,7 @@ class NHModeration(commands.Cog):
             ctx,
             f"Group: {name}. Mode: {settings['mode']}\n"
             "Channel rules include threads and forum posts. An empty whitelist matches no channels. "
-            "An empty blacklist matches all channels. The all mode ignores the channel list.",
+            "An empty blacklist matches all channels. The all mode ignores the channel list",
             fields,
         )
 
@@ -1160,7 +1160,7 @@ class NHModeration(commands.Cog):
             await self._mark_operational_recovered(ctx.guild, "nhmod migrate run")
             return
         await ctx.send(
-            "Migration started. I will post the result here when it completes.",
+            "Migration started, I'll post the result here when it's done",
             allowed_mentions=discord.AllowedMentions.none(),
         )
         log.info("NHModeration initial migration started for guild %s", ctx.guild.id)
@@ -1171,7 +1171,7 @@ class NHModeration(commands.Cog):
             report.inserted_observations,
         )
         await ctx.send(
-            f"Migration complete. Imported {report.inserted_observations} new observations.",
+            f"Migration complete, imported {report.inserted_observations} new observations",
             allowed_mentions=discord.AllowedMentions.none(),
         )
         await self._mark_operational_recovered(ctx.guild, "nhmod migrate run")
@@ -1182,7 +1182,7 @@ class NHModeration(commands.Cog):
         self._require_private_channel(ctx)
         report = await self._run_sync(ctx.guild, SyncMode.INCREMENTAL)
         await ctx.send(
-            f"Synchronization complete. Imported {report.inserted_observations} new observations.",
+            f"Synchronization complete, imported {report.inserted_observations} new observations",
             allowed_mentions=discord.AllowedMentions.none(),
         )
         await self._mark_operational_recovered(ctx.guild, "nhmod sync")
@@ -1199,7 +1199,7 @@ class NHModeration(commands.Cog):
             )
         report = await self._run_sync(ctx.guild, SyncMode.REPAIR)
         await ctx.send(
-            f"Repair complete. Imported {report.inserted_observations} new observations.",
+            f"Repair complete, imported {report.inserted_observations} new observations",
             allowed_mentions=discord.AllowedMentions.none(),
         )
         await self._mark_operational_recovered(ctx.guild, "nhmod repair")

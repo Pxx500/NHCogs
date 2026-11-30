@@ -226,17 +226,17 @@ async def _doctor_runtime_checks(cog, guild_id: int) -> tuple[DoctorResult, ...]
         (
             "Due detection cases",
             case_counts["due_cases"],
-            "Run detection case reconciliation.",
+            "Run detection case reconciliation",
         ),
         (
             "Stale resolving cases",
             case_counts["stale_resolving_cases"],
-            "Run detection case reconciliation.",
+            "Run detection case reconciliation",
         ),
         (
             "Failed containment cases",
             case_counts["failed_containment"],
-            "Inspect moderation case delete failures.",
+            "Inspect moderation case delete failures",
         ),
     ):
         results.append(
@@ -264,7 +264,7 @@ async def _doctor_bait_role_collision_checks(
             DoctorResult(
                 "Bait role reuses the mute role",
                 "warning",
-                "Configure a dedicated bait role.",
+                "Configure a dedicated bait role",
             )
         )
     if bait_role_id == guild_settings.joinwatch_auto_role_id:
@@ -272,7 +272,7 @@ async def _doctor_bait_role_collision_checks(
             DoctorResult(
                 "Bait role reuses the Joinwatch auto-role",
                 "warning",
-                "Configure a dedicated bait role.",
+                "Configure a dedicated bait role",
             )
         )
     get_cog = getattr(cog.bot, "get_cog", None)
@@ -285,7 +285,7 @@ async def _doctor_bait_role_collision_checks(
                 DoctorResult(
                     "Bait role reuses an NHMisc sticky role",
                     "warning",
-                    "Configure a dedicated bait role.",
+                    "Configure a dedicated bait role",
                 )
             )
     return tuple(results)
@@ -306,7 +306,7 @@ def _doctor_gif_detector_checks(
                 f"{format_name} decoder is "
                 f"{'available' if available else 'unavailable'}",
                 "healthy" if available else "failed",
-                "Reinstall the Honeypot requirements and reload the cog."
+                "Reinstall the Honeypot requirements and reload the cog"
                 if not available
                 else "",
             )
@@ -318,7 +318,7 @@ def _doctor_gif_detector_checks(
                 DoctorResult(
                     "GIF detector channel is missing",
                     "failed",
-                    "Run `honeypot gifdetector channel remove` and add a valid channel.",
+                    "Run `honeypot gifdetector channel remove` and add a valid channel",
                 )
             )
             continue
@@ -328,7 +328,7 @@ def _doctor_gif_detector_checks(
                 DoctorResult(
                     f"GIF detector cannot send messages in {channel.mention}",
                     "failed",
-                    "Grant Send Messages.",
+                    "Grant Send Messages",
                 )
             )
         if not getattr(permissions, "send_messages_in_threads", False):
@@ -337,7 +337,7 @@ def _doctor_gif_detector_checks(
                     "GIF detector cannot send messages in threads under "
                     f"{channel.mention}",
                     "failed",
-                    "Grant Send Messages in Threads.",
+                    "Grant Send Messages in Threads",
                 )
             )
         if not getattr(permissions, "manage_messages", False):
@@ -345,7 +345,7 @@ def _doctor_gif_detector_checks(
                 DoctorResult(
                     f"GIF detector cannot manage messages in {channel.mention}",
                     "failed",
-                    "Grant Manage Messages.",
+                    "Grant Manage Messages",
                 )
             )
     return tuple(results)
@@ -360,13 +360,13 @@ async def _doctor_configuration_checks(
 ) -> tuple[DoctorResult, ...]:
     results: list[DoctorResult] = []
     if not guild_settings.enabled:
-        results.append(DoctorResult("Honeypot is disabled.", "warning"))
+        results.append(DoctorResult("Honeypot is disabled", "warning"))
     if guild_settings.action is None:
         results.append(
             DoctorResult(
                 "Honeypot action is invalid",
                 "failed",
-                "Run `honeypot honeypot action`.",
+                "Run `honeypot honeypot action`",
             )
         )
     if guild_settings.spam_action.value not in CORE_ACTION_OPTIONS:
@@ -374,7 +374,7 @@ async def _doctor_configuration_checks(
             DoctorResult(
                 "Spam action is invalid",
                 "failed",
-                "Run `honeypot spam action`.",
+                "Run `honeypot spam action`",
             )
         )
     if guild_settings.enabled and not honeypot_channels:
@@ -382,7 +382,7 @@ async def _doctor_configuration_checks(
             DoctorResult(
                 "No honeypot channel exists",
                 "failed",
-                "Run `honeypot channels honeypot add`.",
+                "Run `honeypot channels honeypot add`",
             )
         )
     results.extend(await _doctor_bait_role_collision_checks(cog, guild.id, guild_settings))
@@ -393,7 +393,7 @@ async def _doctor_configuration_checks(
                 DoctorResult(
                     "Mute role is missing",
                     "failed",
-                    "Run `honeypot punishment mute_role`.",
+                    "Run `honeypot punishment mute_role`",
                 )
             )
         elif not me.top_role > mute_role:
@@ -401,7 +401,7 @@ async def _doctor_configuration_checks(
                 DoctorResult(
                     "Bot is not above mute role",
                     "failed",
-                    "Move bot role above mute role.",
+                    "Move bot role above mute role",
                 )
             )
     role_nt_channel_counts: dict[int, int] = {}
@@ -412,7 +412,7 @@ async def _doctor_configuration_checks(
                 DoctorResult(
                     f"Role n’t role is missing: {entry.role_id}",
                     "failed",
-                    "Remove or reconfigure the Role n’t entry.",
+                    "Remove or reconfigure the Role n’t entry",
                 )
             )
         elif getattr(role, "managed", False) or not me.top_role > role:
@@ -420,7 +420,7 @@ async def _doctor_configuration_checks(
                 DoctorResult(
                     f"Role n’t role is not manageable: {getattr(role, 'name', entry.role_id)}",
                     "failed",
-                    "Use a role below the bot's top role.",
+                    "Use a role below the bot's top role",
                 )
             )
         for channel_id in entry.source_channel_ids:
@@ -432,7 +432,7 @@ async def _doctor_configuration_checks(
                     DoctorResult(
                         f"Role n’t source channel is missing: {channel_id}",
                         "failed",
-                        "Remove the missing source channel from the Role n’t entry.",
+                        "Remove the missing source channel from the Role n’t entry",
                     )
                 )
         notification_channel_id = entry.notification_channel_id
@@ -444,7 +444,7 @@ async def _doctor_configuration_checks(
                 DoctorResult(
                     f"Role n’t notification channel is missing: {notification_channel_id}",
                     "failed",
-                    "Clear or replace the Role n’t notification channel.",
+                    "Clear or replace the Role n’t notification channel",
                 )
             )
     for channel_id, role_count in role_nt_channel_counts.items():
@@ -453,7 +453,7 @@ async def _doctor_configuration_checks(
                 DoctorResult(
                     f"Role n’t source channel {channel_id} has {role_count} options",
                     "failed",
-                    "Keep at most 25 Role n’t options per source channel.",
+                    "Keep at most 25 Role n’t options per source channel",
                 )
             )
     if (
@@ -464,7 +464,7 @@ async def _doctor_configuration_checks(
             DoctorResult(
                 "Mutes cog is unavailable for manual punishments",
                 "warning",
-                "Load and configure the core Mutes cog before using Mute.",
+                "Load and configure the core Mutes cog before using Mute",
             )
         )
     if guild_settings.joinwatch_auto_role_enabled:
@@ -475,7 +475,7 @@ async def _doctor_configuration_checks(
                 DoctorResult(
                     "Joinwatch auto-role is missing",
                     "failed",
-                    "Run `honeypot joinwatch autorole role`.",
+                    "Run `honeypot joinwatch autorole role`",
                 )
             )
         elif not me.top_role > auto_role:
@@ -483,12 +483,12 @@ async def _doctor_configuration_checks(
                 DoctorResult(
                     "Bot is not above joinwatch auto-role",
                     "failed",
-                    "Move bot role above the joinwatch auto-role.",
+                    "Move bot role above the joinwatch auto-role",
                 )
             )
     results.extend(_doctor_gif_detector_checks(cog, guild, me, guild_settings))
     if guild_settings.joinwatch_captcha_enabled or guild_settings.joinwatch_groups_enabled or guild_settings.captcha_panel_message_id:
-        results.extend(DoctorResult(issue, "failed", "Check `honeypot captcha` configuration.") for issue in await cog._joinwatch_verification.configuration_issues(guild))
+        results.extend(DoctorResult(issue, "failed", "Check `honeypot captcha` configuration") for issue in await cog._joinwatch_verification.configuration_issues(guild))
     return tuple(results)
 
 
@@ -552,7 +552,7 @@ async def _doctor_destination_checks(
                     DoctorResult(
                         f"{spec.label} channel is missing",
                         "failed",
-                        f"Run `honeypot channels {spec.central_command}`.",
+                        f"Run `honeypot channels {spec.central_command}`",
                     )
                 )
             continue
@@ -561,7 +561,7 @@ async def _doctor_destination_checks(
                 DoctorResult(
                     f"{spec.label} must be a normal text channel",
                     "failed",
-                    f"Run `honeypot channels {spec.central_command}`.",
+                    f"Run `honeypot channels {spec.central_command}`",
                 )
             )
             continue
@@ -644,16 +644,16 @@ async def _doctor_guild_permission_checks(
         guild_settings.imagescan_detector_action.value,
     }
     if "kick" in configured_actions and not guild_perms.kick_members:
-        results.append(DoctorResult("Cannot kick members", "failed", "Grant Kick Members."))
+        results.append(DoctorResult("Cannot kick members", "failed", "Grant Kick Members"))
     if "ban" in configured_actions and not guild_perms.ban_members:
-        results.append(DoctorResult("Cannot ban members", "failed", "Grant Ban Members."))
+        results.append(DoctorResult("Cannot ban members", "failed", "Grant Ban Members"))
     roles_configured = guild_settings.mute_role or guild_settings.joinwatch_auto_role_enabled
     if roles_configured and not guild_perms.manage_roles:
         results.append(
             DoctorResult(
                 "Cannot manage configured roles",
                 "failed",
-                "Grant Manage Roles.",
+                "Grant Manage Roles",
             )
         )
     return tuple(results)
@@ -685,7 +685,7 @@ def _render_doctor_results(
     ]
     header = _("**Honeypot doctor:**\n")
     findings = failed + warnings
-    body = "\n".join(findings) if findings else "✅ No configuration or runtime problems found."
+    body = "\n".join(findings) if findings else "✅ No configuration or runtime problems found"
     return tuple(header + page for page in pagify(body, page_length=2000 - len(header)))
 
 

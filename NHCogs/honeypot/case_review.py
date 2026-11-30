@@ -460,7 +460,7 @@ def render_timeline(snapshot: CaseSnapshot) -> CaseTimelineProjection:
     )
     evidence_notes = tuple(
         f"Evidence unavailable for message {attachment.message_sequence}, "
-        f"attachment {attachment.position + 1} ({attachment.filename})."
+        f"attachment {attachment.position + 1} ({attachment.filename})"
         for attachment in snapshot.attachments
         if attachment.capture_status in {"capture_failed", "capture_timeout"}
     )
@@ -484,33 +484,33 @@ def _operation_warning(operation: OperationRecord) -> str:
     if operation.result == OPERATION_RESULT_KICK_OUTCOME_UNKNOWN:
         return (
             "The previous kick outcome could not be confirmed, so the operation "
-            "was not retried. Review it manually."
+            "was not retried. Review it manually"
         )
     if operation.result == OPERATION_RESULT_AMBIGUOUS_ROLE_OWNERSHIP:
         return (
             "Bot could not confirm that this case applied the temporary mute role. "
-            "Review it manually."
+            "Review it manually"
         )
     if operation.operation_type == OperationType.ROLE_RELEASE:
-        return "Temporary mute could not be removed. See bot logs."
+        return "Temporary mute could not be removed. See bot logs"
     if operation.operation_type == OperationType.ROLE_APPLY:
         if operation.status is OperationStatus.FAILED:
-            return "Temporary mute could not be applied; retry scheduled. See bot logs."
-        return "Temporary mute could not be applied. Review it manually."
+            return "Temporary mute could not be applied; retry scheduled. See bot logs"
+        return "Temporary mute could not be applied. Review it manually"
     if operation.operation_type in {
         OperationType.MODERATION_ACTION,
         OperationType.MODERATOR_BAN,
         OperationType.MODERATOR_KICK,
     }:
-        return "Moderation action failed. See bot logs."
-    return "Case publication failed. See bot logs."
+        return "Moderation action failed. See bot logs"
+    return "Case publication failed. See bot logs"
 
 
 def _publication_warning(attachment: AttachmentRecord) -> str:
     error = attachment.publication_error or ""
     if "review destination upload limit" in error:
         return f"{attachment.filename}: {error}"
-    return f"{attachment.filename}: Could not publish evidence. See bot logs."
+    return f"{attachment.filename}: Could not publish evidence. See bot logs"
 
 
 def _moderation_state(
@@ -845,7 +845,7 @@ def render_case(snapshot: CaseSnapshot) -> CaseReviewProjection:
         )
     ) + tuple(
         f"Evidence unavailable for message {attachment.message_sequence}, "
-        f"attachment {attachment.position + 1} ({attachment.filename})."
+        f"attachment {attachment.position + 1} ({attachment.filename})"
         for attachment in snapshot.attachments
         if attachment.capture_status in {"capture_failed", "capture_timeout"}
     )

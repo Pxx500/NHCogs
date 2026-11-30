@@ -29,7 +29,7 @@
       },
       {
         "name": "Warnings:",
-        "value": "1.1 publish-failed.png: Could not publish evidence. See bot logs.\nEvidence unavailable for message 1, attachment 2 (missing.png)."
+        "value": "1.1 publish-failed.png: Could not publish evidence. See bot logs\nEvidence unavailable for message 1, attachment 2 (missing.png)"
       }
     ],
     "incomplete_evidence": true,
@@ -46,7 +46,7 @@
     "moderator_id": null,
     "needs_attention": false,
     "operation_warning_lines": [
-      "Evidence unavailable for message 1, attachment 2 (missing.png)."
+      "Evidence unavailable for message 1, attachment 2 (missing.png)"
     ],
     "pages": [
       [
@@ -56,7 +56,7 @@
         },
         {
           "name": "Warnings:",
-          "value": "1.1 publish-failed.png: Could not publish evidence. See bot logs.\nEvidence unavailable for message 1, attachment 2 (missing.png)."
+          "value": "1.1 publish-failed.png: Could not publish evidence. See bot logs\nEvidence unavailable for message 1, attachment 2 (missing.png)"
         }
       ]
     ],
@@ -73,7 +73,7 @@
   "timeline": {
     "case_id": "{{CASE_ID}}",
     "case_notes": [
-      "Evidence unavailable for message 1, attachment 2 (missing.png)."
+      "Evidence unavailable for message 1, attachment 2 (missing.png)"
     ],
     "messages": [
       {

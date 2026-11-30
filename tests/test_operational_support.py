@@ -346,7 +346,7 @@ class OperationalSupportTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(self.support.report_operational_error.await_args.kwargs["error"], failure)
         self.assertEqual(
             ctx.send.await_args.args[0],
-            "Something went wrong while running this command. The error was logged.",
+            "Something went wrong while running this command and the error was logged",
         )
         ctx.bot.on_command_error.assert_not_awaited()
 

@@ -230,7 +230,7 @@ def build_log_dump(
     body_size = sum(entry.byte_size for entry in matches)
     if matches:
         body_size += 2 * (total_matches - 1)
-    empty_body = "No matching log records are available."
+    empty_body = "No matching log records are available"
 
     while True:
         remaining = total_matches - first_included

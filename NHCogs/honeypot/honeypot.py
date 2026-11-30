@@ -138,7 +138,7 @@ class _ResearchDumpRun:
         return True
 
 
-KICK_FAIL_WARNING_REASON = "Suspicious activity: target left before the kick could be applied."
+KICK_FAIL_WARNING_REASON = "Suspicious activity: target left before the kick could be applied"
 
 
 
@@ -2014,7 +2014,7 @@ class Honeypot(Cog):
                 return
             except discord.HTTPException:
                 await ctx.send(
-                    _("Discord couldn't fetch {channel_id}. Try again later.").format(channel_id=channel_id),
+                    _("Discord couldn't fetch {channel_id}, try again later").format(channel_id=channel_id),
                     allowed_mentions=mentions,
                 )
                 return
@@ -2227,7 +2227,7 @@ class Honeypot(Cog):
             await ctx.send(
                 _(
                     "Image scan event cleanup finished: deleted {deleted}/{event_dirs} event folder(s), "
-                    "{files} file(s), {size:.2f} MB. Samples were not touched."
+                    "{files} file(s), {size:.2f} MB. Samples were not touched"
                 ).format(
                     deleted=plan["deleted_event_dirs"],
                     event_dirs=plan["event_dirs"],
@@ -2240,7 +2240,7 @@ class Honeypot(Cog):
                 _(
                     "Image scan event cleanup dry run: {event_dirs} event folder(s), "
                     "{files} file(s), {size:.2f} MB. Run with `confirm` to delete. "
-                    "Samples will not be touched."
+                    "Samples will not be touched"
                 ).format(
                     event_dirs=plan["event_dirs"],
                     files=plan["files"],

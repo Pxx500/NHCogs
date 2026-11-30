@@ -12,7 +12,7 @@
     "fields": [
       {
         "name": "Warnings:",
-        "value": "Case publication failed. See bot logs."
+        "value": "Case publication failed. See bot logs"
       }
     ],
     "incomplete_evidence": false,
@@ -29,13 +29,13 @@
     "moderator_id": null,
     "needs_attention": false,
     "operation_warning_lines": [
-      "Case publication failed. See bot logs."
+      "Case publication failed. See bot logs"
     ],
     "pages": [
       [
         {
           "name": "Warnings:",
-          "value": "Case publication failed. See bot logs."
+          "value": "Case publication failed. See bot logs"
         }
       ]
     ],
@@ -52,7 +52,7 @@
   "timeline": {
     "case_id": "{{CASE_ID}}",
     "case_notes": [
-      "Case publication failed. See bot logs."
+      "Case publication failed. See bot logs"
     ],
     "messages": [
       {

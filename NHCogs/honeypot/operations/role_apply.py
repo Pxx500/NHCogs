@@ -85,7 +85,7 @@ async def _add_case_role(
     )
     if not started:
         raise RuntimeError("detection operation lease was lost")
-    await member.add_roles(role, reason="Detection case pending moderator review.")
+    await member.add_roles(role, reason="Detection case pending moderator review")
     result = None
     try:
         ownership_result = await asyncio.to_thread(

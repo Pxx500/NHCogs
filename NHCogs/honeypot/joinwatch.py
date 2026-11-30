@@ -395,7 +395,7 @@ async def _apply_joinwatch_assignment_actions_locked(
                 )
                 continue
             try:
-                await member.add_roles(role, reason="Automated account status update.")
+                await member.add_roles(role, reason="Automated account status update")
                 if not data.get("test") and not data.get("restore_incident"):
                     await cog._record_daily_stat(guild, datetime.now(timezone.utc), "shadowbans")
                     await cog._increment_stat(guild, "joinwatch_auto_roles")
@@ -881,7 +881,7 @@ async def _on_member_join_locked(cog, member: discord.Member) -> None:
                     )
                 else:
                     try:
-                        await member.add_roles(role, reason="Automated account status update.")
+                        await member.add_roles(role, reason="Automated account status update")
                         if not incident.get("test") and not incident.get("restore_incident"):
                             await cog._record_daily_stat(member.guild, datetime.now(timezone.utc), "shadowbans")
                             await cog._increment_stat(member.guild, "joinwatch_auto_roles")
@@ -965,7 +965,7 @@ async def _on_member_update_locked(cog, before: discord.Member, after: discord.M
         if await cog._is_protected_member(after):
             return
         action = guild_settings.baitrole_action.value
-        reason = "Took the bait role - potential DM bot/scammer."
+        reason = "Took the bait role - potential DM bot/scammer"
         effect = await cog._execute_action(
             after.guild,
             after,

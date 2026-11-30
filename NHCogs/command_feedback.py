@@ -10,7 +10,7 @@ import discord
 from redbot.core import commands
 
 log = logging.getLogger("red.NHCogs")
-UNEXPECTED_COMMAND_MESSAGE = "Something went wrong while running this command. The error was logged."
+UNEXPECTED_COMMAND_MESSAGE = "Something went wrong while running this command and the error was logged"
 _NO_REPLY = object()
 _LOCAL_CHECK_FAILURE = re.compile(r"^The check functions for command .+ failed\.$")
 _GLOBAL_CHECK_FAILURE = re.compile(r"^The global check functions for command .+ failed\.$")
@@ -138,7 +138,7 @@ def _specific_feedback(error: BaseException) -> str | None:
     elif _matches(error, "CommandOnCooldown"):
         retry_after = getattr(error, "retry_after", None)
         message = (
-            f"That command is on cooldown. Try again in {retry_after:.1f} seconds."
+            f"That command is on cooldown, try again in {retry_after:.1f} seconds"
             if isinstance(retry_after, int | float)
             else "That command is on cooldown"
         )
@@ -212,5 +212,7 @@ async def respond_to_command_error(ctx, error: BaseException, *, report: ErrorRe
         guild = getattr(ctx, "guild", None)
         if report is not None and guild is not None:
             await report(reported)
-        message = UNEXPECTED_COMMAND_MESSAGE
+            message = UNEXPECTED_COMMAND_MESSAGE
+        else:
+            message = "Something went wrong while running this command"
     await send_command_feedback(ctx, message)

@@ -77,7 +77,7 @@ class PreparedPunishment:
 def parse_mute_duration(value: str) -> int:
     match = re.fullmatch(r"([1-9][0-9]*)([mhdw])", value.strip().lower())
     if match is None:
-        raise ValueError("Use a duration such as 30m, 2h, 3d, or 1w.")
+        raise ValueError("Use a duration such as 30m, 2h, 3d, or 1w")
     amount = int(match.group(1))
     multiplier = {
         "m": 60,
@@ -87,7 +87,7 @@ def parse_mute_duration(value: str) -> int:
     }[match.group(2)]
     duration = amount * multiplier
     if duration > MAX_MUTE_SECONDS:
-        raise ValueError("Mute duration must not exceed 28 days.")
+        raise ValueError("Mute duration must not exceed 28 days")
     return duration
 
 
@@ -477,21 +477,21 @@ class ManualPunishmentController:
         )
         if evidence_channel is None:
             await interaction.followup.send(
-                "The manual evidence channel is not configured. The source message "
-                "was not deleted.",
+                "The manual evidence channel is not configured, so the source message "
+                "was not deleted",
                 ephemeral=True,
             )
             return None
         if evidence_channel.id == source_message.channel.id:
             await interaction.followup.send(
-                "Messages in the manual evidence channel cannot be punished here. "
-                "The source message was not deleted.",
+                "Messages in the manual evidence channel cannot be punished here, "
+                "so the source message was not deleted",
                 ephemeral=True,
             )
             return None
         if not self.cog._channel_is_private(guild, evidence_channel):
             await interaction.followup.send(
-                "The manual evidence channel must be private. The source message was not deleted.",
+                "The manual evidence channel must be private, so the source message was not deleted",
                 ephemeral=True,
             )
             return None
@@ -518,16 +518,16 @@ class ManualPunishmentController:
             member = await _resolve_source_member(guild, source_message.author)
             if member is None:
                 await interaction.followup.send(
-                    "The source author is no longer available as a server member. "
-                    "The source message was not deleted.",
+                    "The source author is no longer available as a server member, "
+                    "so the source message was not deleted",
                     ephemeral=True,
                 )
                 return None
             protected_check = getattr(self.cog, "_is_protected_member", None)
             if callable(protected_check) and await protected_check(member, guild):
                 await interaction.followup.send(
-                    "The source author is protected from moderation actions. "
-                    "The source message was not deleted.",
+                    "The source author is protected from moderation actions, "
+                    "so the source message was not deleted",
                     ephemeral=True,
                 )
                 return None
@@ -539,15 +539,15 @@ class ManualPunishmentController:
             selected = applicable.get(role_id)
             if selected is None:
                 await interaction.followup.send(
-                    "A selected Role n’t is no longer available for this channel. "
-                    "The source message was not deleted.",
+                    "A selected Role n’t is no longer available for this channel, "
+                    "so the source message was not deleted",
                     ephemeral=True,
                 )
                 return None
             role_error = _role_nt_role_error(self.cog, guild, selected[0])
             if role_error is not None:
                 await interaction.followup.send(
-                    f"{role_error} The source message was not deleted",
+                    f"{role_error}\nThe source message was not deleted",
                     ephemeral=True,
                 )
                 return None
@@ -574,7 +574,7 @@ class ManualPunishmentController:
         permissions = getattr(interaction, "permissions", None)
         if permissions is None or not permissions.manage_messages:
             await interaction.followup.send(
-                "You need Manage Messages permission. The source message was not deleted.",
+                "You need Manage Messages permission, so the source message was not deleted",
                 ephemeral=True,
             )
             return
@@ -594,8 +594,8 @@ class ManualPunishmentController:
             )
         except (discord.HTTPException, OSError):
             await interaction.followup.send(
-                "The private audit could not be created. The source message was "
-                "not deleted and no punishment was applied.",
+                "The private audit could not be created, so the source message was "
+                "not deleted and no punishment was applied",
                 ephemeral=True,
             )
             return
@@ -999,9 +999,9 @@ async def _send_pagified(ctx: Any, content: str) -> None:
 def _role_nt_role_error(cog: Any, guild: Any, role: Any) -> str | None:
     is_default = getattr(role, "is_default", None)
     if callable(is_default) and is_default():
-        return "The default server role cannot be a Role n’t."
+        return "The default server role cannot be a Role n’t"
     if getattr(role, "managed", False):
-        return "Managed roles cannot be used as Role n’t punishments."
+        return "Managed roles cannot be used as Role n’t punishments"
     return cog._missing_role_assignment_permission(guild, role)
 
 
@@ -1069,7 +1069,7 @@ async def role_nt_remove_channels(cog: Any, ctx: Any, role: Any, channels: list[
     if not remaining:
         raise commands.UserFeedbackCheckFailure(
             "A Role n’t needs at least one source channel. Use the remove command "
-            "to delete the complete configuration."
+            "to delete the complete configuration"
         )
     configured[role.id] = ManualPunishmentRoleSettings(
         role_id=role.id,

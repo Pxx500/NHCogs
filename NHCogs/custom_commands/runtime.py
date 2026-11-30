@@ -269,7 +269,7 @@ class CustomCommandRuntime:
 
     async def execute(self, ctx, command: CustomCommand) -> bool:
         if not self.can_use(command, ctx.guild, ctx.author, ctx.channel):
-            await self._send_private_feedback(ctx.interaction, "No matching custom command.")
+            await self._send_private_feedback(ctx.interaction, "No matching custom command")
             return False
         response = self.choose_response(command)
         if not await self._parse_invocation(ctx, self.prepare_args(response.content)):
@@ -278,7 +278,7 @@ class CustomCommandRuntime:
         channel_key = self._invocation_channel_key(command, ctx)
         if self._cooldown_deadlines.get(channel_key, 0.0) > now:
             await self._send_private_feedback(
-                ctx.interaction, "This command was just used here. Try again in a few seconds."
+                ctx.interaction, "This command was just used here, try again in a few seconds"
             )
             return False
         try:
@@ -304,7 +304,7 @@ class CustomCommandRuntime:
             )
             return False
         except commands.CheckFailure:
-            await self._send_private_feedback(ctx.interaction, "You cannot use this command here.")
+            await self._send_private_feedback(ctx.interaction, "You cannot use this command here")
             return False
         return not ctx.command_failed
 

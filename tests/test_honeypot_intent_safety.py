@@ -122,7 +122,7 @@ class HoneypotIntentSafetyTests(unittest.IsolatedAsyncioTestCase):
             await cog._execute_detection_case_operation(claimed, now)
 
             guild.fetch_member.assert_awaited_once_with(20)
-            self.assertEqual(member.additions, [(55, "Detection case pending moderator review.")])
+            self.assertEqual(member.additions, [(55, "Detection case pending moderator review")])
             self.assertEqual(cog._case_store.owned_role_ids(appended.case.case_id), (55,))
             current = role_fixtures.RoleApplyHandlerTests._persisted_operation(
                 cog, appended.case.case_id, operation.operation_id,

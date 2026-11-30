@@ -258,7 +258,7 @@ class RoleApplyHandlerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(member.roles, [role])
                 self.assertEqual(
                     member.additions,
-                    [(55, "Detection case pending moderator review.")],
+                    [(55, "Detection case pending moderator review")],
                 )
                 self.assertEqual(
                     cog._case_store.owned_role_ids(appended.case.case_id), (55,)

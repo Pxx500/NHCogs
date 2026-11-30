@@ -760,7 +760,7 @@ class WorkflowSession:
             )
         else:
             self.validation_error = (
-                "Send the replacement response now."
+                "Send the replacement response now"
                 if outcome == "replacement requested"
                 else None
             )
@@ -805,7 +805,7 @@ class WorkflowSession:
                 )
         except StaleRevision:
             self.validation_error = (
-                "This command changed after the session opened. Start a new edit session."
+                "This command changed after you opened this session, start a new edit session"
             )
             await interaction.followup.send(self.validation_error, ephemeral=True)
             await self.update_dashboard()
@@ -988,12 +988,12 @@ class WorkflowManager:
         try:
             if interaction.response.is_done():
                 await interaction.followup.send(
-                    "The workflow action failed. Check the private error channel.",
+                    "The workflow action failed and the error was logged",
                     ephemeral=True,
                 )
             else:
                 await interaction.response.send_message(
-                    "The workflow action failed. Check the private error channel.",
+                    "The workflow action failed and the error was logged",
                     ephemeral=True,
                 )
         except Exception:

@@ -282,7 +282,7 @@ class ManualPunishmentPublicationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(
                     content,
                     "<@20> received Dev-n’t and French-n’t and was muted by "
-                    "<@10> for 6 hours.\nReason: repeated disruption",
+                    "<@10> for 6 hours\nReason: repeated disruption",
                 )
                 self.assertNotIn("Evidence", content)
                 self.assertEqual(result.channel_id, 100)

@@ -446,7 +446,7 @@ async def config_groups(cog, ctx) -> None:
         f"Creation distance: {configured.joinwatch_groups_creation_distance_hours} hours",
         f"Maximum active group-only checks: {configured.joinwatch_groups_max_active}",
         f"New group-only checks per rolling minute: {configured.joinwatch_groups_per_minute}",
-        "Criteria changes affect future joins only. Historical waves require separate confirmation.",
+        "Criteria changes affect future joins only, while historical waves require separate confirmation",
     )))])
 
 
@@ -486,23 +486,23 @@ def wave_embed(record, *, criteria_change=False):
     if criteria_change:
         rows.insert(0, f"Previous: {_criteria_text(record['previous'])}")
         if record.get("status") == "confirmed":
-            rows.append("Criteria saved for future joins. No historical wave was started.")
+            rows.append("Criteria saved for future joins, no historical wave started")
         elif record.get("status") == "cancelled":
-            rows.append("Criteria change cancelled. Settings are unchanged.")
+            rows.append("Criteria change cancelled, settings unchanged")
         else:
-            rows.append("Confirm changes future-join criteria only. It doesn't enroll current members.")
+            rows.append("Confirm changes the criteria for future joins without enrolling current members")
     else:
         notification = record.get('notifications', {})
         rows.append(f"Invitations: {notification.get('batch_size', 5)} people every {notification.get('interval_seconds', 10)} seconds, about {notification.get('estimated_seconds', 0)} seconds")
-        rows.append("Start applies restrictions to this saved candidate list only.")
-        rows.append("Pause stops new restrictions and invitations. Existing deadlines continue. Rollback settles only this wave's restrictions.")
+        rows.append("Start applies restrictions to this saved candidate list only")
+        rows.append("Pause stops new restrictions and invitations but keeps existing deadlines in place, while Rollback settles only this wave's restrictions")
     embed.add_field(name="Scope", value="\n".join(rows)[:1024], inline=False)
     if record.get("entries"):
         counts = Counter(entry["status"] for entry in record["entries"].values())
         applied = sum(counts[status] for status in ("enrolled", "notifying", "notified", "notification_unknown", "released"))
         rows = [f"Prepared: {applied}", f"Restrictions applied: {applied}", f"Invitations sent: {counts['notified']}", f"Pending: {sum(counts[status] for status in ('queued', 'preparing', 'enrolling', 'enrolled'))}", f"Errors or uncertain: {sum(counts[status] for status in ('error', 'uncertain', 'notification_unknown'))}", f"Skipped: {counts['skipped']}"]
         if counts['notification_unknown']:
-            rows.append("Some invitations may or may not have been delivered. Resume acknowledges this and won't resend them.")
+            rows.append("Some invitations may or may not have been delivered. Resume acknowledges this and won't resend them")
         if record.get("error"):
             rows.append(f"Attention: {record['error']}")
         embed.add_field(name="Progress", value="\n".join(rows)[:1024], inline=False)
@@ -535,10 +535,10 @@ class CriteriaConfirmationView(ModeratorConfirmationView):
             async def callback(interaction, selected=label):
                 await interaction.response.defer()
                 if not _can_manage(interaction, self.owner_id, self.cog):
-                    await interaction.followup.send(content="Only the moderator who opened this preview can use it, with Manage Messages in a private channel.", ephemeral=True)
+                    await interaction.followup.send(content="Only the moderator who opened this preview can use it, with Manage Messages in a private channel", ephemeral=True)
                     return
                 if self._used:
-                    await interaction.followup.send(content="This preview is already closed.", ephemeral=True)
+                    await interaction.followup.send(content="This preview is already closed", ephemeral=True)
                     return
                 if selected == "Confirm":
                     try:
@@ -579,13 +579,13 @@ class WaveControlView(ModeratorConfirmationView):
     async def control(self, interaction, action):
         await interaction.response.defer(ephemeral=True, thinking=action == "rollback")
         if not _can_manage(interaction, self.owner_id, self.cog):
-            await interaction.followup.send(content="Only the moderator who opened this wave can control it, with Manage Messages in a private channel.", ephemeral=True)
+            await interaction.followup.send(content="Only the moderator who opened this wave can control it, with Manage Messages in a private channel", ephemeral=True)
             return
         owner = self.cog._joinwatch_waves
         try:
             if action == "rollback":
                 preview = await owner.rollback_preview(interaction.guild, self.wave_id, interaction.user.id, True)
-                await interaction.edit_original_response(content=f"Rollback will settle this wave's own restrictions for {preview['rollback_count']} accounts. Independent moderation restrictions remain.", view=WaveRollbackView(self.cog, self.wave_id, self.owner_id, preview))
+                await interaction.edit_original_response(content=f"Rollback will settle this wave's own restrictions for {preview['rollback_count']} accounts. Independent moderation restrictions remain", view=WaveRollbackView(self.cog, self.wave_id, self.owner_id, preview))
                 return
             record = await getattr(owner, action)(interaction.guild, self.wave_id, interaction.user.id, True)
         except ValueError as error:

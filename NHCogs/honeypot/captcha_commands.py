@@ -22,7 +22,7 @@ async def config_captcha(cog, ctx) -> None:
             f"Channel: {cog._format_channel_setting(ctx.guild, configured.captcha_channel)}",
             f"Moderator log: {cog._format_channel_setting(ctx.guild, configured.captcha_log_channel)}",
             f"Panel: {'Published' if configured.captcha_panel_message_id else 'Not configured'}",
-            "Two full attempts, two questions per attempt. Existing deadlines still apply.",
+            "Two full attempts, two questions per attempt. Existing deadlines still apply",
         )))
     ])
 
