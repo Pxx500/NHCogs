@@ -601,6 +601,56 @@ class GateProofViewTests(unittest.IsolatedAsyncioTestCase):
 
 
 class GateProofEntryPointTests(unittest.IsolatedAsyncioTestCase):
+    async def test_historical_batch_restores_roles_and_proofs_only_after_confirmation(self):
+        views, _ = _load_achievement_views()
+        member = SimpleNamespace(id=10, bot=False, roles=[], edit=mock.AsyncMock())
+        roles = {role_id: SimpleNamespace(id=role_id, position=1, managed=False)
+                 for role_id in nhmisc.GATE_TIER_ROLE_IDS}
+        guild = SimpleNamespace(
+            id=1, me=SimpleNamespace(guild_permissions=SimpleNamespace(manage_roles=True),
+                                     top_role=SimpleNamespace(position=2)),
+            get_role=roles.get, get_member=lambda uid: member if uid == 10 else None,
+            fetch_member=mock.AsyncMock(side_effect=lambda uid: member if uid == 10 else self._missing_member()),
+            default_role=SimpleNamespace(id=1),
+        )
+        message = SimpleNamespace(
+            id=100, channel=SimpleNamespace(id=20), guild=guild, jump_url="batch-url",
+            content="2 https://discord.com/channels/1/30/40 10 11",
+        )
+        interaction = SimpleNamespace(guild=guild, user=SimpleNamespace(id=99),
+                                     permissions=SimpleNamespace(manage_messages=True),
+                                     response=SimpleNamespace(defer=mock.AsyncMock()),
+                                     edit_original_response=mock.AsyncMock())
+        cog = object.__new__(nhmisc.NHMisc)
+        cog._gate_revoke_locks = {}
+        cog._require_private_moderation_log_channel = mock.AsyncMock()
+        cog._fetch_gate_increment_source = mock.AsyncMock(return_value=message)
+        cog._send_moderation_log = mock.AsyncMock(return_value=True)
+        with TemporaryDirectory() as directory, mock.patch.dict(
+            sys.modules, {"_gatecount_root.nhmisc.achievement_views": views}
+        ):
+            store = cog._achievement_store = nhmisc.AchievementStore(Path(directory) / "gates.sqlite")
+            await store.initialize()
+            await store.bootstrap_guild(1, gate_tiers={}, boolean_definitions=(), boolean_users={})
+            await cog._restore_historical_gates_action(interaction, message)
+            preview = interaction.edit_original_response.await_args.kwargs
+            self.assertIn("11: skipped", preview["content"])
+            self.assertEqual((await store.get_profile(1, 10)).stargate_count, 0)
+            member.edit.side_effect = nhmisc.discord.Forbidden("role temporarily unavailable")
+            await preview["view"].confirm.callback(interaction)
+            self.assertIn("history saved; reopen to retry role", interaction.edit_original_response.await_args.kwargs["content"])
+            member.edit.side_effect = None
+            await cog._restore_historical_gates_action(interaction, message)
+            await interaction.edit_original_response.await_args.kwargs["view"].confirm.callback(interaction)
+            self.assertEqual((await store.get_profile(1, 10)).stargate_count, 2)
+            self.assertEqual((await store.get_profile(1, 10)).stargate_proofs, (nhmisc.StargateProof(2, 30, 40),))
+            self.assertEqual(member.edit.await_args.kwargs["roles"], [roles[nhmisc.GATE_TIER_ROLE_IDS[1]]])
+            self.assertIn("10: Gate 2 confirmed", interaction.edit_original_response.await_args.kwargs["content"])
+
+    @staticmethod
+    def _missing_member():
+        raise nhmisc.discord.NotFound("Member left")
+
     async def test_text_command_checks_private_channel_before_proof_work(self):
         cog = object.__new__(nhmisc.NHMisc)
         cog._require_private_achievement_channel = mock.Mock(

@@ -44,6 +44,23 @@ class AchievementStoreTests(unittest.IsolatedAsyncioTestCase):
             boolean_users={},
         )
 
+    async def test_historical_gate_restore_is_cumulative_reviewed_and_repeatable(self):
+        proof = achievement_store.StargateProof(3, 40, 50)
+        review = await self.store.review_gate_restore(1, 2, (proof,), 6)
+        self.assertEqual((review.before, review.after), (0, 3))
+        self.assertEqual((await self.store.get_profile(1, 2)).stargate_count, 0)
+        await self.store.apply_gate_restore(1, 2, review, 6)
+        profile = await self.store.get_profile(1, 2)
+        self.assertEqual(profile.stargate_count, 3)
+        self.assertEqual(profile.stargate_proofs, (proof,))
+        again = await self.store.review_gate_restore(1, 2, (proof,), 6)
+        await self.store.apply_gate_restore(1, 2, again, 6)
+        self.assertEqual(await self.store.get_profile(1, 2), profile)
+        with self.assertRaises(achievement_store.GateProofConflict):
+            await self.store.review_gate_restore(1, 2, (achievement_store.StargateProof(3, 40, 51),), 6)
+        with self.assertRaises(achievement_store.GateProofConflict):
+            await self.store.apply_gate_restore(1, 2, review, 6)
+
     async def test_boolean_award_is_idempotent_and_keeps_original_proof(self):
         first = await self.store.grant_boolean(
             1,

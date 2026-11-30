@@ -216,17 +216,29 @@ class GateIncrementPlanningTests(unittest.TestCase):
 
 
 class GateIncrementDatabasePlanningTests(unittest.IsolatedAsyncioTestCase):
+    async def test_preexisting_historical_proof_blocks_another_increment_from_the_same_message(self):
+        member = _member(10, role_ids=(nhmisc.GATE_TIER_ROLE_IDS[0],))
+        guild = SimpleNamespace(id=1, fetch_member=mock.AsyncMock(return_value=member))
+        source = SimpleNamespace(id=50, guild=guild, webhook_id=99, raw_mentions=(10,))
+        cog = object.__new__(nhmisc.NHMisc)
+        cog._achievement_store = SimpleNamespace(get_active_stargates=mock.AsyncMock(
+            return_value=(SimpleNamespace(ordinal=1, source_message_id=50),)
+        ))
+        (candidate,) = await cog._fetch_gate_increment_candidates(source)
+        self.assertIsNone(candidate.target_role_id)
+        self.assertEqual(candidate.previous_state, nhmisc.MemberState.COMPLETED)
+
     async def test_candidate_uses_active_count_for_role_and_lowest_gap_for_ordinal(self):
         member = _member(10, role_ids=(nhmisc.GATE_TIER_ROLE_IDS[2],))
         awards = tuple(
-            SimpleNamespace(ordinal=ordinal) for ordinal in (1, 3, 4)
+            SimpleNamespace(ordinal=ordinal, source_message_id=None) for ordinal in (1, 3, 4)
         )
         guild = SimpleNamespace(
             id=1,
             fetch_member=mock.AsyncMock(return_value=member),
         )
         source = SimpleNamespace(
-            guild=guild,
+            id=50, guild=guild,
             webhook_id=99,
             raw_mentions=(10,),
         )

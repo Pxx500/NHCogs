@@ -433,6 +433,22 @@ class GateIncrementStore:
             )
             connection.commit()
 
+    @staticmethod
+    def _next_gate_ordinal(rows, source_message_id: int, plan: GateIncrementMemberPlan) -> int:
+        occupied_ordinals = set()
+        for row in rows:
+            if row["source_message_id"] == source_message_id:
+                raise GateProgressConflict(plan.user_id)
+            if row["ordinal"] is None:
+                raise RuntimeError("Stored Stargate ordinal is missing")
+            occupied_ordinals.add(int(row["ordinal"]))
+        ordinal = 1
+        while ordinal in occupied_ordinals:
+            ordinal += 1
+        if plan.target_ordinal is not None and plan.target_ordinal != ordinal:
+            raise GateProgressConflict(plan.user_id)
+        return ordinal
+
     def _claim_sync(
         self,
         key: SourceMessageKey,
@@ -494,23 +510,14 @@ class GateIncrementStore:
                     for position, plan in enumerate(member_plans, start=next_position):
                         ordinal_rows = connection.execute(
                             """
-                            SELECT ordinal FROM achievement_awards
+                            SELECT ordinal, source_message_id FROM achievement_awards
                             WHERE guild_id = ? AND user_id = ?
                                 AND achievement_key = 'stargate_completed'
                                 AND state IN ('pending', 'active')
                             """,
                             (key.guild_id, plan.user_id),
                         ).fetchall()
-                        occupied_ordinals = set()
-                        for ordinal_row in ordinal_rows:
-                            if ordinal_row["ordinal"] is None:
-                                raise RuntimeError("Stored Stargate ordinal is missing")
-                            occupied_ordinals.add(int(ordinal_row["ordinal"]))
-                        next_ordinal = 1
-                        while next_ordinal in occupied_ordinals:
-                            next_ordinal += 1
-                        if plan.target_ordinal is not None and plan.target_ordinal != next_ordinal:
-                            raise GateProgressConflict(plan.user_id)
+                        next_ordinal = self._next_gate_ordinal(ordinal_rows, key.message_id, plan)
                         connection.execute(
                             """
                             INSERT INTO achievement_awards (

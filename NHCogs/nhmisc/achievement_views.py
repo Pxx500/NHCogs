@@ -1290,3 +1290,34 @@ class GateProofBatchView(discord.ui.View):
             embed=None,
             view=None,
         )
+
+class HistoricalGateRestoreView(discord.ui.View):
+    def __init__(self, cog, opener_id, source_message, reviews, skipped):
+        super().__init__(timeout=300)
+        self.cog = cog
+        self.opener_id = opener_id
+        self.source_message = source_message
+        self.reviewed_content = source_message.content
+        self.reviews = reviews
+        self.skipped = skipped
+        self.submitted = False
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id == self.opener_id and interaction.permissions.manage_messages:
+            return True
+        await interaction.response.send_message("Only the reviewing moderator can confirm", ephemeral=True)
+        return False
+
+    @discord.ui.button(label="Restore historical Gates", style=discord.ButtonStyle.green)
+    async def confirm(self, interaction: discord.Interaction, _button: discord.ui.Button) -> None:
+        if self.submitted:
+            await interaction.response.send_message("This review was already submitted", ephemeral=True)
+            return
+        self.submitted = True
+        self.stop()
+        await self.cog._confirm_historical_gates(interaction, self)
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, _button: discord.ui.Button) -> None:
+        self.stop()
+        await interaction.response.edit_message(content="Restoration cancelled", attachments=[], view=None)
