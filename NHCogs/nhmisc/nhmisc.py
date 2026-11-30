@@ -711,12 +711,6 @@ class NHMisc(commands.Cog):
             discord.Permissions(manage_messages=True)
         )
         self._add_gate_proof_context_menu.guild_only = True
-        self._restore_gates_menu = discord.app_commands.ContextMenu(
-            name="Restore historical Gates",
-            callback=self._restore_historical_gates_action,
-        )
-        self._restore_gates_menu.default_permissions = discord.Permissions(manage_messages=True)
-        self._restore_gates_menu.guild_only = True
         self._achievement_commands_registered = False
 
     def _init_activity_coordination(self) -> None:
@@ -953,7 +947,6 @@ class NHMisc(commands.Cog):
             self._achievements_user_context_menu,
             self._grant_achievements_context_menu,
             self._add_gate_proof_context_menu,
-            self._restore_gates_menu,
         ):
             self.bot.tree.add_command(command, override=True)
         self._achievement_commands_registered = True
@@ -985,7 +978,6 @@ class NHMisc(commands.Cog):
             self._add_gate_proof_context_menu.name,
             type=discord.AppCommandType.message,
         )
-        self.bot.tree.remove_command(self._restore_gates_menu.name, type=discord.AppCommandType.message)
         self._achievement_commands_registered = False
 
     async def configured_sticky_role_ids(self, guild_id: int) -> frozenset[int]:
@@ -2102,66 +2094,15 @@ class NHMisc(commands.Cog):
                 public_defer=False,
             )
 
-    async def _restore_historical_gates_action(
-        self, interaction: discord.Interaction, source_message: discord.Message
-    ) -> None:
-        if not interaction.guild or not interaction.permissions.manage_messages:
-            await interaction.response.send_message("You need Manage Messages permission", ephemeral=True)
-            return
-        if not await self._defer_achievement_interaction(interaction, ephemeral=True):
-            return
-        guild = interaction.guild
-        try:
-            await self._require_private_moderation_log_channel(guild)
-            if not await self._achievement_store.is_bootstrapped(guild.id):
-                raise ValueError("Achievement data is still initializing. Run rolesync first")
-            _validate_gate_increment_configuration(guild)
-            entries = _parse_gate_proof_batch(source_message.content, expected_guild_id=guild.id)
-            if not entries or any(entry.user_id is None for entry in entries):
-                raise ValueError("Use one line per Gate: Gate number, Discord message link, and explicit user IDs")
-            grouped = {}
-            for entry in entries:
-                grouped.setdefault(entry.user_id, []).append(
-                    StargateProof(entry.ordinal, entry.source_channel_id, entry.source_message_id)
-                )
-            reviews = {}
-            skipped = []
-            lines = []
-            for user_id, proofs in grouped.items():
-                try:
-                    member = guild.get_member(user_id) or await guild.fetch_member(user_id)
-                    if member.bot:
-                        raise ValueError("Bot account")
-                    plan = await self._achievement_store.review_gate_restore(
-                        guild.id, user_id, tuple(proofs), len(GATE_TIER_ROLE_IDS)
-                    )
-                    if (plan_gate_transition(tuple(r.id for r in member.roles)).current_tier or 0) > plan.after:
-                        raise ValueError("Current Discord Gate role is higher than the historical target")
-                except (ValueError, GateProofConflict, discord.NotFound) as error:
-                    skipped.append(f"{user_id}: skipped ({error})")
-                    continue
-                reviews[user_id] = plan
-                lines.append(f"{user_id}: Gate {plan.before} → {plan.after}, {len(plan.missing_proofs)} proofs to attach")
-            from .achievement_views import HistoricalGateRestoreView
-
-            view = HistoricalGateRestoreView(self, interaction.user.id, source_message, reviews, skipped) if reviews else None
-            await self._show_gate_restore_report(interaction, "Review historical Gates", lines + skipped, view)
-        except (ValueError, commands.UserFeedbackCheckFailure) as error:
-            await interaction.edit_original_response(content=str(error))
-        except Exception as error:
-            await self._handle_achievement_interaction_failure(interaction, "review historical Gates", error, public_defer=False)
-
     @staticmethod
-    async def _show_gate_restore_report(interaction, title, lines, view):
+    def _gate_restore_report(title, lines):
         report = "\n".join(lines)
         content = f"{title}\n{report}"
         attachments = []
         if len(content) > 1900:
             content = title
             attachments.append(discord.File(io.BytesIO(report.encode()), filename="historical-gates.txt"))
-        await interaction.edit_original_response(
-            content=content, attachments=attachments, view=view, allowed_mentions=discord.AllowedMentions.none()
-        )
+        return content, attachments
 
     async def _confirm_historical_gates(self, interaction, view):
         await interaction.response.defer()
@@ -2198,7 +2139,10 @@ class NHMisc(commands.Cog):
                 page += "\n" + result[:1500]
             logged = await self._send_moderation_log(guild, page, log_failure=False) and logged
             title = "Historical Gate restoration results" if logged else "Restoration results (moderation log unavailable)"
-            await self._show_gate_restore_report(interaction, title, results, None)
+            content, files = self._gate_restore_report(title, results)
+            await interaction.edit_original_response(
+                content=content, attachments=files, view=None, allowed_mentions=discord.AllowedMentions.none()
+            )
         except (ValueError, commands.UserFeedbackCheckFailure) as error:
             await interaction.edit_original_response(content=str(error), attachments=[], view=None)
         except Exception as error:
@@ -2866,6 +2810,54 @@ class NHMisc(commands.Cog):
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
+    @achievement.command(name="restore")
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    async def achievement_restore(self, ctx: commands.Context, message_link: str) -> None:
+        """Review and restore a historical Gate batch posted in this channel"""
+        self._require_private_achievement_channel(ctx)
+        guild = ctx.guild
+        source_message = await self._resolve_gate_proof_message_link(ctx, message_link, current_channel_only=True)
+        try:
+            await self._require_private_moderation_log_channel(guild)
+            if not await self._achievement_store.is_bootstrapped(guild.id):
+                raise ValueError("Achievement data is still initializing. Run rolesync first")
+            _validate_gate_increment_configuration(guild)
+            entries = _parse_gate_proof_batch(source_message.content, expected_guild_id=guild.id)
+            if not entries or any(entry.user_id is None for entry in entries):
+                raise ValueError("Use one line per Gate: Gate number, Discord message link, and explicit user IDs")
+            grouped = {}
+            for entry in entries:
+                grouped.setdefault(entry.user_id, []).append(
+                    StargateProof(entry.ordinal, entry.source_channel_id, entry.source_message_id)
+                )
+            reviews = {}
+            skipped = []
+            lines = []
+            for user_id, proofs in grouped.items():
+                try:
+                    member = guild.get_member(user_id) or await guild.fetch_member(user_id)
+                    if member.bot:
+                        raise ValueError("Bot account")
+                    plan = await self._achievement_store.review_gate_restore(
+                        guild.id, user_id, tuple(proofs), len(GATE_TIER_ROLE_IDS)
+                    )
+                    if (plan_gate_transition(tuple(r.id for r in member.roles)).current_tier or 0) > plan.after:
+                        raise ValueError("Current Discord Gate role is higher than the historical target")
+                except (ValueError, GateProofConflict, discord.NotFound) as error:
+                    skipped.append(f"{user_id}: skipped ({error})")
+                    continue
+                reviews[user_id] = plan
+                lines.append(f"{user_id}: Gate {plan.before} → {plan.after}, {len(plan.missing_proofs)} proofs to attach")
+        except ValueError as error:
+            raise commands.UserFeedbackCheckFailure(str(error)) from error
+
+        from .achievement_views import HistoricalGateRestoreView
+
+        view = HistoricalGateRestoreView(self, ctx.author.id, source_message, reviews, skipped) if reviews else None
+        content, files = self._gate_restore_report("Review historical Gates", lines + skipped)
+        await ctx.send(content=content, files=files, view=view, allowed_mentions=discord.AllowedMentions.none())
+
     @achievement.command(name="proof")
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
@@ -2927,6 +2919,8 @@ class NHMisc(commands.Cog):
         self,
         ctx: commands.Context,
         value: str,
+        *,
+        current_channel_only: bool = False,
     ) -> discord.Message:
         match = MESSAGE_LINK_PATTERN.fullmatch(value)
         if match is None or int(match.group(1)) != ctx.guild.id:
@@ -2934,6 +2928,8 @@ class NHMisc(commands.Cog):
                 "The proof message link must be from the current server"
             )
         channel_id = int(match.group(2))
+        if current_channel_only and channel_id != ctx.channel.id:
+            raise commands.UserFeedbackCheckFailure("Run this command in the private channel containing the batch")
         message_id = int(match.group(3))
         channel = ctx.guild.get_channel_or_thread(channel_id)
         if channel is None:

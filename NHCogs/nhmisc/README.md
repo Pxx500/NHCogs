@@ -243,7 +243,7 @@ a new correction message through the normal Gate increment action.
 
 ## Restore historical Gates
 
-Paste the historical batch into a moderator channel, then choose **Apps → Restore historical Gates** on that message. Each line contains the recorded Gate number, the original completion message link, and one or more explicit member IDs. The review lists each member's stored count, resulting count and proofs to attach. Confirm the batch once. The action requires Manage Messages and a configured private moderation log.
+Paste the historical batch into a private moderator channel. Copy the link to that batch message and run `[p]achievement restore <message_link>` in the same channel. Each line contains the recorded Gate number, the original completion message link, and one or more explicit member IDs. The review lists each member's stored count, resulting count and proofs to attach. Confirm the batch once. The action requires Manage Messages and a configured private moderation log.
 
 The recorded number is cumulative. Restoring Gate 3 on an empty profile creates Gates 1 through 3 and attaches the supplied proof to Gate 3. Earlier Gates keep empty proofs unless the batch supplies their links. Higher existing counts and unrelated roles are preserved. Conflicting evidence, pending increments, gaps in existing numbering and unavailable members are reported individually. Reopen the same batch to retry a failed role update without adding another Gate. Solo Gater and Quest Master are granted separately.
 
@@ -300,6 +300,7 @@ without the normal review and confirmation.
 Apps → View achievements
 Apps → Grant achievements
 [p]achievement proof <message_link>
+[p]achievement restore <message_link>
 [p]achievement create <display name>
 [p]achievement list
 [p]achievement missingproofs
