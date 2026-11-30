@@ -601,6 +601,48 @@ class GateProofViewTests(unittest.IsolatedAsyncioTestCase):
 
 
 class GateProofEntryPointTests(unittest.IsolatedAsyncioTestCase):
+    async def test_stargate_menu_opens_each_review_for_the_selected_message(self):
+        views, _ = _load_achievement_views()
+        cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = SimpleNamespace(tree=mock.Mock())
+        constructors = SimpleNamespace(ContextMenu=SimpleNamespace, Command=SimpleNamespace)
+        with mock.patch.object(nhmisc.discord, "app_commands", constructors, create=True), mock.patch.object(
+            nhmisc.discord, "Permissions", SimpleNamespace, create=True
+        ):
+            cog._init_gate_commands()
+            cog._register_achievement_commands()
+        registered = {call.args[0].name: call.args[0] for call in cog.bot.tree.add_command.call_args_list}
+        self.assertIn("Stargate", registered)
+        self.assertTrue(registered.keys().isdisjoint({"Add Gate Proof", "Increment Gate roles", "Restore historical Gates"}))
+        message = SimpleNamespace(id=100)
+        opener = SimpleNamespace(
+            guild=object(), user=SimpleNamespace(id=99), permissions=SimpleNamespace(manage_messages=True),
+            response=SimpleNamespace(send_message=mock.AsyncMock()),
+        )
+        with mock.patch.dict(sys.modules, {"_gatecount_root.nhmisc.achievement_views": views}):
+            await registered["Stargate"].callback(opener, message)
+        response = opener.response.send_message.await_args.kwargs
+        self.assertTrue(response["ephemeral"])
+        view = response["view"]
+        click = SimpleNamespace(user=opener.user, permissions=opener.permissions, response=opener.response)
+        self.assertTrue(await view.interaction_check(click))
+        buttons = {button.label: button for button in view.children}
+        actions = {
+            "Add Gate Proof": "_add_gate_proof_context_action",
+            "Increment Gate roles": "_gate_increment_context_action",
+            "Restore historical Gates": "_restore_historical_gates_action",
+        }
+        self.assertEqual(buttons.keys(), actions.keys())
+        for label, handler in actions.items():
+            with mock.patch.object(cog, handler, new_callable=mock.AsyncMock) as review:
+                await buttons[label].callback(click)
+                review.assert_awaited_once_with(click, message)
+        click.user = SimpleNamespace(id=1000)
+        self.assertFalse(await view.interaction_check(click))
+        click.user = opener.user
+        click.permissions = SimpleNamespace(manage_messages=False)
+        self.assertFalse(await view.interaction_check(click))
+
     async def test_historical_batch_restores_roles_and_proofs_only_after_confirmation(self):
         views, _ = _load_achievement_views()
         member = SimpleNamespace(id=10, bot=False, roles=[], edit=mock.AsyncMock())

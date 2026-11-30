@@ -658,15 +658,6 @@ class NHMisc(commands.Cog):
         self._init_gate_commands()
 
     def _init_gate_commands(self) -> None:
-        self._gate_increment_context_menu = discord.app_commands.ContextMenu(
-            name="Increment Gate roles",
-            callback=self._gate_increment_context_action,
-        )
-        self._gate_increment_context_menu.default_permissions = discord.Permissions(
-            manage_messages=True
-        )
-        self._gate_increment_context_menu.guild_only = True
-        self._gate_increment_context_registered = False
         self._gate_revoke_slash_command = discord.app_commands.Command(
             name="gaterevoke",
             description="Revoke one of a member's Gates",
@@ -703,20 +694,12 @@ class NHMisc(commands.Cog):
             discord.Permissions(manage_messages=True)
         )
         self._grant_achievements_context_menu.guild_only = True
-        self._add_gate_proof_context_menu = discord.app_commands.ContextMenu(
-            name="Add Gate Proof",
-            callback=self._add_gate_proof_context_action,
+        self._stargate_context_menu = discord.app_commands.ContextMenu(
+            name="Stargate",
+            callback=self._stargate_context_action,
         )
-        self._add_gate_proof_context_menu.default_permissions = (
-            discord.Permissions(manage_messages=True)
-        )
-        self._add_gate_proof_context_menu.guild_only = True
-        self._restore_gates_menu = discord.app_commands.ContextMenu(
-            name="Restore historical Gates",
-            callback=self._restore_historical_gates_action,
-        )
-        self._restore_gates_menu.default_permissions = discord.Permissions(manage_messages=True)
-        self._restore_gates_menu.guild_only = True
+        self._stargate_context_menu.default_permissions = discord.Permissions(manage_messages=True)
+        self._stargate_context_menu.guild_only = True
         self._achievement_commands_registered = False
 
     def _init_activity_coordination(self) -> None:
@@ -732,7 +715,6 @@ class NHMisc(commands.Cog):
         await self._gate_increment_store.initialize()
         await self._bot_proxy_store.initialize()
         await self._recover_bot_proxy_sessions()
-        self._register_gate_increment_context_menu()
         self._register_achievement_commands()
         self._activity_task = asyncio.create_task(self._activity_midnight_loop())
         self._role_analytics_startup_task = asyncio.create_task(
@@ -885,7 +867,6 @@ class NHMisc(commands.Cog):
             )
             if task is not None
         }
-        self._unregister_gate_increment_context_menu()
         self._unregister_achievement_commands()
         for task in tasks:
             task.cancel()
@@ -915,36 +896,6 @@ class NHMisc(commands.Cog):
             if activity_store is not None:
                 await activity_store.close()
 
-    def _register_gate_increment_context_menu(self) -> None:
-        command_type = discord.AppCommandType.message
-        existing = self.bot.tree.get_command(
-            self._gate_increment_context_menu.name,
-            type=command_type,
-        )
-        if existing is self._gate_increment_context_menu:
-            self._gate_increment_context_registered = True
-            return
-        self.bot.tree.add_command(
-            self._gate_increment_context_menu,
-            override=True,
-        )
-        self._gate_increment_context_registered = True
-
-    def _unregister_gate_increment_context_menu(self) -> None:
-        if not self._gate_increment_context_registered:
-            return
-        command_type = discord.AppCommandType.message
-        existing = self.bot.tree.get_command(
-            self._gate_increment_context_menu.name,
-            type=command_type,
-        )
-        if existing is self._gate_increment_context_menu:
-            self.bot.tree.remove_command(
-                self._gate_increment_context_menu.name,
-                type=command_type,
-            )
-        self._gate_increment_context_registered = False
-
     def _register_achievement_commands(self) -> None:
         for command in (
             self._gate_revoke_slash_command,
@@ -952,8 +903,7 @@ class NHMisc(commands.Cog):
             self._achievements_slash_command,
             self._achievements_user_context_menu,
             self._grant_achievements_context_menu,
-            self._add_gate_proof_context_menu,
-            self._restore_gates_menu,
+            self._stargate_context_menu,
         ):
             self.bot.tree.add_command(command, override=True)
         self._achievement_commands_registered = True
@@ -982,10 +932,9 @@ class NHMisc(commands.Cog):
             type=discord.AppCommandType.message,
         )
         self.bot.tree.remove_command(
-            self._add_gate_proof_context_menu.name,
+            self._stargate_context_menu.name,
             type=discord.AppCommandType.message,
         )
-        self.bot.tree.remove_command(self._restore_gates_menu.name, type=discord.AppCommandType.message)
         self._achievement_commands_registered = False
 
     async def configured_sticky_role_ids(self, guild_id: int) -> frozenset[int]:
@@ -2102,6 +2051,20 @@ class NHMisc(commands.Cog):
                 public_defer=False,
             )
 
+    async def _stargate_context_action(
+        self, interaction: discord.Interaction, source_message: discord.Message
+    ) -> None:
+        if interaction.guild is None or not interaction.permissions.manage_messages:
+            await interaction.response.send_message("You need Manage Messages permission", ephemeral=True)
+            return
+        from .achievement_views import StargateActionsView
+
+        await interaction.response.send_message(
+            "Choose a Stargate action for this message",
+            view=StargateActionsView(self, interaction.user.id, source_message),
+            ephemeral=True,
+        )
+
     async def _restore_historical_gates_action(
         self, interaction: discord.Interaction, source_message: discord.Message
     ) -> None:
@@ -2850,9 +2813,9 @@ class NHMisc(commands.Cog):
             description=(
                 "View profiles with `/achievements` or Apps → View achievements\n"
                 "Grant achievements with Apps → Grant achievements\n"
-                "Increment Gates with Apps → Increment Gate roles\n"
+                "Increment Gates with Apps → Stargate → Increment Gate roles\n"
                 "Revoke Gates with `/gaterevoke` or Apps → Revoke Gate\n"
-                "Attach proofs with Apps → Add Gate Proof or "
+                "Attach proofs with Apps → Stargate → Add Gate Proof or "
                 f"`{ctx.clean_prefix}achievement proof <message_link>`"
             ),
         )
