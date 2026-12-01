@@ -10,6 +10,8 @@ alias.
 `/cc` has one text field, **name**. Enter a full name to post its response in the
 channel. For commands with placeholders, type the arguments after the name in the
 same field, for example `lookup copper pipe` for a command named `lookup`.
+Use the optional **ping** field to mention a member in the public result. When browsing or searching,
+the bot mentions that member only after you select and successfully run a command.
 
 Enter `list` to browse this channel's available commands privately, 20 per page.
 Commands with several visible responses show their count, for example `3 responses`.
@@ -24,9 +26,9 @@ Enter part of a name, such as `pip`, for a shortlist with previews and a **Use**
 button beside each match. Choosing a command closes the private list. The bot
 checks access again and posts the selected response to the channel if it succeeds.
 Unused lists disappear after three minutes of inactivity.
-The bot posts a standalone channel message with a small attribution line,
-for example `pxx500 (324806409155903499) used /cc xu_tps`. The line shows the
-selected command name and omits any arguments supplied to that command.
+An exact match posts a public interaction response with Discord's command header.
+Choosing a command from a private list posts a standalone channel message with a small attribution line,
+for example `pxx500 (324806409155903499) used /cc xu_tps`.
 If an argument is missing or invalid, the bot shows the syntax privately.
 You can correct the input immediately without consuming the command's cooldown.
 An exact match runs immediately. Even a single partial match waits for a click.

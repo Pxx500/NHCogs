@@ -62,7 +62,7 @@ class CatalogSearch(discord.ui.Modal):
 class CommandResults(discord.ui.LayoutView):
     """Private, paged results. Resolve a selected name again at click time."""
 
-    def __init__(self, cog, origin, query, entries, arguments, *, page=0, catalog=False):
+    def __init__(self, cog, origin, query, entries, arguments, *, page=0, catalog=False, ping=None):
         super().__init__(timeout=180)
         self.cog = cog
         self.origin = origin
@@ -71,6 +71,7 @@ class CommandResults(discord.ui.LayoutView):
         self.query = query
         self.catalog = catalog
         self.arguments = arguments
+        self.ping = ping
         size = CATALOG_PAGE_SIZE if catalog else MATCH_PAGE_SIZE
         pages = max(1, (len(entries) + size - 1) // size)
         page = min(page, pages - 1)
@@ -144,7 +145,8 @@ class CommandResults(discord.ui.LayoutView):
             await interaction.response.defer()
             query = self.query if query is None else query
             entries = await self.cog.cc_entries(interaction, query, catalog=self.catalog)
-            view = CommandResults(self.cog, self.origin, query, entries, self.arguments, page=page, catalog=self.catalog)
+            view = CommandResults(self.cog, self.origin, query, entries, self.arguments,
+                                  page=page, catalog=self.catalog, ping=self.ping)
             view.message_interaction = interaction
             if self.is_finished():
                 await interaction.followup.send(STALE_PAGE_MESSAGE, ephemeral=True)
@@ -173,7 +175,7 @@ class CommandResults(discord.ui.LayoutView):
             if command is None:
                 await interaction.followup.send("No matching custom command", ephemeral=True)
             else:
-                await self.cog.run_cc(interaction, self.origin, command, self.arguments)
+                await self.cog.run_cc(interaction, self.origin, command, self.arguments, self.ping)
         finally:
             await cleanup
 

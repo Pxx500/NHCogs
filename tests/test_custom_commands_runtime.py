@@ -26,9 +26,15 @@ def load_runtime_modules():
     discord.utils = SimpleNamespace(escape_markdown=lambda value, **kwargs: value,
                                     escape_mentions=lambda value: value)
     discord.ui = SimpleNamespace(LayoutView=mock.Mock, TextDisplay=lambda content: content)
-    discord.AllowedMentions = SimpleNamespace(none=lambda: mock.sentinel.no_mentions)
+    class AllowedMentions(SimpleNamespace):
+        @staticmethod
+        def none():
+            return mock.sentinel.no_mentions
+
+    discord.AllowedMentions = AllowedMentions
     discord.member = types.ModuleType("discord.member")
     discord.Member = type("Member", (), {})
+    discord.InteractionType = SimpleNamespace(application_command=2, component=3)
     discord.PartialMessageable = type("PartialMessageable", (), {})
     discord.Thread = type("Thread", (), {})
     commands = types.ModuleType("redbot.core.commands")
@@ -160,7 +166,8 @@ class CustomCommandRuntimeTests(unittest.TestCase):
                 logger=mock.Mock(),
             )
             followup = mock.AsyncMock()
-            ctx = SimpleNamespace(interaction=SimpleNamespace(followup=followup, is_expired=lambda: False))
+            ctx = SimpleNamespace(interaction=SimpleNamespace(type=3,
+                                                              followup=followup, is_expired=lambda: False))
             for delay, expected in ((0.1, "Try again in 1 second"), (14.1, "Try again in 15 seconds")):
                 await engine._send_cooldown_feedback(ctx, delay)
                 followup.send.assert_awaited_once_with(expected, ephemeral=True, allowed_mentions=mock.sentinel.no_mentions)
@@ -321,14 +328,46 @@ class CustomCommandInvocationTests(unittest.IsolatedAsyncioTestCase):
                     ctx.channel.send.assert_awaited_once_with(view=mock.ANY)
                     ctx.channel.send.await_args.kwargs["view"].add_item.assert_called_once_with(expected)
                 else:
-                    ctx.channel.send.assert_awaited_once_with(expected)
+                    ctx.channel.send.assert_awaited_once_with(content=expected)
                 store.record_usage.assert_awaited_once()
                 ctx.channel.send.reset_mock()
                 store.record_usage.reset_mock()
 
+    async def test_ping_mentions_only_the_selected_member_in_public_text_and_layout(self):
+        ctx, _ = self.invocation_context()
+        member = SimpleNamespace(id=42, mention="<@42>")
+        for padding in ("", "x" * 2000):
+            body = f"@everyone <@123> {padding}"
+            await runtime.CustomCommandRuntime._send_slash_response(ctx, "rtft", body, member)
+            kwargs = ctx.channel.send.await_args.kwargs
+            allowed = kwargs["allowed_mentions"]
+            self.assertEqual(allowed.users, [member])
+            self.assertFalse(allowed.everyone)
+            self.assertFalse(allowed.roles)
+            content = kwargs["view"].add_item.call_args.args[0] if padding else kwargs["content"]
+            self.assertTrue(content.endswith(f"\n<@42>\n{body}"))
+
+    async def test_direct_command_replies_to_the_interaction_and_denials_are_private(self):
+        ctx, _ = self.invocation_context()
+        edit = mock.AsyncMock()
+        ctx.interaction = SimpleNamespace(type=2, edit_original_response=edit, followup=mock.AsyncMock(), is_expired=lambda: False)
+        engine = runtime.CustomCommandRuntime
+        await engine._send_slash_response(ctx, "boom", "boom!", None)
+        edit.assert_awaited_once_with(content="boom!")
+        member = SimpleNamespace(id=42, mention="<@42>")
+        await engine._send_slash_response(ctx, "long", "a" * 2000, member)
+        options = edit.await_args.kwargs
+        self.assertEqual(options["allowed_mentions"].users, [member])
+        options["view"].add_item.assert_called_once_with("<@42>\n" + "a" * 2000)
+        ctx.channel.send.assert_not_awaited()
+        await engine.send_private_feedback(ctx.interaction, "cannot run")
+        edit.assert_awaited_with(content="Running custom command…")
+        ctx.interaction.followup.send.assert_awaited_once_with("cannot run", ephemeral=True, allowed_mentions=mock.sentinel.no_mentions)
+
     async def test_invalid_slash_arguments_do_not_block_a_corrected_invocation(self):
         ctx, _ = self.invocation_context()
-        ctx.interaction = SimpleNamespace(is_expired=lambda: False, followup=mock.AsyncMock())
+        ctx.interaction.is_expired = lambda: False
+        ctx.interaction.followup = mock.AsyncMock()
         store = SimpleNamespace(record_usage=mock.AsyncMock())
         engine = runtime.CustomCommandRuntime(mock.Mock(), store, mock.Mock(), logger=mock.Mock())
         command = command_with_weights(100)
@@ -338,7 +377,7 @@ class CustomCommandInvocationTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(await engine.execute(ctx, command))
             self.assertFalse(await engine.execute(ctx, command))
         store.record_usage.assert_awaited_once()
-        self.assertTrue(any(call.args[0].endswith("\nresponse 0") for call in ctx.channel.send.await_args_list))
+        self.assertTrue(any(call.kwargs["content"].endswith("\nresponse 0") for call in ctx.channel.send.await_args_list))
         ctx.interaction.followup.send.assert_awaited_once()
 
     async def test_slash_argument_error_is_only_sent_through_a_live_private_followup(self):
@@ -350,7 +389,8 @@ class CustomCommandInvocationTests(unittest.IsolatedAsyncioTestCase):
         for expired in (False, True):
             with self.subTest(expired=expired):
                 ctx, _ = self.invocation_context()
-                ctx.interaction = SimpleNamespace(is_expired=mock.Mock(return_value=expired), followup=mock.AsyncMock())
+                ctx.interaction.is_expired = mock.Mock(return_value=expired)
+                ctx.interaction.followup = mock.AsyncMock()
                 with mock.patch.object(runtime.commands, "command", return_value=lambda callback: parser):
                     self.assertFalse(await engine.execute(ctx, command_with_weights(100)))
                 ctx.send.assert_not_awaited()
@@ -461,6 +501,7 @@ class CustomCommandInvocationTests(unittest.IsolatedAsyncioTestCase):
     ):
         ctx = SimpleNamespace(
             prefix="!",
+            interaction=SimpleNamespace(type=3),
             invoked_with=command_name,
             guild=SimpleNamespace(id=100),
             channel=SimpleNamespace(id=channel_id, send=mock.AsyncMock()),
@@ -497,7 +538,8 @@ class CustomCommandInvocationTests(unittest.IsolatedAsyncioTestCase):
         ):
             with self.subTest(now=now, command=entry.name, channel=channel, author=author):
                 ctx, _ = self.invocation_context(channel_id=channel, author_id=author)
-                ctx.interaction = SimpleNamespace(is_expired=lambda: False, followup=mock.AsyncMock())
+                ctx.interaction.is_expired = lambda: False
+                ctx.interaction.followup = mock.AsyncMock()
                 with mock.patch.object(runtime.time, "monotonic", return_value=now), mock.patch.object(
                     engine, "_parse_invocation", return_value=True
                 ):
