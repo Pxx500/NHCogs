@@ -198,9 +198,10 @@ class JoinwatchWaves:
                 raise ValueError("Verification settings changed. Restore the confirmed configuration before resuming")
             await self.cog._joinwatch_verification.check_configuration(guild)
             await self._reconcile(guild, record)
-            if any(entry["status"] in {"uncertain", "notifying", "enrolling", "releasing"} for entry in record["entries"].values()):
-                await self._save(guild, record)
-                raise ValueError("An interrupted effect needs moderator reconciliation before resuming")
+            for uid, entry in record["entries"].items():
+                if entry["status"] in {"uncertain", "notifying", "enrolling", "releasing"}:
+                    await self._save(guild, record)
+                    raise ValueError(f"An interrupted effect for member {uid} needs moderator reconciliation before resuming")
             record["status"] = "running"
             record.pop("error", None)
             await self._save(guild, record)
@@ -212,6 +213,17 @@ class JoinwatchWaves:
                 entry.update(status="notification_unknown", reason="notification_outcome_unknown")
                 continue
             if entry["status"] not in {"uncertain", "enrolling"}:
+                continue
+            if (entry.get("reason") == "error" and entry.get("incident_id")
+                    and record.get("error") == "Restriction outcome needs moderator reconciliation"):
+                outcome = await self.cog._joinwatch_verification.reconcile_failed_wave_assignment(
+                    guild, int(uid), record["id"], entry.get("incident_id"), record["configuration"]["joinwatch_auto_role_id"]
+                )
+                if outcome == "skipped":
+                    entry.update(status="skipped", reason="restriction_not_applied")
+                elif outcome == "enrolled":
+                    entry.update(status="enrolled")
+                    entry.pop("reason", None)
                 continue
             member = guild.get_member(int(uid))
             active = await self.cog._joinwatch_verification.inspect(member) if member else None
