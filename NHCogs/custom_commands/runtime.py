@@ -269,7 +269,7 @@ class CustomCommandRuntime:
 
     async def execute(self, ctx, command: CustomCommand, *, ping: discord.Member | None = None) -> bool:
         if not self.can_use(command, ctx.guild, ctx.author, ctx.channel):
-            await self._send_private_feedback(ctx.interaction, "No matching custom command")
+            await self.send_private_feedback(ctx.interaction, "No matching custom command")
             return False
         response = self.choose_response(command)
         if not await self._parse_invocation(ctx, self.prepare_args(response.content)):
@@ -277,7 +277,7 @@ class CustomCommandRuntime:
         now = time.monotonic()
         channel_key = self._invocation_channel_key(command, ctx)
         if self._cooldown_deadlines.get(channel_key, 0.0) > now:
-            await self._send_private_feedback(
+            await self.send_private_feedback(
                 ctx.interaction, "This command was just used here, try again in a few seconds"
             )
             return False
@@ -299,12 +299,12 @@ class CustomCommandRuntime:
                 raise commands.CheckFailure()
             await fake_command.invoke(ctx)
         except commands.UserInputError as error:
-            await self._send_private_feedback(
+            await self.send_private_feedback(
                 ctx.interaction, f"{error}\nUsage: /cc {ctx.invoked_with} {fake_command.signature}"
             )
             return False
         except commands.CheckFailure:
-            await self._send_private_feedback(ctx.interaction, "You cannot use this command here")
+            await self.send_private_feedback(ctx.interaction, "You cannot use this command here")
             return False
         return not ctx.command_failed
 
@@ -322,18 +322,23 @@ class CustomCommandRuntime:
 
     @staticmethod
     async def _send_slash_response(ctx, name: str, rendered: str, ping: discord.Member | None) -> None:
-        header = slash_response_header("/cc", ctx.author, name)
+        content = rendered
         options = {}
         if ping is not None:
-            header += f"\n{ping.mention}"
+            content = f"{ping.mention}\n{content}"
             options["allowed_mentions"] = discord.AllowedMentions(users=[ping], roles=False, everyone=False, replied_user=False)
-        content = f"{header}\n{rendered}"
+        direct = ctx.interaction.type == discord.InteractionType.application_command
+        if not direct:
+            header = slash_response_header("/cc", ctx.author, name)
+            content = f"{header}\n{content}"
         if len(content.encode("utf-16-le")) <= 2 * MAX_RESPONSE_LENGTH:
-            await ctx.channel.send(content, **options)
+            options["content"] = content
         else:
             view = discord.ui.LayoutView(timeout=None)
             view.add_item(discord.ui.TextDisplay(content))
-            await ctx.channel.send(view=view, **options)
+            options["view"] = view
+        send = ctx.interaction.edit_original_response if direct else ctx.channel.send
+        await send(**options)
 
     @staticmethod
     def access_facts(guild, author, channel, *, check_private=True):
@@ -356,8 +361,11 @@ class CustomCommandRuntime:
         )
 
     @staticmethod
-    async def _send_private_feedback(interaction: discord.Interaction, content: str) -> None:
+    async def send_private_feedback(interaction: discord.Interaction, content: str) -> None:
         if not interaction.is_expired():
+            if interaction.type == discord.InteractionType.application_command:
+                # A first follow-up can inherit the public deferral until its original response is edited
+                await interaction.edit_original_response(content="Running custom command…")
             await interaction.followup.send(content, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
     async def _send_cooldown_feedback(self, ctx: Any, retry_after: float) -> None:
@@ -365,7 +373,7 @@ class CustomCommandRuntime:
         unit = "second" if seconds == 1 else "seconds"
         try:
             content = f"Try again in {seconds} {unit}"
-            await self._send_private_feedback(ctx.interaction, content)
+            await self.send_private_feedback(ctx.interaction, content)
         except Exception as error:
             await self._report(ctx, "send custom command cooldown", error)
 

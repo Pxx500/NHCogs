@@ -762,10 +762,17 @@ class CustomCommandSlashTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_exact_name_forwards_arguments_to_execution(self):
         await self.invoke("PIPES first second", ping=mock.sentinel.member)
+        self.interaction.response.defer.assert_awaited_once_with()
+        self.interaction.delete_original_response.assert_not_awaited()
         self.subject.run_cc.assert_awaited_once_with(
             self.interaction, self.interaction, self.pipes, "first second", mock.sentinel.member
         )
         self.subject.cc_names.assert_not_awaited()
+
+    async def test_direct_command_cleans_up_public_placeholder_on_failure(self):
+        self.subject.run_cc.return_value = False
+        await self.invoke("pipes")
+        self.interaction.delete_original_response.assert_awaited_once()
 
     async def test_partial_name_requires_click_even_with_only_one_result(self):
         self.subject.cc_lookup.side_effect = [None, self.pipes]

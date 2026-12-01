@@ -466,28 +466,32 @@ class CustomCommands(commands.Cog):
                                    ping="Member to mention in the public response")
     async def slash_cc(self, interaction: discord.Interaction, name: str, ping: discord.Member | None = None):
         try:
-            await interaction.response.defer(ephemeral=True)
             if not await self.cc_available(interaction):
                 return
             words = name.strip().split(maxsplit=1)
             query = words[0].casefold() if words else ""
             arguments = words[1] if len(words) > 1 else ""
             if not query or len(query) > MAX_NAME_LENGTH:
-                await interaction.edit_original_response(content="No matching custom commands")
+                await interaction.response.send_message("No matching custom commands", ephemeral=True)
                 return
             if query == "list":
                 if arguments:
-                    await interaction.edit_original_response(content="Use list on its own to browse custom commands")
+                    await interaction.response.send_message("Use list on its own to browse custom commands", ephemeral=True)
                     return
                 query = ""
             else:
                 command = await self.cc_lookup(interaction, query)
                 if command is not None:
-                    # Complete the deferral so a private error follow-up survives placeholder deletion
-                    await interaction.edit_original_response(content="Running custom command…")
-                    await self.run_cc(interaction, interaction, command, arguments, ping)
-                    await self.remove_cc_message(interaction)
+                    await interaction.response.defer()
+                    try:
+                        delivered = await self.run_cc(interaction, interaction, command, arguments, ping)
+                    except Exception as error:
+                        await self.cc_error(interaction, error, public_defer=True)
+                        return
+                    if not delivered:
+                        await self.remove_cc_message(interaction)
                     return
+            await interaction.response.defer(ephemeral=True)
             catalog = not query
             entries = await self.cc_entries(interaction, query, catalog=catalog)
             if entries:
@@ -547,10 +551,15 @@ class CustomCommands(commands.Cog):
                 )
                 return
 
-    async def cc_error(self, interaction, error):
+    async def cc_error(self, interaction, error, *, public_defer=False):
         try:
             if not interaction.response.is_done():
                 await interaction.response.send_message("Couldn't run this custom command", ephemeral=True)
+            elif public_defer:
+                try:
+                    await self.runtime.send_private_feedback(interaction, "Couldn't run this custom command")
+                finally:
+                    await self.remove_cc_message(interaction)
             elif interaction.type == discord.InteractionType.application_command:
                 await interaction.edit_original_response(content="Couldn't run this custom command")
             else:
