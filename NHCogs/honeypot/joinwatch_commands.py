@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import secrets
 import time
@@ -14,6 +15,7 @@ from redbot.core import commands
 from redbot.core.i18n import Translator
 from redbot.core.utils.chat_formatting import box, pagify
 
+from ..gateway_capabilities import available
 from . import joinwatch_publication, joinwatch_state
 from .captcha_commands import check_configuration
 from .joinwatch_groups import MAX_HISTORY_BYTES, GroupCriteria
@@ -635,6 +637,30 @@ async def wave(cog, ctx, minimum_accounts, join_window_minutes, creation_distanc
     candidates = "\n".join(f"{uid}\t{getattr(ctx.guild.get_member(int(uid)), 'display_name', 'Not cached')}" for uid in preview['targets'])
     message = await ctx.send(embed=wave_embed(preview), view=WaveControlView(cog, preview), file=discord.File(io.BytesIO(candidates.encode('utf-8')), filename="wave-candidates.txt"), allowed_mentions=discord.AllowedMentions.none())
     await cog._joinwatch_waves.attach_message(ctx.guild, preview['id'], ctx.channel.id, message.id)
+
+
+async def history_rebuild(cog, ctx):
+    if not await _require_private(cog, ctx):
+        return
+    if not available(ctx.bot, "members"):
+        raise commands.UserFeedbackCheckFailure("Rebuilding join history requires the Server Members intent")
+    guild = ctx.guild
+    if not guild.unavailable and not guild.chunked:
+        try:
+            await asyncio.wait_for(guild.chunk(cache=True), timeout=120)
+        except asyncio.TimeoutError as error:
+            raise commands.UserFeedbackCheckFailure("Fetching members timed out. Try again later") from error
+    members = tuple(guild.members)
+    if guild.unavailable or not guild.chunked or len(members) != guild.member_count:
+        raise commands.UserFeedbackCheckFailure("Discord's member list is incomplete. Try again later")
+    try:
+        added, known, undated = await cog._joinwatch_groups.rebuild_history(guild, members)
+    except ValueError as error:
+        raise commands.UserFeedbackCheckFailure(str(error)) from error
+    await ctx.send(
+        f"JoinWatch history: {added} added from current join dates, {known} already recorded, "
+        f"{undated} missing a join date. Run a fresh wave preview to use this history"
+    )
 
 
 async def history_import(cog, ctx):
