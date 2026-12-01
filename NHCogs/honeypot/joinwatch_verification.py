@@ -17,6 +17,7 @@ from NHCogs.account_snapshot import account_snapshot
 from . import joinwatch_publication, joinwatch_state
 from .captcha import CaptchaPreparation, CaptchaQuestion, generate_challenge
 
+UNKNOWN_MEMBER = 10007
 MAX_ATTEMPTS = 2
 PREPARED_ENROLLMENT_CAPACITY = 32
 STARTUP_GRACE = timedelta(hours=24)
@@ -389,6 +390,43 @@ class JoinwatchVerification:
             await self._record_enrollment(member.guild, entry)
             await self._audit(member, entry, "Awaiting verification")
             return self._result("enrolled", entry)
+
+    async def reconcile_failed_wave_assignment(self, guild, user_id, wave_id, incident_id, role_id):
+        """Check Discord before retiring an unconfirmed assignment. Never replay a role change."""
+        def owned(row):
+            return (row.get("source") == "wave" and row.get("wave_id") == wave_id
+                    and row.get("incident_id") == incident_id and row.get("role_id") == role_id)
+
+        async with joinwatch_state.member_lock(self.cog, guild.id, user_id):
+            try:
+                member = await guild.fetch_member(user_id)
+            except discord.HTTPException as error:
+                if getattr(error, "code", None) != UNKNOWN_MEMBER:
+                    return "uncertain"
+                member = None
+
+            has_role = member is not None and any(role.id == role_id for role in member.roles)
+            rows = await joinwatch_state.rows_for_member(self.cog, guild, user_id)
+            active = rows.get("pending_role")
+            pending = rows.get("pending_assignment")
+            if pending and not owned(pending):
+                return "uncertain"
+            if active:
+                return "enrolled" if owned(active) and has_role and active.get("verification_state") == "active" else "uncertain"
+            if has_role:
+                return "uncertain"
+            if pending and not await self.finish(
+                guild, user_id, pending, "action_failed", store_name="joinwatch_pending_role_assignments"
+            ):
+                return "uncertain"
+            key = (guild.id, user_id)
+            planned = self._planned.get(key)
+            if planned and owned(planned):
+                self._planned.pop(key)
+            prep_key = (guild.id, user_id, incident_id, (pending or {}).get("failures", 0))
+            self._deleted_challenges.add(prep_key)
+            self.preparation.forget(prep_key)
+            return "skipped"
 
     async def enroll_test(self, member, *, moderator_id=None):
         existing = await self._entry(member)

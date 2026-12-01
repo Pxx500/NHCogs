@@ -205,6 +205,57 @@ def _real_lifecycle_fixture(honeypot, groups, directory, *, count=3):
 
 
 class JoinwatchWaveTests(unittest.IsolatedAsyncioTestCase):
+    async def test_resume_reconciles_saved_failed_enrollment_without_replaying_the_role(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
+            groups = importlib.import_module("NHCogs.honeypot.joinwatch_groups")
+            waves = importlib.import_module("NHCogs.honeypot.joinwatch_waves")
+            cog, guild, _, lifecycle, ids, now, _, members, role = _real_lifecycle_fixture(
+                honeypot, groups, directory, count=3
+            )
+            owner = waves.JoinwatchWaves(cog)
+            record = await owner.preview(guild, groups.GroupCriteria(3, 15, 6), 42, now=now)
+            record = await owner.confirm(guild, record["id"], 42, True, now=now)
+            uid = ids[1]
+            record.update(status="paused", error="Restriction outcome needs moderator reconciliation")
+            record["entries"][str(ids[0])].update(status="notified", notification_message_id=1234)
+            record["entries"][str(uid)].update(status="uncertain", reason="error", incident_id="attempt")
+            await owner._save(guild, record)
+            await owner.restore(guild)
+            guild.fetch_member = AsyncMock(return_value=members[uid])
+            members[uid].roles.append(role)
+            try:
+                with self.assertRaisesRegex(ValueError, str(uid)):
+                    await owner.resume(guild, record["id"], 42, True)
+                guild.fetch_member.side_effect = waves.discord.HTTPException("lookup failed")
+                with self.assertRaisesRegex(ValueError, str(uid)):
+                    await owner.resume(guild, record["id"], 42, True)
+                guild.fetch_member.side_effect = None
+                state = importlib.import_module("NHCogs.honeypot.joinwatch_state")
+                assignment = {"source": "wave", "wave_id": record["id"], "incident_id": "other", "role_id": role.id}
+                await state.write_row(cog, guild, uid, "pending_assignment", assignment)
+                members[uid].roles.clear()
+                with self.assertRaisesRegex(ValueError, str(uid)):
+                    await owner.resume(guild, record["id"], 42, True)
+                self.assertEqual(await state.read_row(cog, guild, uid, "pending_assignment"), assignment)
+                assignment["incident_id"] = "attempt"
+                await state.write_row(cog, guild, uid, "pending_assignment", assignment)
+                resumed = await owner.resume(guild, record["id"], 42, True)
+                self.assertEqual(resumed["status"], "running")
+                self.assertIsNone(await state.read_row(cog, guild, uid, "pending_assignment"))
+                self.assertEqual(resumed["entries"][str(uid)]["status"], "skipped")
+                self.assertEqual(resumed["entries"][str(ids[0])], record["entries"][str(ids[0])])
+                self.assertEqual(resumed["entries"][str(ids[2])]["status"], "queued")
+                # Replay the saved pause with a confirmed active role instead.
+                await state.write_row(cog, guild, uid, "pending_role", {**assignment, "verification_state": "active"})
+                members[uid].roles.append(role)
+                await owner._save(guild, record)
+                enrolled = await owner.resume(guild, record["id"], 42, True)
+                self.assertEqual(enrolled["entries"][str(uid)]["status"], "enrolled")
+                members[uid].add_roles.assert_not_awaited()
+                members[uid].remove_roles.assert_not_awaited()
+            finally:
+                await lifecycle.close()
+
     async def test_notification_failure_keeps_batch_cooldown_after_resume(self):
         with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
             groups = importlib.import_module("NHCogs.honeypot.joinwatch_groups")
