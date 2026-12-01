@@ -462,8 +462,9 @@ class CustomCommands(commands.Cog):
 
     @discord.app_commands.command(name="cc", description="Run a custom command, search by name, or type list to browse")
     @discord.app_commands.guild_only()
-    @discord.app_commands.describe(name="Enter all or part of the command name, followed by any arguments")
-    async def slash_cc(self, interaction: discord.Interaction, name: str):
+    @discord.app_commands.describe(name="Enter all or part of the command name, followed by any arguments",
+                                   ping="Member to mention in the public response")
+    async def slash_cc(self, interaction: discord.Interaction, name: str, ping: discord.Member | None = None):
         try:
             await interaction.response.defer(ephemeral=True)
             if not await self.cc_available(interaction):
@@ -484,14 +485,14 @@ class CustomCommands(commands.Cog):
                 if command is not None:
                     # Complete the deferral so a private error follow-up survives placeholder deletion
                     await interaction.edit_original_response(content="Running custom command…")
-                    await self.run_cc(interaction, interaction, command, arguments)
+                    await self.run_cc(interaction, interaction, command, arguments, ping)
                     await self.remove_cc_message(interaction)
                     return
             catalog = not query
             entries = await self.cc_entries(interaction, query, catalog=catalog)
             if entries:
                 await interaction.edit_original_response(
-                    view=CommandResults(self, interaction, query, entries, arguments, catalog=catalog),
+                    view=CommandResults(self, interaction, query, entries, arguments, catalog=catalog, ping=ping),
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
             else:
@@ -517,7 +518,7 @@ class CustomCommands(commands.Cog):
             return command
         return None
 
-    async def run_cc(self, interaction, origin, command, arguments):
+    async def run_cc(self, interaction, origin, command, arguments, ping):
         # Component interactions point to the bot's results message. Use the invoking member's context
         ctx = await self.bot.get_context(origin)
         ctx.interaction = interaction
@@ -525,7 +526,7 @@ class CustomCommands(commands.Cog):
         ctx.invoked_with = command.name
         ctx.view = type(ctx.view)(arguments)
         ctx.message.content = f"/cc {command.name} {arguments}".rstrip()
-        return await self.runtime.execute(ctx, command)
+        return await self.runtime.execute(ctx, command, ping=ping)
 
     async def remove_cc_message(self, interaction):
         for attempt in range(2):

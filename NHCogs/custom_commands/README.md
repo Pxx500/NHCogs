@@ -10,6 +10,8 @@ alias.
 `/cc` has one text field, **name**. Enter a full name to post its response in the
 channel. For commands with placeholders, type the arguments after the name in the
 same field, for example `lookup copper pipe` for a command named `lookup`.
+Use the optional **ping** field to mention a member in the public result. When browsing or searching,
+the bot mentions that member only after you select and successfully run a command.
 
 Enter `list` to browse this channel's available commands privately, 20 per page.
 Commands with several visible responses show their count, for example `3 responses`.

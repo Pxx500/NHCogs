@@ -680,8 +680,8 @@ class CustomCommandSlashTests(unittest.IsolatedAsyncioTestCase):
         self.subject.cc_lookup = mock.AsyncMock(return_value=self.pipes)
         self.interaction = mock.AsyncMock()
 
-    async def invoke(self, entry):
-        await self.subject.slash_cc.callback(self.subject, self.interaction, entry)
+    async def invoke(self, entry, **options):
+        await self.subject.slash_cc.callback(self.subject, self.interaction, entry, **options)
 
     async def test_successful_use_removes_private_results_and_ignores_queued_click(self):
         origin = mock.AsyncMock()
@@ -761,8 +761,10 @@ class CustomCommandSlashTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(reported["error"], error)
 
     async def test_exact_name_forwards_arguments_to_execution(self):
-        await self.invoke("PIPES first second")
-        self.subject.run_cc.assert_awaited_once_with(self.interaction, self.interaction, self.pipes, "first second")
+        await self.invoke("PIPES first second", ping=mock.sentinel.member)
+        self.subject.run_cc.assert_awaited_once_with(
+            self.interaction, self.interaction, self.pipes, "first second", mock.sentinel.member
+        )
         self.subject.cc_names.assert_not_awaited()
 
     async def test_partial_name_requires_click_even_with_only_one_result(self):
@@ -775,7 +777,7 @@ class CustomCommandSlashTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(section.text, "**pipes**\u2003example")
         click = mock.AsyncMock()
         await section.accessory.callback(click)
-        self.subject.run_cc.assert_awaited_once_with(click, self.interaction, self.pipes, "")
+        self.subject.run_cc.assert_awaited_once_with(click, self.interaction, self.pipes, "", None)
 
     async def test_list_is_reserved_and_autocomplete_leaves_room_for_it(self):
         self.subject.cc_names.return_value = [f"list{i}" for i in range(300)]
@@ -828,7 +830,7 @@ class CustomCommandSlashTests(unittest.IsolatedAsyncioTestCase):
     async def test_catalog_pages_search_and_select_use_the_same_private_message(self):
         entries = [(f"cmd{i}", f"preview {i}") for i in range(21)]
         self.subject.cc_entries.return_value = entries
-        await self.invoke("list")
+        await self.invoke("list", ping=mock.sentinel.member)
         first = self.interaction.edit_original_response.await_args.kwargs["view"]
         self.assertEqual(len(first.select.options), 20)
         self.assertIn("preview 19", first.children[1].content)
@@ -858,7 +860,7 @@ class CustomCommandSlashTests(unittest.IsolatedAsyncioTestCase):
         reset.select.values = ["cmd3"]
         await reset.select.callback(click)
         self.subject.cc_lookup.assert_awaited_once_with(click, "cmd3")
-        self.subject.run_cc.assert_awaited_once()
+        self.subject.run_cc.assert_awaited_once_with(click, self.interaction, self.pipes, "", mock.sentinel.member)
         click.delete_original_response.assert_awaited_once()
 
     async def test_revoked_or_deleted_selection_stays_private(self):

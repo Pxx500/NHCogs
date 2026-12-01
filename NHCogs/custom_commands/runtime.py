@@ -267,7 +267,7 @@ class CustomCommandRuntime:
                 and await self._bot.message_eligible_as_command(message)):
             await ctx.send("Use /cc")
 
-    async def execute(self, ctx, command: CustomCommand) -> bool:
+    async def execute(self, ctx, command: CustomCommand, *, ping: discord.Member | None = None) -> bool:
         if not self.can_use(command, ctx.guild, ctx.author, ctx.channel):
             await self._send_private_feedback(ctx.interaction, "No matching custom command")
             return False
@@ -287,7 +287,7 @@ class CustomCommandRuntime:
             await self._send_cooldown_feedback(ctx, error.retry_after)
             return False
         self._cooldown_deadlines[channel_key] = now + INVOCATION_CHANNEL_COOLDOWN_SECONDS
-        return await self._send_response(ctx, command, response)
+        return await self._send_response(ctx, command, response, ping=ping)
 
     async def _parse_invocation(self, ctx, parameters) -> bool:
         fake_command = commands.command(name=ctx.invoked_with)(self._callback)
@@ -308,12 +308,12 @@ class CustomCommandRuntime:
             return False
         return not ctx.command_failed
 
-    async def _send_response(self, ctx, command, response) -> bool:
+    async def _send_response(self, ctx, command, response, *, ping=None) -> bool:
         arguments = (*ctx.args[1:], *ctx.kwargs.values())
         rendered = self.render_response(ctx.message, response.content, arguments)
         if not rendered:
             raise InvalidStoredResponse("Custom command rendered an empty response")
-        await self._send_slash_response(ctx, command.name, rendered)
+        await self._send_slash_response(ctx, command.name, rendered, ping)
         try:
             await self._catalog.record_usage(ctx.guild.id, ctx.channel.id, command.name)
         except Exception as error:
@@ -321,15 +321,19 @@ class CustomCommandRuntime:
         return True
 
     @staticmethod
-    async def _send_slash_response(ctx, name: str, rendered: str) -> None:
+    async def _send_slash_response(ctx, name: str, rendered: str, ping: discord.Member | None) -> None:
         header = slash_response_header("/cc", ctx.author, name)
+        options = {}
+        if ping is not None:
+            header += f"\n{ping.mention}"
+            options["allowed_mentions"] = discord.AllowedMentions(users=[ping], roles=False, everyone=False, replied_user=False)
         content = f"{header}\n{rendered}"
         if len(content.encode("utf-16-le")) <= 2 * MAX_RESPONSE_LENGTH:
-            await ctx.channel.send(content)
+            await ctx.channel.send(content, **options)
         else:
             view = discord.ui.LayoutView(timeout=None)
             view.add_item(discord.ui.TextDisplay(content))
-            await ctx.channel.send(view=view)
+            await ctx.channel.send(view=view, **options)
 
     @staticmethod
     def access_facts(guild, author, channel, *, check_private=True):

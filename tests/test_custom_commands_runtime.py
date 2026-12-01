@@ -26,7 +26,12 @@ def load_runtime_modules():
     discord.utils = SimpleNamespace(escape_markdown=lambda value, **kwargs: value,
                                     escape_mentions=lambda value: value)
     discord.ui = SimpleNamespace(LayoutView=mock.Mock, TextDisplay=lambda content: content)
-    discord.AllowedMentions = SimpleNamespace(none=lambda: mock.sentinel.no_mentions)
+    class AllowedMentions(SimpleNamespace):
+        @staticmethod
+        def none():
+            return mock.sentinel.no_mentions
+
+    discord.AllowedMentions = AllowedMentions
     discord.member = types.ModuleType("discord.member")
     discord.Member = type("Member", (), {})
     discord.PartialMessageable = type("PartialMessageable", (), {})
@@ -325,6 +330,20 @@ class CustomCommandInvocationTests(unittest.IsolatedAsyncioTestCase):
                 store.record_usage.assert_awaited_once()
                 ctx.channel.send.reset_mock()
                 store.record_usage.reset_mock()
+
+    async def test_ping_mentions_only_the_selected_member_in_public_text_and_layout(self):
+        ctx, _ = self.invocation_context()
+        member = SimpleNamespace(id=42, mention="<@42>")
+        for padding in ("", "x" * 2000):
+            body = f"@everyone <@123> {padding}"
+            await runtime.CustomCommandRuntime._send_slash_response(ctx, "rtft", body, member)
+            args, kwargs = ctx.channel.send.await_args
+            allowed = kwargs["allowed_mentions"]
+            self.assertEqual(allowed.users, [member])
+            self.assertFalse(allowed.everyone)
+            self.assertFalse(allowed.roles)
+            content = kwargs["view"].add_item.call_args.args[0] if padding else args[0]
+            self.assertTrue(content.endswith(f"\n<@42>\n{body}"))
 
     async def test_invalid_slash_arguments_do_not_block_a_corrected_invocation(self):
         ctx, _ = self.invocation_context()
