@@ -301,6 +301,35 @@ class JoinwatchGroups:
                 self.cog._case_store.import_observations, guild.id, normalized
             )
 
+    async def rebuild_history(self, guild, members):
+        async with self._lock(guild):
+            return await asyncio.to_thread(self._backfill_members, guild.id, members)
+
+    def _backfill_members(self, guild_id, members):
+        store = self.cog._case_store
+        existing = store.all_observations(guild_id)["observations"]
+        rows = {}
+        known = undated = 0
+        for member in members:
+            if member.bot:
+                continue
+            uid = str(member.id)
+            if uid in existing:
+                known += 1
+            elif member.joined_at is None:
+                undated += 1
+            else:
+                rows[uid] = {"first_joined_at": member.joined_at.isoformat(), "imported": True}
+        if rows:
+            stamps = [row["first_joined_at"] for row in rows.values()]
+            source = {
+                "source": "Current Discord memberships",
+                "generated_at": datetime.now(timezone.utc).isoformat(),
+                "range_start": min(stamps), "range_end": max(stamps), "complete": False,
+            }
+            store.import_observations(guild_id, {"sources": [source], "observations": rows})
+        return len(rows), known, undated
+
     async def observe(self, member, *, now=None) -> tuple[int, ...]:
         # Use the event time. Current joined_at cannot prove a first historical join.
         # The stored row, window, and cohort trigger share one second-precision UTC time.

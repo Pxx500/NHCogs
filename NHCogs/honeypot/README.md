@@ -150,6 +150,7 @@ Groups: `[p]honeypot joinwatch`, `[p]honeypot joinwatch alert`, `[p]honeypot joi
 | `[p]honeypot joinwatch groups toggle <true/false>` | Enable or disable group detection for future joins |
 | `[p]honeypot joinwatch groups criteria <minimum_accounts> <join_window_minutes> <creation_distance_hours>` | Preview the current-member impact and confirm future-join criteria |
 | `[p]honeypot joinwatch groups limits <max_active> <per_minute>` | Set the automatic group-only enrollment budget without starting or catching up checks |
+| `[p]honeypot joinwatch history rebuild` | Backfill missing JoinWatch observations from current non-bot members. Preserves existing history and skips missing dates. A rejoin supplies the current membership date. Members who already left cannot be recovered this way. Run a fresh wave preview afterwards |
 | `[p]honeypot joinwatch history import` | Import one attached normalized first-join history JSON without role changes |
 | `[p]honeypot joinwatch wave <minimum_accounts> <join_window_minutes> <creation_distance_hours>` | Preview a saved historical wave and explicitly confirm its execution |
 | `[p]honeypot joinwatch autorole randomize toggle [true/false]` | Delay role assignment |

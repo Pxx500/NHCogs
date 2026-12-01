@@ -2894,8 +2894,13 @@ class Honeypot(Cog):
 
     @joinwatch.group(name="history", invoke_without_command=True)
     async def joinwatch_history(self, ctx: commands.Context) -> None:
-        """Import normalized first-join history without changing roles"""
+        """Manage the join history used by historical waves"""
         return await self._send_group_overview(ctx)
+
+    @joinwatch_history.command(name="rebuild")
+    async def joinwatch_history_rebuild(self, ctx: commands.Context) -> None:
+        """Fill missing JoinWatch history from current server memberships"""
+        return await joinwatch_commands.history_rebuild(self, ctx)
 
     @joinwatch_history.command(name="import")
     async def joinwatch_history_import(self, ctx: commands.Context) -> None:

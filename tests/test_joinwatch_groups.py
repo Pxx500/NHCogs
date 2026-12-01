@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 from tests.harness import _isolated_honeypot_modules
 
@@ -109,6 +110,52 @@ class JoinwatchGroupTests(unittest.TestCase):
 
 
 class JoinwatchHistoryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_rebuild_keeps_recorded_joins_and_only_adds_missing_current_members_once(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)):
+            groups = importlib.import_module("NHCogs.honeypot.joinwatch_groups")
+            now = datetime.now(timezone.utc).replace(microsecond=0)
+            earlier = now - timedelta(days=65)
+            store = _history_store(directory)
+            store.record_first_join(123, 1, earlier)
+            store.record_first_join(123, 5, earlier)
+            owner = groups.JoinwatchGroups(SimpleNamespace(_case_store=store))
+            guild = SimpleNamespace(id=123)
+            members = [SimpleNamespace(id=uid, joined_at=date, bot=bot) for uid, date, bot in (
+                (1, now, False), (2, earlier, False), (3, None, False), (4, now, True)
+            )]
+            self.assertEqual(await owner.rebuild_history(guild, members), (1, 1, 1))
+            history = store.all_observations(123)
+            self.assertEqual(set(history["observations"]), {"1", "2", "5"})
+            for uid in ("1", "2"):
+                self.assertEqual(groups.utc_timestamp(history["observations"][uid]["first_joined_at"]), earlier)
+            self.assertFalse(history["sources"][0]["complete"])
+            self.assertEqual(await owner.rebuild_history(guild, members), (0, 2, 1))
+            self.assertEqual(store.all_observations(123), history)
+
+    async def test_rebuild_command_fetches_all_members_before_saving(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)):
+            command = importlib.import_module("NHCogs.honeypot.joinwatch_commands")
+            member = SimpleNamespace(id=1)
+            guild = SimpleNamespace(unavailable=False, chunked=False, members=[], member_count=1)
+            cog = SimpleNamespace(_channel_is_private=lambda *_: True,
+                                  _joinwatch_groups=SimpleNamespace(rebuild_history=AsyncMock(return_value=(1, 0, 0))))
+            bot = SimpleNamespace(intents=SimpleNamespace(members=True), _nhcogs_gateway_grants={"members": True})
+            ctx = SimpleNamespace(guild=guild, channel=object(), bot=bot, send=AsyncMock())
+            guild.chunk = AsyncMock()
+            with self.assertRaisesRegex(command.commands.UserFeedbackCheckFailure, "incomplete"):
+                await command.history_rebuild(cog, ctx)
+            cog._joinwatch_groups.rebuild_history.assert_not_awaited()
+
+            async def fill(*, cache):
+                self.assertTrue(cache)
+                guild.members = [member]
+                guild.chunked = True
+
+            guild.chunk.side_effect = fill
+            await command.history_rebuild(cog, ctx)
+            cog._joinwatch_groups.rebuild_history.assert_awaited_once_with(guild, (member,))
+            self.assertIn("1 added", ctx.send.await_args.args[0])
+
     async def test_retention_keeps_imported_support_and_live_window_and_privacy_deletes_explicitly(self):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)):
