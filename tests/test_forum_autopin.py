@@ -1,5 +1,6 @@
 import importlib.util
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -299,13 +300,23 @@ class FakeConfigRoot:
     def guild_from_id(self, guild_id):
         return self.guild(types.SimpleNamespace(id=guild_id))
 
+    async def all(self):
+        return dict(getattr(self, "global_values", {}))
+
     async def all_guilds(self):
         return self.stores
 
 
+_TEMP_SUPPORT_DIRS: list[tempfile.TemporaryDirectory] = []
+
+
 def make_support(
-    bot, config, data_path=Path("unused-operational-test-data"), *, module=nhmisc, error_config=None
+    bot, config, data_path=None, *, module=nhmisc, error_config=None
 ):
+    if data_path is None:
+        temp_dir = tempfile.TemporaryDirectory(prefix="nhcogs-support-test-")
+        _TEMP_SUPPORT_DIRS.append(temp_dir)
+        data_path = Path(temp_dir.name)
     namespace = module.OperationalSupport.__init__.__globals__
     error_config = error_config if error_config is not None else FakeConfigRoot()
     with (

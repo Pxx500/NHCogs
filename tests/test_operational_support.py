@@ -64,8 +64,10 @@ class OperationalSupportTests(unittest.IsolatedAsyncioTestCase):
         common_config = FakeConfigRoot()
         support = make_support(SimpleNamespace(), old_config, error_config=common_config)
 
-        self.assertIs(support.config, common_config)
+        self.assertIs(support._legacy_error_config, common_config)
+        self.assertIs(support.log_config, old_config)
         self.assertIsNot(support.config, old_config)
+        self.assertEqual(support.config.name, "OperationalSupport")
 
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
@@ -114,7 +116,8 @@ class OperationalSupportTests(unittest.IsolatedAsyncioTestCase):
             cog_name="NHMisc",
             force_registration=True,
         )
-        data_path.assert_called_once_with(raw_name="NHMisc")
+        data_path.assert_any_call(raw_name="NHMisc")
+        data_path.assert_any_call(raw_name="NHCogs")
 
     async def test_moderation_logs_keep_private_destination_and_suppress_mentions(self):
         channel = FakeTextChannel()
@@ -142,7 +145,7 @@ class OperationalSupportTests(unittest.IsolatedAsyncioTestCase):
             view_channel=role is not self.guild.default_role, send_messages=True
         )
         self.guild.channels[channel.id] = channel
-        self.error_config.store_for(self.guild)["error_channel"] = channel.id
+        await self.support.config.guild(self.guild).error_channel.set(channel.id)
         self.assertIs(await self.support.require_private_error_channel(self.guild), channel)
 
         for public, can_send in ((True, True), (False, False)):
@@ -188,7 +191,7 @@ class OperationalSupportTests(unittest.IsolatedAsyncioTestCase):
         channel.guild = self.guild
         channel.send = mock.AsyncMock(side_effect=discord.HTTPException("send failed"))
         self.guild.channels[channel.id] = channel
-        self.error_config.store_for(self.guild)["error_channel"] = channel.id
+        await self.support.config.guild(self.guild).error_channel.set(channel.id)
 
         message = await self.support.send_error_notice(
             self.guild.id,
@@ -206,7 +209,7 @@ class OperationalSupportTests(unittest.IsolatedAsyncioTestCase):
         channel.guild = self.guild
         channel.send = mock.AsyncMock(side_effect=discord.HTTPException("send failed"))
         self.guild.channels[channel.id] = channel
-        self.error_config.store_for(self.guild)["error_channel"] = channel.id
+        await self.support.config.guild(self.guild).error_channel.set(channel.id)
 
         message = await self.support.send_error_notice(
             self.guild.id,
@@ -418,13 +421,13 @@ class OperationalSupportTests(unittest.IsolatedAsyncioTestCase):
         self.support.report_operational_error.assert_not_awaited()
 
     async def test_maintainer_deletion_does_not_require_nhmisc_or_clear_other_settings(self):
-        settings = self.error_config.store_for(self.guild)
-        settings.update(error_maintainer_id=73, moderation_log_channel=42)
-        other = self.error_config.store_for(SimpleNamespace(id=self.guild.id + 1))
-        other["error_maintainer_id"] = 99
+        await self.support.config.guild(self.guild).error_maintainer_id.set(73)
+        await self.support.config.guild(self.guild).error_channel.set(42)
+        other_guild = SimpleNamespace(id=self.guild.id + 1)
+        await self.support.config.guild(other_guild).error_maintainer_id.set(99)
 
         await self.support.red_delete_data_for_user(requester="user", user_id=73)
 
-        self.assertIsNone(settings["error_maintainer_id"])
-        self.assertEqual(settings["moderation_log_channel"], 42)
-        self.assertEqual(other["error_maintainer_id"], 99)
+        self.assertIsNone(await self.support.config.guild(self.guild).error_maintainer_id())
+        self.assertEqual(await self.support.config.guild(self.guild).error_channel(), 42)
+        self.assertEqual(await self.support.config.guild(other_guild).error_maintainer_id(), 99)

@@ -13,6 +13,7 @@ from redbot.core.data_manager import cog_data_path
 from NHCogs.gateway_capabilities import GatewayCapabilityUnavailable, require
 
 from .. import command_overview
+from ..settings_store import resolve_settings_store
 from . import presentation, settings
 from .coordinator import TicketActor, TicketCoordinator, TicketResult
 from .dashboard import (
@@ -60,12 +61,17 @@ class GitHubTickets(commands.Cog):
     def __init__(self, bot: Red, support) -> None:
         self.bot = bot
         self.support = support
-        self.config = Config.get_conf(
+        self._settings_store = resolve_settings_store(support, cog_data_path(raw_name="NHCogs"))
+        self._legacy_config = Config.get_conf(
             self,
             identifier=self.CONFIG_IDENTIFIER,
             force_registration=True,
         )
-        self.config.register_guild(**settings.DEFAULTS)
+        self._legacy_config.register_guild(**settings.DEFAULTS)
+        self.config = self._settings_store.namespace(
+            "GitHubTickets",
+            guild_defaults=settings.DEFAULTS,
+        )
         self.store = GitHubTicketsStore(cog_data_path(self) / "githubtickets.sqlite")
         self._participant_roles: dict[int, frozenset[int]] = {}
         self.projection = DiscordTicketProjection(bot, self._ticket_view)
@@ -120,6 +126,8 @@ class GitHubTickets(commands.Cog):
 
     async def cog_load(self) -> None:
         await self.store.initialize()
+        await self._settings_store.initialize()
+        await self.config.migrate_from_red_config(self._legacy_config)
         await self._refresh_participant_roles()
         self._register_application_commands()
         if self._startup_task is None or self._startup_task.done():
