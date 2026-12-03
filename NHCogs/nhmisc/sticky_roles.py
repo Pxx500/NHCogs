@@ -6,10 +6,50 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
+from NHCogs.storage import SQLiteConnectionManager, apply_migrations
+
+
+def _create_sticky_roles_schema(connection: sqlite3.Connection) -> None:
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS sticky_role_config (
+            guild_id INTEGER NOT NULL,
+            role_id INTEGER NOT NULL,
+            PRIMARY KEY (guild_id, role_id)
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS sticky_member_roles (
+            guild_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            role_id INTEGER NOT NULL,
+            PRIMARY KEY (guild_id, user_id, role_id)
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_sticky_member_roles_user
+            ON sticky_member_roles (guild_id, user_id)
+        """
+    )
+    connection.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_sticky_member_roles_role
+            ON sticky_member_roles (guild_id, role_id)
+        """
+    )
+
+
+_STICKY_ROLES_MIGRATIONS = (_create_sticky_roles_schema,)
+
 
 class StickyRoleStore:
     def __init__(self, path: Path) -> None:
         self._path = path
+        self._db = SQLiteConnectionManager(self._path)
         self._lock = asyncio.Lock()
 
     async def initialize(self) -> None:
@@ -68,42 +108,18 @@ class StickyRoleStore:
         async with self._lock:
             return await asyncio.to_thread(self._get_member_roles_sync, guild_id, user_id)
 
-    def _connect(self) -> sqlite3.Connection:
-        return sqlite3.connect(self._path)
-
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
-        conn = self._connect()
-        try:
-            with conn:
-                yield conn
-        finally:
-            conn.close()
+        with self._db.transaction() as conn:
+            yield conn
 
     def _initialize_sync(self) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        with self._connection() as conn:
-            conn.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS sticky_role_config (
-                    guild_id INTEGER NOT NULL,
-                    role_id INTEGER NOT NULL,
-                    PRIMARY KEY (guild_id, role_id)
-                );
-
-                CREATE TABLE IF NOT EXISTS sticky_member_roles (
-                    guild_id INTEGER NOT NULL,
-                    user_id INTEGER NOT NULL,
-                    role_id INTEGER NOT NULL,
-                    PRIMARY KEY (guild_id, user_id, role_id)
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_sticky_member_roles_user
-                    ON sticky_member_roles (guild_id, user_id);
-
-                CREATE INDEX IF NOT EXISTS idx_sticky_member_roles_role
-                    ON sticky_member_roles (guild_id, role_id);
-                """
+        with self._db.connection() as conn:
+            apply_migrations(
+                conn,
+                _STICKY_ROLES_MIGRATIONS,
+                label="NHMisc sticky roles",
             )
 
     def _delete_user_everywhere_sync(self, user_id: int) -> None:

@@ -4,13 +4,9 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-MODULE_PATH = Path(__file__).parents[1] / "NHCogs" / "nhmisc" / "role_analytics_store.py"
-SPEC = importlib.util.spec_from_file_location(
-    "nhmisc_role_analytics_store_test", MODULE_PATH
-)
-role_analytics_store = importlib.util.module_from_spec(SPEC)
-sys.modules[SPEC.name] = role_analytics_store
-SPEC.loader.exec_module(role_analytics_store)
+from tests.storage_loader import load_nhmisc_module
+
+role_analytics_store = load_nhmisc_module("role_analytics_store")
 
 EXPRESSION_MODULE_PATH = (
     Path(__file__).parents[1] / "NHCogs" / "nhmisc" / "role_expression.py"

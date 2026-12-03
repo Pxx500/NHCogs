@@ -11,6 +11,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
+from NHCogs.storage import SQLiteConnectionManager
+
+from .achievements_schema import initialize_achievements_schema
+
 STARGATE_COMPLETED_KEY = "stargate_completed"
 SYSTEM_ACHIEVEMENT_KEYS = frozenset((STARGATE_COMPLETED_KEY, "solo_gater"))
 
@@ -114,6 +118,7 @@ class AchievementStore:
 
     def __init__(self, path: Path) -> None:
         self._path = path
+        self._db = SQLiteConnectionManager(self._path, timeout=30)
         self._lock = asyncio.Lock()
 
     async def initialize(self) -> None:
@@ -641,13 +646,8 @@ class AchievementStore:
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
-        connection = sqlite3.connect(self._path, timeout=30)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA foreign_keys = ON")
-        try:
+        with self._db.connection() as connection:
             yield connection
-        finally:
-            connection.close()
 
     def _backup_database_sync(self) -> bytes:
         with TemporaryDirectory() as directory:
@@ -659,63 +659,7 @@ class AchievementStore:
     def _initialize_sync(self) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         with self._connection() as connection:
-            connection.execute("PRAGMA journal_mode = WAL")
-            connection.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS achievement_awards (
-                    award_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    guild_id INTEGER NOT NULL,
-                    user_id INTEGER NOT NULL,
-                    achievement_key TEXT NOT NULL,
-                    ordinal INTEGER,
-                    awarded_at TEXT NOT NULL,
-                    revoked_at TEXT,
-                    source_channel_id INTEGER,
-                    source_message_id INTEGER,
-                    gate_operation_id INTEGER,
-                    state TEXT NOT NULL DEFAULT 'active'
-                        CHECK (state IN ('pending', 'active', 'revoked'))
-                );
-
-                CREATE UNIQUE INDEX IF NOT EXISTS achievement_boolean_active
-                ON achievement_awards (guild_id, user_id, achievement_key)
-                WHERE ordinal IS NULL AND state IN ('pending', 'active');
-
-                CREATE UNIQUE INDEX IF NOT EXISTS achievement_ordinal_active
-                ON achievement_awards (
-                    guild_id, user_id, achievement_key, ordinal
-                )
-                WHERE ordinal IS NOT NULL
-                    AND state IN ('pending', 'active');
-
-                DROP INDEX IF EXISTS achievement_ordinal_unique;
-
-                CREATE INDEX IF NOT EXISTS achievement_profile_lookup
-                ON achievement_awards (guild_id, user_id, state);
-
-                CREATE TABLE IF NOT EXISTS achievement_bootstrap (
-                    guild_id INTEGER PRIMARY KEY,
-                    completed_at TEXT NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS achievement_definitions (
-                    guild_id INTEGER NOT NULL,
-                    achievement_key TEXT NOT NULL,
-                    display_name TEXT NOT NULL,
-                    kind TEXT NOT NULL CHECK (kind IN ('boolean', 'repeatable')),
-                    role_id INTEGER,
-                    grantable INTEGER NOT NULL DEFAULT 1,
-                    revocable INTEGER NOT NULL DEFAULT 1,
-                    display_order INTEGER NOT NULL,
-                    PRIMARY KEY (guild_id, achievement_key)
-                );
-
-                CREATE UNIQUE INDEX IF NOT EXISTS achievement_definition_role
-                ON achievement_definitions (guild_id, role_id)
-                WHERE role_id IS NOT NULL;
-                """
-            )
-            connection.commit()
+            initialize_achievements_schema(connection)
 
     def _grant_boolean_sync(
         self,

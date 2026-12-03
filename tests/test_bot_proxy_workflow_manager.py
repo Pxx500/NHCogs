@@ -10,6 +10,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+from tests.storage_loader import load_shared_storage
+
 PACKAGE_NAME = "nhmisc_bot_proxy_manager_test_package"
 PACKAGE_PATH = Path(__file__).parents[1] / "NHCogs" / "nhmisc"
 
@@ -106,6 +108,7 @@ def _fake_discord() -> types.ModuleType:
 
 
 def _load_subject():
+    load_shared_storage()
     package = types.ModuleType(PACKAGE_NAME)
     package.__path__ = [str(PACKAGE_PATH)]
     sys.modules[PACKAGE_NAME] = package

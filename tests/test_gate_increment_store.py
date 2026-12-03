@@ -1,22 +1,16 @@
 from __future__ import annotations
 
 import asyncio
-import importlib.util
 import sqlite3
-import sys
 import unittest
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-MODULE_PATH = (
-    Path(__file__).resolve().parents[1] / "NHCogs" / "nhmisc" / "gate_increment_store.py"
-)
-SPEC = importlib.util.spec_from_file_location("_gate_increment_store", MODULE_PATH)
-if SPEC is None or SPEC.loader is None:
-    raise RuntimeError("Unable to load Gate increment store")
-gate_increment_store = importlib.util.module_from_spec(SPEC)
-sys.modules[SPEC.name] = gate_increment_store
-SPEC.loader.exec_module(gate_increment_store)
+from tests.storage_loader import load_nhmisc_module
+
+achievement_store = load_nhmisc_module("achievement_store")
+gate_increment_store = load_nhmisc_module("gate_increment_store")
 
 
 class GateIncrementStoreTests(unittest.IsolatedAsyncioTestCase):
@@ -710,6 +704,38 @@ class GateIncrementStoreTests(unittest.IsolatedAsyncioTestCase):
             tuple(snapshot.operation.key for snapshot in interrupted),
             (interrupted_key,),
         )
+
+    async def test_shared_achievements_schema_initializes_cleanly_in_either_order_and_clears_leases(
+        self,
+    ):
+        for achievements_first in (True, False):
+            with self.subTest(achievements_first=achievements_first):
+                with TemporaryDirectory() as directory:
+                    db_path = Path(directory) / "achievements.sqlite"
+                    ach_store = achievement_store.AchievementStore(db_path)
+                    gate_store = gate_increment_store.GateIncrementStore(db_path)
+                    if achievements_first:
+                        await ach_store.initialize()
+                        await gate_store.initialize()
+                    else:
+                        await gate_store.initialize()
+                        await ach_store.initialize()
+                    with closing(sqlite3.connect(db_path)) as conn:
+                        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 1)
+
+                    key = gate_increment_store.SourceMessageKey(1, 2, 3)
+                    plan = gate_increment_store.GateIncrementMemberPlan(4, (), 5)
+                    await gate_store.claim(key, 6, (plan,))
+                    self.assertTrue(
+                        await gate_store.acquire_execution_lease(key, "stale-lease")
+                    )
+
+                    # Re-initializing on user_version == 1 must still release stale leases
+                    reopened = gate_increment_store.GateIncrementStore(db_path)
+                    await reopened.initialize()
+                    self.assertTrue(
+                        await reopened.acquire_execution_lease(key, "recovered-lease")
+                    )
 
 
 if __name__ == "__main__":

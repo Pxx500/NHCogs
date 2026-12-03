@@ -1,18 +1,12 @@
 from __future__ import annotations
 
-import importlib.util
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-MODULE_PATH = Path(__file__).parents[1] / "NHCogs" / "nhmisc" / "bot_proxy_store.py"
-SPEC = importlib.util.spec_from_file_location("nhmisc_bot_proxy_store_test", MODULE_PATH)
-if SPEC is None or SPEC.loader is None:
-    raise RuntimeError("Unable to load Bot Proxy store")
-bot_proxy_store = importlib.util.module_from_spec(SPEC)
-sys.modules[SPEC.name] = bot_proxy_store
-SPEC.loader.exec_module(bot_proxy_store)
+from tests.storage_loader import load_nhmisc_module
+
+bot_proxy_store = load_nhmisc_module("bot_proxy_store")
 
 BotProxyStore = bot_proxy_store.BotProxyStore
 ActiveSessionRecord = bot_proxy_store.ActiveSessionRecord

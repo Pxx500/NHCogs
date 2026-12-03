@@ -10,6 +10,10 @@ from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 
+from NHCogs.storage import SQLiteConnectionManager
+
+from .achievements_schema import initialize_achievements_schema
+
 
 @dataclass(frozen=True, slots=True)
 class SourceMessageKey:
@@ -129,6 +133,7 @@ def classify_member_recovery(
 class GateIncrementStore:
     def __init__(self, path: Path) -> None:
         self._path = path
+        self._db = SQLiteConnectionManager(self._path, timeout=30)
         self._lock = asyncio.Lock()
 
     async def initialize(self) -> None:
@@ -283,146 +288,13 @@ class GateIncrementStore:
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
-        connection = sqlite3.connect(self._path, timeout=30)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA foreign_keys = ON")
-        try:
+        with self._db.connection() as connection:
             yield connection
-        finally:
-            connection.close()
 
     def _initialize_sync(self) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         with self._connection() as connection:
-            connection.execute("PRAGMA journal_mode = WAL")
-            connection.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS gate_increment_operations (
-                    operation_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    guild_id INTEGER NOT NULL,
-                    channel_id INTEGER NOT NULL,
-                    source_message_id INTEGER NOT NULL,
-                    moderator_id INTEGER,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL,
-                    state TEXT NOT NULL,
-                    selected_count INTEGER NOT NULL,
-                    completed_count INTEGER NOT NULL DEFAULT 0,
-                    failed_count INTEGER NOT NULL DEFAULT 0,
-                    conflict_count INTEGER NOT NULL DEFAULT 0,
-                    result_channel_id INTEGER,
-                    result_message_id INTEGER,
-                    published_completed_count INTEGER NOT NULL DEFAULT 0,
-                    lease_token TEXT,
-                    publication_token TEXT,
-                    UNIQUE (guild_id, channel_id, source_message_id)
-                );
-
-                CREATE TABLE IF NOT EXISTS gate_increment_members (
-                    operation_id INTEGER NOT NULL,
-                    position INTEGER NOT NULL,
-                    user_id INTEGER,
-                    expected_gate_role_ids TEXT NOT NULL,
-                    target_role_id INTEGER,
-                    state TEXT NOT NULL,
-                    failure_code TEXT,
-                    grant_solo INTEGER NOT NULL DEFAULT 0,
-                    moderation_logged INTEGER NOT NULL DEFAULT 0,
-                    PRIMARY KEY (operation_id, position),
-                    UNIQUE (operation_id, user_id),
-                    FOREIGN KEY (operation_id)
-                        REFERENCES gate_increment_operations (operation_id)
-                        ON DELETE CASCADE
-                );
-
-                CREATE TABLE IF NOT EXISTS gate_increment_achievements (
-                    operation_id INTEGER NOT NULL,
-                    achievement_key TEXT NOT NULL,
-                    display_name TEXT NOT NULL,
-                    role_id INTEGER,
-                    position INTEGER NOT NULL,
-                    PRIMARY KEY (operation_id, achievement_key),
-                    UNIQUE (operation_id, position),
-                    FOREIGN KEY (operation_id)
-                        REFERENCES gate_increment_operations (operation_id)
-                        ON DELETE CASCADE
-                );
-
-                CREATE TABLE IF NOT EXISTS achievement_awards (
-                    award_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    guild_id INTEGER NOT NULL,
-                    user_id INTEGER NOT NULL,
-                    achievement_key TEXT NOT NULL,
-                    ordinal INTEGER,
-                    awarded_at TEXT NOT NULL,
-                    revoked_at TEXT,
-                    source_channel_id INTEGER,
-                    source_message_id INTEGER,
-                    gate_operation_id INTEGER,
-                    state TEXT NOT NULL DEFAULT 'active'
-                        CHECK (state IN ('pending', 'active', 'revoked'))
-                );
-
-                CREATE UNIQUE INDEX IF NOT EXISTS achievement_boolean_active
-                ON achievement_awards (guild_id, user_id, achievement_key)
-                WHERE ordinal IS NULL AND state IN ('pending', 'active');
-
-                CREATE UNIQUE INDEX IF NOT EXISTS achievement_ordinal_active
-                ON achievement_awards (
-                    guild_id, user_id, achievement_key, ordinal
-                )
-                WHERE ordinal IS NOT NULL
-                    AND state IN ('pending', 'active');
-
-                DROP INDEX IF EXISTS achievement_ordinal_unique;
-                """
-            )
-            operation_columns = {
-                row["name"]
-                for row in connection.execute(
-                    "PRAGMA table_info(gate_increment_operations)"
-                )
-            }
-            added_publication_count = (
-                "published_completed_count" not in operation_columns
-            )
-            if added_publication_count:
-                connection.execute(
-                    """
-                    ALTER TABLE gate_increment_operations
-                    ADD COLUMN published_completed_count INTEGER NOT NULL DEFAULT 0
-                    """
-                )
-            member_columns = {
-                row["name"]
-                for row in connection.execute(
-                    "PRAGMA table_info(gate_increment_members)"
-                )
-            }
-            added_moderation_log_state = "moderation_logged" not in member_columns
-            if added_moderation_log_state:
-                connection.execute(
-                    """
-                    ALTER TABLE gate_increment_members
-                    ADD COLUMN moderation_logged INTEGER NOT NULL DEFAULT 0
-                    """
-                )
-            if added_publication_count:
-                connection.execute(
-                    """
-                    UPDATE gate_increment_operations
-                    SET published_completed_count = completed_count
-                    WHERE result_message_id IS NOT NULL
-                    """
-                )
-            if added_moderation_log_state:
-                connection.execute(
-                    """
-                    UPDATE gate_increment_members
-                    SET moderation_logged = 1
-                    WHERE state = 'completed'
-                    """
-                )
+            initialize_achievements_schema(connection)
             connection.execute(
                 """
                 UPDATE gate_increment_operations

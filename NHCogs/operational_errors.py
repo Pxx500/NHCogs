@@ -5,7 +5,6 @@ import hashlib
 import io
 import sqlite3
 import traceback
-from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -13,7 +12,38 @@ from typing import Any
 
 import discord
 
+from NHCogs.storage import SQLiteConnectionManager, apply_migrations
+
 MAX_SUMMARY_LENGTH = 1_000
+
+
+def _create_operational_failures(connection: sqlite3.Connection) -> None:
+    connection.execute(
+        """CREATE TABLE IF NOT EXISTS operational_failures (
+            failure_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            guild_id INTEGER NOT NULL,
+            fingerprint TEXT NOT NULL,
+            source TEXT NOT NULL,
+            action TEXT NOT NULL,
+            summary TEXT NOT NULL,
+            exception_type TEXT NOT NULL,
+            first_seen_at TEXT NOT NULL,
+            last_seen_at TEXT NOT NULL,
+            occurrences INTEGER NOT NULL,
+            recovered_at TEXT,
+            channel_id INTEGER,
+            thread_id INTEGER,
+            message_id INTEGER
+        )"""
+    )
+    connection.execute(
+        """CREATE UNIQUE INDEX IF NOT EXISTS operational_failures_open
+           ON operational_failures(guild_id, fingerprint)
+           WHERE recovered_at IS NULL"""
+    )
+
+
+_OPERATIONAL_ERRORS_MIGRATIONS = (_create_operational_failures,)
 
 
 def _channel_is_public(channel, guild) -> bool:
@@ -56,41 +86,19 @@ class OperationalErrorReporter:
         self._bot = bot
         self._config = config
         self._database_path = Path(database_path)
+        self._db = SQLiteConnectionManager(self._database_path)
         self._logger = logger
 
     async def initialize(self) -> None:
         await asyncio.to_thread(self._initialize_sync)
 
-    def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self._database_path)
-        connection.row_factory = sqlite3.Row
-        return connection
-
     def _initialize_sync(self) -> None:
         self._database_path.parent.mkdir(parents=True, exist_ok=True)
-        with closing(self._connect()) as connection, connection:
-            connection.execute(
-                """CREATE TABLE IF NOT EXISTS operational_failures (
-                    failure_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    guild_id INTEGER NOT NULL,
-                    fingerprint TEXT NOT NULL,
-                    source TEXT NOT NULL,
-                    action TEXT NOT NULL,
-                    summary TEXT NOT NULL,
-                    exception_type TEXT NOT NULL,
-                    first_seen_at TEXT NOT NULL,
-                    last_seen_at TEXT NOT NULL,
-                    occurrences INTEGER NOT NULL,
-                    recovered_at TEXT,
-                    channel_id INTEGER,
-                    thread_id INTEGER,
-                    message_id INTEGER
-                )"""
-            )
-            connection.execute(
-                """CREATE UNIQUE INDEX IF NOT EXISTS operational_failures_open
-                   ON operational_failures(guild_id, fingerprint)
-                   WHERE recovered_at IS NULL"""
+        with self._db.connection() as connection:
+            apply_migrations(
+                connection,
+                _OPERATIONAL_ERRORS_MIGRATIONS,
+                label="NHCogs operational errors",
             )
 
     @staticmethod
@@ -137,7 +145,7 @@ class OperationalErrorReporter:
         message_id: int | None,
     ) -> OperationalFailure:
         timestamp = _timestamp(occurred_at)
-        with closing(self._connect()) as connection, connection:
+        with self._db.transaction() as connection:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
                 """SELECT failure_id FROM operational_failures
@@ -324,11 +332,9 @@ class OperationalErrorReporter:
         context_channel_id = failure.thread_id or failure.channel_id
         if context_channel_id is None:
             return None
-        channel = f"<#{context_channel_id}>"
         if failure.message_id is None:
-            return channel
+            return f"<#{context_channel_id}>"
         return (
-            f"{channel} "
             f"https://discord.com/channels/{failure.guild_id}/"
             f"{context_channel_id}/{failure.message_id}"
         )
@@ -367,7 +373,7 @@ class OperationalErrorReporter:
     def _delete_guild_sync(
         self, guild_id: int, source: str | None = None
     ) -> None:
-        with closing(self._connect()) as connection, connection:
+        with self._db.transaction() as connection:
             if source is None:
                 connection.execute(
                     "DELETE FROM operational_failures WHERE guild_id = ?", (guild_id,)
@@ -380,7 +386,7 @@ class OperationalErrorReporter:
                 )
 
     def _active_count_sync(self, guild_id: int) -> int:
-        with closing(self._connect()) as connection:
+        with self._db.connection() as connection:
             row = connection.execute(
                 """SELECT COUNT(*) AS count FROM operational_failures
                    WHERE guild_id = ? AND recovered_at IS NULL""",
@@ -395,7 +401,7 @@ class OperationalErrorReporter:
         fingerprint: str,
         recovered_at: datetime,
     ) -> bool:
-        with closing(self._connect()) as connection, connection:
+        with self._db.transaction() as connection:
             cursor = connection.execute(
                 """UPDATE operational_failures SET recovered_at = ?
                    WHERE guild_id = ? AND fingerprint = ? AND recovered_at IS NULL""",
@@ -411,7 +417,7 @@ class OperationalErrorReporter:
         action: str,
         recovered_at: datetime,
     ) -> int:
-        with closing(self._connect()) as connection, connection:
+        with self._db.transaction() as connection:
             cursor = connection.execute(
                 """UPDATE operational_failures SET recovered_at = ?
                    WHERE guild_id = ? AND source = ? AND action = ?

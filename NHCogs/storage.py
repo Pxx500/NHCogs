@@ -142,18 +142,19 @@ def connect(
     connection_factory: ConnectionFactory = sqlite3.connect,
     enable_wal: bool = True,
     check_same_thread: bool = True,
+    timeout: float = 5,
 ) -> sqlite3.Connection:
     if connection_factory is sqlite3.connect:
         connection = connection_factory(
             str(path),
-            timeout=5,
+            timeout=timeout,
             check_same_thread=check_same_thread,
         )
     else:
-        connection = connection_factory(str(path), timeout=5)
+        connection = connection_factory(str(path), timeout=timeout)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")
-    connection.execute("PRAGMA busy_timeout = 5000")
+    connection.execute(f"PRAGMA busy_timeout = {int(timeout * 1000)}")
     if enable_wal:
         connection.execute("PRAGMA journal_mode = WAL")
     return connection
@@ -203,9 +204,11 @@ class SQLiteConnectionManager:
         *,
         connection_factory: ConnectionFactory = sqlite3.connect,
         persistent: bool = False,
+        timeout: float = 5,
     ) -> None:
         self.path = Path(path)
         self._connection_factory = connection_factory
+        self._timeout = timeout
         self._lock = threading.RLock()
         self._persistent = persistent and connection_factory is sqlite3.connect
         self._connection: sqlite3.Connection | None = None
@@ -261,6 +264,7 @@ class SQLiteConnectionManager:
                 connection_factory=self._connection_factory,
                 enable_wal=True,
                 check_same_thread=False,
+                timeout=self._timeout,
             )
             self._wal_configured = True
         return self._connection
@@ -275,6 +279,7 @@ class SQLiteConnectionManager:
             self.path,
             connection_factory=self._connection_factory,
             enable_wal=need_wal,
+            timeout=self._timeout,
         )
         if need_wal and self._connection_factory is sqlite3.connect:
             self._wal_configured = True
