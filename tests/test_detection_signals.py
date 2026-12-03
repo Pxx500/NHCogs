@@ -567,7 +567,7 @@ class DetectionSignalOutcomeTests(unittest.IsolatedAsyncioTestCase):
                     processing = asyncio.create_task(cog.on_message(message))
                     try:
                         snapshot = await self._wait_for_stat(
-                            cog, guild.id, author.id, "image_hits", processing
+                            cog, guild.id, author.id, "image_reviews", processing
                         )
                         self.assertFalse(release.is_set())
                         self.assertFalse(processing.done())
@@ -839,11 +839,13 @@ class DetectionSignalOutcomeTests(unittest.IsolatedAsyncioTestCase):
         }
 
     def _stats(self, cog):
-        config = cog.config
-        stats = getattr(config, "_stats", None)
-        if stats is None:
-            stats = config._inner._stats
-        return dict(stats)
+        config = getattr(cog.config, "_inner", cog.config)
+        merged: dict[str, int] = {}
+        for stored in config._store._cached_namespace(config.name).values():
+            for key, value in stored.get("stats", {}).items():
+                if value:
+                    merged[key] = merged.get(key, 0) + value
+        return merged
 
     async def _snapshot(self, cog, guild_id, user_id):
         def load():
@@ -895,7 +897,6 @@ class DetectionSignalOutcomeTests(unittest.IsolatedAsyncioTestCase):
 class _FailingStatsConfig:
     def __init__(self, inner):
         self._inner = inner
-        self._stats = inner._stats
 
     def guild(self, guild):
         return _FailingGuildConfig(self._inner.guild(guild))

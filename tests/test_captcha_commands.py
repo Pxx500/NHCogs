@@ -125,7 +125,10 @@ class CaptchaCommandTests(unittest.IsolatedAsyncioTestCase):
                 guild = SimpleNamespace(id=10)
                 ctx = SimpleNamespace(guild=guild, channel=object(), send=mock.AsyncMock())
                 await cog.joinwatch_groups_limits(ctx, 80, 8)
-                self.assertEqual(cog.config._guilds[10], {"joinwatch_groups_max_active": 80, "joinwatch_groups_per_minute": 8})
+                self.assertEqual(
+                    cog._settings_store._cached_scope("Honeypot", 10),
+                    {"joinwatch_groups_max_active": 80, "joinwatch_groups_per_minute": 8},
+                )
                 self.assertIn("No accounts were enrolled", ctx.send.await_args.args[0])
 
     async def test_doctor_denies_public_channel_before_reading_configuration(self):
@@ -143,7 +146,7 @@ class CaptchaCommandTests(unittest.IsolatedAsyncioTestCase):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
                 cog = honeypot.Honeypot(_Bot(), _operational_support())
-                defaults = cog.config.defaults
+                defaults = cog.config._guild_defaults
                 self.assertIs(defaults.get("joinwatch_captcha_enabled"), False)
                 self.assertIs(defaults.get("joinwatch_groups_enabled"), False)
                 self.assertIsNone(defaults.get("captcha_panel_message_id"))
@@ -265,4 +268,4 @@ class CaptchaCommandTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(restored.timeout)
                 self.assertIsNone(message_id)
                 self.assertEqual(restored.children[0].custom_id, "honeypot:captcha:verify")
-                self.assertIsNone(cog.config.defaults['captcha_panel_message_id'])
+                self.assertIsNone(cog.config._guild_defaults["captcha_panel_message_id"])

@@ -80,8 +80,6 @@ def get_path_coordination(path: str | Path) -> types.SimpleNamespace:
                 in_flight=0,
                 wave_generations={},
                 wave_in_flight={},
-                settings_generations={},
-                settings_global_generation=0,
                 snapshot={},
             )
             state.entries[key] = entry
@@ -89,8 +87,6 @@ def get_path_coordination(path: str | Path) -> types.SimpleNamespace:
             for attr, default_factory in (
                 ("wave_generations", dict),
                 ("wave_in_flight", dict),
-                ("settings_generations", dict),
-                ("settings_global_generation", int),
                 ("snapshot", dict),
             ):
                 if not hasattr(entry, attr):

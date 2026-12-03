@@ -44,19 +44,27 @@ class OperationalSupport(commands.Cog):
 
     def __init__(self, bot):
         self.bot = bot
+        self.settings_store = SettingsStore(cog_data_path(raw_name="NHCogs"))
         # Keep the persisted NHMisc identity even when NHMisc cannot load.
-        self.log_config = Config.get_conf(
+        self._legacy_log_config = Config.get_conf(
             None,
             identifier=NHMISC_CONFIG_IDENTIFIER,
             cog_name="NHMisc",
             force_registration=True,
         )
-        self.log_config.register_guild(
+        self._legacy_log_config.register_guild(
             voice_log_channel=None,
             alert_channel=None,
             moderation_log_channel=None,
         )
-        self.settings_store = SettingsStore(cog_data_path(raw_name="NHCogs"))
+        self.log_config = self.settings_store.namespace(
+            "NHMisc",
+            guild_defaults={
+                "voice_log_channel": None,
+                "alert_channel": None,
+                "moderation_log_channel": None,
+            },
+        )
         self._legacy_error_config = Config.get_conf(
             None,
             identifier=ERROR_CONFIG_IDENTIFIER,
@@ -83,6 +91,7 @@ class OperationalSupport(commands.Cog):
     async def cog_load(self) -> None:
         await self.settings_store.initialize()
         await self.config.migrate_from_red_config(self._legacy_error_config)
+        await self.log_config.migrate_from_red_config(self._legacy_log_config)
         await self.operational_errors.initialize()
         await loop_lag.resume(self.bot, self.config)
         if callable(getattr(self.bot, "application_info", None)):

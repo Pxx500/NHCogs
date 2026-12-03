@@ -718,6 +718,11 @@ class NHMisc(commands.Cog):
         self._activity_guild_locks: dict[int, asyncio.Lock] = {}
 
     async def cog_load(self) -> None:
+        legacy_log_config = getattr(self._support, "_legacy_log_config", None)
+        if legacy_log_config is not None and callable(
+            getattr(self.config, "migrate_from_red_config", None)
+        ):
+            await self.config.migrate_from_red_config(legacy_log_config)
         self._activity_store.open(flush_interval=1.5)
         await self._activity_store.initialize()
         await self._sticky_roles.initialize()
