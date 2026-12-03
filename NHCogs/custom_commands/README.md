@@ -187,5 +187,5 @@ Loading `NHCogs` permanently removes the official `customcom` package from Red's
 unloads the official extension when present, and activates this replacement from the
 existing SQLite catalog. `NHCogs` also persists its own package name so a later restart
 retries the intended state. An unknown cog that owns the same names stops
-`CustomCommands` from loading (and stops standalone `custom_commands` loads) while the
-other `NHCogs` subcogs continue loading, and it is never removed automatically.
+`CustomCommands` from loading while the other `NHCogs` subcogs continue loading, and it
+is never removed automatically.

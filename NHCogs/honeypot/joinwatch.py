@@ -670,6 +670,8 @@ async def joinwatch_auto_role_loop(cog) -> None:
     now = datetime.now(timezone.utc)
     for guild in cog.bot.guilds:
         try:
+            if not await joinwatch_state.ensure_guild_imported(cog, guild.id):
+                continue
             owner = getattr(cog, "_joinwatch_verification", None)
             if owner is not None:
                 if not await owner.prepare_timers(guild):
@@ -706,6 +708,8 @@ async def joinwatch_auto_role_loop(cog) -> None:
 
 
 async def on_member_join(cog, member: discord.Member) -> None:
+    if not await joinwatch_state.ensure_guild_imported(cog, member.guild.id):
+        return
     groups = getattr(cog, "_joinwatch_groups", None)
     candidates = ()
     if (
@@ -934,7 +938,11 @@ async def _on_member_update_locked(cog, before: discord.Member, after: discord.M
     if {role.id for role in before.roles} == {role.id for role in after.roles}:
         return
     group = cog.config.guild(after.guild)
-    pending_role = await joinwatch_state.read_row(cog, after.guild, after.id, "pending_role")
+    pending_role = (
+        await joinwatch_state.read_row(cog, after.guild, after.id, "pending_role")
+        if await joinwatch_state.ensure_guild_imported(cog, after.guild.id)
+        else None
+    )
     if pending_role is not None:
         try:
             pending_role_id = int(typing.cast(typing.Any, pending_role["role_id"]))

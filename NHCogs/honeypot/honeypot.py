@@ -361,6 +361,7 @@ class Honeypot(commands.Cog):
         self._joinwatch_groups = JoinwatchGroups(self)
         self._joinwatch_waves = JoinwatchWaves(self)
         self._joinwatch_restore_task: asyncio.Task | None = None
+        self._joinwatch_import_blocked_guilds: set[int] = set()
         self._wave_render_state: dict[tuple[int, str], tuple[float, str]] = {}
         self._joinwatch_last_prune: dict[int, datetime] = {}
 
@@ -531,6 +532,7 @@ class Honeypot(commands.Cog):
         await self._joinwatch_verification.delete_guild_data(guild)
         await self._joinwatch_groups.delete_guild(guild)
         await self._joinwatch_waves.delete_guild(guild)
+        self._joinwatch_import_blocked_guilds.discard(guild.id)
         self._joinwatch_last_prune.pop(guild.id, None)
         self.invalidate_settings_cache(guild.id)
         config = self.config.guild(guild)
@@ -1877,6 +1879,8 @@ class Honeypot(commands.Cog):
     async def joinwatch_wave_loop(self) -> None:
         for guild in self.bot.guilds:
             try:
+                if not await joinwatch_state.ensure_guild_imported(self, guild.id):
+                    continue
                 record = await self._joinwatch_waves.tick(guild)
                 if record is not None:
                     await joinwatch_commands.update_wave_message(self, guild, record)

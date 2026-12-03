@@ -956,6 +956,8 @@ class JoinwatchVerification:
         self._start_fill(queued)
 
     def timers_blocked(self, guild):
+        if joinwatch_state.is_guild_import_blocked(self.cog, guild.id):
+            return True
         restore = getattr(self.cog, "_joinwatch_restore_task", None)
         return guild.id in self._startup_grace_pending or (restore is not None and not restore.done())
 
@@ -988,6 +990,8 @@ class JoinwatchVerification:
 
     async def prepare_timers(self, guild) -> bool:
         """Keep restored timers blocked until CAPTCHA and durable grace are ready."""
+        if not await joinwatch_state.ensure_guild_imported(self.cog, guild.id):
+            return False
         startup = self._startup_grace_pending.get(guild.id)
         if startup is None:
             return True
@@ -1191,6 +1195,7 @@ class JoinwatchVerification:
             self._forget_challenge(guild.id, user_id, entry)
         for kind in ("verified", "pending_role", "pending_assignment"):
             await joinwatch_state.delete_row(self.cog, guild, int(user_id), kind)
+        await joinwatch_state.delete_residual_config_member(self.cog, guild.id, int(user_id))
 
     async def _scrub_moderator_references(self, guild, user_id) -> None:
         deleted = int(user_id)
@@ -1216,6 +1221,7 @@ class JoinwatchVerification:
                     ):
                         continue
                     await joinwatch_state.write_row(self.cog, guild, member_id, kind, current)
+        await joinwatch_state.scrub_residual_config_moderators(self.cog, guild.id, deleted)
 
     async def _delete_sqlite_live_rows(self, user_id) -> None:
         """Erase active and inactive SQLite copies, including guilds using Config."""

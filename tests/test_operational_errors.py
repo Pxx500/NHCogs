@@ -538,7 +538,80 @@ class OperationalErrorReporterTests(unittest.IsolatedAsyncioTestCase):
             await reporter.delete_guild(guild_id)
             self.assertEqual(await reporter.active_count(guild_id), 0)
 
-    async def test_migrate_from_rolls_back_and_preserves_original_error_when_commit_fails(self):
+    async def test_migrate_from_wal_source_is_idempotent_when_drop_fails_and_retries(self):
+        guild_id = 100
+        with TemporaryDirectory() as directory:
+            legacy_path = Path(directory) / "moderation.sqlite"
+            shared_path = Path(directory) / "operational_errors.sqlite"
+            bot = _Bot(guild_id, _Guild(_Channel(200), None))
+            config = _Config(channel_id=None, maintainer_id=None)
+            logger = logging.getLogger("test.operational-errors")
+
+            with closing(sqlite3.connect(legacy_path)) as conn:
+                conn.execute("PRAGMA journal_mode = WAL")
+
+            legacy = operational_errors.OperationalErrorReporter(
+                bot, config, legacy_path, logger=logger
+            )
+            shared = operational_errors.OperationalErrorReporter(
+                bot, config, shared_path, logger=logger
+            )
+            await legacy.initialize()
+            await shared.initialize()
+            open_failure = await legacy.report(
+                guild_id=guild_id,
+                source="NHModeration",
+                action="startup sync",
+                error=RuntimeError("timeout"),
+            )
+            closed_failure = await legacy.report(
+                guild_id=guild_id,
+                source="NHModeration",
+                action="repair",
+                error=RuntimeError("old error"),
+            )
+            await legacy.mark_recovered(guild_id=guild_id, fingerprint=closed_failure.fingerprint)
+
+            with closing(sqlite3.connect(legacy_path)) as writer:
+                writer.isolation_level = None
+                writer.execute("BEGIN IMMEDIATE")
+                try:
+                    original_connect_legacy = shared._connect_legacy
+
+                    def fast_timeout_legacy(path):
+                        connection = original_connect_legacy(path)
+                        connection.execute("PRAGMA busy_timeout = 0")
+                        return connection
+
+                    with mock.patch.object(
+                        shared, "_connect_legacy", side_effect=fast_timeout_legacy
+                    ):
+                        with self.assertRaises(sqlite3.OperationalError):
+                            await shared.migrate_from(legacy_path)
+                finally:
+                    writer.execute("ROLLBACK")
+
+            # Target already committed both rows atomically with the migration marker;
+            # retrying drops the legacy table without duplicating or double-counting rows.
+            self.assertEqual(await shared.migrate_from(legacy_path), 0)
+            self.assertEqual(await shared.active_count(guild_id), 1)
+            with closing(sqlite3.connect(shared_path)) as conn:
+                conn.row_factory = sqlite3.Row
+                rows = conn.execute(
+                    "SELECT * FROM operational_failures ORDER BY failure_id ASC"
+                ).fetchall()
+            self.assertEqual(len(rows), 2)
+            open_row = next(row for row in rows if row["fingerprint"] == open_failure.fingerprint)
+            self.assertEqual(open_row["occurrences"], 1)
+
+            with closing(sqlite3.connect(legacy_path)) as conn:
+                legacy_table = conn.execute(
+                    """SELECT name FROM sqlite_master
+                       WHERE type = 'table' AND name = 'operational_failures'"""
+                ).fetchone()
+            self.assertIsNone(legacy_table)
+
+    async def test_migrate_from_rolls_back_target_when_target_is_locked(self):
         guild_id = 100
         with TemporaryDirectory() as directory:
             legacy_path = Path(directory) / "moderation.sqlite"
@@ -562,10 +635,9 @@ class OperationalErrorReporterTests(unittest.IsolatedAsyncioTestCase):
                 error=RuntimeError("timeout"),
             )
 
-            with closing(sqlite3.connect(legacy_path)) as reader:
-                reader.isolation_level = None
-                reader.execute("BEGIN")
-                reader.execute("SELECT COUNT(*) FROM operational_failures").fetchone()
+            with closing(sqlite3.connect(shared_path)) as blocker:
+                blocker.isolation_level = None
+                blocker.execute("BEGIN EXCLUSIVE")
                 try:
                     original_connect = shared._connect
 
@@ -575,11 +647,10 @@ class OperationalErrorReporterTests(unittest.IsolatedAsyncioTestCase):
                         return connection
 
                     with mock.patch.object(shared, "_connect", side_effect=fast_timeout_connect):
-                        with self.assertRaises(sqlite3.OperationalError) as captured:
+                        with self.assertRaises(sqlite3.OperationalError):
                             await shared.migrate_from(legacy_path)
-                    self.assertNotIn("database legacy is locked", str(captured.exception))
                 finally:
-                    reader.execute("ROLLBACK")
+                    blocker.execute("ROLLBACK")
 
             self.assertEqual(await shared.active_count(guild_id), 0)
             self.assertEqual(await legacy.active_count(guild_id), 1)

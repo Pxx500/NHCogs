@@ -1155,6 +1155,12 @@ class DetectionCaseStore:
         def migrate_schema_9(connection: sqlite3.Connection) -> None:
             connection.execute("DROP TABLE IF EXISTS joinwatch_live_backup")
             connection.execute("DROP TABLE IF EXISTS joinwatch_cutover")
+            connection.execute(
+                """CREATE TABLE IF NOT EXISTS joinwatch_config_imports (
+                       guild_id INTEGER PRIMARY KEY,
+                       imported_at INTEGER NOT NULL
+                   )"""
+            )
 
         with self._connection() as connection:
             apply_migrations(
@@ -1858,17 +1864,36 @@ class DetectionCaseStore:
                 "DELETE FROM joinwatch_live_state WHERE guild_id = ?",
                 (guild_id,),
             )
+            connection.execute(
+                "DELETE FROM joinwatch_config_imports WHERE guild_id = ?",
+                (guild_id,),
+            )
+
+    def has_config_import(self, guild_id: int) -> bool:
+        """Return whether residual JoinWatch Config import already completed for one guild."""
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT 1 FROM joinwatch_config_imports WHERE guild_id = ?",
+                (guild_id,),
+            ).fetchone()
+        return row is not None
 
     def import_from_config(self, guild_id: int, maps: Mapping) -> bool:
-        """Import missing residual Config rows into SQLite without overwriting live rows."""
-        if all(not maps.get(kind) for kind in _LIVE_KINDS):
-            return True
-        prepared = _prepare_live_maps(maps)
-        if prepared is None:
-            return False
+        """Import missing residual Config rows into SQLite once without overwriting live rows."""
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
+                already_imported = connection.execute(
+                    "SELECT 1 FROM joinwatch_config_imports WHERE guild_id = ?",
+                    (guild_id,),
+                ).fetchone()
+                if already_imported is not None:
+                    connection.commit()
+                    return True
+                prepared = _prepare_live_maps(maps)
+                if prepared is None:
+                    connection.rollback()
+                    return False
                 existing = {
                     (row["kind"], int(row["user_id"]))
                     for row in connection.execute(
@@ -1894,6 +1919,11 @@ class DetectionCaseStore:
                 if not _imported_live_rows_match(connection, guild_id, inserted):
                     connection.rollback()
                     return False
+                connection.execute(
+                    """INSERT OR REPLACE INTO joinwatch_config_imports (guild_id, imported_at)
+                       VALUES (?, ?)""",
+                    (guild_id, int(datetime.now(timezone.utc).timestamp())),
+                )
                 connection.commit()
             except Exception:
                 connection.rollback()
