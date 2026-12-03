@@ -552,6 +552,9 @@ class ConfigurationStatusTests(unittest.IsolatedAsyncioTestCase):
         self.cog._role_analytics_store = types.SimpleNamespace(
             get_state=mock.AsyncMock(return_value=state)
         )
+        self.cog._role_analytics = types.SimpleNamespace(
+            format_sync_progress=lambda _guild_id: "chunking members (stage 2.0s, total 2.0s)"
+        )
 
         await nhmisc.NHMisc.nhmisc_roleanalytics.callback(self.cog, self.ctx)
 
@@ -562,6 +565,7 @@ class ConfigurationStatusTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Status: Ready", current)
         self.assertIn("Members in snapshot: 80,123", current)
         self.assertIn("Last error: `member_cache_incomplete`", current)
+        self.assertIn("Active sync: chunking members (stage 2.0s, total 2.0s)", current)
         self.assertIn("Member cache: 2/3 (chunked: No)", current)
         self.ctx.send_help.assert_not_awaited()
 

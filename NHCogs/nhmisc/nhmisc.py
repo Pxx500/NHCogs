@@ -125,6 +125,7 @@ DEFAULT_VCJUMPING_VISIT_COUNT = 3
 DEFAULT_VCJUMPING_WINDOW_SECONDS = 30
 ACHIEVEMENT_INTERACTION_DB_TIMEOUT_SECONDS = 15
 MEMBER_EXPORT_TIMEOUT_SECONDS = 120
+ROLESYNC_PROGRESS_UPDATE_SECONDS = 5.0
 DEFAULT_ACTIVITY_DETAIL_RETENTION_DAYS = 31
 DEFAULT_ACTIVITY_HISTORY_RETENTION_DAYS = -1
 RETENTION_CONFIRMATION = "I understand"
@@ -3931,21 +3932,57 @@ class NHMisc(commands.Cog):
             return
         await member.edit(roles=desired_roles, reason=reason)
 
+    def _format_active_rolesync(self, guild_id: int) -> str | None:
+        service = getattr(self, "_role_analytics", None)
+        formatter = getattr(service, "format_sync_progress", None)
+        if not callable(formatter):
+            return None
+        progress = formatter(guild_id)
+        return progress if isinstance(progress, str) and progress else None
+
+    async def _watch_rolesync_progress(
+        self, guild_id: int, status_message: object
+    ) -> None:
+        edit = getattr(status_message, "edit", None)
+        if not callable(edit):
+            return
+        last_rendered: str | None = None
+        while True:
+            await asyncio.sleep(ROLESYNC_PROGRESS_UPDATE_SECONDS)
+            progress = self._format_active_rolesync(guild_id)
+            if not progress:
+                continue
+            rendered = f"Role synchronization in progress: {progress}"
+            if rendered == last_rendered:
+                continue
+            try:
+                await edit(content=rendered)
+            except discord.HTTPException:
+                return
+            last_rendered = rendered
+
     @commands.group(name="rolesync", invoke_without_command=True)
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
     async def rolesync(self, ctx: commands.Context) -> None:
         """Initialize or reconcile the role analytics database"""
         if self._role_analytics.is_syncing(ctx.guild.id):
+            progress = self._format_active_rolesync(ctx.guild.id)
+            detail = f": {progress}" if progress else ""
             raise commands.UserFeedbackCheckFailure(
-                "Role synchronization is already running"
+                f"Role synchronization is already running{detail}"
             )
-        await ctx.send("Role synchronization started")
+        status_message = await ctx.send("Role synchronization started")
+        progress_task = asyncio.create_task(
+            self._watch_rolesync_progress(ctx.guild.id, status_message)
+        )
         try:
             result = await self._role_analytics.sync_guild(ctx.guild, manual=True)
         except SyncAlreadyRunningError as error:
+            progress = self._format_active_rolesync(ctx.guild.id)
+            detail = f": {progress}" if progress else ""
             raise commands.UserFeedbackCheckFailure(
-                "Role synchronization is already running"
+                f"Role synchronization is already running{detail}"
             ) from error
         except MemberIntentRequiredError as error:
             log.warning("Role synchronization unavailable for guild %s: %s", ctx.guild.id, error)
@@ -3976,6 +4013,9 @@ class NHMisc(commands.Cog):
             raise commands.UserFeedbackCheckFailure(
                 "Role synchronization failed"
             ) from error
+        finally:
+            progress_task.cancel()
+            await asyncio.gather(progress_task, return_exceptions=True)
 
         if await self._achievement_store.is_bootstrapped(ctx.guild.id):
             await self._reconcile_achievement_roles_for_guild(ctx.guild)
@@ -4344,6 +4384,12 @@ class NHMisc(commands.Cog):
         parsed, predicate_sql, parameters = self._prepare_role_expression(
             ctx.guild, expression
         )
+        if self._role_analytics.is_syncing(ctx.guild.id):
+            progress = self._format_active_rolesync(ctx.guild.id)
+            detail = f": {progress}" if progress else ""
+            raise commands.UserFeedbackCheckFailure(
+                f"Cannot export role users while role synchronization is running{detail}"
+            )
         if not self._role_analytics.has_verified_member_cache(ctx.guild):
             issue = describe_incomplete_member_cache(ctx.guild)
             log.warning("Role export refused for guild %s: %s", ctx.guild.id, issue)
@@ -4711,6 +4757,9 @@ class NHMisc(commands.Cog):
         last_error = getattr(state, "last_error_code", None)
         if last_error:
             current.append(f"Last error: `{last_error}`")
+        active_sync = self._format_active_rolesync(ctx.guild.id)
+        if active_sync:
+            current.append(f"Active sync: {active_sync}")
         guild_members = getattr(ctx.guild, "members", None)
         if guild_members is not None:
             reported = getattr(ctx.guild, "member_count", None)
@@ -7901,6 +7950,8 @@ class NHMisc(commands.Cog):
             raise commands.UserFeedbackCheckFailure(feedback)
 
     async def _repair_role_analytics_cache(self, guild: discord.Guild) -> None:
+        if self._role_analytics.is_syncing(guild.id):
+            return
         self._role_analytics.invalidate_verified_member_cache(guild.id)
         await self._role_analytics_store.set_status(
             guild.id,

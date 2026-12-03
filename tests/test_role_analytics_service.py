@@ -453,7 +453,41 @@ class RoleAnalyticsServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             await self.store.count_matching(guild.id, stale_sql, stale_params), 0
         )
-        logger.info.assert_called_once()
+        info_messages = [
+            call.args[0] % call.args[1:] for call in logger.info.call_args_list
+        ]
+        self.assertTrue(
+            any("returned 10 members while Discord reported 11" in msg for msg in info_messages)
+        )
+        self.assertTrue(
+            any("Role analytics sync complete for guild 123" in msg for msg in info_messages)
+        )
+
+    async def test_sync_tracks_live_stage_progress_and_clears_after_completion(self):
+        guild = FakeGuild([FakeMember(1, (123, 10)), FakeMember(2, (123, 20))])
+        gated = GatedStore(self.store)
+        clock = FakeClock()
+        service = role_analytics_service.RoleAnalyticsService(
+            FakeBot(), gated, monotonic=clock.monotonic
+        )
+
+        task = __import__("asyncio").create_task(service.sync_guild(guild, manual=True))
+        await gated.write_started.wait()
+        clock.value += 4.2
+
+        progress = service.sync_progress(guild.id)
+        self.assertIsNotNone(progress)
+        self.assertEqual(progress.stage, "writing_database")
+        formatted = service.format_sync_progress(guild.id)
+        self.assertIn("writing database", formatted)
+        self.assertIn("2 members", formatted)
+        self.assertIn("2 memberships", formatted)
+        self.assertIn("4.2s", formatted)
+
+        gated.allow_write.set()
+        await task
+        self.assertIsNone(service.sync_progress(guild.id))
+        self.assertIsNone(service.format_sync_progress(guild.id))
 
     async def test_verified_cache_is_invalidated_by_outage_reconnect_and_wiped_members(self):
         members = [FakeMember(idx, (123, 10)) for idx in range(1, 11)]

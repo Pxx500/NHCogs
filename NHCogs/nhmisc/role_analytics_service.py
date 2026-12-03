@@ -56,6 +56,17 @@ class SyncResult:
     elapsed_seconds: float
 
 
+@dataclass(frozen=True, slots=True)
+class SyncProgress:
+    stage: str
+    started_at: float
+    stage_started_at: float
+    manual: bool
+    generation: int | None = None
+    member_count: int | None = None
+    detail: str | None = None
+
+
 class RoleAnalyticsService:
     def __init__(
         self,
@@ -77,11 +88,55 @@ class RoleAnalyticsService:
         self._verified_chunked_guilds: dict[int, tuple[int, int, int]] = {}
         self._cache_epochs: dict[int, int] = defaultdict(int)
         self._global_cache_epoch = 0
+        self._sync_progress: dict[int, SyncProgress] = {}
         self._tasks: set[asyncio.Task] = set()
         self._guild_tasks: dict[int, set[asyncio.Task]] = defaultdict(set)
 
     def is_syncing(self, guild_id: int) -> bool:
         return self._sync_locks[int(guild_id)].locked()
+
+    def sync_progress(self, guild_id: int) -> SyncProgress | None:
+        return self._sync_progress.get(int(guild_id))
+
+    def format_sync_progress(self, guild_id: int) -> str | None:
+        progress = self._sync_progress.get(int(guild_id))
+        if progress is None:
+            return None
+        now = self._monotonic()
+        stage_elapsed = max(0.0, now - progress.stage_started_at)
+        total_elapsed = max(0.0, now - progress.started_at)
+        stage_label = progress.stage.replace("_", " ")
+        parts: list[str] = []
+        if progress.member_count is not None:
+            parts.append(f"{progress.member_count:,} members")
+        if progress.detail:
+            parts.append(progress.detail)
+        parts.append(f"stage {stage_elapsed:.1f}s")
+        parts.append(f"total {total_elapsed:.1f}s")
+        return f"{stage_label} ({', '.join(parts)})"
+
+    def _set_sync_stage(
+        self,
+        guild_id: int,
+        stage: str,
+        *,
+        started_at: float,
+        manual: bool,
+        generation: int | None = None,
+        member_count: int | None = None,
+        detail: str | None = None,
+    ) -> float:
+        now = self._monotonic()
+        self._sync_progress[guild_id] = SyncProgress(
+            stage=stage,
+            started_at=started_at,
+            stage_started_at=now,
+            manual=manual,
+            generation=generation,
+            member_count=member_count,
+            detail=detail,
+        )
+        return now
 
     def _cache_token(self, guild: Any) -> tuple[int, int, int]:
         guild_id = int(guild.id)
@@ -125,45 +180,158 @@ class RoleAnalyticsService:
 
         async with lock:
             started = self._monotonic()
-            needs_member_request = await self._check_sync_preconditions(
-                guild, manual=manual, force_fresh=force_fresh, started=started
+            self._set_sync_stage(
+                guild_id, "checking_preconditions", started_at=started, manual=manual
             )
-            generation: int | None = None
-            activated = False
+            state_holder: dict[str, Any] = {"generation": None, "activated": False}
             try:
-                generation = await self._store.next_generation(guild_id)
-                async with self._event_locks[guild_id]:
-                    self._sync_generations[guild_id] = generation
-                    self._event_queues[guild_id].clear()
-
-                cache_token = self._cache_token(guild)
-                raw_members, source = await self._collect_sync_members(
-                    guild, needs_member_request=needs_member_request
+                needs_member_request = await self._check_sync_preconditions(
+                    guild, manual=manual, force_fresh=force_fresh, started=started
                 )
-                members = await self._snapshot_guild_members(
-                    raw_members, int(guild.default_role.id)
-                )
-                await self._store.write_generation(guild_id, generation, members)
-                self._require_sync_active(guild, expected_token=cache_token)
-                await self._replay_and_activate(guild_id, generation, len(members))
-                activated = True
-                await self._store.delete_inactive_generations(guild_id)
-                self._verified_chunked_guilds[guild_id] = cache_token
-                self._cancel_guild_retries(guild_id, exclude=asyncio.current_task())
-                return SyncResult(
-                    generation=generation,
-                    member_count=len(members),
-                    membership_count=sum(len(member.role_ids) for member in members),
-                    source=source,
-                    elapsed_seconds=self._monotonic() - started,
-                )
-            except Exception as error:
-                await self._record_sync_failure(guild_id, generation, error)
-                raise
+                try:
+                    return await self._execute_sync_stages(
+                        guild,
+                        started=started,
+                        manual=manual,
+                        needs_member_request=needs_member_request,
+                        state_holder=state_holder,
+                    )
+                except Exception as error:
+                    await self._record_sync_failure(
+                        guild_id, state_holder["generation"], error, started=started
+                    )
+                    raise
             finally:
-                if not activated:
+                self._sync_progress.pop(guild_id, None)
+                if not state_holder["activated"]:
                     self._sync_generations.pop(guild_id, None)
                     self._event_queues.pop(guild_id, None)
+
+    async def _execute_sync_stages(
+        self,
+        guild: Any,
+        *,
+        started: float,
+        manual: bool,
+        needs_member_request: bool,
+        state_holder: dict[str, Any],
+    ) -> SyncResult:
+        guild_id = int(guild.id)
+        self._log.info(
+            "Role analytics sync started for guild %s (manual=%s, needs_chunk=%s, cached=%d, reported=%s, chunked=%s)",
+            guild_id,
+            manual,
+            needs_member_request,
+            len(getattr(guild, "members", ())),
+            getattr(guild, "member_count", None),
+            bool(guild.chunked),
+        )
+        self._set_sync_stage(
+            guild_id, "allocating_generation", started_at=started, manual=manual
+        )
+        generation = await self._store.next_generation(guild_id)
+        state_holder["generation"] = generation
+        async with self._event_locks[guild_id]:
+            self._sync_generations[guild_id] = generation
+            self._event_queues[guild_id].clear()
+
+        cache_token = self._cache_token(guild)
+        raw_members, source = await self._collect_sync_members(
+            guild,
+            needs_member_request=needs_member_request,
+            started=started,
+            manual=manual,
+            generation=generation,
+        )
+        snapshot_started = self._set_sync_stage(
+            guild_id,
+            "snapshotting_members",
+            started_at=started,
+            manual=manual,
+            generation=generation,
+            member_count=len(raw_members),
+        )
+        members = await self._snapshot_guild_members(
+            raw_members, int(guild.default_role.id)
+        )
+        membership_count = sum(len(member.role_ids) for member in members)
+        self._log.info(
+            "Role analytics snapshot built for guild %s generation %d in %.2fs (%d members, %d memberships)",
+            guild_id,
+            generation,
+            self._monotonic() - snapshot_started,
+            len(members),
+            membership_count,
+        )
+        write_started = self._set_sync_stage(
+            guild_id,
+            "writing_database",
+            started_at=started,
+            manual=manual,
+            generation=generation,
+            member_count=len(members),
+            detail=f"{membership_count:,} memberships",
+        )
+        await self._store.write_generation(guild_id, generation, members)
+        self._log.info(
+            "Role analytics database write completed for guild %s generation %d in %.2fs",
+            guild_id,
+            generation,
+            self._monotonic() - write_started,
+        )
+        self._require_sync_active(guild, expected_token=cache_token)
+        replay_started = self._set_sync_stage(
+            guild_id,
+            "replaying_events",
+            started_at=started,
+            manual=manual,
+            generation=generation,
+            member_count=len(members),
+        )
+        replayed = await self._replay_and_activate(
+            guild_id,
+            generation,
+            len(members),
+            started=started,
+            manual=manual,
+        )
+        state_holder["activated"] = True
+        self._log.info(
+            "Role analytics generation %d activated for guild %s in %.2fs (replayed %d events)",
+            generation,
+            guild_id,
+            self._monotonic() - replay_started,
+            replayed,
+        )
+        prune_started = self._set_sync_stage(
+            guild_id,
+            "pruning_old_generations",
+            started_at=started,
+            manual=manual,
+            generation=generation,
+            member_count=len(members),
+        )
+        await self._store.delete_inactive_generations(guild_id)
+        self._verified_chunked_guilds[guild_id] = cache_token
+        self._cancel_guild_retries(guild_id, exclude=asyncio.current_task())
+        elapsed = self._monotonic() - started
+        self._log.info(
+            "Role analytics sync complete for guild %s generation %d: %d members, %d memberships from %s in %.2fs (prune %.2fs)",
+            guild_id,
+            generation,
+            len(members),
+            membership_count,
+            source,
+            elapsed,
+            self._monotonic() - prune_started,
+        )
+        return SyncResult(
+            generation=generation,
+            member_count=len(members),
+            membership_count=membership_count,
+            source=source,
+            elapsed_seconds=elapsed,
+        )
 
     async def _check_sync_preconditions(
         self,
@@ -221,14 +389,27 @@ class RoleAnalyticsService:
         return needs_member_request
 
     async def _collect_sync_members(
-        self, guild: Any, *, needs_member_request: bool
+        self,
+        guild: Any,
+        *,
+        needs_member_request: bool,
+        started: float,
+        manual: bool,
+        generation: int,
     ) -> tuple[tuple[Any, ...], str]:
         guild_id = int(guild.id)
         source = "existing-cache"
         chunked_members: Any = None
         if needs_member_request:
             source = "gateway-chunk"
-            self._last_full_request[guild_id] = self._monotonic()
+            chunk_started = self._set_sync_stage(
+                guild_id,
+                "chunking_members",
+                started_at=started,
+                manual=manual,
+                generation=generation,
+            )
+            self._last_full_request[guild_id] = chunk_started
             try:
                 chunked_members = await asyncio.wait_for(
                     guild.chunk(cache=True),
@@ -238,6 +419,20 @@ class RoleAnalyticsService:
                 raise MemberCacheUnavailableError(
                     "Fetching the member list timed out"
                 ) from error
+            returned_count = (
+                len(chunked_members)
+                if isinstance(chunked_members, (list, tuple))
+                else None
+            )
+            self._log.info(
+                "Role analytics chunk finished for guild %s in %.2fs (returned=%s, count=%s, cached=%d, reported=%s)",
+                guild_id,
+                self._monotonic() - chunk_started,
+                type(chunked_members).__name__,
+                returned_count,
+                len(getattr(guild, "members", ())),
+                getattr(guild, "member_count", None),
+            )
 
         raw_members = self._resolve_complete_members(guild, chunked_members)
         reported_count = getattr(guild, "member_count", None)
@@ -255,13 +450,35 @@ class RoleAnalyticsService:
         return raw_members, source
 
     async def _record_sync_failure(
-        self, guild_id: int, generation: int | None, error: Exception
+        self,
+        guild_id: int,
+        generation: int | None,
+        error: Exception,
+        *,
+        started: float,
     ) -> None:
+        progress = self._sync_progress.get(guild_id)
+        stage = progress.stage if progress is not None else "unknown"
+        elapsed = self._monotonic() - started
+        if not isinstance(
+            error, (AnalyticsDisabledError, FullMemberRequestCooldownError)
+        ):
+            self._log.warning(
+                "Role analytics sync stopped for guild %s during %s after %.2fs: %s",
+                guild_id,
+                stage,
+                elapsed,
+                error,
+            )
         async with self._event_locks[guild_id]:
             self._sync_generations.pop(guild_id, None)
             self._event_queues[guild_id].clear()
         if generation is not None:
             await self._store.discard_generation(guild_id, generation)
+        if isinstance(
+            error, (AnalyticsDisabledError, FullMemberRequestCooldownError)
+        ):
+            return
         self.invalidate_verified_member_cache(guild_id)
         if isinstance(error, MemberIntentRequiredError):
             status, error_code = SyncStatus.RETRYING, "members_unavailable"
@@ -546,7 +763,11 @@ class RoleAnalyticsService:
         guild_id: int,
         generation: int,
         source_member_count: int,
-    ) -> None:
+        *,
+        started: float,
+        manual: bool,
+    ) -> int:
+        replayed = 0
         while True:
             async with self._event_locks[guild_id]:
                 events = tuple(self._event_queues[guild_id])
@@ -556,13 +777,21 @@ class RoleAnalyticsService:
                         require(self._bot, "members")
                     except GatewayCapabilityUnavailable as error:
                         raise MemberIntentRequiredError("The members intent is unavailable") from error
+                    self._set_sync_stage(
+                        guild_id,
+                        "activating_generation",
+                        started_at=started,
+                        manual=manual,
+                        generation=generation,
+                        member_count=source_member_count,
+                    )
                     await self._store.activate_generation(
                         guild_id,
                         generation,
                         source_member_count,
                     )
                     self._sync_generations.pop(guild_id, None)
-                    return
+                    return replayed
             for event_type, payload in events:
                 await self._apply_event(
                     guild_id,
@@ -570,6 +799,7 @@ class RoleAnalyticsService:
                     event_type,
                     payload,
                 )
+                replayed += 1
 
     async def _apply_event(
         self,
