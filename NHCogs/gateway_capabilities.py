@@ -48,3 +48,31 @@ def update_grants(bot: Any, flags: Any) -> None:
         if known:
             grants[capability] = any(known)
     bot._nhcogs_gateway_grants = grants
+
+
+def complete_guild_members(
+    guild: Any,
+    chunked_members: Any = None,
+) -> tuple[Any, ...] | None:
+    """Return a complete member tuple from a completed chunk or full cache, or None."""
+    has_member_count = hasattr(guild, "member_count")
+    reported_count = getattr(guild, "member_count", None)
+    if getattr(guild, "unavailable", False) or (
+        has_member_count and reported_count is None
+    ):
+        return None
+    if isinstance(chunked_members, (list, tuple)):
+        deduped = tuple({int(member.id): member for member in chunked_members}.values())
+        if (
+            reported_count is not None
+            and reported_count > 0
+            and len(deduped) * 10 < reported_count * 9
+        ):
+            return None
+        return deduped
+    members = tuple(getattr(guild, "members", ()))
+    if not bool(getattr(guild, "chunked", False)) or (
+        has_member_count and len(members) != reported_count
+    ):
+        return None
+    return members

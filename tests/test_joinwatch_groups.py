@@ -156,6 +156,21 @@ class JoinwatchHistoryTests(unittest.IsolatedAsyncioTestCase):
             cog._joinwatch_groups.rebuild_history.assert_awaited_once_with(guild, (member,))
             self.assertIn("1 added", ctx.send.await_args.args[0])
 
+            drifted_members = [SimpleNamespace(id=idx) for idx in range(1, 11)]
+            drifted_guild = SimpleNamespace(
+                unavailable=False,
+                chunked=False,
+                members=[],
+                member_count=11,
+                chunk=AsyncMock(return_value=drifted_members),
+            )
+            drifted_ctx = SimpleNamespace(guild=drifted_guild, channel=object(), bot=bot, send=AsyncMock())
+            cog._joinwatch_groups.rebuild_history.reset_mock()
+            await command.history_rebuild(cog, drifted_ctx)
+            cog._joinwatch_groups.rebuild_history.assert_awaited_once_with(
+                drifted_guild, tuple(drifted_members)
+            )
+
     async def test_retention_keeps_imported_support_and_live_window_and_privacy_deletes_explicitly(self):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)):

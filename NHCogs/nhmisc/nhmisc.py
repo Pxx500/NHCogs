@@ -18,7 +18,11 @@ import discord
 from redbot.core import commands
 from redbot.core.data_manager import cog_data_path
 
-from NHCogs.gateway_capabilities import GatewayCapabilityUnavailable, require
+from NHCogs.gateway_capabilities import (
+    GatewayCapabilityUnavailable,
+    complete_guild_members,
+    require,
+)
 
 from ..command_overview import send_group_overview
 from ..operational_errors import OperationalFailure
@@ -84,6 +88,7 @@ from .gate_roles import (
 )
 from .role_analytics_service import (
     FullMemberRequestCooldownError,
+    MemberCacheUnavailableError,
     MemberIntentRequiredError,
     RoleAnalyticsService,
     SyncAlreadyRunningError,
@@ -3901,7 +3906,11 @@ class NHMisc(commands.Cog):
             raise commands.UserFeedbackCheckFailure(
                 "Role synchronization is already running"
             ) from error
-        except (MemberIntentRequiredError, FullMemberRequestCooldownError) as error:
+        except (
+            MemberIntentRequiredError,
+            MemberCacheUnavailableError,
+            FullMemberRequestCooldownError,
+        ) as error:
             log.warning("Role synchronization unavailable for guild %s: %s", ctx.guild.id, error)
             raise commands.UserFeedbackCheckFailure(
                 "Role synchronization is unavailable right now"
@@ -4247,15 +4256,19 @@ class NHMisc(commands.Cog):
             ) from error
 
         guild = ctx.guild
+        chunked_members = None
         if not guild.unavailable and not guild.chunked:
             try:
-                await asyncio.wait_for(guild.chunk(cache=True), timeout=MEMBER_EXPORT_TIMEOUT_SECONDS)
+                chunked_members = await asyncio.wait_for(
+                    guild.chunk(cache=True),
+                    timeout=MEMBER_EXPORT_TIMEOUT_SECONDS,
+                )
             except asyncio.TimeoutError as error:
                 raise commands.UserFeedbackCheckFailure(
                     "Fetching the member list timed out. Try again later"
                 ) from error
-        members = tuple(guild.members)
-        if guild.unavailable or not guild.chunked or len(members) != guild.member_count:
+        members = complete_guild_members(guild, chunked_members)
+        if members is None:
             raise commands.UserFeedbackCheckFailure("Discord's member list is incomplete. Try again later")
 
         rows = (
@@ -4292,7 +4305,7 @@ class NHMisc(commands.Cog):
         parsed, predicate_sql, parameters = self._prepare_role_expression(
             ctx.guild, expression
         )
-        if not bool(ctx.guild.chunked):
+        if not self._role_analytics.has_verified_member_cache(ctx.guild):
             await self._repair_role_analytics_cache(ctx.guild)
             raise commands.UserFeedbackCheckFailure(
                 "Role analytics are unavailable right now"
@@ -7170,10 +7183,6 @@ class NHMisc(commands.Cog):
     async def on_role_analytics_role_delete(self, role: discord.Role) -> None:
         await self._role_analytics.role_deleted(role.guild.id, role.id)
 
-    @commands.Cog.listener("on_resumed")
-    async def on_role_analytics_resumed(self) -> None:
-        await self._role_analytics.schedule_resumed_check(tuple(self.bot.guilds))
-
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message) -> None:
         """Passively collect message activity counters."""
@@ -7791,6 +7800,7 @@ class NHMisc(commands.Cog):
             raise commands.UserFeedbackCheckFailure(feedback)
 
     async def _repair_role_analytics_cache(self, guild: discord.Guild) -> None:
+        self._role_analytics.invalidate_verified_member_cache(guild.id)
         await self._role_analytics_store.set_status(
             guild.id,
             SyncStatus.NEEDS_RECONCILIATION,

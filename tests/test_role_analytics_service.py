@@ -436,6 +436,118 @@ class RoleAnalyticsServiceTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(role_analytics_store.AnalyticsUnavailableError):
             await self.store.count_matching(123, "1", ())
 
+    async def test_sync_accepts_completed_chunk_when_member_count_drifts(self):
+        fresh_members = [FakeMember(idx, (123, 10)) for idx in range(1, 11)]
+        stale_member = FakeMember(999, (123, 20))
+
+        class DriftedGuild(FakeGuild):
+            def __init__(self):
+                super().__init__([*fresh_members, stale_member], chunked=False)
+                self.member_count = 11
+
+            async def chunk(self, *, cache):
+                self.chunk_calls += 1
+                return list(fresh_members)
+
+        guild = DriftedGuild()
+        logger = mock.Mock()
+        service = role_analytics_service.RoleAnalyticsService(
+            FakeBot(), self.store, logger=logger
+        )
+
+        self.assertFalse(service.has_verified_member_cache(guild))
+        result = await service.sync_guild(guild, manual=True)
+
+        self.assertEqual(guild.chunk_calls, 1)
+        self.assertEqual(result.member_count, 10)
+        self.assertEqual(result.source, "gateway-chunk")
+        self.assertTrue(service.has_verified_member_cache(guild))
+        self.assertEqual(
+            (await self.store.get_state(guild.id)).status,
+            role_analytics_store.SyncStatus.READY,
+        )
+        logger.info.assert_called_once()
+
+    async def test_incomplete_cache_retries_back_off_and_do_not_claim_missing_intent(self):
+        initial_guild = FakeGuild([FakeMember(1, (123, 10))])
+        initial_service = role_analytics_service.RoleAnalyticsService(
+            FakeBot(), self.store
+        )
+        await initial_service.sync_guild(initial_guild, manual=True)
+
+        class BrokenChunkGuild(FakeGuild):
+            def __init__(self):
+                super().__init__([FakeMember(1, (123, 10))], chunked=False)
+                self.member_count = 10
+
+            async def chunk(self, *, cache):
+                self.chunk_calls += 1
+                return [FakeMember(1, (123, 10))]
+
+        guild = BrokenChunkGuild()
+        clock = FakeClock()
+        delays = []
+        logger = mock.Mock()
+        service = role_analytics_service.RoleAnalyticsService(
+            FakeBot(), self.store, logger=logger, monotonic=clock.monotonic
+        )
+        self.assertFalse(
+            issubclass(
+                role_analytics_service.MemberCacheUnavailableError,
+                role_analytics_service.MemberIntentRequiredError,
+            )
+        )
+
+        async def sleep(delay):
+            delays.append(delay)
+            await clock.sleep(delay)
+            if len(delays) == 3:
+                guild.members = [FakeMember(idx, (123, 10)) for idx in range(1, 11)]
+                guild.chunked = True
+
+        with mock.patch.object(role_analytics_service.asyncio, "sleep", new=sleep):
+            await service.reconcile_enabled_guilds([guild])
+            await __import__("asyncio").gather(*tuple(service._tasks))
+
+        self.assertEqual(delays, [30.0, 30.0, 60.0])
+        logger.error.assert_not_called()
+        self.assertGreaterEqual(logger.warning.call_count, 2)
+        self.assertEqual(
+            (await self.store.get_state(guild.id)).status,
+            role_analytics_store.SyncStatus.READY,
+        )
+
+    async def test_scheduled_retry_defers_quietly_while_sync_runs_and_stops_on_success(self):
+        guild = FakeGuild([FakeMember(1, (123, 10))])
+        initial_service = role_analytics_service.RoleAnalyticsService(
+            FakeBot(), self.store
+        )
+        await initial_service.sync_guild(guild, manual=True)
+        gated_store = GatedStore(self.store)
+        logger = mock.Mock()
+        service = role_analytics_service.RoleAnalyticsService(
+            FakeBot(), gated_store, logger=logger
+        )
+        active_sync = __import__("asyncio").create_task(
+            service.sync_guild(guild, manual=True)
+        )
+        await gated_store.write_started.wait()
+
+        retry_task = service.schedule_guild_retry(guild, 0)
+        await __import__("asyncio").sleep(0)
+        await __import__("asyncio").sleep(0)
+
+        gated_store.allow_write.set()
+        await active_sync
+        await __import__("asyncio").gather(retry_task, return_exceptions=True)
+
+        self.assertTrue(retry_task.cancelled())
+        logger.exception.assert_not_called()
+        self.assertEqual(
+            (await self.store.get_state(guild.id)).status,
+            role_analytics_store.SyncStatus.READY,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

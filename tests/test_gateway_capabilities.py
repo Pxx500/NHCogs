@@ -58,6 +58,37 @@ class GatewayCapabilitiesTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.module.available(self.bot, "unknown")
 
+    def test_complete_guild_members_accepts_fresh_chunk_despite_count_drift(self):
+        chunked = [SimpleNamespace(id=idx) for idx in range(1, 11)]
+        guild = SimpleNamespace(
+            unavailable=False,
+            chunked=False,
+            member_count=11,
+            members=[*chunked, SimpleNamespace(id=999)],
+        )
+        resolved = self.module.complete_guild_members(guild, [*chunked, chunked[-1]])
+        self.assertEqual([member.id for member in resolved], list(range(1, 11)))
+
+    def test_complete_guild_members_rejects_truncated_chunk_or_incomplete_cache(self):
+        guild = SimpleNamespace(
+            unavailable=False,
+            chunked=False,
+            member_count=10,
+            members=[SimpleNamespace(id=1)],
+        )
+        self.assertIsNone(self.module.complete_guild_members(guild, [SimpleNamespace(id=1)]))
+        self.assertIsNone(self.module.complete_guild_members(guild, []))
+        self.assertIsNone(self.module.complete_guild_members(guild, None))
+        guild.unavailable = True
+        self.assertIsNone(
+            self.module.complete_guild_members(guild, [SimpleNamespace(id=idx) for idx in range(10)])
+        )
+        guild.unavailable = False
+        guild.member_count = None
+        self.assertIsNone(
+            self.module.complete_guild_members(guild, [SimpleNamespace(id=idx) for idx in range(10)])
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
