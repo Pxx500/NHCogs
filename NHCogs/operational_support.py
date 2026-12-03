@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sys
 
 import discord
 from redbot.core import Config, commands
 from redbot.core.data_manager import cog_data_path
 
-from . import loop_lag
+from . import backup, loop_lag
 from .command_feedback import respond_to_command_error
 from .command_overview import channel_is_private, send_group_overview
 from .gateway_capabilities import (
@@ -24,6 +25,7 @@ NHMISC_CONFIG_IDENTIFIER = 8597423150612235807
 ERROR_CONFIG_IDENTIFIER = 8597423150612235808
 USER_MENTION_OR_ID = "Provide a user mention or user ID"
 GATEWAY_GRANT_REFRESH_SECONDS = 30
+BACKUP_LIST_LIMIT = 20
 
 
 def stored_user_id(value: str) -> int:
@@ -66,6 +68,7 @@ class OperationalSupport(commands.Cog):
         self._report_tasks: set[asyncio.Task] = set()
         self._gateway_task: asyncio.Task | None = None
         self._gateway_states: dict[str, bool] = {}
+        self._backup_lock = asyncio.Lock()
         self.operational_errors = OperationalErrorReporter(
             bot,
             self.config,
@@ -235,6 +238,226 @@ class OperationalSupport(commands.Cog):
             await ctx.send(loop_lag.summary_text())
             return
         raise commands.UserFeedbackCheckFailure("Use on or off")
+
+    def _backups_dir(self):
+        return cog_data_path(raw_name="NHCogs") / "backups"
+
+    def _resolve_backup_config(self, cog_name: str, identifier: int):
+        if cog_name == "OperationalSupport":
+            return self.config
+        if cog_name == "NHMisc":
+            return self.log_config
+        return Config.get_conf(
+            None,
+            identifier=identifier,
+            cog_name=cog_name,
+            force_registration=True,
+        )
+
+    async def _require_backup_caller(self, ctx: commands.Context) -> None:
+        is_owner_fn = getattr(self.bot, "is_owner", None)
+        is_owner = bool(await is_owner_fn(ctx.author)) if callable(is_owner_fn) else False
+        if is_owner:
+            return
+        maintainer_id = await self.config.guild(ctx.guild).error_maintainer_id()
+        if maintainer_id is not None and ctx.author.id == maintainer_id:
+            return
+        raise commands.UserFeedbackCheckFailure(
+            "Only the bot owner or the configured error maintainer can manage NHCogs backups"
+        )
+
+    async def _require_backup_access(self, ctx: commands.Context) -> None:
+        await self._require_backup_caller(ctx)
+        self._require_private_configuration(ctx)
+
+    async def _send_backup_attachment(
+        self,
+        ctx: commands.Context,
+        summary: backup.BackupSummary,
+        header: str,
+    ) -> None:
+        limit = getattr(ctx.guild, "filesize_limit", 8 * 1024 * 1024)
+        missing_attach = self.missing_log_permissions(
+            ctx.guild, ctx.channel, require_attach_files=True
+        )
+        if missing_attach is not None:
+            await ctx.send(
+                f"{header}\nSaved on disk as `{summary.backup_id}`, skipped Discord upload because {missing_attach.lower()}",
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+        if summary.archive_size > limit:
+            await ctx.send(
+                f"{header}\nSaved on disk as `{summary.backup_id}`, skipped Discord upload because {backup.format_size(summary.archive_size)} exceeds this server's {backup.format_size(limit)} limit",
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+        await ctx.send(
+            header,
+            file=discord.File(summary.archive_path, filename=f"{summary.backup_id}.zip"),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    async def _show_backup_summary(self, ctx: commands.Context) -> None:
+        backups = await backup.list_backups(self._backups_dir())
+        embed = discord.Embed(title="NHCogs backups")
+        if not backups:
+            embed.add_field(name="Saved backups", value="None", inline=False)
+        else:
+            latest = backups[0]
+            total_size = sum(item.archive_size for item in backups)
+            embed.add_field(
+                name="Saved backups",
+                value=f"{len(backups)} ({backup.format_size(total_size)} total)",
+                inline=False,
+            )
+            embed.add_field(
+                name="Latest",
+                value=(
+                    f"`{latest.backup_id}` ({latest.kind}, {latest.database_count} DBs, "
+                    f"{latest.config_count} configs, {backup.format_size(latest.archive_size)})"
+                ),
+                inline=False,
+            )
+        await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+
+    @nhcogs.group(name="backup", invoke_without_command=True)
+    async def backup_group(self, ctx: commands.Context) -> None:
+        """Create, list, download, or restore NHCogs SQLite and Config backups"""
+        await self._require_backup_caller(ctx)
+        await send_group_overview(
+            ctx, lambda: self._show_backup_summary(ctx), title="Backups"
+        )
+
+    @backup_group.command(name="create")
+    async def backup_create(self, ctx: commands.Context) -> None:
+        """Create a consistent SQLite and Config backup archive"""
+        await self._require_backup_access(ctx)
+        if self._backup_lock.locked():
+            raise commands.UserFeedbackCheckFailure(
+                "Another backup or restore is already running"
+            )
+        async with self._backup_lock:
+            summary = await backup.create_backup(
+                lambda cog_name: cog_data_path(raw_name=cog_name),
+                self._resolve_backup_config,
+                self._backups_dir(),
+            )
+        header = (
+            f"Backup `{summary.backup_id}` created with {summary.database_count} databases "
+            f"and {summary.config_count} config namespaces ({backup.format_size(summary.archive_size)})"
+        )
+        await self._send_backup_attachment(ctx, summary, header)
+
+    @backup_group.command(name="list")
+    async def backup_list(self, ctx: commands.Context) -> None:
+        """List saved NHCogs backups on disk"""
+        await self._require_backup_access(ctx)
+        backups = await backup.list_backups(self._backups_dir())
+        if not backups:
+            await ctx.send(
+                "No NHCogs backups are saved on disk",
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+        lines = [
+            (
+                f"`{item.backup_id}` - {item.created_at}, {item.kind}, "
+                f"{item.database_count} DBs, {item.config_count} configs, "
+                f"{backup.format_size(item.archive_size)}"
+            )
+            for item in backups[:BACKUP_LIST_LIMIT]
+        ]
+        if len(backups) > BACKUP_LIST_LIMIT:
+            lines.append(f"Showing {BACKUP_LIST_LIMIT} of {len(backups)} saved backups")
+        await ctx.send(
+            "\n".join(lines),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    @backup_group.command(name="download", usage="<backup_id>")
+    async def backup_download(self, ctx: commands.Context, backup_id: str) -> None:
+        """Upload a saved backup archive to this private channel"""
+        await self._require_backup_access(ctx)
+        try:
+            inspection = await backup.inspect_backup(self._backups_dir(), backup_id)
+        except backup.BackupError as error:
+            raise commands.UserFeedbackCheckFailure(str(error)) from error
+        summary = inspection.summary
+        header = (
+            f"Backup `{summary.backup_id}` ({summary.created_at}, "
+            f"{summary.database_count} databases, {summary.config_count} config namespaces, "
+            f"{backup.format_size(summary.archive_size)})"
+        )
+        await self._send_backup_attachment(ctx, summary, header)
+
+    async def _unload_suite_subcogs(self) -> None:
+        suite = sys.modules.get(__package__ or "NHCogs")
+        unloader = getattr(suite, "unload_suite_subcogs", None)
+        if callable(unloader):
+            await unloader(self.bot)
+
+    async def _load_suite_subcogs(self) -> None:
+        suite = sys.modules.get(__package__ or "NHCogs")
+        loader = getattr(suite, "load_suite_subcogs", None)
+        if callable(loader):
+            await loader(self.bot, self)
+
+    @backup_group.command(name="restore", usage="<backup_id> [confirm]")
+    async def backup_restore(
+        self,
+        ctx: commands.Context,
+        backup_id: str,
+        confirmation: str | None = None,
+    ) -> None:
+        """Validate and restore NHCogs SQLite databases and Config from a saved backup"""
+        await self._require_backup_access(ctx)
+        try:
+            inspection = await backup.inspect_backup(self._backups_dir(), backup_id)
+        except backup.BackupError as error:
+            raise commands.UserFeedbackCheckFailure(str(error)) from error
+        summary = inspection.summary
+        if confirmation is None:
+            await ctx.send(
+                (
+                    f"Backup `{summary.backup_id}` is valid ({summary.created_at}, "
+                    f"{summary.database_count} databases, {summary.config_count} config namespaces, "
+                    f"{backup.format_size(summary.archive_size)})\n"
+                    f"Run `{ctx.clean_prefix}nhcogs backup restore {summary.backup_id} confirm` "
+                    "to take a pre-restore safety snapshot, reload NHCogs subcogs, and restore it"
+                ),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+        if confirmation.strip().casefold() != "confirm":
+            raise commands.UserFeedbackCheckFailure(
+                f"Pass `confirm` to restore `{summary.backup_id}`"
+            )
+        if self._backup_lock.locked():
+            raise commands.UserFeedbackCheckFailure(
+                "Another backup or restore is already running"
+            )
+        async with self._backup_lock:
+            try:
+                result = await backup.restore_backup(
+                    self._backups_dir(),
+                    summary.backup_id,
+                    lambda cog_name: cog_data_path(raw_name=cog_name),
+                    self._resolve_backup_config,
+                    unload_subcogs=self._unload_suite_subcogs,
+                    load_subcogs=self._load_suite_subcogs,
+                )
+            except backup.BackupError as error:
+                raise commands.UserFeedbackCheckFailure(str(error)) from error
+            await loop_lag.resume(self.bot, self.config)
+        await ctx.send(
+            (
+                f"Restored `{result.backup_id}` ({len(result.restored_databases)} databases, "
+                f"{len(result.restored_configs)} config namespaces) and reloaded NHCogs subcogs, "
+                f"safety snapshot saved as `{result.pre_restore_backup_id}`"
+            ),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
 
     @nhcogs.group(name="errors", invoke_without_command=True)
     async def errors(self, ctx: commands.Context) -> None:

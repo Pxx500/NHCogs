@@ -19,6 +19,11 @@ rules are in [Command trees](../docs/command-trees.md).
 | `[p]nhcogs errors channel [channel|clear]` | Show, set, or clear the private error channel |
 | `[p]nhcogs errors maintainer [member|clear]` | Show, set, or clear the error maintainer |
 | `[p]nhcogs lag [on|off]` | Measure event-loop lag for up to 48 hours |
+| `[p]nhcogs backup` | Show saved backup summary and backup commands |
+| `[p]nhcogs backup create` | Create a consistent SQLite and Config backup archive |
+| `[p]nhcogs backup list` | List saved NHCogs backups on disk |
+| `[p]nhcogs backup download <backup_id>` | Upload a saved backup archive to this private channel |
+| `[p]nhcogs backup restore <backup_id> [confirm]` | Validate and restore SQLite databases and Config from a saved backup |
 
 Showing or changing either value requires a private invocation. A public channel does not
 reveal the current value. The configured error channel must be hidden
@@ -66,3 +71,21 @@ A size line looks like:
 A slow callback looks like:
 
 `Loop lag: Detection.on_message cog=Honeypot task=discord.py: on_message took 184 ms`
+
+## Backups
+
+`[p]nhcogs backup` is restricted to the bot owner or the guild's configured error
+maintainer and requires a private channel hidden from `@everyone`.
+
+`[p]nhcogs backup create` snapshots all existing `NHCogs` SQLite databases using
+`sqlite3.Connection.backup()` and exports all `NHCogs` Red Config namespaces into a
+manifest-verified ZIP archive under `NHCogs/backups`. Binary image and attachment folders
+(`imagescan_files`, `detection_case_files`) are excluded. When the archive fits inside the
+server's upload limit and the bot has Attach Files permission, it is also uploaded to the
+private channel. Up to 10 manual backups and 5 pre-restore safety snapshots are retained
+locally.
+
+`[p]nhcogs backup restore <backup_id> confirm` validates the archive manifest, SHA-256
+checksums, and SQLite integrity before making changes, takes an automatic
+`pre-restore-...` safety snapshot, unloads sibling `NHCogs` subcogs to close database
+connections cleanly, restores the databases and Config namespaces, and reloads the suite.

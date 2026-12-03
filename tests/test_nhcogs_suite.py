@@ -591,3 +591,45 @@ class NHCogsSuiteTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("CustomCommandsMigration", bot.cogs)
         self.assertIn("Cleanup", bot.removed)
         self.assertNotIn("Cleanup", bot.cogs)
+
+    async def test_unload_and_load_suite_subcogs_preserve_support_and_third_party_cogs(self):
+        with load_suite_module() as suite:
+            bot = FakeBot()
+            await suite.setup(bot)
+            original_modules = {
+                type(cog): type(cog).__module__
+                for name, cog in bot.cogs.items()
+                if name != "OperationalSupport"
+            }
+            try:
+                for cls in original_modules:
+                    cls.__module__ = f"NHCogs.{cls.__name__.lower()}"
+                third_party = types.SimpleNamespace(qualified_name="ThirdParty")
+                bot.cogs["ThirdParty"] = third_party
+
+                removed = await suite.unload_suite_subcogs(bot)
+                self.assertIn("OperationalSupport", bot.cogs)
+                self.assertIs(bot.cogs["ThirdParty"], third_party)
+                self.assertEqual(
+                    removed,
+                    [
+                        "CustomCommandsMigration",
+                        "MessageTriggers",
+                        "NHModeration",
+                        "GitHubTickets",
+                        "Cleanup",
+                        "Honeypot",
+                        "NHMisc",
+                        "ConsoleDump",
+                    ],
+                )
+                self.assertEqual(set(bot.cogs), {"OperationalSupport", "ThirdParty"})
+
+                await suite.load_suite_subcogs(bot, bot.cogs["OperationalSupport"])
+                self.assertIn("Honeypot", bot.cogs)
+                self.assertIn("NHModeration", bot.cogs)
+                self.assertIn("CustomCommandsMigration", bot.cogs)
+                self.assertIs(bot.cogs["ThirdParty"], third_party)
+            finally:
+                for cls, mod_name in original_modules.items():
+                    cls.__module__ = mod_name

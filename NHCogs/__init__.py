@@ -139,6 +139,57 @@ async def _cleanup_cancelled_setup(bot: Red, loaded: list) -> None:
             log.exception("NHCogs subcog %s cancellation cleanup failed", cog.qualified_name)
 
 
+SUITE_SUBCOG_NAMES = (
+    "ConsoleDump",
+    "NHMisc",
+    "Honeypot",
+    "Cleanup",
+    "GitHubTickets",
+    "NHModeration",
+    "MessageTriggers",
+    "CustomCommands",
+    "CustomCommandsMigration",
+)
+
+
+async def load_suite_subcogs(bot: Red, support, *, loaded: list | None = None) -> list:
+    """Load all sibling NHCogs subcogs that depend on OperationalSupport."""
+    added = loaded if loaded is not None else []
+    if consoledump := await _load_subcog(bot, ".consoledump", "ConsoleDump", support):
+        added.append(consoledump)
+    if nhmisc := await _load_subcog(bot, ".nhmisc", "NHMisc", support):
+        added.append(nhmisc)
+    honeypot = await _load_subcog(bot, ".honeypot", "Honeypot", support)
+    if honeypot is not None:
+        added.append(honeypot)
+    if cleanup := await _load_cleanup(bot, support, honeypot):
+        added.append(cleanup)
+    if githubtickets := await _load_subcog(bot, ".githubtickets", "GitHubTickets", support):
+        added.append(githubtickets)
+    if nhmoderation := await _load_subcog(bot, ".nhmoderation", "NHModeration", support):
+        added.append(nhmoderation)
+    if triggers := await _load_subcog(bot, ".trigger", "MessageTriggers", support):
+        added.append(triggers)
+    if custom_commands := await _load_custom_commands(bot, support):
+        added.append(custom_commands)
+    await loop_lag.note_suite_loaded(bot)
+    return added
+
+
+async def unload_suite_subcogs(bot: Red) -> list[str]:
+    """Unload sibling NHCogs subcogs in reverse order, leaving OperationalSupport loaded."""
+    removed: list[str] = []
+    for name in reversed(SUITE_SUBCOG_NAMES):
+        cog = bot.get_cog(name)
+        if cog is None:
+            continue
+        if not type(cog).__module__.startswith("NHCogs."):
+            continue
+        await bot.remove_cog(name)
+        removed.append(name)
+    return removed
+
+
 async def setup(bot: Red) -> None:
     loaded = []
     try:
@@ -146,24 +197,7 @@ async def setup(bot: Red) -> None:
         if support is None:
             return
         loaded.append(support)
-        if consoledump := await _load_subcog(bot, ".consoledump", "ConsoleDump", support):
-            loaded.append(consoledump)
-        if nhmisc := await _load_subcog(bot, ".nhmisc", "NHMisc", support):
-            loaded.append(nhmisc)
-        honeypot = await _load_subcog(bot, ".honeypot", "Honeypot", support)
-        if honeypot is not None:
-            loaded.append(honeypot)
-        if cleanup := await _load_cleanup(bot, support, honeypot):
-            loaded.append(cleanup)
-        if githubtickets := await _load_subcog(bot, ".githubtickets", "GitHubTickets", support):
-            loaded.append(githubtickets)
-        if nhmoderation := await _load_subcog(bot, ".nhmoderation", "NHModeration", support):
-            loaded.append(nhmoderation)
-        if triggers := await _load_subcog(bot, ".trigger", "MessageTriggers", support):
-            loaded.append(triggers)
-        if custom_commands := await _load_custom_commands(bot, support):
-            loaded.append(custom_commands)
-        await loop_lag.note_suite_loaded(bot)
+        await load_suite_subcogs(bot, support, loaded=loaded)
     except asyncio.CancelledError:
         await _cleanup_cancelled_setup(bot, loaded)
         raise
