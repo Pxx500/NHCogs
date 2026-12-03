@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import io
 import logging
+import math
 import re
 import time
 from collections.abc import Awaitable
@@ -21,6 +22,7 @@ from redbot.core.data_manager import cog_data_path
 from NHCogs.gateway_capabilities import (
     GatewayCapabilityUnavailable,
     complete_guild_members,
+    describe_incomplete_member_cache,
     require,
 )
 
@@ -950,7 +952,7 @@ class NHMisc(commands.Cog):
         guild: discord.Guild,
         *,
         timeout_message: str = "Fetching the member list timed out. Try again later",
-    ) -> tuple[discord.Member, ...] | None:
+    ) -> tuple[tuple[discord.Member, ...] | None, str | None]:
         chunked_members = None
         if (
             not getattr(guild, "unavailable", False)
@@ -964,17 +966,21 @@ class NHMisc(commands.Cog):
                 )
             except asyncio.TimeoutError as error:
                 raise commands.UserFeedbackCheckFailure(timeout_message) from error
-        return complete_guild_members(guild, chunked_members)
+        members = complete_guild_members(guild, chunked_members)
+        if members is None:
+            return None, describe_incomplete_member_cache(guild, chunked_members)
+        return members, None
 
     async def _achievement_discord_snapshot(
         self, guild: discord.Guild
     ) -> DiscordRoleSnapshot | None:
         require(self.bot, "members")
-        members = await self._resolve_guild_members(guild)
+        members, member_issue = await self._resolve_guild_members(guild)
         reported_member_count = guild.member_count
         if members is None or reported_member_count is None:
+            detail = member_issue or describe_incomplete_member_cache(guild)
             raise commands.UserFeedbackCheckFailure(
-                "Discord member cache is incomplete. Run `!rolesync` first"
+                f"Discord member cache is incomplete ({detail}), run `!rolesync` first"
             )
         cached_member_count = len(members)
 
@@ -3035,10 +3041,10 @@ class NHMisc(commands.Cog):
             raise commands.UserFeedbackCheckFailure(
                 "Missing proofs export requires the Server Members intent"
             ) from error
-        members = await self._resolve_guild_members(ctx.guild)
+        members, member_issue = await self._resolve_guild_members(ctx.guild)
         if members is None:
             raise commands.UserFeedbackCheckFailure(
-                "The member cache is incomplete. Run `!rolesync` first"
+                f"The member cache is incomplete ({member_issue}), run `!rolesync` first"
             )
 
         missing_by_user = (
@@ -3941,14 +3947,21 @@ class NHMisc(commands.Cog):
             raise commands.UserFeedbackCheckFailure(
                 "Role synchronization is already running"
             ) from error
-        except (
-            MemberIntentRequiredError,
-            MemberCacheUnavailableError,
-            FullMemberRequestCooldownError,
-        ) as error:
+        except MemberIntentRequiredError as error:
             log.warning("Role synchronization unavailable for guild %s: %s", ctx.guild.id, error)
             raise commands.UserFeedbackCheckFailure(
-                "Role synchronization is unavailable right now"
+                f"Role synchronization cannot run because {error}"
+            ) from error
+        except MemberCacheUnavailableError as error:
+            log.warning("Role synchronization unavailable for guild %s: %s", ctx.guild.id, error)
+            raise commands.UserFeedbackCheckFailure(
+                f"Role synchronization failed: {error}"
+            ) from error
+        except FullMemberRequestCooldownError as error:
+            log.warning("Role synchronization unavailable for guild %s: %s", ctx.guild.id, error)
+            retry_seconds = max(1, math.ceil(error.retry_after))
+            raise commands.UserFeedbackCheckFailure(
+                f"Role synchronization is on cooldown, try again in {retry_seconds}s"
             ) from error
         except Exception as error:
             log.exception("Role synchronization failed for guild %s", ctx.guild.id)
@@ -4264,7 +4277,7 @@ class NHMisc(commands.Cog):
             )
         except AnalyticsUnavailableError as error:
             raise commands.UserFeedbackCheckFailure(
-                "Role analytics are unavailable right now"
+                await self._role_analytics_unavailable_message(ctx.guild.id)
             ) from error
 
         await ctx.send(
@@ -4291,9 +4304,11 @@ class NHMisc(commands.Cog):
             ) from error
 
         guild = ctx.guild
-        members = await self._resolve_guild_members(guild)
+        members, member_issue = await self._resolve_guild_members(guild)
         if members is None:
-            raise commands.UserFeedbackCheckFailure("Discord's member list is incomplete. Try again later")
+            raise commands.UserFeedbackCheckFailure(
+                f"Discord's member list is incomplete ({member_issue}), try again later"
+            )
 
         rows = (
             (
@@ -4330,9 +4345,11 @@ class NHMisc(commands.Cog):
             ctx.guild, expression
         )
         if not self._role_analytics.has_verified_member_cache(ctx.guild):
+            issue = describe_incomplete_member_cache(ctx.guild)
+            log.warning("Role export refused for guild %s: %s", ctx.guild.id, issue)
             await self._repair_role_analytics_cache(ctx.guild)
             raise commands.UserFeedbackCheckFailure(
-                "Role analytics are unavailable right now"
+                f"Cannot export role users: {issue}, background sync scheduled or run `!rolesync`"
             )
 
         try:
@@ -4341,17 +4358,27 @@ class NHMisc(commands.Cog):
             )
         except AnalyticsUnavailableError as error:
             raise commands.UserFeedbackCheckFailure(
-                "Role analytics are unavailable right now"
+                await self._role_analytics_unavailable_message(ctx.guild.id)
             ) from error
         if not user_ids:
             await ctx.send("No users match this expression")
             return
 
         members = [ctx.guild.get_member(user_id) for user_id in user_ids]
-        if any(member is None for member in members):
+        missing_count = sum(member is None for member in members)
+        if missing_count:
+            cache_summary = describe_incomplete_member_cache(ctx.guild)
+            log.warning(
+                "Role export refused for guild %s: %d of %d matching users missing from member cache (%s)",
+                ctx.guild.id,
+                missing_count,
+                len(user_ids),
+                cache_summary,
+            )
             await self._repair_role_analytics_cache(ctx.guild)
             raise commands.UserFeedbackCheckFailure(
-                "Role analytics are unavailable right now"
+                f"Cannot export role users: {missing_count} of {len(user_ids)} matching users are missing "
+                f"from the member cache ({cache_summary}), background sync scheduled or run `!rolesync`"
             )
 
         export_members = tuple(
@@ -4676,14 +4703,28 @@ class NHMisc(commands.Cog):
             if state.source_member_count is not None
             else "Not available"
         )
+        current = [
+            f"Enabled: {'Yes' if state.enabled else 'No'}",
+            f"Status: {state.status.value.replace('_', ' ').title()}",
+            f"Members in snapshot: {member_count}",
+        ]
+        last_error = getattr(state, "last_error_code", None)
+        if last_error:
+            current.append(f"Last error: `{last_error}`")
+        guild_members = getattr(ctx.guild, "members", None)
+        if guild_members is not None:
+            reported = getattr(ctx.guild, "member_count", None)
+            chunked = "Yes" if bool(getattr(ctx.guild, "chunked", False)) else "No"
+            ratio = (
+                f"{len(guild_members):,}/{reported:,}"
+                if reported is not None
+                else f"{len(guild_members):,}"
+            )
+            current.append(f"Member cache: {ratio} (chunked: {chunked})")
         await self._send_nhmisc_overview(
             ctx,
             title="Role analytics",
-            current=(
-                f"Enabled: {'Yes' if state.enabled else 'No'}",
-                f"Status: {state.status.value.replace('_', ' ').title()}",
-                f"Members in snapshot: {member_count}",
-            ),
+            current=tuple(current),
         )
 
     @nhmisc_roleanalytics.command(name="disable")
@@ -7759,6 +7800,23 @@ class NHMisc(commands.Cog):
         predicate_sql, parameters = compile_role_expression(parsed)
         return parsed, predicate_sql, parameters
 
+    async def _role_analytics_unavailable_message(self, guild_id: int) -> str:
+        state = await self._role_analytics_store.get_state(guild_id)
+        status = getattr(state, "status", None)
+        if not isinstance(status, SyncStatus):
+            return "Role analytics have no active snapshot, run `!rolesync`"
+        if not state.enabled and status is SyncStatus.DISABLED:
+            return "Role analytics have not been initialized yet, run `!rolesync` first"
+        if status is SyncStatus.SYNCING:
+            return "Role analytics are still synchronizing, try again in a moment"
+        status_label = status.value.replace("_", " ").lower()
+        if state.last_error_code:
+            return (
+                f"Role analytics have no active snapshot "
+                f"(status: {status_label}, error: `{state.last_error_code}`), run `!rolesync`"
+            )
+        return f"Role analytics have no active snapshot (status: {status_label}), run `!rolesync`"
+
     async def _count_role_expression(
         self, guild: discord.Guild, expression: str
     ) -> int:
@@ -7771,7 +7829,7 @@ class NHMisc(commands.Cog):
             )
         except AnalyticsUnavailableError as error:
             raise commands.UserFeedbackCheckFailure(
-                "Role analytics are unavailable right now"
+                await self._role_analytics_unavailable_message(guild.id)
             ) from error
 
     async def _count_highest_role_buckets(

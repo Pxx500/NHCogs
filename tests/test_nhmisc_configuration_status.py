@@ -544,7 +544,11 @@ class ConfigurationStatusTests(unittest.IsolatedAsyncioTestCase):
             enabled=True,
             status=types.SimpleNamespace(value="READY"),
             source_member_count=80_123,
+            last_error_code="member_cache_incomplete",
         )
+        self.ctx.guild.members = [object(), object()]
+        self.ctx.guild.member_count = 3
+        self.ctx.guild.chunked = False
         self.cog._role_analytics_store = types.SimpleNamespace(
             get_state=mock.AsyncMock(return_value=state)
         )
@@ -557,6 +561,8 @@ class ConfigurationStatusTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Enabled: Yes", current)
         self.assertIn("Status: Ready", current)
         self.assertIn("Members in snapshot: 80,123", current)
+        self.assertIn("Last error: `member_cache_incomplete`", current)
+        self.assertIn("Member cache: 2/3 (chunked: No)", current)
         self.ctx.send_help.assert_not_awaited()
 
     async def test_nhmisc_root_shows_command_dashboard_instead_of_generic_help(self):

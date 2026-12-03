@@ -837,7 +837,7 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
 
         with self.assertRaisesRegex(
             nhmisc.commands.UserFeedbackCheckFailure,
-            "Run `!rolesync` first",
+            r"0/1 members \(chunked: yes\).*run `!rolesync` first",
         ):
             await nhmisc.NHMisc.achievement_missingproofs(cog, ctx)
 
