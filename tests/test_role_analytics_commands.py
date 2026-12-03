@@ -531,6 +531,39 @@ class RoleAnalyticsCommandTests(unittest.IsolatedAsyncioTestCase):
             [(100,), (200,)],
         )
 
+    async def test_discord_snapshot_accepts_completed_chunk_despite_member_count_drift(self):
+        cog = self.make_cog()
+        cog._role_analytics_store.get_state.return_value = types.SimpleNamespace(
+            status=nhmisc.SyncStatus.READY,
+            last_completed_at="2026-12-03T12:00:00+00:00",
+        )
+        cog._role_analytics_store.count_matching.return_value = 10
+        cog._achievement_store.is_bootstrapped.return_value = False
+        gate_role = nhmisc.GATE_TIER_ROLE_IDS[0]
+        fresh_members = [
+            FakeMember(idx, (gate_role,) if idx == 1 else ()) for idx in range(1, 11)
+        ]
+        stale_member = FakeMember(999, (gate_role,))
+        guild = FakeGuild(public=True)
+        guild.chunked = False
+        guild.member_count = 11
+        guild.members = [*fresh_members, stale_member]
+        guild.chunk = mock.AsyncMock(return_value=fresh_members)
+        for role_id in (*nhmisc.GATE_TIER_ROLE_IDS, nhmisc.SOLO_GATER_DEFINITION.role_id):
+            guild.roles[role_id] = FakeRole(role_id)
+        expected_by_role = (
+            (1,),
+            *(() for _ in range(len(nhmisc.GATE_TIER_ROLE_IDS))),
+        )
+        cog._role_analytics_store.matching_user_ids.side_effect = expected_by_role
+
+        snapshot = await cog._achievement_discord_snapshot(guild)
+
+        self.assertIsNotNone(snapshot)
+        guild.chunk.assert_awaited_once_with(cache=True)
+        self.assertEqual(snapshot.cached_member_count, 10)
+        self.assertEqual(snapshot.gate_tiers, {1: 1})
+
     async def test_discord_snapshot_rejects_an_incomplete_member_cache(self):
         cog = self.make_cog()
         guild = FakeGuild(public=True)
@@ -1135,6 +1168,10 @@ class RoleAnalyticsCommandTests(unittest.IsolatedAsyncioTestCase):
             "on_role_analytics_member_update": "on_member_update",
             "on_role_analytics_member_remove": "on_member_remove",
             "on_role_analytics_role_delete": "on_guild_role_delete",
+            "on_role_analytics_guild_unavailable": "on_guild_unavailable",
+            "on_role_analytics_guild_available": "on_guild_available",
+            "on_role_analytics_guild_remove": "on_guild_remove",
+            "on_role_analytics_ready": "on_ready",
         }
         for method_name, event_name in expected_events.items():
             self.assertEqual(
@@ -1148,6 +1185,34 @@ class RoleAnalyticsCommandTests(unittest.IsolatedAsyncioTestCase):
             and (name == "on_resumed" or getattr(attr, "listener_event", None) == "on_resumed")
         ]
         self.assertEqual(resumed_listeners, ["on_resumed"])
+
+    async def test_overlapping_on_resumed_coalesces_into_a_second_reconciliation_pass(self):
+        cog = self.make_cog()
+        guild = FakeGuild()
+        cog.bot.guilds = (guild,)
+        first_started = asyncio.Event()
+        allow_first = asyncio.Event()
+        calls = 0
+
+        async def reconcile(guilds):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                first_started.set()
+                await allow_first.wait()
+
+        cog._role_analytics.reconcile_enabled_guilds = mock.AsyncMock(side_effect=reconcile)
+        first = asyncio.create_task(cog.on_resumed())
+        await first_started.wait()
+
+        await cog.on_resumed()
+        self.assertEqual(calls, 1)
+        cog._reconcile_achievement_roles_for_guild.assert_not_awaited()
+
+        allow_first.set()
+        await first
+        self.assertEqual(calls, 2)
+        self.assertEqual(cog._reconcile_achievement_roles_for_guild.await_count, 2)
 
         cog = self.make_cog()
         cog._role_analytics.member_roles_changed = mock.AsyncMock()

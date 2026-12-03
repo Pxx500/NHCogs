@@ -11,6 +11,7 @@ from typing import Any
 from NHCogs.gateway_capabilities import (
     GatewayCapabilityUnavailable,
     complete_guild_members,
+    member_count_within_drift,
     require,
 )
 
@@ -72,23 +73,43 @@ class RoleAnalyticsService:
         self._sync_generations: dict[int, int] = {}
         self._event_queues: dict[int, list[tuple[str, object]]] = defaultdict(list)
         self._last_full_request: dict[int, float] = {}
-        self._verified_chunked_guilds: set[int] = set()
+        self._verified_chunked_guilds: dict[int, tuple[int, int, int]] = {}
+        self._cache_epochs: dict[int, int] = defaultdict(int)
+        self._global_cache_epoch = 0
         self._tasks: set[asyncio.Task] = set()
         self._guild_tasks: dict[int, set[asyncio.Task]] = defaultdict(set)
-        self._resumed_task: asyncio.Task | None = None
 
     def is_syncing(self, guild_id: int) -> bool:
         return self._sync_locks[int(guild_id)].locked()
+
+    def _cache_token(self, guild: Any) -> tuple[int, int, int]:
+        guild_id = int(guild.id)
+        return (id(guild), self._global_cache_epoch, self._cache_epochs[guild_id])
 
     def has_verified_member_cache(self, guild: Any) -> bool:
         if getattr(guild, "unavailable", False):
             return False
         if bool(guild.chunked):
             return True
-        return int(guild.id) in self._verified_chunked_guilds
+        guild_id = int(guild.id)
+        if self._verified_chunked_guilds.get(guild_id) != self._cache_token(guild):
+            return False
+        if hasattr(guild, "member_count"):
+            reported_count = getattr(guild, "member_count", None)
+            if reported_count is None or not member_count_within_drift(
+                len(getattr(guild, "members", ())), reported_count
+            ):
+                return False
+        return True
 
     def invalidate_verified_member_cache(self, guild_id: int) -> None:
-        self._verified_chunked_guilds.discard(int(guild_id))
+        guild_id = int(guild_id)
+        self._cache_epochs[guild_id] += 1
+        self._verified_chunked_guilds.pop(guild_id, None)
+
+    def invalidate_all_verified_member_caches(self) -> None:
+        self._global_cache_epoch += 1
+        self._verified_chunked_guilds.clear()
 
     async def sync_guild(
         self, guild: Any, *, manual: bool, force_fresh: bool = False
@@ -104,12 +125,14 @@ class RoleAnalyticsService:
                 guild, manual=manual, force_fresh=force_fresh, started=started
             )
             generation: int | None = None
+            activated = False
             try:
                 generation = await self._store.next_generation(guild_id)
                 async with self._event_locks[guild_id]:
                     self._sync_generations[guild_id] = generation
                     self._event_queues[guild_id].clear()
 
+                cache_token = self._cache_token(guild)
                 raw_members, source = await self._collect_sync_members(
                     guild, needs_member_request=needs_member_request
                 )
@@ -117,10 +140,11 @@ class RoleAnalyticsService:
                     raw_members, int(guild.default_role.id)
                 )
                 await self._store.write_generation(guild_id, generation, members)
-                self._require_sync_active(guild)
+                self._require_sync_active(guild, expected_token=cache_token)
                 await self._replay_and_activate(guild_id, generation, len(members))
+                activated = True
                 await self._store.delete_inactive_generations(guild_id)
-                self._verified_chunked_guilds.add(guild_id)
+                self._verified_chunked_guilds[guild_id] = cache_token
                 self._cancel_guild_retries(guild_id, exclude=asyncio.current_task())
                 return SyncResult(
                     generation=generation,
@@ -132,6 +156,10 @@ class RoleAnalyticsService:
             except Exception as error:
                 await self._record_sync_failure(guild_id, generation, error)
                 raise
+            finally:
+                if not activated:
+                    self._sync_generations.pop(guild_id, None)
+                    self._event_queues.pop(guild_id, None)
 
     async def _check_sync_preconditions(
         self,
@@ -148,7 +176,7 @@ class RoleAnalyticsService:
         try:
             require(self._bot, "members")
         except GatewayCapabilityUnavailable as error:
-            self._verified_chunked_guilds.discard(guild_id)
+            self.invalidate_verified_member_cache(guild_id)
             await self._store.set_status(
                 guild_id,
                 SyncStatus.RETRYING,
@@ -156,7 +184,7 @@ class RoleAnalyticsService:
             )
             raise MemberIntentRequiredError("The members intent is required") from error
         if getattr(guild, "unavailable", False):
-            self._verified_chunked_guilds.discard(guild_id)
+            self.invalidate_verified_member_cache(guild_id)
             await self._store.set_status(
                 guild_id,
                 SyncStatus.RETRYING,
@@ -220,7 +248,7 @@ class RoleAnalyticsService:
             self._event_queues[guild_id].clear()
         if generation is not None:
             await self._store.discard_generation(guild_id, generation)
-        self._verified_chunked_guilds.discard(guild_id)
+        self.invalidate_verified_member_cache(guild_id)
         if isinstance(error, MemberIntentRequiredError):
             status, error_code = SyncStatus.RETRYING, "members_unavailable"
         elif isinstance(error, MemberCacheUnavailableError):
@@ -239,13 +267,22 @@ class RoleAnalyticsService:
                 await asyncio.sleep(0)
         return tuple(snapshots)
 
-    def _require_sync_active(self, guild: Any) -> None:
+    def _require_sync_active(
+        self,
+        guild: Any,
+        *,
+        expected_token: tuple[int, int, int] | None = None,
+    ) -> None:
         try:
             require(self._bot, "members")
         except GatewayCapabilityUnavailable as error:
             raise MemberIntentRequiredError("The members intent is unavailable") from error
         if getattr(guild, "unavailable", False):
             raise MemberCacheUnavailableError("The guild is unavailable")
+        if expected_token is not None and self._cache_token(guild) != expected_token:
+            raise MemberCacheUnavailableError(
+                "The member cache was invalidated during synchronization"
+            )
 
     def _resolve_complete_members(
         self, guild: Any, chunked_members: Any = None
@@ -345,30 +382,6 @@ class RoleAnalyticsService:
     ) -> tuple[SyncResult, ...]:
         return await self.reconcile_enabled_guilds(guilds)
 
-    async def schedule_resumed_check(
-        self,
-        guilds: list[Any] | tuple[Any, ...],
-        *,
-        delay: float = 5.0,
-    ) -> asyncio.Task:
-        if self._resumed_task is not None and not self._resumed_task.done():
-            self._resumed_task.cancel()
-
-        enabled_guilds: list[Any] = []
-        for guild in tuple(guilds):
-            if await self._store.mark_needs_reconciliation_if_enabled(
-                int(guild.id)
-            ):
-                enabled_guilds.append(guild)
-        marked_guilds = tuple(enabled_guilds)
-
-        async def run() -> tuple[SyncResult, ...]:
-            await asyncio.sleep(delay)
-            return await self._reconcile_marked_guilds(marked_guilds)
-
-        self._resumed_task = self._track_task(asyncio.create_task(run()))
-        return self._resumed_task
-
     def schedule_guild_retry(self, guild: Any, delay: float) -> asyncio.Task:
         guild_id = int(guild.id)
         existing = next(
@@ -396,6 +409,7 @@ class RoleAnalyticsService:
                     continue
                 except MemberIntentRequiredError:
                     next_delay = 30.0
+                    continue
                 except MemberCacheUnavailableError as error:
                     attempt += 1
                     exponent = min(attempt - 1, 7)
@@ -406,8 +420,10 @@ class RoleAnalyticsService:
                         error,
                         next_delay,
                     )
+                    continue
                 except FullMemberRequestCooldownError as error:
                     next_delay = error.retry_after
+                    continue
                 except Exception:
                     attempt += 1
                     exponent = min(attempt - 1, 7)
@@ -447,10 +463,13 @@ class RoleAnalyticsService:
 
     async def disable_guild(self, guild_id: int) -> None:
         guild_id = int(guild_id)
-        self._verified_chunked_guilds.discard(guild_id)
         for task in tuple(self._guild_tasks.pop(guild_id, ())):
             task.cancel()
         async with self._sync_locks[guild_id]:
+            self.invalidate_verified_member_cache(guild_id)
+            async with self._event_locks[guild_id]:
+                self._sync_generations.pop(guild_id, None)
+                self._event_queues.pop(guild_id, None)
             await self._store.clear_guild(guild_id)
 
     def cancel(self) -> None:
@@ -458,7 +477,6 @@ class RoleAnalyticsService:
             task.cancel()
         self._tasks.clear()
         self._guild_tasks.clear()
-        self._resumed_task = None
 
     async def shutdown(self) -> None:
         tasks = tuple(self._tasks)

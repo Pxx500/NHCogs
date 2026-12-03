@@ -305,30 +305,11 @@ class RoleAnalyticsServiceTests(unittest.IsolatedAsyncioTestCase):
             role_analytics_store.SyncStatus.DISABLED,
         )
 
-    async def test_resumed_check_is_debounced_and_reconciles_enabled_guild(self):
-        guild = FakeGuild([FakeMember(1, (123, 10))])
-        service = role_analytics_service.RoleAnalyticsService(FakeBot(), self.store)
-        first = await service.sync_guild(guild, manual=True)
-
-        first_task = await service.schedule_resumed_check([guild], delay=60)
-        self.assertEqual(
-            (await self.store.get_state(guild.id)).status,
-            role_analytics_store.SyncStatus.NEEDS_RECONCILIATION,
-        )
-        second_task = await service.schedule_resumed_check([guild], delay=0)
-        await second_task
-
-        self.assertTrue(first_task.cancelled())
-        self.assertGreater(
-            (await self.store.get_state(guild.id)).active_generation,
-            first.generation,
-        )
-
     async def test_shutdown_awaits_tracked_tasks(self):
         guild = FakeGuild([FakeMember(1, (123, 10))])
         service = role_analytics_service.RoleAnalyticsService(FakeBot(), self.store)
         await service.sync_guild(guild, manual=True)
-        task = await service.schedule_resumed_check([guild], delay=60)
+        task = service.schedule_guild_retry(guild, 60)
 
         await service.shutdown()
 
@@ -466,7 +447,109 @@ class RoleAnalyticsServiceTests(unittest.IsolatedAsyncioTestCase):
             (await self.store.get_state(guild.id)).status,
             role_analytics_store.SyncStatus.READY,
         )
+        stale_sql, stale_params = role_expression.compile_role_expression(
+            role_expression.parse_role_expression("20")
+        )
+        self.assertEqual(
+            await self.store.count_matching(guild.id, stale_sql, stale_params), 0
+        )
         logger.info.assert_called_once()
+
+    async def test_verified_cache_is_invalidated_by_outage_reconnect_and_wiped_members(self):
+        members = [FakeMember(idx, (123, 10)) for idx in range(1, 11)]
+
+        class DriftedGuild(FakeGuild):
+            def __init__(self):
+                super().__init__(list(members), chunked=False)
+                self.member_count = 11
+
+            async def chunk(self, *, cache):
+                self.chunk_calls += 1
+                return list(members)
+
+        guild = DriftedGuild()
+        clock = FakeClock()
+        service = role_analytics_service.RoleAnalyticsService(
+            FakeBot(), self.store, monotonic=clock.monotonic
+        )
+        await service.sync_guild(guild, manual=True)
+        self.assertTrue(service.has_verified_member_cache(guild))
+
+        # Guild going unavailable invalidates live check.
+        guild.unavailable = True
+        self.assertFalse(service.has_verified_member_cache(guild))
+        guild.unavailable = False
+
+        # Wiping guild.members below drift tolerance fails live floor check.
+        guild.members = members[:2]
+        self.assertFalse(service.has_verified_member_cache(guild))
+        guild.members = list(members)
+        self.assertTrue(service.has_verified_member_cache(guild))
+
+        # Fresh Guild instance (e.g. re-IDENTIFY) does not inherit verification.
+        fresh_instance = DriftedGuild()
+        self.assertFalse(service.has_verified_member_cache(fresh_instance))
+
+        # Explicit per-guild and global invalidation clear verification.
+        service.invalidate_verified_member_cache(guild.id)
+        self.assertFalse(service.has_verified_member_cache(guild))
+        clock.value += 31.0
+        await service.sync_guild(guild, manual=True, force_fresh=False)
+        self.assertTrue(service.has_verified_member_cache(guild))
+        service.invalidate_all_verified_member_caches()
+        self.assertFalse(service.has_verified_member_cache(guild))
+
+    async def test_mid_sync_invalidation_and_chunk_timeout_preserve_previous_generation(self):
+        guild = FakeGuild([FakeMember(1, (123, 10))])
+        initial_service = role_analytics_service.RoleAnalyticsService(
+            FakeBot(), self.store
+        )
+        initial = await initial_service.sync_guild(guild, manual=True)
+
+        gated = GatedStore(self.store)
+        service = role_analytics_service.RoleAnalyticsService(FakeBot(), gated)
+        task = __import__("asyncio").create_task(service.sync_guild(guild, manual=True))
+        await gated.write_started.wait()
+        service.invalidate_verified_member_cache(guild.id)
+        gated.allow_write.set()
+        with self.assertRaises(role_analytics_service.MemberCacheUnavailableError):
+            await task
+        state = await self.store.get_state(guild.id)
+        self.assertEqual(state.active_generation, initial.generation)
+        self.assertEqual(state.last_error_code, "member_cache_incomplete")
+
+        class HangingGuild(FakeGuild):
+            async def chunk(self, *, cache):
+                await __import__("asyncio").Event().wait()
+
+        hanging = HangingGuild([FakeMember(1, (123, 10))], chunked=False)
+        with mock.patch.object(role_analytics_service, "CHUNK_TIMEOUT_SECONDS", 0.01):
+            with self.assertRaisesRegex(
+                role_analytics_service.MemberCacheUnavailableError, "timed out"
+            ):
+                await service.sync_guild(hanging, manual=True)
+        self.assertEqual(
+            (await self.store.get_state(guild.id)).last_error_code,
+            "member_cache_incomplete",
+        )
+
+    async def test_disable_guild_cleans_up_cancelled_retry_sync_state(self):
+        guild = FakeGuild([FakeMember(1, (123, 10))])
+        initial_service = role_analytics_service.RoleAnalyticsService(
+            FakeBot(), self.store
+        )
+        await initial_service.sync_guild(guild, manual=True)
+        gated = GatedStore(self.store)
+        service = role_analytics_service.RoleAnalyticsService(FakeBot(), gated)
+        retry_task = service.schedule_guild_retry(guild, 0)
+        await gated.write_started.wait()
+
+        await service.disable_guild(guild.id)
+        await __import__("asyncio").gather(retry_task, return_exceptions=True)
+
+        self.assertNotIn(guild.id, service._sync_generations)
+        await service.member_joined(guild.id, FakeMember(2, (123, 20)), 123)
+        self.assertFalse(service._event_queues.get(guild.id))
 
     async def test_incomplete_cache_retries_back_off_and_do_not_claim_missing_intent(self):
         initial_guild = FakeGuild([FakeMember(1, (123, 10))])
@@ -501,6 +584,11 @@ class RoleAnalyticsServiceTests(unittest.IsolatedAsyncioTestCase):
         async def sleep(delay):
             delays.append(delay)
             await clock.sleep(delay)
+            if len(delays) == 2:
+                self.assertEqual(
+                    (await self.store.get_state(guild.id)).last_error_code,
+                    "member_cache_incomplete",
+                )
             if len(delays) == 3:
                 guild.members = [FakeMember(idx, (123, 10)) for idx in range(1, 11)]
                 guild.chunked = True
