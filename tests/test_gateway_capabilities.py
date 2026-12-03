@@ -116,6 +116,34 @@ class GatewayCapabilitiesTests(unittest.TestCase):
             self.module.complete_guild_members(guild, [SimpleNamespace(id=idx) for idx in range(10)])
         )
 
+    def test_describe_incomplete_member_cache_reports_specific_reason(self):
+        guild = SimpleNamespace(
+            unavailable=False,
+            chunked=False,
+            member_count=90_000,
+            members=[SimpleNamespace(id=1)],
+        )
+        self.assertIn(
+            "1/90,000 members (chunked: no)",
+            self.module.describe_incomplete_member_cache(guild),
+        )
+        self.assertIn(
+            "returned 2 members while reporting 90,000",
+            self.module.describe_incomplete_member_cache(
+                guild, [SimpleNamespace(id=1), SimpleNamespace(id=2)]
+            ),
+        )
+        guild.member_count = None
+        self.assertIn(
+            "did not report the server member count",
+            self.module.describe_incomplete_member_cache(guild),
+        )
+        guild.unavailable = True
+        self.assertIn(
+            "unavailable",
+            self.module.describe_incomplete_member_cache(guild),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

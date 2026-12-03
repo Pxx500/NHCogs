@@ -15,7 +15,11 @@ from redbot.core import commands
 from redbot.core.i18n import Translator
 from redbot.core.utils.chat_formatting import box, pagify
 
-from ..gateway_capabilities import available, complete_guild_members
+from ..gateway_capabilities import (
+    available,
+    complete_guild_members,
+    describe_incomplete_member_cache,
+)
 from . import joinwatch_publication, joinwatch_state
 from .captcha_commands import check_configuration
 from .joinwatch_groups import MAX_HISTORY_BYTES, GroupCriteria
@@ -653,7 +657,10 @@ async def history_rebuild(cog, ctx):
             raise commands.UserFeedbackCheckFailure("Fetching members timed out. Try again later") from error
     members = complete_guild_members(guild, chunked_members)
     if members is None:
-        raise commands.UserFeedbackCheckFailure("Discord's member list is incomplete. Try again later")
+        issue = describe_incomplete_member_cache(guild, chunked_members)
+        raise commands.UserFeedbackCheckFailure(
+            f"Discord's member list is incomplete ({issue}), try again later"
+        )
     try:
         added, known, undated = await cog._joinwatch_groups.rebuild_history(guild, members)
     except ValueError as error:

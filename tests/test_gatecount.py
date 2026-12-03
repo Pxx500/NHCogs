@@ -288,7 +288,7 @@ class GatecountCommandTests(RoleAnalyticsCommandTestCase):
 
         with self.assertRaisesRegex(
             commands.UserFeedbackCheckFailure,
-            r"^Role analytics are unavailable right now$",
+            r"^Role analytics have not been initialized yet, run `!rolesync` first$",
         ):
             await nhmisc.NHMisc.gatecount(cog, ctx)
 

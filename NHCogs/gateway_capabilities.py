@@ -86,3 +86,32 @@ def complete_guild_members(
     ):
         return None
     return members
+
+
+def describe_incomplete_member_cache(
+    guild: Any,
+    chunked_members: Any = None,
+) -> str:
+    """Explain why a guild's member cache or chunk result is incomplete."""
+    if getattr(guild, "unavailable", False):
+        return "Discord reports this server as unavailable"
+    has_member_count = hasattr(guild, "member_count")
+    reported_count = getattr(guild, "member_count", None)
+    if has_member_count and reported_count is None:
+        return "Discord did not report the server member count"
+    if isinstance(chunked_members, (list, tuple)):
+        actual = len({int(member.id): member for member in chunked_members})
+        if reported_count is not None:
+            return (
+                f"Discord chunk returned {actual:,} members "
+                f"while reporting {reported_count:,}"
+            )
+        return f"Discord chunk returned {actual:,} members"
+    cached = len(getattr(guild, "members", ()))
+    chunked = "yes" if bool(getattr(guild, "chunked", False)) else "no"
+    if reported_count is not None:
+        return (
+            f"Discord member cache has {cached:,}/{reported_count:,} members "
+            f"(chunked: {chunked})"
+        )
+    return f"Discord member cache has {cached:,} members (chunked: {chunked})"

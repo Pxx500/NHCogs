@@ -501,13 +501,35 @@ class RoleAnalyticsCommandTests(unittest.IsolatedAsyncioTestCase):
         cog = self.make_cog()
         cog._role_analytics.is_syncing.return_value = False
         cog._role_analytics.sync_guild = mock.AsyncMock(
-            side_effect=nhmisc.MemberCacheUnavailableError("The member cache is incomplete")
+            side_effect=nhmisc.MemberCacheUnavailableError(
+                "Discord chunk returned 500 members while reporting 90,000"
+            )
         )
         ctx = make_context(FakeGuild(public=True))
 
         with self.assertRaisesRegex(
             UserFeedbackCheckFailure,
-            "Role synchronization is unavailable right now",
+            r"Role synchronization failed: Discord chunk returned 500 members while reporting 90,000",
+        ):
+            await nhmisc.NHMisc.rolesync.callback(cog, ctx)
+
+        cog._role_analytics.sync_guild = mock.AsyncMock(
+            side_effect=nhmisc.FullMemberRequestCooldownError(12.2)
+        )
+        with self.assertRaisesRegex(
+            UserFeedbackCheckFailure,
+            r"cooldown, try again in 13s",
+        ):
+            await nhmisc.NHMisc.rolesync.callback(cog, ctx)
+
+        cog._role_analytics.sync_guild = mock.AsyncMock(
+            side_effect=nhmisc.MemberIntentRequiredError(
+                "Discord has not granted the Server Members intent"
+            )
+        )
+        with self.assertRaisesRegex(
+            UserFeedbackCheckFailure,
+            r"Discord has not granted the Server Members intent",
         ):
             await nhmisc.NHMisc.rolesync.callback(cog, ctx)
 
@@ -1120,9 +1142,13 @@ class RoleAnalyticsCommandTests(unittest.IsolatedAsyncioTestCase):
         cog._role_analytics_store.matching_user_ids.return_value = (1, 2)
         guild = FakeGuild()
         guild.members = [FakeMember(1)]
+        guild.member_count = 2
         ctx = make_context(guild)
 
-        with self.assertRaises(UserFeedbackCheckFailure):
+        with self.assertRaisesRegex(
+            UserFeedbackCheckFailure,
+            r"1 of 2 matching users are missing from the member cache",
+        ):
             await nhmisc.NHMisc.roleusers.callback(cog, ctx, expression="10")
 
         cog._role_analytics.invalidate_verified_member_cache.assert_called_once_with(
@@ -1133,6 +1159,35 @@ class RoleAnalyticsCommandTests(unittest.IsolatedAsyncioTestCase):
         )
         cog._role_analytics.schedule_guild_retry.assert_called_once_with(guild, 0)
         ctx.send.assert_not_awaited()
+
+    async def test_roleusers_and_rolestats_report_specific_cache_and_store_errors(self):
+        cog = self.make_cog()
+        guild = FakeGuild()
+        guild.chunked = False
+        guild.members = [FakeMember(1)]
+        guild.member_count = 50
+        ctx = make_context(guild)
+
+        with self.assertRaisesRegex(
+            UserFeedbackCheckFailure,
+            r"1/50 members \(chunked: no\)",
+        ):
+            await nhmisc.NHMisc.roleusers.callback(cog, ctx, expression="10")
+
+        guild.chunked = True
+        cog._role_analytics_store.count_matching.side_effect = (
+            nhmisc.AnalyticsUnavailableError("not ready")
+        )
+        cog._role_analytics_store.get_state.return_value = types.SimpleNamespace(
+            enabled=True,
+            status=nhmisc.SyncStatus.RETRYING,
+            last_error_code="member_cache_incomplete",
+        )
+        with self.assertRaisesRegex(
+            UserFeedbackCheckFailure,
+            r"status: retrying, error: `member_cache_incomplete`",
+        ):
+            await nhmisc.NHMisc.rolestats.callback(cog, ctx, expression="10")
 
     async def test_roleusers_exports_after_verified_chunk_even_when_guild_chunked_drifted(self):
         cog = self.make_cog()

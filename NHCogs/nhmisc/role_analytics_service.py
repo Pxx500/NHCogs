@@ -11,6 +11,7 @@ from typing import Any
 from NHCogs.gateway_capabilities import (
     GatewayCapabilityUnavailable,
     complete_guild_members,
+    describe_incomplete_member_cache,
     member_count_within_drift,
     require,
 )
@@ -86,21 +87,24 @@ class RoleAnalyticsService:
         guild_id = int(guild.id)
         return (id(guild), self._global_cache_epoch, self._cache_epochs[guild_id])
 
-    def has_verified_member_cache(self, guild: Any) -> bool:
+    def member_cache_issue(self, guild: Any) -> str | None:
         if getattr(guild, "unavailable", False):
-            return False
+            return "Discord reports this server as unavailable"
         if bool(guild.chunked):
-            return True
+            return None
         guild_id = int(guild.id)
         if self._verified_chunked_guilds.get(guild_id) != self._cache_token(guild):
-            return False
+            return describe_incomplete_member_cache(guild)
         if hasattr(guild, "member_count"):
             reported_count = getattr(guild, "member_count", None)
             if reported_count is None or not member_count_within_drift(
                 len(getattr(guild, "members", ())), reported_count
             ):
-                return False
-        return True
+                return describe_incomplete_member_cache(guild)
+        return None
+
+    def has_verified_member_cache(self, guild: Any) -> bool:
+        return self.member_cache_issue(guild) is None
 
     def invalidate_verified_member_cache(self, guild_id: int) -> None:
         guild_id = int(guild_id)
@@ -182,7 +186,15 @@ class RoleAnalyticsService:
                 SyncStatus.RETRYING,
                 "missing_members_intent",
             )
-            raise MemberIntentRequiredError("The members intent is required") from error
+            intents_members = bool(
+                getattr(getattr(self._bot, "intents", None), "members", False)
+            )
+            reason = (
+                "Discord has not granted the Server Members intent"
+                if intents_members
+                else "the Server Members intent is disabled in bot configuration"
+            )
+            raise MemberIntentRequiredError(reason) from error
         if getattr(guild, "unavailable", False):
             self.invalidate_verified_member_cache(guild_id)
             await self._store.set_status(
@@ -190,7 +202,9 @@ class RoleAnalyticsService:
                 SyncStatus.RETRYING,
                 "member_cache_incomplete",
             )
-            raise MemberCacheUnavailableError("The guild is unavailable")
+            raise MemberCacheUnavailableError(
+                "Discord reports this server as unavailable"
+            )
 
         needs_member_request = force_fresh or not bool(guild.chunked)
         if needs_member_request:
@@ -278,10 +292,12 @@ class RoleAnalyticsService:
         except GatewayCapabilityUnavailable as error:
             raise MemberIntentRequiredError("The members intent is unavailable") from error
         if getattr(guild, "unavailable", False):
-            raise MemberCacheUnavailableError("The guild is unavailable")
+            raise MemberCacheUnavailableError(
+                "Discord reports this server as unavailable"
+            )
         if expected_token is not None and self._cache_token(guild) != expected_token:
             raise MemberCacheUnavailableError(
-                "The member cache was invalidated during synchronization"
+                "Discord member cache was invalidated during synchronization"
             )
 
     def _resolve_complete_members(
@@ -290,7 +306,9 @@ class RoleAnalyticsService:
         self._require_sync_active(guild)
         members = complete_guild_members(guild, chunked_members)
         if members is None:
-            raise MemberCacheUnavailableError("The member cache is incomplete")
+            raise MemberCacheUnavailableError(
+                describe_incomplete_member_cache(guild, chunked_members)
+            )
         return members
 
     async def member_joined(
