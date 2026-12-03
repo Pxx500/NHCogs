@@ -334,6 +334,8 @@ class RoleAnalyticsCommandTests(unittest.IsolatedAsyncioTestCase):
         cog._sticky_roles = mock.AsyncMock()
         cog._role_analytics_store = mock.AsyncMock()
         cog._role_analytics = mock.Mock()
+        cog._role_analytics.is_syncing.return_value = False
+        cog._role_analytics.format_sync_progress.return_value = None
         cog._role_analytics.has_verified_member_cache.side_effect = (
             lambda guild: not getattr(guild, "unavailable", False) and bool(guild.chunked)
         )
@@ -444,12 +446,52 @@ class RoleAnalyticsCommandTests(unittest.IsolatedAsyncioTestCase):
     async def test_rolesync_refuses_concurrent_sync_before_acknowledgement(self):
         cog = self.make_cog()
         cog._role_analytics.is_syncing.return_value = True
+        cog._role_analytics.format_sync_progress.return_value = (
+            "writing database (98,350 members, stage 4.2s, total 6.5s)"
+        )
         ctx = make_context(FakeGuild(public=True))
 
-        with self.assertRaises(UserFeedbackCheckFailure):
+        with self.assertRaisesRegex(
+            UserFeedbackCheckFailure,
+            r"Role synchronization is already running: writing database \(98,350 members",
+        ):
             await nhmisc.NHMisc.rolesync.callback(cog, ctx)
 
         ctx.send.assert_not_awaited()
+
+    async def test_rolesync_updates_status_message_while_sync_runs(self):
+        cog = self.make_cog()
+        cog._role_analytics.format_sync_progress.return_value = (
+            "chunking members (stage 5.0s, total 5.0s)"
+        )
+        edited = asyncio.Event()
+        seen_contents = []
+
+        async def record_edit(*, content):
+            seen_contents.append(content)
+            edited.set()
+
+        status_message = types.SimpleNamespace(edit=mock.AsyncMock(side_effect=record_edit))
+        ctx = make_context(FakeGuild(public=True))
+        ctx.send.side_effect = [status_message, None]
+
+        async def slow_sync(_guild, *, manual):
+            await asyncio.wait_for(edited.wait(), timeout=1.0)
+            return types.SimpleNamespace(
+                member_count=10,
+                membership_count=20,
+                elapsed_seconds=5.0,
+            )
+
+        cog._role_analytics.sync_guild = mock.AsyncMock(side_effect=slow_sync)
+        with mock.patch.object(nhmisc, "ROLESYNC_PROGRESS_UPDATE_SECONDS", 0.0):
+            await nhmisc.NHMisc.rolesync.callback(cog, ctx)
+
+        status_message.edit.assert_awaited()
+        self.assertIn(
+            "Role synchronization in progress: chunking members",
+            seen_contents[0],
+        )
 
     async def test_rolesync_reports_snapshot_counts_and_elapsed_time(self):
         cog = self.make_cog()
@@ -1173,6 +1215,22 @@ class RoleAnalyticsCommandTests(unittest.IsolatedAsyncioTestCase):
             r"1/50 members \(chunked: no\)",
         ):
             await nhmisc.NHMisc.roleusers.callback(cog, ctx, expression="10")
+
+        cog._role_analytics.invalidate_verified_member_cache.reset_mock()
+        cog._role_analytics.schedule_guild_retry.reset_mock()
+        cog._role_analytics.is_syncing.return_value = True
+        cog._role_analytics.format_sync_progress.return_value = (
+            "chunking members (stage 3.1s, total 3.1s)"
+        )
+        with self.assertRaisesRegex(
+            UserFeedbackCheckFailure,
+            r"while role synchronization is running: chunking members",
+        ):
+            await nhmisc.NHMisc.roleusers.callback(cog, ctx, expression="10")
+        cog._role_analytics.invalidate_verified_member_cache.assert_not_called()
+        cog._role_analytics.schedule_guild_retry.assert_not_called()
+        cog._role_analytics.is_syncing.return_value = False
+        cog._role_analytics.format_sync_progress.return_value = None
 
         guild.chunked = True
         cog._role_analytics_store.count_matching.side_effect = (
