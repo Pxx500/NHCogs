@@ -1,23 +1,22 @@
-import importlib.util
-import sys
+import sqlite3
 import unittest
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-MODULE_PATH = Path(__file__).parents[1] / "NHCogs" / "nhmisc" / "sticky_roles.py"
-SPEC = importlib.util.spec_from_file_location("nhmisc_sticky_role_store_test", MODULE_PATH)
-sticky_roles = importlib.util.module_from_spec(SPEC)
-sys.modules[SPEC.name] = sticky_roles
-SPEC.loader.exec_module(sticky_roles)
+from tests.storage_loader import load_nhmisc_module
+
+sticky_roles = load_nhmisc_module("sticky_roles")
 
 
 class StickyRoleStoreDataDeletionTests(unittest.IsolatedAsyncioTestCase):
     async def test_delete_user_everywhere_removes_roles_from_every_guild(self):
         with TemporaryDirectory() as directory:
-            store = sticky_roles.StickyRoleStore(
-                Path(directory) / "sticky_roles.sqlite3"
-            )
+            db_path = Path(directory) / "sticky_roles.sqlite3"
+            store = sticky_roles.StickyRoleStore(db_path)
             await store.initialize()
+            with closing(sqlite3.connect(db_path)) as conn:
+                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 1)
             await store.replace_member_roles(1, 42, {100, 200})
             await store.replace_member_roles(2, 42, {300})
             await store.replace_member_roles(1, 99, {400})

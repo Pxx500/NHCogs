@@ -1,20 +1,14 @@
 from __future__ import annotations
 
-import importlib.util
 import sqlite3
-import sys
 import unittest
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-MODULE_PATH = Path(__file__).resolve().parents[1] / "NHCogs" / "nhmisc" / "achievement_store.py"
-SPEC = importlib.util.spec_from_file_location("_achievement_store", MODULE_PATH)
-if SPEC is None or SPEC.loader is None:
-    raise RuntimeError("Unable to load achievement store")
-achievement_store = importlib.util.module_from_spec(SPEC)
-sys.modules[SPEC.name] = achievement_store
-SPEC.loader.exec_module(achievement_store)
+from tests.storage_loader import load_nhmisc_module
+
+achievement_store = load_nhmisc_module("achievement_store")
 
 
 class AchievementStoreTests(unittest.IsolatedAsyncioTestCase):

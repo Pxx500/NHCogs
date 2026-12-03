@@ -9,6 +9,60 @@ from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 
+from NHCogs.storage import SQLiteConnectionManager, apply_migrations
+
+
+def _create_role_analytics_schema(connection: sqlite3.Connection) -> None:
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS role_analytics_state (
+            guild_id INTEGER PRIMARY KEY,
+            enabled INTEGER NOT NULL,
+            status TEXT NOT NULL,
+            active_generation INTEGER,
+            last_completed_at TEXT,
+            source_member_count INTEGER,
+            last_error_code TEXT
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS role_analytics_members (
+            guild_id INTEGER NOT NULL,
+            generation INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            is_bot INTEGER NOT NULL,
+            PRIMARY KEY (guild_id, generation, user_id)
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS role_analytics_memberships (
+            guild_id INTEGER NOT NULL,
+            generation INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            role_id INTEGER NOT NULL,
+            PRIMARY KEY (guild_id, generation, user_id, role_id),
+            FOREIGN KEY (guild_id, generation, user_id)
+                REFERENCES role_analytics_members
+                    (guild_id, generation, user_id)
+                ON DELETE CASCADE
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_role_analytics_memberships_role
+            ON role_analytics_memberships
+                (guild_id, generation, role_id, user_id)
+        """
+    )
+
+
+_ROLE_ANALYTICS_MIGRATIONS = (_create_role_analytics_schema,)
+
 
 class SyncStatus(str, Enum):
     DISABLED = "DISABLED"
@@ -44,6 +98,7 @@ class MemberSnapshot:
 class RoleAnalyticsStore:
     def __init__(self, path: Path) -> None:
         self._path = path
+        self._db = SQLiteConnectionManager(self._path)
         self._lock = asyncio.Lock()
         self._state_cache: dict[int, RoleAnalyticsState] = {}
 
@@ -215,56 +270,16 @@ class RoleAnalyticsStore:
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
-        connection = sqlite3.connect(self._path, timeout=30)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA foreign_keys = ON")
-        connection.execute("PRAGMA busy_timeout = 30000")
-        try:
-            with connection:
-                yield connection
-        finally:
-            connection.close()
+        with self._db.transaction() as connection:
+            yield connection
 
     def _initialize_sync(self) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        with self._connection() as connection:
-            connection.execute("PRAGMA journal_mode = WAL")
-            connection.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS role_analytics_state (
-                    guild_id INTEGER PRIMARY KEY,
-                    enabled INTEGER NOT NULL,
-                    status TEXT NOT NULL,
-                    active_generation INTEGER,
-                    last_completed_at TEXT,
-                    source_member_count INTEGER,
-                    last_error_code TEXT
-                );
-
-                CREATE TABLE IF NOT EXISTS role_analytics_members (
-                    guild_id INTEGER NOT NULL,
-                    generation INTEGER NOT NULL,
-                    user_id INTEGER NOT NULL,
-                    is_bot INTEGER NOT NULL,
-                    PRIMARY KEY (guild_id, generation, user_id)
-                );
-
-                CREATE TABLE IF NOT EXISTS role_analytics_memberships (
-                    guild_id INTEGER NOT NULL,
-                    generation INTEGER NOT NULL,
-                    user_id INTEGER NOT NULL,
-                    role_id INTEGER NOT NULL,
-                    PRIMARY KEY (guild_id, generation, user_id, role_id),
-                    FOREIGN KEY (guild_id, generation, user_id)
-                        REFERENCES role_analytics_members
-                            (guild_id, generation, user_id)
-                        ON DELETE CASCADE
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_role_analytics_memberships_role
-                    ON role_analytics_memberships
-                        (guild_id, generation, role_id, user_id);
-                """
+        with self._db.connection() as connection:
+            apply_migrations(
+                connection,
+                _ROLE_ANALYTICS_MIGRATIONS,
+                label="NHMisc role analytics",
             )
 
     def _get_state_sync(self, guild_id: int) -> RoleAnalyticsState:

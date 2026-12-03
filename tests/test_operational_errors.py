@@ -1,15 +1,20 @@
 import importlib.util
 import logging
+import sqlite3
 import sys
 import types
 import unittest
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import mock
 
+from tests.storage_loader import load_shared_storage
 from tests.test_chatchart import nhmisc
 from tests.test_forum_autopin import FakeConfigRoot, FakeGuild, make_support
+
+load_shared_storage()
 
 MODULE_PATH = (
     Path(__file__).parents[1] / "NHCogs" / "operational_errors.py"
@@ -401,6 +406,49 @@ class OperationalErrorReporterTests(unittest.IsolatedAsyncioTestCase):
 
             await reporter.delete_guild(guild_id)
             self.assertEqual(await reporter.active_count(guild_id), 0)
+
+    async def test_format_context_omits_duplicate_channel_mention_when_message_link_is_present(
+        self,
+    ):
+        guild_id = 100
+        with TemporaryDirectory() as directory:
+            db_path = Path(directory) / "operational_errors.sqlite"
+            error_channel = _Channel(999)
+            reporter = operational_errors.OperationalErrorReporter(
+                _Bot(guild_id, _Guild(error_channel, None)),
+                _Config(channel_id=999, maintainer_id=None),
+                db_path,
+                logger=logging.getLogger("test.operational-errors"),
+            )
+            await reporter.initialize()
+            with closing(sqlite3.connect(db_path)) as conn:
+                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 1)
+
+            await reporter.report(
+                guild_id=guild_id,
+                source="CustomCommands",
+                action="read stored custom command",
+                error=RuntimeError("boom"),
+                channel_id=200,
+                message_id=300,
+            )
+            content_with_message = error_channel.send.await_args_list[0].args[0]
+            self.assertIn(
+                "Context: https://discord.com/channels/100/200/300",
+                content_with_message,
+            )
+            self.assertNotIn("<#200>", content_with_message)
+
+            await reporter.report(
+                guild_id=guild_id,
+                source="CustomCommands",
+                action="background cleanup",
+                error=RuntimeError("boom2"),
+                channel_id=200,
+                message_id=None,
+            )
+            content_without_message = error_channel.send.await_args_list[1].args[0]
+            self.assertIn("Context: <#200>", content_without_message)
 
 
 if __name__ == "__main__":

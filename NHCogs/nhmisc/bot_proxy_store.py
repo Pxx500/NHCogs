@@ -10,6 +10,8 @@ from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 
+from NHCogs.storage import SQLiteConnectionManager, apply_migrations
+
 MAX_AVATAR_BYTES = 2 * 1024 * 1024
 MAX_CHARACTER_NAME_LENGTH = 80
 DELETED_USER_ID = 0
@@ -140,9 +142,113 @@ def _validate_avatar(
         raise InvalidCharacter(f"avatar cannot exceed {MAX_AVATAR_BYTES} bytes")
 
 
+def _create_bot_proxy_schema(connection: sqlite3.Connection) -> None:
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS bot_proxy_characters (
+            guild_id INTEGER NOT NULL,
+            name_key TEXT NOT NULL,
+            preset_name TEXT NOT NULL,
+            display_name TEXT NOT NULL,
+            avatar_bytes BLOB,
+            avatar_media_type TEXT,
+            avatar_sha256 TEXT,
+            revision INTEGER NOT NULL,
+            created_by INTEGER NOT NULL,
+            updated_by INTEGER NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (guild_id, name_key)
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE INDEX IF NOT EXISTS bot_proxy_characters_display_order
+        ON bot_proxy_characters (guild_id, name_key)
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS bot_proxy_active_sessions (
+            session_id TEXT PRIMARY KEY,
+            guild_id INTEGER NOT NULL,
+            moderator_id INTEGER NOT NULL,
+            launcher_channel_id INTEGER NOT NULL,
+            launcher_message_id INTEGER NOT NULL,
+            thread_id INTEGER NOT NULL UNIQUE,
+            dashboard_message_id INTEGER NOT NULL,
+            created_at TEXT NOT NULL
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE INDEX IF NOT EXISTS bot_proxy_sessions_by_moderator
+        ON bot_proxy_active_sessions (guild_id, moderator_id, created_at)
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS bot_proxy_webhooks (
+            guild_id INTEGER NOT NULL,
+            parent_channel_id INTEGER NOT NULL,
+            webhook_id INTEGER NOT NULL,
+            PRIMARY KEY (guild_id, parent_channel_id)
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS bot_proxy_messages (
+            guild_id INTEGER NOT NULL,
+            channel_id INTEGER NOT NULL,
+            message_id INTEGER NOT NULL,
+            moderator_id INTEGER NOT NULL,
+            sender TEXT NOT NULL CHECK (sender IN ('bot', 'character')),
+            webhook_id INTEGER,
+            content TEXT NOT NULL,
+            original_content TEXT NOT NULL,
+            reply_message_id INTEGER,
+            character_preset_name TEXT,
+            character_display_name TEXT,
+            avatar_sha256 TEXT,
+            revision INTEGER NOT NULL,
+            created_at TEXT NOT NULL,
+            edited_by INTEGER,
+            edited_at TEXT,
+            deleted_by INTEGER,
+            deleted_at TEXT,
+            transition_token TEXT,
+            transition_started_at TEXT,
+            PRIMARY KEY (guild_id, channel_id, message_id)
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS bot_proxy_message_events (
+            guild_id INTEGER NOT NULL,
+            channel_id INTEGER NOT NULL,
+            message_id INTEGER NOT NULL,
+            revision INTEGER NOT NULL,
+            action TEXT NOT NULL CHECK (action IN ('sent', 'edited', 'deleted')),
+            content TEXT NOT NULL,
+            moderator_id INTEGER NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (guild_id, channel_id, message_id, revision)
+        )
+        """
+    )
+
+
+_BOT_PROXY_MIGRATIONS = (_create_bot_proxy_schema,)
+
+
 class BotProxyStore:
     def __init__(self, path: Path) -> None:
         self._path = path
+        self._db = SQLiteConnectionManager(self._path)
         self._lock = asyncio.Lock()
 
     async def initialize(self) -> None:
@@ -331,97 +437,17 @@ class BotProxyStore:
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
-        connection = sqlite3.connect(self._path, timeout=30)
-        connection.row_factory = sqlite3.Row
-        try:
+        with self._db.connection() as connection:
             yield connection
-        finally:
-            connection.close()
 
     def _initialize_sync(self) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         with self._connection() as connection:
-            connection.execute("PRAGMA journal_mode = WAL")
-            connection.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS bot_proxy_characters (
-                    guild_id INTEGER NOT NULL,
-                    name_key TEXT NOT NULL,
-                    preset_name TEXT NOT NULL,
-                    display_name TEXT NOT NULL,
-                    avatar_bytes BLOB,
-                    avatar_media_type TEXT,
-                    avatar_sha256 TEXT,
-                    revision INTEGER NOT NULL,
-                    created_by INTEGER NOT NULL,
-                    updated_by INTEGER NOT NULL,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL,
-                    PRIMARY KEY (guild_id, name_key)
-                );
-
-                CREATE INDEX IF NOT EXISTS bot_proxy_characters_display_order
-                ON bot_proxy_characters (guild_id, name_key);
-
-                CREATE TABLE IF NOT EXISTS bot_proxy_active_sessions (
-                    session_id TEXT PRIMARY KEY,
-                    guild_id INTEGER NOT NULL,
-                    moderator_id INTEGER NOT NULL,
-                    launcher_channel_id INTEGER NOT NULL,
-                    launcher_message_id INTEGER NOT NULL,
-                    thread_id INTEGER NOT NULL UNIQUE,
-                    dashboard_message_id INTEGER NOT NULL,
-                    created_at TEXT NOT NULL
-                );
-
-                CREATE INDEX IF NOT EXISTS bot_proxy_sessions_by_moderator
-                ON bot_proxy_active_sessions (guild_id, moderator_id, created_at);
-
-                CREATE TABLE IF NOT EXISTS bot_proxy_webhooks (
-                    guild_id INTEGER NOT NULL,
-                    parent_channel_id INTEGER NOT NULL,
-                    webhook_id INTEGER NOT NULL,
-                    PRIMARY KEY (guild_id, parent_channel_id)
-                );
-
-                CREATE TABLE IF NOT EXISTS bot_proxy_messages (
-                    guild_id INTEGER NOT NULL,
-                    channel_id INTEGER NOT NULL,
-                    message_id INTEGER NOT NULL,
-                    moderator_id INTEGER NOT NULL,
-                    sender TEXT NOT NULL CHECK (sender IN ('bot', 'character')),
-                    webhook_id INTEGER,
-                    content TEXT NOT NULL,
-                    original_content TEXT NOT NULL,
-                    reply_message_id INTEGER,
-                    character_preset_name TEXT,
-                    character_display_name TEXT,
-                    avatar_sha256 TEXT,
-                    revision INTEGER NOT NULL,
-                    created_at TEXT NOT NULL,
-                    edited_by INTEGER,
-                    edited_at TEXT,
-                    deleted_by INTEGER,
-                    deleted_at TEXT,
-                    transition_token TEXT,
-                    transition_started_at TEXT,
-                    PRIMARY KEY (guild_id, channel_id, message_id)
-                );
-
-                CREATE TABLE IF NOT EXISTS bot_proxy_message_events (
-                    guild_id INTEGER NOT NULL,
-                    channel_id INTEGER NOT NULL,
-                    message_id INTEGER NOT NULL,
-                    revision INTEGER NOT NULL,
-                    action TEXT NOT NULL CHECK (action IN ('sent', 'edited', 'deleted')),
-                    content TEXT NOT NULL,
-                    moderator_id INTEGER NOT NULL,
-                    created_at TEXT NOT NULL,
-                    PRIMARY KEY (guild_id, channel_id, message_id, revision)
-                );
-                """
+            apply_migrations(
+                connection,
+                _BOT_PROXY_MIGRATIONS,
+                label="NHMisc bot proxy",
             )
-            connection.commit()
 
     def _create_character_sync(
         self,
