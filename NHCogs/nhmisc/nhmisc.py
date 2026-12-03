@@ -3029,6 +3029,12 @@ class NHMisc(commands.Cog):
             raise commands.UserFeedbackCheckFailure(
                 "Achievement data is still initializing. Run `!rolesync discord` first"
             )
+        try:
+            require(self.bot, "members")
+        except GatewayCapabilityUnavailable as error:
+            raise commands.UserFeedbackCheckFailure(
+                "Missing proofs export requires the Server Members intent"
+            ) from error
         members = await self._resolve_guild_members(ctx.guild)
         if members is None:
             raise commands.UserFeedbackCheckFailure(

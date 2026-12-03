@@ -1186,6 +1186,23 @@ class RoleAnalyticsCommandTests(unittest.IsolatedAsyncioTestCase):
         ]
         self.assertEqual(resumed_listeners, ["on_resumed"])
 
+        cog = self.make_cog()
+        cog._role_analytics.member_roles_changed = mock.AsyncMock()
+        guild = FakeGuild()
+        before = FakeMember(1, (10,))
+        before.guild = guild
+        after = FakeMember(1, (10,))
+        after.guild = guild
+
+        await cog.on_role_analytics_member_update(before, after)
+        cog._role_analytics.member_roles_changed.assert_not_called()
+
+        after.roles.append(FakeRole(20))
+        await cog.on_role_analytics_member_update(before, after)
+        cog._role_analytics.member_roles_changed.assert_called_once_with(
+            guild.id, after, guild.default_role.id
+        )
+
     async def test_overlapping_on_resumed_coalesces_into_a_second_reconciliation_pass(self):
         cog = self.make_cog()
         guild = FakeGuild()
@@ -1213,23 +1230,6 @@ class RoleAnalyticsCommandTests(unittest.IsolatedAsyncioTestCase):
         await first
         self.assertEqual(calls, 2)
         self.assertEqual(cog._reconcile_achievement_roles_for_guild.await_count, 2)
-
-        cog = self.make_cog()
-        cog._role_analytics.member_roles_changed = mock.AsyncMock()
-        guild = FakeGuild()
-        before = FakeMember(1, (10,))
-        before.guild = guild
-        after = FakeMember(1, (10,))
-        after.guild = guild
-
-        await cog.on_role_analytics_member_update(before, after)
-        cog._role_analytics.member_roles_changed.assert_not_called()
-
-        after.roles.append(FakeRole(20))
-        await cog.on_role_analytics_member_update(before, after)
-        cog._role_analytics.member_roles_changed.assert_called_once_with(
-            guild.id, after, guild.default_role.id
-        )
 
     async def test_data_deletion_removes_user_from_all_guilds(self):
         with TemporaryDirectory() as directory:

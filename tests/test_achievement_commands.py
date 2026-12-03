@@ -725,6 +725,10 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
             list_missing_stargate_proofs=mock.AsyncMock(return_value=missing),
         )
         cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = SimpleNamespace(
+            intents=SimpleNamespace(members=True),
+            _nhcogs_gateway_grants={"members": True},
+        )
         cog._achievement_store = store
         cog._send_moderation_log = mock.AsyncMock()
         ctx = SimpleNamespace(guild=guild, channel=channel, send=mock.AsyncMock())
@@ -787,6 +791,10 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
             )
         )
         cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = SimpleNamespace(
+            intents=SimpleNamespace(members=True),
+            _nhcogs_gateway_grants={"members": True},
+        )
         cog._achievement_store = SimpleNamespace(
             is_bootstrapped=mock.AsyncMock(return_value=True),
             list_missing_stargate_proofs=mock.AsyncMock(return_value={999: (1,)}),
@@ -820,6 +828,10 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
             list_missing_stargate_proofs=mock.AsyncMock(),
         )
         cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = SimpleNamespace(
+            intents=SimpleNamespace(members=True),
+            _nhcogs_gateway_grants={"members": True},
+        )
         cog._achievement_store = store
         ctx = SimpleNamespace(guild=guild, channel=channel, send=mock.AsyncMock())
 
@@ -860,9 +872,24 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
             list_missing_stargate_proofs=mock.AsyncMock(return_value={1: (1,), 999: (2,)}),
         )
         cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = SimpleNamespace(
+            intents=SimpleNamespace(members=False),
+            _nhcogs_gateway_grants={"members": False},
+        )
         cog._achievement_store = store
         ctx = SimpleNamespace(guild=guild, channel=channel, send=mock.AsyncMock())
 
+        with self.assertRaisesRegex(
+            nhmisc.commands.UserFeedbackCheckFailure,
+            "Server Members intent",
+        ):
+            await nhmisc.NHMisc.achievement_missingproofs(cog, ctx)
+        guild.chunk.assert_not_awaited()
+
+        cog.bot = SimpleNamespace(
+            intents=SimpleNamespace(members=True),
+            _nhcogs_gateway_grants={"members": True},
+        )
         with mock.patch.object(nhmisc.discord, "File", _CapturedFile, create=True):
             await nhmisc.NHMisc.achievement_missingproofs(cog, ctx)
 
