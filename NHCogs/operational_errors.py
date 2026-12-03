@@ -359,14 +359,131 @@ class OperationalErrorReporter:
     async def active_count(self, guild_id: int) -> int:
         return await asyncio.to_thread(self._active_count_sync, guild_id)
 
-    async def delete_guild(self, guild_id: int) -> None:
-        await asyncio.to_thread(self._delete_guild_sync, guild_id)
+    async def delete_guild(
+        self, guild_id: int, *, source: str | None = None
+    ) -> None:
+        await asyncio.to_thread(self._delete_guild_sync, guild_id, source)
 
-    def _delete_guild_sync(self, guild_id: int) -> None:
+    async def migrate_from(self, source_database_path: Path) -> int:
+        return await asyncio.to_thread(
+            self._migrate_from_sync, Path(source_database_path)
+        )
+
+    def _delete_guild_sync(
+        self, guild_id: int, source: str | None = None
+    ) -> None:
         with closing(self._connect()) as connection, connection:
-            connection.execute(
-                "DELETE FROM operational_failures WHERE guild_id = ?", (guild_id,)
-            )
+            if source is None:
+                connection.execute(
+                    "DELETE FROM operational_failures WHERE guild_id = ?", (guild_id,)
+                )
+            else:
+                connection.execute(
+                    """DELETE FROM operational_failures
+                       WHERE guild_id = ? AND source = ?""",
+                    (guild_id, source),
+                )
+
+    def _migrate_from_sync(self, source_database_path: Path) -> int:
+        source = Path(source_database_path)
+        if not source.exists() or source.resolve() == self._database_path.resolve():
+            return 0
+        with closing(sqlite3.connect(source)) as legacy:
+            has_table = legacy.execute(
+                """SELECT 1 FROM sqlite_master
+                   WHERE type = 'table' AND name = 'operational_failures'"""
+            ).fetchone()
+        if has_table is None:
+            return 0
+        self._initialize_sync()
+        with closing(self._connect()) as connection:
+            connection.isolation_level = None
+            connection.execute("ATTACH DATABASE ? AS legacy", (str(source),))
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                try:
+                    rows = connection.execute(
+                        """SELECT * FROM legacy.operational_failures
+                           ORDER BY failure_id ASC"""
+                    ).fetchall()
+                    for row in rows:
+                        self._import_legacy_row(connection, row)
+                    connection.execute("DROP TABLE legacy.operational_failures")
+                except BaseException:
+                    if connection.in_transaction:
+                        connection.execute("ROLLBACK")
+                    raise
+                connection.execute("COMMIT")
+            finally:
+                connection.execute("DETACH DATABASE legacy")
+        return len(rows)
+
+    @staticmethod
+    def _import_legacy_row(connection: sqlite3.Connection, row: sqlite3.Row) -> None:
+        if row["recovered_at"] is None:
+            existing = connection.execute(
+                """SELECT * FROM main.operational_failures
+                   WHERE guild_id = ? AND fingerprint = ? AND recovered_at IS NULL""",
+                (row["guild_id"], row["fingerprint"]),
+            ).fetchone()
+            if existing is not None:
+                existing_first = _datetime(existing["first_seen_at"])
+                legacy_first = _datetime(row["first_seen_at"])
+                first_seen_at = (
+                    row["first_seen_at"]
+                    if existing_first is None
+                    or (legacy_first is not None and legacy_first < existing_first)
+                    else existing["first_seen_at"]
+                )
+                existing_last = _datetime(existing["last_seen_at"])
+                legacy_last = _datetime(row["last_seen_at"])
+                use_legacy_latest = existing_last is None or (
+                    legacy_last is not None and legacy_last > existing_last
+                )
+                connection.execute(
+                    """UPDATE main.operational_failures
+                       SET summary = ?, first_seen_at = ?, last_seen_at = ?,
+                           occurrences = occurrences + ?,
+                           channel_id = ?, thread_id = ?, message_id = ?
+                       WHERE failure_id = ?""",
+                    (
+                        row["summary"] if use_legacy_latest else existing["summary"],
+                        first_seen_at,
+                        (
+                            row["last_seen_at"]
+                            if use_legacy_latest
+                            else existing["last_seen_at"]
+                        ),
+                        row["occurrences"],
+                        row["channel_id"] if use_legacy_latest else existing["channel_id"],
+                        row["thread_id"] if use_legacy_latest else existing["thread_id"],
+                        row["message_id"] if use_legacy_latest else existing["message_id"],
+                        existing["failure_id"],
+                    ),
+                )
+                return
+        connection.execute(
+            """INSERT INTO main.operational_failures
+               (guild_id, fingerprint, source, action, summary, exception_type,
+                first_seen_at, last_seen_at, occurrences, recovered_at,
+                channel_id, thread_id, message_id)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                row["guild_id"],
+                row["fingerprint"],
+                row["source"],
+                row["action"],
+                row["summary"],
+                row["exception_type"],
+                row["first_seen_at"],
+                row["last_seen_at"],
+                row["occurrences"],
+                row["recovered_at"],
+                row["channel_id"],
+                row["thread_id"],
+                row["message_id"],
+            ),
+        )
 
     def _active_count_sync(self, guild_id: int) -> int:
         with closing(self._connect()) as connection:

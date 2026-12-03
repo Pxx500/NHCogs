@@ -4,7 +4,7 @@ Detect scam messages, review evidence, intercept animated images, monitor young 
 
 ## Setup
 
-Honeypot loads through the combined `NHCogs` extension. Requires Red 3.5.23+ and Python 3.10+. Downloader installs dependencies, including AAA3A_utils, Pillow, and the AVIF plugin.
+Honeypot loads through the combined `NHCogs` extension. Requires Red 3.5.23+ and Python 3.10+. Downloader installs dependencies, including Pillow and the AVIF plugin.
 
 ```text
 [p]load downloader
@@ -275,7 +275,6 @@ Groups: `[p]honeypot research`, `[p]honeypot debug`, `[p]honeypot debug imagesca
 | `[p]honeypot debug imagescan dump` | Export image-review events, sample files, and dates |
 | `[p]honeypot debug imagescan importtpzip` | Import TP images from ZIPs attached to the command |
 | `[p]honeypot debug imagescan cleanup_events [confirm]` | Preview event-file cleanup. Supply literal `confirm` to delete, leaving samples intact |
-| `[p]honeypot debug exportjoinwatch` | Copy JoinWatch live rows back into Config. Bot owner only |
 | `[p]honeypot debug resetstats` | Reset stored Honeypot counters |
 
 Run `[p]honeypot research dump` without arguments in a private moderator channel to see the full syntax and available options.
@@ -327,9 +326,7 @@ Image-review exports contain SQLite, JSONL, and files scoped to the requested se
 They include a consistent database snapshot, including committed WAL data, without
 records or files from other servers. Creating an export does not remove reference samples.
 
-JoinWatch keeps active incident and attempt metadata and verification outcomes in `joinwatch_live_state` in the case SQLite store, one row per account and kind (`verified`, `pending_role`, or `pending_assignment`). The three guild Config maps stay registered so they are not pruned, and they are cleared only after a cog load has copied them and checked every user id, incident id, and payload. That load runs on `[p]reload` as well as a process start. A guild already marked `sqlite` is not copied again, so a repeated reload cannot replace live rows from Config. An empty Config is never copied over SQLite. If the copy does not match, the rows are discarded, Config stays in service, and an operational failure is recorded.
-
-The same transaction stores a one-time backup of the three maps in `joinwatch_live_backup` before Config is cleared. A later failure cannot remove the only copy. Backups expire after 7 days, on the next cog load. Leaving a guild deletes that guild's backup immediately. Ordinary and strict user requests redact the user's optional profile and activity snapshots in the backup while preserving its age and restriction state. Stronger deletion requests leave the backup until expiry. `[p]honeypot debug exportjoinwatch` copies the live rows back into the three Config keys and clears the marker. `restore_live_backup` does the same from the snapshot. Both write Config before clearing the marker, so a crash in between can be retried while the backup still exists. Clearing the marker also removes obsolete live SQLite rows in the same transaction. A later export or restore does nothing while Config is already the source. User-data deletion erases active and inactive live copies in Config and SQLite, including moderator references and retained guilds outside the bot's current guild cache.
+JoinWatch keeps active incident and attempt metadata and verification outcomes in `joinwatch_live_state` in the case SQLite store, one row per account and kind (`verified`, `pending_role`, or `pending_assignment`). On cog load, any residual legacy JoinWatch maps still present in guild Config are imported one-way without overwriting existing SQLite rows, verified, and cleared from Config before unknown-key pruning runs. User-data deletion erases live SQLite rows and moderator references across guilds, including retained guilds outside the bot's current guild cache.
 
 Auxiliary first-observed joins and frozen wave execution state use the same case SQLite store, outside the configuration read by message detectors. First-observed joins are one row per account. The earlier JSON document stays in that database after its rows have been checked, and joins read and write the rows. Current challenge images and answers are retained only with their active check, not in audit logs or evidence archives. Live first-join observations and settled waves are retained for 90 days. Imported history remains explicitly retained for historical analysis. User-data deletion removes the corresponding observations, that account from the retained JSON document, results, and wave references. Leaving a guild clears pending JoinWatch work and verification history so rejoining doesn't revive stale enforcement.
 

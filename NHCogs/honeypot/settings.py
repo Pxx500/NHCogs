@@ -188,14 +188,7 @@ DEFAULTS: Mapping[str, object] = MappingProxyType(
         "joinwatch_auto_role_random_delay_enabled": False,
         "joinwatch_auto_role_random_delay_min_minutes": 1,
         "joinwatch_auto_role_random_delay_max_minutes": 10,
-        # TODO(cleanup PR #148): retire the two joinwatch_pending_* maps and
-        # joinwatch_verified_members when Config rollback is removed. Preserve
-        # the one-way upgrade import and run it before unknown-key pruning.
-        # Remove _JOINWATCH_MEMBER_MAPS and its read filter with these defaults.
-        "joinwatch_pending_role_assignments": {},
-        "joinwatch_pending_roles": {},
         "joinwatch_captcha_enabled": False,
-        "joinwatch_verified_members": {},
         "captcha_channel": None,
         "captcha_log_channel": None,
         "captcha_panel_channel_id": None,
@@ -553,14 +546,6 @@ class GuildSettings:
         )
 
 
-# Member maps grow with the guild. Hot paths must not ask the config driver for them.
-_JOINWATCH_MEMBER_MAPS = frozenset(
-    {
-        "joinwatch_pending_role_assignments",
-        "joinwatch_pending_roles",
-        "joinwatch_verified_members",
-    }
-)
 # Red merges a dict default in place. A private sentinel keeps DEFAULTS untouched.
 _UNSET = object()
 
@@ -625,11 +610,9 @@ JOINWATCH_SETTING_KEYS = frozenset(
 async def read_guild_settings(
     group, *, keys: frozenset[str] | None = None
 ) -> GuildSettings:
-    """Settings for a hot path, without the JoinWatch member maps."""
+    """Read guild settings for a hot path."""
     raw = {}
     for key, default in DEFAULTS.items():
-        if key in _JOINWATCH_MEMBER_MAPS:
-            continue
         if keys is not None and key not in keys:
             raw[key] = default
             continue

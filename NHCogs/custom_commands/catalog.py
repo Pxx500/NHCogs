@@ -15,7 +15,6 @@ from uuid import uuid4
 from NHCogs.storage import SQLiteConnectionManager
 
 from .arguments import ArgumentSignatureError, argument_signature
-from .migration_state import MigrationPhase
 
 PREVIEW_LENGTH = 56
 MAX_NAME_LENGTH = 100
@@ -261,7 +260,8 @@ class CustomCommandCatalog:
                        FOREIGN KEY (guild_id, command_name)
                            REFERENCES custom_commands(guild_id, name)
                            ON DELETE CASCADE
-                   );"""
+                   );
+                   DROP TABLE IF EXISTS custom_command_migration_state;"""
             )
 
     async def record_usage(
@@ -927,25 +927,11 @@ class CustomCommandCatalog:
             return author_result.rowcount + len(editor_rows) + redacted_accesses
 
     async def import_all(self, commands: Sequence[CustomCommand]) -> None:
-        await asyncio.to_thread(self._import_all_sync, tuple(commands), None)
-
-    async def import_migration(
-        self,
-        commands: Sequence[CustomCommand],
-        *,
-        source_digest: str,
-        destination_digest: str,
-    ) -> None:
-        await asyncio.to_thread(
-            self._import_all_sync,
-            tuple(commands),
-            (source_digest, destination_digest),
-        )
+        await asyncio.to_thread(self._import_all_sync, tuple(commands))
 
     def _import_all_sync(
         self,
         commands: tuple[CustomCommand, ...],
-        migration_digests: tuple[str, str] | None,
     ) -> None:
         validated = []
         seen: set[tuple[int, str]] = set()
@@ -989,23 +975,6 @@ class CustomCommandCatalog:
             raise RuntimeError("Imported custom commands changed during validation")
         with self._db.transaction() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            if migration_digests is not None:
-                source_digest, _destination_digest = migration_digests
-                state = connection.execute(
-                    """SELECT phase, source_digest
-                       FROM custom_command_migration_state WHERE singleton = 1"""
-                ).fetchone()
-                if (
-                    state is None
-                    or state["phase"] != MigrationPhase.PLANNED.value
-                    or state["source_digest"] != source_digest
-                ):
-                    raise RuntimeError("Migration plan state changed before import")
-                existing_count = connection.execute(
-                    "SELECT COUNT(*) FROM custom_commands"
-                ).fetchone()[0]
-                if existing_count:
-                    raise RuntimeError("Migration destination is not empty")
             for command in validated:
                 if self._command_exists(connection, command.guild_id, command.name):
                     raise CommandExists(command.name)
@@ -1023,33 +992,9 @@ class CustomCommandCatalog:
                     editors=command.editors,
                     access=command.access,
                 )
-            if migration_digests is None:
-                stored = tuple(
-                    self._read_command(connection, command.guild_id, command.name)
-                    for command in validated
-                )
-                expected_stored = tuple(validated)
-            else:
-                imported_keys = connection.execute(
-                    "SELECT guild_id, name FROM custom_commands ORDER BY guild_id, name"
-                ).fetchall()
-                stored = tuple(
-                    self._read_command(connection, row["guild_id"], row["name"])
-                    for row in imported_keys
-                )
-                expected_stored = expected_commands
-            if stored != expected_stored:
+            stored = tuple(
+                self._read_command(connection, command.guild_id, command.name)
+                for command in validated
+            )
+            if stored != tuple(validated):
                 raise RuntimeError("Imported custom commands failed read-back verification")
-            if migration_digests is not None:
-                source_digest, destination_digest = migration_digests
-                connection.execute(
-                    """UPDATE custom_command_migration_state
-                       SET phase = ?, source_digest = ?, destination_digest = ?,
-                           updated_at = ? WHERE singleton = 1""",
-                    (
-                        MigrationPhase.IMPORTED_NOT_ACTIVE.value,
-                        source_digest,
-                        destination_digest,
-                        datetime.now(timezone.utc).isoformat(),
-                    ),
-                )

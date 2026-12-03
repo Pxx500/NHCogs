@@ -170,7 +170,7 @@ async def setup(bot: Red) -> None:
 
 
 async def teardown(bot: Red) -> None:
-    for name in ("Cleanup", "CustomCommands", "CustomCommandsMigration"):
+    for name in ("Cleanup", "CustomCommands"):
         cog = bot.get_cog(name)
         if cog is None:
             continue

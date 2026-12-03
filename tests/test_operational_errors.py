@@ -1,8 +1,11 @@
 import importlib.util
 import logging
+import sqlite3
 import sys
 import types
 import unittest
+from contextlib import closing
+from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -371,6 +374,169 @@ class OperationalErrorReporterTests(unittest.IsolatedAsyncioTestCase):
                 action="nhmisc log voice",
             )
             self.assertEqual(await reopened.operational_errors.active_count(guild.id), 0)
+
+    async def test_migrate_from_transfers_rows_merges_open_conflicts_and_drops_legacy(self):
+        guild_id = 100
+        with TemporaryDirectory() as directory:
+            legacy_path = Path(directory) / "moderation.sqlite"
+            shared_path = Path(directory) / "operational_errors.sqlite"
+            bot = _Bot(guild_id, _Guild(_Channel(200), None))
+            config = _Config(channel_id=None, maintainer_id=None)
+            logger = logging.getLogger("test.operational-errors")
+
+            legacy = operational_errors.OperationalErrorReporter(
+                bot, config, legacy_path, logger=logger
+            )
+            shared = operational_errors.OperationalErrorReporter(
+                bot, config, shared_path, logger=logger
+            )
+            await legacy.initialize()
+            await shared.initialize()
+
+            t1 = datetime(2026, 1, 1, 10, 0, tzinfo=timezone.utc)
+            t2 = datetime(2026, 1, 1, 11, 0, tzinfo=timezone.utc)
+            t3 = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
+            fp_conflict = legacy._fingerprint(
+                source="NHModeration",
+                action="startup sync",
+                summary="timeout",
+                exception_type="RuntimeError",
+            )
+            fp_open = legacy._fingerprint(
+                source="NHModeration",
+                action="weekly reconciliation",
+                summary="db busy",
+                exception_type="RuntimeError",
+            )
+            fp_closed = legacy._fingerprint(
+                source="NHModeration",
+                action="repair",
+                summary="old failure",
+                exception_type="RuntimeError",
+            )
+            legacy._record_sync(
+                guild_id=guild_id,
+                fingerprint=fp_conflict,
+                source="NHModeration",
+                action="startup sync",
+                summary="timeout",
+                exception_type="RuntimeError",
+                occurred_at=t1,
+                channel_id=10,
+                thread_id=None,
+                message_id=None,
+            )
+            legacy._record_sync(
+                guild_id=guild_id,
+                fingerprint=fp_conflict,
+                source="NHModeration",
+                action="startup sync",
+                summary="timeout",
+                exception_type="RuntimeError",
+                occurred_at=t3,
+                channel_id=30,
+                thread_id=None,
+                message_id=300,
+            )
+            legacy._record_sync(
+                guild_id=guild_id,
+                fingerprint=fp_open,
+                source="NHModeration",
+                action="weekly reconciliation",
+                summary="db busy",
+                exception_type="RuntimeError",
+                occurred_at=t2,
+                channel_id=20,
+                thread_id=None,
+                message_id=None,
+            )
+            legacy._record_sync(
+                guild_id=guild_id,
+                fingerprint=fp_closed,
+                source="NHModeration",
+                action="repair",
+                summary="old failure",
+                exception_type="RuntimeError",
+                occurred_at=t1,
+                channel_id=None,
+                thread_id=None,
+                message_id=None,
+            )
+            await legacy.mark_recovered(guild_id=guild_id, fingerprint=fp_closed)
+            shared._record_sync(
+                guild_id=guild_id,
+                fingerprint=fp_conflict,
+                source="NHModeration",
+                action="startup sync",
+                summary="timeout",
+                exception_type="RuntimeError",
+                occurred_at=t2,
+                channel_id=20,
+                thread_id=None,
+                message_id=200,
+            )
+
+            migrated = await shared.migrate_from(legacy_path)
+            self.assertEqual(migrated, 3)
+            self.assertEqual(await shared.migrate_from(legacy_path), 0)
+            self.assertEqual(await shared.active_count(guild_id), 2)
+
+            with closing(sqlite3.connect(legacy_path)) as conn:
+                legacy_table = conn.execute(
+                    """SELECT name FROM sqlite_master
+                       WHERE type = 'table' AND name = 'operational_failures'"""
+                ).fetchone()
+            self.assertIsNone(legacy_table)
+
+            with closing(sqlite3.connect(shared_path)) as conn:
+                conn.row_factory = sqlite3.Row
+                merged = conn.execute(
+                    """SELECT * FROM operational_failures
+                       WHERE guild_id = ? AND fingerprint = ? AND recovered_at IS NULL""",
+                    (guild_id, fp_conflict),
+                ).fetchone()
+                closed = conn.execute(
+                    """SELECT * FROM operational_failures
+                       WHERE guild_id = ? AND fingerprint = ? AND recovered_at IS NOT NULL""",
+                    (guild_id, fp_closed),
+                ).fetchone()
+            self.assertIsNotNone(merged)
+            self.assertEqual(merged["occurrences"], 3)
+            self.assertEqual(merged["first_seen_at"], t1.isoformat())
+            self.assertEqual(merged["last_seen_at"], t3.isoformat())
+            self.assertEqual(merged["channel_id"], 30)
+            self.assertEqual(merged["message_id"], 300)
+            self.assertIsNotNone(closed)
+
+    async def test_delete_guild_respects_optional_source_filter(self):
+        guild_id = 100
+        with TemporaryDirectory() as directory:
+            reporter = operational_errors.OperationalErrorReporter(
+                _Bot(guild_id, _Guild(_Channel(200), None)),
+                _Config(channel_id=None, maintainer_id=None),
+                Path(directory) / "operational_errors.sqlite",
+                logger=logging.getLogger("test.operational-errors"),
+            )
+            await reporter.initialize()
+            await reporter.report(
+                guild_id=guild_id,
+                source="NHModeration",
+                action="startup sync",
+                error=RuntimeError("mod fail"),
+            )
+            await reporter.report(
+                guild_id=guild_id,
+                source="NHMisc",
+                action="voice log",
+                error=RuntimeError("misc fail"),
+            )
+            self.assertEqual(await reporter.active_count(guild_id), 2)
+
+            await reporter.delete_guild(guild_id, source="NHModeration")
+            self.assertEqual(await reporter.active_count(guild_id), 1)
+
+            await reporter.delete_guild(guild_id)
+            self.assertEqual(await reporter.active_count(guild_id), 0)
 
 
 if __name__ == "__main__":

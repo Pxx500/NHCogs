@@ -10,7 +10,12 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import mock
 
-from tests.harness import _Bot, _isolated_honeypot_modules, _operational_support
+from tests.harness import (
+    SQLiteLiveMap,
+    _Bot,
+    _isolated_honeypot_modules,
+    _operational_support,
+)
 from tests.test_joinwatch_rejoin import _RawGuildConfig
 
 
@@ -164,28 +169,28 @@ class JoinwatchRetryTests(unittest.IsolatedAsyncioTestCase):
                     }
                 }
                 stats = {}
-                raw_config = {
-                    "dry_run": False,
-                    "joinwatch_auto_role_enabled": True,
-                    "joinwatch_auto_role_id": 501,
-                    "joinwatch_auto_role_timer_minutes": 30,
-                    "joinwatch_auto_role_action": "kick",
-                    "joinwatch_pending_role_assignments": assignments,
-                    "joinwatch_pending_roles": roles,
-                }
                 guild_config = _RawGuildConfig(
-                    all=mock.AsyncMock(return_value=raw_config),
-                    joinwatch_pending_role_assignments=lambda: self._Store(assignments),
-                    joinwatch_pending_roles=lambda: self._Store(roles),
+                    all=mock.AsyncMock(
+                        return_value={
+                            "dry_run": False,
+                            "joinwatch_auto_role_enabled": True,
+                            "joinwatch_auto_role_id": 501,
+                            "joinwatch_auto_role_timer_minutes": 30,
+                            "joinwatch_auto_role_action": "kick",
+                        }
+                    ),
                     stats=lambda: self._Store(stats),
                 )
                 bot = _Bot()
-                bot.guilds = [guild]
-                bot.owner_ids = ()
+                bot.guilds, bot.owner_ids = [guild], ()
                 bot.is_mod = mock.AsyncMock(return_value=False)
                 bot.is_admin = mock.AsyncMock(return_value=False)
                 cog = honeypot.Honeypot(bot, _operational_support())
                 cog._case_store.initialize()
+                assignments = SQLiteLiveMap(
+                    cog._case_store, guild.id, "pending_assignment", assignments
+                )
+                roles = SQLiteLiveMap(cog._case_store, guild.id, "pending_role", roles)
                 cog.config = SimpleNamespace(guild=lambda _guild: guild_config)
                 cog._record_daily_stat = mock.AsyncMock()
 
@@ -304,7 +309,10 @@ class JoinwatchRetryTests(unittest.IsolatedAsyncioTestCase):
                     id=100,
                     get_role=mock.Mock(return_value=role),
                 )
+                store = honeypot.DetectionCaseStore(Path(directory) / "delayed.sqlite")
+                store.initialize()
                 cog = SimpleNamespace(
+                    _case_store=store,
                     _get_member_or_fetch=mock.AsyncMock(return_value=member),
                     _is_protected_member=mock.AsyncMock(return_value=False),
                     _punitive_effect_allowed=mock.AsyncMock(return_value=True),
@@ -320,6 +328,7 @@ class JoinwatchRetryTests(unittest.IsolatedAsyncioTestCase):
                     now,
                     {"expires_at": (now + timedelta(minutes=30)).isoformat()},
                 )
+                store.upsert(guild.id, member.id, "pending_assignment", action.data)
                 cog.config = SimpleNamespace(
                     guild=lambda _guild: SimpleNamespace(
                         all=mock.AsyncMock(
@@ -380,7 +389,12 @@ class JoinwatchRetryTests(unittest.IsolatedAsyncioTestCase):
                     joinwatch_pending_role_assignments=lambda: self._Store(assignments),
                     joinwatch_pending_roles=lambda: self._Store(roles),
                 )
+                store = honeypot.DetectionCaseStore(Path(directory) / "settles.sqlite")
+                store.initialize()
+                assignments = SQLiteLiveMap(store, guild.id, "pending_assignment", assignments)
+                roles = SQLiteLiveMap(store, guild.id, "pending_role", roles)
                 cog = SimpleNamespace(
+                    _case_store=store,
                     config=SimpleNamespace(guild=mock.Mock(return_value=guild_config)),
                     _get_member_or_fetch=mock.AsyncMock(return_value=member),
                     _is_protected_member=mock.AsyncMock(return_value=False),
@@ -438,8 +452,12 @@ class JoinwatchRetryTests(unittest.IsolatedAsyncioTestCase):
                 cog._case_store = honeypot.DetectionCaseStore(Path(directory) / "joinwatch.sqlite")
                 await asyncio.to_thread(cog._case_store.initialize)
                 guild = SimpleNamespace(id=100)
-                assignments = {"200": {"retry_count": 0}}
-                roles = {"200": {"retry_count": 0}}
+                assignments = SQLiteLiveMap(
+                    cog._case_store, guild.id, "pending_assignment", {"200": {"retry_count": 0}}
+                )
+                roles = SQLiteLiveMap(
+                    cog._case_store, guild.id, "pending_role", {"200": {"retry_count": 0}}
+                )
                 guild_config = SimpleNamespace(
                     joinwatch_pending_role_assignments=lambda: self._Store(assignments),
                     joinwatch_pending_roles=lambda: self._Store(roles),
@@ -490,7 +508,9 @@ class JoinwatchRetryTests(unittest.IsolatedAsyncioTestCase):
                 cog._case_store = honeypot.DetectionCaseStore(Path(directory) / "joinwatch.sqlite")
                 await asyncio.to_thread(cog._case_store.initialize)
                 guild = SimpleNamespace(id=100)
-                assignments = {"200": {"retry_count": 5}}
+                assignments = SQLiteLiveMap(
+                    cog._case_store, guild.id, "pending_assignment", {"200": {"retry_count": 5}}
+                )
                 guild_config = SimpleNamespace(
                     joinwatch_pending_role_assignments=lambda: self._Store(assignments),
                 )

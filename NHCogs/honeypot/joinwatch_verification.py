@@ -1181,9 +1181,7 @@ class JoinwatchVerification:
                 self._planned.pop((guild.id, user_id), None)
             # Remove actor references from active state as well as the archive.
             # Otherwise the next outcome update would restore the erased identity.
-            # The one-time Config backup is not rewritten; it expires on its own.
             await self._scrub_moderator_references(guild, user_id)
-            await joinwatch_state.scrub_config_moderators(self.cog, guild, int(user_id))
         await self._delete_sqlite_live_rows(user_id)
         await asyncio.to_thread(self.cog._case_store.delete_verification_history, user_id=user_id)
 
@@ -1193,8 +1191,6 @@ class JoinwatchVerification:
             self._forget_challenge(guild.id, user_id, entry)
         for kind in ("verified", "pending_role", "pending_assignment"):
             await joinwatch_state.delete_row(self.cog, guild, int(user_id), kind)
-        for entry in await joinwatch_state.delete_config_member(self.cog, guild, int(user_id)):
-            self._forget_challenge(guild.id, user_id, entry)
 
     async def _scrub_moderator_references(self, guild, user_id) -> None:
         deleted = int(user_id)
@@ -1252,11 +1248,7 @@ class JoinwatchVerification:
         store = getattr(self.cog, "_case_store", None)
         async with joinwatch_state._source_lock(self.cog):
             config = self.cog.config.guild(guild)
-            if (
-                store is not None
-                and hasattr(store, "config_maps")
-                and await joinwatch_state._sqlite_source(self.cog, guild.id)
-            ):
+            if store is not None and hasattr(store, "config_maps"):
                 for entries in (await asyncio.to_thread(store.config_maps, guild.id)).values():
                     for user_id, entry in entries.items():
                         self._forget_challenge(guild.id, user_id, entry)

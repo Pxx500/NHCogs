@@ -26,7 +26,7 @@ from ..command_overview import (
     send_group_overview,
 )
 from ..gateway_capabilities import available
-from ..operational_errors import OperationalErrorReporter, OperationalFailure
+from ..operational_errors import OperationalFailure
 from ..ranked_donut_chart import render_ranked_donut_chart
 from ..settings_store import GallerySettings, SettingsStore
 from .command_inputs import parse_banchart_arguments
@@ -95,11 +95,9 @@ class NHModeration(commands.Cog):
             message_filter_phrases=[],
             message_filter_groups=None,
         )
-        database_path = cog_data_path(self) / "moderation.sqlite"
-        self.history = NHModerationHistory(database_path)
-        self._operational_errors = OperationalErrorReporter(
-            bot, support.config, database_path, logger=log
-        )
+        self._database_path = cog_data_path(self) / "moderation.sqlite"
+        self.history = NHModerationHistory(self._database_path)
+        self._operational_errors = support.operational_errors
         self._synchronizer: ModerationSynchronizer | None = None
         self._scheduler_task: asyncio.Task[None] | None = None
         self._startup_task: asyncio.Task[None] | None = None
@@ -115,7 +113,7 @@ class NHModeration(commands.Cog):
 
     async def cog_load(self) -> None:
         await self.history.initialize()
-        await self._operational_errors.initialize()
+        await self._operational_errors.migrate_from(self._database_path)
         await self._settings_store.initialize()
         self._galleries = await self._settings_store.load_galleries()
         guild_configs = await self.config.all_guilds()
@@ -170,7 +168,7 @@ class NHModeration(commands.Cog):
     @commands.Cog.listener()
     async def on_guild_remove(self, guild: discord.Guild) -> None:
         await self.history.delete_guild_data(guild.id)
-        await self._operational_errors.delete_guild(guild.id)
+        await self._operational_errors.delete_guild(guild.id, source="NHModeration")
         await self._update_gallery(guild.id, lambda _: GallerySettings())
         async with self._message_filter_lock:
             self._message_filter_groups.pop(guild.id, None)

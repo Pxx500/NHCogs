@@ -317,14 +317,11 @@ def load_cog_module():  # noqa: PLR0915
     try:
         for module_name in (
             "arguments",
-            "migration_state",
             "catalog",
             "runtime",
             "workflows",
             "cog",
-            "migration",
             "lifecycle",
-            "migration_controller",
         ):
             qualified_name = f"{package_name}.{module_name}"
             spec = importlib.util.spec_from_file_location(
@@ -344,34 +341,25 @@ def load_cog_module():  # noqa: PLR0915
                 sys.modules[name] = old_module
     return (
         sys.modules[f"{package_name}.cog"],
-        sys.modules[f"{package_name}.migration_controller"],
+        sys.modules[f"{package_name}.lifecycle"],
     )
 
 
-cog, migration_controller = load_cog_module()
+cog, lifecycle = load_cog_module()
 AccessRules = sys.modules[f"{cog.__package__}.catalog"].AccessRules
 
 
 class CustomCommandsPrivacyRequesterTests(unittest.IsolatedAsyncioTestCase):
-    async def test_runtime_and_migration_redact_all_requesters_with_access_scope(self):
-        for module, component in (
-            (cog, cog.CustomCommands),
-            (migration_controller, migration_controller.CustomCommandsMigration),
-        ):
-            for requester in ("owner", "user", "user_strict", "discord_deleted_user"):
-                with self.subTest(component=component.__name__, requester=requester):
-                    subject = object.__new__(component)
-                    subject.catalog = object()
-                    subject._legacy_config = object()
-                    subject._data_root = Path("privacy-test-data")
-                    with mock.patch.object(
-                        module, "redact_custom_command_user_data", new=mock.AsyncMock(),
-                    ) as redact:
-                        await subject.red_delete_data_for_user(requester=requester, user_id=42)
-                    redact.assert_awaited_once_with(
-                        subject.catalog, subject._legacy_config, mock.ANY, 42,
-                        redact_access=requester == "discord_deleted_user",
-                    )
+    async def test_runtime_redacts_all_requesters_with_access_scope(self):
+        for requester in ("owner", "user", "user_strict", "discord_deleted_user"):
+            with self.subTest(requester=requester):
+                subject = object.__new__(cog.CustomCommands)
+                subject.catalog = types.SimpleNamespace(redact_user=mock.AsyncMock())
+                await subject.red_delete_data_for_user(requester=requester, user_id=42)
+                subject.catalog.redact_user.assert_awaited_once_with(
+                    42,
+                    redact_access=requester == "discord_deleted_user",
+                )
 
 
 def _not_found(code):
@@ -580,17 +568,19 @@ class CustomCommandsStartupTests(unittest.IsolatedAsyncioTestCase):
         bot = types.SimpleNamespace(guilds=[types.SimpleNamespace(id=100)])
         support = types.SimpleNamespace(report_operational_error=mock.AsyncMock())
         catalog = types.SimpleNamespace(
-            initialize=mock.AsyncMock(side_effect=failure)
+            initialize=mock.AsyncMock(side_effect=failure),
+            close=mock.Mock(),
         )
 
         with mock.patch.object(
-            migration_controller,
+            lifecycle,
             "CustomCommandCatalog",
             return_value=catalog,
         ):
             with self.assertRaisesRegex(OSError, "database is unavailable"):
-                await migration_controller.build_custom_commands_component(bot, support)
+                await lifecycle.build_custom_commands_component(bot, support)
 
+        catalog.close.assert_called_once()
         support.report_operational_error.assert_awaited_once_with(
             guild_id=100,
             source="CustomCommands",
@@ -598,32 +588,27 @@ class CustomCommandsStartupTests(unittest.IsolatedAsyncioTestCase):
             error=failure,
         )
 
-    async def test_startup_activates_replacement_without_reading_migration_state(self):
+    async def test_startup_activates_replacement_directly(self):
         bot = types.SimpleNamespace(guilds=[types.SimpleNamespace(id=100)])
         support = types.SimpleNamespace(report_operational_error=mock.AsyncMock())
-        catalog = types.SimpleNamespace(initialize=mock.AsyncMock())
+        catalog = types.SimpleNamespace(initialize=mock.AsyncMock(), close=mock.Mock())
         runtime = object()
         activator = types.SimpleNamespace(activate=mock.AsyncMock(return_value=runtime))
 
         with (
             mock.patch.object(
-                migration_controller,
+                lifecycle,
                 "CustomCommandCatalog",
                 return_value=catalog,
             ),
             mock.patch.object(
-                migration_controller,
-                "MigrationStateStore",
-                side_effect=AssertionError("migration state must not be read at startup"),
-            ),
-            mock.patch.object(
-                migration_controller,
+                lifecycle,
                 "ReplacementActivator",
                 return_value=activator,
                 create=True,
             ),
         ):
-            result = await migration_controller.build_custom_commands_component(
+            result = await lifecycle.build_custom_commands_component(
                 bot,
                 support,
             )
@@ -631,25 +616,26 @@ class CustomCommandsStartupTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(result, runtime)
         catalog.initialize.assert_awaited_once()
         activator.activate.assert_awaited_once()
+        catalog.close.assert_not_called()
         support.report_operational_error.assert_not_awaited()
 
-    async def test_startup_reports_activation_failure_and_never_returns_migrator(self):
+    async def test_startup_reports_activation_failure_and_closes_catalog(self):
         failure = RuntimeError("replacement registration failed")
         bot = types.SimpleNamespace(guilds=[types.SimpleNamespace(id=100)])
         support = types.SimpleNamespace(report_operational_error=mock.AsyncMock())
-        catalog = types.SimpleNamespace(initialize=mock.AsyncMock())
+        catalog = types.SimpleNamespace(initialize=mock.AsyncMock(), close=mock.Mock())
         activator = types.SimpleNamespace(
             activate=mock.AsyncMock(side_effect=failure)
         )
 
         with (
             mock.patch.object(
-                migration_controller,
+                lifecycle,
                 "CustomCommandCatalog",
                 return_value=catalog,
             ),
             mock.patch.object(
-                migration_controller,
+                lifecycle,
                 "ReplacementActivator",
                 return_value=activator,
                 create=True,
@@ -659,8 +645,9 @@ class CustomCommandsStartupTests(unittest.IsolatedAsyncioTestCase):
                 RuntimeError,
                 "replacement registration failed",
             ):
-                await migration_controller.build_custom_commands_component(bot, support)
+                await lifecycle.build_custom_commands_component(bot, support)
 
+        catalog.close.assert_called_once()
         support.report_operational_error.assert_awaited_once_with(
             guild_id=100,
             source="CustomCommands",
@@ -930,7 +917,6 @@ class CustomCommandsSurfaceTests(unittest.TestCase):
                 "edit",
                 "cooldown",
                 "delete",
-                "purgelegacy",
             },
         )
         self.assertEqual(
@@ -942,176 +928,6 @@ class CustomCommandsSurfaceTests(unittest.TestCase):
                 children[name].callback.direct_permissions,
                 {"manage_messages": True},
             )
-        self.assertTrue(children["purgelegacy"].hidden)
-        self.assertTrue(children["purgelegacy"].callback.guild_only)
-        self.assertEqual(
-            children["purgelegacy"].callback.direct_permissions,
-            {"manage_messages": True},
-        )
-
-    def test_migration_uses_a_separate_hidden_management_path(self):
-        root = migration_controller.CustomCommandsMigration.nhcustomcom
-        self.assertEqual(root.name, "nhcustomcom")
-        self.assertTrue(root.hidden)
-        migrate = next(command for command in root.commands if command.name == "migrate")
-        self.assertEqual(
-            {command.name for command in migrate.commands},
-            {"plan", "apply", "forgetguild"},
-        )
-
-
-class CustomCommandsLegacyPurgeTests(unittest.IsolatedAsyncioTestCase):
-    @staticmethod
-    def _subject():
-        subject = object.__new__(cog.CustomCommands)
-        subject._data_root = Path("custom-commands-data")
-        subject._legacy_config = object()
-        subject._log_moderation_action = mock.AsyncMock()
-        command = types.SimpleNamespace(cog=subject)
-        bot = types.SimpleNamespace(
-            extensions={},
-            _config=types.SimpleNamespace(
-                packages=mock.AsyncMock(return_value=["NHCogs"])
-            ),
-        )
-        bot.get_cog = lambda name: subject if name == "CustomCommands" else None
-        bot.get_command = lambda name: command if name in {"customcom", "cc"} else None
-        subject.bot = bot
-        return subject
-
-    @staticmethod
-    def _ctx():
-        return types.SimpleNamespace(
-            clean_prefix="!",
-            guild=types.SimpleNamespace(id=100),
-            author=types.SimpleNamespace(id=200, __str__=lambda self: "Moderator"),
-            send=mock.AsyncMock(),
-        )
-
-    async def test_plan_reports_targets_without_purging(self):
-        subject = self._subject()
-        ctx = self._ctx()
-        status = types.SimpleNamespace(
-            active_command_count=12,
-            legacy_command_count=3,
-            artifact_file_count=2,
-            artifact_bytes=1536,
-            migration_state_present=True,
-            is_clean=False,
-        )
-        inspect = mock.AsyncMock(return_value=status)
-        purge = mock.AsyncMock()
-
-        with (
-            mock.patch.object(cog, "inspect_legacy_data", inspect, create=True),
-            mock.patch.object(cog, "purge_legacy_data", purge, create=True),
-        ):
-            await cog.CustomCommands.cc_purgelegacy.callback(subject, ctx, None)
-
-        purge.assert_not_awaited()
-        sent = ctx.send.await_args.kwargs
-        description = sent["embed"].description
-        self.assertIn("Active SQLite commands: 12", description)
-        self.assertIn("Legacy Config commands: 3", description)
-        self.assertIn("Migration artifact files: 2", description)
-        self.assertIn("Migration state table: present", description)
-        self.assertIn("!customcom purgelegacy confirm", description)
-
-    async def test_confirmation_purges_and_logs_only_after_exact_token(self):
-        subject = self._subject()
-        ctx = self._ctx()
-        clean = types.SimpleNamespace(
-            active_command_count=12,
-            legacy_command_count=0,
-            artifact_file_count=0,
-            artifact_bytes=0,
-            migration_state_present=False,
-            is_clean=True,
-        )
-        purge = mock.AsyncMock(return_value=clean)
-
-        with mock.patch.object(cog, "purge_legacy_data", purge, create=True):
-            with self.assertRaises(cog.commands.UserFeedbackCheckFailure):
-                await cog.CustomCommands.cc_purgelegacy.callback(
-                    subject,
-                    ctx,
-                    "CONFIRM",
-                )
-            await cog.CustomCommands.cc_purgelegacy.callback(
-                subject,
-                ctx,
-                "confirm",
-            )
-
-        purge.assert_awaited_once_with(
-            subject._legacy_config,
-            subject._data_root,
-            subject._data_root / "custom_commands.sqlite",
-        )
-        subject._log_moderation_action.assert_awaited_once()
-        self.assertEqual(ctx.send.await_count, 1)
-        self.assertEqual(
-            ctx.send.await_args.kwargs["embed"].title,
-            "Legacy CustomCom data removed",
-        )
-
-    async def test_confirmation_exposes_only_safety_refusal_as_user_feedback(self):
-        subject = self._subject()
-        ctx = self._ctx()
-        safety_refusal = cog.LegacyCleanupPreconditionError(
-            "active catalog is empty"
-        )
-        operational_failure = cog.LegacyCleanupError(
-            "database failed its integrity check"
-        )
-
-        with mock.patch.object(
-            cog,
-            "purge_legacy_data",
-            mock.AsyncMock(side_effect=safety_refusal),
-            create=True,
-        ):
-            with self.assertRaisesRegex(
-                cog.commands.UserFeedbackCheckFailure,
-                "active catalog is empty",
-            ):
-                await cog.CustomCommands.cc_purgelegacy.callback(
-                    subject,
-                    ctx,
-                    "confirm",
-                )
-
-        with mock.patch.object(
-            cog,
-            "purge_legacy_data",
-            mock.AsyncMock(side_effect=operational_failure),
-            create=True,
-        ):
-            with self.assertRaises(cog.LegacyCleanupError) as raised:
-                await cog.CustomCommands.cc_purgelegacy.callback(
-                    subject,
-                    ctx,
-                    "confirm",
-                )
-
-        self.assertIs(raised.exception, operational_failure)
-
-    async def test_plan_refuses_when_replacement_does_not_own_both_commands(self):
-        subject = self._subject()
-        ctx = self._ctx()
-        subject.bot.get_command = lambda name: types.SimpleNamespace(
-            cog=subject if name == "customcom" else object()
-        )
-        inspect = mock.AsyncMock()
-
-        with mock.patch.object(cog, "inspect_legacy_data", inspect, create=True):
-            with self.assertRaisesRegex(
-                cog.commands.UserFeedbackCheckFailure,
-                "does not own the cc command",
-            ):
-                await cog.CustomCommands.cc_purgelegacy.callback(subject, ctx, None)
-
-        inspect.assert_not_awaited()
 
 
 class CustomCommandsCommandErrorTests(unittest.IsolatedAsyncioTestCase):
@@ -2000,275 +1816,6 @@ class CustomCommandsDeleteTimeoutTests(unittest.IsolatedAsyncioTestCase):
             channel_id=200,
             message_id=300,
         )
-
-
-class CustomCommandsMigrationFlowTests(unittest.IsolatedAsyncioTestCase):
-    def _forgetguild_subject(
-        self,
-        *,
-        guilds,
-        phase=migration_controller.MigrationPhase.PLANNED,
-        connected_guild_ids=(),
-    ):
-        class GuildScope:
-            def __init__(self, guild_id):
-                self.guild_id = guild_id
-
-            async def clear(self):
-                guilds.pop(self.guild_id)
-
-        migration_cog = object.__new__(migration_controller.CustomCommandsMigration)
-        migration_cog._apply_lock = asyncio.Lock()
-        migration_cog._require_private_migration_context = mock.AsyncMock()
-        migration_cog.state_store = types.SimpleNamespace(
-            get=mock.AsyncMock(
-                return_value=migration_controller.MigrationState(
-                    phase,
-                    source_digest="source",
-                    destination_digest="destination",
-                )
-            ),
-            save=mock.AsyncMock(),
-        )
-        migration_cog._legacy_config = types.SimpleNamespace(
-            all_guilds=mock.AsyncMock(return_value=guilds),
-            guild_from_id=mock.Mock(side_effect=GuildScope),
-        )
-        migration_cog.bot = types.SimpleNamespace(
-            get_guild=lambda guild_id: (
-                object() if guild_id in connected_guild_ids else None
-            )
-        )
-        ctx = types.SimpleNamespace(send=mock.AsyncMock(), clean_prefix="!")
-        return migration_cog, ctx
-
-    async def test_forgetguild_clears_only_orphaned_legacy_scope_and_invalidates_plan(self):
-        guilds = {
-            100: {"commands": {"active": {"response": "keep"}}},
-            754: {
-                "commands": {
-                    "first": {"response": "remove"},
-                    "second": {"response": "remove"},
-                }
-            },
-        }
-        migration_cog, ctx = self._forgetguild_subject(
-            guilds=guilds,
-            connected_guild_ids={100},
-        )
-        command = migration_controller.CustomCommandsMigration.nhcustomcom_migrate_forgetguild
-
-        await command.callback(migration_cog, ctx, 754, "confirm")
-
-        self.assertEqual(tuple(guilds), (100,))
-        migration_cog.state_store.save.assert_awaited_once_with(
-            migration_controller.MigrationPhase.NOT_PLANNED,
-            source_digest=None,
-            destination_digest=None,
-        )
-        self.assertIn("Forgot 2 legacy CustomCom commands", ctx.send.await_args.args[0])
-        self.assertIn("migrate plan", ctx.send.await_args.args[0])
-
-    async def test_forgetguild_rejects_a_guild_the_bot_is_still_connected_to(self):
-        guilds = {754: {"commands": {"first": {"response": "keep"}}}}
-        migration_cog, ctx = self._forgetguild_subject(
-            guilds=guilds,
-            connected_guild_ids={754},
-        )
-        command = migration_controller.CustomCommandsMigration.nhcustomcom_migrate_forgetguild
-
-        with self.assertRaisesRegex(
-            migration_controller.commands.UserFeedbackCheckFailure,
-            "still connected",
-        ):
-            await command.callback(migration_cog, ctx, 754, "confirm")
-
-        self.assertIn(754, guilds)
-        migration_cog._legacy_config.guild_from_id.assert_not_called()
-        migration_cog.state_store.save.assert_not_awaited()
-
-    async def test_forgetguild_requires_a_current_migration_plan(self):
-        guilds = {754: {"commands": {"first": {"response": "keep"}}}}
-        migration_cog, ctx = self._forgetguild_subject(
-            guilds=guilds,
-            phase=migration_controller.MigrationPhase.NOT_PLANNED,
-        )
-        command = migration_controller.CustomCommandsMigration.nhcustomcom_migrate_forgetguild
-
-        with self.assertRaisesRegex(
-            migration_controller.commands.UserFeedbackCheckFailure,
-            "Run the migration plan",
-        ):
-            await command.callback(migration_cog, ctx, 754, "confirm")
-
-        self.assertIn(754, guilds)
-        migration_cog._legacy_config.all_guilds.assert_not_awaited()
-        migration_cog.state_store.save.assert_not_awaited()
-
-    async def test_forgetguild_rejects_missing_or_empty_legacy_guild_data(self):
-        command = migration_controller.CustomCommandsMigration.nhcustomcom_migrate_forgetguild
-        for guilds in ({}, {754: {"commands": {}}}):
-            with self.subTest(guilds=guilds):
-                migration_cog, ctx = self._forgetguild_subject(guilds=guilds)
-
-                with self.assertRaisesRegex(
-                    migration_controller.commands.UserFeedbackCheckFailure,
-                    "no active legacy CustomCom commands",
-                ):
-                    await command.callback(migration_cog, ctx, 754, "confirm")
-
-                migration_cog._legacy_config.guild_from_id.assert_not_called()
-                migration_cog.state_store.save.assert_not_awaited()
-
-    async def test_forgetguild_requires_exact_confirmation(self):
-        guilds = {754: {"commands": {"first": {"response": "keep"}}}}
-        migration_cog, ctx = self._forgetguild_subject(guilds=guilds)
-        command = migration_controller.CustomCommandsMigration.nhcustomcom_migrate_forgetguild
-
-        with self.assertRaisesRegex(
-            migration_controller.commands.UserFeedbackCheckFailure,
-            "confirm",
-        ):
-            await command.callback(migration_cog, ctx, 754, "yes")
-
-        self.assertIn(754, guilds)
-        migration_cog.state_store.get.assert_not_awaited()
-        migration_cog._legacy_config.all_guilds.assert_not_awaited()
-
-    async def test_forgetguild_does_not_delete_when_plan_invalidation_fails(self):
-        guilds = {754: {"commands": {"first": {"response": "keep"}}}}
-        migration_cog, ctx = self._forgetguild_subject(guilds=guilds)
-        migration_cog.state_store.save.side_effect = OSError("storage unavailable")
-        command = migration_controller.CustomCommandsMigration.nhcustomcom_migrate_forgetguild
-
-        with self.assertRaisesRegex(OSError, "storage unavailable"):
-            await command.callback(migration_cog, ctx, 754, "confirm")
-
-        self.assertIn(754, guilds)
-        migration_cog._legacy_config.guild_from_id.assert_not_called()
-
-    async def test_migration_mode_participates_in_user_data_deletion(self):
-        migration_cog = object.__new__(migration_controller.CustomCommandsMigration)
-        migration_cog.catalog = object()
-        migration_cog._legacy_config = object()
-        with mock.patch.object(
-            migration_controller,
-            "redact_custom_command_user_data",
-            new=mock.AsyncMock(),
-        ) as redact:
-            await migration_cog.red_delete_data_for_user(
-                requester="discord_deleted_user",
-                user_id=42,
-            )
-
-        redact.assert_awaited_once_with(
-            migration_cog.catalog,
-            migration_cog._legacy_config,
-            mock.ANY,
-            42,
-            redact_access=True,
-        )
-
-    async def test_verified_plan_imports_once_before_entering_cutover_state(self):
-        plan = migration_controller.LegacyMigrationPlanner().plan(
-            {
-                100: {
-                    "commands": {
-                        "hello": {
-                            "author": {"id": 200, "name": "Creator"},
-                            "command": "hello",
-                            "cooldowns": {},
-                            "created_at": "20/08/2026 12:00:00",
-                            "editors": [],
-                            "response": "hello",
-                        }
-                    }
-                }
-            }
-        )
-        imported_state = migration_controller.MigrationState(
-            migration_controller.MigrationPhase.IMPORTED_NOT_ACTIVE,
-            source_digest=plan.source_digest,
-            destination_digest=plan.destination_digest,
-        )
-        state_store = types.SimpleNamespace(
-            get=mock.AsyncMock(return_value=imported_state)
-        )
-        catalog = types.SimpleNamespace(
-            import_migration=mock.AsyncMock(),
-            list_commands=mock.AsyncMock(return_value=plan.commands),
-        )
-        migration_cog = object.__new__(migration_controller.CustomCommandsMigration)
-        migration_cog.catalog = catalog
-        migration_cog.state_store = state_store
-        migration_cog._build_plan = mock.AsyncMock(return_value=plan)
-        planned_state = migration_controller.MigrationState(
-            migration_controller.MigrationPhase.PLANNED,
-            source_digest=plan.source_digest,
-            destination_digest=plan.destination_digest,
-        )
-
-        result = await migration_cog._import_planned(planned_state)
-
-        self.assertIs(result, imported_state)
-        catalog.import_migration.assert_awaited_once_with(
-            plan.commands,
-            source_digest=plan.source_digest,
-            destination_digest=plan.destination_digest,
-        )
-        state_store.get.assert_awaited_once()
-
-    async def test_apply_quiesces_official_before_final_snapshot_import(self):
-        planned = migration_controller.MigrationState(
-            migration_controller.MigrationPhase.PLANNED,
-            source_digest="source",
-            destination_digest="destination",
-        )
-        imported = migration_controller.MigrationState(
-            migration_controller.MigrationPhase.IMPORTED_NOT_ACTIVE,
-            source_digest="source",
-            destination_digest="destination",
-        )
-        calls = mock.Mock()
-        controller = types.SimpleNamespace(
-            quiesce_official=mock.AsyncMock(
-                side_effect=lambda: calls("quiesce")
-            ),
-            activate_imported=mock.AsyncMock(
-                side_effect=lambda: calls("activate")
-            ),
-            restore_official=mock.AsyncMock(),
-        )
-        migration_cog = object.__new__(migration_controller.CustomCommandsMigration)
-        migration_cog.state_store = types.SimpleNamespace(
-            get=mock.AsyncMock(return_value=planned)
-        )
-        migration_cog.controller = controller
-
-        async def import_planned(_state):
-            calls("import")
-            return imported
-
-        migration_cog._import_planned = import_planned
-        migration_cog.bot = types.SimpleNamespace(remove_cog=mock.AsyncMock())
-        migration_cog.__cog_name__ = "CustomCommandsMigration"
-        migration_cog.support = types.SimpleNamespace(
-            report_operational_error=mock.AsyncMock()
-        )
-        ctx = types.SimpleNamespace(
-            guild=types.SimpleNamespace(id=100),
-            channel=types.SimpleNamespace(id=200),
-            message=types.SimpleNamespace(id=300),
-            send=mock.AsyncMock(),
-        )
-
-        await migration_cog._apply_confirmed(ctx)
-
-        self.assertEqual(
-            calls.call_args_list,
-            [mock.call("quiesce"), mock.call("import"), mock.call("activate")],
-        )
-        controller.restore_official.assert_not_awaited()
 
 
 if __name__ == "__main__":

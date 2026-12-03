@@ -12,13 +12,7 @@ from tests.test_joinwatch_live_state import _cog, _entry, _maps
 
 class JoinWatchCancellationTests(unittest.IsolatedAsyncioTestCase):
     async def test_cancelled_cutover_keeps_a_write_from_a_reloaded_cog(self):
-        await self._assert_ordered("cutover_guild", "replace_from_config", sqlite=False)
-
-    async def test_cancelled_export_keeps_a_later_write(self):
-        await self._assert_ordered("export_live_state", "clear_cutover", sqlite=True)
-
-    async def test_cancelled_restore_keeps_a_later_write(self):
-        await self._assert_ordered("restore_live_backup", "clear_cutover", sqlite=True)
+        await self._assert_ordered("cutover_guild", "import_from_config", sqlite=False)
 
     async def test_cancelled_upsert_cannot_recreate_a_deleted_member(self):
         await self._assert_ordered("write_row", "upsert", sqlite=True, later_delete=True)
@@ -48,8 +42,6 @@ class JoinWatchCancellationTests(unittest.IsolatedAsyncioTestCase):
             async def run_operation():
                 if operation == "cutover_guild":
                     return await state.cutover_guild(cog, guild.id)
-                if operation in ("export_live_state", "restore_live_backup"):
-                    return await getattr(state, operation)(cog, guild)
                 async with state.member_lock(cog, guild.id, 20):
                     if operation == "delete_row":
                         return await state.delete_row(cog, guild, 20, "pending_role")

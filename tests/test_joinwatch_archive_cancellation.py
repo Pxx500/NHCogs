@@ -12,13 +12,7 @@ from tests.harness import _isolated_honeypot_modules
 
 
 class JoinWatchArchiveCancellationTests(unittest.IsolatedAsyncioTestCase):
-    async def test_cancelled_config_archive_cannot_restore_removed_user_context(self):
-        await self._assert_cancelled_archive(sqlite=False)
-
     async def test_cancelled_sqlite_archive_cannot_restore_removed_user_context(self):
-        await self._assert_cancelled_archive(sqlite=True)
-
-    async def _assert_cancelled_archive(self, *, sqlite):
         with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as hp:
             runtime = verification_fixtures._runtime(hp)
             state = hp.joinwatch_state
@@ -27,11 +21,6 @@ class JoinWatchArchiveCancellationTests(unittest.IsolatedAsyncioTestCase):
                 "captured_at": runtime.now.isoformat(), "history_origin": "enrollment",
                 "profile": {"username": "remove-me"}, "activity": {"messages": 5},
             }
-            if sqlite:
-                self.assertTrue(runtime.cog._case_store.replace_from_config(10, {
-                    "pending_role": runtime.raw["joinwatch_pending_roles"],
-                    "pending_assignment": {}, "verified": {},
-                }))
             entered, release, writer_finished = Event(), Event(), Event()
             original_save = runtime.cog._case_store.save_verification_history
 

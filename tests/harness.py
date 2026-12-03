@@ -7,9 +7,11 @@ rename belongs in its own commit.
 
 import ast
 import asyncio
+import copy
 import inspect
 import sys
 import unittest
+from collections.abc import Mapping, MutableMapping
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -26,6 +28,13 @@ def _operational_support():
     """External reporting dependency for isolated cog behavior tests."""
     return SimpleNamespace(
         config=_Config(),
+        operational_errors=SimpleNamespace(
+            initialize=mock.AsyncMock(),
+            migrate_from=mock.AsyncMock(return_value=0),
+            report=mock.AsyncMock(),
+            mark_action_recovered=mock.AsyncMock(return_value=0),
+            delete_guild=mock.AsyncMock(),
+        ),
         report_operational_error=mock.AsyncMock(),
         report_global_error=mock.AsyncMock(),
         send_technical_alert=mock.AsyncMock(),
@@ -142,10 +151,7 @@ EXPECTED_GUILD_DEFAULTS = {
     "joinwatch_auto_role_random_delay_enabled": False,
     "joinwatch_auto_role_random_delay_min_minutes": 1,
     "joinwatch_auto_role_random_delay_max_minutes": 10,
-    "joinwatch_pending_role_assignments": {},
-    "joinwatch_pending_roles": {},
     "joinwatch_captcha_enabled": False,
-    "joinwatch_verified_members": {},
     "captcha_channel": None,
     "captcha_log_channel": None,
     "captcha_panel_channel_id": None,
@@ -320,8 +326,8 @@ class _Cog:
         cls.__cog_commands__ = tuple(commands)
         cls.__cog_listeners__ = tuple(listeners)
 
-    def __init__(self, *, bot):
-        self.bot = bot
+    def __init__(self) -> None:
+        pass
 
     def format_help_for_context(self, ctx):
         return self.__class__.__doc__
@@ -420,17 +426,6 @@ def _command_decorator(kind, *, parent=None, **options):
         return command
 
     return apply
-
-
-class _AAA3ACog(_Cog):
-    def format_help_for_context(self, ctx):
-        help_text = super().format_help_for_context(ctx)
-        return (
-            f"{help_text}\n\n"
-            "Repo name: AAA3A-cogs\n"
-            "Documentation: https://aaa3a-cogs.readthedocs.io\n"
-            "Translations: https://crowdin.com/project/aaa3a-cogs"
-        )
 
 
 def _member_source_files(path: Path) -> list[Path]:
@@ -541,7 +536,6 @@ def _isolated_honeypot_modules(data_path: Path):
         "redbot.core.i18n",
         "redbot.core.utils",
         "redbot.core.utils.chat_formatting",
-        "AAA3A_utils",
         "NHCogs",
         "NHCogs.command_overview",
         "NHCogs.command_feedback",
@@ -867,8 +861,6 @@ def _isolated_honeypot_modules(data_path: Path):
 
     formatting.pagify = pagify
     redbot.core.utils.chat_formatting = formatting
-    aaa3a_utils = ModuleType("AAA3A_utils")
-    aaa3a_utils.Cog = _AAA3ACog
     suite_package = ModuleType("NHCogs")
     suite_package.__path__ = [str(PACKAGE_DIR.parent)]
     package = ModuleType(package_name)
@@ -894,7 +886,6 @@ def _isolated_honeypot_modules(data_path: Path):
                 "redbot.core.i18n": redbot.core.i18n,
                 "redbot.core.utils": redbot.core.utils,
                 "redbot.core.utils.chat_formatting": formatting,
-                "AAA3A_utils": aaa3a_utils,
                 "NHCogs": suite_package,
                 package_name: package,
             }
@@ -1120,6 +1111,84 @@ class DetectionPipelineTestCase(unittest.IsolatedAsyncioTestCase):
         cog._handle_imagescan_detector_message = mock.AsyncMock()
         cog._increment_stat = mock.AsyncMock()
         cog._purge_detection_case_cached_messages = mock.AsyncMock(return_value=0)
+
+
+class _SQLiteLiveRow(dict):
+    def __init__(self, live_map, key: str, data: Mapping):
+        super().__init__(data)
+        self._live_map = live_map
+        self._key = key
+
+    def _sync(self) -> None:
+        self._live_map[self._key] = dict(self)
+
+    def __setitem__(self, key, value):
+        super().__setitem__(key, value)
+        self._sync()
+
+    def __delitem__(self, key):
+        super().__delitem__(key)
+        self._sync()
+
+    def update(self, *args, **kwargs):
+        super().update(*args, **kwargs)
+        self._sync()
+
+    def pop(self, *args):
+        result = super().pop(*args)
+        self._sync()
+        return result
+
+    def setdefault(self, key, default=None):
+        if key not in self:
+            super().__setitem__(key, default)
+            self._sync()
+        return self[key]
+
+
+class SQLiteLiveMap(MutableMapping):
+    """Mutable mapping view over one guild/kind slice of joinwatch_live_state."""
+
+    __hash__ = None
+
+    def __init__(self, store, guild_id: int, kind: str, initial: Mapping | None = None):
+        self._store = store
+        self._guild_id = int(guild_id)
+        self._kind = kind
+        if initial:
+            for key, value in initial.items():
+                self[str(key)] = value
+
+    def _snapshot(self) -> dict[str, dict]:
+        return self._store.config_maps(self._guild_id)[self._kind]
+
+    def __getitem__(self, key: str) -> _SQLiteLiveRow:
+        data = self._store.get(self._guild_id, int(key), self._kind)
+        if data is None:
+            raise KeyError(key)
+        return _SQLiteLiveRow(self, str(key), data)
+
+    def __setitem__(self, key: str, value: Mapping) -> None:
+        self._store.upsert(self._guild_id, int(key), self._kind, dict(value))
+
+    def __delitem__(self, key: str) -> None:
+        if self._store.get(self._guild_id, int(key), self._kind) is None:
+            raise KeyError(key)
+        self._store.delete(self._guild_id, int(key), self._kind)
+
+    def __iter__(self):
+        return iter(self._snapshot())
+
+    def __len__(self) -> int:
+        return len(self._snapshot())
+
+    def __eq__(self, other) -> bool:
+        if isinstance(other, Mapping):
+            return dict(self._snapshot()) == dict(other)
+        return NotImplemented
+
+    def __deepcopy__(self, memo):
+        return copy.deepcopy(self._snapshot(), memo)
 
 
 class CaseExpiryTestCase(unittest.IsolatedAsyncioTestCase):

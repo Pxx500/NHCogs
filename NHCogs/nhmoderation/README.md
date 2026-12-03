@@ -138,7 +138,7 @@ source keys, reasons, or database identifiers.
 
 Gallery channel IDs, the exempt role ID, and the deletion delay are stored per server in the `gallery` table of the shared `NHCogs/settings.sqlite` database. The gallery does not store messages or attachments.
 
-NHModeration stores immutable source observations and rebuildable canonical actions. Stored fields may include guild, target, technical executor, credited moderator, and channel IDs, action type, timestamps, reasons, expiry, source identity, migration identity, attribution, synchronization cursors, and operational failures. Message filter groups, phrases, modes, and channel IDs are stored per guild in Red Config.
+NHModeration stores immutable source observations and rebuildable canonical actions. Stored fields may include guild, target, technical executor, credited moderator, and channel IDs, action type, timestamps, reasons, expiry, source identity, migration identity, attribution, and synchronization cursors. Operational failure records are stored in the shared operational error database. Message filter groups, phrases, modes, and channel IDs are stored per guild in Red Config.
 
 Observations retain available usernames, global names, server nicknames, account creation and current membership join dates, bot/system flags, and public account flags. Account creation can be derived from a Discord snowflake when the profile is sparse. Its provenance distinguishes profile metadata from snowflake derivation. Missing fields remain unknown. No avatar data or message content is added.
 

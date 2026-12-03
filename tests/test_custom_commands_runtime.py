@@ -76,7 +76,7 @@ def load_runtime_modules():
     previous = {name: sys.modules.get(name) for name in temporary_modules}
     sys.modules.update(temporary_modules)
     try:
-        for module_name in ("migration_state", "arguments", "catalog", "runtime"):
+        for module_name in ("arguments", "catalog", "runtime"):
             qualified_name = f"{package_name}.{module_name}"
             spec = importlib.util.spec_from_file_location(
                 qualified_name,

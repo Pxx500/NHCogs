@@ -538,7 +538,7 @@ def _source_lock(cog):
 
 
 async def _live_sizes(honeypot, guild) -> dict[str, int]:
-    """Count SQLite live rows after cutover. Config maps are not read."""
+    """Count SQLite live JoinWatch rows."""
     empty = {"verified": 0, "pending_role": 0, "pending_assignment": 0}
     store = getattr(honeypot, "_case_store", None)
     guild_id = getattr(guild, "id", None)
@@ -548,10 +548,6 @@ async def _live_sizes(honeypot, guild) -> dict[str, int]:
 
     async def read() -> dict[str, int]:
         try:
-            if callable(getattr(store, "cutover_source", None)):
-                source = await asyncio.to_thread(store.cutover_source, guild_id)
-                if source != "sqlite":
-                    return empty
             totals = await asyncio.to_thread(store.counts, guild_id)
         except Exception:
             log.warning("Loop lag: could not count live JoinWatch rows for guild %s", guild_id)

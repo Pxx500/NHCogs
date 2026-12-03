@@ -60,13 +60,6 @@ async def _saved_runtime(honeypot, *, expires_at=NOW - timedelta(days=7)):
             "failures": 1,
         },
     )
-    maps = {
-        kind: copy.deepcopy(runtime.raw.get(config_key, {}))
-        for kind, config_key in honeypot.joinwatch_state._KIND_CONFIG.items()
-    }
-    assert cog._case_store.replace_from_config(member.guild.id, maps)
-    for config_key in honeypot.joinwatch_state._KIND_CONFIG.values():
-        runtime.raw[config_key] = {}
     cog._case_store = honeypot.DetectionCaseStore(honeypot.cog_data_path() / "verification.sqlite")
     cog._case_store.initialize()
     return runtime, channels

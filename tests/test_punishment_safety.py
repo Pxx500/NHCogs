@@ -547,6 +547,9 @@ class JoinwatchDryRunTests(unittest.IsolatedAsyncioTestCase):
                 cog = honeypot.Honeypot(bot, _operational_support())
                 cog.config = SimpleNamespace(guild=lambda _guild: guild_config)
                 cog._case_store.initialize()
+                cog._case_store.upsert(
+                    guild.id, member.id, "pending_assignment", assignments[str(member.id)]
+                )
 
                 with mock.patch.object(
                     honeypot.discord,
@@ -557,8 +560,8 @@ class JoinwatchDryRunTests(unittest.IsolatedAsyncioTestCase):
                     await cog.joinwatch_auto_role_loop.function(cog)
 
                 member.add_roles.assert_not_awaited()
-                self.assertNotIn(str(member.id), assignments)
-                self.assertNotIn(str(member.id), pending_roles)
+                self.assertIsNone(cog._case_store.get(guild.id, member.id, "pending_assignment"))
+                self.assertIsNone(cog._case_store.get(guild.id, member.id, "pending_role"))
                 history = await cog._joinwatch_verification.export_history(guild.id)
                 self.assertEqual(history["incidents"][0]["outcome"], "dry_run")
 
@@ -637,6 +640,9 @@ class JoinwatchDryRunTests(unittest.IsolatedAsyncioTestCase):
                 cog = honeypot.Honeypot(bot, _operational_support())
                 cog.config = SimpleNamespace(guild=lambda _guild: guild_config)
                 cog._case_store.initialize()
+                cog._case_store.upsert(
+                    guild.id, member.id, "pending_role", pending_roles[str(member.id)]
+                )
                 cog._get_text_channel_or_thread = mock.Mock(
                     return_value=moderator_channel
                 )
@@ -657,7 +663,7 @@ class JoinwatchDryRunTests(unittest.IsolatedAsyncioTestCase):
 
                 member.kick.assert_not_awaited()
                 guild.ban.assert_not_awaited()
-                self.assertNotIn(str(member.id), pending_roles)
+                self.assertIsNone(cog._case_store.get(guild.id, member.id, "pending_role"))
                 self.assertEqual(stats["dry_run_actions"], 1)
                 moderator_channel.send.assert_awaited_once()
                 planned_embed = moderator_channel.send.await_args.kwargs["embed"]
@@ -725,6 +731,9 @@ class JoinwatchDryRunTests(unittest.IsolatedAsyncioTestCase):
                 cog = honeypot.Honeypot(bot, _operational_support())
                 cog.config = SimpleNamespace(guild=lambda _guild: guild_config)
                 cog._case_store.initialize()
+                cog._case_store.upsert(
+                    guild.id, member.id, "pending_assignment", assignments[member_key]
+                )
 
                 with mock.patch.object(
                     honeypot.discord,
@@ -736,14 +745,18 @@ class JoinwatchDryRunTests(unittest.IsolatedAsyncioTestCase):
 
                     raw_config["dry_run"] = False
                     bot_permissions.manage_roles = True
-                    if member_key in assignments:
-                        assignments[member_key]["apply_at"] = (
+                    stored = cog._case_store.get(guild.id, member.id, "pending_assignment")
+                    if stored is not None:
+                        stored["apply_at"] = (
                             datetime.now(timezone.utc) - timedelta(minutes=1)
                         ).isoformat()
+                        cog._case_store.upsert(guild.id, member.id, "pending_assignment", stored)
                     await cog.joinwatch_auto_role_loop.function(cog)
 
                 member.add_roles.assert_not_awaited()
-                self.assertNotIn(member_key, assignments)
+                self.assertIsNone(
+                    cog._case_store.get(guild.id, member.id, "pending_assignment")
+                )
                 self.assertNotIn(member_key, pending_roles)
 
 
