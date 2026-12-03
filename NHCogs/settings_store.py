@@ -242,14 +242,14 @@ class _NamespaceScope:
         else:
             if default is _MISSING:
                 raise KeyError(keys)
-            return deepcopy(default)
+            return default
         if len(keys) == 1:
             return base
         found = _extract_nested(base, keys[1:])
         if found is _MISSING:
             if default is _MISSING:
                 raise KeyError(keys)
-            return deepcopy(default)
+            return default
         return found
 
     async def _set_raw_unlocked(self, keys: tuple[Any, ...], value: Any) -> None:

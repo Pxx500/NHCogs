@@ -2122,13 +2122,16 @@ async def keywords_add(cog, ctx: commands.Context, *, keyword: str) -> None:
 
 async def keywords_remove(cog, ctx: commands.Context, *, keyword: str) -> None:
     keyword = keyword.strip().lower()
+    removed: str | None = None
     async with cog.config.guild(ctx.guild).scam_keywords() as keywords:
         for existing in list(keywords):
             if existing.lower() == keyword:
                 keywords.remove(existing)
-                await ctx.send(_("✅ Keyword removed: `{keyword}`").format(keyword=existing))
-                return
-    raise commands.UserFeedbackCheckFailure(_("Keyword not found"))
+                removed = existing
+                break
+    if removed is None:
+        raise commands.UserFeedbackCheckFailure(_("Keyword not found"))
+    await ctx.send(_("✅ Keyword removed: `{keyword}`").format(keyword=removed))
 
 
 async def keywords_list(cog, ctx: commands.Context) -> None:

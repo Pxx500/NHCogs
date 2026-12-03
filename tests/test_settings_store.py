@@ -297,6 +297,30 @@ class SettingsStoreTests(unittest.IsolatedAsyncioTestCase):
         await ns.guild_from_id(1).set_raw("mapping", 3, value="three")
         self.assertEqual(await ns.guild_from_id(1).mapping(), {"2": "two", "3": "three"})
 
+    async def test_get_raw_fast_path_preserves_sentinels_defaults_and_isolation(self) -> None:
+        store = SettingsStore(self.path)
+        ns = store.namespace("FastRaw", guild_defaults={"nested": {"a": 1, "b": 2}, "items": []})
+        scope = ns.guild_from_id(1)
+        sentinel = object()
+
+        self.assertIs(await scope.get_raw("unknown", default=sentinel), sentinel)
+        self.assertIs(await scope.get_raw("nested", "missing", default=sentinel), sentinel)
+        with self.assertRaises(KeyError):
+            await scope.get_raw("unknown")
+        with self.assertRaises(KeyError):
+            await scope.get_raw("nested", "missing")
+
+        await scope.set_raw("nested", "a", value=9)
+        merged = await scope.get_raw("nested")
+        self.assertEqual(merged, {"a": 9, "b": 2})
+        merged["a"] = 999
+        self.assertEqual(await scope.get_raw("nested", "a"), 9)
+
+        # Stored non-mapping overrides dict default cleanly
+        await scope.set_raw("nested", value="override")
+        self.assertEqual(await scope.get_raw("nested"), "override")
+        self.assertIs(await scope.get_raw("nested", "a", default=sentinel), sentinel)
+
 
 class Stage3ACogMigrationTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
