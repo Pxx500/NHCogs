@@ -369,6 +369,9 @@ class OperationalSupport(commands.Cog):
         for guild_id, guild_data in (await self.config.all_guilds()).items():
             if guild_data.get("error_maintainer_id") == user_id:
                 await self.config.guild_from_id(guild_id).error_maintainer_id.clear()
+        for guild_id, guild_data in (await self._legacy_error_config.all_guilds()).items():
+            if guild_data.get("error_maintainer_id") == user_id:
+                await self._legacy_error_config.guild_from_id(guild_id).error_maintainer_id.clear()
 
     async def report_operational_error(
         self,

@@ -6,14 +6,13 @@ import asyncio
 import json
 import sqlite3
 from collections.abc import Mapping
-from contextlib import asynccontextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .storage import SQLiteConnectionManager, apply_migrations
+from .storage import SQLiteConnectionManager, apply_migrations, finish_thread
 
 _GLOBAL_SCOPE = 0
 _MISSING = object()
@@ -165,6 +164,7 @@ class _SettingValue:
     def __init__(self, scope: _NamespaceScope, key: str) -> None:
         self._scope = scope
         self._key = key
+        self._handle: _SettingHandle | None = None
 
     def __call__(self) -> _SettingHandle:
         return _SettingHandle(self._scope, self._key)
@@ -176,11 +176,16 @@ class _SettingValue:
         await self._scope.clear_raw(self._key)
 
     async def __aenter__(self) -> Any:
-        self._handle = _SettingHandle(self._scope, self._key)
-        return await self._handle.__aenter__()
+        handle = _SettingHandle(self._scope, self._key)
+        value = await handle.__aenter__()
+        self._handle = handle
+        return value
 
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        await self._handle.__aexit__(exc_type, exc, tb)
+        handle = self._handle
+        self._handle = None
+        if handle is not None:
+            await handle.__aexit__(exc_type, exc, tb)
 
 
 class _NamespaceScope:
@@ -267,16 +272,6 @@ class _NamespaceScope:
             await self._namespace._store.ensure_initialized()
             await self._namespace._store._write_scope(self._namespace.name, self._scope_id, {})
 
-    @asynccontextmanager
-    async def edit_all(self):
-        async with self._namespace._lock:
-            await self._namespace._store.ensure_initialized()
-            buffer = self._merged_dict()
-            yield buffer
-            await self._namespace._store._write_scope(
-                self._namespace.name, self._scope_id, buffer
-            )
-
     def __getattr__(self, key: str) -> _SettingValue:
         if key.startswith("_"):
             raise AttributeError(key)
@@ -291,13 +286,13 @@ class SettingsNamespace:
         store: SettingsStore,
         name: str,
         *,
-        global_defaults: Mapping[str, Any] = (),  # type: ignore[assignment]
-        guild_defaults: Mapping[str, Any] = (),  # type: ignore[assignment]
+        global_defaults: Mapping[str, Any] | None = None,
+        guild_defaults: Mapping[str, Any] | None = None,
     ) -> None:
         self._store = store
         self.name = name
-        self._global_defaults: dict[str, Any] = deepcopy(dict(global_defaults))
-        self._guild_defaults: dict[str, Any] = deepcopy(dict(guild_defaults))
+        self._global_defaults: dict[str, Any] = deepcopy(dict(global_defaults or {}))
+        self._guild_defaults: dict[str, Any] = deepcopy(dict(guild_defaults or {}))
         self._namespace_lock: asyncio.Lock | None = None
         self._global_scope = _NamespaceScope(self, _GLOBAL_SCOPE)
 
@@ -424,12 +419,18 @@ class SettingsStore:
         async with self._init_lock:
             if self._initialized:
                 return
-            data, migrated = await asyncio.to_thread(self._initialize_sync)
-            self._data = data
-            self._migrated = migrated
-            self._initialized = True
+            outcome: list[tuple[dict[str, dict[int, dict[str, Any]]], set[str]]] = []
+            try:
+                await finish_thread(self._initialize_sync, outcome)
+            finally:
+                if outcome:
+                    self._data, self._migrated = outcome[0]
+                    self._initialized = True
 
-    def _initialize_sync(self) -> tuple[dict[str, dict[int, dict[str, Any]]], set[str]]:
+    def _initialize_sync(
+        self,
+        outcome: list[tuple[dict[str, dict[int, dict[str, Any]]], set[str]]],
+    ) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._db.connection() as connection:
             apply_migrations(connection, MIGRATIONS, label="NHCogs settings")
@@ -444,100 +445,133 @@ class SettingsStore:
                 str(row["namespace"])
                 for row in connection.execute("SELECT namespace FROM settings_migrations")
             }
-        return data, migrated
+        outcome.append((data, migrated))
 
     async def _write_scope(
         self, namespace: str, scope_id: int, payload: dict[str, Any]
     ) -> None:
-        stored = deepcopy(payload)
-        await asyncio.to_thread(self._write_scope_sync, namespace, scope_id, stored)
-        ns_map = self._data.setdefault(namespace, {})
-        if stored:
-            ns_map[scope_id] = stored
-        else:
-            ns_map.pop(scope_id, None)
+        outcome: list[dict[str, Any]] = []
+        try:
+            await finish_thread(self._write_scope_sync, namespace, scope_id, payload, outcome)
+        finally:
+            if outcome:
+                normalized = outcome[0]
+                ns_map = self._data.setdefault(namespace, {})
+                if normalized:
+                    ns_map[scope_id] = normalized
+                else:
+                    ns_map.pop(scope_id, None)
 
     def _write_scope_sync(
-        self, namespace: str, scope_id: int, payload: dict[str, Any]
+        self,
+        namespace: str,
+        scope_id: int,
+        payload: dict[str, Any],
+        outcome: list[dict[str, Any]],
     ) -> None:
-        encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
-        with self._db.transaction() as connection:
-            if not payload:
+        if not payload:
+            with self._db.transaction() as connection:
                 connection.execute(
                     "DELETE FROM settings_namespaces WHERE namespace = ? AND scope_id = ?",
                     (namespace, scope_id),
                 )
-                return
+            outcome.append({})
+            return
+        encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+        normalized = json.loads(encoded)
+        with self._db.transaction() as connection:
             connection.execute(
                 """INSERT INTO settings_namespaces (namespace, scope_id, payload)
                    VALUES (?, ?, ?)
                    ON CONFLICT(namespace, scope_id) DO UPDATE SET payload = excluded.payload""",
                 (namespace, scope_id, encoded),
             )
+        outcome.append(normalized)
 
     async def _clear_namespace_guilds(self, namespace: str) -> None:
-        await asyncio.to_thread(self._clear_namespace_guilds_sync, namespace)
-        ns_map = self._data.get(namespace)
-        if ns_map is not None:
-            for scope_id in [sid for sid in ns_map if sid != _GLOBAL_SCOPE]:
-                ns_map.pop(scope_id, None)
+        outcome: list[bool] = []
+        try:
+            await finish_thread(self._clear_namespace_guilds_sync, namespace, outcome)
+        finally:
+            if outcome:
+                ns_map = self._data.get(namespace)
+                if ns_map is not None:
+                    for scope_id in [sid for sid in ns_map if sid != _GLOBAL_SCOPE]:
+                        ns_map.pop(scope_id, None)
 
-    def _clear_namespace_guilds_sync(self, namespace: str) -> None:
+    def _clear_namespace_guilds_sync(self, namespace: str, outcome: list[bool]) -> None:
         with self._db.transaction() as connection:
             connection.execute(
                 "DELETE FROM settings_namespaces WHERE namespace = ? AND scope_id != ?",
                 (namespace, _GLOBAL_SCOPE),
             )
+        outcome.append(True)
 
     async def _commit_migration(
         self, namespace: str, scopes: Mapping[int, dict[str, Any]]
     ) -> bool:
-        migrated_now, inserted = await asyncio.to_thread(
-            self._commit_migration_sync, namespace, scopes
-        )
-        self._migrated.add(namespace)
-        if inserted:
-            ns_map = self._data.setdefault(namespace, {})
-            for scope_id, payload in inserted.items():
-                ns_map[scope_id] = payload
-        return migrated_now
+        outcome: list[tuple[bool, dict[int, dict[str, Any]]]] = []
+        try:
+            await finish_thread(self._commit_migration_sync, namespace, scopes, outcome)
+        finally:
+            if outcome:
+                _, loaded = outcome[0]
+                self._migrated.add(namespace)
+                if loaded:
+                    ns_map = self._data.setdefault(namespace, {})
+                    for scope_id, payload in loaded.items():
+                        ns_map[scope_id] = payload
+        return outcome[0][0]
 
     def _commit_migration_sync(
-        self, namespace: str, scopes: Mapping[int, dict[str, Any]]
-    ) -> tuple[bool, dict[int, dict[str, Any]]]:
+        self,
+        namespace: str,
+        scopes: Mapping[int, dict[str, Any]],
+        outcome: list[tuple[bool, dict[int, dict[str, Any]]]],
+    ) -> None:
         migrated_at = datetime.now(timezone.utc).isoformat()
-        inserted: dict[int, dict[str, Any]] = {}
+        migrated_now = False
+        loaded: dict[int, dict[str, Any]] = {}
         with self._db.transaction() as connection:
+            connection.execute("BEGIN IMMEDIATE")
             already = connection.execute(
                 "SELECT 1 FROM settings_migrations WHERE namespace = ?",
                 (namespace,),
             ).fetchone()
             if already is not None:
-                return False, {}
-            existing_scopes = {
-                int(row["scope_id"])
                 for row in connection.execute(
-                    "SELECT scope_id FROM settings_namespaces WHERE namespace = ?",
+                    "SELECT scope_id, payload FROM settings_namespaces WHERE namespace = ?",
                     (namespace,),
-                )
-            }
-            for scope_id, payload in scopes.items():
-                if scope_id in existing_scopes or not payload:
-                    continue
-                encoded = json.dumps(
-                    payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True
-                )
+                ):
+                    parsed = json.loads(row["payload"])
+                    if isinstance(parsed, dict):
+                        loaded[int(row["scope_id"])] = parsed
+            else:
+                existing_scopes = {
+                    int(row["scope_id"])
+                    for row in connection.execute(
+                        "SELECT scope_id FROM settings_namespaces WHERE namespace = ?",
+                        (namespace,),
+                    )
+                }
+                for scope_id, payload in scopes.items():
+                    if scope_id in existing_scopes or not payload:
+                        continue
+                    encoded = json.dumps(
+                        payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+                    )
+                    connection.execute(
+                        """INSERT INTO settings_namespaces (namespace, scope_id, payload)
+                           VALUES (?, ?, ?)""",
+                        (namespace, scope_id, encoded),
+                    )
+                    loaded[scope_id] = json.loads(encoded)
                 connection.execute(
-                    """INSERT INTO settings_namespaces (namespace, scope_id, payload)
-                       VALUES (?, ?, ?)""",
-                    (namespace, scope_id, encoded),
+                    "INSERT INTO settings_migrations (namespace, migrated_at) VALUES (?, ?)",
+                    (namespace, migrated_at),
                 )
-                inserted[scope_id] = deepcopy(payload)
-            connection.execute(
-                "INSERT INTO settings_migrations (namespace, migrated_at) VALUES (?, ?)",
-                (namespace, migrated_at),
-            )
-        return True, inserted
+                migrated_now = True
+        outcome.append((migrated_now, loaded))
 
     async def load_galleries(self) -> dict[int, GallerySettings]:
         await self.ensure_initialized()

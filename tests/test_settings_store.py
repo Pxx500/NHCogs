@@ -1,8 +1,10 @@
+import asyncio
 import importlib
 import importlib.util
 import sqlite3
 import sys
 import tempfile
+import threading
 import time
 import types
 import unittest
@@ -218,6 +220,83 @@ class SettingsStoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(resolved, SettingsStore)
         self.assertEqual(resolved.path, self.path / "settings.sqlite")
 
+    async def test_cancelled_write_keeps_cache_in_sync_with_committed_sqlite(self) -> None:
+        store = SettingsStore(self.path)
+        ns = store.namespace("CancelWrite", guild_defaults={"a": None, "b": None})
+        await store.initialize()
+
+        entered = threading.Event()
+        release = threading.Event()
+        original_write = store._write_scope_sync
+
+        def slow_write(namespace, scope_id, payload, outcome):
+            entered.set()
+            release.wait(timeout=5)
+            original_write(namespace, scope_id, payload, outcome)
+
+        store._write_scope_sync = slow_write  # type: ignore[method-assign]
+        task = asyncio.create_task(ns.guild_from_id(10).a.set(111))
+        await asyncio.to_thread(entered.wait, 5)
+        task.cancel()
+        await asyncio.sleep(0)
+        release.set()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+
+        # Subsequent write to another key must preserve the committed "a" value
+        store._write_scope_sync = original_write  # type: ignore[method-assign]
+        await ns.guild_from_id(10).b.set(222)
+        self.assertEqual(await ns.guild_from_id(10).a(), 111)
+        self.assertEqual(await ns.guild_from_id(10).b(), 222)
+
+        reopened = SettingsStore(self.path)
+        reopened_ns = reopened.namespace("CancelWrite", guild_defaults={"a": None, "b": None})
+        self.assertEqual(await reopened_ns.guild_from_id(10).a(), 111)
+        self.assertEqual(await reopened_ns.guild_from_id(10).b(), 222)
+
+    async def test_cancelled_migration_and_already_migrated_db_hydrate_cache(self) -> None:
+        store = SettingsStore(self.path)
+        ns = store.namespace("CancelMig", guild_defaults={"x": None})
+        await store.initialize()
+
+        entered = threading.Event()
+        release = threading.Event()
+        original_commit = store._commit_migration_sync
+
+        def slow_commit(namespace, scopes, outcome):
+            entered.set()
+            release.wait(timeout=5)
+            original_commit(namespace, scopes, outcome)
+
+        store._commit_migration_sync = slow_commit  # type: ignore[method-assign]
+        legacy = _FakeLegacyConfig(guilds={10: {"x": 42}})
+        task = asyncio.create_task(ns.migrate_from_red_config(legacy))
+        await asyncio.to_thread(entered.wait, 5)
+        task.cancel()
+        await asyncio.sleep(0)
+        release.set()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+
+        self.assertTrue(store.is_migrated("CancelMig"))
+        self.assertEqual(await ns.guild_from_id(10).x(), 42)
+
+        # Second store that initializes before migration commits must hydrate from SQLite
+        store2 = SettingsStore(self.path)
+        ns2 = store2.namespace("CancelMig", guild_defaults={"x": None})
+        store2._initialized = True  # simulate pre-migration empty RAM snapshot
+        self.assertFalse(await ns2.migrate_from_red_config(_FakeLegacyConfig()))
+        self.assertEqual(await ns2.guild_from_id(10).x(), 42)
+
+    async def test_cache_normalizes_json_keys_for_int_keyed_dicts(self) -> None:
+        store = SettingsStore(self.path)
+        ns = store.namespace("Norm", guild_defaults={"mapping": {}})
+        await ns.guild_from_id(1).set_raw("mapping", value={1: "one", 2: "two"})
+        await ns.guild_from_id(1).clear_raw("mapping", 1)
+        self.assertEqual(await ns.guild_from_id(1).mapping(), {"2": "two"})
+        await ns.guild_from_id(1).set_raw("mapping", 3, value="three")
+        self.assertEqual(await ns.guild_from_id(1).mapping(), {"2": "two", "3": "three"})
+
 
 class Stage3ACogMigrationTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
@@ -250,6 +329,11 @@ class Stage3ACogMigrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await reopened.config.guild(guild).error_maintainer_id(), 700)
         self.assertEqual(await reopened.config.loop_lag_until(), future_until)
         await reopened.cog_unload()
+
+        # User deletion clears error_maintainer_id from both SQLite and legacy Red Config copy
+        await support.red_delete_data_for_user(requester="user", user_id=700)
+        self.assertIsNone(await support.config.guild(guild).error_maintainer_id())
+        self.assertIsNone(await legacy_error.guild(guild).error_maintainer_id())
 
     async def test_nhmoderation_and_message_triggers_share_settings_store_and_migrate_from_red_config(
         self,
