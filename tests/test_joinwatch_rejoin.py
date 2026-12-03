@@ -208,12 +208,7 @@ class JoinwatchRejoinTests(unittest.IsolatedAsyncioTestCase):
         with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
             runtime = _make_runtime(honeypot, random_delay=False)
             verified = {"incident_id": "done", "completed_at": "2026-10-01T00:00:00+00:00"}
-            stored = runtime.cog._case_store.import_from_config(100, {
-                "verified": {"200": verified},
-                "pending_role": {},
-                "pending_assignment": {},
-            })
-            self.assertTrue(stored)
+            runtime.cog._case_store.upsert(100, 200, "verified", verified)
             runtime.cog._increment_stat = mock.AsyncMock()
             runtime.guild.ban = mock.AsyncMock()
             owner = runtime.cog._joinwatch_verification

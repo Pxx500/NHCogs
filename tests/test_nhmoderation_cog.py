@@ -1,8 +1,9 @@
 import asyncio
 import importlib
+import sqlite3
 import sys
 import unittest
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -1477,7 +1478,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(subject._startup_task)
             self.assertIsNone(subject._gateway_catchup_task)
 
-    async def test_shared_operational_errors_used_migrated_and_guild_scoped(self):
+    async def test_shared_operational_errors_used_and_guild_scoped(self):
         with loaded_nhmoderation() as module:
             support = _operational_support()
             subject = module.NHModeration(SimpleNamespace(), support)
@@ -1489,12 +1490,26 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
             subject._startup_catchup = mock.AsyncMock()
             await subject.cog_load()
             try:
-                support.operational_errors.migrate_from.assert_awaited_once_with(
-                    subject._database_path
-                )
                 await subject.on_guild_remove(SimpleNamespace(id=10))
                 support.operational_errors.delete_guild.assert_awaited_once_with(
                     10, source="NHModeration"
                 )
             finally:
                 await subject.cog_unload()
+
+    async def test_moderation_store_initialize_drops_legacy_operational_failures_table(self):
+        with loaded_nhmoderation() as module:
+            with TemporaryDirectory() as directory:
+                db_path = Path(directory) / "moderation.sqlite"
+                with closing(sqlite3.connect(db_path)) as conn, conn:
+                    conn.execute(
+                        "CREATE TABLE operational_failures (failure_id INTEGER PRIMARY KEY)"
+                    )
+                history = module.NHModerationHistory(db_path)
+                await history.initialize()
+                with closing(sqlite3.connect(db_path)) as conn:
+                    row = conn.execute(
+                        """SELECT name FROM sqlite_master
+                           WHERE type = 'table' AND name = 'operational_failures'"""
+                    ).fetchone()
+                self.assertIsNone(row)

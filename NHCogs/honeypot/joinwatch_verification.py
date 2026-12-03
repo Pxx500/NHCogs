@@ -191,8 +191,6 @@ class JoinwatchVerification:
         return dict(zip(names, values, strict=True))
 
     async def _entry(self, member) -> dict | None:
-        if not await joinwatch_state.ensure_guild_imported(self.cog, member.guild.id):
-            return None
         return await joinwatch_state.read_row(self.cog, member.guild, member.id, "pending_role")
 
     async def _save(self, member, entry: dict, *, expected: str | None = None) -> bool:
@@ -234,8 +232,6 @@ class JoinwatchVerification:
         return {member.id: await self._eligibility(member, settings) for member in members}
 
     async def _eligibility(self, member, settings) -> VerificationResult:  # noqa: PLR0911 - explicit enrollment refusal outcomes
-        if not await joinwatch_state.ensure_guild_imported(self.cog, member.guild.id):
-            return VerificationResult("unavailable")
         if member.bot or await self.cog._is_protected_member(member):
             return VerificationResult("protected")
         rows = await joinwatch_state.rows_for_member(self.cog, member.guild, member.id)
@@ -433,8 +429,6 @@ class JoinwatchVerification:
             return "skipped"
 
     async def enroll_test(self, member, *, moderator_id=None):
-        if not await joinwatch_state.ensure_guild_imported(self.cog, member.guild.id):
-            return VerificationResult("unavailable")
         existing = await self._entry(member)
         if existing and existing.get("test") and existing.get("failures", 0) >= MAX_ATTEMPTS:
             released = await self.release(
@@ -962,8 +956,6 @@ class JoinwatchVerification:
         self._start_fill(queued)
 
     def timers_blocked(self, guild):
-        if joinwatch_state.is_guild_import_blocked(self.cog, guild.id):
-            return True
         restore = getattr(self.cog, "_joinwatch_restore_task", None)
         return guild.id in self._startup_grace_pending or (restore is not None and not restore.done())
 
@@ -996,8 +988,6 @@ class JoinwatchVerification:
 
     async def prepare_timers(self, guild) -> bool:
         """Keep restored timers blocked until CAPTCHA and durable grace are ready."""
-        if not await joinwatch_state.ensure_guild_imported(self.cog, guild.id):
-            return False
         startup = self._startup_grace_pending.get(guild.id)
         if startup is None:
             return True
@@ -1201,7 +1191,6 @@ class JoinwatchVerification:
             self._forget_challenge(guild.id, user_id, entry)
         for kind in ("verified", "pending_role", "pending_assignment"):
             await joinwatch_state.delete_row(self.cog, guild, int(user_id), kind)
-        await joinwatch_state.delete_residual_config_member(self.cog, guild.id, int(user_id))
 
     async def _scrub_moderator_references(self, guild, user_id) -> None:
         deleted = int(user_id)
@@ -1227,7 +1216,6 @@ class JoinwatchVerification:
                     ):
                         continue
                     await joinwatch_state.write_row(self.cog, guild, member_id, kind, current)
-        await joinwatch_state.scrub_residual_config_moderators(self.cog, guild.id, deleted)
 
     async def _delete_sqlite_live_rows(self, user_id) -> None:
         """Erase active and inactive SQLite copies, including guilds using Config."""

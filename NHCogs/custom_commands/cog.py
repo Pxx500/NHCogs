@@ -1,20 +1,16 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
-from collections.abc import Mapping
-from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
 from io import BytesIO
-from pathlib import Path
-from typing import Any, Literal
+from typing import Literal
 
 import aiohttp
 import discord
 import rapidfuzz
-from redbot.core import Config, commands
+from redbot.core import commands
 from redbot.core.data_manager import cog_data_path
 from redbot.core.utils import menus
 from redbot.core.utils.chat_formatting import pagify
@@ -24,8 +20,6 @@ from NHCogs.storage import close_sqlite_async
 from ..command_overview import send_group_overview
 from ..ranked_donut_chart import render_ranked_donut_chart
 from .catalog import (
-    DELETED_USER_ID,
-    DELETED_USER_NAME,
     MAX_NAME_LENGTH,
     CatalogError,
     CustomCommand,
@@ -47,108 +41,6 @@ INTERACTIVE_VIEW_TIMEOUT_SECONDS = 30
 COMMAND_NOT_FOUND_MESSAGE = "That custom command doesn't exist"
 DISCORD_SNOWFLAKE_MIN_DIGITS = 15
 UNKNOWN_INTERACTION_CODE = 10062
-LEGACY_CONFIG_IDENTIFIER = 414589031223512
-
-
-def _pretty_json(value: Any) -> bytes:
-    return (json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
-
-
-def _redact_legacy_commands(commands_map: Any, user_id: int) -> int:
-    if not isinstance(commands_map, dict):
-        return 0
-    changed = 0
-    for record in commands_map.values():
-        if not isinstance(record, dict):
-            continue
-        author = record.get("author")
-        if isinstance(author, dict) and author.get("id") == user_id:
-            author["id"] = DELETED_USER_ID
-            author["name"] = DELETED_USER_NAME
-            changed += 1
-        editors = record.get("editors")
-        if isinstance(editors, list) and user_id in editors:
-            redacted = [DELETED_USER_ID if item == user_id else item for item in editors]
-            record["editors"] = list(dict.fromkeys(redacted))
-            changed += 1
-    return changed
-
-
-def _redact_report_target(report: Any, user_id: int) -> int:
-    if not isinstance(report, dict) or not isinstance(report.get("target"), list):
-        return 0
-    changed = 0
-    for command in report["target"]:
-        if not isinstance(command, dict):
-            continue
-        author = command.get("author")
-        if isinstance(author, dict) and author.get("id") == user_id:
-            author["id"] = DELETED_USER_ID
-            author["name"] = DELETED_USER_NAME
-            changed += 1
-        editors = command.get("editors")
-        if not isinstance(editors, list):
-            continue
-        retained = []
-        redacted_editor = None
-        for editor in editors:
-            if not isinstance(editor, dict) or editor.get("user_id") != user_id:
-                retained.append(editor)
-                continue
-            redacted_editor = dict(editor)
-            redacted_editor["user_id"] = DELETED_USER_ID
-            redacted_editor["display_name"] = DELETED_USER_NAME
-            changed += 1
-        if redacted_editor is not None and not any(
-            isinstance(editor, dict) and editor.get("user_id") == DELETED_USER_ID
-            for editor in retained
-        ):
-            retained.append(redacted_editor)
-        command["editors"] = retained
-    if changed:
-        report["privacy_redacted"] = True
-    return changed
-
-
-async def _redact_legacy_config(config: Any, user_id: int) -> int:
-    guilds = await config.all_guilds()
-    changed = 0
-    for raw_guild_id, guild_data in guilds.items():
-        if not isinstance(guild_data, Mapping):
-            continue
-        commands_map = deepcopy(guild_data.get("commands", {}))
-        guild_changes = _redact_legacy_commands(commands_map, user_id)
-        if not guild_changes:
-            continue
-        await config.guild_from_id(int(raw_guild_id)).commands.set(commands_map)
-        changed += guild_changes
-    return changed
-
-
-def _redact_migration_artifacts(migration_root: Path, user_id: int) -> int:
-    if not migration_root.exists():
-        return 0
-    changed = 0
-    for backup_path in migration_root.glob("*/legacy-backup.json"):
-        backup = json.loads(backup_path.read_text(encoding="utf-8"))
-        backup_changes = 0
-        if isinstance(backup, dict):
-            for guild_data in backup.values():
-                if isinstance(guild_data, dict):
-                    backup_changes += _redact_legacy_commands(
-                        guild_data.get("commands", {}),
-                        user_id,
-                    )
-        if backup_changes:
-            backup_path.write_bytes(_pretty_json(backup))
-            changed += backup_changes
-    for report_path in migration_root.glob("*/migration-report.json"):
-        report = json.loads(report_path.read_text(encoding="utf-8"))
-        report_changes = _redact_report_target(report, user_id)
-        if report_changes:
-            report_path.write_bytes(_pretty_json(report))
-            changed += report_changes
-    return changed
 
 
 def _is_unknown_interaction(error: BaseException) -> bool:
@@ -514,11 +406,6 @@ class CustomCommands(commands.Cog):
         self.catalog = catalog or CustomCommandCatalog(
             self._data_root / "custom_commands.sqlite"
         )
-        self._legacy_config = Config.get_conf(
-            None,
-            identifier=LEGACY_CONFIG_IDENTIFIER,
-            cog_name="CustomCommands",
-        )
         self.runtime = CustomCommandRuntime(
             bot,
             self.catalog,
@@ -685,16 +572,6 @@ class CustomCommands(commands.Cog):
             user_id,
             redact_access=requester == "discord_deleted_user",
         )
-        legacy_config = getattr(self, "_legacy_config", None)
-        if legacy_config is not None and callable(getattr(legacy_config, "all_guilds", None)):
-            await _redact_legacy_config(legacy_config, user_id)
-        data_root = getattr(self, "_data_root", None)
-        if data_root is not None:
-            await asyncio.to_thread(
-                _redact_migration_artifacts,
-                data_root / "migration",
-                user_id,
-            )
 
     async def cog_command_error(
         self,

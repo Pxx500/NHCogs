@@ -17,13 +17,11 @@ from ..storage import finish_thread
 log = logging.getLogger("red.Honeypot")
 
 _LIVE_KINDS = ("verified", "pending_role", "pending_assignment")
-_LEGACY_KIND_CONFIG = {
-    "verified": "joinwatch_verified_members",
-    "pending_role": "joinwatch_pending_roles",
-    "pending_assignment": "joinwatch_pending_role_assignments",
+_STORE_KIND = {
+    "joinwatch_verified_members": "verified",
+    "joinwatch_pending_roles": "pending_role",
+    "joinwatch_pending_role_assignments": "pending_assignment",
 }
-_STORE_KIND = {config_key: kind for kind, config_key in _LEGACY_KIND_CONFIG.items()}
-LEGACY_CONFIG_KEYS = frozenset(_LEGACY_KIND_CONFIG.values())
 
 JOINWATCH_RETRY_DELAY_MINUTES = 1
 JOINWATCH_MAX_RETRIES = 5
@@ -92,69 +90,8 @@ async def is_verified(cog, guild, user_id: int) -> bool:
         )
 
 
-def _matches_user_key(key: object, user_id: int) -> bool:
-    if isinstance(key, bool) or not isinstance(key, (int, str)):
-        return False
-    try:
-        return int(key) == user_id
-    except ValueError:
-        return False
-
-
-def _blocked_guilds(cog) -> set[int]:
-    blocked = getattr(cog, "_joinwatch_import_blocked_guilds", None)
-    if blocked is None:
-        blocked = cog._joinwatch_import_blocked_guilds = set()
-    return blocked
-
-
-def is_guild_import_blocked(cog, guild_id: int) -> bool:
-    """Return whether JoinWatch is paused for a guild until residual Config import succeeds."""
-    return int(guild_id) in getattr(cog, "_joinwatch_import_blocked_guilds", ())
-
-
-async def _guild_config_for_id(cog, guild_id: int):
-    config = getattr(cog, "config", None)
-    guild_from_id = getattr(config, "guild_from_id", None)
-    if not callable(guild_from_id):
-        return None
-    return guild_from_id(int(guild_id))
-
-
-async def _redact_residual_config_member(cog, guild_id: int, user_id: int) -> None:
-    guild_config = await _guild_config_for_id(cog, guild_id)
-    if guild_config is None:
-        return
-    values = await guild_config.all()
-    if not any(config_key in values for config_key in LEGACY_CONFIG_KEYS):
-        return
-    target = int(user_id)
-    for config_key in _LEGACY_KIND_CONFIG.values():
-        raw_map = values.get(config_key)
-        if not isinstance(raw_map, dict):
-            continue
-        changed = False
-        updated = dict(raw_map)
-        for key, entry in raw_map.items():
-            if not _matches_user_key(key, target) or not isinstance(entry, dict):
-                continue
-            history = entry.get("history")
-            if isinstance(history, dict) and (
-                history.get("profile") is not None or history.get("activity") is not None
-            ):
-                new_entry = dict(entry)
-                new_history = dict(history)
-                new_history["profile"] = None
-                new_history["activity"] = None
-                new_entry["history"] = new_history
-                updated[key] = new_entry
-                changed = True
-        if changed:
-            await guild_config.set_raw(config_key, value=updated)
-
-
 async def redact_member_context(cog, guild, user_id: int) -> None:
-    """Remove optional snapshots from live SQLite state and any residual Config copies."""
+    """Remove optional snapshots from live SQLite state without releasing roles."""
     async with _source_lock(cog):
         store = getattr(cog, "_case_store", None)
         if store is not None and hasattr(store, "rows_for_member"):
@@ -164,59 +101,6 @@ async def redact_member_context(cog, guild, user_id: int) -> None:
                     entry["history"]["profile"] = None
                     entry["history"]["activity"] = None
                     await finish_thread(store.upsert, int(guild.id), int(user_id), kind, entry)
-        await _redact_residual_config_member(cog, int(guild.id), int(user_id))
-
-
-async def delete_residual_config_member(cog, guild_id: int, user_id: int) -> None:
-    """Delete one member from any residual legacy JoinWatch Config maps."""
-    async with _source_lock(cog):
-        guild_config = await _guild_config_for_id(cog, guild_id)
-        if guild_config is None:
-            return
-        values = await guild_config.all()
-        if not any(config_key in values for config_key in LEGACY_CONFIG_KEYS):
-            return
-        target = int(user_id)
-        for config_key in _LEGACY_KIND_CONFIG.values():
-            raw_map = values.get(config_key)
-            if not isinstance(raw_map, dict):
-                continue
-            updated = {
-                key: entry
-                for key, entry in raw_map.items()
-                if not _matches_user_key(key, target)
-            }
-            if len(updated) != len(raw_map):
-                await guild_config.set_raw(config_key, value=updated)
-
-
-async def scrub_residual_config_moderators(cog, guild_id: int, user_id: int) -> None:
-    """Scrub moderator references from any residual legacy JoinWatch Config maps."""
-    async with _source_lock(cog):
-        guild_config = await _guild_config_for_id(cog, guild_id)
-        if guild_config is None:
-            return
-        values = await guild_config.all()
-        target = int(user_id)
-        for kind in ("pending_role", "pending_assignment"):
-            config_key = _LEGACY_KIND_CONFIG[kind]
-            raw_map = values.get(config_key)
-            if not isinstance(raw_map, dict):
-                continue
-            changed = False
-            updated = {}
-            for key, entry in raw_map.items():
-                if isinstance(entry, dict):
-                    copied = dict(entry)
-                    if isinstance(entry.get("history"), dict):
-                        copied["history"] = dict(entry["history"])
-                    if _clear_moderator_fields(copied, target):
-                        updated[key] = copied
-                        changed = True
-                        continue
-                updated[key] = entry
-            if changed:
-                await guild_config.set_raw(config_key, value=updated)
 
 
 async def redact_sqlite_user_context(cog, user_id: int) -> None:
@@ -288,143 +172,6 @@ async def live_counts(cog, guild) -> dict[str, int]:
         return dict.fromkeys(_LIVE_KINDS, 0)
     async with _source_lock(cog):
         return await asyncio.to_thread(cog._case_store.counts, int(guild_id))
-
-
-async def _clear_config_maps(cog, guild_id: int) -> None:
-    config = cog.config.guild_from_id(guild_id)
-    for config_key in _LEGACY_KIND_CONFIG.values():
-        await config.clear_raw(config_key)
-
-
-async def _import_guild_under_lock(
-    cog, guild_id: int
-) -> tuple[bool, bool, tuple[int, str, str] | None]:
-    async with _source_lock(cog):
-        return await _import_config_guild(cog, guild_id)
-
-
-async def cutover_guild(cog, guild_id: int) -> bool:
-    """Import any residual legacy Config rows for one guild into SQLite and clear Config."""
-    copied, cleared, _failure = await _import_guild_under_lock(cog, guild_id)
-    if copied:
-        _blocked_guilds(cog).discard(int(guild_id))
-    else:
-        _blocked_guilds(cog).add(int(guild_id))
-    return copied and cleared
-
-
-async def ensure_guild_imported(cog, guild_id: int) -> bool:
-    """Ensure a guild paused by a residual Config import failure has completed SQLite import."""
-    guild_key = int(guild_id)
-    if not is_guild_import_blocked(cog, guild_key):
-        return True
-    try:
-        copied, _cleared, _failure = await _import_guild_under_lock(cog, guild_key)
-    except Exception:
-        log.exception("JoinWatch residual Config import retry failed for guild %s", guild_key)
-        return False
-    if copied:
-        _blocked_guilds(cog).discard(guild_key)
-    return copied
-
-
-async def _import_config_guild(
-    cog, guild_id: int
-) -> tuple[bool, bool, tuple[int, str, str] | None]:
-    """Return (sqlite_imported, config_cleared, optional_operational_failure)."""
-    store = cog._case_store
-    config = cog.config.guild_from_id(guild_id)
-    values = await config.all()
-    maps: dict[str, dict[str, typing.Any]] = {}
-    has_legacy_keys = False
-    for kind, config_key in _LEGACY_KIND_CONFIG.items():
-        if config_key not in values:
-            maps[kind] = {}
-            continue
-        has_legacy_keys = True
-        raw_map = values.get(config_key, {})
-        if not isinstance(raw_map, dict):
-            return (
-                False,
-                False,
-                (
-                    guild_id,
-                    "joinwatch_live_cutover",
-                    "JoinWatch residual Config rows could not be imported because a map was unreadable",
-                ),
-            )
-        maps[kind] = raw_map
-    if not has_legacy_keys:
-        return True, True, None
-    already_imported = (
-        await asyncio.to_thread(store.has_config_import, int(guild_id))
-        if hasattr(store, "has_config_import")
-        else False
-    )
-    if not already_imported:
-        copied = await finish_thread(store.import_from_config, int(guild_id), maps)
-        if not copied:
-            return (
-                False,
-                False,
-                (
-                    guild_id,
-                    "joinwatch_live_cutover",
-                    "JoinWatch residual Config rows could not be imported because the SQLite copy did not match",
-                ),
-            )
-    try:
-        await _clear_config_maps(cog, guild_id)
-    except Exception as error:
-        log.exception("JoinWatch Config clear failed for guild %s", guild_id)
-        return (
-            True,
-            False,
-            (
-                guild_id,
-                "joinwatch_live_cutover",
-                "JoinWatch live state is in SQLite but Config was not cleared: "
-                f"{type(error).__name__}",
-            ),
-        )
-    return True, True, None
-
-
-async def cutover_live_state(cog) -> set[int]:
-    """Import residual JoinWatch Config maps into SQLite on cog load.
-
-    Returns guild IDs whose legacy Config maps must be preserved from unknown-key
-    pruning. Guilds whose SQLite copy itself failed are also recorded in
-    ``cog._joinwatch_import_blocked_guilds`` so JoinWatch pauses handling for them
-    until a later import succeeds.
-    """
-    preserve_guilds: set[int] = set()
-    blocked_guilds = _blocked_guilds(cog)
-    blocked_guilds.clear()
-    store = getattr(cog, "_case_store", None)
-    if store is None or not hasattr(store, "import_from_config"):
-        return preserve_guilds
-    for guild_id in await cog.config.all_guilds():
-        guild_key = int(guild_id)
-        try:
-            copied, cleared, failure = await _import_guild_under_lock(cog, guild_key)
-        except Exception as error:
-            log.exception("JoinWatch residual Config import failed for guild %s", guild_key)
-            copied = False
-            cleared = False
-            failure = (
-                guild_key,
-                "joinwatch_live_cutover",
-                f"JoinWatch residual Config import failed: {type(error).__name__}",
-            )
-        if not copied:
-            blocked_guilds.add(guild_key)
-            preserve_guilds.add(guild_key)
-        elif not cleared:
-            preserve_guilds.add(guild_key)
-        if failure is not None:
-            await cog._record_operational_failure(*failure)
-    return preserve_guilds
 
 
 async def delete_sqlite_member(cog, guild_id: int, user_id: int) -> None:

@@ -1,12 +1,10 @@
 import asyncio
 import importlib.util
 import inspect
-import json
 import sys
 import types
 import unittest
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from unittest import mock
 
 from tests.storage_loader import load_shared_storage
@@ -362,107 +360,6 @@ class CustomCommandsPrivacyRequesterTests(unittest.IsolatedAsyncioTestCase):
                     42,
                     redact_access=requester == "discord_deleted_user",
                 )
-
-    async def test_red_delete_data_for_user_redacts_legacy_config_and_migration_artifacts(self):
-        stored_guilds = {
-            100: {
-                "commands": {
-                    "hello": {
-                        "author": {"id": 42, "name": "LegacyAuthor"},
-                        "editors": [42, 99],
-                        "response": "hi",
-                    }
-                }
-            }
-        }
-
-        class GuildScope:
-            def __init__(self, guild_id):
-                self.commands = types.SimpleNamespace(
-                    set=mock.AsyncMock(
-                        side_effect=lambda value: stored_guilds[guild_id].__setitem__(
-                            "commands", value
-                        )
-                    )
-                )
-
-        with TemporaryDirectory() as directory:
-            data_root = Path(directory)
-            run_dir = data_root / "migration" / "run-1"
-            run_dir.mkdir(parents=True)
-            backup_path = run_dir / "legacy-backup.json"
-            report_path = run_dir / "migration-report.json"
-            backup_path.write_text(
-                json.dumps(
-                    {
-                        "100": {
-                            "commands": {
-                                "hello": {
-                                    "author": {"id": 42, "name": "LegacyAuthor"},
-                                    "editors": [42, 99],
-                                }
-                            }
-                        }
-                    }
-                ),
-                encoding="utf-8",
-            )
-            report_path.write_text(
-                json.dumps(
-                    {
-                        "target": [
-                            {
-                                "author": {"id": 42, "name": "LegacyAuthor"},
-                                "editors": [
-                                    {"user_id": 42, "display_name": "LegacyAuthor"},
-                                    {"user_id": 99, "display_name": "OtherEditor"},
-                                ],
-                            }
-                        ]
-                    }
-                ),
-                encoding="utf-8",
-            )
-            subject = object.__new__(cog.CustomCommands)
-            subject.catalog = types.SimpleNamespace(redact_user=mock.AsyncMock())
-            subject._data_root = data_root
-            subject._legacy_config = types.SimpleNamespace(
-                all_guilds=mock.AsyncMock(return_value=stored_guilds),
-                guild_from_id=mock.Mock(side_effect=GuildScope),
-            )
-
-            await subject.red_delete_data_for_user(requester="user", user_id=42)
-
-            self.assertEqual(
-                stored_guilds[100]["commands"]["hello"]["author"],
-                {"id": cog.DELETED_USER_ID, "name": cog.DELETED_USER_NAME},
-            )
-            self.assertEqual(
-                stored_guilds[100]["commands"]["hello"]["editors"],
-                [cog.DELETED_USER_ID, 99],
-            )
-            backup = json.loads(backup_path.read_text(encoding="utf-8"))
-            self.assertEqual(
-                backup["100"]["commands"]["hello"]["author"],
-                {"id": cog.DELETED_USER_ID, "name": cog.DELETED_USER_NAME},
-            )
-            self.assertEqual(
-                backup["100"]["commands"]["hello"]["editors"],
-                [cog.DELETED_USER_ID, 99],
-            )
-            report = json.loads(report_path.read_text(encoding="utf-8"))
-            self.assertTrue(report["privacy_redacted"])
-            self.assertEqual(
-                report["target"][0]["author"],
-                {"id": cog.DELETED_USER_ID, "name": cog.DELETED_USER_NAME},
-            )
-            self.assertEqual(
-                report["target"][0]["editors"],
-                [
-                    {"user_id": 99, "display_name": "OtherEditor"},
-                    {"user_id": cog.DELETED_USER_ID, "display_name": cog.DELETED_USER_NAME},
-                ],
-            )
 
 
 def _not_found(code):

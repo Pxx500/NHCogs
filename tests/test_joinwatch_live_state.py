@@ -3,10 +3,8 @@ from __future__ import annotations
 import asyncio
 import copy
 import importlib
-import sqlite3
 import threading
 import unittest
-from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -149,51 +147,6 @@ def _cog(honeypot, directory, values, guild_id=100):
 
 
 class JoinWatchLiveStateTests(unittest.IsolatedAsyncioTestCase):
-    async def test_mismatch_keeps_residual_config_and_records_failure(self):
-        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
-            pending = {"010": {"incident_id": "secret-incident", "role_id": 51, "challenge": _challenge(2)}}
-            cog = _cog(honeypot, directory, _maps(pending=pending))
-            failed = await honeypot.joinwatch_state.cutover_live_state(cog)
-            self.assertEqual(failed, {100})
-            self.assertEqual(cog._case_store.counts(100), {
-                "verified": 0, "pending_role": 0, "pending_assignment": 0,
-            })
-            self.assertEqual(
-                cog.config.guilds[100]["joinwatch_pending_roles"]["010"]["incident_id"],
-                "secret-incident",
-            )
-            self.assertEqual(cog.failures[0][1], "joinwatch_live_cutover")
-            self.assertNotIn("secret-incident", cog.failures[0][2])
-            self.assertNotIn("010", cog.failures[0][2])
-
-    async def test_empty_config_does_not_replace_sqlite_rows(self):
-        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
-            cog = _cog(honeypot, directory, _maps())
-            entry = _entry()
-            cog._case_store.upsert(100, 20, "pending_role", entry)
-            self.assertTrue(cog._case_store.import_from_config(100, {
-                "verified": {}, "pending_role": {}, "pending_assignment": {},
-            }))
-            self.assertEqual(cog._case_store.get(100, 20, "pending_role"), entry)
-            self.assertTrue(await honeypot.joinwatch_state.cutover_guild(cog, 100))
-            self.assertEqual(cog._case_store.get(100, 20, "pending_role"), entry)
-
-    async def test_clear_failure_keeps_the_imported_copy_and_retries_clear(self):
-        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
-            entry = _entry()
-            cog = _cog(honeypot, directory, _maps(pending={"20": entry}))
-            cog.config.fail_clear = True
-            failed = await honeypot.joinwatch_state.cutover_live_state(cog)
-            self.assertEqual(failed, {100})
-            self.assertEqual(cog._case_store.get(100, 20, "pending_role"), entry)
-            self.assertEqual(cog.config.guilds[100]["joinwatch_pending_roles"]["20"], entry)
-            self.assertIn("Config was not cleared", cog.failures[0][2])
-            self.assertNotIn("secret", cog.failures[0][2])
-            cog.config.fail_clear = False
-            self.assertTrue(await honeypot.joinwatch_state.cutover_guild(cog, 100))
-            self.assertEqual(cog.config.guilds[100]["joinwatch_pending_roles"], {})
-            self.assertEqual(cog._case_store.get(100, 20, "pending_role"), entry)
-
     async def test_stale_incident_does_not_overwrite(self):
         with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
             entry = _entry()
@@ -222,7 +175,9 @@ class JoinWatchLiveStateTests(unittest.IsolatedAsyncioTestCase):
             active = _entry(
                 incident_id="open", verification_state="active", release_pending=False
             )
-            cog = _cog(honeypot, directory, _maps(pending={"20": entry, "21": active}))
+            cog = _cog(honeypot, directory, _maps())
+            cog._case_store.upsert(100, 20, "pending_role", entry)
+            cog._case_store.upsert(100, 21, "pending_role", active)
             role = SimpleNamespace(id=51)
             members = {}
             guild = SimpleNamespace(
@@ -246,10 +201,6 @@ class JoinWatchLiveStateTests(unittest.IsolatedAsyncioTestCase):
                 )
                 members[user_id] = member
             cog.bot.guilds = [guild]
-            self.assertTrue(await honeypot.joinwatch_state.cutover_guild(cog, 100))
-            self.assertEqual(cog._case_store.get(100, 20, "pending_role"), entry)
-            self.assertEqual(cog._case_store.get(100, 21, "pending_role"), active)
-            self.assertEqual(cog.config.guilds[100]["joinwatch_pending_roles"], {})
             module = importlib.import_module(f"{honeypot.__package__}.joinwatch_verification")
             owner = module.JoinwatchVerification(cog)
             try:
@@ -266,95 +217,12 @@ class JoinWatchLiveStateTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await owner.close()
 
-    async def test_reload_does_not_recopy_live_rows(self):
+    async def test_cog_load_prunes_legacy_joinwatch_config_keys(self):
         with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
             bot = _Bot()
             cog = honeypot.Honeypot(bot, _operational_support())
-            entry = _entry()
             await cog.config.guild_from_id(100).set_raw(
-                "joinwatch_pending_roles", value={"20": copy.deepcopy(entry)}
-            )
-            loaded = []
-
-            async def load(target):
-                target._init_imagescan_store = _async_noop
-                target._run_detection_reconciliation = _async_noop
-                target._restore_detection_case_views = _async_noop
-                await target.cog_load()
-                loaded.append(target)
-                await target._joinwatch_restore_task
-
-            try:
-                await load(cog)
-                self.assertEqual(cog._case_store.get(100, 20, "pending_role"), entry)
-                self.assertNotIn("joinwatch_pending_roles", cog.config._guilds[100])
-                advanced = copy.deepcopy(entry)
-                advanced["stage"] = 2
-                cog._case_store.upsert(100, 20, "pending_role", advanced)
-                await cog.config.guild_from_id(100).set_raw(
-                    "joinwatch_pending_roles", value={"20": copy.deepcopy(entry)}
-                )
-                await cog.cog_unload()
-                loaded.remove(cog)
-                reloaded = honeypot.Honeypot(bot, _operational_support())
-                reloaded.config = cog.config
-                await load(reloaded)
-                self.assertEqual(reloaded._case_store.get(100, 20, "pending_role")["stage"], 2)
-                self.assertNotIn("joinwatch_pending_roles", cog.config._guilds[100])
-            finally:
-                for target in loaded:
-                    await target.cog_unload()
-
-    async def test_cog_load_preserves_legacy_joinwatch_keys_when_import_fails_while_pruning_other_unknowns(
-        self,
-    ):
-        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
-            bot = _Bot()
-            cog = honeypot.Honeypot(bot, _operational_support())
-            entry = _entry()
-            await cog.config.guild_from_id(100).set_raw(
-                "joinwatch_pending_roles", value={"20": copy.deepcopy(entry)}
-            )
-            await cog.config.guild_from_id(100).set_raw(
-                "obsolete_setting", value="drop-me"
-            )
-            cog._init_imagescan_store = _async_noop
-            cog._run_detection_reconciliation = _async_noop
-            cog._restore_detection_case_views = _async_noop
-            with mock.patch.object(
-                cog._case_store,
-                "import_from_config",
-                side_effect=RuntimeError("sqlite write failed"),
-            ):
-                await cog.cog_load()
-                try:
-                    await cog._joinwatch_restore_task
-                    self.assertIn("joinwatch_pending_roles", cog.config._guilds[100])
-                    self.assertEqual(
-                        cog.config._guilds[100]["joinwatch_pending_roles"],
-                        {"20": entry},
-                    )
-                    self.assertNotIn("obsolete_setting", cog.config._guilds[100])
-                finally:
-                    await cog.cog_unload()
-
-    async def test_failed_residual_import_blocks_joinwatch_until_retry_succeeds(self):
-        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
-            joinwatch = importlib.import_module(f"{honeypot.__package__}.joinwatch")
-            joinwatch_state = importlib.import_module(f"{honeypot.__package__}.joinwatch_state")
-            guild = SimpleNamespace(
-                id=100,
-                unavailable=False,
-                get_member=lambda _uid: None,
-                get_role=lambda _rid: None,
-            )
-            bot = _Bot()
-            bot.guilds = [guild]
-            cog = honeypot.Honeypot(bot, _operational_support())
-            entry = _entry()
-            await cog.config.guild_from_id(100).set_raw(
-                "joinwatch_pending_roles",
-                value={"010": copy.deepcopy(entry), "20": copy.deepcopy(entry)},
+                "joinwatch_pending_roles", value={"20": _entry()}
             )
             cog._init_imagescan_store = _async_noop
             cog._run_detection_reconciliation = _async_noop
@@ -362,175 +230,9 @@ class JoinWatchLiveStateTests(unittest.IsolatedAsyncioTestCase):
             await cog.cog_load()
             try:
                 await cog._joinwatch_restore_task
-                self.assertTrue(joinwatch_state.is_guild_import_blocked(cog, 100))
-                self.assertTrue(cog._joinwatch_verification.timers_blocked(guild))
-                self.assertFalse(await cog._joinwatch_verification.prepare_timers(guild))
-                self.assertIsNone(cog._case_store.get(100, 20, "pending_role"))
-                with mock.patch.object(joinwatch, "read_guild_settings") as read_settings:
-                    await joinwatch.joinwatch_auto_role_loop(cog)
-                read_settings.assert_not_called()
-
-                role = SimpleNamespace(id=51)
-                guild.get_role = lambda rid: role if rid == 51 else None
-                member = SimpleNamespace(
-                    id=20,
-                    bot=False,
-                    guild=guild,
-                    roles=[],
-                    add_roles=mock.AsyncMock(),
-                )
-                await cog.config.guild_from_id(100).set_raw("joinwatch_auto_role_id", value=51)
-                test_result = await cog._joinwatch_verification.enroll_test(member, moderator_id=99)
-                self.assertEqual(test_result.status, "unavailable")
-                member.add_roles.assert_not_awaited()
-                start_result = await cog._joinwatch_verification.start(member)
-                self.assertEqual(start_result.status, "unavailable")
-
-                await cog.config.guild_from_id(100).set_raw(
-                    "joinwatch_pending_roles",
-                    value={"20": copy.deepcopy(entry)},
-                )
-                self.assertTrue(await cog._joinwatch_verification.prepare_timers(guild))
-                self.assertFalse(joinwatch_state.is_guild_import_blocked(cog, 100))
-                restored = cog._case_store.get(100, 20, "pending_role")
-                self.assertIsNotNone(restored)
-                self.assertEqual(restored["incident_id"], entry["incident_id"])
-                self.assertEqual(restored["role_id"], entry["role_id"])
                 self.assertNotIn("joinwatch_pending_roles", cog.config._guilds[100])
             finally:
                 await cog.cog_unload()
-
-    async def test_schema_9_upgrade_preserves_sqlite_cutover_guilds_without_resurrection(self):
-        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
-            bot = _Bot()
-            cog = honeypot.Honeypot(bot, _operational_support())
-            cog._case_store.initialize()
-            db_path = cog._detection_case_db_path
-            cog._case_store.close()
-            # Rewind schema 10 back to schema 9 with joinwatch_cutover entries
-            with closing(sqlite3.connect(db_path)) as conn, conn:
-                conn.execute("DROP TABLE joinwatch_config_imports")
-                conn.execute(
-                    """CREATE TABLE joinwatch_cutover (
-                           guild_id INTEGER PRIMARY KEY,
-                           source TEXT NOT NULL
-                       )"""
-                )
-                conn.execute(
-                    """CREATE TABLE joinwatch_live_backup (
-                           guild_id INTEGER PRIMARY KEY,
-                           written_at INTEGER NOT NULL,
-                           payload TEXT NOT NULL
-                       )"""
-                )
-                conn.execute(
-                    "INSERT INTO joinwatch_cutover (guild_id, source) VALUES (100, 'sqlite'), (200, 'config')"
-                )
-                conn.execute("PRAGMA user_version = 9")
-
-            entry = _entry()
-            await cog.config.guild_from_id(100).set_raw(
-                "joinwatch_pending_roles", value={"20": copy.deepcopy(entry)}
-            )
-            await cog.config.guild_from_id(200).set_raw(
-                "joinwatch_pending_roles", value={"20": copy.deepcopy(entry)}
-            )
-            cog._init_imagescan_store = _async_noop
-            cog._run_detection_reconciliation = _async_noop
-            cog._restore_detection_case_views = _async_noop
-            await cog.cog_load()
-            try:
-                await cog._joinwatch_restore_task
-                # Guild 100 was already cut over to SQLite in schema 9, so residual Config
-                # must NOT resurrect its deleted incident; only Config is cleared.
-                self.assertTrue(cog._case_store.has_config_import(100))
-                self.assertIsNone(cog._case_store.get(100, 20, "pending_role"))
-                self.assertNotIn("joinwatch_pending_roles", cog.config._guilds[100])
-                # Guild 200 was still on Config in schema 9, so its live row IS imported.
-                self.assertTrue(cog._case_store.has_config_import(200))
-                self.assertEqual(cog._case_store.get(200, 20, "pending_role"), entry)
-                self.assertNotIn("joinwatch_pending_roles", cog.config._guilds[200])
-            finally:
-                await cog.cog_unload()
-
-    async def test_failed_config_clear_does_not_resurrect_deleted_incident_on_reload(self):
-        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
-            joinwatch_state = importlib.import_module(f"{honeypot.__package__}.joinwatch_state")
-            bot = _Bot()
-            cog = honeypot.Honeypot(bot, _operational_support())
-            entry = _entry()
-            await cog.config.guild_from_id(100).set_raw(
-                "joinwatch_pending_roles", value={"20": copy.deepcopy(entry)}
-            )
-            cog._init_imagescan_store = _async_noop
-            cog._run_detection_reconciliation = _async_noop
-            cog._restore_detection_case_views = _async_noop
-            with mock.patch.object(
-                joinwatch_state,
-                "_clear_config_maps",
-                side_effect=RuntimeError("config save failed"),
-            ):
-                await cog.cog_load()
-                try:
-                    await cog._joinwatch_restore_task
-                    self.assertFalse(joinwatch_state.is_guild_import_blocked(cog, 100))
-                    self.assertTrue(cog._case_store.has_config_import(100))
-                    self.assertEqual(cog._case_store.get(100, 20, "pending_role"), entry)
-                    self.assertIn("joinwatch_pending_roles", cog.config._guilds[100])
-                    await joinwatch_state.delete_row(cog, SimpleNamespace(id=100), 20, "pending_role")
-                    self.assertIsNone(cog._case_store.get(100, 20, "pending_role"))
-                finally:
-                    await cog.cog_unload()
-
-            reloaded = honeypot.Honeypot(bot, _operational_support())
-            reloaded.config = cog.config
-            reloaded._init_imagescan_store = _async_noop
-            reloaded._run_detection_reconciliation = _async_noop
-            reloaded._restore_detection_case_views = _async_noop
-            await reloaded.cog_load()
-            try:
-                await reloaded._joinwatch_restore_task
-                self.assertIsNone(reloaded._case_store.get(100, 20, "pending_role"))
-                self.assertNotIn("joinwatch_pending_roles", cog.config._guilds[100])
-            finally:
-                await reloaded.cog_unload()
-
-    async def test_user_data_redaction_and_deletion_scrub_residual_config_before_restart(self):
-        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
-            bot = _Bot()
-            cog = honeypot.Honeypot(bot, _operational_support())
-            cog._case_store.initialize()
-            target_entry = _entry()
-            target_entry["history"] = {
-                "profile": {"username": "SensitiveUser"},
-                "activity": {"messages": 3},
-            }
-            other_entry = _entry()
-            other_entry["enrollment_moderator"] = 20
-            other_entry["completion_moderator"] = 20
-            other_entry["completion_reason"] = "approved by moderator"
-            await cog.config.guild_from_id(100).set_raw(
-                "joinwatch_pending_roles",
-                value={"20": copy.deepcopy(target_entry), "21": copy.deepcopy(other_entry)},
-            )
-            cog._case_store.upsert(100, 20, "pending_role", copy.deepcopy(target_entry))
-            cog._case_store.upsert(100, 21, "pending_role", copy.deepcopy(other_entry))
-
-            await cog._joinwatch_verification.redact_user_context(20)
-            residual_after_redact = cog.config._guilds[100]["joinwatch_pending_roles"]["20"]
-            self.assertIsNone(residual_after_redact["history"]["profile"])
-            self.assertIsNone(residual_after_redact["history"]["activity"])
-            sqlite_after_redact = cog._case_store.get(100, 20, "pending_role")
-            self.assertIsNone(sqlite_after_redact["history"]["profile"])
-            self.assertIsNone(sqlite_after_redact["history"]["activity"])
-
-            await cog._joinwatch_verification.delete_user_data(20)
-            residual_after_delete = cog.config._guilds[100]["joinwatch_pending_roles"]
-            self.assertNotIn("20", residual_after_delete)
-            self.assertIsNone(residual_after_delete["21"]["enrollment_moderator"])
-            self.assertIsNone(residual_after_delete["21"]["completion_moderator"])
-            self.assertIsNone(residual_after_delete["21"]["completion_reason"])
-            self.assertIsNone(cog._case_store.get(100, 20, "pending_role"))
 
     async def test_test_pass_is_not_stored_as_verified(self):
         with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
@@ -602,8 +304,9 @@ class JoinWatchLiveRaceTests(unittest.IsolatedAsyncioTestCase):
                 incident_id="removed",
                 stage=1,
             )
-            cog = _cog(honeypot, directory, _maps(pending={"20": kept, "21": removed}))
-            self.assertTrue(await state.cutover_guild(cog, 100))
+            cog = _cog(honeypot, directory, _maps())
+            cog._case_store.upsert(100, 20, "pending_role", kept)
+            cog._case_store.upsert(100, 21, "pending_role", removed)
             guild = SimpleNamespace(id=100)
             snapshot = asyncio.Event()
             mutated = asyncio.Event()
@@ -644,8 +347,8 @@ class JoinWatchLiveRaceTests(unittest.IsolatedAsyncioTestCase):
         with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
             state = honeypot.joinwatch_state
             entry = _entry(stage=1)
-            cog = _cog(honeypot, directory, _maps(pending={"20": entry}))
-            self.assertTrue(await state.cutover_guild(cog, 100))
+            cog = _cog(honeypot, directory, _maps())
+            cog._case_store.upsert(100, 20, "pending_role", entry)
             guild = SimpleNamespace(id=100)
             original = state.read_row
 
@@ -709,8 +412,9 @@ class JoinWatchLiveRaceTests(unittest.IsolatedAsyncioTestCase):
             kept = _entry(incident_id="kept", stage=1)
             kept.update(enrollment_moderator=30, completion_moderator=30, completion_reason="noted")
             removed = _entry(incident_id="removed", stage=1)
-            cog = _cog(honeypot, directory, _maps(pending={"20": kept, "30": removed}))
-            self.assertTrue(await state.cutover_guild(cog, 100))
+            cog = _cog(honeypot, directory, _maps())
+            cog._case_store.upsert(100, 20, "pending_role", kept)
+            cog._case_store.upsert(100, 30, "pending_role", removed)
             guild = SimpleNamespace(id=100)
             cog.bot.guilds = [guild]
             stale_member = copy.deepcopy(removed)
@@ -746,21 +450,6 @@ class JoinWatchLiveRaceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(survivor["incident_id"], "kept")
 
 
-def _arm_guild_list(config, opened, release):
-    original = config.all_guilds
-    armed = {"done": False}
-
-    async def all_guilds():
-        snapshot = await original()
-        if not armed["done"]:
-            armed["done"] = True
-            opened.set()
-            await release.wait()
-        return snapshot
-
-    config.all_guilds = all_guilds
-
-
 def _arm_unloaded_listing(store, loop, started, advanced):
     real_list = store.list_open
     real_history = store.delete_verification_history
@@ -783,12 +472,6 @@ def _arm_unloaded_listing(store, loop, started, advanced):
     store.delete_verification_history = delete_verification_history
 
 
-async def _write_joined_member(state, cog, guild, opened, release):
-    await opened.wait()
-    await state.write_row(cog, guild, 21, "pending_role", _entry(incident_id="joined"))
-    release.set()
-
-
 async def _advance_unloaded_stage(state, cog, started, advanced):
     await started.wait()
     guild = SimpleNamespace(id=200)
@@ -799,27 +482,7 @@ async def _advance_unloaded_stage(state, cog, started, advanced):
     advanced.set()
 
 
-class JoinWatchMigrationRaceTests(unittest.IsolatedAsyncioTestCase):
-    async def test_cutover_keeps_a_join_written_after_the_guild_list(self):
-        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
-            state = honeypot.joinwatch_state
-            entry = _entry()
-            cog = _cog(honeypot, directory, _maps(pending={"20": entry}))
-            guild = SimpleNamespace(id=100)
-            opened = asyncio.Event()
-            release = asyncio.Event()
-            _arm_guild_list(cog.config, opened, release)
-            await asyncio.gather(
-                state.cutover_live_state(cog),
-                _write_joined_member(state, cog, guild, opened, release),
-            )
-            store = cog._case_store
-            self.assertEqual(store.get(100, 20, "pending_role")["incident_id"], "incident")
-            joined = store.get(100, 21, "pending_role")
-            self.assertIsNotNone(joined)
-            self.assertEqual(joined["incident_id"], "joined")
-            self.assertEqual(cog.config.guilds[100]["joinwatch_pending_roles"], {})
-
+class JoinWatchUnloadedGuildScrubTests(unittest.IsolatedAsyncioTestCase):
     async def test_unloaded_guilds_scrub_moderators_from_a_fresh_read(self):
         with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
             state = honeypot.joinwatch_state
@@ -868,39 +531,3 @@ class JoinWatchMigrationRaceTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(untouched["completion_reason"])
             self.assertEqual(untouched["stage"], 1)
             self.assertEqual(untouched["incident_id"], "other")
-
-
-class JoinWatchCutoverAlertTests(unittest.IsolatedAsyncioTestCase):
-    async def test_cutover_alert_does_not_block_live_writes(self):
-        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
-            state = honeypot.joinwatch_state
-            values = _maps()
-            values["joinwatch_pending_roles"] = ["broken"]
-            cog = _cog(honeypot, directory, values)
-            guild = SimpleNamespace(id=100)
-            started = asyncio.Event()
-            release = asyncio.Event()
-
-            async def record(guild_id, source, summary, **_kwargs):
-                cog.failures.append((guild_id, source, summary))
-                started.set()
-                await release.wait()
-
-            async def write_during_alert():
-                await started.wait()
-                lock = getattr(cog, "_joinwatch_live_source_lock", None)
-                if lock is not None and lock.locked():
-                    release.set()
-                    return
-                await state.write_row(
-                    cog, guild, 21, "verified", {"incident_id": "during-alert"}
-                )
-                release.set()
-
-            cog._record_operational_failure = record
-            await asyncio.gather(state.cutover_live_state(cog), write_during_alert())
-            self.assertEqual(cog.failures[0][1], "joinwatch_live_cutover")
-            self.assertEqual(
-                cog._case_store.get(100, 21, "verified")["incident_id"],
-                "during-alert",
-            )

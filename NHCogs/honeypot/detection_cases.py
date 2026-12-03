@@ -514,18 +514,6 @@ def _require_live_kind(kind: str) -> None:
         raise ValueError(f"unknown joinwatch live kind: {kind}")
 
 
-def _live_user_id(key: object) -> int | None:
-    if isinstance(key, bool) or not isinstance(key, (int, str)):
-        return None
-    try:
-        user_id = int(key)
-    except ValueError:
-        return None
-    if str(user_id) != (key if isinstance(key, str) else str(key)):
-        return None
-    return user_id
-
-
 def _live_columns(kind: str, payload: Mapping) -> tuple[str | None, int | None, str | None, str]:
     incident = payload.get("incident_id")
     incident_id = incident if isinstance(incident, str) else None
@@ -540,51 +528,6 @@ def _live_columns(kind: str, payload: Mapping) -> tuple[str | None, int | None, 
     due_at = due if isinstance(due, str) else None
     encoded = json.dumps(payload, separators=(",", ":"), sort_keys=True)
     return incident_id, role_id, due_at, encoded
-
-
-def _prepare_live_maps(maps: Mapping) -> dict[str, list[tuple[int, dict]]] | None:
-    """Return rows to copy, or None when Config cannot be stored unchanged."""
-    prepared: dict[str, list[tuple[int, dict]]] = {}
-    for kind in _LIVE_KINDS:
-        raw = maps.get(kind, {})
-        if not isinstance(raw, Mapping):
-            return None
-        rows: list[tuple[int, dict]] = []
-        seen: set[int] = set()
-        for key, payload in raw.items():
-            user_id = _live_user_id(key)
-            if user_id is None or user_id in seen or not isinstance(payload, dict):
-                return None
-            seen.add(user_id)
-            rows.append((user_id, payload))
-        prepared[kind] = rows
-    return prepared
-
-
-def _imported_live_rows_match(
-    connection: sqlite3.Connection,
-    guild_id: int,
-    inserted: Mapping[str, list[tuple[int, dict]]],
-) -> bool:
-    stored: dict[str, dict[int, sqlite3.Row]] = {kind: {} for kind in _LIVE_KINDS}
-    for row in connection.execute(
-        """SELECT user_id, kind, incident_id, payload FROM joinwatch_live_state
-           WHERE guild_id = ?""",
-        (guild_id,),
-    ):
-        stored[row["kind"]][int(row["user_id"])] = row
-    for kind, rows in inserted.items():
-        actual = stored[kind]
-        for user_id, payload in rows:
-            row = actual.get(user_id)
-            if row is None or json.loads(row["payload"]) != payload:
-                return False
-            expected_incident = payload.get("incident_id")
-            if not isinstance(expected_incident, str):
-                expected_incident = None
-            if row["incident_id"] != expected_incident:
-                return False
-    return True
 
 
 def _json_value(value: object) -> object:
@@ -712,28 +655,6 @@ class DetectionCaseStore:
                 self._coord.wave_generations[guild_id] = (
                     self._coord.wave_generations.get(guild_id, 0) + 1
                 )
-
-    @staticmethod
-    def _migrate_schema_9(connection: sqlite3.Connection) -> None:
-        connection.execute(
-            """CREATE TABLE IF NOT EXISTS joinwatch_config_imports (
-                   guild_id INTEGER PRIMARY KEY,
-                   imported_at INTEGER NOT NULL
-               )"""
-        )
-        has_cutover = connection.execute(
-            """SELECT 1 FROM sqlite_master
-               WHERE type = 'table' AND name = 'joinwatch_cutover'"""
-        ).fetchone()
-        if has_cutover is not None:
-            connection.execute(
-                """INSERT OR IGNORE INTO joinwatch_config_imports (guild_id, imported_at)
-                   SELECT guild_id, ? FROM joinwatch_cutover
-                   WHERE source = 'sqlite'""",
-                (int(datetime.now(timezone.utc).timestamp()),),
-            )
-        connection.execute("DROP TABLE IF EXISTS joinwatch_live_backup")
-        connection.execute("DROP TABLE IF EXISTS joinwatch_cutover")
 
     def initialize(self) -> None:
         def migrate_schema_0(connection: sqlite3.Connection) -> None:
@@ -1174,12 +1095,16 @@ class DetectionCaseStore:
                    )"""
             )
 
+        def migrate_schema_9(connection: sqlite3.Connection) -> None:
+            connection.execute("DROP TABLE IF EXISTS joinwatch_live_backup")
+            connection.execute("DROP TABLE IF EXISTS joinwatch_cutover")
+
         with self._connection() as connection:
             apply_migrations(
                 connection,
                 (migrate_schema_0, migrate_schema_1, migrate_schema_2,
                  migrate_schema_3, migrate_schema_4, migrate_schema_5, migrate_schema_6,
-                 migrate_schema_7, migrate_schema_8, self._migrate_schema_9),
+                 migrate_schema_7, migrate_schema_8, migrate_schema_9),
                 label="detection case storage",
             )
 
@@ -1876,71 +1801,6 @@ class DetectionCaseStore:
                 "DELETE FROM joinwatch_live_state WHERE guild_id = ?",
                 (guild_id,),
             )
-            connection.execute(
-                "DELETE FROM joinwatch_config_imports WHERE guild_id = ?",
-                (guild_id,),
-            )
-
-    def has_config_import(self, guild_id: int) -> bool:
-        """Return whether residual JoinWatch Config import already completed for one guild."""
-        with self._connection() as connection:
-            row = connection.execute(
-                "SELECT 1 FROM joinwatch_config_imports WHERE guild_id = ?",
-                (guild_id,),
-            ).fetchone()
-        return row is not None
-
-    def import_from_config(self, guild_id: int, maps: Mapping) -> bool:
-        """Import missing residual Config rows into SQLite once without overwriting live rows."""
-        with self._connection() as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            try:
-                already_imported = connection.execute(
-                    "SELECT 1 FROM joinwatch_config_imports WHERE guild_id = ?",
-                    (guild_id,),
-                ).fetchone()
-                if already_imported is not None:
-                    connection.commit()
-                    return True
-                prepared = _prepare_live_maps(maps)
-                if prepared is None:
-                    connection.rollback()
-                    return False
-                existing = {
-                    (row["kind"], int(row["user_id"]))
-                    for row in connection.execute(
-                        "SELECT kind, user_id FROM joinwatch_live_state WHERE guild_id = ?",
-                        (guild_id,),
-                    )
-                }
-                inserted: dict[str, list[tuple[int, dict]]] = {
-                    kind: [] for kind in _LIVE_KINDS
-                }
-                for kind, rows in prepared.items():
-                    for user_id, payload in rows:
-                        if (kind, user_id) in existing:
-                            continue
-                        incident_id, role_id, due_at, encoded = _live_columns(kind, payload)
-                        connection.execute(
-                            """INSERT INTO joinwatch_live_state (
-                                   guild_id, user_id, kind, incident_id, role_id, due_at, payload
-                               ) VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                            (guild_id, user_id, kind, incident_id, role_id, due_at, encoded),
-                        )
-                        inserted[kind].append((user_id, payload))
-                if not _imported_live_rows_match(connection, guild_id, inserted):
-                    connection.rollback()
-                    return False
-                connection.execute(
-                    """INSERT OR REPLACE INTO joinwatch_config_imports (guild_id, imported_at)
-                       VALUES (?, ?)""",
-                    (guild_id, int(datetime.now(timezone.utc).timestamp())),
-                )
-                connection.commit()
-            except Exception:
-                connection.rollback()
-                raise
-        return True
 
     def redact_joinwatch_live_user_context(self, user_id: int) -> None:
         """Clear optional snapshots from live JoinWatch rows."""

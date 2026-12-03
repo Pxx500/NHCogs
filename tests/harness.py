@@ -30,7 +30,6 @@ def _operational_support():
         config=_Config(),
         operational_errors=SimpleNamespace(
             initialize=mock.AsyncMock(),
-            migrate_from=mock.AsyncMock(return_value=0),
             report=mock.AsyncMock(),
             mark_action_recovered=mock.AsyncMock(return_value=0),
             delete_guild=mock.AsyncMock(),

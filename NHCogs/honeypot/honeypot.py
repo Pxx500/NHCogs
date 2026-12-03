@@ -361,7 +361,6 @@ class Honeypot(commands.Cog):
         self._joinwatch_groups = JoinwatchGroups(self)
         self._joinwatch_waves = JoinwatchWaves(self)
         self._joinwatch_restore_task: asyncio.Task | None = None
-        self._joinwatch_import_blocked_guilds: set[int] = set()
         self._wave_render_state: dict[tuple[int, str], tuple[float, str]] = {}
         self._joinwatch_last_prune: dict[int, datetime] = {}
 
@@ -532,7 +531,6 @@ class Honeypot(commands.Cog):
         await self._joinwatch_verification.delete_guild_data(guild)
         await self._joinwatch_groups.delete_guild(guild)
         await self._joinwatch_waves.delete_guild(guild)
-        self._joinwatch_import_blocked_guilds.discard(guild.id)
         self._joinwatch_last_prune.pop(guild.id, None)
         self.invalidate_settings_cache(guild.id)
         config = self.config.guild(guild)
@@ -1226,20 +1224,10 @@ class Honeypot(commands.Cog):
             return f"{size / 1024:.1f} KB"
         return f"{size} B"
 
-    async def _prune_unknown_guild_config(
-        self,
-        *,
-        preserve_joinwatch_guilds: typing.AbstractSet[int] = frozenset(),
-    ) -> None:
+    async def _prune_unknown_guild_config(self) -> None:
         registered_keys = settings.DEFAULTS.keys()
         for guild_id, values in (await self.config.all_guilds()).items():
             unknown_keys = sorted(set(values).difference(registered_keys))
-            if int(guild_id) in preserve_joinwatch_guilds:
-                unknown_keys = [
-                    key
-                    for key in unknown_keys
-                    if key not in joinwatch_state.LEGACY_CONFIG_KEYS
-                ]
             if not unknown_keys:
                 continue
             guild_config = self.config.guild_from_id(guild_id)
@@ -1294,10 +1282,7 @@ class Honeypot(commands.Cog):
             if callable(open_case_store):
                 open_case_store()
             await asyncio.to_thread(self._case_store.initialize)
-            failed_joinwatch_imports = await joinwatch_state.cutover_live_state(self)
-            await self._prune_unknown_guild_config(
-                preserve_joinwatch_guilds=failed_joinwatch_imports
-            )
+            await self._prune_unknown_guild_config()
         except BaseException:
             self._settings_cache_enabled = False
             self.invalidate_settings_cache()
@@ -1879,8 +1864,6 @@ class Honeypot(commands.Cog):
     async def joinwatch_wave_loop(self) -> None:
         for guild in self.bot.guilds:
             try:
-                if not await joinwatch_state.ensure_guild_imported(self, guild.id):
-                    continue
                 record = await self._joinwatch_waves.tick(guild)
                 if record is not None:
                     await joinwatch_commands.update_wave_message(self, guild, record)

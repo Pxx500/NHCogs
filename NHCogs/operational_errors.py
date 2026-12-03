@@ -92,12 +92,6 @@ class OperationalErrorReporter:
                    ON operational_failures(guild_id, fingerprint)
                    WHERE recovered_at IS NULL"""
             )
-            connection.execute(
-                """CREATE TABLE IF NOT EXISTS operational_failure_migrations (
-                    source_path TEXT PRIMARY KEY,
-                    migrated_at TEXT NOT NULL
-                )"""
-            )
 
     @staticmethod
     def _fingerprint(
@@ -370,11 +364,6 @@ class OperationalErrorReporter:
     ) -> None:
         await asyncio.to_thread(self._delete_guild_sync, guild_id, source)
 
-    async def migrate_from(self, source_database_path: Path) -> int:
-        return await asyncio.to_thread(
-            self._migrate_from_sync, Path(source_database_path)
-        )
-
     def _delete_guild_sync(
         self, guild_id: int, source: str | None = None
     ) -> None:
@@ -389,139 +378,6 @@ class OperationalErrorReporter:
                        WHERE guild_id = ? AND source = ?""",
                     (guild_id, source),
                 )
-
-    @staticmethod
-    def _connect_legacy(source: Path) -> sqlite3.Connection:
-        connection = sqlite3.connect(source)
-        connection.row_factory = sqlite3.Row
-        return connection
-
-    def _migrate_from_sync(self, source_database_path: Path) -> int:
-        source = Path(source_database_path)
-        if not source.exists() or source.resolve() == self._database_path.resolve():
-            return 0
-        source_key = str(source.resolve())
-        with closing(self._connect_legacy(source)) as legacy:
-            has_table = legacy.execute(
-                """SELECT 1 FROM sqlite_master
-                   WHERE type = 'table' AND name = 'operational_failures'"""
-            ).fetchone()
-            if has_table is None:
-                return 0
-        self._initialize_sync()
-        migrated_count = 0
-        with closing(self._connect_legacy(source)) as legacy:
-            legacy.isolation_level = None
-            legacy.execute("BEGIN IMMEDIATE")
-            try:
-                has_table = legacy.execute(
-                    """SELECT 1 FROM sqlite_master
-                       WHERE type = 'table' AND name = 'operational_failures'"""
-                ).fetchone()
-                if has_table is None:
-                    legacy.execute("COMMIT")
-                    return 0
-                rows = legacy.execute(
-                    """SELECT * FROM operational_failures
-                       ORDER BY failure_id ASC"""
-                ).fetchall()
-                with closing(self._connect()) as connection:
-                    connection.isolation_level = None
-                    connection.execute("BEGIN IMMEDIATE")
-                    try:
-                        already_migrated = connection.execute(
-                            """SELECT 1 FROM operational_failure_migrations
-                               WHERE source_path = ?""",
-                            (source_key,),
-                        ).fetchone()
-                        if already_migrated is None:
-                            for row in rows:
-                                self._import_legacy_row(connection, row)
-                            connection.execute(
-                                """INSERT INTO operational_failure_migrations
-                                   (source_path, migrated_at) VALUES (?, ?)""",
-                                (source_key, _timestamp(datetime.now(timezone.utc))),
-                            )
-                            migrated_count = len(rows)
-                        connection.execute("COMMIT")
-                    except BaseException:
-                        if connection.in_transaction:
-                            connection.execute("ROLLBACK")
-                        raise
-                legacy.execute("DROP TABLE IF EXISTS operational_failures")
-                legacy.execute("COMMIT")
-            except BaseException:
-                if legacy.in_transaction:
-                    legacy.execute("ROLLBACK")
-                raise
-        return migrated_count
-
-    @staticmethod
-    def _import_legacy_row(connection: sqlite3.Connection, row: sqlite3.Row) -> None:
-        if row["recovered_at"] is None:
-            existing = connection.execute(
-                """SELECT * FROM operational_failures
-                   WHERE guild_id = ? AND fingerprint = ? AND recovered_at IS NULL""",
-                (row["guild_id"], row["fingerprint"]),
-            ).fetchone()
-            if existing is not None:
-                existing_first = _datetime(existing["first_seen_at"])
-                legacy_first = _datetime(row["first_seen_at"])
-                first_seen_at = (
-                    row["first_seen_at"]
-                    if existing_first is None
-                    or (legacy_first is not None and legacy_first < existing_first)
-                    else existing["first_seen_at"]
-                )
-                existing_last = _datetime(existing["last_seen_at"])
-                legacy_last = _datetime(row["last_seen_at"])
-                use_legacy_latest = existing_last is None or (
-                    legacy_last is not None and legacy_last > existing_last
-                )
-                connection.execute(
-                    """UPDATE operational_failures
-                       SET summary = ?, first_seen_at = ?, last_seen_at = ?,
-                           occurrences = occurrences + ?,
-                           channel_id = ?, thread_id = ?, message_id = ?
-                       WHERE failure_id = ?""",
-                    (
-                        row["summary"] if use_legacy_latest else existing["summary"],
-                        first_seen_at,
-                        (
-                            row["last_seen_at"]
-                            if use_legacy_latest
-                            else existing["last_seen_at"]
-                        ),
-                        row["occurrences"],
-                        row["channel_id"] if use_legacy_latest else existing["channel_id"],
-                        row["thread_id"] if use_legacy_latest else existing["thread_id"],
-                        row["message_id"] if use_legacy_latest else existing["message_id"],
-                        existing["failure_id"],
-                    ),
-                )
-                return
-        connection.execute(
-            """INSERT INTO operational_failures
-               (guild_id, fingerprint, source, action, summary, exception_type,
-                first_seen_at, last_seen_at, occurrences, recovered_at,
-                channel_id, thread_id, message_id)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                row["guild_id"],
-                row["fingerprint"],
-                row["source"],
-                row["action"],
-                row["summary"],
-                row["exception_type"],
-                row["first_seen_at"],
-                row["last_seen_at"],
-                row["occurrences"],
-                row["recovered_at"],
-                row["channel_id"],
-                row["thread_id"],
-                row["message_id"],
-            ),
-        )
 
     def _active_count_sync(self, guild_id: int) -> int:
         with closing(self._connect()) as connection:

@@ -95,8 +95,8 @@ class NHModeration(commands.Cog):
             message_filter_phrases=[],
             message_filter_groups=None,
         )
-        self._database_path = cog_data_path(self) / "moderation.sqlite"
-        self.history = NHModerationHistory(self._database_path)
+        database_path = cog_data_path(self) / "moderation.sqlite"
+        self.history = NHModerationHistory(database_path)
         self._operational_errors = support.operational_errors
         self._synchronizer: ModerationSynchronizer | None = None
         self._scheduler_task: asyncio.Task[None] | None = None
@@ -113,7 +113,6 @@ class NHModeration(commands.Cog):
 
     async def cog_load(self) -> None:
         await self.history.initialize()
-        await self._operational_errors.migrate_from(self._database_path)
         await self._settings_store.initialize()
         self._galleries = await self._settings_store.load_galleries()
         guild_configs = await self.config.all_guilds()

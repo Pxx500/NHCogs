@@ -547,25 +547,6 @@ class DetectionCaseStoreTests(unittest.TestCase):
         )
         self.assertEqual(len(self.store.all_observations(100)["sources"]), 1)
 
-    def test_import_from_config_preserves_existing_sqlite_rows_and_imports_missing(self):
-        existing_payload = {"incident_id": "newer-sqlite", "role_id": 51, "stage": 2}
-        residual_payload = {"incident_id": "older-config", "role_id": 51, "stage": 0}
-        missing_payload = {"incident_id": "from-config", "role_id": 52, "stage": 1}
-        self.store.upsert(100, 20, "pending_role", existing_payload)
-
-        self.assertTrue(
-            self.store.import_from_config(
-                100,
-                {
-                    "verified": {},
-                    "pending_role": {"20": residual_payload, "21": missing_payload},
-                    "pending_assignment": {},
-                },
-            )
-        )
-        self.assertEqual(self.store.get(100, 20, "pending_role"), existing_payload)
-        self.assertEqual(self.store.get(100, 21, "pending_role"), missing_payload)
-
     def test_history_import_counts_existing_and_new_accounts_without_repeated_scans(self):
         self.store.record_first_join(100, 20, datetime(2026, 10, 2, tzinfo=timezone.utc))
         source = {

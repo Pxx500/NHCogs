@@ -72,11 +72,3 @@ class JoinWatchUserDeletionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(row["enrollment_moderator"])
         self.assertIsNone(row["completion_moderator"])
         self.assertIsNone(row["completion_reason"])
-
-    async def test_empty_config_import_preserves_live_sqlite_rows(self):
-        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as hp:
-            cog = _cog(hp, directory, _maps())
-            entry = _entry()
-            cog._case_store.upsert(100, 30, "pending_role", entry)
-            self.assertTrue(await hp.joinwatch_state.cutover_guild(cog, 100))
-            self.assertEqual(cog._case_store.get(100, 30, "pending_role"), entry)
