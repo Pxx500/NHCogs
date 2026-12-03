@@ -577,6 +577,25 @@ class RoleAnalyticsCommandTests(unittest.IsolatedAsyncioTestCase):
 
         cog.report_operational_error.assert_not_awaited()
 
+    async def test_notify_role_analytics_chunk_failure_pings_maintainer(self):
+        cog = self.make_cog()
+        cog._send_error_notice = mock.AsyncMock()
+        guild = FakeGuild()
+
+        await nhmisc.NHMisc._notify_role_analytics_chunk_failure(
+            cog,
+            guild,
+            "Gateway member chunking timed out after 30.0s",
+        )
+
+        cog._send_error_notice.assert_awaited_once_with(
+            guild,
+            "Role analytics Gateway chunking failed\n"
+            "Gateway member chunking timed out after 30.0s",
+            ping=True,
+            failure_action="report role analytics chunk failure",
+        )
+
     async def test_multi_role_lookup_returns_each_holder_set(self):
         cog = self.make_cog()
         cog._role_analytics_store.matching_user_ids.side_effect = (

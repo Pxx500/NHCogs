@@ -644,7 +644,10 @@ class NHMisc(commands.Cog):
             cog_data_path(self) / "role_analytics.sqlite"
         )
         self._role_analytics = RoleAnalyticsService(
-            self.bot, self._role_analytics_store, logger=log
+            self.bot,
+            self._role_analytics_store,
+            logger=log,
+            chunk_failure_notifier=self._notify_role_analytics_chunk_failure,
         )
         achievements_path = cog_data_path(self) / "achievements.sqlite"
         self._achievement_store = AchievementStore(achievements_path)
@@ -7556,6 +7559,18 @@ class NHMisc(commands.Cog):
         ping: bool = False,
     ) -> bool:
         return await self._send_error_notice(guild, content, ping=ping) is not None
+
+    async def _notify_role_analytics_chunk_failure(
+        self,
+        guild: discord.Guild,
+        detail: str,
+    ) -> None:
+        await self._send_error_notice(
+            guild,
+            f"Role analytics Gateway chunking failed\n{detail}",
+            ping=True,
+            failure_action="report role analytics chunk failure",
+        )
 
     async def _private_error_channel(
         self, guild: discord.Guild
