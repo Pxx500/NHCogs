@@ -670,6 +670,424 @@ class RoleAnalyticsServiceTests(unittest.IsolatedAsyncioTestCase):
             role_analytics_store.SyncStatus.READY,
         )
 
+    async def test_clear_stale_chunk_request_evicts_orphaned_and_preserves_active_waiters(
+        self,
+    ):
+        loop = __import__("asyncio").get_running_loop()
+        cancelled_future = loop.create_future()
+        cancelled_future.cancel()
+        pending_future = loop.create_future()
+
+        guild = FakeGuild([FakeMember(1, (123, 10))], chunked=False)
+        guild._state = types.SimpleNamespace(
+            _chunk_requests={guild.id: types.SimpleNamespace(waiters=[])}
+        )
+        # Pre-chunking leaves empty waiters untouched so a concurrent chunker() is safe.
+        self.assertFalse(
+            role_analytics_service.RoleAnalyticsService._clear_stale_chunk_request(
+                guild, allow_empty_waiters=False
+            )
+        )
+        self.assertIn(guild.id, guild._state._chunk_requests)
+        # Post-timeout eviction clears empty waiters cleanly.
+        self.assertTrue(
+            role_analytics_service.RoleAnalyticsService._clear_stale_chunk_request(
+                guild, allow_empty_waiters=True
+            )
+        )
+        self.assertNotIn(guild.id, guild._state._chunk_requests)
+
+        guild._state._chunk_requests[guild.id] = types.SimpleNamespace(
+            waiters=[cancelled_future]
+        )
+        self.assertTrue(
+            role_analytics_service.RoleAnalyticsService._clear_stale_chunk_request(
+                guild, allow_empty_waiters=False
+            )
+        )
+        self.assertNotIn(guild.id, guild._state._chunk_requests)
+
+        guild._state._chunk_requests[guild.id] = types.SimpleNamespace(
+            waiters=[cancelled_future, pending_future]
+        )
+        self.assertFalse(
+            role_analytics_service.RoleAnalyticsService._clear_stale_chunk_request(
+                guild, allow_empty_waiters=True
+            )
+        )
+        self.assertIn(guild.id, guild._state._chunk_requests)
+        pending_future.cancel()
+
+    async def test_chunk_timeout_clears_stale_request_falls_back_to_rest_and_notifies(
+        self,
+    ):
+        fresh_members = [FakeMember(1, (123, 10)), FakeMember(2, (123, 30))]
+
+        class HangingRestGuild(FakeGuild):
+            def __init__(self, cached_members, reported_count):
+                super().__init__(cached_members, chunked=False)
+                self.member_count = reported_count
+                self._state = types.SimpleNamespace(_chunk_requests={})
+
+            async def chunk(self, *, cache):
+                self.chunk_calls += 1
+                self._state._chunk_requests[self.id] = types.SimpleNamespace(waiters=[])
+                await __import__("asyncio").Event().wait()
+
+            async def fetch_members(self, *, limit=None):
+                self.fetch_limit = limit
+                for member in fresh_members:
+                    yield member
+
+        guild = HangingRestGuild(
+            [FakeMember(1, (123, 10)), FakeMember(2, (123, 20))],
+            reported_count=2,
+        )
+        notifier = mock.AsyncMock()
+        service = role_analytics_service.RoleAnalyticsService(
+            FakeBot(),
+            self.store,
+            chunk_failure_notifier=notifier,
+        )
+
+        with mock.patch.object(role_analytics_service, "CHUNK_TIMEOUT_SECONDS", 0.01):
+            result = await service.sync_guild(guild, manual=True)
+
+        self.assertEqual(result.source, "rest-fetch")
+        self.assertEqual(result.member_count, 2)
+        self.assertIsNone(guild.fetch_limit)
+        self.assertNotIn(guild.id, guild._state._chunk_requests)
+        self.assertTrue(service.has_verified_member_cache(guild))
+        role_30_sql, role_30_params = role_expression.compile_role_expression(
+            role_expression.parse_role_expression("30")
+        )
+        self.assertEqual(
+            await self.store.count_matching(guild.id, role_30_sql, role_30_params), 1
+        )
+        notifier.assert_awaited_once()
+        notice_guild, notice_detail = notifier.await_args.args
+        self.assertIs(notice_guild, guild)
+        self.assertIn("cleared stale discord.py chunk request", notice_detail)
+        self.assertIn("REST fallback", notice_detail)
+
+        # Same count but mismatched user IDs must NOT verify RAM cache.
+        mismatched_ram_guild = HangingRestGuild(
+            [FakeMember(1, (123, 10)), FakeMember(999, (123, 20))],
+            reported_count=2,
+        )
+        mismatched_ram_guild.id = 456
+        mismatched_ram_guild.default_role = FakeRole(456)
+        with mock.patch.object(role_analytics_service, "CHUNK_TIMEOUT_SECONDS", 0.01):
+            mismatched_result = await service.sync_guild(
+                mismatched_ram_guild, manual=True
+            )
+        self.assertEqual(mismatched_result.source, "rest-fetch")
+        self.assertFalse(service.has_verified_member_cache(mismatched_ram_guild))
+
+    async def test_chunk_timeout_rest_fallback_failure_preserves_generation_and_notifies(
+        self,
+    ):
+        seed_guild = FakeGuild([FakeMember(1, (123, 10)), FakeMember(2, (123, 20))])
+        seed_service = role_analytics_service.RoleAnalyticsService(
+            FakeBot(), self.store
+        )
+        initial = await seed_service.sync_guild(seed_guild, manual=True)
+
+        class BrokenRestGuild(FakeGuild):
+            def __init__(self, error_to_raise):
+                super().__init__([FakeMember(1, (123, 10))], chunked=False)
+                self.member_count = 2
+                self._error = error_to_raise
+                self._state = types.SimpleNamespace(_chunk_requests={})
+
+            async def chunk(self, *, cache):
+                self._state._chunk_requests[self.id] = types.SimpleNamespace(waiters=[])
+                await __import__("asyncio").Event().wait()
+
+            async def fetch_members(self, *, limit=None):
+                if self._error is not None:
+                    raise self._error
+                yield FakeMember(1, (123, 10))
+
+        clock = FakeClock()
+        notifier = mock.AsyncMock()
+        service = role_analytics_service.RoleAnalyticsService(
+            FakeBot(),
+            self.store,
+            monotonic=clock.monotonic,
+            chunk_failure_notifier=notifier,
+        )
+
+        # Oversized / whitespace-heavy error is normalized and capped.
+        huge_error = RuntimeError("   502\n" + ("x" * 600))
+        broken = BrokenRestGuild(huge_error)
+        with mock.patch.object(role_analytics_service, "CHUNK_TIMEOUT_SECONDS", 0.01):
+            with self.assertRaisesRegex(
+                role_analytics_service.MemberCacheUnavailableError,
+                r"REST fallback failed: 502 x+\.\.\.",
+            ):
+                await service.sync_guild(broken, manual=True)
+
+        state = await self.store.get_state(broken.id)
+        self.assertEqual(state.active_generation, initial.generation)
+        self.assertEqual(state.last_error_code, "member_cache_incomplete")
+        notifier.assert_awaited_once()
+        detail = notifier.await_args.args[1]
+        self.assertIn("cleared stale discord.py chunk request", detail)
+        self.assertLess(len(detail), 600)
+
+        # Truncated REST fetch reports REST source label (not "Discord chunk").
+        clock.value += role_analytics_service.CHUNK_FAILURE_ALERT_COOLDOWN_SECONDS
+        truncated = BrokenRestGuild(None)
+        with mock.patch.object(role_analytics_service, "CHUNK_TIMEOUT_SECONDS", 0.01):
+            with self.assertRaisesRegex(
+                role_analytics_service.MemberCacheUnavailableError,
+                r"REST member fetch returned 1 members while reporting 2",
+            ):
+                await service.sync_guild(truncated, manual=True)
+        self.assertEqual(notifier.await_count, 2)
+        self.assertIn(
+            "REST member fetch returned 1 members while reporting 2",
+            notifier.await_args.args[1],
+        )
+
+    async def test_rest_fallback_intent_revocation_and_invalidation_and_cooldown(self):
+        members = [FakeMember(1, (123, 10)), FakeMember(2, (123, 20))]
+
+        class ControlledRestGuild(FakeGuild):
+            def __init__(self, *, on_fetch=None):
+                super().__init__(list(members), chunked=False)
+                self.member_count = 2
+                self._on_fetch = on_fetch
+
+            async def chunk(self, *, cache):
+                await __import__("asyncio").Event().wait()
+
+            async def fetch_members(self, *, limit=None):
+                if self._on_fetch is not None:
+                    self._on_fetch()
+                for member in members:
+                    yield member
+
+        # Intent revocation during REST fetch raises MemberIntentRequiredError without chunk alert.
+        bot = FakeBot()
+        notifier = mock.AsyncMock()
+        clock = FakeClock()
+        service = role_analytics_service.RoleAnalyticsService(
+            bot,
+            self.store,
+            monotonic=clock.monotonic,
+            chunk_failure_notifier=notifier,
+        )
+        guild_intent_lost = ControlledRestGuild(
+            on_fetch=lambda: setattr(bot.intents, "members", False)
+        )
+        with mock.patch.object(role_analytics_service, "CHUNK_TIMEOUT_SECONDS", 0.01):
+            with self.assertRaises(role_analytics_service.MemberIntentRequiredError):
+                await service.sync_guild(guild_intent_lost, manual=True)
+        notifier.assert_not_awaited()
+        bot.intents.members = True
+
+        # Cooldown refreshes AFTER REST finishes so immediate repeat sync is rejected.
+        clock.value += 60.0
+
+        def advance_during_fetch():
+            clock.value += 45.0
+
+        guild_slow = ControlledRestGuild(on_fetch=advance_during_fetch)
+        with mock.patch.object(role_analytics_service, "CHUNK_TIMEOUT_SECONDS", 0.01):
+            await service.sync_guild(guild_slow, manual=True)
+        with self.assertRaises(role_analytics_service.FullMemberRequestCooldownError):
+            await service.sync_guild(guild_slow, manual=True)
+
+        # Mid-sync cache invalidation during DB write does NOT send bogus completion ping.
+        clock.value += role_analytics_service.CHUNK_FAILURE_ALERT_COOLDOWN_SECONDS
+        gated = GatedStore(self.store)
+        notifier2 = mock.AsyncMock()
+        gated_service = role_analytics_service.RoleAnalyticsService(
+            bot,
+            gated,
+            monotonic=clock.monotonic,
+            chunk_failure_notifier=notifier2,
+        )
+        guild_inv = ControlledRestGuild()
+        with mock.patch.object(role_analytics_service, "CHUNK_TIMEOUT_SECONDS", 0.01):
+            task = __import__("asyncio").create_task(
+                gated_service.sync_guild(guild_inv, manual=True)
+            )
+            await gated.write_started.wait()
+            notifier2.assert_not_awaited()
+            gated_service.invalidate_verified_member_cache(guild_inv.id)
+            gated.allow_write.set()
+            with self.assertRaises(role_analytics_service.MemberCacheUnavailableError):
+                await task
+        notifier2.assert_awaited_once()
+        self.assertIn("could not activate sync", notifier2.await_args.args[1])
+
+    async def test_rest_fallback_progress_preserves_stage_timer_and_cancellation_propagates(
+        self,
+    ):
+        batch = [FakeMember(idx, (123, 10)) for idx in range(1, 1002)]
+        clock = FakeClock()
+        seen_progress = []
+
+        class LargeRestGuild(FakeGuild):
+            def __init__(self, svc):
+                super().__init__(list(batch), chunked=False)
+                self.member_count = len(batch)
+                self._svc = svc
+
+            async def chunk(self, *, cache):
+                clock.value += 30.0
+                await __import__("asyncio").Event().wait()
+
+            async def fetch_members(self, *, limit=None):
+                for idx, member in enumerate(batch, start=1):
+                    if idx == 1000:
+                        clock.value += 5.0
+                    yield member
+                    if idx == 1000:
+                        clock.value += 2.0
+                        seen_progress.append(self._svc.format_sync_progress(self.id))
+
+        service = role_analytics_service.RoleAnalyticsService(
+            FakeBot(), self.store, monotonic=clock.monotonic
+        )
+        guild = LargeRestGuild(service)
+        with mock.patch.object(role_analytics_service, "CHUNK_TIMEOUT_SECONDS", 0.01):
+            await service.sync_guild(guild, manual=True)
+
+        self.assertEqual(len(seen_progress), 1)
+        self.assertIn("fetching members via REST", seen_progress[0])
+        self.assertIn("1,000 members", seen_progress[0])
+        self.assertIn("stage 7.0s", seen_progress[0])
+
+        # CancelledError during fetch_members propagates without triggering failure alert.
+        cancel_notifier = mock.AsyncMock()
+        cancel_service = role_analytics_service.RoleAnalyticsService(
+            FakeBot(),
+            self.store,
+            monotonic=clock.monotonic,
+            chunk_failure_notifier=cancel_notifier,
+        )
+        fetch_entered = __import__("asyncio").Event()
+
+        class CancellableRestGuild(FakeGuild):
+            async def chunk(self, *, cache):
+                await __import__("asyncio").Event().wait()
+
+            async def fetch_members(self, *, limit=None):
+                fetch_entered.set()
+                await __import__("asyncio").Event().wait()
+                yield  # pragma: no cover
+
+        clock.value += 60.0
+        with mock.patch.object(role_analytics_service, "CHUNK_TIMEOUT_SECONDS", 0.01):
+            task = __import__("asyncio").create_task(
+                cancel_service.sync_guild(
+                    CancellableRestGuild([], chunked=False), manual=True
+                )
+            )
+            await fetch_entered.wait()
+            task.cancel()
+            with self.assertRaises(__import__("asyncio").CancelledError):
+                await task
+        cancel_notifier.assert_not_awaited()
+
+    async def test_chunk_failure_alert_cooldown_escalation_notifier_error_and_reset(
+        self,
+    ):
+        members = [FakeMember(1, (123, 10)), FakeMember(2, (123, 20))]
+
+        class FlakyChunkGuild(FakeGuild):
+            def __init__(self):
+                super().__init__(list(members), chunked=False)
+                self.member_count = 2
+                self.mode = "rest_ok"
+
+            async def chunk(self, *, cache):
+                self.chunk_calls += 1
+                if self.mode in ("rest_ok", "rest_fail"):
+                    await __import__("asyncio").Event().wait()
+                if self.mode == "gateway_truncated":
+                    return members[:1]
+                return list(members)
+
+            async def fetch_members(self, *, limit=None):
+                if self.mode == "rest_fail":
+                    raise RuntimeError("http 503")
+                for member in members:
+                    yield member
+
+        guild = FlakyChunkGuild()
+        clock = FakeClock()
+        notifier_calls = []
+
+        async def flaky_notifier(target_guild, detail):
+            notifier_calls.append(detail)
+            if len(notifier_calls) == 1:
+                raise RuntimeError("discord unavailable")
+
+        service = role_analytics_service.RoleAnalyticsService(
+            FakeBot(),
+            self.store,
+            monotonic=clock.monotonic,
+            chunk_failure_notifier=flaky_notifier,
+        )
+
+        with mock.patch.object(role_analytics_service, "CHUNK_TIMEOUT_SECONDS", 0.01):
+            # First notifier failure does not break sync and does not burn cooldown.
+            await service.sync_guild(guild, manual=True)
+            self.assertEqual(len(notifier_calls), 1)
+
+            clock.value += 60.0
+            await service.sync_guild(guild, manual=True)
+            self.assertEqual(len(notifier_calls), 2)
+
+            # Second REST-recovered sync within 1h is throttled.
+            clock.value += 60.0
+            await service.sync_guild(guild, manual=True)
+            self.assertEqual(len(notifier_calls), 2)
+
+            # Escalation to hard REST failure bypasses the recovered-warning cooldown.
+            guild.mode = "rest_fail"
+            clock.value += 60.0
+            with self.assertRaises(role_analytics_service.MemberCacheUnavailableError):
+                await service.sync_guild(guild, manual=True)
+            self.assertEqual(len(notifier_calls), 3)
+
+            # Repeated hard REST failure within 1h is throttled.
+            clock.value += 60.0
+            with self.assertRaises(role_analytics_service.MemberCacheUnavailableError):
+                await service.sync_guild(guild, manual=True)
+            self.assertEqual(len(notifier_calls), 3)
+
+            # Truncated Gateway chunk does NOT reset the alert cooldown.
+            guild.mode = "gateway_truncated"
+            clock.value += 60.0
+            with self.assertRaises(role_analytics_service.MemberCacheUnavailableError):
+                await service.sync_guild(guild, manual=True)
+            guild.mode = "rest_fail"
+            clock.value += 60.0
+            with self.assertRaises(role_analytics_service.MemberCacheUnavailableError):
+                await service.sync_guild(guild, manual=True)
+            self.assertEqual(len(notifier_calls), 3)
+
+            # Full Gateway chunk success resets the alert cooldown.
+            guild.mode = "gateway_ok"
+            clock.value += 60.0
+            gateway_result = await service.sync_guild(guild, manual=True)
+            self.assertEqual(gateway_result.source, "gateway-chunk")
+
+            guild.mode = "rest_ok"
+            clock.value += 60.0
+            await service.sync_guild(guild, manual=True)
+            self.assertEqual(len(notifier_calls), 4)
+
+            # disable_guild also clears alert state.
+            await service.disable_guild(guild.id)
+            self.assertNotIn(guild.id, service._last_chunk_failure_alert)
+
 
 if __name__ == "__main__":
     unittest.main()

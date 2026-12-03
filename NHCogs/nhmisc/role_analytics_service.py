@@ -4,7 +4,7 @@ import asyncio
 import logging
 import time
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -22,7 +22,27 @@ from .role_analytics_store import (
     SyncStatus,
 )
 
-CHUNK_TIMEOUT_SECONDS = 120.0
+CHUNK_TIMEOUT_SECONDS = 30.0
+REST_FETCH_TIMEOUT_SECONDS = 300.0
+CHUNK_FAILURE_ALERT_COOLDOWN_SECONDS = 3600.0
+MAX_ERROR_REASON_LENGTH = 300
+_STAGE_LABELS = {
+    "fetching_members_rest": "fetching members via REST",
+}
+
+
+def _summarize_rest_error(error: BaseException) -> str:
+    if isinstance(error, asyncio.TimeoutError):
+        return "REST member fetch timed out"
+    collapsed = " ".join(str(error).split())
+    text = collapsed or type(error).__name__
+    if len(text) <= MAX_ERROR_REASON_LENGTH:
+        return text
+    return f"{text[: MAX_ERROR_REASON_LENGTH - 3].rstrip()}..."
+
+
+def _format_cleared_chunk_note(cleared: bool) -> str:
+    return ", cleared stale discord.py chunk request," if cleared else ""
 
 
 class SyncAlreadyRunningError(RuntimeError):
@@ -67,6 +87,14 @@ class SyncProgress:
     detail: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class _RestFallbackNotice:
+    chunk_elapsed: float
+    rest_elapsed: float
+    member_count: int
+    cleared_chunk_request: bool
+
+
 class RoleAnalyticsService:
     def __init__(
         self,
@@ -75,16 +103,19 @@ class RoleAnalyticsService:
         *,
         logger: logging.Logger | None = None,
         monotonic: Callable[[], float] = time.monotonic,
+        chunk_failure_notifier: Callable[[Any, str], Awaitable[Any]] | None = None,
     ) -> None:
         self._bot = bot
         self._store = store
         self._log = logger or logging.getLogger(__name__)
         self._monotonic = monotonic
+        self._chunk_failure_notifier = chunk_failure_notifier
         self._sync_locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
         self._event_locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
         self._sync_generations: dict[int, int] = {}
         self._event_queues: dict[int, list[tuple[str, object]]] = defaultdict(list)
         self._last_full_request: dict[int, float] = {}
+        self._last_chunk_failure_alert: dict[int, tuple[float, bool]] = {}
         self._verified_chunked_guilds: dict[int, tuple[int, int, int]] = {}
         self._cache_epochs: dict[int, int] = defaultdict(int)
         self._global_cache_epoch = 0
@@ -105,7 +136,9 @@ class RoleAnalyticsService:
         now = self._monotonic()
         stage_elapsed = max(0.0, now - progress.stage_started_at)
         total_elapsed = max(0.0, now - progress.started_at)
-        stage_label = progress.stage.replace("_", " ")
+        stage_label = _STAGE_LABELS.get(
+            progress.stage, progress.stage.replace("_", " ")
+        )
         parts: list[str] = []
         if progress.member_count is not None:
             parts.append(f"{progress.member_count:,} members")
@@ -125,8 +158,9 @@ class RoleAnalyticsService:
         generation: int | None = None,
         member_count: int | None = None,
         detail: str | None = None,
+        stage_started_at: float | None = None,
     ) -> float:
-        now = self._monotonic()
+        now = self._monotonic() if stage_started_at is None else stage_started_at
         self._sync_progress[guild_id] = SyncProgress(
             stage=stage,
             started_at=started_at,
@@ -236,13 +270,99 @@ class RoleAnalyticsService:
             self._event_queues[guild_id].clear()
 
         cache_token = self._cache_token(guild)
-        raw_members, source = await self._collect_sync_members(
+        raw_members, source, rest_notice = await self._collect_sync_members(
             guild,
             needs_member_request=needs_member_request,
             started=started,
             manual=manual,
             generation=generation,
         )
+        try:
+            members, membership_count = await self._persist_and_activate_generation(
+                guild,
+                raw_members=raw_members,
+                generation=generation,
+                started=started,
+                manual=manual,
+                cache_token=cache_token,
+                state_holder=state_holder,
+            )
+        except Exception as error:
+            if rest_notice is not None and not isinstance(
+                error, MemberIntentRequiredError
+            ):
+                cleared_note = _format_cleared_chunk_note(
+                    rest_notice.cleared_chunk_request
+                )
+                reason = _summarize_rest_error(error)
+                await self._notify_chunk_failure(
+                    guild,
+                    f"Gateway member chunking timed out after "
+                    f"{rest_notice.chunk_elapsed:.1f}s{cleared_note} "
+                    f"and REST fallback could not activate sync: {reason}\n"
+                    "Restart the bot to reset Gateway chunking",
+                    severe=True,
+                )
+            raise
+
+        prune_started = self._set_sync_stage(
+            guild_id,
+            "pruning_old_generations",
+            started_at=started,
+            manual=manual,
+            generation=generation,
+            member_count=len(members),
+        )
+        await self._store.delete_inactive_generations(guild_id)
+        if source == "gateway-chunk":
+            self._last_chunk_failure_alert.pop(guild_id, None)
+        if self._can_verify_member_cache(guild, raw_members, source):
+            self._verified_chunked_guilds[guild_id] = cache_token
+        self._cancel_guild_retries(guild_id, exclude=asyncio.current_task())
+        if rest_notice is not None:
+            cleared_note = _format_cleared_chunk_note(
+                rest_notice.cleared_chunk_request
+            )
+            await self._notify_chunk_failure(
+                guild,
+                f"Gateway member chunking timed out after "
+                f"{rest_notice.chunk_elapsed:.1f}s{cleared_note} "
+                f"and completed via REST fallback ({rest_notice.member_count:,} "
+                f"members in {rest_notice.rest_elapsed:.1f}s)\n"
+                "Restart the bot if Gateway chunking keeps failing",
+                severe=False,
+            )
+        elapsed = self._monotonic() - started
+        self._log.info(
+            "Role analytics sync complete for guild %s generation %d: %d members, %d memberships from %s in %.2fs (prune %.2fs)",
+            guild_id,
+            generation,
+            len(members),
+            membership_count,
+            source,
+            elapsed,
+            self._monotonic() - prune_started,
+        )
+        return SyncResult(
+            generation=generation,
+            member_count=len(members),
+            membership_count=membership_count,
+            source=source,
+            elapsed_seconds=elapsed,
+        )
+
+    async def _persist_and_activate_generation(
+        self,
+        guild: Any,
+        *,
+        raw_members: tuple[Any, ...],
+        generation: int,
+        started: float,
+        manual: bool,
+        cache_token: tuple[int, int, int],
+        state_holder: dict[str, Any],
+    ) -> tuple[tuple[MemberSnapshot, ...], int]:
+        guild_id = int(guild.id)
         snapshot_started = self._set_sync_stage(
             guild_id,
             "snapshotting_members",
@@ -303,35 +423,24 @@ class RoleAnalyticsService:
             self._monotonic() - replay_started,
             replayed,
         )
-        prune_started = self._set_sync_stage(
-            guild_id,
-            "pruning_old_generations",
-            started_at=started,
-            manual=manual,
-            generation=generation,
-            member_count=len(members),
-        )
-        await self._store.delete_inactive_generations(guild_id)
-        self._verified_chunked_guilds[guild_id] = cache_token
-        self._cancel_guild_retries(guild_id, exclude=asyncio.current_task())
-        elapsed = self._monotonic() - started
-        self._log.info(
-            "Role analytics sync complete for guild %s generation %d: %d members, %d memberships from %s in %.2fs (prune %.2fs)",
-            guild_id,
-            generation,
-            len(members),
-            membership_count,
-            source,
-            elapsed,
-            self._monotonic() - prune_started,
-        )
-        return SyncResult(
-            generation=generation,
-            member_count=len(members),
-            membership_count=membership_count,
-            source=source,
-            elapsed_seconds=elapsed,
-        )
+        return members, membership_count
+
+    @staticmethod
+    def _can_verify_member_cache(
+        guild: Any,
+        raw_members: tuple[Any, ...],
+        source: str,
+    ) -> bool:
+        if source != "rest-fetch":
+            return True
+        reported = getattr(guild, "member_count", None)
+        if reported is None:
+            return False
+        cached_members = getattr(guild, "members", ())
+        if not member_count_within_drift(len(cached_members), int(reported)):
+            return False
+        cached_ids = {int(member.id) for member in cached_members}
+        return all(int(member.id) in cached_ids for member in raw_members)
 
     async def _check_sync_preconditions(
         self,
@@ -388,6 +497,165 @@ class RoleAnalyticsService:
                     raise FullMemberRequestCooldownError(retry_after)
         return needs_member_request
 
+    @staticmethod
+    def _chunk_requests_map(guild: Any) -> dict[Any, Any] | None:
+        requests = getattr(getattr(guild, "_state", None), "_chunk_requests", None)
+        return requests if isinstance(requests, dict) else None
+
+    @classmethod
+    def _clear_stale_chunk_request(
+        cls,
+        guild: Any,
+        *,
+        allow_empty_waiters: bool = False,
+    ) -> bool:
+        requests = cls._chunk_requests_map(guild)
+        if requests is None:
+            return False
+        guild_id = int(guild.id)
+        request = requests.get(guild_id)
+        if request is None:
+            return False
+        waiters = getattr(request, "waiters", None)
+        if not isinstance(waiters, (list, tuple, set)):
+            return False
+        if not waiters and not allow_empty_waiters:
+            return False
+        if any(
+            not callable(getattr(waiter, "done", None)) or not waiter.done()
+            for waiter in waiters
+        ):
+            return False
+        requests.pop(guild_id, None)
+        return True
+
+    async def _notify_chunk_failure(
+        self,
+        guild: Any,
+        detail: str,
+        *,
+        severe: bool = True,
+    ) -> None:
+        if self._chunk_failure_notifier is None:
+            return
+        guild_id = int(guild.id)
+        now = self._monotonic()
+        last_alert = self._last_chunk_failure_alert.get(guild_id)
+        if (
+            last_alert is not None
+            and now - last_alert[0] < CHUNK_FAILURE_ALERT_COOLDOWN_SECONDS
+            and not (severe and not last_alert[1])
+        ):
+            return
+        try:
+            await self._chunk_failure_notifier(guild, detail)
+        except Exception:
+            self._log.warning(
+                "Could not publish role analytics chunk failure notice for guild %s",
+                guild_id,
+                exc_info=True,
+            )
+            return
+        self._last_chunk_failure_alert[guild_id] = (now, severe)
+
+    async def _fetch_members_via_rest(
+        self,
+        guild: Any,
+        *,
+        started: float,
+        manual: bool,
+        generation: int,
+        chunk_elapsed: float,
+        cleared_chunk_request: bool,
+    ) -> tuple[tuple[Any, ...], str, _RestFallbackNotice]:
+        guild_id = int(guild.id)
+        cleared_note = _format_cleared_chunk_note(cleared_chunk_request)
+        fetch_members = getattr(guild, "fetch_members", None)
+        if not callable(fetch_members):
+            await self._notify_chunk_failure(
+                guild,
+                f"Gateway member chunking timed out after {chunk_elapsed:.1f}s{cleared_note} "
+                "and REST member fetch is unavailable\n"
+                "Restart the bot to reset Gateway chunking",
+                severe=True,
+            )
+            raise MemberCacheUnavailableError("Fetching the member list timed out")
+
+        self._log.warning(
+            "Role analytics Gateway chunk timed out for guild %s after %.1fs "
+            "(cleared_stale_request=%s), falling back to REST fetch_members",
+            guild_id,
+            chunk_elapsed,
+            cleared_chunk_request,
+        )
+        rest_started = self._set_sync_stage(
+            guild_id,
+            "fetching_members_rest",
+            started_at=started,
+            manual=manual,
+            generation=generation,
+        )
+
+        async def collect_rest() -> list[Any]:
+            fetched: list[Any] = []
+            async for member in fetch_members(limit=None):
+                fetched.append(member)
+                if len(fetched) % 1000 == 0:
+                    self._set_sync_stage(
+                        guild_id,
+                        "fetching_members_rest",
+                        started_at=started,
+                        manual=manual,
+                        generation=generation,
+                        member_count=len(fetched),
+                        stage_started_at=rest_started,
+                    )
+            return fetched
+
+        try:
+            rest_members = await asyncio.wait_for(
+                collect_rest(),
+                timeout=REST_FETCH_TIMEOUT_SECONDS,
+            )
+            raw_members = self._resolve_complete_members(
+                guild,
+                rest_members,
+                source_label="REST member fetch",
+            )
+        except MemberIntentRequiredError:
+            raise
+        except Exception as error:
+            reason = _summarize_rest_error(error)
+            await self._notify_chunk_failure(
+                guild,
+                f"Gateway member chunking timed out after {chunk_elapsed:.1f}s{cleared_note} "
+                f"and REST fallback failed: {reason}\n"
+                "Restart the bot to reset Gateway chunking",
+                severe=True,
+            )
+            raise MemberCacheUnavailableError(
+                f"Gateway chunk timed out and REST fallback failed: {reason}"
+            ) from error
+
+        rest_elapsed = self._monotonic() - rest_started
+        self._log.info(
+            "Role analytics REST member fetch finished for guild %s in %.2fs (%d members, reported=%s)",
+            guild_id,
+            rest_elapsed,
+            len(raw_members),
+            getattr(guild, "member_count", None),
+        )
+        return (
+            raw_members,
+            "rest-fetch",
+            _RestFallbackNotice(
+                chunk_elapsed=chunk_elapsed,
+                rest_elapsed=rest_elapsed,
+                member_count=len(raw_members),
+                cleared_chunk_request=cleared_chunk_request,
+            ),
+        )
+
     async def _collect_sync_members(
         self,
         guild: Any,
@@ -396,12 +664,21 @@ class RoleAnalyticsService:
         started: float,
         manual: bool,
         generation: int,
-    ) -> tuple[tuple[Any, ...], str]:
+    ) -> tuple[tuple[Any, ...], str, _RestFallbackNotice | None]:
         guild_id = int(guild.id)
         source = "existing-cache"
         chunked_members: Any = None
         if needs_member_request:
             source = "gateway-chunk"
+            if self._clear_stale_chunk_request(guild, allow_empty_waiters=False):
+                self._log.warning(
+                    "Cleared orphaned discord.py chunk request for guild %s before chunking",
+                    guild_id,
+                )
+            requests = self._chunk_requests_map(guild)
+            pre_existing_request = (
+                requests.get(guild_id) if requests is not None else None
+            )
             chunk_started = self._set_sync_stage(
                 guild_id,
                 "chunking_members",
@@ -411,14 +688,32 @@ class RoleAnalyticsService:
             )
             self._last_full_request[guild_id] = chunk_started
             try:
-                chunked_members = await asyncio.wait_for(
-                    guild.chunk(cache=True),
-                    timeout=CHUNK_TIMEOUT_SECONDS,
-                )
-            except asyncio.TimeoutError as error:
-                raise MemberCacheUnavailableError(
-                    "Fetching the member list timed out"
-                ) from error
+                try:
+                    chunked_members = await asyncio.wait_for(
+                        guild.chunk(cache=True),
+                        timeout=CHUNK_TIMEOUT_SECONDS,
+                    )
+                except asyncio.TimeoutError:
+                    chunk_elapsed = self._monotonic() - chunk_started
+                    cleared = self._clear_stale_chunk_request(
+                        guild, allow_empty_waiters=True
+                    )
+                    return await self._fetch_members_via_rest(
+                        guild,
+                        started=started,
+                        manual=manual,
+                        generation=generation,
+                        chunk_elapsed=chunk_elapsed,
+                        cleared_chunk_request=cleared,
+                    )
+                except Exception:
+                    if pre_existing_request is None:
+                        self._clear_stale_chunk_request(
+                            guild, allow_empty_waiters=True
+                        )
+                    raise
+            finally:
+                self._last_full_request[guild_id] = self._monotonic()
             returned_count = (
                 len(chunked_members)
                 if isinstance(chunked_members, (list, tuple))
@@ -447,7 +742,7 @@ class RoleAnalyticsService:
                 len(raw_members),
                 reported_count,
             )
-        return raw_members, source
+        return raw_members, source, None
 
     async def _record_sync_failure(
         self,
@@ -518,13 +813,21 @@ class RoleAnalyticsService:
             )
 
     def _resolve_complete_members(
-        self, guild: Any, chunked_members: Any = None
+        self,
+        guild: Any,
+        chunked_members: Any = None,
+        *,
+        source_label: str = "Discord chunk",
     ) -> tuple[Any, ...]:
         self._require_sync_active(guild)
         members = complete_guild_members(guild, chunked_members)
         if members is None:
             raise MemberCacheUnavailableError(
-                describe_incomplete_member_cache(guild, chunked_members)
+                describe_incomplete_member_cache(
+                    guild,
+                    chunked_members,
+                    source_label=source_label,
+                )
             )
         return members
 
@@ -702,6 +1005,7 @@ class RoleAnalyticsService:
             task.cancel()
         async with self._sync_locks[guild_id]:
             self.invalidate_verified_member_cache(guild_id)
+            self._last_chunk_failure_alert.pop(guild_id, None)
             async with self._event_locks[guild_id]:
                 self._sync_generations.pop(guild_id, None)
                 self._event_queues.pop(guild_id, None)
