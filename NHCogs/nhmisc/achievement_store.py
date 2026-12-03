@@ -118,7 +118,7 @@ class AchievementStore:
 
     def __init__(self, path: Path) -> None:
         self._path = path
-        self._db = SQLiteConnectionManager(self._path)
+        self._db = SQLiteConnectionManager(self._path, timeout=30)
         self._lock = asyncio.Lock()
 
     async def initialize(self) -> None:

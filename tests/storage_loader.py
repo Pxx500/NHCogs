@@ -33,7 +33,7 @@ def load_shared_storage():
 def load_nhmisc_module(module_name: str):
     """Load an ``NHCogs.nhmisc.<module_name>`` submodule without importing Red."""
     load_shared_storage()
-    pkg_name = "NHCogs.nhmisc"
+    pkg_name = "_nhmisc_storage_tests"
     if pkg_name not in sys.modules:
         package = types.ModuleType(pkg_name)
         package.__path__ = [str(_NHCogs_ROOT / "nhmisc")]
