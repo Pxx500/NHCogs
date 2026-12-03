@@ -58,6 +58,64 @@ class GatewayCapabilitiesTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.module.available(self.bot, "unknown")
 
+    def test_complete_guild_members_accepts_fresh_chunk_despite_count_drift(self):
+        chunked = [SimpleNamespace(id=idx, tag="old") for idx in range(1, 11)]
+        updated_last = SimpleNamespace(id=10, tag="new")
+        guild = SimpleNamespace(
+            unavailable=False,
+            chunked=False,
+            member_count=11,
+            members=[*chunked, SimpleNamespace(id=999)],
+        )
+        resolved = self.module.complete_guild_members(guild, [*chunked, updated_last])
+        self.assertEqual([member.id for member in resolved], list(range(1, 11)))
+        self.assertEqual(resolved[-1].tag, "new")
+
+        # Upward drift (more chunked members than reported) is accepted.
+        guild.member_count = 9
+        self.assertEqual(len(self.module.complete_guild_members(guild, chunked)), 10)
+
+        # Small guild (5..9) allows a 1-member deficit; tiny guild (<5) requires exact.
+        self.assertTrue(self.module.member_count_within_drift(8, 9))
+        self.assertFalse(self.module.member_count_within_drift(7, 9))
+        self.assertFalse(self.module.member_count_within_drift(1, 2))
+        self.assertFalse(self.module.member_count_within_drift(3, 4))
+        self.assertTrue(self.module.member_count_within_drift(4, 5))
+
+        # Large guild caps deficit at 1% (not 10%).
+        self.assertTrue(self.module.member_count_within_drift(89_100, 90_000))
+        self.assertFalse(self.module.member_count_within_drift(89_099, 90_000))
+        self.assertFalse(self.module.member_count_within_drift(81_000, 90_000))
+
+        # Cache-only path accepts chunked guilds with or without member_count.
+        exact = SimpleNamespace(unavailable=False, chunked=True, members=chunked, member_count=10)
+        self.assertEqual(len(self.module.complete_guild_members(exact)), 10)
+        no_count = SimpleNamespace(unavailable=False, chunked=True, members=chunked)
+        self.assertEqual(len(self.module.complete_guild_members(no_count)), 10)
+
+    def test_complete_guild_members_rejects_truncated_chunk_or_incomplete_cache(self):
+        guild = SimpleNamespace(
+            unavailable=False,
+            chunked=False,
+            member_count=10,
+            members=[SimpleNamespace(id=1)],
+        )
+        self.assertIsNone(self.module.complete_guild_members(guild, [SimpleNamespace(id=1)]))
+        self.assertIsNone(
+            self.module.complete_guild_members(guild, [SimpleNamespace(id=idx) for idx in range(8)])
+        )
+        self.assertIsNone(self.module.complete_guild_members(guild, []))
+        self.assertIsNone(self.module.complete_guild_members(guild, None))
+        guild.unavailable = True
+        self.assertIsNone(
+            self.module.complete_guild_members(guild, [SimpleNamespace(id=idx) for idx in range(10)])
+        )
+        guild.unavailable = False
+        guild.member_count = None
+        self.assertIsNone(
+            self.module.complete_guild_members(guild, [SimpleNamespace(id=idx) for idx in range(10)])
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

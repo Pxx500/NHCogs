@@ -8,13 +8,20 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from NHCogs.gateway_capabilities import GatewayCapabilityUnavailable, require
+from NHCogs.gateway_capabilities import (
+    GatewayCapabilityUnavailable,
+    complete_guild_members,
+    member_count_within_drift,
+    require,
+)
 
 from .role_analytics_store import (
     MemberSnapshot,
     RoleAnalyticsStore,
     SyncStatus,
 )
+
+CHUNK_TIMEOUT_SECONDS = 120.0
 
 
 class SyncAlreadyRunningError(RuntimeError):
@@ -25,7 +32,7 @@ class MemberIntentRequiredError(RuntimeError):
     """Raised when the privileged members intent is unavailable."""
 
 
-class MemberCacheUnavailableError(MemberIntentRequiredError):
+class MemberCacheUnavailableError(RuntimeError):
     """Raised when a complete member snapshot cannot be obtained."""
 
 
@@ -66,12 +73,43 @@ class RoleAnalyticsService:
         self._sync_generations: dict[int, int] = {}
         self._event_queues: dict[int, list[tuple[str, object]]] = defaultdict(list)
         self._last_full_request: dict[int, float] = {}
+        self._verified_chunked_guilds: dict[int, tuple[int, int, int]] = {}
+        self._cache_epochs: dict[int, int] = defaultdict(int)
+        self._global_cache_epoch = 0
         self._tasks: set[asyncio.Task] = set()
         self._guild_tasks: dict[int, set[asyncio.Task]] = defaultdict(set)
-        self._resumed_task: asyncio.Task | None = None
 
     def is_syncing(self, guild_id: int) -> bool:
         return self._sync_locks[int(guild_id)].locked()
+
+    def _cache_token(self, guild: Any) -> tuple[int, int, int]:
+        guild_id = int(guild.id)
+        return (id(guild), self._global_cache_epoch, self._cache_epochs[guild_id])
+
+    def has_verified_member_cache(self, guild: Any) -> bool:
+        if getattr(guild, "unavailable", False):
+            return False
+        if bool(guild.chunked):
+            return True
+        guild_id = int(guild.id)
+        if self._verified_chunked_guilds.get(guild_id) != self._cache_token(guild):
+            return False
+        if hasattr(guild, "member_count"):
+            reported_count = getattr(guild, "member_count", None)
+            if reported_count is None or not member_count_within_drift(
+                len(getattr(guild, "members", ())), reported_count
+            ):
+                return False
+        return True
+
+    def invalidate_verified_member_cache(self, guild_id: int) -> None:
+        guild_id = int(guild_id)
+        self._cache_epochs[guild_id] += 1
+        self._verified_chunked_guilds.pop(guild_id, None)
+
+    def invalidate_all_verified_member_caches(self) -> None:
+        self._global_cache_epoch += 1
+        self._verified_chunked_guilds.clear()
 
     async def sync_guild(
         self, guild: Any, *, manual: bool, force_fresh: bool = False
@@ -82,60 +120,32 @@ class RoleAnalyticsService:
             raise SyncAlreadyRunningError("A role synchronization is already running")
 
         async with lock:
-            state = await self._store.get_state(guild_id)
-            if not manual and not state.enabled:
-                raise AnalyticsDisabledError("Role analytics are disabled")
-            try:
-                require(self._bot, "members")
-            except GatewayCapabilityUnavailable as error:
-                await self._store.set_status(
-                    guild_id,
-                    SyncStatus.RETRYING,
-                    "missing_members_intent",
-                )
-                raise MemberIntentRequiredError("The members intent is required") from error
-
             started = self._monotonic()
-            needs_member_request = force_fresh or not bool(guild.chunked)
-            if needs_member_request:
-                last_request = self._last_full_request.get(guild_id)
-                if last_request is not None:
-                    retry_after = 30.0 - (started - last_request)
-                    if retry_after > 0:
-                        await self._store.set_status(
-                            guild_id,
-                            SyncStatus.RETRYING,
-                            "member_request_cooldown",
-                        )
-                        raise FullMemberRequestCooldownError(retry_after)
+            needs_member_request = await self._check_sync_preconditions(
+                guild, manual=manual, force_fresh=force_fresh, started=started
+            )
             generation: int | None = None
-            source = "existing-cache"
+            activated = False
             try:
                 generation = await self._store.next_generation(guild_id)
                 async with self._event_locks[guild_id]:
                     self._sync_generations[guild_id] = generation
                     self._event_queues[guild_id].clear()
 
-                if needs_member_request:
-                    source = "gateway-chunk"
-                    self._last_full_request[guild_id] = self._monotonic()
-                    await guild.chunk(cache=True)
-
-                self._require_complete_members(guild)
-                default_role_id = int(guild.default_role.id)
-                members = await self._snapshot_guild_members(guild, default_role_id)
-                await self._store.write_generation(
-                    guild_id,
-                    generation,
-                    members,
+                cache_token = self._cache_token(guild)
+                raw_members, source = await self._collect_sync_members(
+                    guild, needs_member_request=needs_member_request
                 )
-                self._require_complete_members(guild)
-                await self._replay_and_activate(
-                    guild_id,
-                    generation,
-                    len(members),
+                members = await self._snapshot_guild_members(
+                    raw_members, int(guild.default_role.id)
                 )
+                await self._store.write_generation(guild_id, generation, members)
+                self._require_sync_active(guild, expected_token=cache_token)
+                await self._replay_and_activate(guild_id, generation, len(members))
+                activated = True
                 await self._store.delete_inactive_generations(guild_id)
+                self._verified_chunked_guilds[guild_id] = cache_token
+                self._cancel_guild_retries(guild_id, exclude=asyncio.current_task())
                 return SyncResult(
                     generation=generation,
                     member_count=len(members),
@@ -144,22 +154,112 @@ class RoleAnalyticsService:
                     elapsed_seconds=self._monotonic() - started,
                 )
             except Exception as error:
-                async with self._event_locks[guild_id]:
-                    self._sync_generations.pop(guild_id, None)
-                    self._event_queues[guild_id].clear()
-                if generation is not None:
-                    await self._store.discard_generation(guild_id, generation)
-                await self._store.set_status(
-                    guild_id,
-                    SyncStatus.RETRYING if isinstance(error, MemberIntentRequiredError) else SyncStatus.FAILED,
-                    "members_unavailable" if isinstance(error, MemberIntentRequiredError) else "sync_failed",
-                )
+                await self._record_sync_failure(guild_id, generation, error)
                 raise
+            finally:
+                if not activated:
+                    self._sync_generations.pop(guild_id, None)
+                    self._event_queues.pop(guild_id, None)
+
+    async def _check_sync_preconditions(
+        self,
+        guild: Any,
+        *,
+        manual: bool,
+        force_fresh: bool,
+        started: float,
+    ) -> bool:
+        guild_id = int(guild.id)
+        state = await self._store.get_state(guild_id)
+        if not manual and not state.enabled:
+            raise AnalyticsDisabledError("Role analytics are disabled")
+        try:
+            require(self._bot, "members")
+        except GatewayCapabilityUnavailable as error:
+            self.invalidate_verified_member_cache(guild_id)
+            await self._store.set_status(
+                guild_id,
+                SyncStatus.RETRYING,
+                "missing_members_intent",
+            )
+            raise MemberIntentRequiredError("The members intent is required") from error
+        if getattr(guild, "unavailable", False):
+            self.invalidate_verified_member_cache(guild_id)
+            await self._store.set_status(
+                guild_id,
+                SyncStatus.RETRYING,
+                "member_cache_incomplete",
+            )
+            raise MemberCacheUnavailableError("The guild is unavailable")
+
+        needs_member_request = force_fresh or not bool(guild.chunked)
+        if needs_member_request:
+            last_request = self._last_full_request.get(guild_id)
+            if last_request is not None:
+                retry_after = 30.0 - (started - last_request)
+                if retry_after > 0:
+                    await self._store.set_status(
+                        guild_id,
+                        SyncStatus.RETRYING,
+                        "member_request_cooldown",
+                    )
+                    raise FullMemberRequestCooldownError(retry_after)
+        return needs_member_request
+
+    async def _collect_sync_members(
+        self, guild: Any, *, needs_member_request: bool
+    ) -> tuple[tuple[Any, ...], str]:
+        guild_id = int(guild.id)
+        source = "existing-cache"
+        chunked_members: Any = None
+        if needs_member_request:
+            source = "gateway-chunk"
+            self._last_full_request[guild_id] = self._monotonic()
+            try:
+                chunked_members = await asyncio.wait_for(
+                    guild.chunk(cache=True),
+                    timeout=CHUNK_TIMEOUT_SECONDS,
+                )
+            except asyncio.TimeoutError as error:
+                raise MemberCacheUnavailableError(
+                    "Fetching the member list timed out"
+                ) from error
+
+        raw_members = self._resolve_complete_members(guild, chunked_members)
+        reported_count = getattr(guild, "member_count", None)
+        if (
+            isinstance(chunked_members, (list, tuple))
+            and reported_count is not None
+            and len(raw_members) != reported_count
+        ):
+            self._log.info(
+                "Role analytics chunk for guild %s returned %d members while Discord reported %d",
+                guild_id,
+                len(raw_members),
+                reported_count,
+            )
+        return raw_members, source
+
+    async def _record_sync_failure(
+        self, guild_id: int, generation: int | None, error: Exception
+    ) -> None:
+        async with self._event_locks[guild_id]:
+            self._sync_generations.pop(guild_id, None)
+            self._event_queues[guild_id].clear()
+        if generation is not None:
+            await self._store.discard_generation(guild_id, generation)
+        self.invalidate_verified_member_cache(guild_id)
+        if isinstance(error, MemberIntentRequiredError):
+            status, error_code = SyncStatus.RETRYING, "members_unavailable"
+        elif isinstance(error, MemberCacheUnavailableError):
+            status, error_code = SyncStatus.RETRYING, "member_cache_incomplete"
+        else:
+            status, error_code = SyncStatus.FAILED, "sync_failed"
+        await self._store.set_status(guild_id, status, error_code)
 
     async def _snapshot_guild_members(
-        self, guild: Any, default_role_id: int
+        self, raw_members: tuple[Any, ...], default_role_id: int
     ) -> tuple[MemberSnapshot, ...]:
-        raw_members = tuple(guild.members)
         snapshots: list[MemberSnapshot] = []
         for index, member in enumerate(raw_members, start=1):
             snapshots.append(self._snapshot_member(member, default_role_id))
@@ -167,19 +267,31 @@ class RoleAnalyticsService:
                 await asyncio.sleep(0)
         return tuple(snapshots)
 
-    def _require_complete_members(self, guild: Any) -> None:
+    def _require_sync_active(
+        self,
+        guild: Any,
+        *,
+        expected_token: tuple[int, int, int] | None = None,
+    ) -> None:
         try:
             require(self._bot, "members")
         except GatewayCapabilityUnavailable as error:
             raise MemberIntentRequiredError("The members intent is unavailable") from error
-        reported_count = getattr(guild, "member_count", len(guild.members))
-        if (
-            getattr(guild, "unavailable", False)
-            or not guild.chunked
-            or reported_count is None
-            or len(guild.members) != reported_count
-        ):
+        if getattr(guild, "unavailable", False):
+            raise MemberCacheUnavailableError("The guild is unavailable")
+        if expected_token is not None and self._cache_token(guild) != expected_token:
+            raise MemberCacheUnavailableError(
+                "The member cache was invalidated during synchronization"
+            )
+
+    def _resolve_complete_members(
+        self, guild: Any, chunked_members: Any = None
+    ) -> tuple[Any, ...]:
+        self._require_sync_active(guild)
+        members = complete_guild_members(guild, chunked_members)
+        if members is None:
             raise MemberCacheUnavailableError("The member cache is incomplete")
+        return members
 
     async def member_joined(
         self,
@@ -244,6 +356,13 @@ class RoleAnalyticsService:
                     guild.id,
                 )
                 self.schedule_guild_retry(guild, 30.0)
+            except MemberCacheUnavailableError as error:
+                self._log.warning(
+                    "Role analytics reconciliation deferred for guild %s: %s",
+                    guild.id,
+                    error,
+                )
+                self.schedule_guild_retry(guild, 30.0)
             except Exception:
                 self._log.exception(
                     "Role analytics reconciliation failed for guild %s",
@@ -262,30 +381,6 @@ class RoleAnalyticsService:
         guilds: list[Any] | tuple[Any, ...],
     ) -> tuple[SyncResult, ...]:
         return await self.reconcile_enabled_guilds(guilds)
-
-    async def schedule_resumed_check(
-        self,
-        guilds: list[Any] | tuple[Any, ...],
-        *,
-        delay: float = 5.0,
-    ) -> asyncio.Task:
-        if self._resumed_task is not None and not self._resumed_task.done():
-            self._resumed_task.cancel()
-
-        enabled_guilds: list[Any] = []
-        for guild in tuple(guilds):
-            if await self._store.mark_needs_reconciliation_if_enabled(
-                int(guild.id)
-            ):
-                enabled_guilds.append(guild)
-        marked_guilds = tuple(enabled_guilds)
-
-        async def run() -> tuple[SyncResult, ...]:
-            await asyncio.sleep(delay)
-            return await self._reconcile_marked_guilds(marked_guilds)
-
-        self._resumed_task = self._track_task(asyncio.create_task(run()))
-        return self._resumed_task
 
     def schedule_guild_retry(self, guild: Any, delay: float) -> asyncio.Task:
         guild_id = int(guild.id)
@@ -309,10 +404,26 @@ class RoleAnalyticsService:
                     return await self.sync_guild(guild, manual=False)
                 except AnalyticsDisabledError:
                     return None
+                except SyncAlreadyRunningError:
+                    next_delay = 5.0
+                    continue
                 except MemberIntentRequiredError:
                     next_delay = 30.0
+                    continue
+                except MemberCacheUnavailableError as error:
+                    attempt += 1
+                    exponent = min(attempt - 1, 7)
+                    next_delay = min(30.0 * (2**exponent), 3600.0)
+                    self._log.warning(
+                        "Scheduled role analytics retry deferred for guild %s (%s); retrying in %.1fs",
+                        guild.id,
+                        error,
+                        next_delay,
+                    )
+                    continue
                 except FullMemberRequestCooldownError as error:
                     next_delay = error.retry_after
+                    continue
                 except Exception:
                     attempt += 1
                     exponent = min(attempt - 1, 7)
@@ -342,11 +453,23 @@ class RoleAnalyticsService:
         task.add_done_callback(discard_guild_task)
         return task
 
+    def _cancel_guild_retries(
+        self, guild_id: int, *, exclude: asyncio.Task | None = None
+    ) -> None:
+        for task in tuple(self._guild_tasks.get(guild_id, ())):
+            if task is exclude or task.done():
+                continue
+            task.cancel()
+
     async def disable_guild(self, guild_id: int) -> None:
         guild_id = int(guild_id)
         for task in tuple(self._guild_tasks.pop(guild_id, ())):
             task.cancel()
         async with self._sync_locks[guild_id]:
+            self.invalidate_verified_member_cache(guild_id)
+            async with self._event_locks[guild_id]:
+                self._sync_generations.pop(guild_id, None)
+                self._event_queues.pop(guild_id, None)
             await self._store.clear_guild(guild_id)
 
     def cancel(self) -> None:
@@ -354,7 +477,6 @@ class RoleAnalyticsService:
             task.cancel()
         self._tasks.clear()
         self._guild_tasks.clear()
-        self._resumed_task = None
 
     async def shutdown(self) -> None:
         tasks = tuple(self._tasks)

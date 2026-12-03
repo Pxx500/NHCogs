@@ -725,6 +725,10 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
             list_missing_stargate_proofs=mock.AsyncMock(return_value=missing),
         )
         cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = SimpleNamespace(
+            intents=SimpleNamespace(members=True),
+            _nhcogs_gateway_grants={"members": True},
+        )
         cog._achievement_store = store
         cog._send_moderation_log = mock.AsyncMock()
         ctx = SimpleNamespace(guild=guild, channel=channel, send=mock.AsyncMock())
@@ -787,6 +791,10 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
             )
         )
         cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = SimpleNamespace(
+            intents=SimpleNamespace(members=True),
+            _nhcogs_gateway_grants={"members": True},
+        )
         cog._achievement_store = SimpleNamespace(
             is_bootstrapped=mock.AsyncMock(return_value=True),
             list_missing_stargate_proofs=mock.AsyncMock(return_value={999: (1,)}),
@@ -820,6 +828,10 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
             list_missing_stargate_proofs=mock.AsyncMock(),
         )
         cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = SimpleNamespace(
+            intents=SimpleNamespace(members=True),
+            _nhcogs_gateway_grants={"members": True},
+        )
         cog._achievement_store = store
         ctx = SimpleNamespace(guild=guild, channel=channel, send=mock.AsyncMock())
 
@@ -830,6 +842,61 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
             await nhmisc.NHMisc.achievement_missingproofs(cog, ctx)
 
         store.list_missing_stargate_proofs.assert_not_awaited()
+
+    async def test_missing_proofs_accepts_completed_chunk_despite_member_count_drift(self):
+        fresh_members = [
+            SimpleNamespace(id=idx, name=f"user{idx}", display_name=f"User {idx}", bot=False)
+            for idx in range(1, 11)
+        ]
+        stale_member = SimpleNamespace(id=999, name="stale", display_name="Stale", bot=False)
+        guild = SimpleNamespace(
+            id=1,
+            unavailable=False,
+            members=[*fresh_members, stale_member],
+            member_count=11,
+            chunked=False,
+            filesize_limit=8 * 1024 * 1024,
+            default_role=object(),
+            me=object(),
+            chunk=mock.AsyncMock(return_value=fresh_members),
+        )
+        channel = SimpleNamespace(
+            permissions_for=lambda subject: SimpleNamespace(
+                view_channel=subject is not guild.default_role,
+                send_messages=True,
+                attach_files=True,
+            )
+        )
+        store = SimpleNamespace(
+            is_bootstrapped=mock.AsyncMock(return_value=True),
+            list_missing_stargate_proofs=mock.AsyncMock(return_value={1: (1,), 999: (2,)}),
+        )
+        cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = SimpleNamespace(
+            intents=SimpleNamespace(members=False),
+            _nhcogs_gateway_grants={"members": False},
+        )
+        cog._achievement_store = store
+        ctx = SimpleNamespace(guild=guild, channel=channel, send=mock.AsyncMock())
+
+        with self.assertRaisesRegex(
+            nhmisc.commands.UserFeedbackCheckFailure,
+            "Server Members intent",
+        ):
+            await nhmisc.NHMisc.achievement_missingproofs(cog, ctx)
+        guild.chunk.assert_not_awaited()
+
+        cog.bot = SimpleNamespace(
+            intents=SimpleNamespace(members=True),
+            _nhcogs_gateway_grants={"members": True},
+        )
+        with mock.patch.object(nhmisc.discord, "File", _CapturedFile, create=True):
+            await nhmisc.NHMisc.achievement_missingproofs(cog, ctx)
+
+        guild.chunk.assert_awaited_once_with(cache=True)
+        csv_text = ctx.send.await_args.kwargs["file"].data.decode("utf-8")
+        self.assertIn("1,user1,User 1,1", csv_text)
+        self.assertNotIn("999", csv_text)
 
     async def test_missing_proofs_requires_bootstrapped_achievement_data(self):
         store = SimpleNamespace(

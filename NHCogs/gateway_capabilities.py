@@ -7,6 +7,8 @@ GRANT_FLAGS = {
     "presences": ("gateway_presence", "gateway_presence_limited"),
     "message_content": ("gateway_message_content", "gateway_message_content_limited"),
 }
+MIN_DRIFT_TOLERANCE_GUILD_SIZE = 5
+MAX_MEMBER_COUNT_DRIFT_DENOMINATOR = 100
 
 
 class GatewayCapabilityUnavailable(RuntimeError):
@@ -48,3 +50,39 @@ def update_grants(bot: Any, flags: Any) -> None:
         if known:
             grants[capability] = any(known)
     bot._nhcogs_gateway_grants = grants
+
+
+def member_count_within_drift(actual_count: int, reported_count: int) -> bool:
+    """Allow small member_count drift while rejecting truncated member lists."""
+    if reported_count <= 0 or actual_count >= reported_count:
+        return True
+    if reported_count < MIN_DRIFT_TOLERANCE_GUILD_SIZE:
+        return False
+    allowed_deficit = max(1, reported_count // MAX_MEMBER_COUNT_DRIFT_DENOMINATOR)
+    return reported_count - actual_count <= allowed_deficit
+
+
+def complete_guild_members(
+    guild: Any,
+    chunked_members: Any = None,
+) -> tuple[Any, ...] | None:
+    """Return a complete member tuple from a completed chunk or full cache, or None."""
+    has_member_count = hasattr(guild, "member_count")
+    reported_count = getattr(guild, "member_count", None)
+    if getattr(guild, "unavailable", False) or (
+        has_member_count and reported_count is None
+    ):
+        return None
+    if isinstance(chunked_members, (list, tuple)):
+        deduped = tuple({int(member.id): member for member in chunked_members}.values())
+        if reported_count is not None and not member_count_within_drift(
+            len(deduped), reported_count
+        ):
+            return None
+        return deduped
+    members = tuple(getattr(guild, "members", ()))
+    if not bool(getattr(guild, "chunked", False)) or (
+        has_member_count and len(members) != reported_count
+    ):
+        return None
+    return members
