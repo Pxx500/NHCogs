@@ -713,6 +713,28 @@ class DetectionCaseStore:
                     self._coord.wave_generations.get(guild_id, 0) + 1
                 )
 
+    @staticmethod
+    def _migrate_schema_9(connection: sqlite3.Connection) -> None:
+        connection.execute(
+            """CREATE TABLE IF NOT EXISTS joinwatch_config_imports (
+                   guild_id INTEGER PRIMARY KEY,
+                   imported_at INTEGER NOT NULL
+               )"""
+        )
+        has_cutover = connection.execute(
+            """SELECT 1 FROM sqlite_master
+               WHERE type = 'table' AND name = 'joinwatch_cutover'"""
+        ).fetchone()
+        if has_cutover is not None:
+            connection.execute(
+                """INSERT OR IGNORE INTO joinwatch_config_imports (guild_id, imported_at)
+                   SELECT guild_id, ? FROM joinwatch_cutover
+                   WHERE source = 'sqlite'""",
+                (int(datetime.now(timezone.utc).timestamp()),),
+            )
+        connection.execute("DROP TABLE IF EXISTS joinwatch_live_backup")
+        connection.execute("DROP TABLE IF EXISTS joinwatch_cutover")
+
     def initialize(self) -> None:
         def migrate_schema_0(connection: sqlite3.Connection) -> None:
             _execute_script(
@@ -1152,22 +1174,12 @@ class DetectionCaseStore:
                    )"""
             )
 
-        def migrate_schema_9(connection: sqlite3.Connection) -> None:
-            connection.execute("DROP TABLE IF EXISTS joinwatch_live_backup")
-            connection.execute("DROP TABLE IF EXISTS joinwatch_cutover")
-            connection.execute(
-                """CREATE TABLE IF NOT EXISTS joinwatch_config_imports (
-                       guild_id INTEGER PRIMARY KEY,
-                       imported_at INTEGER NOT NULL
-                   )"""
-            )
-
         with self._connection() as connection:
             apply_migrations(
                 connection,
                 (migrate_schema_0, migrate_schema_1, migrate_schema_2,
                  migrate_schema_3, migrate_schema_4, migrate_schema_5, migrate_schema_6,
-                 migrate_schema_7, migrate_schema_8, migrate_schema_9),
+                 migrate_schema_7, migrate_schema_8, self._migrate_schema_9),
                 label="detection case storage",
             )
 

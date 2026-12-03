@@ -3,8 +3,10 @@ from __future__ import annotations
 import asyncio
 import copy
 import importlib
+import sqlite3
 import threading
 import unittest
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -368,6 +370,22 @@ class JoinWatchLiveStateTests(unittest.IsolatedAsyncioTestCase):
                     await joinwatch.joinwatch_auto_role_loop(cog)
                 read_settings.assert_not_called()
 
+                role = SimpleNamespace(id=51)
+                guild.get_role = lambda rid: role if rid == 51 else None
+                member = SimpleNamespace(
+                    id=20,
+                    bot=False,
+                    guild=guild,
+                    roles=[],
+                    add_roles=mock.AsyncMock(),
+                )
+                await cog.config.guild_from_id(100).set_raw("joinwatch_auto_role_id", value=51)
+                test_result = await cog._joinwatch_verification.enroll_test(member, moderator_id=99)
+                self.assertEqual(test_result.status, "unavailable")
+                member.add_roles.assert_not_awaited()
+                start_result = await cog._joinwatch_verification.start(member)
+                self.assertEqual(start_result.status, "unavailable")
+
                 await cog.config.guild_from_id(100).set_raw(
                     "joinwatch_pending_roles",
                     value={"20": copy.deepcopy(entry)},
@@ -379,6 +397,59 @@ class JoinWatchLiveStateTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(restored["incident_id"], entry["incident_id"])
                 self.assertEqual(restored["role_id"], entry["role_id"])
                 self.assertNotIn("joinwatch_pending_roles", cog.config._guilds[100])
+            finally:
+                await cog.cog_unload()
+
+    async def test_schema_9_upgrade_preserves_sqlite_cutover_guilds_without_resurrection(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
+            bot = _Bot()
+            cog = honeypot.Honeypot(bot, _operational_support())
+            cog._case_store.initialize()
+            db_path = cog._detection_case_db_path
+            cog._case_store.close()
+            # Rewind schema 10 back to schema 9 with joinwatch_cutover entries
+            with closing(sqlite3.connect(db_path)) as conn, conn:
+                conn.execute("DROP TABLE joinwatch_config_imports")
+                conn.execute(
+                    """CREATE TABLE joinwatch_cutover (
+                           guild_id INTEGER PRIMARY KEY,
+                           source TEXT NOT NULL
+                       )"""
+                )
+                conn.execute(
+                    """CREATE TABLE joinwatch_live_backup (
+                           guild_id INTEGER PRIMARY KEY,
+                           written_at INTEGER NOT NULL,
+                           payload TEXT NOT NULL
+                       )"""
+                )
+                conn.execute(
+                    "INSERT INTO joinwatch_cutover (guild_id, source) VALUES (100, 'sqlite'), (200, 'config')"
+                )
+                conn.execute("PRAGMA user_version = 9")
+
+            entry = _entry()
+            await cog.config.guild_from_id(100).set_raw(
+                "joinwatch_pending_roles", value={"20": copy.deepcopy(entry)}
+            )
+            await cog.config.guild_from_id(200).set_raw(
+                "joinwatch_pending_roles", value={"20": copy.deepcopy(entry)}
+            )
+            cog._init_imagescan_store = _async_noop
+            cog._run_detection_reconciliation = _async_noop
+            cog._restore_detection_case_views = _async_noop
+            await cog.cog_load()
+            try:
+                await cog._joinwatch_restore_task
+                # Guild 100 was already cut over to SQLite in schema 9, so residual Config
+                # must NOT resurrect its deleted incident; only Config is cleared.
+                self.assertTrue(cog._case_store.has_config_import(100))
+                self.assertIsNone(cog._case_store.get(100, 20, "pending_role"))
+                self.assertNotIn("joinwatch_pending_roles", cog.config._guilds[100])
+                # Guild 200 was still on Config in schema 9, so its live row IS imported.
+                self.assertTrue(cog._case_store.has_config_import(200))
+                self.assertEqual(cog._case_store.get(200, 20, "pending_role"), entry)
+                self.assertNotIn("joinwatch_pending_roles", cog.config._guilds[200])
             finally:
                 await cog.cog_unload()
 

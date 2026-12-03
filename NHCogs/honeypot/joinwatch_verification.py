@@ -191,6 +191,8 @@ class JoinwatchVerification:
         return dict(zip(names, values, strict=True))
 
     async def _entry(self, member) -> dict | None:
+        if not await joinwatch_state.ensure_guild_imported(self.cog, member.guild.id):
+            return None
         return await joinwatch_state.read_row(self.cog, member.guild, member.id, "pending_role")
 
     async def _save(self, member, entry: dict, *, expected: str | None = None) -> bool:
@@ -232,6 +234,8 @@ class JoinwatchVerification:
         return {member.id: await self._eligibility(member, settings) for member in members}
 
     async def _eligibility(self, member, settings) -> VerificationResult:  # noqa: PLR0911 - explicit enrollment refusal outcomes
+        if not await joinwatch_state.ensure_guild_imported(self.cog, member.guild.id):
+            return VerificationResult("unavailable")
         if member.bot or await self.cog._is_protected_member(member):
             return VerificationResult("protected")
         rows = await joinwatch_state.rows_for_member(self.cog, member.guild, member.id)
@@ -429,6 +433,8 @@ class JoinwatchVerification:
             return "skipped"
 
     async def enroll_test(self, member, *, moderator_id=None):
+        if not await joinwatch_state.ensure_guild_imported(self.cog, member.guild.id):
+            return VerificationResult("unavailable")
         existing = await self._entry(member)
         if existing and existing.get("test") and existing.get("failures", 0) >= MAX_ATTEMPTS:
             released = await self.release(

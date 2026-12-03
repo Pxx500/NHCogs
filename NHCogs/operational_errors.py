@@ -408,50 +408,52 @@ class OperationalErrorReporter:
             ).fetchone()
             if has_table is None:
                 return 0
-            rows = legacy.execute(
-                """SELECT * FROM operational_failures
-                   ORDER BY failure_id ASC"""
-            ).fetchall()
         self._initialize_sync()
         migrated_count = 0
-        with closing(self._connect()) as connection:
-            connection.isolation_level = None
-            connection.execute("BEGIN IMMEDIATE")
-            try:
-                already_migrated = connection.execute(
-                    """SELECT 1 FROM operational_failure_migrations
-                       WHERE source_path = ?""",
-                    (source_key,),
-                ).fetchone()
-                if already_migrated is None:
-                    for row in rows:
-                        self._import_legacy_row(connection, row)
-                    connection.execute(
-                        """INSERT INTO operational_failure_migrations
-                           (source_path, migrated_at) VALUES (?, ?)""",
-                        (source_key, _timestamp(datetime.now(timezone.utc))),
-                    )
-                    migrated_count = len(rows)
-                connection.execute("COMMIT")
-            except BaseException:
-                if connection.in_transaction:
-                    connection.execute("ROLLBACK")
-                raise
         with closing(self._connect_legacy(source)) as legacy:
             legacy.isolation_level = None
             legacy.execute("BEGIN IMMEDIATE")
             try:
+                has_table = legacy.execute(
+                    """SELECT 1 FROM sqlite_master
+                       WHERE type = 'table' AND name = 'operational_failures'"""
+                ).fetchone()
+                if has_table is None:
+                    legacy.execute("COMMIT")
+                    return 0
+                rows = legacy.execute(
+                    """SELECT * FROM operational_failures
+                       ORDER BY failure_id ASC"""
+                ).fetchall()
+                with closing(self._connect()) as connection:
+                    connection.isolation_level = None
+                    connection.execute("BEGIN IMMEDIATE")
+                    try:
+                        already_migrated = connection.execute(
+                            """SELECT 1 FROM operational_failure_migrations
+                               WHERE source_path = ?""",
+                            (source_key,),
+                        ).fetchone()
+                        if already_migrated is None:
+                            for row in rows:
+                                self._import_legacy_row(connection, row)
+                            connection.execute(
+                                """INSERT INTO operational_failure_migrations
+                                   (source_path, migrated_at) VALUES (?, ?)""",
+                                (source_key, _timestamp(datetime.now(timezone.utc))),
+                            )
+                            migrated_count = len(rows)
+                        connection.execute("COMMIT")
+                    except BaseException:
+                        if connection.in_transaction:
+                            connection.execute("ROLLBACK")
+                        raise
                 legacy.execute("DROP TABLE IF EXISTS operational_failures")
                 legacy.execute("COMMIT")
             except BaseException:
                 if legacy.in_transaction:
                     legacy.execute("ROLLBACK")
                 raise
-        with closing(self._connect()) as connection, connection:
-            connection.execute(
-                "DELETE FROM operational_failure_migrations WHERE source_path = ?",
-                (source_key,),
-            )
         return migrated_count
 
     @staticmethod
