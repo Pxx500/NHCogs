@@ -1,0 +1,359 @@
+import importlib
+import importlib.util
+import sqlite3
+import sys
+import tempfile
+import time
+import types
+import unittest
+from contextlib import closing
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+from tests.githubtickets_loader import isolated_githubtickets_modules
+from tests.harness import _isolated_honeypot_modules
+from tests.test_forum_autopin import FakeConfigRoot, FakeGuild, make_support
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load_settings_store_module():
+    pkg_name = "_settings_store_test_pkg"
+    if pkg_name not in sys.modules:
+        pkg = types.ModuleType(pkg_name)
+        pkg.__path__ = [str(_REPO_ROOT / "NHCogs")]
+        sys.modules[pkg_name] = pkg
+    for mod_name in ("storage", "settings_store"):
+        full_name = f"{pkg_name}.{mod_name}"
+        if full_name not in sys.modules:
+            spec = importlib.util.spec_from_file_location(
+                full_name, _REPO_ROOT / "NHCogs" / f"{mod_name}.py"
+            )
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[full_name] = module
+            spec.loader.exec_module(module)
+    return sys.modules[f"{pkg_name}.settings_store"]
+
+
+_SETTINGS_STORE_MOD = _load_settings_store_module()
+GallerySettings = _SETTINGS_STORE_MOD.GallerySettings
+SettingsStore = _SETTINGS_STORE_MOD.SettingsStore
+resolve_settings_store = _SETTINGS_STORE_MOD.resolve_settings_store
+
+
+class _FakeLegacyConfig:
+    def __init__(self, *, global_data=None, guilds=None) -> None:
+        self.global_data = dict(global_data or {})
+        self.guilds = {int(gid): dict(payload) for gid, payload in (guilds or {}).items()}
+        self.all_calls = 0
+        self.all_guilds_calls = 0
+
+    async def all(self):
+        self.all_calls += 1
+        return dict(self.global_data)
+
+    async def all_guilds(self):
+        self.all_guilds_calls += 1
+        return {gid: dict(payload) for gid, payload in self.guilds.items()}
+
+
+class SettingsStoreTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.path = Path(self.directory.name)
+
+    async def test_upgrades_schema_v1_gallery_database_without_losing_rows(self) -> None:
+        db_path = self.path / "settings.sqlite"
+        with closing(sqlite3.connect(db_path)) as conn:
+            conn.execute(
+                """CREATE TABLE gallery (
+                       guild_id INTEGER PRIMARY KEY,
+                       channels TEXT NOT NULL,
+                       role_id INTEGER,
+                       delay INTEGER NOT NULL CHECK (delay BETWEEN 0 AND 3600)
+                   )"""
+            )
+            conn.execute(
+                "INSERT INTO gallery (guild_id, channels, role_id, delay) VALUES (?, ?, ?, ?)",
+                (100, "[10, 20]", 55, 30),
+            )
+            conn.execute("PRAGMA user_version = 1")
+            conn.commit()
+
+        store = SettingsStore(self.path)
+        await store.initialize()
+
+        galleries = await store.load_galleries()
+        self.assertEqual(
+            galleries,
+            {100: GallerySettings(channels=frozenset({10, 20}), role_id=55, delay=30)},
+        )
+        with closing(sqlite3.connect(db_path)) as conn:
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+        self.assertEqual(version, 2)
+
+        ns = store.namespace("Demo", guild_defaults={"enabled": False})
+        await ns.guild_from_id(100).enabled.set(True)
+        self.assertTrue(await ns.guild_from_id(100).enabled())
+
+    async def test_crud_defaults_nested_keys_context_editing_and_persistence(self) -> None:
+        store = SettingsStore(self.path)
+        ns = store.namespace(
+            "Sample",
+            global_defaults={"until": 0.0},
+            guild_defaults={
+                "enabled": False,
+                "items": [],
+                "nested": {"a": 1, "b": 2},
+            },
+        )
+        guild = SimpleNamespace(id=42)
+
+        self.assertEqual(await ns.until(), 0.0)
+        self.assertEqual(await ns.guild(guild).enabled(), False)
+        self.assertEqual(await ns.all_guilds(), {})
+
+        await ns.until.set(123.5)
+        await ns.guild(guild).enabled.set(True)
+        await ns.guild(guild).set_raw("nested", "a", value=9)
+        self.assertEqual(await ns.guild(guild).nested(), {"a": 9, "b": 2})
+        self.assertEqual(await ns.guild(guild).get_raw("nested", "b"), 2)
+        self.assertEqual(await ns.guild(guild).get_raw("missing", default="fallback"), "fallback")
+
+        # Returned copies must not mutate the in-memory cache
+        snapshot = await ns.guild(guild).all()
+        snapshot["items"].append("leak")
+        snapshot["nested"]["a"] = 999
+        self.assertEqual(await ns.guild(guild).items(), [])
+        self.assertEqual(await ns.guild(guild).nested(), {"a": 9, "b": 2})
+
+        async with ns.guild(guild).items() as items:
+            items.append("alpha")
+        self.assertEqual(await ns.guild(guild).items(), ["alpha"])
+
+        with self.assertRaises(RuntimeError):
+            async with ns.guild(guild).items() as items:
+                items.append("rolled_back")
+                raise RuntimeError("boom")
+        self.assertEqual(await ns.guild(guild).items(), ["alpha"])
+
+        # Reopening from disk preserves everything
+        reopened = SettingsStore(self.path)
+        reopened_ns = reopened.namespace(
+            "Sample",
+            global_defaults={"until": 0.0},
+            guild_defaults={"enabled": False, "items": [], "nested": {"a": 1, "b": 2}},
+        )
+        self.assertEqual(await reopened_ns.until(), 123.5)
+        self.assertEqual(await reopened_ns.guild(guild).enabled(), True)
+        self.assertEqual(await reopened_ns.guild(guild).items(), ["alpha"])
+        self.assertEqual(await reopened_ns.guild(guild).nested(), {"a": 9, "b": 2})
+
+        await reopened_ns.guild(guild).clear_raw("nested", "a")
+        self.assertEqual(await reopened_ns.guild(guild).nested(), {"a": 1, "b": 2})
+
+        await reopened_ns.guild_from_id(43).enabled.set(True)
+        self.assertEqual(set((await reopened_ns.all_guilds()).keys()), {42, 43})
+        await reopened_ns.clear_all_guilds()
+        self.assertEqual(await reopened_ns.all_guilds(), {})
+        self.assertEqual(await reopened_ns.until(), 123.5)
+
+    async def test_migrate_from_red_config_is_lossless_idempotent_and_preserves_existing_rows(
+        self,
+    ) -> None:
+        store = SettingsStore(self.path)
+        ns = store.namespace(
+            "OperationalSupport",
+            global_defaults={"loop_lag_until": 0.0},
+            guild_defaults={"error_channel": None, "error_maintainer_id": None},
+        )
+        other_ns = store.namespace("Other", guild_defaults={"flag": False})
+        await other_ns.guild_from_id(10).flag.set(True)
+
+        # Pre-existing SQLite row for guild 10 must win over legacy snapshot
+        await ns.guild_from_id(10).error_channel.set(999)
+
+        legacy = _FakeLegacyConfig(
+            global_data={"loop_lag_until": 420.0},
+            guilds={
+                10: {"error_channel": 111, "error_maintainer_id": 222},
+                20: {"error_channel": 333, "error_maintainer_id": 444},
+            },
+        )
+        migrated = await ns.migrate_from_red_config(legacy)
+        self.assertTrue(migrated)
+        self.assertEqual(await ns.loop_lag_until(), 420.0)
+        self.assertEqual(await ns.guild_from_id(10).error_channel(), 999)
+        self.assertEqual(await ns.guild_from_id(20).error_channel(), 333)
+        self.assertEqual(await ns.guild_from_id(20).error_maintainer_id(), 444)
+        # Legacy config stays untouched as a rollback snapshot
+        self.assertEqual(legacy.guilds[20]["error_channel"], 333)
+        # Unrelated namespace untouched
+        self.assertTrue(await other_ns.guild_from_id(10).flag())
+
+        # Modify SQLite, then reload store and call migrate again: must NOT re-read or overwrite
+        await ns.guild_from_id(20).error_channel.set(555)
+        reopened = SettingsStore(self.path)
+        reopened_ns = reopened.namespace(
+            "OperationalSupport",
+            global_defaults={"loop_lag_until": 0.0},
+            guild_defaults={"error_channel": None, "error_maintainer_id": None},
+        )
+        legacy_after = _FakeLegacyConfig(
+            global_data={"loop_lag_until": 999.0},
+            guilds={20: {"error_channel": 333, "error_maintainer_id": 444}},
+        )
+        self.assertFalse(await reopened_ns.migrate_from_red_config(legacy_after))
+        self.assertEqual(legacy_after.all_calls, 0)
+        self.assertEqual(legacy_after.all_guilds_calls, 0)
+        self.assertEqual(await reopened_ns.guild_from_id(20).error_channel(), 555)
+        self.assertEqual(await reopened_ns.loop_lag_until(), 420.0)
+
+    def test_resolve_settings_store_ignores_non_store_mocks(self) -> None:
+        shared = SettingsStore(self.path)
+        self.assertIs(resolve_settings_store(SimpleNamespace(settings_store=shared), self.path), shared)
+        resolved = resolve_settings_store(mock.Mock(), self.path)
+        self.assertIsInstance(resolved, SettingsStore)
+        self.assertEqual(resolved.path, self.path / "settings.sqlite")
+
+
+class Stage3ACogMigrationTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.path = Path(self.directory.name)
+
+    async def test_operational_support_migrates_legacy_error_config_once_and_persists(self) -> None:
+        guild = FakeGuild()
+        bot = SimpleNamespace(
+            get_channel=guild.channels.get,
+            get_guild=lambda gid: guild if gid == guild.id else None,
+        )
+        future_until = time.time() + 3600.0
+        legacy_error = FakeConfigRoot()
+        legacy_error.store_for(guild).update(error_channel=500, error_maintainer_id=700)
+        legacy_error.register_global(loop_lag_until=future_until)
+
+        support = make_support(bot, FakeConfigRoot(), self.path, error_config=legacy_error)
+        await support.cog_load()
+        self.assertEqual(await support.config.guild(guild).error_channel(), 500)
+        self.assertEqual(await support.config.guild(guild).error_maintainer_id(), 700)
+        self.assertEqual(await support.config.loop_lag_until(), future_until)
+        await support.cog_unload()
+
+        # Reopen with an empty legacy config: settings survive from settings.sqlite
+        reopened = make_support(bot, FakeConfigRoot(), self.path, error_config=FakeConfigRoot())
+        await reopened.cog_load()
+        self.assertEqual(await reopened.config.guild(guild).error_channel(), 500)
+        self.assertEqual(await reopened.config.guild(guild).error_maintainer_id(), 700)
+        self.assertEqual(await reopened.config.loop_lag_until(), future_until)
+        await reopened.cog_unload()
+
+    async def test_nhmoderation_and_message_triggers_share_settings_store_and_migrate_from_red_config(
+        self,
+    ) -> None:
+        with _isolated_honeypot_modules(self.path):
+            discord_mod = sys.modules["discord"]
+            redbot_core = sys.modules["redbot.core"]
+            discord_mod.ui.select = lambda *args, **kwargs: (lambda fn: fn)
+            discord_mod.ui.ChannelSelect = object
+            discord_mod.ChannelType = SimpleNamespace(text="text", news="news")
+            redbot_core.commands.parameter = lambda **kwargs: kwargs.get("default")
+            redbot_core.commands.Range = type(
+                "Range", (), {"__class_getitem__": classmethod(lambda cls, item: int)}
+            )
+            NHModeration = importlib.import_module("NHCogs.nhmoderation.nhmoderation").NHModeration
+            IsolatedSettingsStore = importlib.import_module("NHCogs.settings_store").SettingsStore
+            MessageTriggers = importlib.import_module("NHCogs.trigger.cog").MessageTriggers
+            rules_mod = importlib.import_module("NHCogs.trigger.rules")
+            Catalog, Rule = rules_mod.Catalog, rules_mod.Rule
+
+            shared_store = IsolatedSettingsStore(self.path)
+            support = SimpleNamespace(
+                settings_store=shared_store,
+                operational_errors=SimpleNamespace(delete_guild=mock.AsyncMock()),
+                handle_command_error=mock.AsyncMock(),
+                schedule_error=mock.Mock(),
+            )
+            bot = SimpleNamespace(user=SimpleNamespace(id=1), guilds=[])
+
+            mod_legacy = FakeConfigRoot()
+            mod_legacy.store_for(SimpleNamespace(id=10))["message_filter_groups"] = {
+                "spam": {"phrases": ["badword"], "mode": "all", "channels": []}
+            }
+            seed_catalog = Catalog()
+            seed_catalog.save(Rule(name="hi", phrase="hello", response="hey"))
+            trig_legacy = FakeConfigRoot()
+            trig_legacy.store_for(SimpleNamespace(id=10))["catalog"] = seed_catalog.data()
+
+            with mock.patch.object(redbot_core.Config, "get_conf", return_value=mod_legacy):
+                nhmod = NHModeration(bot, support)
+            self.assertIs(nhmod._settings_store, shared_store)
+            await nhmod._settings_store.initialize()
+            await nhmod.config.migrate_from_red_config(nhmod._legacy_config)
+            self.assertEqual(
+                await nhmod.config.guild_from_id(10).message_filter_groups(),
+                {"spam": {"phrases": ["badword"], "mode": "all", "channels": []}},
+            )
+
+            with mock.patch.object(redbot_core.Config, "get_conf", return_value=trig_legacy):
+                triggers = MessageTriggers(bot, support)
+            self.assertIs(triggers._settings_store, shared_store)
+            await triggers.cog_load()
+            self.assertEqual(triggers.catalogs[10].resolve("hi").response, "hey")
+            await triggers.cog_unload()
+
+            # Reload fresh store with empty legacy configs: both namespaces persist
+            reopened_support = SimpleNamespace(
+                settings_store=IsolatedSettingsStore(self.path),
+                operational_errors=SimpleNamespace(delete_guild=mock.AsyncMock()),
+                handle_command_error=mock.AsyncMock(),
+                schedule_error=mock.Mock(),
+            )
+            with mock.patch.object(
+                redbot_core.Config, "get_conf", return_value=FakeConfigRoot()
+            ):
+                nhmod_reopened = NHModeration(bot, reopened_support)
+                triggers_reopened = MessageTriggers(bot, reopened_support)
+            await triggers_reopened.cog_load()
+            self.assertEqual(triggers_reopened.catalogs[10].resolve("hi").response, "hey")
+            self.assertEqual(
+                await nhmod_reopened.config.guild_from_id(10).message_filter_groups(),
+                {"spam": {"phrases": ["badword"], "mode": "all", "channels": []}},
+            )
+            await triggers_reopened.cog_unload()
+
+    async def test_githubtickets_migrates_legacy_settings_once_and_persists(self) -> None:
+        with isolated_githubtickets_modules(self.path) as modules:
+            IsolatedSettingsStore = importlib.import_module("NHCogs.settings_store").SettingsStore
+
+            shared_store = IsolatedSettingsStore(self.path)
+            support = SimpleNamespace(
+                settings_store=shared_store,
+                report_operational_error=mock.AsyncMock(),
+                report_global_error=mock.AsyncMock(),
+                handle_command_error=mock.AsyncMock(),
+            )
+            cog = modules.githubtickets.GitHubTickets(SimpleNamespace(), support)
+            self.assertIs(cog._settings_store, shared_store)
+            await cog._legacy_config.guild_from_id(42).set_raw("ticket_channel_id", value=100)
+            await cog._legacy_config.guild_from_id(42).set_raw("participant_role_ids", value=[200])
+
+            await cog._settings_store.initialize()
+            await cog.config.migrate_from_red_config(cog._legacy_config)
+            self.assertEqual(await cog.config.guild_from_id(42).ticket_channel_id(), 100)
+            self.assertEqual(await cog.config.guild_from_id(42).participant_role_ids(), [200])
+
+            reopened_support = SimpleNamespace(
+                settings_store=IsolatedSettingsStore(self.path),
+                report_operational_error=mock.AsyncMock(),
+                report_global_error=mock.AsyncMock(),
+                handle_command_error=mock.AsyncMock(),
+            )
+            reopened_cog = modules.githubtickets.GitHubTickets(SimpleNamespace(), reopened_support)
+            await reopened_cog._settings_store.initialize()
+            await reopened_cog.config.migrate_from_red_config(reopened_cog._legacy_config)
+            self.assertEqual(await reopened_cog.config.guild_from_id(42).ticket_channel_id(), 100)
+            self.assertEqual(await reopened_cog.config.guild_from_id(42).participant_role_ids(), [200])

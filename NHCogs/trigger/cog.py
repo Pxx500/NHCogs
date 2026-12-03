@@ -7,10 +7,12 @@ from time import monotonic
 
 import discord
 from redbot.core import Config, commands
+from redbot.core.data_manager import cog_data_path
 
 from ..command_feedback import respond_to_command_error
 from ..command_overview import send_group_overview
 from ..gateway_capabilities import available
+from ..settings_store import resolve_settings_store
 from .editor import QUIET, Editor, channel_list, notice, rule_embed
 from .rules import COOLDOWN_ERROR, MAX_SECONDS, Catalog, Rule
 
@@ -99,8 +101,13 @@ class MessageTriggers(commands.Cog):
     def __init__(self, bot, support):
         self.bot = bot
         self.support = support
-        self.config = Config.get_conf(self, identifier=872451390726111, force_registration=True)
-        self.config.register_guild(catalog={})
+        self._settings_store = resolve_settings_store(support, cog_data_path(raw_name="NHCogs"))
+        self._legacy_config = Config.get_conf(self, identifier=872451390726111, force_registration=True)
+        self._legacy_config.register_guild(catalog={})
+        self.config = self._settings_store.namespace(
+            "MessageTriggers",
+            guild_defaults={"catalog": {}},
+        )
         self.catalogs = {}
         self.write_locks = defaultdict(asyncio.Lock)
         self.send_locks = defaultdict(asyncio.Lock)
@@ -108,6 +115,8 @@ class MessageTriggers(commands.Cog):
         self.editors = set()
 
     async def cog_load(self):
+        await self._settings_store.initialize()
+        await self.config.migrate_from_red_config(self._legacy_config)
         for guild_id, data in (await self.config.all_guilds()).items():
             self.catalogs[guild_id] = Catalog.from_data(data["catalog"])
 

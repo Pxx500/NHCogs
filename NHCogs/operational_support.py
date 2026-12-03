@@ -18,6 +18,7 @@ from .gateway_capabilities import (
     update_grants,
 )
 from .operational_errors import OperationalErrorReporter, OperationalFailure
+from .settings_store import SettingsStore
 
 log = logging.getLogger("red.NHCogs.NHMisc")
 NHMISC_CONFIG_IDENTIFIER = 8597423150612235807
@@ -55,14 +56,20 @@ class OperationalSupport(commands.Cog):
             alert_channel=None,
             moderation_log_channel=None,
         )
-        self.config = Config.get_conf(
+        self.settings_store = SettingsStore(cog_data_path(raw_name="NHCogs"))
+        self._legacy_error_config = Config.get_conf(
             None,
             identifier=ERROR_CONFIG_IDENTIFIER,
             cog_name="OperationalSupport",
             force_registration=True,
         )
-        self.config.register_guild(error_channel=None, error_maintainer_id=None)
-        self.config.register_global(loop_lag_until=None)
+        self._legacy_error_config.register_guild(error_channel=None, error_maintainer_id=None)
+        self._legacy_error_config.register_global(loop_lag_until=None)
+        self.config = self.settings_store.namespace(
+            "OperationalSupport",
+            global_defaults={"loop_lag_until": None},
+            guild_defaults={"error_channel": None, "error_maintainer_id": None},
+        )
         self._report_tasks: set[asyncio.Task] = set()
         self._gateway_task: asyncio.Task | None = None
         self._gateway_states: dict[str, bool] = {}
@@ -74,6 +81,8 @@ class OperationalSupport(commands.Cog):
         )
 
     async def cog_load(self) -> None:
+        await self.settings_store.initialize()
+        await self.config.migrate_from_red_config(self._legacy_error_config)
         await self.operational_errors.initialize()
         await loop_lag.resume(self.bot, self.config)
         if callable(getattr(self.bot, "application_info", None)):

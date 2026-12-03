@@ -28,7 +28,7 @@ from ..command_overview import (
 from ..gateway_capabilities import available
 from ..operational_errors import OperationalFailure
 from ..ranked_donut_chart import render_ranked_donut_chart
-from ..settings_store import GallerySettings, SettingsStore
+from ..settings_store import GallerySettings, resolve_settings_store
 from .command_inputs import parse_banchart_arguments
 from .history import NHModerationHistory
 from .history_export import write_archive
@@ -86,14 +86,22 @@ class NHModeration(commands.Cog):
     def __init__(self, bot: Red, support) -> None:
         self.bot = bot
         self._support = support
-        self.config = Config.get_conf(
+        self._settings_store = resolve_settings_store(support, cog_data_path(raw_name="NHCogs"))
+        self._legacy_config = Config.get_conf(
             self,
             identifier=self.CONFIG_IDENTIFIER,
             force_registration=True,
         )
-        self.config.register_guild(
+        self._legacy_config.register_guild(
             message_filter_phrases=[],
             message_filter_groups=None,
+        )
+        self.config = self._settings_store.namespace(
+            "NHModeration",
+            guild_defaults={
+                "message_filter_phrases": [],
+                "message_filter_groups": None,
+            },
         )
         database_path = cog_data_path(self) / "moderation.sqlite"
         self.history = NHModerationHistory(database_path)
@@ -103,7 +111,6 @@ class NHModeration(commands.Cog):
         self._startup_task: asyncio.Task[None] | None = None
         self._gateway_catchup_task: asyncio.Task[None] | None = None
         self._sync_tasks: dict[int, asyncio.Task[Any]] = {}
-        self._settings_store = SettingsStore(cog_data_path(raw_name="NHCogs"))
         self._galleries: dict[int, GallerySettings] = {}
         self._gallery_lock = asyncio.Lock()
         self._gallery_waiters: set[asyncio.Task] = set()
@@ -114,6 +121,7 @@ class NHModeration(commands.Cog):
     async def cog_load(self) -> None:
         await self.history.initialize()
         await self._settings_store.initialize()
+        await self.config.migrate_from_red_config(self._legacy_config)
         self._galleries = await self._settings_store.load_galleries()
         guild_configs = await self.config.all_guilds()
         self._message_filter_groups = {}
