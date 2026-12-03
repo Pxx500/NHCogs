@@ -409,11 +409,11 @@ class OperationalErrorReporter:
                     for row in rows:
                         self._import_legacy_row(connection, row)
                     connection.execute("DROP TABLE legacy.operational_failures")
+                    connection.execute("COMMIT")
                 except BaseException:
                     if connection.in_transaction:
                         connection.execute("ROLLBACK")
                     raise
-                connection.execute("COMMIT")
             finally:
                 connection.execute("DETACH DATABASE legacy")
         return len(rows)

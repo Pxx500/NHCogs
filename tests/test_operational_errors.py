@@ -538,6 +538,54 @@ class OperationalErrorReporterTests(unittest.IsolatedAsyncioTestCase):
             await reporter.delete_guild(guild_id)
             self.assertEqual(await reporter.active_count(guild_id), 0)
 
+    async def test_migrate_from_rolls_back_and_preserves_original_error_when_commit_fails(self):
+        guild_id = 100
+        with TemporaryDirectory() as directory:
+            legacy_path = Path(directory) / "moderation.sqlite"
+            shared_path = Path(directory) / "operational_errors.sqlite"
+            bot = _Bot(guild_id, _Guild(_Channel(200), None))
+            config = _Config(channel_id=None, maintainer_id=None)
+            logger = logging.getLogger("test.operational-errors")
+
+            legacy = operational_errors.OperationalErrorReporter(
+                bot, config, legacy_path, logger=logger
+            )
+            shared = operational_errors.OperationalErrorReporter(
+                bot, config, shared_path, logger=logger
+            )
+            await legacy.initialize()
+            await shared.initialize()
+            await legacy.report(
+                guild_id=guild_id,
+                source="NHModeration",
+                action="startup sync",
+                error=RuntimeError("timeout"),
+            )
+
+            with closing(sqlite3.connect(legacy_path)) as reader:
+                reader.isolation_level = None
+                reader.execute("BEGIN")
+                reader.execute("SELECT COUNT(*) FROM operational_failures").fetchone()
+                try:
+                    original_connect = shared._connect
+
+                    def fast_timeout_connect():
+                        connection = original_connect()
+                        connection.execute("PRAGMA busy_timeout = 0")
+                        return connection
+
+                    with mock.patch.object(shared, "_connect", side_effect=fast_timeout_connect):
+                        with self.assertRaises(sqlite3.OperationalError) as captured:
+                            await shared.migrate_from(legacy_path)
+                    self.assertNotIn("database legacy is locked", str(captured.exception))
+                finally:
+                    reader.execute("ROLLBACK")
+
+            self.assertEqual(await shared.active_count(guild_id), 0)
+            self.assertEqual(await legacy.active_count(guild_id), 1)
+            self.assertEqual(await shared.migrate_from(legacy_path), 1)
+            self.assertEqual(await shared.active_count(guild_id), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

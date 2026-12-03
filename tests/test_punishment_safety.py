@@ -698,29 +698,21 @@ class JoinwatchDryRunTests(unittest.IsolatedAsyncioTestCase):
                     member if member_id == member.id else None
                 )
                 guild.fetch_member = mock.AsyncMock(return_value=member)
-                member_key = str(member.id)
-                assignments = {
-                    member_key: {
-                        "role_id": role.id,
-                        "apply_at": (
-                            datetime.now(timezone.utc) - timedelta(minutes=1)
-                        ).isoformat(),
-                    }
+                assignment = {
+                    "role_id": role.id,
+                    "apply_at": (
+                        datetime.now(timezone.utc) - timedelta(minutes=1)
+                    ).isoformat(),
                 }
-                pending_roles = {}
                 stats = {}
                 raw_config = {
                     "dry_run": True,
                     "joinwatch_auto_role_enabled": True,
                     "joinwatch_auto_role_id": role.id,
                     "joinwatch_auto_role_timer_minutes": 30,
-                    "joinwatch_pending_role_assignments": assignments,
-                    "joinwatch_pending_roles": pending_roles,
                 }
                 guild_config = _RawGuildConfig(
                     all=mock.AsyncMock(side_effect=lambda: raw_config),
-                    joinwatch_pending_role_assignments=lambda: _Store(assignments),
-                    joinwatch_pending_roles=lambda: _Store(pending_roles),
                     stats=lambda: _Store(stats),
                 )
                 bot = _Bot()
@@ -732,7 +724,7 @@ class JoinwatchDryRunTests(unittest.IsolatedAsyncioTestCase):
                 cog.config = SimpleNamespace(guild=lambda _guild: guild_config)
                 cog._case_store.initialize()
                 cog._case_store.upsert(
-                    guild.id, member.id, "pending_assignment", assignments[member_key]
+                    guild.id, member.id, "pending_assignment", assignment
                 )
 
                 with mock.patch.object(
@@ -757,7 +749,9 @@ class JoinwatchDryRunTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(
                     cog._case_store.get(guild.id, member.id, "pending_assignment")
                 )
-                self.assertNotIn(member_key, pending_roles)
+                self.assertIsNone(
+                    cog._case_store.get(guild.id, member.id, "pending_role")
+                )
 
 
 class BaitRoleSafetyTests(unittest.IsolatedAsyncioTestCase):

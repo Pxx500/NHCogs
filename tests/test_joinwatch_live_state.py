@@ -303,6 +303,39 @@ class JoinWatchLiveStateTests(unittest.IsolatedAsyncioTestCase):
                 for target in loaded:
                     await target.cog_unload()
 
+    async def test_cog_load_preserves_legacy_joinwatch_keys_when_import_fails_while_pruning_other_unknowns(
+        self,
+    ):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
+            bot = _Bot()
+            cog = honeypot.Honeypot(bot, _operational_support())
+            entry = _entry()
+            await cog.config.guild_from_id(100).set_raw(
+                "joinwatch_pending_roles", value={"20": copy.deepcopy(entry)}
+            )
+            await cog.config.guild_from_id(100).set_raw(
+                "obsolete_setting", value="drop-me"
+            )
+            cog._init_imagescan_store = _async_noop
+            cog._run_detection_reconciliation = _async_noop
+            cog._restore_detection_case_views = _async_noop
+            with mock.patch.object(
+                cog._case_store,
+                "import_from_config",
+                side_effect=RuntimeError("sqlite write failed"),
+            ):
+                await cog.cog_load()
+                try:
+                    await cog._joinwatch_restore_task
+                    self.assertIn("joinwatch_pending_roles", cog.config._guilds[100])
+                    self.assertEqual(
+                        cog.config._guilds[100]["joinwatch_pending_roles"],
+                        {"20": entry},
+                    )
+                    self.assertNotIn("obsolete_setting", cog.config._guilds[100])
+                finally:
+                    await cog.cog_unload()
+
     async def test_test_pass_is_not_stored_as_verified(self):
         with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
             runtime = _runtime(honeypot)
