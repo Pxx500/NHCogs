@@ -41,8 +41,8 @@ moderator runs it in a private channel. `on` measures for 48 hours and then stop
 The check times each event-loop callback and task step. It does not enable asyncio
 debug mode, which would capture a stack on every scheduled call. A callback longer
 than 100 ms is written to the process log under `red.NHCogs.loop_lag`. Joinwatch
-sizes are logged once when the window starts. After cutover those counts are the
-SQLite rows. Nothing is posted to the error channel.
+sizes are logged once from SQLite when the window starts. Nothing is posted to the
+error channel.
 
 `[p]nhcogs lag` with no argument replies with the slowest callbacks seen in this
 process. Turning the measurement off also returns its summary.

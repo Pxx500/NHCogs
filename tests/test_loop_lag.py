@@ -143,9 +143,6 @@ class History:
             return 4
         return 0
 
-    def cutover_source(self, guild_id):
-        return "sqlite"
-
     def counts(self, guild_id):
         if guild_id == 10:
             return {"verified": 2, "pending_role": 1, "pending_assignment": 0}

@@ -317,7 +317,6 @@ class HotConfigReadTests(DetectionPipelineTestCase):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
                 values = _filled_maps()
-                values["joinwatch_pending_roles"] = {"200": {"role_id": 77}}
                 values["baitrole_enabled"] = False
                 cog, group, before, after = self._member_update(
                     honeypot,
@@ -326,10 +325,21 @@ class HotConfigReadTests(DetectionPipelineTestCase):
                     after_roles=[],
                 )
                 await asyncio.to_thread(cog._case_store.initialize)
+                await asyncio.to_thread(
+                    cog._case_store.upsert,
+                    after.guild.id,
+                    after.id,
+                    "pending_role",
+                    {"role_id": 77},
+                )
 
                 await cog.on_member_update(before, after)
 
-                self.assertNotIn("200", group.values["joinwatch_pending_roles"])
+                self.assertIsNone(
+                    await asyncio.to_thread(
+                        cog._case_store.get, after.guild.id, after.id, "pending_role"
+                    )
+                )
                 self.assertEqual(group.values["stats"]["joinwatch_auto_roles_cleared"], 1)
                 self.assertNotIn(("joinwatch_pending_roles", "200"), group.reads)
                 self.assertEqual(group.full_map_reads(), [])
@@ -344,7 +354,6 @@ class HotConfigReadTests(DetectionPipelineTestCase):
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
                 bait = SimpleNamespace(id=88)
                 values = _filled_maps()
-                values["joinwatch_pending_roles"] = {"200": {"role_id": 77}}
                 values.update(
                     baitrole_enabled=True,
                     baitrole_id=bait.id,
@@ -367,10 +376,21 @@ class HotConfigReadTests(DetectionPipelineTestCase):
                 cog._execute_action = mock.AsyncMock(return_value=effect)
                 cog._is_protected_member = mock.AsyncMock(return_value=False)
                 await asyncio.to_thread(cog._case_store.initialize)
+                await asyncio.to_thread(
+                    cog._case_store.upsert,
+                    after.guild.id,
+                    after.id,
+                    "pending_role",
+                    {"role_id": 77},
+                )
 
                 await cog.on_member_update(before, after)
 
-                self.assertNotIn("200", group.values["joinwatch_pending_roles"])
+                self.assertIsNone(
+                    await asyncio.to_thread(
+                        cog._case_store.get, after.guild.id, after.id, "pending_role"
+                    )
+                )
                 cog._execute_action.assert_awaited_once()
                 self.assertEqual(cog._execute_action.await_args.kwargs["action"], "ban")
                 self.assertEqual(group.full_map_reads(), [])

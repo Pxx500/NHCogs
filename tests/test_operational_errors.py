@@ -372,6 +372,36 @@ class OperationalErrorReporterTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(await reopened.operational_errors.active_count(guild.id), 0)
 
+    async def test_delete_guild_respects_optional_source_filter(self):
+        guild_id = 100
+        with TemporaryDirectory() as directory:
+            reporter = operational_errors.OperationalErrorReporter(
+                _Bot(guild_id, _Guild(_Channel(200), None)),
+                _Config(channel_id=None, maintainer_id=None),
+                Path(directory) / "operational_errors.sqlite",
+                logger=logging.getLogger("test.operational-errors"),
+            )
+            await reporter.initialize()
+            await reporter.report(
+                guild_id=guild_id,
+                source="NHModeration",
+                action="startup sync",
+                error=RuntimeError("mod fail"),
+            )
+            await reporter.report(
+                guild_id=guild_id,
+                source="NHMisc",
+                action="voice log",
+                error=RuntimeError("misc fail"),
+            )
+            self.assertEqual(await reporter.active_count(guild_id), 2)
+
+            await reporter.delete_guild(guild_id, source="NHModeration")
+            self.assertEqual(await reporter.active_count(guild_id), 1)
+
+            await reporter.delete_guild(guild_id)
+            self.assertEqual(await reporter.active_count(guild_id), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

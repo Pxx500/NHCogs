@@ -10,7 +10,6 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import discord
-from AAA3A_utils import Cog
 from discord.ext import tasks
 from redbot.core import Config, commands, modlog
 from redbot.core.bot import Red
@@ -327,9 +326,10 @@ class _InvalidatingConfigProxy:
 
 
 @cog_i18n(_)
-class Honeypot(Cog):
+class Honeypot(commands.Cog):
     """Detect and review suspicious activity with honeypot channels, image scanning, and join monitoring."""
 
+    __version__ = "1.0.0"
     CONFIG_IDENTIFIER = 205192943327321000143939875896557571750
     QUIESCENT_UNLOAD_VERSION = 1
     RUNTIME_HEALTH_VERSION = 1
@@ -345,7 +345,8 @@ class Honeypot(Cog):
         )
 
     def __init__(self, bot: Red, support) -> None:
-        super().__init__(bot=bot)
+        super().__init__()
+        self.bot = bot
         self._support = support
         self._init_settings_cache()
 
@@ -615,27 +616,12 @@ class Honeypot(Cog):
         self.invalidate_settings_cache(role.guild.id)
 
     async def cog_before_invoke(self, ctx: commands.Context) -> None:
-        before = getattr(super(), "cog_before_invoke", None)
-        if callable(before):
-            await before(ctx)
         if getattr(ctx, "guild", None) is not None:
             self.invalidate_settings_cache(ctx.guild.id)
 
-    async def cog_after_invoke(self, ctx: commands.Context) -> commands.Context | None:
-        """Finish command cleanup without AAA3A_utils' redundant success reaction."""
+    async def cog_after_invoke(self, ctx: commands.Context) -> None:
         if getattr(ctx, "guild", None) is not None:
             self.invalidate_settings_cache(ctx.guild.id)
-        if isinstance(ctx.command, commands.Group) and (
-            ctx.invoked_subcommand is not None or not ctx.command.invoke_without_command
-        ):
-            return None
-        if ctx.command_failed:
-            return await super().cog_after_invoke(ctx)
-        typing = getattr(ctx, "_typing", None)
-        task = getattr(typing, "task", None)
-        if callable(getattr(task, "cancel", None)):
-            task.cancel()
-        return ctx
 
     async def cleanup_channel(
         self, ctx: commands.Context, count: int
@@ -1286,7 +1272,6 @@ class Honeypot(Cog):
         self.invalidate_settings_cache()
         self._settings_cache_enabled = True
         try:
-            await self._prune_unknown_guild_config()
             await self._init_imagescan_store()
             self._message_registry.open(flush_interval=1.0)
             await self._message_registry.initialize()
@@ -1297,6 +1282,7 @@ class Honeypot(Cog):
             if callable(open_case_store):
                 open_case_store()
             await asyncio.to_thread(self._case_store.initialize)
+            await self._prune_unknown_guild_config()
         except BaseException:
             self._settings_cache_enabled = False
             self.invalidate_settings_cache()
@@ -1306,7 +1292,6 @@ class Honeypot(Cog):
                 if not isinstance(close_error, asyncio.CancelledError):
                     log.exception("Failed to close Honeypot stores after startup error")
             raise
-        await joinwatch_state.cutover_live_state(self)
         await self._run_detection_reconciliation()
         await captcha_commands.restore_panels(self)
         self._joinwatch_restore_task = asyncio.create_task(self._restore_joinwatch())
@@ -2188,21 +2173,6 @@ class Honeypot(Cog):
     async def debug(self, ctx: commands.Context) -> None:
         """Maintenance, debug, and export tools"""
         return await self._send_group_overview(ctx)
-
-    @debug.command(name="exportjoinwatch")
-    async def debug_export_joinwatch(self, ctx: commands.Context) -> None:
-        """Copy JoinWatch live rows back into Config. See Honeypot stored data."""
-        # TODO(cleanup PR #148): remove with Config rollback and the matching
-        # export/restore helpers, command documentation, and rollback tests.
-        is_owner = getattr(self.bot, "is_owner", None)
-        if is_owner is None or not await is_owner(ctx.author):
-            await ctx.send("Only a bot owner can export JoinWatch live state")
-            return
-        copied = await joinwatch_state.export_live_state(self, ctx.guild)
-        if not copied:
-            await ctx.send("JoinWatch live state is already in Config")
-            return
-        await ctx.send("JoinWatch live state is in Config again")
 
     @debug.group(name="imagescan", invoke_without_command=True)
     async def debug_imagescan(self, ctx: commands.Context) -> None:

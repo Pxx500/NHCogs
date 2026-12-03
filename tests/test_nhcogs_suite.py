@@ -99,18 +99,14 @@ class StubMessageTriggers(StubNHModeration):
     qualified_name = "MessageTriggers"
 
 
-class StubCustomCommandsMigration(StubLifecycle):
-    qualified_name = "CustomCommandsMigration"
+class StubCustomCommands(StubLifecycle):
+    qualified_name = "CustomCommands"
 
     def __init__(self, bot):
         self.bot = bot
 
 
-StubCustomCommandsMigration.__module__ = "NHCogs.custom_commands.migration_controller"
-
-
-class StubCustomCommands(StubCustomCommandsMigration):
-    qualified_name = "CustomCommands"
+StubCustomCommands.__module__ = "NHCogs.custom_commands.cog"
 
 
 def _stub_module(name, **attributes):
@@ -167,8 +163,7 @@ def load_suite_module():
     custom_commands = types.ModuleType("NHCogs.custom_commands")
 
     async def build_custom_commands_component(bot, support):
-        cog_type = StubCustomCommands if bot.migrated else StubCustomCommandsMigration
-        cog = cog_type(bot)
+        cog = StubCustomCommands(bot)
         cog.support = support
         return cog
 
@@ -179,7 +174,7 @@ def load_suite_module():
 
     custom_commands.build_custom_commands_component = build_custom_commands_component
     custom_commands.assert_safe_to_replace = assert_safe_to_replace
-    custom_commands.CustomCommands = StubCustomCommandsMigration
+    custom_commands.CustomCommands = StubCustomCommands
     spec = importlib.util.spec_from_file_location(
         "NHCogs",
         PACKAGE_PATH / "__init__.py",
@@ -261,16 +256,13 @@ class FakeBot:
 class NHCogsSuiteTests(unittest.IsolatedAsyncioTestCase):
     async def test_nhmisc_startup_failure_does_not_disable_custom_commands(self):
         for phase in ("construct", "cog_load", "before", "after"):
-            for migrated in (False, True):
-                with self.subTest(phase=phase, migrated=migrated), load_suite_module() as suite:
-                    bot = FakeBot(("NHMisc", phase))
-                    bot.migrated = migrated
-                    with self.assertLogs("red.NHCogs", level="ERROR"):
-                        await suite.setup(bot)
+            with self.subTest(phase=phase), load_suite_module() as suite:
+                bot = FakeBot(("NHMisc", phase))
+                with self.assertLogs("red.NHCogs", level="ERROR"):
+                    await suite.setup(bot)
 
-                    self.assertNotIn("NHMisc", bot.cogs)
-                    name = "CustomCommands" if migrated else "CustomCommandsMigration"
-                    self.assertIs(bot.cogs[name].support, bot.cogs["OperationalSupport"])
+                self.assertNotIn("NHMisc", bot.cogs)
+                self.assertIs(bot.cogs["CustomCommands"].support, bot.cogs["OperationalSupport"])
 
     async def test_support_failure_skips_consumers_but_keeps_unrelated_cogs(self):
         with load_suite_module() as suite:
@@ -298,7 +290,7 @@ class NHCogsSuiteTests(unittest.IsolatedAsyncioTestCase):
                 "GitHubTickets",
                 "NHModeration",
                 "MessageTriggers",
-                "CustomCommandsMigration",
+                "CustomCommands",
             ],
         )
         self.assertEqual(
@@ -312,13 +304,13 @@ class NHCogsSuiteTests(unittest.IsolatedAsyncioTestCase):
                 "GitHubTickets",
                 "NHModeration",
                 "MessageTriggers",
-                "CustomCommandsMigration",
+                "CustomCommands",
             },
         )
         self.assertEqual(bot.removed, [])
         self.assertEqual(bot.preflight_calls, 1)
         self.assertEqual(bot.cleanup_preflight_calls, 1)
-        self.assertIs(bot.cogs["NHMisc"].support, bot.cogs["CustomCommandsMigration"].support)
+        self.assertIs(bot.cogs["NHMisc"].support, bot.cogs["CustomCommands"].support)
 
     async def test_custom_commands_conflict_does_not_block_other_subcogs(self):
         with load_suite_module() as suite:
@@ -363,7 +355,7 @@ class NHCogsSuiteTests(unittest.IsolatedAsyncioTestCase):
                 "GitHubTickets",
                 "NHModeration",
                 "MessageTriggers",
-                "CustomCommandsMigration",
+                "CustomCommands",
             },
         )
         self.assertIn("cleanup ownership conflict", "\n".join(captured.output))
@@ -385,8 +377,8 @@ class NHCogsSuiteTests(unittest.IsolatedAsyncioTestCase):
             ("NHModeration", "after"),
             ("MessageTriggers", "before"),
             ("MessageTriggers", "after"),
-            ("CustomCommandsMigration", "before"),
-            ("CustomCommandsMigration", "after"),
+            ("CustomCommands", "before"),
+            ("CustomCommands", "after"),
         )
         for failure in failures:
             with self.subTest(failure=failure):
@@ -398,7 +390,7 @@ class NHCogsSuiteTests(unittest.IsolatedAsyncioTestCase):
                         await suite.setup(bot)
 
                 self.assertNotIn(failure[0], bot.cogs)
-                if failure[0] != "CustomCommandsMigration":
+                if failure[0] != "CustomCommands":
                     for name in (
                         "OperationalSupport",
                         "ConsoleDump",
@@ -545,7 +537,7 @@ class NHCogsSuiteTests(unittest.IsolatedAsyncioTestCase):
                 "Cleanup",
                 "NHModeration",
                 "MessageTriggers",
-                "CustomCommandsMigration",
+                "CustomCommands",
             },
         )
         log_output = "\n".join(captured.output)
@@ -573,7 +565,7 @@ class NHCogsSuiteTests(unittest.IsolatedAsyncioTestCase):
                 "GitHubTickets",
                 "NHModeration",
                 "MessageTriggers",
-                "CustomCommandsMigration",
+                "CustomCommands",
             },
         )
         self.assertIn("cog already loaded", "\n".join(captured.output))
@@ -587,7 +579,7 @@ class NHCogsSuiteTests(unittest.IsolatedAsyncioTestCase):
 
             await suite.teardown(bot)
 
-        self.assertIn("CustomCommandsMigration", bot.removed)
-        self.assertNotIn("CustomCommandsMigration", bot.cogs)
+        self.assertIn("CustomCommands", bot.removed)
+        self.assertNotIn("CustomCommands", bot.cogs)
         self.assertIn("Cleanup", bot.removed)
         self.assertNotIn("Cleanup", bot.cogs)

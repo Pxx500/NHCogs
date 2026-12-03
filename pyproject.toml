@@ -21,9 +21,8 @@ ignore = [
     "TRY003",
     # SIM105: `try: ... except X: pass` is kept literal. Every site guards
     # exactly one best-effort call, and `contextlib.suppress` hides which
-    # statement that is. Most are cleanup or teardown; two are not - the
-    # AAA3A_utils reload loop at cog load and a progress-message edit inside the
-    # imagescan import loop - and they are covered by the same argument.
+    # statement that is. Most are cleanup or teardown; the progress-message edit
+    # inside the imagescan import loop is covered by the same argument.
     "SIM105",
     # TRY300: a stance on the rule, not a property of the sites. Seven of the
     # nine return a literal (`return True`, or a bare `return`) rather than a
@@ -42,10 +41,6 @@ ignore = [
 # with a reason recorded in local-data/Honeypot/docs/phase6-plan.md, round D.
 [tool.ruff.lint.per-file-ignores]
 "tests/*.py" = ["PLR2004", "SIM117"]
-
-# E402: the redbot/Red imports must run after the AAA3A_utils availability
-# check and reload loop above them; hoisting them breaks cog loading.
-"NHCogs/honeypot/__init__.py" = ["E402"]
 
 # PLR2004: Discord's select-menu option limit and the summary message preview
 # count. Naming the menu limit needs a home shared with review_publication.py.

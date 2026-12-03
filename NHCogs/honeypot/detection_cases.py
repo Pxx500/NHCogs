@@ -26,7 +26,6 @@ DAILY_STATS_METRICS = frozenset(
 )
 JOINWATCH_HISTORY_ACCOUNT_LIMIT = 200_000
 JOINWATCH_HISTORY_SOURCE_LIMIT = 100
-JOINWATCH_LIVE_BACKUP_RETENTION_DAYS = 7
 _LIVE_KINDS = ("verified", "pending_role", "pending_assignment")
 _OPEN_KINDS = ("pending_role", "pending_assignment")
 _HISTORY_SOURCE_FIELDS = ("source", "generated_at", "range_start", "range_end", "complete")
@@ -515,18 +514,6 @@ def _require_live_kind(kind: str) -> None:
         raise ValueError(f"unknown joinwatch live kind: {kind}")
 
 
-def _live_user_id(key: object) -> int | None:
-    if isinstance(key, bool) or not isinstance(key, (int, str)):
-        return None
-    try:
-        user_id = int(key)
-    except ValueError:
-        return None
-    if str(user_id) != (key if isinstance(key, str) else str(key)):
-        return None
-    return user_id
-
-
 def _live_columns(kind: str, payload: Mapping) -> tuple[str | None, int | None, str | None, str]:
     incident = payload.get("incident_id")
     incident_id = incident if isinstance(incident, str) else None
@@ -541,53 +528,6 @@ def _live_columns(kind: str, payload: Mapping) -> tuple[str | None, int | None, 
     due_at = due if isinstance(due, str) else None
     encoded = json.dumps(payload, separators=(",", ":"), sort_keys=True)
     return incident_id, role_id, due_at, encoded
-
-
-def _prepare_live_maps(maps: Mapping) -> dict[str, list[tuple[int, dict]]] | None:
-    """Return rows to copy, or None when Config cannot be stored unchanged."""
-    prepared: dict[str, list[tuple[int, dict]]] = {}
-    for kind in _LIVE_KINDS:
-        raw = maps.get(kind, {})
-        if not isinstance(raw, Mapping):
-            return None
-        rows: list[tuple[int, dict]] = []
-        seen: set[int] = set()
-        for key, payload in raw.items():
-            user_id = _live_user_id(key)
-            if user_id is None or user_id in seen or not isinstance(payload, dict):
-                return None
-            seen.add(user_id)
-            rows.append((user_id, payload))
-        prepared[kind] = rows
-    return prepared
-
-
-def _live_state_matches(
-    connection: sqlite3.Connection,
-    guild_id: int,
-    prepared: Mapping[str, list[tuple[int, dict]]],
-) -> bool:
-    stored: dict[str, dict[int, sqlite3.Row]] = {kind: {} for kind in _LIVE_KINDS}
-    for row in connection.execute(
-        """SELECT user_id, kind, incident_id, payload FROM joinwatch_live_state
-           WHERE guild_id = ?""",
-        (guild_id,),
-    ):
-        stored[row["kind"]][int(row["user_id"])] = row
-    for kind, rows in prepared.items():
-        actual = stored[kind]
-        if len(actual) != len(rows):
-            return False
-        for user_id, payload in rows:
-            row = actual.get(user_id)
-            if row is None or json.loads(row["payload"]) != payload:
-                return False
-            expected_incident = payload.get("incident_id")
-            if not isinstance(expected_incident, str):
-                expected_incident = None
-            if row["incident_id"] != expected_incident:
-                return False
-    return True
 
 
 def _json_value(value: object) -> object:
@@ -1155,12 +1095,16 @@ class DetectionCaseStore:
                    )"""
             )
 
+        def migrate_schema_9(connection: sqlite3.Connection) -> None:
+            connection.execute("DROP TABLE IF EXISTS joinwatch_live_backup")
+            connection.execute("DROP TABLE IF EXISTS joinwatch_cutover")
+
         with self._connection() as connection:
             apply_migrations(
                 connection,
                 (migrate_schema_0, migrate_schema_1, migrate_schema_2,
                  migrate_schema_3, migrate_schema_4, migrate_schema_5, migrate_schema_6,
-                 migrate_schema_7, migrate_schema_8),
+                 migrate_schema_7, migrate_schema_8, migrate_schema_9),
                 label="detection case storage",
             )
 
@@ -1683,21 +1627,6 @@ class DetectionCaseStore:
             connection.execute("DELETE FROM joinwatch_history WHERE guild_id = ?", (guild_id,))
             connection.execute("DELETE FROM joinwatch_waves WHERE guild_id = ?", (guild_id,))
 
-    def cutover_source(self, guild_id: int) -> str | None:
-        """Read the per-guild live-state marker. See Honeypot stored data."""
-        with self._connection() as connection:
-            row = connection.execute(
-                "SELECT source FROM joinwatch_cutover WHERE guild_id = ?",
-                (guild_id,),
-            ).fetchone()
-        return None if row is None else row["source"]
-
-    def clear_cutover(self, guild_id: int) -> None:
-        """Return one guild to Config as the live-state source. See Honeypot stored data."""
-        with self._transaction() as connection:
-            connection.execute("DELETE FROM joinwatch_live_state WHERE guild_id = ?", (guild_id,))
-            connection.execute("DELETE FROM joinwatch_cutover WHERE guild_id = ?", (guild_id,))
-
     def get(self, guild_id: int, user_id: int, kind: str) -> dict | None:
         """Read one JoinWatch live row. See Honeypot stored data."""
         _require_live_kind(kind)
@@ -1866,96 +1795,15 @@ class DetectionCaseStore:
         return [int(row["guild_id"]) for row in rows]
 
     def delete_guild(self, guild_id: int) -> None:
-        """Delete one guild's live rows, marker, and backup. See Honeypot stored data."""
+        """Delete one guild's live rows. See Honeypot stored data."""
         with self._transaction() as connection:
             connection.execute(
                 "DELETE FROM joinwatch_live_state WHERE guild_id = ?",
                 (guild_id,),
             )
-            connection.execute("DELETE FROM joinwatch_cutover WHERE guild_id = ?", (guild_id,))
-            connection.execute(
-                "DELETE FROM joinwatch_live_backup WHERE guild_id = ?",
-                (guild_id,),
-            )
-
-    def replace_from_config(self, guild_id: int, maps: Mapping, *, now: datetime | None = None) -> bool:
-        """Replace live rows from Config when the copy matches, and keep a one-time backup.
-
-        See Honeypot stored data. An empty Config is refused so it cannot replace SQLite.
-        """
-        if all(not maps.get(kind) for kind in _LIVE_KINDS):
-            return False
-        prepared = _prepare_live_maps(maps)
-        if prepared is None:
-            return False
-        moment = now or datetime.now(timezone.utc)
-        backup = json.dumps(
-            {kind: maps.get(kind, {}) for kind in _LIVE_KINDS},
-            separators=(",", ":"),
-            sort_keys=True,
-        )
-        with self._connection() as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            try:
-                connection.execute(
-                    "DELETE FROM joinwatch_live_state WHERE guild_id = ?",
-                    (guild_id,),
-                )
-                for kind, rows in prepared.items():
-                    for user_id, payload in rows:
-                        incident_id, role_id, due_at, encoded = _live_columns(kind, payload)
-                        connection.execute(
-                            """INSERT INTO joinwatch_live_state (
-                                   guild_id, user_id, kind, incident_id, role_id, due_at, payload
-                               ) VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                            (guild_id, user_id, kind, incident_id, role_id, due_at, encoded),
-                        )
-                if not _live_state_matches(connection, guild_id, prepared):
-                    connection.rollback()
-                    return False
-                connection.execute(
-                    """INSERT INTO joinwatch_live_backup (guild_id, written_at, payload)
-                       VALUES (?, ?, ?)
-                       ON CONFLICT(guild_id) DO NOTHING""",
-                    (guild_id, _to_timestamp(moment), backup),
-                )
-                connection.execute(
-                    """INSERT INTO joinwatch_cutover (guild_id, source) VALUES (?, 'sqlite')
-                       ON CONFLICT(guild_id) DO UPDATE SET source = excluded.source""",
-                    (guild_id,),
-                )
-                connection.commit()
-            except Exception:
-                connection.rollback()
-                raise
-        return True
-
-    # TODO(cleanup PR #148): once Config rollback is retired and backups expire,
-    # drop joinwatch_live_backup in a NEW schema migration. Remove live_backup,
-    # expire_live_backups, their callers, and backup writes in replace_from_config.
-    # Keep historical schema migrations and adapt the one-way upgrade importer.
-    # Update backup-only tests and stored-data docs/info.json.
-    def live_backup(self, guild_id: int) -> dict | None:
-        """Read the one-time Config backup for one guild. See Honeypot stored data."""
-        with self._connection() as connection:
-            row = connection.execute(
-                "SELECT payload FROM joinwatch_live_backup WHERE guild_id = ?",
-                (guild_id,),
-            ).fetchone()
-        return None if row is None else json.loads(row["payload"])
-
-    def expire_live_backups(self, now: datetime) -> int:
-        """Delete Config backups older than the retention window. See Honeypot stored data."""
-        cutoff = _to_timestamp(now - timedelta(days=JOINWATCH_LIVE_BACKUP_RETENTION_DAYS))
-        with self._transaction() as connection:
-            result = connection.execute(
-                "DELETE FROM joinwatch_live_backup WHERE written_at < ?",
-                (cutoff,),
-            )
-            return result.rowcount
 
     def redact_joinwatch_live_user_context(self, user_id: int) -> None:
-        """Clear optional live and rollback snapshots without changing backup age."""
+        """Clear optional snapshots from live JoinWatch rows."""
         with self._transaction() as connection:
             connection.execute(
                 """UPDATE joinwatch_live_state
@@ -1964,14 +1812,6 @@ class DetectionCaseStore:
                    WHERE user_id = ? AND json_type(payload, '$.history') = 'object'""",
                 (int(user_id),),
             )
-            for kind in ("verified", "pending_role", "pending_assignment"):
-                path = f'$.{kind}."{int(user_id)}".history'
-                connection.execute(
-                    """UPDATE joinwatch_live_backup
-                       SET payload = json_set(payload, ?, NULL, ?, NULL)
-                       WHERE json_type(payload, ?) = 'object'""",
-                    (f"{path}.profile", f"{path}.activity", path),
-                )
 
     def record_daily_stat(
         self,

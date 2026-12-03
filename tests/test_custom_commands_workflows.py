@@ -198,7 +198,7 @@ def load_workflow_modules():
     previous = {name: sys.modules.get(name) for name in temporary}
     sys.modules.update(temporary)
     try:
-        for module_name in ("migration_state", "arguments", "catalog", "workflows"):
+        for module_name in ("arguments", "catalog", "workflows"):
             qualified_name = f"{package_name}.{module_name}"
             spec = importlib.util.spec_from_file_location(
                 qualified_name,

@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import mock
 
-from tests.harness import _isolated_honeypot_modules
+from tests.harness import SQLiteLiveMap, _isolated_honeypot_modules
 from tests.operations.test_role_apply import RoleApplyHandlerTests
 from tests.test_joinwatch_rejoin import _Embed
 from tests.test_manual_punishment import _CommandTree, _source_message
@@ -137,6 +137,15 @@ def _runtime(honeypot):
     )
     cog._case_store = honeypot.DetectionCaseStore(honeypot.cog_data_path() / "verification.sqlite")
     cog._case_store.initialize()
+    raw["joinwatch_pending_roles"] = SQLiteLiveMap(
+        cog._case_store, guild.id, "pending_role", raw["joinwatch_pending_roles"]
+    )
+    raw["joinwatch_pending_role_assignments"] = SQLiteLiveMap(
+        cog._case_store, guild.id, "pending_assignment", raw["joinwatch_pending_role_assignments"]
+    )
+    raw["joinwatch_verified_members"] = SQLiteLiveMap(
+        cog._case_store, guild.id, "verified", raw["joinwatch_verified_members"]
+    )
     owner = module.JoinwatchVerification(cog)
     cog._joinwatch_verification = owner
     return SimpleNamespace(
@@ -185,9 +194,7 @@ def _configured_group_runtime(honeypot):
 
 def _case_runtime(honeypot, directory):
     runtime = _runtime(honeypot)
-    runtime.cog._case_store = honeypot.DetectionCaseStore(Path(directory) / "ownership.sqlite")
     runtime.cog.bot.get_guild = lambda _guild_id: runtime.member.guild
-    runtime.cog._case_store.initialize()
     case = runtime.cog._case_store.append_message(
         honeypot.NewMessage(guild_id=10, user_id=20, channel_id=30, message_id=40,
                             content="evidence", created_at=runtime.now,
@@ -738,12 +745,8 @@ class VerificationLifecycleTests(unittest.IsolatedAsyncioTestCase):
             _isolated_honeypot_modules(Path(directory)) as honeypot,
         ):
             runtime = _runtime(honeypot)
-            runtime.cog._case_store = honeypot.DetectionCaseStore(
-                Path(directory) / "shared-role.sqlite"
-            )
             runtime.cog.bot.get_guild = lambda _guild_id: runtime.member.guild
             store = runtime.cog._case_store
-            store.initialize()
             appended = store.append_message(
                 honeypot.NewMessage(
                     guild_id=10,
@@ -807,12 +810,8 @@ class VerificationLifecycleTests(unittest.IsolatedAsyncioTestCase):
             _isolated_honeypot_modules(Path(directory)) as honeypot,
         ):
             runtime = _runtime(honeypot)
-            runtime.cog._case_store = honeypot.DetectionCaseStore(
-                Path(directory) / "case-first.sqlite"
-            )
             runtime.cog.bot.get_guild = lambda _guild_id: runtime.member.guild
             store = runtime.cog._case_store
-            store.initialize()
             appended = store.append_message(
                 honeypot.NewMessage(
                     guild_id=10,

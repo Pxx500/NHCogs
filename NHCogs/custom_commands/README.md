@@ -173,45 +173,19 @@ must use the same argument signature.
 The cog stores guild IDs, lowercase command names, response content, weights, response
 order and IDs, cooldown settings, revisions, author and editor IDs and names, and create
 or edit timestamps. User-data requests replace matching author and editor identity
-with `Deleted User` in the catalog, legacy configuration, and local migration artifacts.
-Command content, cooldowns, and configured access rules remain. Discord account deletion
-also redacts matching individual access IDs without opening a restricted command to others.
+with `Deleted User` in the catalog. Command content, cooldowns, and configured access
+rules remain. Discord account deletion also redacts matching individual access IDs
+without opening a restricted command to others.
 
 Cooldown deadlines are kept only in memory and reset when the cog or bot restarts.
-These requests do not erase copies of migration files already downloaded or prevent
-new author or editor records when the user creates or edits another command.
+User-data requests do not prevent new author or editor records when the user creates or
+edits another command.
 
-## Permanent replacement and legacy cleanup
+## Permanent replacement
 
 Loading `NHCogs` permanently removes the official `customcom` package from Red's autoload,
 unloads the official extension when present, and activates this replacement from the
 existing SQLite catalog. `NHCogs` also persists its own package name so a later restart
-retries the intended state. An unknown cog that owns the same names stops the complete
-`NHCogs` load and is never removed automatically.
-
-After updating or reloading `NHCogs`, verify the replacement and inspect the temporary
-legacy cleanup plan:
-
-```ini
-[p]customcom list
-[p]customcom purgelegacy
-```
-
-`purgelegacy` is hidden, guild-only, and requires Manage Messages. Its first form is
-read-only. It reports the active SQLite command count, old Red Config commands, local
-migration artifact files, and the migration-state table. Review those values before
-running the destructive form:
-
-```ini
-[p]customcom purgelegacy confirm
-```
-
-The confirmed command clears only the inactive legacy Red Config, the local
-`CustomCommands/migration/` directory, and `custom_command_migration_state`. It does not
-delete active commands, responses, cooldowns, or editor records. Run the read-only form
-again and require zero legacy commands, zero artifact files, and an absent migration-state
-table before removing the temporary cleanup code.
-
-Migration backups previously uploaded as Discord attachments cannot be deleted
-automatically because their message IDs were not stored. Delete those messages manually
-if the remote copies should also be removed.
+retries the intended state. An unknown cog that owns the same names stops
+`CustomCommands` from loading while the other `NHCogs` subcogs continue loading, and it
+is never removed automatically.

@@ -127,7 +127,11 @@ def _migration_3(connection: sqlite3.Connection) -> None:
     connection.execute("ALTER TABLE moderation_observations ADD COLUMN activity_summary TEXT")
 
 
-MIGRATIONS = (_migration_1, _migration_2, _migration_3)
+def _migration_4(connection: sqlite3.Connection) -> None:
+    connection.execute("DROP TABLE IF EXISTS operational_failures")
+
+
+MIGRATIONS = (_migration_1, _migration_2, _migration_3, _migration_4)
 
 
 class ModerationStore:

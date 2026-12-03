@@ -403,14 +403,21 @@ class JoinwatchCommandTests(unittest.IsolatedAsyncioTestCase):
                             }
                         } if timed else {}
                         config = dict(honeypot.settings.DEFAULTS)
-                        config.update(joinwatch_auto_role_id=99, joinwatch_pending_roles=pending)
+                        config.update(joinwatch_auto_role_id=99)
                         role = SimpleNamespace(members=[manual, automatic] if timed else [manual])
                         guild = SimpleNamespace(
+                            id=100,
                             default_role=object(), chunked=True,
                             get_role=mock.Mock(return_value=role),
                             get_member=mock.Mock(return_value=automatic),
                         )
                         cog = object.__new__(honeypot.Honeypot)
+                        cog._case_store = honeypot.DetectionCaseStore(
+                            Path(directory) / f"bantimers_{int(timed)}.sqlite"
+                        )
+                        cog._case_store.initialize()
+                        if timed:
+                            cog._case_store.upsert(100, 11, "pending_role", pending["11"])
                         cog.config = SimpleNamespace(guild=mock.Mock(
                             return_value=SimpleNamespace(all=mock.AsyncMock(return_value=config))
                         ))

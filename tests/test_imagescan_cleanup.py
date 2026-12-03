@@ -147,10 +147,6 @@ def _install_redbot_stubs() -> None:
     sys.modules["redbot.core.utils"] = redbot.core.utils
     sys.modules["redbot.core.utils.chat_formatting"] = redbot.core.utils.chat_formatting
 
-    aaa3a_utils = types.ModuleType("AAA3A_utils")
-    aaa3a_utils.Cog = object
-    sys.modules["AAA3A_utils"] = aaa3a_utils
-
 
 _install_redbot_stubs()
 import sys

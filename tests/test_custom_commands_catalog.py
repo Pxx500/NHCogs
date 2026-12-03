@@ -34,7 +34,7 @@ def load_catalog_modules():
     previous = {name: sys.modules.get(name) for name in temporary_modules}
     sys.modules.update(temporary_modules)
     try:
-        for module_name in ("migration_state", "arguments", "catalog"):
+        for module_name in ("arguments", "catalog"):
             qualified_name = f"{package_name}.{module_name}"
             spec = importlib.util.spec_from_file_location(
                 qualified_name,
@@ -51,13 +51,10 @@ def load_catalog_modules():
                 sys.modules.pop(name, None)
             else:
                 sys.modules[name] = old_module
-    return (
-        sys.modules[f"{package_name}.catalog"],
-        sys.modules[f"{package_name}.migration_state"],
-    )
+    return sys.modules[f"{package_name}.catalog"]
 
 
-catalog, migration_state = load_catalog_modules()
+catalog = load_catalog_modules()
 
 
 class CustomCommandCatalogTests(unittest.IsolatedAsyncioTestCase):
@@ -417,135 +414,21 @@ class CustomCommandCatalogTests(unittest.IsolatedAsyncioTestCase):
 
             self.assertEqual(await store.list_commands(100), ())
 
-    async def test_migration_import_commits_commands_and_state_together(self):
-        now = datetime.now(timezone.utc)
-        command = catalog.CustomCommand(
-            guild_id=100,
-            name="first",
-            author_id=200,
-            author_name="Creator",
-            created_at=now,
-            edited_at=None,
-            revision=1,
-            responses=(catalog.CustomResponse("response-1", 0, "first", 100),),
-            cooldowns={},
-            editors=(),
-        )
+    async def test_initialize_drops_legacy_migration_state_table(self):
         with TemporaryDirectory() as directory:
             database_path = Path(directory) / "commands.sqlite"
-            store = catalog.CustomCommandCatalog(database_path)
-            state_store = migration_state.MigrationStateStore(database_path)
-            await store.initialize()
-            await state_store.initialize()
-            await state_store.save(
-                migration_state.MigrationPhase.PLANNED,
-                source_digest="source-digest",
-                destination_digest=None,
-            )
-
-            await store.import_migration(
-                (command,),
-                source_digest="source-digest",
-                destination_digest="destination-digest",
-            )
-
-            stored = await store.list_commands(100)
-            state = await state_store.get()
-
-        self.assertEqual(stored, (command,))
-        self.assertEqual(
-            state.phase,
-            migration_state.MigrationPhase.IMPORTED_NOT_ACTIVE,
-        )
-        self.assertEqual(state.source_digest, "source-digest")
-        self.assertEqual(state.destination_digest, "destination-digest")
-
-    async def test_migration_import_rolls_back_when_plan_state_changed(self):
-        now = datetime.now(timezone.utc)
-        command = catalog.CustomCommand(
-            guild_id=100,
-            name="first",
-            author_id=200,
-            author_name="Creator",
-            created_at=now,
-            edited_at=None,
-            revision=1,
-            responses=(catalog.CustomResponse("response-1", 0, "first", 100),),
-            cooldowns={},
-            editors=(),
-        )
-        with TemporaryDirectory() as directory:
-            database_path = Path(directory) / "commands.sqlite"
-            store = catalog.CustomCommandCatalog(database_path)
-            state_store = migration_state.MigrationStateStore(database_path)
-            await store.initialize()
-            await state_store.initialize()
-            await state_store.save(
-                migration_state.MigrationPhase.PLANNED,
-                source_digest="original-digest",
-                destination_digest=None,
-            )
-
-            with self.assertRaisesRegex(RuntimeError, "plan state changed"):
-                await store.import_migration(
-                    (command,),
-                    source_digest="stale-digest",
-                    destination_digest="destination-digest",
+            with closing(sqlite3.connect(database_path)) as connection, connection:
+                connection.execute(
+                    "CREATE TABLE custom_command_migration_state (singleton INTEGER PRIMARY KEY)"
                 )
-
-            stored = await store.list_commands(100)
-            state = await state_store.get()
-
-        self.assertEqual(stored, ())
-        self.assertEqual(state.phase, migration_state.MigrationPhase.PLANNED)
-        self.assertEqual(state.source_digest, "original-digest")
-        self.assertIsNone(state.destination_digest)
-
-    async def test_migration_import_rejects_nonempty_destination_atomically(self):
-        now = datetime.now(timezone.utc)
-        imported = catalog.CustomCommand(
-            guild_id=100,
-            name="imported",
-            author_id=200,
-            author_name="Creator",
-            created_at=now,
-            edited_at=None,
-            revision=1,
-            responses=(catalog.CustomResponse("response-1", 0, "imported", 100),),
-            cooldowns={},
-            editors=(),
-        )
-        with TemporaryDirectory() as directory:
-            database_path = Path(directory) / "commands.sqlite"
             store = catalog.CustomCommandCatalog(database_path)
-            state_store = migration_state.MigrationStateStore(database_path)
             await store.initialize()
-            await state_store.initialize()
-            await store.create(
-                guild_id=100,
-                name="existing",
-                author_id=300,
-                author_name="Existing creator",
-                responses=(catalog.ResponseDraft("existing"),),
-            )
-            await state_store.save(
-                migration_state.MigrationPhase.PLANNED,
-                source_digest="source-digest",
-                destination_digest=None,
-            )
-
-            with self.assertRaisesRegex(RuntimeError, "destination is not empty"):
-                await store.import_migration(
-                    (imported,),
-                    source_digest="source-digest",
-                    destination_digest="destination-digest",
-                )
-
-            commands = await store.list_commands(100)
-            state = await state_store.get()
-
-        self.assertEqual(tuple(command.name for command in commands), ("existing",))
-        self.assertEqual(state.phase, migration_state.MigrationPhase.PLANNED)
+            with closing(sqlite3.connect(database_path)) as connection:
+                row = connection.execute(
+                    """SELECT name FROM sqlite_master
+                       WHERE type = 'table' AND name = 'custom_command_migration_state'"""
+                ).fetchone()
+        self.assertIsNone(row)
 
     async def test_redaction_removes_author_and_editor_identity(self):
         with TemporaryDirectory() as directory:

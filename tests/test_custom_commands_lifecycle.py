@@ -1,4 +1,3 @@
-import asyncio
 import importlib.util
 import sys
 import types
@@ -6,6 +5,8 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
+
+from tests.storage_loader import load_shared_storage
 
 PACKAGE_PATH = Path(__file__).parents[1] / "NHCogs" / "custom_commands"
 
@@ -33,31 +34,41 @@ def load_lifecycle_module():
     sys.modules[catalog.__name__] = catalog
     sys.modules[cog.__name__] = cog
 
-    state_name = f"{package_name}.migration_state"
-    state_spec = importlib.util.spec_from_file_location(
-        state_name,
-        PACKAGE_PATH / "migration_state.py",
-    )
-    assert state_spec is not None
-    assert state_spec.loader is not None
-    state = importlib.util.module_from_spec(state_spec)
-    sys.modules[state_name] = state
-    state_spec.loader.exec_module(state)
+    redbot = types.ModuleType("redbot")
+    redbot_core = types.ModuleType("redbot.core")
+    data_manager = types.ModuleType("redbot.core.data_manager")
+    data_manager.cog_data_path = lambda raw_name=None: Path("custom-commands-data")
+    redbot_core.data_manager = data_manager
+    redbot.core = redbot_core
+    temporary = {
+        "redbot": redbot,
+        "redbot.core": redbot_core,
+        "redbot.core.data_manager": data_manager,
+    }
+    previous = {name: sys.modules.get(name) for name in temporary}
+    sys.modules.update(temporary)
+    load_shared_storage()
+    try:
+        lifecycle_name = f"{package_name}.lifecycle"
+        lifecycle_spec = importlib.util.spec_from_file_location(
+            lifecycle_name,
+            PACKAGE_PATH / "lifecycle.py",
+        )
+        assert lifecycle_spec is not None
+        assert lifecycle_spec.loader is not None
+        lifecycle = importlib.util.module_from_spec(lifecycle_spec)
+        sys.modules[lifecycle_name] = lifecycle
+        lifecycle_spec.loader.exec_module(lifecycle)
+    finally:
+        for name, old_module in previous.items():
+            if old_module is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = old_module
+    return cog, lifecycle
 
-    lifecycle_name = f"{package_name}.lifecycle"
-    lifecycle_spec = importlib.util.spec_from_file_location(
-        lifecycle_name,
-        PACKAGE_PATH / "lifecycle.py",
-    )
-    assert lifecycle_spec is not None
-    assert lifecycle_spec.loader is not None
-    lifecycle = importlib.util.module_from_spec(lifecycle_spec)
-    sys.modules[lifecycle_name] = lifecycle
-    lifecycle_spec.loader.exec_module(lifecycle)
-    return cog, lifecycle, state
 
-
-cog, lifecycle, migration_state = load_lifecycle_module()
+cog, lifecycle = load_lifecycle_module()
 
 
 class _PackageConfig:
@@ -127,133 +138,6 @@ class _Bot:
         return self.commands.get(name)
 
 
-class CutoverControllerTests(unittest.IsolatedAsyncioTestCase):
-    async def test_cutover_unloads_official_before_registering_replacement(self):
-        bot = _Bot()
-        state_store = SimpleNamespace(
-            get=mock.AsyncMock(
-                return_value=migration_state.MigrationState(
-                    migration_state.MigrationPhase.IMPORTED_NOT_ACTIVE,
-                    source_digest="source",
-                    destination_digest="destination",
-                )
-            ),
-            transition=mock.AsyncMock(),
-        )
-        controller = lifecycle.CutoverController(
-            bot,
-            object(),
-            object(),
-            state_store,
-        )
-
-        runtime = await controller.activate_imported()
-
-        self.assertIsInstance(runtime, cog.CustomCommands)
-        self.assertEqual(
-            bot.events,
-            [
-                ("add package", "NHCogs"),
-                ("remove package", "customcom"),
-                ("unload", "customcom"),
-                ("add cog", "CustomCommands"),
-            ],
-        )
-        self.assertNotIn("customcom", bot.packages)
-        state_store.transition.assert_awaited_once_with(
-            migration_state.MigrationPhase.IMPORTED_NOT_ACTIVE,
-            migration_state.MigrationPhase.COMPLETE,
-            source_digest="source",
-            destination_digest="destination",
-        )
-
-    async def test_failed_activation_restores_official_package_and_keeps_import_retryable(self):
-        bot = _Bot()
-
-        async def fail_add(runtime):
-            bot.events.append(("add cog", runtime.qualified_name))
-            raise RuntimeError("registration failed")
-
-        bot.add_cog = fail_add
-        state_store = SimpleNamespace(
-            get=mock.AsyncMock(
-                return_value=migration_state.MigrationState(
-                    migration_state.MigrationPhase.IMPORTED_NOT_ACTIVE,
-                    source_digest="source",
-                    destination_digest="destination",
-                )
-            ),
-            transition=mock.AsyncMock(),
-        )
-        controller = lifecycle.CutoverController(
-            bot,
-            object(),
-            object(),
-            state_store,
-        )
-
-        with self.assertRaises(migration_state.MigrationApplyError):
-            await controller.activate_imported()
-
-        self.assertTrue(
-            any(
-                event == "load" and spec.name == "redbot.cogs.customcom"
-                for event, spec in bot.events
-                if event == "load"
-            )
-        )
-        self.assertIn("customcom", bot.packages)
-        state_store.transition.assert_not_awaited()
-
-    async def test_concurrent_cutover_has_one_owner_and_keeps_replacement_active(self):
-        bot = _Bot()
-
-        class StateStore:
-            def __init__(self):
-                self.state = migration_state.MigrationState(
-                    migration_state.MigrationPhase.IMPORTED_NOT_ACTIVE,
-                    source_digest="source",
-                    destination_digest="destination",
-                )
-
-            async def get(self):
-                return self.state
-
-            async def transition(
-                self,
-                expected_phase,
-                phase,
-                *,
-                source_digest,
-                destination_digest,
-            ):
-                if self.state.phase is not expected_phase:
-                    raise migration_state.MigrationApplyError("stale transition")
-                await asyncio.sleep(0)
-                self.state = migration_state.MigrationState(
-                    phase,
-                    source_digest=source_digest,
-                    destination_digest=destination_digest,
-                )
-                return self.state
-
-        state_store = StateStore()
-        controller = lifecycle.CutoverController(bot, object(), object(), state_store)
-
-        first, second = await asyncio.gather(
-            controller.activate_imported(),
-            controller.activate_imported(),
-        )
-
-        self.assertIs(first, second)
-        self.assertIs(bot.get_cog("CustomCommands"), first)
-        self.assertEqual(
-            state_store.state.phase,
-            migration_state.MigrationPhase.COMPLETE,
-        )
-        self.assertNotIn("customcom", bot.packages)
-
-
 class ReplacementActivatorTests(unittest.IsolatedAsyncioTestCase):
     async def test_activation_repairs_missing_nhcogs_package_and_replaces_official(self):
         bot = _Bot()
@@ -298,7 +182,7 @@ class ReplacementActivatorTests(unittest.IsolatedAsyncioTestCase):
         activator = lifecycle.ReplacementActivator(bot, object(), object())
 
         with self.assertRaisesRegex(
-            migration_state.MigrationApplyError,
+            lifecycle.CustomCommandsActivationError,
             "Another cog owns the CustomCommands name",
         ):
             await activator.activate()
@@ -307,7 +191,7 @@ class ReplacementActivatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bot.packages, ["NHCogs", "customcom"])
         self.assertEqual(bot.events, [])
 
-    async def test_activation_refuses_unknown_command_owner_before_cutover(self):
+    async def test_activation_refuses_unknown_command_owner(self):
         bot = _Bot()
         bot.extensions.clear()
         bot.cogs.clear()
@@ -316,7 +200,7 @@ class ReplacementActivatorTests(unittest.IsolatedAsyncioTestCase):
         activator = lifecycle.ReplacementActivator(bot, object(), object())
 
         with self.assertRaisesRegex(
-            migration_state.MigrationApplyError,
+            lifecycle.CustomCommandsActivationError,
             "Another cog owns the customcom command",
         ):
             await activator.activate()
@@ -325,14 +209,14 @@ class ReplacementActivatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bot.packages, ["NHCogs", "customcom"])
         self.assertEqual(bot.events, [])
 
-    async def test_activation_refuses_unknown_extension_before_cutover(self):
+    async def test_activation_refuses_unknown_extension(self):
         bot = _Bot()
         unknown = types.ModuleType("third_party.customcom")
         bot.extensions["customcom"] = unknown
         activator = lifecycle.ReplacementActivator(bot, object(), object())
 
         with self.assertRaisesRegex(
-            migration_state.MigrationApplyError,
+            lifecycle.CustomCommandsActivationError,
             "not Red's official package",
         ):
             await activator.activate()
@@ -352,7 +236,7 @@ class ReplacementActivatorTests(unittest.IsolatedAsyncioTestCase):
         activator = lifecycle.ReplacementActivator(bot, object(), object())
 
         with self.assertRaisesRegex(
-            migration_state.MigrationApplyError,
+            lifecycle.CustomCommandsActivationError,
             "Replacement does not own the customcom command",
         ):
             await activator.activate()

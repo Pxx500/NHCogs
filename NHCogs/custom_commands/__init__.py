@@ -10,9 +10,9 @@ from .catalog import (
     StaleRevision,
 )
 from .cog import CustomCommands
-from .lifecycle import assert_safe_to_replace
-from .migration_controller import (
-    CustomCommandsMigration,
+from .lifecycle import (
+    CustomCommandsActivationError,
+    assert_safe_to_replace,
     build_custom_commands_component,
 )
 
@@ -23,7 +23,7 @@ __all__ = (
     "CustomCommand",
     "CustomCommandCatalog",
     "CustomCommands",
-    "CustomCommandsMigration",
+    "CustomCommandsActivationError",
     "CustomResponse",
     "InvalidCommand",
     "ResponseDraft",

@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-from tests.harness import _isolated_honeypot_modules
+from tests.harness import SQLiteLiveMap, _isolated_honeypot_modules
 
 
 class _Value:
@@ -195,6 +195,11 @@ def _real_lifecycle_fixture(honeypot, groups, directory, *, count=3):
     history = cog._case_store.all_observations(guild.id)
     cog._case_store = honeypot.DetectionCaseStore(Path(directory) / "wave.sqlite")
     cog._case_store.initialize()
+    cfg.joinwatch_pending_roles = _Value(SQLiteLiveMap(cog._case_store, guild.id, "pending_role"))
+    cfg.joinwatch_pending_role_assignments = _Value(
+        SQLiteLiveMap(cog._case_store, guild.id, "pending_assignment")
+    )
+    cfg.joinwatch_verified_members = _Value(SQLiteLiveMap(cog._case_store, guild.id, "verified"))
     if history["observations"]:
         cog._case_store.import_observations(guild.id, history)
     lifecycle = verification.JoinwatchVerification(cog)

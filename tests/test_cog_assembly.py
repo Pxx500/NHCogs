@@ -16,10 +16,12 @@ class HoneypotMetadataTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
                 cog = object.__new__(honeypot.Honeypot)
+                default_help = cog.format_help_for_context(SimpleNamespace())
                 cog.__version__ = "3.5.0"
 
                 help_text = cog.format_help_for_context(SimpleNamespace())
 
+        self.assertIn(f"Cog version: {honeypot.Honeypot.__version__}", default_help)
         self.assertIn(
             "Detect and review suspicious activity with honeypot channels, "
             "image scanning, and join monitoring.",
