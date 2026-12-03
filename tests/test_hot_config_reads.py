@@ -510,25 +510,51 @@ class HotConfigReadTests(DetectionPipelineTestCase):
         cog.config = SimpleNamespace(guild=lambda _guild: group)
         return cog, group, before, after
 
-    async def test_hot_settings_cache_skips_repeat_reads_and_invalidates_on_command(self):
+    async def test_settings_store_serves_hot_message_reads_from_ram_without_sqlite(self):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                values = {"enabled": True, "honeypot_channels": [400], **_filled_maps()}
-                cog, message, group = self._message_cog(honeypot, values)
-                cog._settings_cache_enabled = True
+                bot = _Bot()
+                bot.cog_disabled_in_guild = mock.AsyncMock(return_value=False)
+                bot.get_cog = lambda _name: None
+                cog = honeypot.Honeypot(bot, _operational_support())
+                await cog._settings_store.initialize()
+                await cog._message_registry.initialize()
+                guild = SimpleNamespace(
+                    id=100, me=SimpleNamespace(id=1, top_role=SimpleNamespace(position=10))
+                )
+                channel = SimpleNamespace(id=200, parent_id=None, guild=guild)
+                author = SimpleNamespace(
+                    id=300, bot=False, roles=[], top_role=SimpleNamespace(position=1)
+                )
+                message = SimpleNamespace(
+                    id=500,
+                    guild=guild,
+                    channel=channel,
+                    author=author,
+                    webhook_id=None,
+                    content="hello",
+                    attachments=[],
+                    embeds=[],
+                    stickers=[],
+                    components=[],
+                    message_snapshots=[],
+                    created_at=datetime.now(timezone.utc),
+                )
+                await cog.config.guild(guild).enabled.set(True)
+                await cog.config.guild(guild).honeypot_channels.set([400])
                 cog._collect_detection_signals = mock.AsyncMock(return_value=())
                 cog._is_protected_member = mock.AsyncMock(return_value=False)
 
-                await cog.on_message(message)
-                reads_after_first = len(group.reads)
-                self.assertGreater(reads_after_first, 0)
+                with mock.patch.object(
+                    cog._settings_store._db,
+                    "connection",
+                    side_effect=AssertionError("hot reads should stay in RAM"),
+                ):
+                    await cog.on_message(message)
+                    await cog.on_message(message)
 
-                await cog.on_message(message)
-                self.assertEqual(len(group.reads), reads_after_first)
-
-                cog.invalidate_settings_cache(message.guild.id)
-                await cog.on_message(message)
-                self.assertGreater(len(group.reads), reads_after_first)
+                await cog.config.guild(guild).enabled.set(False)
+                self.assertFalse(await cog.config.guild(guild).enabled())
 
     async def test_idle_detection_reconciliation_skips_polling_until_database_changes(self):
         with TemporaryDirectory() as directory:
@@ -583,37 +609,6 @@ class HotConfigReadTests(DetectionPipelineTestCase):
                 items = await cog._intent_backlog.due(now=10)
                 self.assertEqual(len(items), 1)
                 self.assertEqual(items[0].message_id, 300)
-
-    async def test_inflight_settings_read_cannot_repopulate_cache_after_invalidation(self):
-        with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                values = {"enabled": True, "honeypot_channels": [400], **_filled_maps()}
-                cog, message, group = self._message_cog(honeypot, values)
-                cog._settings_cache_enabled = True
-                started = asyncio.Event()
-                resume = asyncio.Event()
-
-                async def slow_loader():
-                    started.set()
-                    await resume.wait()
-                    return True
-
-                first_task = asyncio.create_task(
-                    cog._read_cached_hot_settings(message.guild, "enabled_flag", slow_loader)
-                )
-                await started.wait()
-                cog.invalidate_settings_cache(message.guild.id)
-                resume.set()
-                self.assertIs(await first_task, True)
-
-                fresh_loader = mock.AsyncMock(return_value=False)
-                self.assertIs(
-                    await cog._read_cached_hot_settings(
-                        message.guild, "enabled_flag", fresh_loader
-                    ),
-                    False,
-                )
-                fresh_loader.assert_awaited_once()
 
     async def test_cancelled_enqueue_before_commit_does_not_let_due_go_idle(self):
         with TemporaryDirectory() as directory:
@@ -732,29 +727,6 @@ class HotConfigReadTests(DetectionPipelineTestCase):
                 self.assertIsNone(cog._case_store._db._connection)
                 self.assertTrue(cog.base_unloaded)
 
-    async def test_failed_or_aborted_before_invoke_does_not_disable_settings_cache(self):
-        with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                cog = honeypot.Honeypot(_Bot(), _operational_support())
-                cog._settings_cache_enabled = True
-                guild = SimpleNamespace(id=100)
-                ctx = SimpleNamespace(guild=guild, command=None, command_failed=False)
-
-                # Simulate cog_before_invoke succeeding while Red's global before_invoke fails
-                # (so cog_after_invoke is never called).
-                await cog.cog_before_invoke(ctx)
-
-                loader = mock.AsyncMock(return_value=True)
-                self.assertIs(
-                    await cog._read_cached_hot_settings(guild, "enabled_flag", loader),
-                    True,
-                )
-                self.assertIs(
-                    await cog._read_cached_hot_settings(guild, "enabled_flag", loader),
-                    True,
-                )
-                loader.assert_awaited_once()
-
     async def test_reloaded_honeypot_wakes_when_old_instance_writes_late(self):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
@@ -831,50 +803,6 @@ class HotConfigReadTests(DetectionPipelineTestCase):
                 self.assertTrue(sweep_task.done())
                 self.assertTrue(dump_task.done())
                 self.assertTrue(cog.base_unloaded)
-
-    async def test_config_write_invalidates_settings_cache_before_command_finishes(self):
-        with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                values = {"enabled": True, "honeypot_channels": [400], **_filled_maps()}
-                cog, message, group = self._message_cog(honeypot, values)
-                cog._settings_cache_enabled = True
-
-                async def set_enabled(new_value):
-                    values["enabled"] = new_value
-
-                group.enabled = SimpleNamespace(set=set_enabled)
-                loader = mock.AsyncMock(side_effect=lambda: values["enabled"])
-
-                self.assertIs(
-                    await cog._read_cached_hot_settings(message.guild, "enabled_flag", loader),
-                    True,
-                )
-                self.assertEqual(loader.await_count, 1)
-
-                class _StatsContext:
-                    async def __aenter__(self):
-                        return {}
-
-                    async def __aexit__(self, exc_type, exc, tb):
-                        return False
-
-                group.stats = _StatsContext
-                async with cog.config.guild(message.guild).stats():
-                    pass
-                # Updating stats counter does not invalidate cached detection settings
-                self.assertIs(
-                    await cog._read_cached_hot_settings(message.guild, "enabled_flag", loader),
-                    True,
-                )
-                self.assertEqual(loader.await_count, 1)
-
-                # Writing through cog.config invalidates immediately, before cog_after_invoke
-                await cog.config.guild(message.guild).enabled.set(False)
-                self.assertIs(
-                    await cog._read_cached_hot_settings(message.guild, "enabled_flag", loader),
-                    False,
-                )
-                self.assertEqual(loader.await_count, 2)
 
     async def test_unloading_cog_ignores_new_post_ban_sweep_tasks(self):
         with TemporaryDirectory() as directory:
@@ -976,62 +904,6 @@ class HotConfigReadTests(DetectionPipelineTestCase):
                     cog._joinwatch_verification._fill_preparation(entries),
                     timeout=0.5,
                 )
-
-    async def test_cross_reload_config_write_and_all_context_invalidate_new_honeypot_cache(self):
-        with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                values = {"enabled": True, "honeypot_channels": [400], **_filled_maps()}
-
-                class _AllCtx:
-                    async def __aenter__(self):
-                        return values
-
-                    async def __aexit__(self, exc_type, exc, tb):
-                        return False
-
-                async def set_enabled(new_value):
-                    values["enabled"] = new_value
-
-                enabled_attr = SimpleNamespace(set=set_enabled)
-                group = SimpleNamespace(
-                    all=_AllCtx,
-                    enabled=enabled_attr,
-                    get_attr=lambda name: enabled_attr if name == "enabled" else None,
-                )
-                shared_config = SimpleNamespace(guild=lambda guild: group)
-
-                old_cog = honeypot.Honeypot(_Bot(), _operational_support())
-                new_cog = honeypot.Honeypot(_Bot(), _operational_support())
-                old_cog.config = shared_config
-                new_cog.config = shared_config
-                new_cog._settings_cache_enabled = True
-                guild = SimpleNamespace(id=100)
-                loader = mock.AsyncMock(side_effect=lambda: values["enabled"])
-
-                self.assertIs(
-                    await new_cog._read_cached_hot_settings(guild, "enabled_flag", loader),
-                    True,
-                )
-                # Keyword guild= call on old instance invalidates new instance cache
-                await old_cog.config.guild(guild=guild).enabled.set(False)
-                self.assertIs(
-                    await new_cog._read_cached_hot_settings(guild, "enabled_flag", loader),
-                    False,
-                )
-                # async with group.all() invalidates cache too
-                async with old_cog.config.guild(guild).all() as raw:
-                    raw["enabled"] = True
-                self.assertIs(
-                    await new_cog._read_cached_hot_settings(guild, "enabled_flag", loader),
-                    True,
-                )
-                # group.get_attr("enabled").set(...) invalidates cache too
-                await old_cog.config.guild(guild).get_attr("enabled").set(False)
-                self.assertIs(
-                    await new_cog._read_cached_hot_settings(guild, "enabled_flag", loader),
-                    False,
-                )
-                self.assertEqual(loader.await_count, 4)
 
     async def test_unloading_honeypot_skips_research_dump_and_image_scan(self):
         with TemporaryDirectory() as directory:

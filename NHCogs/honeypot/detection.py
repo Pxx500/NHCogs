@@ -1763,23 +1763,13 @@ async def on_message(
             return False
         batch_key = (message.guild.id, message.id)
         try:
-            async def _load_detection_settings():
-                group = cog.config.guild(message.guild)
-                if await group.get_raw("enabled", default=False) is False:
-                    return False, None
-                loaded = await read_guild_settings(
-                    group, keys=DETECTION_SETTING_KEYS
-                )
-                return loaded.enabled, loaded
-
-            read_cached = getattr(cog, "_read_cached_hot_settings", None)
-            if callable(read_cached):
-                enabled, guild_settings = await read_cached(
-                    message.guild, "detection", _load_detection_settings
-                )
-            else:
-                enabled, guild_settings = await _load_detection_settings()
-            if not enabled or guild_settings is None:
+            group = cog.config.guild(message.guild)
+            if await group.get_raw("enabled", default=False) is False:
+                return False
+            guild_settings = await read_guild_settings(
+                group, keys=DETECTION_SETTING_KEYS
+            )
+            if not guild_settings.enabled:
                 return False
             if await cog._is_protected_member(message.author, message.guild):
                 return False

@@ -532,7 +532,7 @@ class ForumAutopinCommandTests(unittest.IsolatedAsyncioTestCase):
 
         alert_channel = FakeTextChannel()
         guild.channels[alert_channel.id] = alert_channel
-        cog.config.store_for(guild)["alert_channel"] = alert_channel.id
+        await cog._support.log_config.guild(guild).alert_channel.set(alert_channel.id)
 
         self.assertTrue(await cog._send_guild_alert(guild, "delivered"))
         self.assertEqual(alert_channel.sent, ["delivered"])
@@ -542,7 +542,7 @@ class ForumAutopinCommandTests(unittest.IsolatedAsyncioTestCase):
         guild = FakeGuild()
         channel = FakeTextChannel()
         guild.channels[channel.id] = channel
-        cog.config.store_for(guild)["moderation_log_channel"] = channel.id
+        await cog._support.log_config.guild(guild).moderation_log_channel.set(channel.id)
 
         self.assertTrue(
             await cog._send_moderation_log(

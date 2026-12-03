@@ -64,12 +64,14 @@ class DetectionPipelineLifecycleTests(unittest.IsolatedAsyncioTestCase):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
                 cog = honeypot.Honeypot(_Bot(), _operational_support())
-                cog.config._guilds[42] = {
-                    "enabled": False,
-                    "honeypot_channels": [123],
-                    "honeypot_channel": 456,
-                    "imagescan_channel": 789,
-                }
+                await cog.config.guild_from_id(42).set_raw(
+                    value={
+                        "enabled": False,
+                        "honeypot_channels": [123],
+                        "honeypot_channel": 456,
+                        "imagescan_channel": 789,
+                    }
+                )
                 cog._init_imagescan_store = _async_noop
                 cog._run_detection_reconciliation = _async_noop
                 cog._restore_detection_case_views = _async_noop
@@ -77,7 +79,7 @@ class DetectionPipelineLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 await cog.cog_load()
                 try:
                     self.assertEqual(
-                        cog.config._guilds[42],
+                        cog._settings_store._cached_scope("Honeypot", 42),
                         {
                             "enabled": False,
                             "honeypot_channels": [123],
@@ -266,7 +268,7 @@ class DetectionPipelineLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 cog = honeypot.Honeypot(_Bot(), _operational_support())
 
                 self.assertEqual(dict(honeypot.settings.DEFAULTS), EXPECTED_GUILD_DEFAULTS)
-                self.assertEqual(cog.config.defaults, EXPECTED_GUILD_DEFAULTS)
+                self.assertEqual(cog.config._guild_defaults, EXPECTED_GUILD_DEFAULTS)
 
     async def test_guild_settings_never_raise_for_non_mapping_config(self):
         with TemporaryDirectory() as directory:

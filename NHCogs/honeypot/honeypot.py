@@ -1,7 +1,5 @@
 import asyncio
 import logging
-import time
-import types
 import typing
 from collections import defaultdict, deque
 from dataclasses import dataclass
@@ -16,9 +14,10 @@ from redbot.core.bot import Red
 from redbot.core.data_manager import cog_data_path
 from redbot.core.i18n import Translator, cog_i18n
 
-from NHCogs.storage import close_sqlite_async, finish_thread, get_path_coordination
+from NHCogs.storage import close_sqlite_async, finish_thread
 
 from .. import command_overview
+from ..settings_store import resolve_settings_store
 from . import (
     captcha_commands,
     channel_routing,
@@ -114,7 +113,6 @@ IMAGE_SCAN_EXTENSIONS = imagescan.IMAGE_SCAN_EXTENSIONS
 IMAGE_SCAN_MAX_ATTACHMENTS = imagescan.IMAGE_SCAN_MAX_ATTACHMENTS
 DETECTION_ATTACHMENT_TIMEOUT_SECONDS = detection_runtime.DETECTION_ATTACHMENT_TIMEOUT_SECONDS
 DETECTION_HEARTBEAT_INTERVAL_SECONDS = 60.0
-HOT_SETTINGS_CACHE_TTL_SECONDS = 10.0
 RESEARCH_DUMP_PROGRESS_INTERVAL_SECONDS = 30.0
 JOINWATCH_PRUNE_INTERVAL_SECONDS = 24 * 60 * 60
 
@@ -157,174 +155,6 @@ case_evidence_root = review_publication.case_evidence_root
 IMAGE_ATTACHMENT_EXTENSIONS = imagescan.IMAGE_ATTACHMENT_EXTENSIONS
 
 
-
-
-class _InvalidatingAsyncContext:
-    def __init__(
-        self,
-        wrapped: typing.Any,
-        guild_id: int,
-        invalidate: typing.Callable[[int], None],
-    ) -> None:
-        self._wrapped = wrapped
-        self._guild_id = guild_id
-        self._invalidate = invalidate
-
-    def __await__(self):
-        return self._wrapped.__await__()
-
-    async def __aenter__(self):
-        return await self._wrapped.__aenter__()
-
-    async def __aexit__(self, exc_type, exc, tb):
-        try:
-            return await self._wrapped.__aexit__(exc_type, exc, tb)
-        finally:
-            self._invalidate(self._guild_id)
-
-
-class _InvalidatingAllProxy:
-    def __init__(
-        self,
-        raw_all: typing.Any,
-        guild_id: int,
-        invalidate: typing.Callable[[int], None],
-    ) -> None:
-        self._raw_all = raw_all
-        self._guild_id = guild_id
-        self._invalidate = invalidate
-
-    def __call__(self, *args: typing.Any, **kwargs: typing.Any) -> typing.Any:
-        result = self._raw_all(*args, **kwargs)
-        if hasattr(result, "__aenter__") and hasattr(result, "__aexit__"):
-            return _InvalidatingAsyncContext(result, self._guild_id, self._invalidate)
-        return result
-
-    def __getattr__(self, name: str) -> typing.Any:
-        return getattr(self._raw_all, name)
-
-
-class _InvalidatingGroupProxy:
-    _WRITE_METHODS = frozenset({"set", "set_raw", "clear", "clear_raw"})
-    _DIRECT_READ_METHODS = frozenset({"get_raw", "register_guild", "stats"})
-
-    def __init__(
-        self,
-        raw: typing.Any,
-        guild_id: int,
-        invalidate: typing.Callable[[int], None],
-    ) -> None:
-        self._raw = raw
-        self._guild_id = guild_id
-        self._invalidate = invalidate
-
-    def __call__(self, *args: typing.Any, **kwargs: typing.Any) -> typing.Any:
-        result = self._raw(*args, **kwargs)
-        if hasattr(result, "__aenter__") and hasattr(result, "__aexit__"):
-            return _InvalidatingAsyncContext(result, self._guild_id, self._invalidate)
-        return result
-
-    def __getattr__(self, name: str) -> typing.Any:
-        attr = getattr(self._raw, name)
-        if name in self._WRITE_METHODS and callable(attr):
-            async def _wrapped_write(*args: typing.Any, **kwargs: typing.Any) -> typing.Any:
-                try:
-                    return await attr(*args, **kwargs)
-                finally:
-                    self._invalidate(self._guild_id)
-
-            return _wrapped_write
-        if name == "all" and callable(attr):
-            return _InvalidatingAllProxy(attr, self._guild_id, self._invalidate)
-        if name == "get_attr" and callable(attr):
-            def _wrapped_get_attr(*args: typing.Any, **kwargs: typing.Any) -> typing.Any:
-                return _InvalidatingGroupProxy(
-                    attr(*args, **kwargs), self._guild_id, self._invalidate
-                )
-
-            return _wrapped_get_attr
-        if (
-            name.startswith("_")
-            or name in self._DIRECT_READ_METHODS
-            or isinstance(
-                attr,
-                (types.MethodType, types.FunctionType, types.BuiltinFunctionType),
-            )
-        ):
-            return attr
-        if any(callable(getattr(attr, method, None)) for method in self._WRITE_METHODS):
-            return _InvalidatingGroupProxy(attr, self._guild_id, self._invalidate)
-        return attr
-
-
-class _InvalidatingCallableProxy:
-    def __init__(
-        self,
-        raw_callable: typing.Any,
-        kwarg_name: str,
-        guild_id_from_arg: typing.Callable[[typing.Any], int | None],
-        invalidate: typing.Callable[[int | None], None],
-    ) -> None:
-        self._raw_callable = raw_callable
-        self._kwarg_name = kwarg_name
-        self._guild_id_from_arg = guild_id_from_arg
-        self._invalidate = invalidate
-
-    def __call__(self, *args: typing.Any, **kwargs: typing.Any) -> typing.Any:
-        raw_group = self._raw_callable(*args, **kwargs)
-        target = args[0] if args else kwargs.get(self._kwarg_name)
-        guild_id = None if target is None else self._guild_id_from_arg(target)
-        if guild_id is None:
-            return raw_group
-        return _InvalidatingGroupProxy(raw_group, guild_id, self._invalidate)
-
-    def __getattr__(self, name: str) -> typing.Any:
-        return getattr(self._raw_callable, name)
-
-
-class _InvalidatingConfigProxy:
-    def __init__(
-        self,
-        raw: typing.Any,
-        invalidate: typing.Callable[[int | None], None],
-    ) -> None:
-        self._raw = raw
-        self._invalidate = invalidate
-
-    @property
-    def guild(self) -> typing.Any:
-        return _InvalidatingCallableProxy(
-            self._raw.guild,
-            "guild",
-            lambda target: (
-                int(target.id) if getattr(target, "id", None) is not None else None
-            ),
-            self._invalidate,
-        )
-
-    @guild.setter
-    def guild(self, value: typing.Any) -> None:
-        self._raw.guild = value
-        self._invalidate(None)
-
-    @property
-    def guild_from_id(self) -> typing.Any:
-        return _InvalidatingCallableProxy(
-            self._raw.guild_from_id,
-            "guild_id",
-            int,
-            self._invalidate,
-        )
-
-    @guild_from_id.setter
-    def guild_from_id(self, value: typing.Any) -> None:
-        self._raw.guild_from_id = value
-        self._invalidate(None)
-
-    def __getattr__(self, name: str) -> typing.Any:
-        return getattr(self._raw, name)
-
-
 @cog_i18n(_)
 class Honeypot(commands.Cog):
     """Detect and review suspicious activity with honeypot channels, image scanning, and join monitoring."""
@@ -348,14 +178,20 @@ class Honeypot(commands.Cog):
         super().__init__()
         self.bot = bot
         self._support = support
-        self._init_settings_cache()
-
-        self.config = Config.get_conf(
+        self._unloading = False
+        self._settings_store = resolve_settings_store(
+            support, cog_data_path(raw_name="NHCogs")
+        )
+        self._legacy_config = Config.get_conf(
             self,
             identifier=self.CONFIG_IDENTIFIER,
             force_registration=True,
         )
-        self.config.register_guild(**settings.DEFAULTS)
+        self._legacy_config.register_guild(**settings.DEFAULTS)
+        self.config: typing.Any = self._settings_store.namespace(
+            "Honeypot",
+            guild_defaults=settings.DEFAULTS,
+        )
         self._manual_punishment = manual_punishment.ManualPunishmentController(self)
         self._joinwatch_verification = JoinwatchVerification(self)
         self._joinwatch_groups = JoinwatchGroups(self)
@@ -411,95 +247,6 @@ class Honeypot(commands.Cog):
         self._detection_heartbeat_interval_seconds = DETECTION_HEARTBEAT_INTERVAL_SECONDS
         self._detection_operation_handlers = OperationHandlerRegistry()
 
-    @property
-    def config(self) -> typing.Any:
-        return self._config_proxy
-
-    @config.setter
-    def config(self, value: typing.Any) -> None:
-        self._raw_config = value
-        self._config_proxy = _InvalidatingConfigProxy(
-            value, self.invalidate_settings_cache
-        )
-
-    def _init_settings_cache(self) -> None:
-        self._unloading = False
-        self._settings_cache_enabled = False
-        self._settings_coord = get_path_coordination(
-            cog_data_path(self) / "honeypot_settings"
-        )
-        self._settings_cache: dict[
-            tuple[int, int, str], tuple[float, tuple[int, int, int], typing.Any]
-        ] = {}
-
-    def invalidate_settings_cache(self, guild_id: int | None = None) -> None:
-        coord = getattr(self, "_settings_coord", None)
-        if coord is not None:
-            with coord.state_lock:
-                if guild_id is None:
-                    coord.settings_global_generation += 1
-                else:
-                    coord.settings_generations[guild_id] = (
-                        coord.settings_generations.get(guild_id, 0) + 1
-                    )
-        cache = getattr(self, "_settings_cache", None)
-        if cache is None:
-            return
-        if guild_id is None:
-            cache.clear()
-            return
-        stale = [key for key in cache if key[1] == guild_id]
-        for key in stale:
-            cache.pop(key, None)
-
-    def _settings_cache_token(self, guild_id: int) -> tuple[int, int, int]:
-        with self._settings_coord.state_lock:
-            return (
-                id(self._raw_config),
-                self._settings_coord.settings_global_generation,
-                self._settings_coord.settings_generations.get(guild_id, 0),
-            )
-
-    async def _read_cached_hot_settings(
-        self,
-        guild: typing.Any,
-        bucket: str,
-        loader: typing.Callable[[], typing.Awaitable[typing.Any]],
-    ) -> typing.Any:
-        if not self._settings_cache_enabled:
-            return await loader()
-        token = self._settings_cache_token(guild.id)
-        cache_key = (token[0], guild.id, bucket)
-        now = time.monotonic()
-        cached = self._settings_cache.get(cache_key)
-        if cached is not None and cached[1] == token and now < cached[0]:
-            return cached[2]
-        value = await loader()
-        if (
-            self._settings_cache_enabled
-            and self._settings_cache_token(guild.id) == token
-        ):
-            self._settings_cache[cache_key] = (
-                time.monotonic() + HOT_SETTINGS_CACHE_TTL_SECONDS,
-                token,
-                value,
-            )
-        return value
-
-    async def _hot_honeypot_channels(self, guild: typing.Any) -> typing.Sequence[int]:
-        if self._settings_cache_enabled:
-            token = self._settings_cache_token(guild.id)
-            cached = self._settings_cache.get((token[0], guild.id, "detection"))
-            if cached is not None and cached[1] == token and time.monotonic() < cached[0]:
-                _enabled, guild_settings = cached[2]
-                if guild_settings is not None:
-                    return guild_settings.honeypot_channels
-        return await self._read_cached_hot_settings(
-            guild,
-            "honeypot_channels",
-            lambda: self.config.guild(guild).get_raw("honeypot_channels", default=[]),
-        )
-
     async def red_delete_data_for_user(
         self, *, requester: typing.Any, user_id: int
     ) -> None:
@@ -532,7 +279,6 @@ class Honeypot(commands.Cog):
         await self._joinwatch_groups.delete_guild(guild)
         await self._joinwatch_waves.delete_guild(guild)
         self._joinwatch_last_prune.pop(guild.id, None)
-        self.invalidate_settings_cache(guild.id)
         config = self.config.guild(guild)
         await config.set_raw("captcha_panel_channel_id", value=None)
         await config.set_raw("captcha_panel_message_id", value=None)
@@ -601,27 +347,16 @@ class Honeypot(commands.Cog):
         await self._message_registry.forget_channel(channel.guild.id, channel.id)
         await channel_routing.clear_deleted_channel(self, channel)
         await manual_punishment.clear_deleted_channel(self, channel)
-        self.invalidate_settings_cache(channel.guild.id)
 
     @commands.Cog.listener()
     async def on_thread_delete(self, thread: typing.Any) -> None:
         await self._message_registry.forget_channel(thread.guild.id, thread.id)
         await channel_routing.clear_deleted_channel(self, thread)
         await manual_punishment.clear_deleted_channel(self, thread)
-        self.invalidate_settings_cache(thread.guild.id)
 
     @commands.Cog.listener()
     async def on_guild_role_delete(self, role: typing.Any) -> None:
         await manual_punishment.clear_deleted_role(self, role)
-        self.invalidate_settings_cache(role.guild.id)
-
-    async def cog_before_invoke(self, ctx: commands.Context) -> None:
-        if getattr(ctx, "guild", None) is not None:
-            self.invalidate_settings_cache(ctx.guild.id)
-
-    async def cog_after_invoke(self, ctx: commands.Context) -> None:
-        if getattr(ctx, "guild", None) is not None:
-            self.invalidate_settings_cache(ctx.guild.id)
 
     async def cleanup_channel(
         self, ctx: commands.Context, count: int
@@ -1269,9 +1004,11 @@ class Honeypot(commands.Cog):
     async def cog_load(self) -> None:
         await super().cog_load()
         self._unloading = False
-        self.invalidate_settings_cache()
-        self._settings_cache_enabled = True
         try:
+            await self._settings_store.initialize()
+            migrate = getattr(self.config, "migrate_from_red_config", None)
+            if callable(migrate):
+                await migrate(self._legacy_config)
             await self._init_imagescan_store()
             self._message_registry.open(flush_interval=1.0)
             await self._message_registry.initialize()
@@ -1284,8 +1021,6 @@ class Honeypot(commands.Cog):
             await asyncio.to_thread(self._case_store.initialize)
             await self._prune_unknown_guild_config()
         except BaseException:
-            self._settings_cache_enabled = False
-            self.invalidate_settings_cache()
             try:
                 await self._close_stores()
             except BaseException as close_error:
@@ -1479,8 +1214,6 @@ class Honeypot(commands.Cog):
         try:
             cancellation = await self._stop_background_work()
         finally:
-            self._settings_cache_enabled = False
-            self.invalidate_settings_cache()
             try:
                 await self._close_stores()
             finally:
@@ -1838,7 +1571,9 @@ class Honeypot(commands.Cog):
             return
         trigger = self.bot.get_cog("MessageTriggers")
         if trigger is not None and trigger.has_rules(message.guild.id):
-            traps = await self._hot_honeypot_channels(message.guild)
+            traps = await self.config.guild(message.guild).get_raw(
+                "honeypot_channels", default=[]
+            )
             if message.channel.id not in traps:
                 await trigger.respond(message)
 

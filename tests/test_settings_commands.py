@@ -325,7 +325,7 @@ class JoinwatchSettingsFlowTests(unittest.IsolatedAsyncioTestCase):
                     "joinwatch_auto_role_enabled": False,
                     "joinwatch_alert_enabled": True,
                 }
-                cog.config._guilds[100] = config
+                await cog.config.guild_from_id(100).set_raw(value=config)
                 cog._case_store.initialize()
                 alert_channel = SimpleNamespace(send=mock.AsyncMock())
                 cog._get_text_channel_or_thread = mock.Mock(

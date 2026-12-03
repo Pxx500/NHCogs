@@ -242,7 +242,7 @@ class GifDetectorRuntimeTests(unittest.IsolatedAsyncioTestCase):
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
                 gif_detector = import_module("NHCogs.honeypot.gif_detector")
                 cog = honeypot.Honeypot(_Bot(), _operational_support())
-                cog.config.defaults.update(
+                cog.config.register_guild(
                     gif_detector_enabled=True,
                     gif_detector_channels=[10],
                 )
@@ -292,7 +292,7 @@ class GifDetectorRuntimeTests(unittest.IsolatedAsyncioTestCase):
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
                 gif_detector = import_module("NHCogs.honeypot.gif_detector")
                 cog = honeypot.Honeypot(_Bot(), _operational_support())
-                cog.config.defaults.update(
+                cog.config.register_guild(
                     gif_detector_enabled=True,
                     gif_detector_channels=[10],
                 )
@@ -352,7 +352,7 @@ class GifDetectorRuntimeTests(unittest.IsolatedAsyncioTestCase):
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
                 gif_detector = import_module("NHCogs.honeypot.gif_detector")
                 cog = honeypot.Honeypot(_Bot(), _operational_support())
-                cog.config.defaults.update(
+                cog.config.register_guild(
                     gif_detector_enabled=True,
                     gif_detector_channels=[10],
                 )
@@ -423,7 +423,7 @@ class GifDetectorRuntimeTests(unittest.IsolatedAsyncioTestCase):
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
                 gif_detector = import_module("NHCogs.honeypot.gif_detector")
                 cog = honeypot.Honeypot(_Bot(), _operational_support())
-                cog.config.defaults.update(
+                cog.config.register_guild(
                     gif_detector_enabled=True,
                     gif_detector_channels=[10],
                 )
@@ -502,7 +502,7 @@ class GifDetectorRuntimeTests(unittest.IsolatedAsyncioTestCase):
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
                 gif_detector = import_module("NHCogs.honeypot.gif_detector")
                 cog = honeypot.Honeypot(_Bot(), _operational_support())
-                cog.config.defaults.update(
+                cog.config.register_guild(
                     gif_detector_enabled=True,
                     gif_detector_channels=[10],
                 )
@@ -581,7 +581,7 @@ class GifDetectorRuntimeTests(unittest.IsolatedAsyncioTestCase):
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
                 gif_detector = import_module("NHCogs.honeypot.gif_detector")
                 cog = honeypot.Honeypot(_Bot(), _operational_support())
-                cog.config.defaults.update(
+                cog.config.register_guild(
                     gif_detector_enabled=True,
                     gif_detector_channels=[10],
                 )
@@ -623,7 +623,7 @@ class GifDetectorRuntimeTests(unittest.IsolatedAsyncioTestCase):
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
                 gif_detector = import_module("NHCogs.honeypot.gif_detector")
                 cog = honeypot.Honeypot(_Bot(), _operational_support())
-                cog.config.defaults.update(
+                cog.config.register_guild(
                     gif_detector_enabled=True,
                     gif_detector_channels=[10],
                 )
@@ -673,7 +673,7 @@ class GifDetectorRuntimeTests(unittest.IsolatedAsyncioTestCase):
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
                 gif_detector = import_module("NHCogs.honeypot.gif_detector")
                 cog = honeypot.Honeypot(_Bot(), _operational_support())
-                cog.config.defaults.update(
+                cog.config.register_guild(
                     gif_detector_enabled=True,
                     gif_detector_channels=[10],
                 )
@@ -726,7 +726,7 @@ class GifDetectorRuntimeTests(unittest.IsolatedAsyncioTestCase):
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
                 gif_detector = import_module("NHCogs.honeypot.gif_detector")
                 cog = honeypot.Honeypot(_Bot(), _operational_support())
-                cog.config.defaults.update(
+                cog.config.register_guild(
                     gif_detector_enabled=True,
                     gif_detector_channels=[10],
                 )
@@ -756,7 +756,7 @@ class GifDetectorRuntimeTests(unittest.IsolatedAsyncioTestCase):
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
                 gif_detector = import_module("NHCogs.honeypot.gif_detector")
                 cog = honeypot.Honeypot(_Bot(), _operational_support())
-                cog.config.defaults.update(
+                cog.config.register_guild(
                     gif_detector_enabled=True,
                     gif_detector_channels=[10],
                 )
@@ -821,7 +821,7 @@ class GifDetectorRuntimeTests(unittest.IsolatedAsyncioTestCase):
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
                 gif_detector = import_module("NHCogs.honeypot.gif_detector")
                 cog = honeypot.Honeypot(_Bot(), _operational_support())
-                cog.config.defaults.update(
+                cog.config.register_guild(
                     gif_detector_enabled=True,
                     gif_detector_animation_enabled=False,
                     gif_detector_channels=[10],
@@ -1065,7 +1065,7 @@ class GifDetectorRuntimeTests(unittest.IsolatedAsyncioTestCase):
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
                 gif_detector = import_module("NHCogs.honeypot.gif_detector")
                 cog = honeypot.Honeypot(_Bot(), _operational_support())
-                cog.config.defaults.update(
+                cog.config.register_guild(
                     gif_detector_enabled=True,
                     gif_detector_animation_enabled=False,
                     gif_detector_channels=[10],
@@ -1143,7 +1143,7 @@ class GifDetectorRuntimeTests(unittest.IsolatedAsyncioTestCase):
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
                 gif_detector = import_module("NHCogs.honeypot.gif_detector")
                 cog = honeypot.Honeypot(_Bot(), _operational_support())
-                cog.config.defaults.update(
+                cog.config.register_guild(
                     gif_detector_enabled=True,
                     gif_detector_debug_enabled=True,
                     gif_detector_debug_channel=99,
@@ -1207,7 +1207,7 @@ class GifDetectorRuntimeTests(unittest.IsolatedAsyncioTestCase):
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
                 gif_detector = import_module("NHCogs.honeypot.gif_detector")
                 cog = honeypot.Honeypot(_Bot(), _operational_support())
-                cog.config.defaults.update(
+                cog.config.register_guild(
                     gif_detector_enabled=True,
                     gif_detector_animation_enabled=True,
                     gif_detector_channels=[10],
@@ -1531,7 +1531,7 @@ class GifDetectorCommandTests(unittest.IsolatedAsyncioTestCase):
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
                 gif_detector = import_module("NHCogs.honeypot.gif_detector")
                 cog = honeypot.Honeypot(_Bot(), _operational_support())
-                cog.config.defaults.update(
+                cog.config.register_guild(
                     gif_detector_enabled=True,
                     gif_detector_animation_enabled=False,
                     gif_detector_channels=[10],
@@ -1564,7 +1564,7 @@ class GifDetectorCommandTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(rows["Rolling window"], "60 seconds")
                 self.assertEqual(rows["Mute duration"], "3600 seconds")
 
-                cog.config.defaults["gif_detector_channels"] = []
+                cog.config.register_guild(gif_detector_channels=[])
                 await gif_detector.config_gif_detector(cog, ctx)
                 empty_rows = dict(cog._send_config_dump.await_args.args[2])
                 self.assertEqual(empty_rows["Channels"], "Not configured")
@@ -1573,7 +1573,7 @@ class GifDetectorCommandTests(unittest.IsolatedAsyncioTestCase):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
                 cog = honeypot.Honeypot(_Bot(), _operational_support())
-                cog.config.defaults.update(
+                cog.config.register_guild(
                     action="none",
                     fallback_action="none",
                     whitelist_mode="bypass",
@@ -1855,7 +1855,7 @@ class GifDetectorRuntimeEdgeCaseTests(unittest.IsolatedAsyncioTestCase):
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
                 gif_detector = import_module("NHCogs.honeypot.gif_detector")
                 cog = honeypot.Honeypot(_Bot(), _operational_support())
-                cog.config.defaults.update(
+                cog.config.register_guild(
                     gif_detector_enabled=True,
                     gif_detector_animation_enabled=False,
                     gif_detector_channels=[10],
@@ -1903,7 +1903,7 @@ class GifDetectorRuntimeEdgeCaseTests(unittest.IsolatedAsyncioTestCase):
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
                 gif_detector = import_module("NHCogs.honeypot.gif_detector")
                 cog = honeypot.Honeypot(_Bot(), _operational_support())
-                cog.config.defaults.update(
+                cog.config.register_guild(
                     gif_detector_enabled=True,
                     gif_detector_animation_enabled=False,
                     gif_detector_channels=[10],
@@ -2056,7 +2056,7 @@ class GifDetectorRuntimeEdgeCaseTests(unittest.IsolatedAsyncioTestCase):
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
                 gif_detector = import_module("NHCogs.honeypot.gif_detector")
                 cog = honeypot.Honeypot(_Bot(), _operational_support())
-                cog.config.defaults.update(
+                cog.config.register_guild(
                     gif_detector_enabled=True,
                     gif_detector_animation_enabled=True,
                     gif_detector_channels=[10],
@@ -2145,7 +2145,7 @@ class GifDetectorRuntimeEdgeCaseTests(unittest.IsolatedAsyncioTestCase):
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
                 gif_detector = import_module("NHCogs.honeypot.gif_detector")
                 cog = honeypot.Honeypot(_Bot(), _operational_support())
-                cog.config.defaults.update(
+                cog.config.register_guild(
                     gif_detector_enabled=True,
                     gif_detector_channels=[10],
                 )

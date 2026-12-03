@@ -230,7 +230,7 @@ class JoinWatchLiveStateTests(unittest.IsolatedAsyncioTestCase):
             await cog.cog_load()
             try:
                 await cog._joinwatch_restore_task
-                self.assertNotIn("joinwatch_pending_roles", cog.config._guilds[100])
+                self.assertNotIn("joinwatch_pending_roles", await cog.config.guild_from_id(100).all())
             finally:
                 await cog.cog_unload()
 

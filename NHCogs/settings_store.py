@@ -227,10 +227,25 @@ class _NamespaceScope:
 
     async def get_raw(self, *keys: Any, default: Any = _MISSING) -> Any:
         await self._namespace._store.ensure_initialized()
-        merged = self._merged_dict()
         if not keys:
-            return merged
-        found = _extract_nested(merged, keys)
+            return self._merged_dict()
+        top_key = str(keys[0])
+        stored = self._namespace._store._cached_scope(self._namespace.name, self._scope_id)
+        if stored is not None and top_key in stored:
+            top_val = stored[top_key]
+            if isinstance(top_val, Mapping) and isinstance(self._defaults.get(top_key), dict):
+                base: Any = _merge_defaults(self._defaults[top_key], top_val)
+            else:
+                base = deepcopy(top_val)
+        elif top_key in self._defaults:
+            base = deepcopy(self._defaults[top_key])
+        else:
+            if default is _MISSING:
+                raise KeyError(keys)
+            return deepcopy(default)
+        if len(keys) == 1:
+            return base
+        found = _extract_nested(base, keys[1:])
         if found is _MISSING:
             if default is _MISSING:
                 raise KeyError(keys)

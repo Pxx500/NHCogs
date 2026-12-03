@@ -441,3 +441,121 @@ class Stage3ACogMigrationTests(unittest.IsolatedAsyncioTestCase):
             await reopened_cog.config.migrate_from_red_config(reopened_cog._legacy_config)
             self.assertEqual(await reopened_cog.config.guild_from_id(42).ticket_channel_id(), 100)
             self.assertEqual(await reopened_cog.config.guild_from_id(42).participant_role_ids(), [200])
+
+    async def test_nhmisc_log_and_cog_settings_migrate_once_and_persist(self) -> None:
+        guild = FakeGuild()
+        bot = SimpleNamespace(
+            get_channel=guild.channels.get,
+            get_guild=lambda gid: guild if gid == guild.id else None,
+            guilds=[],
+        )
+        legacy_nhmisc = FakeConfigRoot()
+        legacy_nhmisc.store_for(guild).update(
+            moderation_log_channel=42,
+            alert_channel=43,
+            bot_proxy_channel=44,
+            bot_proxy_enabled=False,
+            vcjumping_visit_count=7,
+            forum_autopin_channel_ids=[101, 102],
+        )
+
+        support = make_support(bot, legacy_nhmisc, self.path, error_config=FakeConfigRoot())
+        await support.cog_load()
+        support.log_config.register_guild(
+            bot_proxy_channel=None,
+            bot_proxy_enabled=True,
+            vcjumping_visit_count=4,
+            forum_autopin_channel_ids=[],
+        )
+        self.assertEqual(await support.log_config.guild(guild).moderation_log_channel(), 42)
+        self.assertEqual(await support.log_config.guild(guild).alert_channel(), 43)
+        self.assertEqual(await support.log_config.guild(guild).bot_proxy_channel(), 44)
+        self.assertIs(await support.log_config.guild(guild).bot_proxy_enabled(), False)
+        self.assertEqual(await support.log_config.guild(guild).vcjumping_visit_count(), 7)
+        self.assertEqual(await support.log_config.guild(guild).forum_autopin_channel_ids(), [101, 102])
+        await support.cog_unload()
+
+        # Reopen with an empty legacy NHMisc config: all settings survive from settings.sqlite
+        reopened = make_support(bot, FakeConfigRoot(), self.path, error_config=FakeConfigRoot())
+        await reopened.cog_load()
+        reopened.log_config.register_guild(
+            bot_proxy_channel=None,
+            bot_proxy_enabled=True,
+            vcjumping_visit_count=4,
+            forum_autopin_channel_ids=[],
+        )
+        self.assertEqual(await reopened.log_config.guild(guild).moderation_log_channel(), 42)
+        self.assertEqual(await reopened.log_config.guild(guild).bot_proxy_channel(), 44)
+        self.assertIs(await reopened.log_config.guild(guild).bot_proxy_enabled(), False)
+        self.assertEqual(await reopened.log_config.guild(guild).vcjumping_visit_count(), 7)
+        self.assertEqual(
+            await reopened.log_config.guild(guild).forum_autopin_channel_ids(), [101, 102]
+        )
+        await reopened.cog_unload()
+
+    async def test_honeypot_migrates_legacy_settings_prunes_unknown_keys_and_persists(self) -> None:
+        with _isolated_honeypot_modules(self.path) as honeypot_mod:
+            redbot_core = sys.modules["redbot.core"]
+            IsolatedSettingsStore = importlib.import_module("NHCogs.settings_store").SettingsStore
+
+            shared_store = IsolatedSettingsStore(self.path)
+            support = SimpleNamespace(
+                settings_store=shared_store,
+                operational_errors=SimpleNamespace(delete_guild=mock.AsyncMock()),
+                handle_command_error=mock.AsyncMock(),
+                report_operational_error=mock.AsyncMock(),
+                report_global_error=mock.AsyncMock(),
+                schedule_error=mock.Mock(),
+            )
+            bot = SimpleNamespace(user=SimpleNamespace(id=1), guilds=[])
+
+            legacy_hp = FakeConfigRoot()
+            legacy_hp.store_for(SimpleNamespace(id=10)).update(
+                enabled=True,
+                honeypot_channels=[400, 401],
+                stats={"detections": 12},
+                manual_punishment_roles={"500": {"role_id": 600}},
+                retired_firstpost_flag=True,
+            )
+
+            with mock.patch.object(redbot_core.Config, "get_conf", return_value=legacy_hp):
+                cog = honeypot_mod.Honeypot(bot, support)
+            self.assertIs(cog._settings_store, shared_store)
+            await cog._settings_store.initialize()
+            await cog.config.migrate_from_red_config(cog._legacy_config)
+            await cog._prune_unknown_guild_config()
+
+            self.assertIs(await cog.config.guild_from_id(10).enabled(), True)
+            self.assertEqual(await cog.config.guild_from_id(10).honeypot_channels(), [400, 401])
+            stats = await cog.config.guild_from_id(10).stats()
+            self.assertEqual(stats["detections"], 12)
+            self.assertEqual(stats["banned"], 0)
+            self.assertEqual(
+                await cog.config.guild_from_id(10).manual_punishment_roles(),
+                {"500": {"role_id": 600}},
+            )
+            self.assertNotIn("retired_firstpost_flag", await cog.config.guild_from_id(10).all())
+            # Legacy Red Config stays untouched as a rollback snapshot
+            self.assertTrue(legacy_hp.stores[10]["retired_firstpost_flag"])
+
+            # Mutate nested stats via async with and verify persistence after reload
+            async with cog.config.guild_from_id(10).stats() as live_stats:
+                live_stats["detections"] += 3
+
+            reopened_support = SimpleNamespace(
+                settings_store=IsolatedSettingsStore(self.path),
+                operational_errors=SimpleNamespace(delete_guild=mock.AsyncMock()),
+                handle_command_error=mock.AsyncMock(),
+                report_operational_error=mock.AsyncMock(),
+                report_global_error=mock.AsyncMock(),
+                schedule_error=mock.Mock(),
+            )
+            with mock.patch.object(
+                redbot_core.Config, "get_conf", return_value=FakeConfigRoot()
+            ):
+                reopened = honeypot_mod.Honeypot(bot, reopened_support)
+            await reopened._settings_store.initialize()
+            await reopened.config.migrate_from_red_config(reopened._legacy_config)
+            self.assertIs(await reopened.config.guild_from_id(10).enabled(), True)
+            self.assertEqual(await reopened.config.guild_from_id(10).honeypot_channels(), [400, 401])
+            self.assertEqual((await reopened.config.guild_from_id(10).stats())["detections"], 15)

@@ -65,9 +65,10 @@ class OperationalSupportTests(unittest.IsolatedAsyncioTestCase):
         support = make_support(SimpleNamespace(), old_config, error_config=common_config)
 
         self.assertIs(support._legacy_error_config, common_config)
-        self.assertIs(support.log_config, old_config)
-        self.assertIsNot(support.config, old_config)
+        self.assertIs(support._legacy_log_config, old_config)
+        self.assertIsNot(support.config, support.log_config)
         self.assertEqual(support.config.name, "OperationalSupport")
+        self.assertEqual(support.log_config.name, "NHMisc")
 
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
@@ -122,7 +123,7 @@ class OperationalSupportTests(unittest.IsolatedAsyncioTestCase):
     async def test_moderation_logs_keep_private_destination_and_suppress_mentions(self):
         channel = FakeTextChannel()
         self.guild.channels[channel.id] = channel
-        self.config.store_for(self.guild)["moderation_log_channel"] = channel.id
+        await self.support.log_config.guild(self.guild).moderation_log_channel.set(channel.id)
 
         delivered = await self.support.send_moderation_log(self.guild, "<@42> <@&73>")
 
@@ -134,7 +135,7 @@ class OperationalSupportTests(unittest.IsolatedAsyncioTestCase):
         channel = FakeTextChannel()
         channel.permissions_for = lambda _role: SimpleNamespace(view_channel=True)
         self.guild.channels[channel.id] = channel
-        self.config.store_for(self.guild)["moderation_log_channel"] = channel.id
+        await self.support.log_config.guild(self.guild).moderation_log_channel.set(channel.id)
 
         self.assertFalse(await self.support.send_moderation_log(self.guild, "private log"))
         self.assertEqual(channel.sent, [])
@@ -243,7 +244,7 @@ class OperationalSupportTests(unittest.IsolatedAsyncioTestCase):
         channel.guild = self.guild
         channel.send = mock.AsyncMock(side_effect=discord.HTTPException("send failed"))
         self.guild.channels[channel.id] = channel
-        self.config.store_for(self.guild)["moderation_log_channel"] = channel.id
+        await self.support.log_config.guild(self.guild).moderation_log_channel.set(channel.id)
 
         self.assertFalse(await self.support.send_moderation_log(self.guild, "private log"))
         self.assertEqual(await self.support.operational_errors.active_count(self.guild.id), 1)
