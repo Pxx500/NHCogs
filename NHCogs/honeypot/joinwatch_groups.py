@@ -385,28 +385,32 @@ class JoinwatchGroups:
                 earliest=int((observed - RAID_ARRIVAL_RETENTION).timestamp()), backfill_from=backfill_from,
                 extend_until=deadline, group_matches=matches if group_enabled else (),
             )
-        if backfill_from is not None and active:
-            await self._log_raid_start(guild, len(peers), backfill_from, deadline)
+            if backfill_from is not None and active:
+                if until:
+                    await self._log_raid(guild, "JoinWatch raid ended")
+                await self._log_raid(guild, "JoinWatch raid detected")
         return candidates, active
 
-    async def _log_raid_start(self, guild, count, start, deadline):
+    async def _log_raid(self, guild, message):
         try:
             channel_id = await self.cog.config.guild(guild).captcha_log_channel()
             channel = self.cog._get_text_channel_or_thread(guild, channel_id) if channel_id else None
             if channel and self.cog._channel_is_private(guild, channel):
-                await channel.send(
-                    f"JoinWatch raid started with {count} matching accounts. "
-                    f"Verification covers arrivals since <t:{start}:t> and ends <t:{deadline}:R> "
-                    "unless another group is flagged",
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
+                await channel.send(message, allowed_mentions=discord.AllowedMentions.none())
         except discord.HTTPException:
-            logging.getLogger(__name__).exception("Could not post the raid start for guild %s", guild.id)
+            logging.getLogger(__name__).exception("Could not post the raid notice for guild %s", guild.id)
 
     async def set_raid(self, guild, enabled):
         async with self._raid_workers.setdefault(guild.id, asyncio.Lock()), self._lock(guild):
-            await asyncio.to_thread(self.cog._case_store.set_raid, guild.id, enabled,
-                                    datetime.now(timezone.utc) - RAID_ARRIVAL_RETENTION)
+            ended = await asyncio.to_thread(self.cog._case_store.set_raid, guild.id, enabled,
+                                            datetime.now(timezone.utc) - RAID_ARRIVAL_RETENTION)
+            if ended:
+                await self._log_raid(guild, "JoinWatch raid ended")
+
+    async def end_expired_raid(self, guild, now):
+        async with self._lock(guild):
+            if await asyncio.to_thread(self.cog._case_store.end_expired_raid, guild.id, now):
+                await self._log_raid(guild, "JoinWatch raid ended")
 
     async def drain_raid(self, guild):
         store = self.cog._case_store

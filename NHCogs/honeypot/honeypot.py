@@ -1600,8 +1600,16 @@ class Honeypot(commands.Cog):
 
     @tasks.loop(seconds=5)
     async def joinwatch_raid_loop(self) -> None:
+        now = int(datetime.now(timezone.utc).timestamp())
+        try:
+            expired = await asyncio.to_thread(self._case_store.expired_raids, now)
+        except Exception:
+            log.exception("Could not check for expired JoinWatch raids")
+            expired = set()
         for guild in self.bot.guilds:
             try:
+                if guild.id in expired and not await self.bot.cog_disabled_in_guild(self, guild):
+                    await self._joinwatch_groups.end_expired_raid(guild, now)
                 await self._joinwatch_groups.drain_raid(guild)
             except Exception as error:
                 await self._record_operational_failure(guild.id, "joinwatch_raid", str(error))

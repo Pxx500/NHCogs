@@ -236,7 +236,7 @@ class JoinwatchHistoryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(set(store.raid_queue(guild.id)), {base - 40 * day, *range(base, base + 5)})
             self.assertEqual(store.raid_until(guild.id), int(now.timestamp()) + 23 * 60)
             channel.send.assert_awaited_once()
-            self.assertIn(f"<t:{int(now.timestamp()) - 600}:t>", channel.send.await_args.args[0])
+            self.assertEqual(channel.send.await_args.args[0], "JoinWatch raid detected")
             owner = groups.JoinwatchGroups(cog)
             other = base - 9 * day
             await join(other, 16)
@@ -247,10 +247,37 @@ class JoinwatchHistoryTests(unittest.IsolatedAsyncioTestCase):
             await join(base - 20 * day, 32)
             self.assertEqual(store.raid_until(guild.id), int(now.timestamp()) + 33 * 60)
             self.assertEqual(await join(base - 21 * day, 33), ((), False))
+            original_deadline = int(now.timestamp()) + 23 * 60
+            current_deadline = int(now.timestamp()) + 33 * 60
+            self.assertEqual(store.expired_raids(original_deadline), set())
+            await owner.end_expired_raid(guild, original_deadline)
             channel.send.assert_awaited_once()
+            self.assertEqual(store.expired_raids(current_deadline), {guild.id})
+            await owner.end_expired_raid(guild, current_deadline)
+            await owner.end_expired_raid(guild, current_deadline)
             await owner.set_raid(guild, False)
+            self.assertEqual([call.args[0] for call in channel.send.await_args_list],
+                             ["JoinWatch raid detected", "JoinWatch raid ended"])
             self.assertEqual(store.raid_queue(guild.id), ())
             self.assertIsNone(store.raid_until(guild.id))
+
+    async def test_disarming_an_active_raid_logs_the_end_once(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)):
+            groups = importlib.import_module("NHCogs.honeypot.joinwatch_groups")
+            store = _history_store(directory)
+            guild = SimpleNamespace(id=123)
+            channel = SimpleNamespace(send=AsyncMock())
+            cfg = SimpleNamespace(captcha_log_channel=_Value(55))
+            cog = SimpleNamespace(config=SimpleNamespace(guild=lambda _: cfg), _case_store=store,
+                                  _get_text_channel_or_thread=lambda *_: channel, _channel_is_private=lambda *_: True)
+            owner = groups.JoinwatchGroups(cog)
+            await owner.set_raid(guild, True)
+            store.observe_raid_join(guild.id, 5, observed=1000, earliest=400, backfill_from=400,
+                                    extend_until=1900, group_matches=())
+            await owner.set_raid(guild, False)
+            await owner.set_raid(guild, False)
+            channel.send.assert_awaited_once()
+            self.assertEqual(channel.send.await_args.args, ("JoinWatch raid ended",))
 
     async def test_observed_joins_survive_owner_restart_and_rejoin_never_inflates_cohort(self):
         with TemporaryDirectory() as directory:
