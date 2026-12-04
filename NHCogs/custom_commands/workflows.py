@@ -2,12 +2,20 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from io import BytesIO
 from typing import Any
 
 import discord
 from redbot.core import commands
+
+from NHCogs.editor_threads import (
+    EDITOR_TIMEOUT_SECONDS,
+    EditorThreadActivity,
+    complete_editor_save,
+    open_editor_thread,
+    record_editor_save,
+)
 
 from .arguments import ArgumentSignatureError, argument_signature
 from .catalog import (
@@ -23,7 +31,7 @@ from .catalog import (
 )
 from .presentation import present_exact_response
 
-SESSION_TIMEOUT_SECONDS = 30 * 60
+SESSION_TIMEOUT_SECONDS = EDITOR_TIMEOUT_SECONDS
 RESPONSES_PER_PAGE = 5
 DASHBOARD_PREVIEW_LENGTH = 160
 ACCESS_ITEMS_PER_KIND = 3
@@ -45,10 +53,19 @@ class WorkflowDraft:
     access: AccessRules = field(default_factory=AccessRules)
     expected_revision: int | None = None
     pending_replacement: int | None = None
+    original: dict | None = None
+
+    def edit_record(self):
+        return {
+            "name": self.name,
+            "responses": [asdict(response) for response in self.responses],
+            "cooldowns": dict(self.cooldowns),
+            "access": asdict(self.access),
+        }
 
     @classmethod
     def from_command(cls, command: CustomCommand) -> WorkflowDraft:
-        return cls(
+        draft = cls(
             name=command.name,
             responses=[
                 ResponseDraft(
@@ -62,6 +79,8 @@ class WorkflowDraft:
             access=command.access,
             expected_revision=command.revision,
         )
+        draft.original = {**draft.edit_record(), "revision": command.revision}
+        return draft
 
     def add_response(self, content: str) -> int:
         self._validate_content(content)
@@ -159,10 +178,21 @@ class WorkflowDraft:
         return index
 
 
-class AccessModal(discord.ui.Modal):
-    def __init__(self, session: WorkflowSession):
-        super().__init__(title="Command access")
+class WorkflowModal(discord.ui.Modal):
+    def __init__(self, session: WorkflowSession, *, title: str):
+        super().__init__(title=title)
         self._session = session
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        return await self._session.check_interaction(interaction)
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        await self._session.report_interaction_error(interaction, error)
+
+
+class AccessModal(WorkflowModal):
+    def __init__(self, session: WorkflowSession):
+        super().__init__(session, title="Command access")
         access = session.draft.access
 
         self.users = discord.ui.UserSelect(
@@ -238,14 +268,10 @@ class AccessModal(discord.ui.Modal):
         await interaction.response.defer()
         await self._session.update_dashboard()
 
-    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
-        await self._session.report_interaction_error(interaction, error)
 
-
-class ResponseModal(discord.ui.Modal):
+class ResponseModal(WorkflowModal):
     def __init__(self, session: WorkflowSession, *, editing: bool):
-        super().__init__(title="Edit response" if editing else "Add response")
-        self._session = session
+        super().__init__(session, title="Edit response" if editing else "Add response")
         self._editing = editing
         default = None
         if editing:
@@ -275,20 +301,14 @@ class ResponseModal(discord.ui.Modal):
         await interaction.response.defer()
         await self._session.update_dashboard()
 
-    async def on_error(
-        self,
-        interaction: discord.Interaction,
-        error: Exception,
-    ) -> None:
-        await self._session.report_interaction_error(interaction, error)
 
-
-class NumberModal(discord.ui.Modal):
+class NumberModal(WorkflowModal):
     def __init__(self, session: WorkflowSession, *, action: str):
         if action not in {"weight", "move"}:
             raise ValueError("Unknown workflow number action")
-        super().__init__(title="Set response weight" if action == "weight" else "Move response")
-        self._session = session
+        super().__init__(
+            session, title="Set response weight" if action == "weight" else "Move response"
+        )
         self._action = action
         selected = session._require_selection()
         current = session.draft.responses[selected]
@@ -326,13 +346,6 @@ class NumberModal(discord.ui.Modal):
         self._session.delete_confirmation_index = None
         await interaction.response.defer()
         await self._session.update_dashboard()
-
-    async def on_error(
-        self,
-        interaction: discord.Interaction,
-        error: Exception,
-    ) -> None:
-        await self._session.report_interaction_error(interaction, error)
 
 
 class WorkflowView(discord.ui.View):
@@ -421,14 +434,7 @@ class WorkflowView(discord.ui.View):
         self.add_item(access_button)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id == self._session.opener_id:
-            self._session.touch()
-            return True
-        await interaction.response.send_message(
-            "Only the moderator who opened this session can use these controls",
-            ephemeral=True,
-        )
-        return False
+        return await self._session.check_interaction(interaction)
 
     async def _select_response(self, interaction: discord.Interaction) -> None:
         select = next(
@@ -491,8 +497,7 @@ class WorkflowView(discord.ui.View):
         await self._session.save(interaction)
 
     async def _cancel(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer()
-        await self._session.finish("Cancelled")
+        await self._session.cancel(interaction)
 
     async def on_error(
         self,
@@ -520,7 +525,9 @@ class WorkflowSession:
         self.dashboard: discord.Message | None = None
         self.status = "Editing"
         self.validation_error: str | None = None
+        self.thread_activity = EditorThreadActivity()
         self.finished = False
+        self.submitting = False
         self.page = 0
         self.selected_index: int | None = None
         self.delete_confirmation_index: int | None = None
@@ -616,10 +623,28 @@ class WorkflowSession:
             self._timeout_task.cancel()
         self._timeout_task = asyncio.create_task(self._expire_after_inactivity())
 
+    async def check_interaction(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.opener_id:
+            feedback = "Only the moderator who opened this editor can change it"
+        elif not interaction.permissions.manage_messages:
+            feedback = "Manage Messages is required"
+        else:
+            if not self.finished and not self.submitting and not await self._manager.available(interaction):
+                return False
+            if not self.finished and not self.submitting:
+                self.touch()
+                self.thread_activity.touch(self.thread)
+                return True
+            feedback = "This editor has closed" if self.finished else "The editor is busy"
+        await interaction.response.send_message(feedback, ephemeral=True)
+        return False
+
     async def _expire_after_inactivity(self) -> None:
         try:
             await asyncio.sleep(self._manager.session_timeout_seconds)
         except asyncio.CancelledError:
+            return
+        if self.submitting:
             return
         try:
             await self.finish("Timed out")
@@ -745,7 +770,12 @@ class WorkflowSession:
         )
 
     async def handle_message(self, message: discord.Message) -> None:
-        if self.finished or message.author.id != self.opener_id:
+        if (
+            self.finished
+            or self.submitting
+            or message.author.id != self.opener_id
+            or not self.thread.permissions_for(message.author).manage_messages
+        ):
             return
         self.touch()
         pending_replacement = self.draft.pending_replacement
@@ -780,29 +810,25 @@ class WorkflowSession:
             await self.dashboard.edit(embed=self.render_embed(), view=self.view)
 
     async def save(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer(ephemeral=True)
+        if self.finished or self.submitting:
+            return
+        self.submitting = True
         try:
-            if self.draft.expected_revision is None:
-                await self._manager.catalog.create(
-                    guild_id=self.thread.guild.id,
-                    name=self.draft.name,
-                    author_id=self.opener_id,
-                    author_name=self.opener_name,
-                    responses=tuple(self.draft.responses),
-                    cooldowns=self.draft.cooldowns,
-                    access=self.draft.access,
-                )
-            else:
-                await self._manager.catalog.edit(
-                    guild_id=self.thread.guild.id,
-                    name=self.draft.name,
-                    expected_revision=self.draft.expected_revision,
-                    editor_id=self.opener_id,
-                    editor_name=self.opener_name,
-                    responses=tuple(self.draft.responses),
-                    cooldowns=self.draft.cooldowns,
-                    access=self.draft.access,
-                )
+            await self._submit(interaction)
+        finally:
+            self.submitting = False
+            if not self.finished:
+                self.touch()
+
+    async def _submit(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True)
+        subject = f"custom command `{self.draft.name}`"
+        try:
+            async with record_editor_save(
+                self._manager.support, self.thread, self.opener_id, subject,
+                before=self.draft.original, after=self.draft.edit_record(),
+            ) as receipt:
+                saved = await self._write_draft()
         except StaleRevision:
             self.validation_error = (
                 "This command changed after you opened this session, start a new edit session"
@@ -810,32 +836,72 @@ class WorkflowSession:
             await interaction.followup.send(self.validation_error, ephemeral=True)
             await self.update_dashboard()
             return
-        except CatalogError as error:
+        except (CatalogError, commands.UserFeedbackCheckFailure) as error:
             self.validation_error = str(error)
             await interaction.followup.send(self.validation_error, ephemeral=True)
             await self.update_dashboard()
             return
-        await self._manager.log_moderation_action(
-            self.thread.guild,
-            (
-                f"{self.opener_name} saved custom command `{self.draft.name}` "
-                f"in {self.thread.mention}"
-            ),
+        self._close("Saved")
+        retained = await complete_editor_save(
+            self.thread, receipt, subject, self.opener_id, saved.revision
         )
-        await self.finish("Saved")
+        if retained:
+            await self._archive(retained)
 
-    async def finish(self, status: str) -> None:
-        if self.finished:
+    async def _write_draft(self) -> CustomCommand:
+        values = {
+            "guild_id": self.thread.guild.id,
+            "name": self.draft.name,
+            "responses": tuple(self.draft.responses),
+            "cooldowns": self.draft.cooldowns,
+            "access": self.draft.access,
+        }
+        if self.draft.expected_revision is None:
+            return await self._manager.catalog.create(
+                **values, author_id=self.opener_id, author_name=self.opener_name,
+            )
+        return await self._manager.catalog.edit(
+            **values, expected_revision=self.draft.expected_revision,
+            editor_id=self.opener_id, editor_name=self.opener_name,
+        )
+
+    async def cancel(self, interaction: discord.Interaction) -> None:
+        if self.finished or self.submitting:
             return
+        self.submitting = True
+        try:
+            await interaction.response.defer()
+            await self.finish("Cancelled")
+        finally:
+            self.submitting = False
+            if not self.finished:
+                self.touch()
+
+    def _close(self, status: str) -> None:
         self.finished = True
+        self.thread_activity.stop()
         current_task = asyncio.current_task()
         if self._timeout_task is not None and self._timeout_task is not current_task:
             self._timeout_task.cancel()
         self._timeout_task = None
         self.status = status
+        self.view.stop()
+        self._manager.remove(self.thread.id)
+
+    async def finish(self, status: str) -> None:
+        if not self.finished:
+            self._close(status)
+            await self._archive(status)
+
+    async def _archive(self, status: str) -> None:
         if self.dashboard is not None:
             try:
-                await self.dashboard.edit(embed=self.render_embed(), view=None)
+                await self.dashboard.edit(
+                    content=status,
+                    embed=None,
+                    view=None,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
             except Exception as error:
                 await self._manager._report_failure(
                     guild_id=self.thread.guild.id,
@@ -844,8 +910,6 @@ class WorkflowSession:
                     thread_id=self.thread.id,
                     message_id=self.dashboard.id,
                 )
-        self.view.stop()
-        self._manager.remove(self.thread.id)
         try:
             await self.thread.edit(archived=True, locked=True)
         except discord.HTTPException as error:
@@ -874,11 +938,13 @@ class WorkflowManager:
         catalog: CustomCommandCatalog,
         support: Any,
         *,
+        available,
         logger: logging.Logger,
         session_timeout_seconds: float = SESSION_TIMEOUT_SECONDS,
     ):
         self.catalog = catalog
-        self._support = support
+        self.available = available
+        self.support = support
         self._operational_errors = support.operational_errors
         self.logger = logger
         self.session_timeout_seconds = session_timeout_seconds
@@ -889,36 +955,23 @@ class WorkflowManager:
         ctx: Any,
         draft: WorkflowDraft,
     ) -> WorkflowSession:
-        if ctx.channel.type not in (discord.ChannelType.text, discord.ChannelType.news):
-            raise commands.UserFeedbackCheckFailure("Only allowed in standard text channels")
-        thread = await ctx.message.create_thread(
-            name=f"customcom-{draft.name}"[:100],
-            auto_archive_duration=60,
-        )
-        session = WorkflowSession(
-            self,
-            thread=thread,
-            opener=ctx.author,
-            draft=draft,
-        )
-        try:
+        async def report_cleanup_error(thread, error):
+            await self._report_failure(
+                guild_id=thread.guild.id,
+                action="clean up failed custom command workflow",
+                error=error,
+                thread_id=thread.id,
+            )
+
+        async with open_editor_thread(
+            ctx, "Custom command editor", report_cleanup_error=report_cleanup_error
+        ) as thread:
+            session = WorkflowSession(self, thread=thread, opener=ctx.author, draft=draft)
             session.dashboard = await thread.send(
-                f"Editing started by {ctx.author}",
                 embed=session.render_embed(),
                 view=session.view,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
-        except Exception:
-            try:
-                await thread.edit(archived=True, locked=True)
-            except Exception as cleanup_error:
-                await self._report_failure(
-                    guild_id=thread.guild.id,
-                    action="clean up failed custom command workflow",
-                    error=cleanup_error,
-                    thread_id=thread.id,
-                )
-            raise
         self._sessions[thread.id] = session
         session.touch()
         return session
@@ -939,7 +992,7 @@ class WorkflowManager:
     async def close_all(self) -> None:
         for session in tuple(self._sessions.values()):
             try:
-                await session.finish("Reloaded")
+                await session.finish("Editor closed")
             except Exception as error:
                 await self._report_failure(
                     guild_id=session.thread.guild.id,
@@ -947,16 +1000,6 @@ class WorkflowManager:
                     error=error,
                     thread_id=session.thread.id,
                 )
-
-    async def log_moderation_action(self, guild: Any, content: str) -> None:
-        try:
-            await self._support.send_moderation_log(guild, content)
-        except Exception as error:
-            await self._report_failure(
-                guild_id=guild.id,
-                action="publish custom command moderator log",
-                error=error,
-            )
 
     async def _report(
         self,

@@ -1,14 +1,20 @@
-"""Public thread editor for a single moderator's trigger draft."""
+"""Private thread editor for a single moderator's trigger draft."""
 
 import asyncio
-from dataclasses import replace
+from dataclasses import asdict, replace
 
 import discord
+from redbot.core import commands
 
+from ..editor_threads import (
+    EDITOR_TIMEOUT_SECONDS,
+    EditorThreadActivity,
+    complete_editor_save,
+    record_editor_save,
+)
 from .rules import MAX_RESPONSE
 
 QUIET = discord.AllowedMentions.none()
-EDITOR_SECONDS = 1800
 NAME_LIMIT = 100
 PHRASE_LIMIT = 2000
 
@@ -45,7 +51,7 @@ def rule_embed(guild, rule):
 
 class FieldModal(discord.ui.Modal):
     def __init__(self, editor, field, label, maximum):
-        super().__init__(title=label, timeout=EDITOR_SECONDS)
+        super().__init__(title=label, timeout=EDITOR_TIMEOUT_SECONDS)
         self.editor = editor
         self.field = field
         self.entry = discord.ui.TextInput(
@@ -65,12 +71,14 @@ class FieldModal(discord.ui.Modal):
 
 class Editor(discord.ui.View):
     def __init__(self, cog, owner, thread, draft):
-        super().__init__(timeout=EDITOR_SECONDS)
+        super().__init__(timeout=None)
         self.cog = cog
         self.owner = owner
         self.thread = thread
         self.draft = draft
+        self.original = asdict(draft) if draft.id else None
         self.message = None
+        self.thread_activity = EditorThreadActivity()
         self.closed = False
         self.submitting = False
         self.deadline = None
@@ -90,13 +98,20 @@ class Editor(discord.ui.View):
             self.remove_item(self.state)
 
     async def interaction_check(self, interaction):
-        if self.closed or self.submitting or self.is_finished():
-            await notice(interaction, "This editor has closed")
-            return False
         if interaction.user.id != self.owner:
             await notice(interaction, "Only the moderator who opened this editor can change it")
             return False
-        return await self.cog.authorized(interaction)
+        if not await self.cog.authorized(interaction):
+            return False
+        if self.closed or self.is_finished():
+            await notice(interaction, "This editor has closed")
+            return False
+        if self.submitting:
+            await notice(interaction, "The editor is busy")
+            return False
+        self.touch()
+        self.thread_activity.touch(self.thread)
+        return True
 
     async def refresh(self, interaction):
         await interaction.response.edit_message(
@@ -136,13 +151,25 @@ class Editor(discord.ui.View):
         draft = self.draft
         try:
             await interaction.response.defer()
-            saved = await self.cog.save(interaction.guild, draft)
-        except ValueError as error:
+            subject = f"trigger `{draft.name}`"
+            async with record_editor_save(
+                self.cog.support, self.thread, self.owner, subject,
+                before=self.original,
+                after={key: value for key, value in asdict(draft).items() if key not in {"id", "revision"}},
+            ) as receipt:
+                saved = await self.cog.save(interaction.guild, draft)
+        except (ValueError, commands.UserFeedbackCheckFailure) as error:
             await notice(interaction, str(error))
-            return
+        else:
+            self._close()
+            retained = await complete_editor_save(
+                self.thread, receipt, f"{subject} (id:{saved.id})", self.owner, saved.revision
+            )
+            if retained:
+                await self._archive(retained)
         finally:
             self.submitting = False
-        await self.finish(f"Saved `{saved.name}` (id:{saved.id})")
+            self.touch()
 
     @discord.ui.button(label="Cancel", row=3)
     async def cancel(self, interaction, button):
@@ -151,18 +178,25 @@ class Editor(discord.ui.View):
         self.submitting = True
         try:
             await interaction.response.defer()
-            await self.finish("Changes discarded")
+            await self.finish("Cancelled")
         finally:
             self.submitting = False
+            self.touch()
 
-    async def finish(self, result):
-        if self.closed:
-            return
+    def _close(self):
         self.closed = True
+        self.thread_activity.stop()
         self.stop()
         if self.deadline:
             self.deadline.cancel()
         self.cog.editors.discard(self)
+
+    async def finish(self, result):
+        if not self.closed:
+            self._close()
+            await self._archive(result)
+
+    async def _archive(self, result):
         try:
             if self.message:
                 await self.message.edit(
@@ -171,18 +205,22 @@ class Editor(discord.ui.View):
         finally:
             await self.thread.edit(archived=True, locked=True)
 
-    def start_deadline(self):
+    def touch(self):
+        if self.closed:
+            return
+        if self.deadline:
+            self.deadline.cancel()
         loop = asyncio.get_running_loop()
-        self.deadline = loop.call_later(EDITOR_SECONDS, lambda: loop.create_task(self.on_timeout()))
+        self.deadline = loop.call_later(
+            EDITOR_TIMEOUT_SECONDS, lambda: loop.create_task(self.on_timeout())
+        )
 
     async def on_timeout(self):
         if self.submitting:
-            self.deadline = asyncio.get_running_loop().call_later(
-                1, lambda: asyncio.create_task(self.on_timeout())
-            )
+            self.touch()
             return
         try:
-            await self.finish("Editor expired")
+            await self.finish("Timed out")
         except discord.HTTPException as error:
             self.cog.support.schedule_error(
                 source="MessageTriggers",

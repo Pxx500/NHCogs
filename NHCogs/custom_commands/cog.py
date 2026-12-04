@@ -412,7 +412,7 @@ class CustomCommands(commands.Cog):
             support.operational_errors,
             logger=log,
         )
-        self.workflows = WorkflowManager(self.catalog, support, logger=log)
+        self.workflows = WorkflowManager(self.catalog, support, available=self.cc_available, logger=log)
 
     async def cog_load(self) -> None:
         self.catalog.open()
