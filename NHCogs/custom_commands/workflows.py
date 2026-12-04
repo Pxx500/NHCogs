@@ -35,8 +35,6 @@ from .presentation import present_exact_response
 SESSION_TIMEOUT_SECONDS = EDITOR_TIMEOUT_SECONDS
 RESPONSES_PER_PAGE = 5
 DASHBOARD_PREVIEW_LENGTH = 160
-ACCESS_ITEMS_PER_KIND = 3
-ACCESS_NAME_LENGTH = 40
 WEIGHT_COMMAND_PARTS = 3
 INDEX_COMMAND_PARTS = 2
 MOVE_COMMAND_PARTS = 3
@@ -365,26 +363,13 @@ class NumberModal(WorkflowModal):
 
 
 class WorkflowView(discord.ui.View):
-    def __init__(self, session: WorkflowSession, *, public: bool = False):
+    def __init__(self, session: WorkflowSession):
         super().__init__(timeout=None)
         self._session = session
-        self.public = public
         self.refresh()
 
     def refresh(self) -> None:
         self.clear_items()
-        if self.public:
-            for label, style, callback in (
-                ("View draft", discord.ButtonStyle.primary, self._preview),
-                ("Add", discord.ButtonStyle.secondary, self._add),
-                ("Access", discord.ButtonStyle.secondary, self._access),
-                ("Save", discord.ButtonStyle.green, self._save),
-                ("Cancel", discord.ButtonStyle.secondary, self._cancel),
-            ):
-                button = discord.ui.Button(label=label, style=style)
-                button.callback = callback
-                self.add_item(button)
-            return
         visible = self._session.visible_response_indices
         if visible:
             select = discord.ui.Select(
@@ -463,14 +448,7 @@ class WorkflowView(discord.ui.View):
         self.add_item(access_button)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if not await self._session.check_interaction(interaction):
-            return False
-        if not self.public:
-            preview = self._session.preview_interaction
-            if self is not self._session.view or preview is None or preview.is_expired():
-                await interaction.response.send_message("Open View draft again to refresh these controls", ephemeral=True)
-                return False
-        return True
+        return await self._session.check_interaction(interaction)
 
     async def _select_response(self, interaction: discord.Interaction) -> None:
         select = next(
@@ -522,17 +500,6 @@ class WorkflowView(discord.ui.View):
     async def _view_exact(self, interaction: discord.Interaction) -> None:
         await self._session.send_exact_response(interaction)
 
-    async def _preview(self, interaction: discord.Interaction) -> None:
-        session = self._session
-        view = WorkflowView(session)
-        await interaction.response.send_message(
-            content="If these controls stop responding, open View draft again in the thread",
-            embed=session.render_embed(), view=view, ephemeral=True, allowed_mentions=discord.AllowedMentions.none(),
-        )
-        session.view.stop()
-        session.view = view
-        session.preview_interaction = interaction
-
     async def _edit_dashboard(self, interaction: discord.Interaction) -> None:
         self.refresh()
         await interaction.response.edit_message(
@@ -580,8 +547,6 @@ class WorkflowSession:
         self.delete_confirmation_index: int | None = None
         self._timeout_task: asyncio.Task[None] | None = None
         self.view = WorkflowView(self)
-        self.public_view = WorkflowView(self, public=True)
-        self.preview_interaction: discord.Interaction | None = None
 
     @property
     def page_count(self) -> int:
@@ -705,19 +670,16 @@ class WorkflowSession:
                 thread_id=self.thread.id,
             )
 
-    def dashboard_embed(self) -> discord.Embed:
+    def render_embed(self) -> discord.Embed:
         description = self.status
         if self.draft.pending_replacement is not None:
             description = (
                 f"Send the replacement for response #{self.draft.pending_replacement + 1} in this public thread, "
-                "or open View draft and use Edit to enter it privately"
+                "or use Edit on the selected response"
             )
-        return discord.Embed(title=self.draft.name, description=description)
-
-    def render_embed(self) -> discord.Embed:
+        embed = discord.Embed(title=self.draft.name, description=description)
         response_count = len(self.draft.responses)
         total_weight = sum(response.weight for response in self.draft.responses)
-        embed = self.dashboard_embed()
         lines: list[str] = []
         visible = self.visible_response_indices
         for index in visible:
@@ -753,57 +715,16 @@ class WorkflowSession:
                 ),
                 inline=True,
             )
-        access = self.draft.access
-        if access.restricted or access.hide_preview:
-            embed.add_field(
-                name="Access", value=self._access_summary(access), inline=False,
-            )
         signature = self._signature_label()
         if signature != "None":
             embed.add_field(name="Arguments", value=signature, inline=True)
         if self.validation_error is not None:
             embed.add_field(
                 name="Error",
-                value=self.validation_error[:1_024],
+                value="Check the editor feedback and try again",
                 inline=False,
             )
         return embed
-
-    def _access_summary(self, access: AccessRules) -> str:
-        guild = self.thread.guild
-        lines = []
-        if access.private_only:
-            lines.append("Private channels only")
-        lines.append("Hide preview: " + ("On" if access.hide_preview else "Off"))
-        if access.user_ids:
-            users = []
-            for user_id in access.user_ids[:ACCESS_ITEMS_PER_KIND]:
-                member = guild.get_member(user_id)
-                users.append(
-                    f"@{member.display_name}"[:ACCESS_NAME_LENGTH] if member else str(user_id)
-                )
-            if len(access.user_ids) > ACCESS_ITEMS_PER_KIND:
-                users.append(f"+{len(access.user_ids) - ACCESS_ITEMS_PER_KIND} more")
-            lines.append("Users: " + ", ".join(users))
-        if access.role_ids:
-            roles = []
-            for role_id in access.role_ids[:ACCESS_ITEMS_PER_KIND]:
-                role = guild.get_role(role_id)
-                roles.append(f"@{role.name}"[:ACCESS_NAME_LENGTH] if role else str(role_id))
-            if len(access.role_ids) > ACCESS_ITEMS_PER_KIND:
-                roles.append(f"+{len(access.role_ids) - ACCESS_ITEMS_PER_KIND} more")
-            lines.append("Roles: " + ", ".join(roles))
-        if access.channel_ids:
-            channels = []
-            for channel_id in access.channel_ids[:ACCESS_ITEMS_PER_KIND]:
-                channel = guild.get_channel_or_thread(channel_id)
-                channels.append(
-                    f"#{channel.name}"[:ACCESS_NAME_LENGTH] if channel else str(channel_id)
-                )
-            if len(access.channel_ids) > ACCESS_ITEMS_PER_KIND:
-                channels.append(f"+{len(access.channel_ids) - ACCESS_ITEMS_PER_KIND} more")
-            lines.append("Channels: " + ", ".join(channels))
-        return "\n".join(lines)
 
     def _signature_label(self) -> str:
         if not self.draft.responses:
@@ -857,17 +778,8 @@ class WorkflowSession:
 
     async def update_dashboard(self) -> None:
         if self.dashboard is not None:
-            await self.dashboard.edit(embed=self.dashboard_embed(), view=self.public_view)
-        preview = self.preview_interaction
-        if preview is not None and not preview.is_expired():
             self.view.refresh()
-            try:
-                await preview.edit_original_response(embed=self.render_embed(), view=self.view)
-            except discord.NotFound:
-                self.preview_interaction = None
-            except Exception:
-                self.preview_interaction = None
-                raise
+            await self.dashboard.edit(embed=self.render_embed(), view=self.view)
 
     async def save(self, interaction: discord.Interaction) -> None:
         if self.finished or self.submitting:
@@ -948,7 +860,6 @@ class WorkflowSession:
         self._timeout_task = None
         self.status = status
         self.view.stop()
-        self.public_view.stop()
         self._manager.remove(self.thread.id)
 
     async def finish(self, status: str) -> None:
@@ -1031,8 +942,8 @@ class WorkflowManager:
         ) as thread:
             session = WorkflowSession(self, thread=thread, opener=ctx.author, draft=draft)
             session.dashboard = await thread.send(
-                embed=session.dashboard_embed(),
-                view=session.public_view,
+                embed=session.render_embed(),
+                view=session.view,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
         self._sessions[thread.id] = session
