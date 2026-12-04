@@ -448,7 +448,12 @@ class WorkflowView(discord.ui.View):
         self.add_item(access_button)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        return await self._session.check_interaction(interaction)
+        if not await self._session.check_interaction(interaction):
+            return False
+        if self is not self._session.view or self._session.dashboard_needs_refresh:
+            await self._edit_dashboard(interaction)
+            return False
+        return True
 
     async def _select_response(self, interaction: discord.Interaction) -> None:
         select = next(
@@ -501,11 +506,7 @@ class WorkflowView(discord.ui.View):
         await self._session.send_exact_response(interaction)
 
     async def _edit_dashboard(self, interaction: discord.Interaction) -> None:
-        self.refresh()
-        await interaction.response.edit_message(
-            embed=self._session.render_embed(),
-            view=self,
-        )
+        await self._session.update_dashboard(interaction)
 
     async def _save(self, interaction: discord.Interaction) -> None:
         await self._session.save(interaction)
@@ -546,6 +547,8 @@ class WorkflowSession:
         self.selected_index: int | None = None
         self.delete_confirmation_index: int | None = None
         self._timeout_task: asyncio.Task[None] | None = None
+        self._dashboard_lock = asyncio.Lock()
+        self.dashboard_needs_refresh = False
         self.view = WorkflowView(self)
 
     @property
@@ -776,10 +779,19 @@ class WorkflowSession:
                 self.set_page(self.page)
         await self.update_dashboard()
 
-    async def update_dashboard(self) -> None:
-        if self.dashboard is not None:
-            self.view.refresh()
-            await self.dashboard.edit(embed=self.render_embed(), view=self.view)
+    async def update_dashboard(self, interaction: discord.Interaction | None = None) -> None:
+        if interaction is None and self.dashboard is None:
+            return
+        async with self._dashboard_lock:
+            if self.finished:
+                return
+            view = WorkflowView(self)
+            edit = interaction.response.edit_message if interaction is not None else self.dashboard.edit
+            self.dashboard_needs_refresh = True
+            await edit(embed=self.render_embed(), view=view, allowed_mentions=discord.AllowedMentions.none())
+            self.view.stop()
+            self.view = view
+            self.dashboard_needs_refresh = False
 
     async def save(self, interaction: discord.Interaction) -> None:
         if self.finished or self.submitting:

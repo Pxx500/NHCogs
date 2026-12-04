@@ -678,6 +678,26 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
             ["#6", "#7"],
         )
 
+    async def test_failed_edit_keeps_the_published_controls_available_to_refresh(self):
+        manager = SimpleNamespace(available=mock.AsyncMock(return_value=True), session_timeout_seconds=1800)
+        session = workflows.WorkflowSession(
+            manager, thread=SimpleNamespace(id=10), opener=SimpleNamespace(id=200),
+            draft=workflows.WorkflowDraft("hello", responses=[catalog.ResponseDraft("first")]),
+        )
+        self.addCleanup(lambda: session._timeout_task.cancel() if session._timeout_task else None)
+        session.dashboard = SimpleNamespace(edit=mock.AsyncMock(side_effect=RuntimeError("edit failed")))
+        published = session.view
+        cancel = next(item for item in published.children if getattr(item, "label", None) == "Cancel")
+        session.add_response("second")
+        with self.assertRaisesRegex(RuntimeError, "edit failed"):
+            await session.update_dashboard()
+        self.assertIn(cancel, published.children)
+        click = SimpleNamespace(user=SimpleNamespace(id=200), permissions=SimpleNamespace(manage_messages=True),
+                                response=SimpleNamespace(edit_message=mock.AsyncMock()))
+        self.assertFalse(await published.interaction_check(click))
+        self.assertIn("second", str(click.response.edit_message.await_args.kwargs["embed"].fields))
+        self.assertTrue(await session.view.interaction_check(click))
+
     async def test_open_response_forms_reject_a_changed_selection(self):
         manager = SimpleNamespace(available=mock.AsyncMock(return_value=True), session_timeout_seconds=1800)
         session = workflows.WorkflowSession(
