@@ -2527,6 +2527,13 @@ class Honeypot(commands.Cog):
 
     # ─── joinwatch sub-group ──────────────────────────────────────────
 
+    @commands.command(name="captcha", usage="<user ID or mention>", ignore_extra=False)
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    async def captcha_member(self, ctx: commands.Context, member: commands.RawUserIdConverter) -> None:
+        """Require a member to pass verification before the ban deadline"""
+        return await captcha_commands.require(self, ctx, member)
+
     @honeypot.group(name="captcha", invoke_without_command=True)
     async def captcha(self, ctx: commands.Context) -> None:
         """Configure private account checks and controlled tests"""

@@ -439,12 +439,15 @@ class JoinwatchVerification:
             )
             if released.status != "complete":
                 return released
-        result = await self.prepare_enrollment(member, source="test", reasons=("test",))
-        if result.status == "preparing":
+        return await self.enroll_member(member, source="test", moderator_id=moderator_id)
+
+    async def enroll_member(self, member, *, source, moderator_id):
+        result = await self.prepare_enrollment(member, source=source, reasons=(source,))
+        if result.status == "preparing" and result.incident_id:
             await self.preparation.wait()
         elif result.status != "ready":
             return result
-        return await self.enroll_prepared(member, source="test", reasons=("test",), moderator_id=moderator_id)
+        return await self.enroll_prepared(member, source=source, reasons=(source,), moderator_id=moderator_id)
 
     async def prepare_assignment(self, member, incident: dict) -> None:
         """Prepare during the existing delay without changing either timestamp."""

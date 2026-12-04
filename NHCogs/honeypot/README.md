@@ -178,6 +178,7 @@ Group: `[p]honeypot captcha`. Its bare invocation shows command syntax and, in a
 | `[p]honeypot captcha channel [channel/clear]` | Set the ordinary text channel for Verify and wave invitations |
 | `[p]honeypot captcha logchannel [channel/clear]` | Set a private moderator audit destination |
 | `[p]honeypot captcha panel` | Explicitly publish or refresh one persistent Verify panel |
+| `[p]captcha <user ID or mention>` | Require verification for one current member from any server channel where the moderator has Manage Messages. Sends an invitation to the CAPTCHA channel and uses the configured JoinWatch timer. Passing lifts this check. Expiry triggers a ban even if the automatic JoinWatch action is kick or none. Existing checks and verified members are skipped |
 | `[p]honeypot captcha test <member>` | Test the full restriction flow for a regular account, or offer CAPTCHA-only practice to a protected member |
 | `[p]honeypot captcha status <member>` | Privately inspect an account's active check and deadline |
 | `[p]honeypot captcha resolve <member> <reason>` | Accept the member and settle only their JoinWatch restriction, recording the moderator and reason |

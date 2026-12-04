@@ -132,6 +132,12 @@ def _joinwatch_kick_status_value(action_label: str | None, default: str) -> str:
     return default
 
 
+def _expiry_action(settings: GuildSettings, incident: dict | None) -> JoinwatchAutoRoleActionOption:
+    if incident and incident.get("source") == "manual":
+        return JoinwatchAutoRoleActionOption.BAN
+    return settings.joinwatch_auto_role_action
+
+
 async def _execute_joinwatch_action(
     cog,
     guild: discord.Guild,
@@ -143,7 +149,9 @@ async def _execute_joinwatch_action(
     incident: dict | None = None,
     store_name: str = "joinwatch_pending_roles",
 ) -> tuple[str | None, str | None]:
-    action = settings.joinwatch_auto_role_action.value
+    action = _expiry_action(settings, incident).value
+    if incident and incident.get("source") == "manual":
+        reason = "CAPTCHA verification deadline expired"
     owner = getattr(cog, "_joinwatch_verification", None)
     async def finish(outcome, *, retain_pending=False):
         if owner is not None and incident is not None:
@@ -321,9 +329,9 @@ async def _apply_joinwatch_assignment_actions_locked(
                     failure=failed,
                 )
                 continue
-            if guild_settings.joinwatch_auto_role_action is JoinwatchAutoRoleActionOption.BAN:
+            if _expiry_action(guild_settings, data) is JoinwatchAutoRoleActionOption.BAN:
                 status = _("Banned")
-            elif guild_settings.joinwatch_auto_role_action is JoinwatchAutoRoleActionOption.KICK:
+            elif _expiry_action(guild_settings, data) is JoinwatchAutoRoleActionOption.KICK:
                 status = _joinwatch_kick_status_value(
                     action_label,
                     _("Left server"),
@@ -520,10 +528,10 @@ async def _apply_joinwatch_role_actions_locked(
                     failure=failed,
                 )
             else:
-                if guild_settings.joinwatch_auto_role_action is JoinwatchAutoRoleActionOption.BAN:
+                if _expiry_action(guild_settings, data) is JoinwatchAutoRoleActionOption.BAN:
                     status = _("Banned")
                 elif (
-                    guild_settings.joinwatch_auto_role_action is JoinwatchAutoRoleActionOption.KICK
+                    _expiry_action(guild_settings, data) is JoinwatchAutoRoleActionOption.KICK
                 ):
                     status = _joinwatch_kick_status_value(
                         action_label,
@@ -591,9 +599,9 @@ async def _apply_joinwatch_role_actions_locked(
                 failure=failed,
             )
         else:
-            if guild_settings.joinwatch_auto_role_action is JoinwatchAutoRoleActionOption.BAN:
+            if _expiry_action(guild_settings, data) is JoinwatchAutoRoleActionOption.BAN:
                 status = _("Banned")
-            elif guild_settings.joinwatch_auto_role_action is JoinwatchAutoRoleActionOption.KICK:
+            elif _expiry_action(guild_settings, data) is JoinwatchAutoRoleActionOption.KICK:
                 status = _joinwatch_kick_status_value(
                     action_label,
                     _("Kicked"),
@@ -748,7 +756,7 @@ async def _on_member_join_locked(cog, member: discord.Member) -> None:
     if active_incident is not None and pending_incident is not None and active_incident.get("incident_id") == pending_incident.get("incident_id"):
         existing_incident = dict(active_incident)
         existing_incident["join_count"] = pending_incident.get("join_count", active_incident.get("join_count", 0))
-    if active_incident is None and existing_incident is not None and existing_incident.get("source") in ("wave", "test"):
+    if active_incident is None and existing_incident is not None and existing_incident.get("source") in ("wave", "test", "manual"):
         await cog._record_operational_failure(
             member.guild.id, "joinwatch_enrollment_reconciliation",
             "Interrupted CAPTCHA role work needs moderator reconciliation before another enrollment",
