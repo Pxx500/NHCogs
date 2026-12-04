@@ -4,12 +4,45 @@ import json
 import logging
 from contextlib import asynccontextmanager
 from io import BytesIO
+from time import monotonic
+from uuid import uuid4
 
 import discord
 from redbot.core import commands
 
 EDITOR_TIMEOUT_SECONDS = 30 * 60
+INITIAL_ARCHIVE_MINUTES = 60
 log = logging.getLogger("red.NHCogs.editor_threads")
+
+
+class EditorThreadActivity:
+    """Keep control-only sessions visible without posting messages to the thread."""
+
+    def __init__(self):
+        self.duration_minutes = INITIAL_ARCHIVE_MINUTES
+        self.refresh_at = monotonic() + EDITOR_TIMEOUT_SECONDS
+
+    async def refresh(self, thread):
+        if monotonic() < self.refresh_at:
+            return
+        # Discord treats a change in archive duration as activity
+        minutes = 1440 if self.duration_minutes == INITIAL_ARCHIVE_MINUTES else INITIAL_ARCHIVE_MINUTES
+        await thread.edit(auto_archive_duration=minutes)
+        self.duration_minutes = minutes
+        self.refresh_at = monotonic() + minutes * 60 - EDITOR_TIMEOUT_SECONDS
+
+
+async def _send_record_part(destination, content, filename, chunk):
+    try:
+        with BytesIO(chunk) as data:
+            return await destination.send(
+                content, file=discord.File(data, filename=filename),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+    except (discord.DiscordException, OSError) as error:
+        raise commands.UserFeedbackCheckFailure(
+            "Could not deliver the edit record to the moderation log and editor thread. Your draft is still open"
+        ) from error
 
 
 @asynccontextmanager
@@ -26,45 +59,50 @@ async def record_editor_save(support, thread, actor_id, subject, *, before, afte
     ).encode("utf-8")
     action = "edit" if before is not None else "create"
     summary = f"{subject} · {action} by <@{actor_id}>"
+    limit = thread.guild.filesize_limit
+    count = (len(evidence) + limit - 1) // limit
+    prefix = f"editor-change-{uuid4().hex}" if count > 1 else "editor-change"
+    receipts = []
     try:
-        with BytesIO(evidence) as data:
-            receipt = await channel.send(
-                f"Pending · {summary}",
-                file=discord.File(data, filename="editor-change.json"),
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-    except discord.HTTPException as error:
-        raise commands.UserFeedbackCheckFailure(
-            "Could not deliver the edit record to the private moderation log. Your draft is still open"
-        ) from error
-    try:
-        yield receipt
+        for index, offset in enumerate(range(0, len(evidence), limit), start=1):
+            filename = f"{prefix}.json"
+            label = summary
+            if count > 1:
+                filename += f".part{index:04d}"
+                label += f" · part {index}/{count}"
+            chunk = evidence[offset:offset + limit]
+            receipt = await _send_record_part(channel, f"Pending · {label}", filename, chunk)
+            receipts.append(receipt)
+            await _send_record_part(thread, f"Recovery copy · {label}", filename, chunk)
+        yield receipts
     except Exception:
-        try:
-            await receipt.edit(
-                content=f"Save not confirmed · {summary}",
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-        except discord.HTTPException:
-            log.exception("Could not update unconfirmed edit record for thread %s", thread.id)
+        for receipt in receipts:
+            try:
+                await receipt.edit(
+                    content=f"Save not confirmed · {summary}",
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+            except (discord.DiscordException, OSError):
+                log.exception("Could not update unconfirmed edit record for thread %s", thread.id)
         raise
 
 
-async def complete_editor_save(thread, receipt, subject, actor_id, revision):
+async def complete_editor_save(thread, receipts, subject, actor_id, revision):
     """Only delete the thread owned by this session after confirming its saved revision."""
     try:
-        await receipt.edit(
-            content=f"Saved {subject} · revision {revision} · moderator <@{actor_id}>",
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
-    except discord.HTTPException:
+        for receipt in receipts:
+            await receipt.edit(
+                content=f"Saved {subject} · revision {revision} · moderator <@{actor_id}>",
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+    except (discord.DiscordException, OSError):
         log.exception("Could not confirm the edit record for thread %s", thread.id)
         return "Saved, but the moderation log could not be confirmed"
     try:
         await thread.delete(reason="Editor changes saved and recorded in the moderation log")
     except discord.NotFound:
         pass
-    except discord.HTTPException:
+    except (discord.DiscordException, OSError):
         log.exception("Could not delete the completed editor thread %s", thread.id)
         return "Saved and logged, but the editor thread could not be deleted"
     return None
@@ -81,7 +119,7 @@ async def open_editor_thread(ctx, name, *, report_cleanup_error):
             name=name,
             type=discord.ChannelType.private_thread,
             invitable=False,
-            auto_archive_duration=60,
+            auto_archive_duration=INITIAL_ARCHIVE_MINUTES,
         )
         await thread.add_user(ctx.author)
         yield thread

@@ -11,6 +11,7 @@ from redbot.core import commands
 
 from NHCogs.editor_threads import (
     EDITOR_TIMEOUT_SECONDS,
+    EditorThreadActivity,
     complete_editor_save,
     open_editor_thread,
     record_editor_save,
@@ -524,6 +525,7 @@ class WorkflowSession:
         self.dashboard: discord.Message | None = None
         self.status = "Editing"
         self.validation_error: str | None = None
+        self.thread_activity = EditorThreadActivity()
         self.finished = False
         self.submitting = False
         self.page = 0
@@ -622,15 +624,19 @@ class WorkflowSession:
         self._timeout_task = asyncio.create_task(self._expire_after_inactivity())
 
     async def check_interaction(self, interaction: discord.Interaction) -> bool:
-        if self.finished or self.submitting:
-            feedback = "This editor has closed" if self.finished else "The editor is busy"
-        elif interaction.user.id != self.opener_id:
+        if interaction.user.id != self.opener_id:
             feedback = "Only the moderator who opened this editor can change it"
         elif not interaction.permissions.manage_messages:
             feedback = "Manage Messages is required"
         else:
-            self.touch()
-            return True
+            if not self.finished and not self.submitting:
+                if not await self._manager.available(interaction):
+                    return False
+                await self.thread_activity.refresh(self.thread)
+            if not self.finished and not self.submitting:
+                self.touch()
+                return True
+            feedback = "This editor has closed" if self.finished else "The editor is busy"
         await interaction.response.send_message(feedback, ephemeral=True)
         return False
 
@@ -836,10 +842,12 @@ class WorkflowSession:
             await interaction.followup.send(self.validation_error, ephemeral=True)
             await self.update_dashboard()
             return
+        self._close("Saved")
         retained = await complete_editor_save(
             self.thread, receipt, subject, self.opener_id, saved.revision
         )
-        await self.finish(retained or "Saved", deleted=retained is None)
+        if retained:
+            await self._archive(retained)
 
     async def _write_draft(self) -> CustomCommand:
         values = {
@@ -870,9 +878,7 @@ class WorkflowSession:
             if not self.finished:
                 self.touch()
 
-    async def finish(self, status: str, *, deleted: bool = False) -> None:
-        if self.finished:
-            return
+    def _close(self, status: str) -> None:
         self.finished = True
         current_task = asyncio.current_task()
         if self._timeout_task is not None and self._timeout_task is not current_task:
@@ -881,8 +887,13 @@ class WorkflowSession:
         self.status = status
         self.view.stop()
         self._manager.remove(self.thread.id)
-        if deleted:
-            return
+
+    async def finish(self, status: str) -> None:
+        if not self.finished:
+            self._close(status)
+            await self._archive(status)
+
+    async def _archive(self, status: str) -> None:
         if self.dashboard is not None:
             try:
                 await self.dashboard.edit(
@@ -927,10 +938,12 @@ class WorkflowManager:
         catalog: CustomCommandCatalog,
         support: Any,
         *,
+        available,
         logger: logging.Logger,
         session_timeout_seconds: float = SESSION_TIMEOUT_SECONDS,
     ):
         self.catalog = catalog
+        self.available = available
         self.support = support
         self._operational_errors = support.operational_errors
         self.logger = logger

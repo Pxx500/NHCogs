@@ -174,7 +174,8 @@ def load_workflow_modules():
         danger=4,
     )
     discord.AllowedMentions = types.SimpleNamespace(none=lambda: None)
-    discord.HTTPException = type("HTTPException", (Exception,), {})
+    discord.DiscordException = type("DiscordException", (Exception,), {})
+    discord.HTTPException = type("HTTPException", (discord.DiscordException,), {})
     discord.NotFound = type("NotFound", (discord.HTTPException,), {})
     discord.Interaction = object
     discord.Thread = object
@@ -302,7 +303,7 @@ class WorkflowDraftTests(unittest.TestCase):
 
 
 def editor_log_support():
-    channel = SimpleNamespace(guild=SimpleNamespace(id=100), send=mock.AsyncMock())
+    channel = SimpleNamespace(guild=SimpleNamespace(id=100, filesize_limit=10_485_760), send=mock.AsyncMock())
     return SimpleNamespace(require_private_log_channel=mock.AsyncMock(return_value=channel))
 
 
@@ -355,13 +356,13 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
             remove=mock.Mock(), support=editor_log_support(),
         )
         guild = SimpleNamespace(
-            id=100,
+            id=100, filesize_limit=10_485_760,
             get_member=lambda user_id: SimpleNamespace(display_name="User") if user_id == 200 else None,
             get_role=lambda role_id: SimpleNamespace(name="Role") if role_id == 300 else None,
             get_channel_or_thread=lambda channel_id: SimpleNamespace(name="channel")
             if channel_id == 400 else None,
         )
-        thread = SimpleNamespace(id=10, guild=guild, delete=mock.AsyncMock(), edit=mock.AsyncMock())
+        thread = SimpleNamespace(id=10, guild=guild, delete=mock.AsyncMock(), send=mock.AsyncMock(), edit=mock.AsyncMock())
         session = workflows.WorkflowSession(
             manager, thread=thread, opener=SimpleNamespace(id=200),
             draft=workflows.WorkflowDraft(
@@ -835,7 +836,7 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
         )
         thread = SimpleNamespace(
             id=10,
-            guild=SimpleNamespace(id=100),
+            guild=SimpleNamespace(id=100, filesize_limit=10_485_760),
             mention="#thread",
             permissions_for=mock.Mock(return_value=SimpleNamespace(manage_messages=True)),
             send=mock.AsyncMock(),
@@ -876,7 +877,7 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
         )
         thread = SimpleNamespace(
             id=10,
-            guild=SimpleNamespace(id=100),
+            guild=SimpleNamespace(id=100, filesize_limit=10_485_760),
             mention="#thread",
             permissions_for=mock.Mock(return_value=SimpleNamespace(manage_messages=True)),
             send=mock.AsyncMock(),
@@ -914,8 +915,8 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
         )
         thread = SimpleNamespace(
             id=10,
-            guild=SimpleNamespace(id=100),
-            delete=mock.AsyncMock(),
+            guild=SimpleNamespace(id=100, filesize_limit=10_485_760),
+            delete=mock.AsyncMock(), send=mock.AsyncMock(),
             edit=mock.AsyncMock(),
         )
         opener = SimpleNamespace(id=200)
@@ -970,7 +971,7 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
             remove=mock.Mock(),
         )
         thread = SimpleNamespace(
-            id=10, guild=SimpleNamespace(id=100), delete=mock.AsyncMock(), edit=mock.AsyncMock(),
+            id=10, guild=SimpleNamespace(id=100, filesize_limit=10_485_760), delete=mock.AsyncMock(), send=mock.AsyncMock(), edit=mock.AsyncMock(),
         )
         session = workflows.WorkflowSession(
             manager,
@@ -997,18 +998,18 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
         thread.delete.assert_awaited_once()
 
     async def test_post_commit_discord_failures_keep_a_closed_thread_and_one_catalog_write(self):
-        for failure in ("confirm", "delete"):
+        for failure in ("confirm", "delete", "disconnect"):
             with self.subTest(failure=failure):
                 manager = SimpleNamespace(
                     catalog=SimpleNamespace(create=mock.AsyncMock(return_value=SimpleNamespace(revision=1))),
                     support=editor_log_support(), remove=mock.Mock(), session_timeout_seconds=60,
                 )
                 thread = SimpleNamespace(
-                    id=10, guild=SimpleNamespace(id=100), edit=mock.AsyncMock(), delete=mock.AsyncMock(),
+                    id=10, guild=SimpleNamespace(id=100, filesize_limit=10_485_760), edit=mock.AsyncMock(), delete=mock.AsyncMock(), send=mock.AsyncMock(),
                 )
                 receipt = manager.support.require_private_log_channel.return_value.send.return_value
-                operation = receipt.edit if failure == "confirm" else thread.delete
-                operation.side_effect = workflows.discord.HTTPException("denied")
+                operation = thread.delete if failure == "delete" else receipt.edit
+                operation.side_effect = (ConnectionResetError() if failure == "disconnect" else workflows.discord.HTTPException("denied"))
                 session = workflows.WorkflowSession(
                     manager, thread=thread, opener=SimpleNamespace(id=200),
                     draft=workflows.WorkflowDraft("hello", responses=[catalog.ResponseDraft("text")]),
@@ -1024,17 +1025,73 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
                     thread.delete.assert_not_awaited()
                 self.assertIn("Saved", session.dashboard.edit.await_args.kwargs["content"])
 
+    async def test_missing_receipt_leaves_complete_multipart_evidence_in_the_editor(self):
+        manager = SimpleNamespace(
+            catalog=SimpleNamespace(edit=mock.AsyncMock(return_value=SimpleNamespace(revision=2))),
+            support=editor_log_support(), remove=mock.Mock(), session_timeout_seconds=60,
+        )
+        thread = SimpleNamespace(
+            id=10, guild=SimpleNamespace(id=100, filesize_limit=64), edit=mock.AsyncMock(),
+            delete=mock.AsyncMock(), send=mock.AsyncMock(),
+        )
+        original = SimpleNamespace(
+            name="hello", responses=[catalog.ResponseDraft("original")], revision=1,
+            cooldowns={}, access=catalog.AccessRules(),
+        )
+        draft = workflows.WorkflowDraft.from_command(original)
+        draft.replace_response(0, "replacement")
+        session = workflows.WorkflowSession(manager, thread=thread, opener=SimpleNamespace(id=200), draft=draft)
+        channel = manager.support.require_private_log_channel.return_value
+        log_parts, thread_parts = {}, {}
+
+        def capture(parts):
+            def send(_content, *, file, allowed_mentions):
+                manager.catalog.edit.assert_not_awaited()
+                data = file.fp.read()
+                self.assertLessEqual(len(data), thread.guild.filesize_limit)
+                parts[file.filename] = data
+                return SimpleNamespace(edit=mock.AsyncMock(side_effect=workflows.discord.NotFound("removed")))
+            return send
+
+        channel.send.side_effect = capture(log_parts)
+        thread.send.side_effect = capture(thread_parts)
+        interaction = SimpleNamespace(response=SimpleNamespace(defer=mock.AsyncMock()))
+        await session.save(interaction)
+        await session.save(interaction)
+
+        self.assertGreater(len(thread_parts), 1)
+        self.assertEqual(log_parts, thread_parts)
+        evidence = json.loads(b"".join(thread_parts[name] for name in sorted(thread_parts)))
+        self.assertEqual(evidence["before"]["responses"][0]["content"], "original")
+        self.assertEqual(evidence["after"]["responses"][0]["content"], "replacement")
+        manager.catalog.edit.assert_awaited_once()
+        thread.delete.assert_not_awaited()
+        thread.edit.assert_awaited_once_with(archived=True, locked=True)
+
+    async def test_disabling_the_cog_rejects_open_controls_and_modal_submissions(self):
+        manager = SimpleNamespace(available=mock.AsyncMock(return_value=False))
+        session = workflows.WorkflowSession(
+            manager, thread=SimpleNamespace(id=10), opener=SimpleNamespace(id=200),
+            draft=workflows.WorkflowDraft("hello"),
+        )
+        interaction = SimpleNamespace(
+            user=SimpleNamespace(id=200), permissions=SimpleNamespace(manage_messages=True),
+        )
+        self.assertFalse(await session.view.interaction_check(interaction))
+        self.assertFalse(await workflows.AccessModal(session).interaction_check(interaction))
+        self.assertEqual(manager.available.await_count, 2)
+
     async def test_dashboard_send_failure_archives_thread_without_registering_session(self):
         reporter = SimpleNamespace(report=mock.AsyncMock())
         support = SimpleNamespace(operational_errors=reporter)
         manager = workflows.WorkflowManager(
             SimpleNamespace(),
             support,
-            logger=mock.Mock(),
+            available=mock.AsyncMock(return_value=True), logger=mock.Mock(),
         )
         thread = SimpleNamespace(
             id=10,
-            guild=SimpleNamespace(id=100),
+            guild=SimpleNamespace(id=100, filesize_limit=10_485_760),
             add_user=mock.AsyncMock(),
             send=mock.AsyncMock(side_effect=RuntimeError("send failed")),
             edit=mock.AsyncMock(),
@@ -1057,7 +1114,7 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
         manager = workflows.WorkflowManager(
             SimpleNamespace(),
             SimpleNamespace(operational_errors=SimpleNamespace(report=mock.AsyncMock())),
-            logger=mock.Mock(),
+            available=mock.AsyncMock(return_value=True), logger=mock.Mock(),
         )
         for channel_type in (
             workflows.discord.ChannelType.news,
@@ -1079,11 +1136,11 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
         manager = workflows.WorkflowManager(
             SimpleNamespace(),
             SimpleNamespace(operational_errors=SimpleNamespace(report=mock.AsyncMock())),
-            logger=mock.Mock(),
+            available=mock.AsyncMock(return_value=True), logger=mock.Mock(),
         )
         thread = SimpleNamespace(
             id=11,
-            guild=SimpleNamespace(id=100),
+            guild=SimpleNamespace(id=100, filesize_limit=10_485_760),
             add_user=mock.AsyncMock(),
             send=mock.AsyncMock(),
             edit=mock.AsyncMock(),
@@ -1122,7 +1179,7 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
             manager,
             thread=SimpleNamespace(
                 id=10,
-                guild=SimpleNamespace(id=100),
+                guild=SimpleNamespace(id=100, filesize_limit=10_485_760),
                 edit=mock.AsyncMock(),
             ),
             opener=SimpleNamespace(id=200),
@@ -1149,7 +1206,7 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
         )
         thread = SimpleNamespace(
             id=10,
-            guild=SimpleNamespace(id=100),
+            guild=SimpleNamespace(id=100, filesize_limit=10_485_760),
             edit=mock.AsyncMock(),
         )
         session = workflows.WorkflowSession(
@@ -1178,7 +1235,7 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
         )
         thread = SimpleNamespace(
             id=10,
-            guild=SimpleNamespace(id=100),
+            guild=SimpleNamespace(id=100, filesize_limit=10_485_760),
             edit=mock.AsyncMock(),
         )
         session = workflows.WorkflowSession(
@@ -1204,7 +1261,7 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
         )
         thread = SimpleNamespace(
             id=10,
-            guild=SimpleNamespace(id=100),
+            guild=SimpleNamespace(id=100, filesize_limit=10_485_760),
             edit=mock.AsyncMock(),
         )
         session = workflows.WorkflowSession(

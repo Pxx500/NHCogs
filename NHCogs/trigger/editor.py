@@ -6,7 +6,12 @@ from dataclasses import asdict, replace
 import discord
 from redbot.core import commands
 
-from ..editor_threads import EDITOR_TIMEOUT_SECONDS, complete_editor_save, record_editor_save
+from ..editor_threads import (
+    EDITOR_TIMEOUT_SECONDS,
+    EditorThreadActivity,
+    complete_editor_save,
+    record_editor_save,
+)
 from .rules import MAX_RESPONSE
 
 QUIET = discord.AllowedMentions.none()
@@ -73,6 +78,7 @@ class Editor(discord.ui.View):
         self.draft = draft
         self.original = asdict(draft) if draft.id else None
         self.message = None
+        self.thread_activity = EditorThreadActivity()
         self.closed = False
         self.submitting = False
         self.deadline = None
@@ -97,6 +103,8 @@ class Editor(discord.ui.View):
             return False
         if not await self.cog.authorized(interaction):
             return False
+        if not self.closed and not self.submitting:
+            await self.thread_activity.refresh(self.thread)
         if self.closed or self.is_finished():
             await notice(interaction, "This editor has closed")
             return False
@@ -154,10 +162,12 @@ class Editor(discord.ui.View):
         except (ValueError, commands.UserFeedbackCheckFailure) as error:
             await notice(interaction, str(error))
         else:
+            self._close()
             retained = await complete_editor_save(
                 self.thread, receipt, f"{subject} (id:{saved.id})", self.owner, saved.revision
             )
-            await self.finish(retained or "Saved", deleted=retained is None)
+            if retained:
+                await self._archive(retained)
         finally:
             self.submitting = False
             self.touch()
@@ -174,16 +184,19 @@ class Editor(discord.ui.View):
             self.submitting = False
             self.touch()
 
-    async def finish(self, result, *, deleted=False):
-        if self.closed:
-            return
+    def _close(self):
         self.closed = True
         self.stop()
         if self.deadline:
             self.deadline.cancel()
         self.cog.editors.discard(self)
-        if deleted:
-            return
+
+    async def finish(self, result):
+        if not self.closed:
+            self._close()
+            await self._archive(result)
+
+    async def _archive(self, result):
         try:
             if self.message:
                 await self.message.edit(

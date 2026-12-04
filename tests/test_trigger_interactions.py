@@ -45,6 +45,7 @@ class TriggerInteractionTests(unittest.IsolatedAsyncioTestCase):
         await self.bot.add_cog(self.cog)
         self.guild = Mock()
         self.guild.id = 1
+        self.guild.filesize_limit = 10_485_760
         self.channel = Mock(spec=discord.TextChannel)
         self.channel.id = 42
         self.channel.type = discord.ChannelType.text
@@ -302,6 +303,7 @@ class TriggerInteractionTests(unittest.IsolatedAsyncioTestCase):
 
         with (
             patch.object(loop, "time", side_effect=lambda: now),
+            patch("NHCogs.editor_threads.monotonic", side_effect=lambda: now),
             patch.object(self.cog, "authorized", new=AsyncMock(return_value=True)),
         ):
             await self.invoke_setting("create")
@@ -314,7 +316,10 @@ class TriggerInteractionTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0)
             thread.edit.assert_not_awaited()
 
-            now += 16 * 60
+            self.assertTrue(await view.interaction_check(SimpleNamespace(user=self.ctx.author)))
+            thread.edit.assert_awaited_once_with(auto_archive_duration=1440)
+            thread.edit.reset_mock()
+            now += 31 * 60
             for _ in range(3):
                 await asyncio.sleep(0)
 
