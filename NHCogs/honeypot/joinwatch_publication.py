@@ -45,7 +45,7 @@ def _incident_embed(
             member.joined_at if member is not None else None
         ) or datetime.now(timezone.utc)
     embed = discord.Embed(
-        title=_("CAPTCHA test") if incident.get("test") else _("Account verification") if incident.get("source") == "wave" else _("New account joined"),
+        title=_("CAPTCHA test") if incident.get("test") else _("Account verification") if incident.get("source") in ("wave", "manual") else _("New account joined"),
         description=_(
             "**{member}**\nMention: {mention}\nID: `{id}`\n"
             "Account is ~{hours} hours old"

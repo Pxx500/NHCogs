@@ -316,15 +316,15 @@ class JoinwatchRejoinTests(unittest.IsolatedAsyncioTestCase):
                                   if call.args[1] == "joinwatch_auto_roles"]
             self.assertEqual(len(application_counts), 1)
 
-    async def test_departed_test_rejoin_assignment_never_punishes_or_counts(self):
-        with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
+    async def test_departed_rejoin_assignment_never_punishes_test_or_manual_member(self):
+        for source in ("test", "manual"):
+            with self.subTest(source=source), TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
                 runtime = _make_runtime(honeypot, random_delay=True)
                 config = runtime.cog.config.guild(runtime.guild).all.return_value
                 config["joinwatch_auto_role_action"] = "ban"
                 runtime.pending_roles["200"] = {
-                    "role_id": 501, "incident_id": "test", "test": True,
-                    "source": "test",
+                    "role_id": 501, "incident_id": "incident", "test": source == "test",
+                    "source": source,
                     "expires_at": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
                 }
                 runtime.guild.ban = mock.AsyncMock()
@@ -336,13 +336,16 @@ class JoinwatchRejoinTests(unittest.IsolatedAsyncioTestCase):
                 with mock.patch.object(honeypot.joinwatch.joinwatch_publication, "publish_joinwatch_incident", mock.AsyncMock()), mock.patch.object(honeypot.discord.utils, "format_dt", lambda value, style: value.isoformat(), create=True):
                     await runtime.cog.on_member_join(runtime.member)
                     assignment = runtime.pending_assignments["200"]
-                    self.assertTrue(assignment["test"])
+                    self.assertTrue(assignment["restore_incident"])
                     assignment["apply_at"] = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
                     runtime.cog._get_member_or_fetch = mock.AsyncMock(return_value=None)
                     await honeypot.joinwatch.joinwatch_auto_role_loop(runtime.cog)
                 runtime.guild.ban.assert_not_awaited()
                 runtime.cog._record_daily_stat.assert_not_awaited()
-                runtime.cog._increment_stat.assert_not_awaited()
+                self.assertIn("200", runtime.pending_roles)
+                self.assertNotIn("200", runtime.pending_assignments)
+                if source == "test":
+                    runtime.cog._increment_stat.assert_not_awaited()
 
     async def test_older_wave_rejoin_restores_recorded_role_and_progress(self):
         with TemporaryDirectory() as directory:

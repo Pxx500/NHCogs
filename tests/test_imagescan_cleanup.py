@@ -113,6 +113,7 @@ def _install_redbot_stubs() -> None:
         Cog=_DummyCog,
         Context=object,
         Greedy=list,
+        RawUserIdConverter=int,
         Group=object,
         UserFeedbackCheckFailure=Exception,
         group=_decorator,

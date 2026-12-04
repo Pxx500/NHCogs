@@ -372,6 +372,8 @@ class JoinwatchVerification:
             except discord.HTTPException as error:
                 if getattr(error, "status", None) in (400, 403, 404):
                     await joinwatch_state.delete_pending_assignment(self.cog, member.guild, member.id, outcome="action_failed")
+                    self._planned.pop(key, None)
+                    self.preparation.forget(self._key(member, entry))
                     await self._audit(member, entry, "Restriction application failed")
                 else:
                     await self._audit(member, entry, "Restriction outcome needs moderator review")
@@ -439,12 +441,15 @@ class JoinwatchVerification:
             )
             if released.status != "complete":
                 return released
-        result = await self.prepare_enrollment(member, source="test", reasons=("test",))
-        if result.status == "preparing":
+        return await self.enroll_member(member, source="test", moderator_id=moderator_id)
+
+    async def enroll_member(self, member, *, source, moderator_id):
+        result = await self.prepare_enrollment(member, source=source, reasons=(source,))
+        if result.status == "preparing" and result.incident_id:
             await self.preparation.wait()
         elif result.status != "ready":
             return result
-        return await self.enroll_prepared(member, source="test", reasons=("test",), moderator_id=moderator_id)
+        return await self.enroll_prepared(member, source=source, reasons=(source,), moderator_id=moderator_id)
 
     async def prepare_assignment(self, member, incident: dict) -> None:
         """Prepare during the existing delay without changing either timestamp."""
@@ -678,11 +683,36 @@ class JoinwatchVerification:
             await self._save(member, entry, expected=entry["incident_id"])
             return await self._release_locked(member, entry)
 
+    async def _interrupted_manual_assignment(self, guild, user_id):
+        entry = await joinwatch_state.read_row(self.cog, guild, user_id, "pending_assignment")
+        if entry and entry.get("source") == "manual" and entry.get("verification_state") == "enrolling":
+            return entry
+        return None
+
+    async def _resolve_interrupted_manual(self, member, moderator_id, reason):
+        entry = await self._interrupted_manual_assignment(member.guild, member.id)
+        if entry is None:
+            return VerificationResult("stale")
+        try:
+            current = await member.guild.fetch_member(member.id)
+        except discord.HTTPException:
+            return VerificationResult("unavailable")
+        if any(role.id == entry["role_id"] for role in current.roles):
+            return VerificationResult("role_review")
+        entry.update(completion_moderator=moderator_id, completion_reason=reason)
+        if not await self.finish(member.guild, member.id, entry, "manual", store_name="joinwatch_pending_role_assignments"):
+            return VerificationResult("unavailable")
+        self._planned.pop((member.guild.id, member.id), None)
+        self.preparation.forget(self._key(member, entry))
+        return VerificationResult("complete")
+
     async def release(
         self, member, *, incident_id=None, outcome="manual", moderator_id=None, reason=None
     ):
         async with joinwatch_state.member_lock(self.cog, member.guild.id, member.id):
             entry = await self._entry(member)
+            if entry is None and outcome == "manual" and incident_id is None and moderator_id is not None:
+                return await self._resolve_interrupted_manual(member, moderator_id, reason)
             if entry is None or (
                 incident_id is not None and entry.get("incident_id") != incident_id
             ):
@@ -766,8 +796,14 @@ class JoinwatchVerification:
                 entry["incident_id"],
             )
 
-    async def inspect(self, member) -> dict | None:
-        return await self.inspect_id(member.guild, member.id)
+    async def inspect(self, member, *, include_interrupted=False) -> dict | None:
+        active = await self.inspect_id(member.guild, member.id)
+        if active is None and include_interrupted:
+            pending = await self._interrupted_manual_assignment(member.guild, member.id)
+            if pending:
+                return {"verification_state": "enrolling", "role_id": pending["role_id"],
+                        "next_step": "Review the restriction role and run the CAPTCHA resolve command"}
+        return active
 
     async def inspect_id(self, guild, user_id) -> dict | None:
         entry = await joinwatch_state.read_row(self.cog, guild, user_id, "pending_role")

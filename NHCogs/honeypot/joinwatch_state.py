@@ -260,7 +260,7 @@ def select_due_joinwatch_assignments(
 ) -> JoinwatchSelection:
     assignment_actions: list[JoinwatchSelectedAction] = []
     has_group_assignments = any(
-        isinstance(data, dict) and (data.get("source") in ("group", "wave", "test") or data.get("restore_incident"))
+        isinstance(data, dict) and (data.get("source") in ("group", "wave", "test", "manual") or data.get("restore_incident"))
         for data in pending_assignments.values()
     )
     if assignments_enabled or has_group_assignments:
@@ -271,7 +271,7 @@ def select_due_joinwatch_assignments(
             active = pending_roles.get(member_key)
             if isinstance(data, dict) and (
                 data.get("verification_state") == "enrolling"
-                or (data.get("source") in ("wave", "test") and (
+                or (data.get("source") in ("wave", "test", "manual") and (
                     not isinstance(active, dict) or active.get("incident_id") != data.get("incident_id")
                 ))
             ):
