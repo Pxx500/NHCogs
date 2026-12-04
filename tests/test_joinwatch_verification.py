@@ -466,6 +466,19 @@ class VerificationLifecycleTests(unittest.IsolatedAsyncioTestCase):
                             await honeypot.Honeypot.captcha_member(cog, ctx, 20)
                         runtime.member.add_roles.assert_not_awaited()
                         self.assertNotIn("20", runtime.raw["joinwatch_pending_roles"])
+                other_role = SimpleNamespace(id=425)
+                runtime.member.roles.append(other_role)
+                neutral = SimpleNamespace(view_channel=None, read_message_history=None)
+                grants = SimpleNamespace(view_channel=True, read_message_history=True)
+                denies = SimpleNamespace(view_channel=False, read_message_history=False)
+                overwrites = {other_role.id: denies}
+                channels[88].overwrites_for = lambda target: overwrites.get(target.id, neutral)
+                with self.assertRaisesRegex(honeypot.commands.UserFeedbackCheckFailure, "denied access"):
+                    await honeypot.Honeypot.captcha_member(cog, ctx, 20)
+                runtime.member.add_roles.assert_not_awaited()
+                overwrites[runtime.role.id] = grants
+                channel = await honeypot.captcha_commands._manual_verification_channel(cog, runtime.member)
+                self.assertIs(channel, channels[88])
             finally:
                 await runtime.owner.close()
 

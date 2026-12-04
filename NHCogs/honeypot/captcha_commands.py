@@ -76,16 +76,33 @@ async def restore_panels(cog) -> None:
     cog.bot.add_view(VerifyPanelView(cog))
 
 
+def _can_read_panel_after_assignment(channel, member, restriction_role):
+    # Configuration validation already checked access with the restriction role alone
+    personal = channel.overwrites_for(member)
+    role_overwrites = [channel.overwrites_for(role) for role in (*member.roles, restriction_role)
+                       if role.id != member.guild.id]
+    for permission in ("view_channel", "read_message_history"):
+        personal_value = getattr(personal, permission)
+        if personal_value is False:
+            return False
+        if personal_value is None:
+            role_values = [getattr(overwrite, permission) for overwrite in role_overwrites]
+            if False in role_values and True not in role_values:
+                return False
+    return True
+
+
 async def _manual_verification_channel(cog, member):
     guild = member.guild
     await check_configuration(cog, guild)
     if missing := cog._missing_action_permission(guild, "ban"):
         raise commands.UserFeedbackCheckFailure(missing)
-    channel = cog._get_text_channel_or_thread(guild, await cog.config.guild(guild).captcha_channel())
+    config = cog.config.guild(guild)
+    channel = cog._get_text_channel_or_thread(guild, await config.captcha_channel())
     if channel is None:
         raise commands.UserFeedbackCheckFailure("Configure a CAPTCHA channel first")
-    overwrite = channel.overwrites_for(member)
-    if overwrite.view_channel is False or overwrite.read_message_history is False:
+    role = guild.get_role(await config.get_raw("joinwatch_auto_role_id"))
+    if role is None or not _can_read_panel_after_assignment(channel, member, role):
         raise commands.UserFeedbackCheckFailure("This member is denied access to the CAPTCHA panel")
     return channel
 
