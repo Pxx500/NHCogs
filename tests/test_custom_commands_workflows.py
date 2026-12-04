@@ -326,7 +326,18 @@ def editor_log_support():
 
 
 class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
-    def test_maximum_access_list_fits_one_discord_embed_field(self):
+    def test_invalid_argument_indices_fit_in_the_thread_dashboard(self):
+        first = 10 ** 128
+        content = f"{{{first}}} {{{first + 9}}}"
+        session = workflows.WorkflowSession(
+            SimpleNamespace(), thread=SimpleNamespace(id=10), opener=SimpleNamespace(id=200),
+            draft=workflows.WorkflowDraft("example", responses=[catalog.ResponseDraft(content)]),
+        )
+        fields = {field["name"]: field["value"] for field in session.render_embed().fields}
+        self.assertIn("Arguments must be sequential", fields["Arguments"])
+        self.assertLessEqual(len(fields["Arguments"]), 1024)
+
+    def test_thread_dashboard_shows_responses_and_keeps_access_lists_in_the_form(self):
         ids = tuple(1_000_000_000_000_000_000 + value for value in range(25))
         session = workflows.WorkflowSession(
             SimpleNamespace(session_timeout_seconds=30 * 60),
@@ -341,31 +352,10 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
                 ),
             ),
         )
-        access_fields = [
-            item["value"] for item in session.render_embed().fields
-            if item["name"] == "Access"
-        ]
-        self.assertEqual(len(access_fields), 1)
-        self.assertLessEqual(len(access_fields[0]), 1_024)
-        self.assertIn("+22 more", access_fields[0])
-        self.assertIn("Private channels only", access_fields[0])
-        self.assertIn("Hide preview: On", access_fields[0])
-
-    def test_dashboard_shows_hide_preview_without_other_restrictions(self):
-        session = workflows.WorkflowSession(
-            SimpleNamespace(session_timeout_seconds=30 * 60),
-            thread=SimpleNamespace(id=10, guild=SimpleNamespace()),
-            opener=SimpleNamespace(id=200),
-            draft=workflows.WorkflowDraft(
-                "open", responses=[catalog.ResponseDraft("hello")],
-                access=catalog.AccessRules(hide_preview=True),
-            ),
-        )
-        access_fields = [
-            item["value"] for item in session.render_embed().fields
-            if item["name"] == "Access"
-        ]
-        self.assertEqual(access_fields, ["Hide preview: On"])
+        fields = session.render_embed().fields
+        self.assertIn("response", str(fields))
+        self.assertNotIn("Access", [field["name"] for field in fields])
+        self.assertEqual([user.id for user in workflows.AccessModal(session).users.default_values], list(ids))
 
     async def test_access_control_is_configured_and_saved_with_command(self):
         stored = SimpleNamespace(create=mock.AsyncMock())
@@ -646,18 +636,8 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
             response=SimpleNamespace(edit_message=mock.AsyncMock())
         )
 
-        public_buttons = {item.label: item for item in session.public_view.children}
-        self.assertEqual(set(public_buttons), {"View draft", "Add", "Access", "Save", "Cancel"})
-        self.assertTrue(all(not button.disabled for button in public_buttons.values()))
-        interaction.response.send_message = mock.AsyncMock()
-        await public_buttons["View draft"].callback(interaction)
-        preview = interaction.response.send_message.await_args.kwargs
-        self.assertTrue(preview["ephemeral"])
-        self.assertIn("open View draft again", preview["content"])
-        self.assertIn("response 0", str(preview["embed"].fields))
-        self.assertFalse(session.dashboard_embed().fields)
-        select = preview["view"].children[0]
-        buttons = {item.label: item for item in preview["view"].children[1:]}
+        select = session.view.children[0]
+        buttons = {item.label: item for item in session.view.children[1:]}
         self.assertEqual([option.label for option in select.options], ["#1", "#2", "#3", "#4", "#5"])
         self.assertEqual({item.row for item in session.view.children}, {0, 1, 2, 3})
         self.assertEqual(
@@ -680,15 +660,11 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(buttons[label].disabled)
 
         session.dashboard = SimpleNamespace(edit=mock.AsyncMock())
-        interaction.is_expired = lambda: False
-        interaction.edit_original_response = mock.AsyncMock()
         await session.update_dashboard()
-        public_edit = session.dashboard.edit.await_args.kwargs
-        self.assertIs(public_edit["view"], session.public_view)
-        self.assertFalse(public_edit["embed"].fields)
-        private_edit = interaction.edit_original_response.await_args.kwargs
-        self.assertIn("response 0", str(private_edit["embed"].fields))
-        select = private_edit["view"].children[0]
+        dashboard = session.dashboard.edit.await_args.kwargs
+        self.assertIs(dashboard["view"], session.view)
+        self.assertIn("response 0", str(dashboard["embed"].fields))
+        select = dashboard["view"].children[0]
         select.values = ["1"]
         await select.callback(interaction)
         self.assertEqual(session.selected_index, 1)
@@ -701,6 +677,26 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
             [option.label for option in refreshed_select.options],
             ["#6", "#7"],
         )
+
+    async def test_failed_edit_keeps_the_published_controls_available_to_refresh(self):
+        manager = SimpleNamespace(available=mock.AsyncMock(return_value=True), session_timeout_seconds=1800)
+        session = workflows.WorkflowSession(
+            manager, thread=SimpleNamespace(id=10), opener=SimpleNamespace(id=200),
+            draft=workflows.WorkflowDraft("hello", responses=[catalog.ResponseDraft("first")]),
+        )
+        self.addCleanup(lambda: session._timeout_task.cancel() if session._timeout_task else None)
+        session.dashboard = SimpleNamespace(edit=mock.AsyncMock(side_effect=RuntimeError("edit failed")))
+        published = session.view
+        cancel = next(item for item in published.children if getattr(item, "label", None) == "Cancel")
+        session.add_response("second")
+        with self.assertRaisesRegex(RuntimeError, "edit failed"):
+            await session.update_dashboard()
+        self.assertIn(cancel, published.children)
+        click = SimpleNamespace(user=SimpleNamespace(id=200), permissions=SimpleNamespace(manage_messages=True),
+                                response=SimpleNamespace(edit_message=mock.AsyncMock()))
+        self.assertFalse(await published.interaction_check(click))
+        self.assertIn("second", str(click.response.edit_message.await_args.kwargs["embed"].fields))
+        self.assertTrue(await session.view.interaction_check(click))
 
     async def test_open_response_forms_reject_a_changed_selection(self):
         manager = SimpleNamespace(available=mock.AsyncMock(return_value=True), session_timeout_seconds=1800)
@@ -724,22 +720,6 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
         session.select_response(0)
         session.replace_selected("updated elsewhere")
         self.assertFalse(await forms[0].interaction_check(submit))
-
-    async def test_expired_preview_cannot_edit_the_newly_selected_response(self):
-        manager = SimpleNamespace(available=mock.AsyncMock(return_value=True), session_timeout_seconds=1800)
-        session = workflows.WorkflowSession(
-            manager, thread=SimpleNamespace(id=10), opener=SimpleNamespace(id=200),
-            draft=workflows.WorkflowDraft("hello", responses=[catalog.ResponseDraft("first")]),
-        )
-        self.addCleanup(lambda: session._timeout_task.cancel() if session._timeout_task else None)
-        session.preview_interaction = SimpleNamespace(is_expired=lambda: True)
-        session.add_response("second")
-        await session.update_dashboard()
-        click = SimpleNamespace(user=SimpleNamespace(id=200), permissions=SimpleNamespace(manage_messages=True),
-                                response=SimpleNamespace(send_message=mock.AsyncMock()))
-        self.assertFalse(await session.view.interaction_check(click))
-        self.assertIn("Open View draft", click.response.send_message.await_args.args[0])
-        self.assertTrue(await session.public_view.interaction_check(click))
 
     async def test_page_navigation_clears_pending_delete_confirmation(self):
         manager = SimpleNamespace(
@@ -934,7 +914,7 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
             SimpleNamespace(author=SimpleNamespace(id=200), content="accepted")
         )
         await session.handle_message(SimpleNamespace(author=opener, content="replace 1"))
-        self.assertIn("replacement for response #1", session.dashboard_embed().kwargs["description"])
+        self.assertIn("replacement for response #1", session.render_embed().kwargs["description"])
         thread.permissions_for.return_value.manage_messages = False
         await session.handle_message(
             SimpleNamespace(author=SimpleNamespace(id=200), content="permission revoked")
@@ -1239,7 +1219,7 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
             send=mock.AsyncMock(),
         )
 
-        await manager.open(ctx, workflows.WorkflowDraft("hello", expected_revision=2))
+        await manager.open(ctx, workflows.WorkflowDraft("hello", responses=[catalog.ResponseDraft("stored response")], expected_revision=2))
         self.addAsyncCleanup(manager.close_all)
 
         ctx.message.create_thread.assert_awaited_once_with(
@@ -1251,7 +1231,12 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
         thread.add_user.assert_not_awaited()
         self.assertEqual(thread.send.await_args.kwargs["embed"].kwargs["title"], "hello")
 
-        cancel = next(item for item in thread.send.await_args.kwargs["view"].children if item.label == "Cancel")
+        dashboard = thread.send.await_args.kwargs
+        self.assertIn("stored response", str(dashboard["embed"].fields))
+        controls = {item.label: item for item in dashboard["view"].children if hasattr(item, "label")}
+        self.assertIn("Edit", controls)
+        self.assertNotIn("View draft", controls)
+        cancel = controls["Cancel"]
         interaction = SimpleNamespace(response=SimpleNamespace(defer=mock.AsyncMock()))
         await cancel.callback(interaction)
         thread.delete.assert_awaited_once()

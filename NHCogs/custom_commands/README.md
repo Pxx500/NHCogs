@@ -67,7 +67,6 @@ plus Off/On choices for **Private channels only** and **Hide response preview**.
 menu supports up to 25 selections. Existing selections are preselected when reopened.
 Selected users and roles are alternatives: a matching user **or** role may use the
 command. A channel restriction and **Private channels only** must also match when set.
-A long access list is summarized on the dashboard. Each type is limited to 25 entries.
 A private channel is hidden from `@everyone`, and private threads qualify. Channel IDs
 match the exact channel or thread where the command is invoked.
 
@@ -121,9 +120,9 @@ These commands require Manage Messages:
 [p]customcom edit <name> [replacement response]
 ```
 
-`create` with no name lists `simple` and `random`. `create <name>` still opens a simple command, and `add` remains an alias of `create`. Run create and edit in a server text channel, including a public one. The bot opens a public thread on the command message. Anyone who can see the channel can see the thread. Only the moderator who opened it can use the controls while they have Manage Messages. Use **View draft** to see responses and edit them privately. Add, Access, Save and Cancel are also available directly in the thread. Give the bot Create Public Threads, Send Messages in Threads and Manage Threads in the editor channel.
+`create` with no name lists `simple` and `random`. `create <name>` still opens a simple command, and `add` remains an alias of `create`. Run create and edit in a server text channel, including a public one. The bot opens a public thread on the command message. Anyone who can see the channel can see the thread. Only the moderator who opened it can use the controls while they have Manage Messages. The thread shows the response list and editing controls as soon as it opens. Access opens the moderator's private permissions form. Give the bot Create Public Threads, Send Messages in Threads and Manage Threads in the editor channel.
 
-Any response text passed as a command argument is part of the invoking message. To enter a response privately, omit that argument and use the Add or Edit form. Messages typed directly in the thread are visible to its readers. The same editor is used for creation and
+Any response text passed as a command argument is part of the invoking message. Add and Edit open a form for the moderator. Submitting the form updates the response preview for everyone who can see the thread. The same editor is used for creation and
 editing. It shows five responses per page and provides a response selector plus Previous,
 Next, Add, Edit, Delete, Weight, Move, View exact, Save, and Cancel controls. View exact
 uses a code block or an exact `.txt` attachment when the response contains a code fence.
