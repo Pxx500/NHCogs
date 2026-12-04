@@ -67,7 +67,6 @@ plus Off/On choices for **Private channels only** and **Hide response preview**.
 menu supports up to 25 selections. Existing selections are preselected when reopened.
 Selected users and roles are alternatives: a matching user **or** role may use the
 command. A channel restriction and **Private channels only** must also match when set.
-A long access list is summarized on the dashboard. Each type is limited to 25 entries.
 A private channel is hidden from `@everyone`, and private threads qualify. Channel IDs
 match the exact channel or thread where the command is invoked.
 
