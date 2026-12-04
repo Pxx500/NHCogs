@@ -424,6 +424,7 @@ class VerificationLifecycleTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(ctx.send.await_args.args, ("Verification is unavailable",))
                     runtime.member.add_roles.assert_not_awaited()
                     cog._missing_action_permission.return_value = None
+                    channels[88].overwrites_for = mock.Mock(return_value=SimpleNamespace(view_channel=None, read_message_history=None))
                     await command(cog, ctx, 20)
                     self.assertEqual(ctx.send.await_args.args, ("Verification is active. Invitation sent",))
                     entry = runtime.raw["joinwatch_pending_roles"]["20"]
@@ -447,6 +448,59 @@ class VerificationLifecycleTests(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn("20", runtime.raw["joinwatch_pending_roles"])
             finally:
                 await runtime.owner.close()
+
+    async def test_manual_captcha_rejects_member_denied_view_or_history(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
+            runtime, channels = _configured_group_runtime(honeypot)
+            cog, guild = runtime.cog, runtime.member.guild
+            cog.config.guild(guild).captcha_channel = mock.AsyncMock(return_value=88)
+            cog._missing_action_permission = mock.Mock(return_value=None)
+            ctx = SimpleNamespace(guild=guild, channel=channels[89], author=SimpleNamespace(id=99), send=mock.AsyncMock())
+            try:
+                for permission in ("view_channel", "read_message_history"):
+                    with self.subTest(permission=permission):
+                        overwrite = SimpleNamespace(view_channel=None, read_message_history=None)
+                        setattr(overwrite, permission, False)
+                        channels[88].overwrites_for = mock.Mock(return_value=overwrite)
+                        with self.assertRaisesRegex(honeypot.commands.UserFeedbackCheckFailure, "denied access"):
+                            await honeypot.Honeypot.captcha_member(cog, ctx, 20)
+                        runtime.member.add_roles.assert_not_awaited()
+                        self.assertNotIn("20", runtime.raw["joinwatch_pending_roles"])
+            finally:
+                await runtime.owner.close()
+
+    async def test_manual_captcha_can_retry_after_rejected_or_interrupted_role_assignment(self):
+        for status in (403, 503):
+            with self.subTest(status=status), TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
+                runtime = _runtime(honeypot)
+                runtime.raw["joinwatch_pending_roles"].clear()
+                runtime.member.roles.clear()
+                member, owner = runtime.member, runtime.owner
+                error = honeypot.discord.HTTPException("role request failed")
+                error.status = status
+                apply_role = member.add_roles.side_effect
+                member.add_roles.side_effect = error
+                try:
+                    first = await owner.enroll_member(member, source="manual", moderator_id=99)
+                    self.assertEqual(first.status, "error")
+                    if status == 503:
+                        self.assertEqual((await owner.inspect(member, include_interrupted=True))["verification_state"], "enrolling")
+                        member.guild.fetch_member = mock.AsyncMock(return_value=member)
+                        member.roles.append(runtime.role)
+                        blocked = await owner.release(member, outcome="manual", moderator_id=99, reason="reviewed")
+                        self.assertEqual(blocked.status, "role_review")
+                        member.remove_roles.assert_not_awaited()
+                        member.roles.clear()
+                        resolved = await owner.release(member, outcome="manual", moderator_id=99, reason="reviewed")
+                        self.assertEqual(resolved.status, "complete")
+                    member.add_roles.side_effect = apply_role
+                    retry_time = datetime.now(timezone.utc)
+                    result = await owner.enroll_member(member, source="manual", moderator_id=99)
+                    self.assertEqual(result.status, "enrolled")
+                    self.assertNotEqual(first.incident_id, result.incident_id)
+                    self.assertGreaterEqual(result.deadline, retry_time + timedelta(minutes=60))
+                finally:
+                    await owner.close()
 
     async def test_manual_captcha_pass_cancels_ban_and_existing_test_is_never_promoted(self):
         for source in ("test", "manual"):

@@ -76,13 +76,17 @@ async def restore_panels(cog) -> None:
     cog.bot.add_view(VerifyPanelView(cog))
 
 
-async def _manual_verification_channel(cog, guild):
+async def _manual_verification_channel(cog, member):
+    guild = member.guild
     await check_configuration(cog, guild)
     if missing := cog._missing_action_permission(guild, "ban"):
         raise commands.UserFeedbackCheckFailure(missing)
     channel = cog._get_text_channel_or_thread(guild, await cog.config.guild(guild).captcha_channel())
     if channel is None:
         raise commands.UserFeedbackCheckFailure("Configure a CAPTCHA channel first")
+    overwrite = channel.overwrites_for(member)
+    if overwrite.view_channel is False or overwrite.read_message_history is False:
+        raise commands.UserFeedbackCheckFailure("This member is denied access to the CAPTCHA panel")
     return channel
 
 
@@ -92,7 +96,7 @@ async def require(cog, ctx, member_id: int) -> None:
     if member is None:
         raise commands.UserFeedbackCheckFailure("Couldn't find that member on this server")
     try:
-        channel = await _manual_verification_channel(cog, ctx.guild)
+        channel = await _manual_verification_channel(cog, member)
     except commands.UserFeedbackCheckFailure:
         if private:
             raise
@@ -105,7 +109,7 @@ async def require(cog, ctx, member_id: int) -> None:
             return
         statuses = {
             "active": "An existing check is active or being prepared. Its deadline and penalty are unchanged",
-            "pending": "A restriction is already pending for this member",
+            "pending": "A restriction is already pending. Inspect it with the CAPTCHA status command",
             "protected": "This member is protected or is a bot",
             "ambiguous": "This member already has a separate restriction",
             "verified": "This member is already verified",
@@ -167,7 +171,7 @@ async def status(cog, ctx, member) -> None:
     if not _private(cog, ctx):
         await ctx.send("Run this command in a private moderator channel")
         return
-    result = await cog._joinwatch_verification.inspect(member)
+    result = await cog._joinwatch_verification.inspect(member, include_interrupted=True)
     if not result:
         await ctx.send("No active check for this member", allowed_mentions=discord.AllowedMentions.none())
         return
@@ -180,7 +184,9 @@ async def resolve(cog, ctx, member, reason: str) -> None:
         await ctx.send("Run this command in a private moderator channel")
         return
     result = await cog._joinwatch_verification.release(member, outcome="manual", moderator_id=ctx.author.id, reason=reason)
-    await ctx.send(
-        "The member's check is resolved" if result.status == "complete" else "The check is resolved, but an independent restriction remains" if result.status == "complete_restricted" else "The check couldn't be resolved. The existing restriction remains",
-        allowed_mentions=discord.AllowedMentions.none(),
-    )
+    messages = {
+        "complete": "The member's check is resolved",
+        "complete_restricted": "The check is resolved, but an independent restriction remains",
+        "role_review": "Check who assigned the restriction role. If it belongs only to this interrupted check, remove it and run resolve again",
+    }
+    await ctx.send(messages.get(result.status, "The check couldn't be resolved. Review the current restriction"), allowed_mentions=discord.AllowedMentions.none())

@@ -301,7 +301,8 @@ async def _apply_joinwatch_assignment_actions_locked(
         member = await cog._get_member_or_fetch(guild, member_id)
         role = guild.get_role(role_id)
         if member is None:
-            if data.get("test"):
+            # The active manual timer owns the deadline, including after a rejoin
+            if data.get("test") or data.get("source") == "manual":
                 await joinwatch_state.delete_pending_assignment(cog, guild, member_id)
                 continue
             owner = getattr(cog, "_joinwatch_verification", None)
