@@ -290,6 +290,22 @@ class WorkflowDraftTests(unittest.TestCase):
             [catalog.ResponseDraft("replacement", 100)],
         )
 
+    def test_private_edits_and_reordering_respect_a_pending_text_replacement(self):
+        draft = workflows.WorkflowDraft("hello")
+        for value in ("one", "two", "three"):
+            draft.add_response(value)
+        draft.process_message("replace 2")
+        draft.remove_response(0)
+        self.assertEqual(draft.pending_replacement, 0)
+        draft.move_response(0, 1)
+        self.assertEqual(draft.pending_replacement, 1)
+        draft.replace_response(1, "private edit")
+        self.assertEqual(draft.process_message("move 2 1"), "response moved")
+        self.assertEqual([r.content for r in draft.responses], ["private edit", "three"])
+        draft.process_message("replace 1")
+        draft.remove_response(0)
+        self.assertIsNone(draft.pending_replacement)
+
     def test_move_reorders_responses_without_changing_identity_or_weight(self):
         first = catalog.ResponseDraft("first", 25, "first-id")
         second = catalog.ResponseDraft("second", 75, "second-id")
@@ -637,6 +653,7 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
         await public_buttons["View draft"].callback(interaction)
         preview = interaction.response.send_message.await_args.kwargs
         self.assertTrue(preview["ephemeral"])
+        self.assertIn("open View draft again", preview["content"])
         self.assertIn("response 0", str(preview["embed"].fields))
         self.assertFalse(session.dashboard_embed().fields)
         select = preview["view"].children[0]
