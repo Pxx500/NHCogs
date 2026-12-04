@@ -717,7 +717,7 @@ class WorkflowSession:
             )
         signature = self._signature_label()
         if signature != "None":
-            embed.add_field(name="Arguments", value=signature, inline=True)
+            embed.add_field(name="Arguments", value=signature[:1024], inline=True)
         if self.validation_error is not None:
             embed.add_field(
                 name="Error",

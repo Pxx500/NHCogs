@@ -326,6 +326,17 @@ def editor_log_support():
 
 
 class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
+    def test_invalid_argument_indices_fit_in_the_thread_dashboard(self):
+        first = 10 ** 128
+        content = f"{{{first}}} {{{first + 9}}}"
+        session = workflows.WorkflowSession(
+            SimpleNamespace(), thread=SimpleNamespace(id=10), opener=SimpleNamespace(id=200),
+            draft=workflows.WorkflowDraft("example", responses=[catalog.ResponseDraft(content)]),
+        )
+        fields = {field["name"]: field["value"] for field in session.render_embed().fields}
+        self.assertIn("Arguments must be sequential", fields["Arguments"])
+        self.assertLessEqual(len(fields["Arguments"]), 1024)
+
     def test_thread_dashboard_shows_responses_and_keeps_access_lists_in_the_form(self):
         ids = tuple(1_000_000_000_000_000_000 + value for value in range(25))
         session = workflows.WorkflowSession(
