@@ -202,34 +202,52 @@ class JoinwatchHistoryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(set(document["observations"]), {"3"})
                 self.assertEqual(document["import_revision"], before + 1)
 
-    async def test_raid_only_matching_first_joins_extend_the_window(self):
+    async def test_raid_threshold_backfills_from_first_peer_and_extends_on_another_group(self):
         with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)):
             groups = importlib.import_module("NHCogs.honeypot.joinwatch_groups")
             now = datetime(2026, 12, 4, tzinfo=timezone.utc)
             base = (int(now.timestamp() * 1000) - 1420070400000) << 22
             day = 86400000 << 22
-            cfg = SimpleNamespace(joinwatch_groups_enabled=_Value(False), joinwatch_groups_minimum_accounts=_Value(2),
-                                  joinwatch_groups_join_window_minutes=_Value(5), joinwatch_groups_creation_distance_hours=_Value(1))
+            cfg = SimpleNamespace(joinwatch_groups_enabled=_Value(True), joinwatch_groups_minimum_accounts=_Value(3),
+                                  joinwatch_groups_join_window_minutes=_Value(30), joinwatch_groups_creation_distance_hours=_Value(1),
+                                  joinwatch_raid_threshold=_Value(5), captcha_log_channel=_Value(55))
             store = _history_store(directory)
             guild = SimpleNamespace(id=123)
-            cog = SimpleNamespace(config=SimpleNamespace(guild=lambda _: cfg), _case_store=store)
+            channel = SimpleNamespace(send=AsyncMock())
+            cog = SimpleNamespace(config=SimpleNamespace(guild=lambda _: cfg), _case_store=store,
+                                  _get_text_channel_or_thread=lambda _, cid: channel if cid == 55 else None,
+                                  _channel_is_private=lambda *_: True)
             owner = groups.JoinwatchGroups(cog)
             await owner.set_raid(guild, True)
+
             async def join(uid, minute):
-                await owner.observe(SimpleNamespace(id=uid, guild=guild), now=now + timedelta(minutes=minute))
+                return await owner.observe(SimpleNamespace(id=uid, guild=guild), now=now + timedelta(minutes=minute))
+
             await join(base - 50 * day, -11)
             await join(base - 40 * day, -10)
-            await join(base, -1)
-            await join(base + 1, 0)
-            await join(base - 10 * day, 9)
-            await join(base - 9 * day, 10)
-            await join(base - 9 * day + 1, 12)
-            await join(base - 20 * day, 26)
+            await join(base, 0)
+            await join(base + 1, 2)
+            self.assertEqual(await join(base + 2, 4), ((base, base + 1, base + 2), False))
+            await join(base + 3, 6)
+            self.assertEqual(store.raid_until(guild.id), 0)
+            channel.send.assert_not_awaited()
+            await owner.prune(guild, now=now + timedelta(minutes=7))
+            await join(base + 4, 8)
+            self.assertEqual(set(store.raid_queue(guild.id)), {base - 40 * day, *range(base, base + 5)})
+            self.assertEqual(store.raid_until(guild.id), int(now.timestamp()) + 23 * 60)
+            channel.send.assert_awaited_once()
+            self.assertIn(f"<t:{int(now.timestamp()) - 600}:t>", channel.send.await_args.args[0])
             owner = groups.JoinwatchGroups(cog)
-            await join(base - 21 * day, 27)
-            self.assertEqual(set(store.raid_queue(guild.id)), {base - 40*day, base, base+1, base - 10*day,
-                             base - 9*day, base - 9*day+1, base - 20*day})
-            self.assertEqual(store.raid_until(guild.id), int((now + timedelta(minutes=27)).timestamp()))
+            other = base - 9 * day
+            await join(other, 16)
+            await join(other + 1, 17)
+            self.assertEqual(store.raid_until(guild.id), int(now.timestamp()) + 23 * 60)
+            await join(other + 2, 18)
+            await join(other + 2, 19)
+            await join(base - 20 * day, 32)
+            self.assertEqual(store.raid_until(guild.id), int(now.timestamp()) + 33 * 60)
+            self.assertEqual(await join(base - 21 * day, 33), ((), False))
+            channel.send.assert_awaited_once()
             await owner.set_raid(guild, False)
             self.assertEqual(store.raid_queue(guild.id), ())
             self.assertIsNone(store.raid_until(guild.id))

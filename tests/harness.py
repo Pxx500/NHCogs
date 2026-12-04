@@ -156,6 +156,7 @@ EXPECTED_GUILD_DEFAULTS = {
     "captcha_panel_channel_id": None,
     "captcha_panel_message_id": None,
     "joinwatch_groups_enabled": False,
+    "joinwatch_raid_threshold": 5,
     "joinwatch_groups_minimum_accounts": 5,
     "joinwatch_groups_join_window_minutes": 15,
     "joinwatch_groups_creation_distance_hours": 6,

@@ -5,10 +5,11 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import logging
 from bisect import bisect_left, bisect_right
 from collections import deque
 from collections.abc import Iterable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -30,6 +31,7 @@ MAXIMUM_GROUP_ACCOUNTS = 100_000
 PREVIEW_LIFETIME_MINUTES = 10
 LIVE_HISTORY_RETENTION_DAYS = 90
 RAID_LOOKBACK = timedelta(minutes=10)
+RAID_ARRIVAL_RETENTION = timedelta(minutes=MAX_JOIN_WINDOW_MINUTES) + RAID_LOOKBACK
 RAID_QUIET = timedelta(minutes=15)
 DISCORD_EPOCH_MILLISECONDS = 1420070400000
 MAX_SNOWFLAKE = (1 << 64) - 1
@@ -351,27 +353,60 @@ class JoinwatchGroups:
             inserted = await asyncio.to_thread(
                 self.cog._case_store.record_first_join, guild.id, member.id, observed
             )
-            group_enabled = await self.cog.config.guild(guild).joinwatch_groups_enabled()
+            cfg = self.cog.config.guild(guild)
+            group_enabled = await cfg.joinwatch_groups_enabled()
             store = self.cog._case_store
-            armed = await asyncio.to_thread(store.raid_until, guild.id) is not None
+            until = await asyncio.to_thread(store.raid_until, guild.id)
             matches = ()
-            if inserted and (group_enabled or armed):
+            backfill_from = None
+            extend = False
+            if inserted and (group_enabled or until is not None):
                 criteria = await self._read_criteria(guild)
+                threshold = await cfg.joinwatch_raid_threshold() if until is not None else criteria.minimum_accounts
                 window = await asyncio.to_thread(store.observations_since, guild.id,
                                                  observed - timedelta(minutes=criteria.join_window_minutes))
                 rows = (JoinObservation(uid, utc_timestamp(stamp), created_at(uid)) for uid, stamp in window)
-                matches = match_cohort(rows, JoinObservation(member.id, observed, created_at(member.id)), criteria)
-            if armed:
-                return await asyncio.to_thread(store.observe_raid_join, guild.id, member.id, observed=int(observed.timestamp()),
-                                               earliest=int((observed - RAID_LOOKBACK).timestamp()),
-                                               extend_until=int((observed + RAID_QUIET).timestamp()) if matches else None,
-                                               group_matches=matches if group_enabled else ())
-            return matches, False
+                peers = match_cohort(rows, JoinObservation(member.id, observed, created_at(member.id)),
+                                     replace(criteria, minimum_accounts=min(threshold, criteria.minimum_accounts)))
+                if len(peers) >= criteria.minimum_accounts:
+                    matches = peers
+                if until is not None:
+                    if observed.timestamp() < until:
+                        extend = bool(matches)
+                    elif len(peers) >= threshold:
+                        first = next(stamp for uid, stamp in window if uid == peers[0])
+                        backfill_from = int((utc_timestamp(first) - RAID_LOOKBACK).timestamp())
+                        extend = True
+            if until is None:
+                return matches, False
+            deadline = int((observed + RAID_QUIET).timestamp()) if extend else None
+            candidates, active = await asyncio.to_thread(
+                store.observe_raid_join, guild.id, member.id, observed=int(observed.timestamp()),
+                earliest=int((observed - RAID_ARRIVAL_RETENTION).timestamp()), backfill_from=backfill_from,
+                extend_until=deadline, group_matches=matches if group_enabled else (),
+            )
+        if backfill_from is not None and active:
+            await self._log_raid_start(guild, len(peers), backfill_from, deadline)
+        return candidates, active
+
+    async def _log_raid_start(self, guild, count, start, deadline):
+        try:
+            channel_id = await self.cog.config.guild(guild).captcha_log_channel()
+            channel = self.cog._get_text_channel_or_thread(guild, channel_id) if channel_id else None
+            if channel and self.cog._channel_is_private(guild, channel):
+                await channel.send(
+                    f"JoinWatch raid started with {count} matching accounts. "
+                    f"Verification covers arrivals since <t:{start}:t> and ends <t:{deadline}:R> "
+                    "unless another group is flagged",
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+        except discord.HTTPException:
+            logging.getLogger(__name__).exception("Could not post the raid start for guild %s", guild.id)
 
     async def set_raid(self, guild, enabled):
         async with self._raid_workers.setdefault(guild.id, asyncio.Lock()), self._lock(guild):
             await asyncio.to_thread(self.cog._case_store.set_raid, guild.id, enabled,
-                                    datetime.now(timezone.utc) - RAID_LOOKBACK)
+                                    datetime.now(timezone.utc) - RAID_ARRIVAL_RETENTION)
 
     async def drain_raid(self, guild):
         store = self.cog._case_store
@@ -446,7 +481,7 @@ class JoinwatchGroups:
         now = now or datetime.now(timezone.utc)
         cutoff = now - timedelta(days=LIVE_HISTORY_RETENTION_DAYS)
         async with self._lock(guild):
-            await asyncio.to_thread(self.cog._case_store.prune_raid_members, guild.id, int((now - RAID_LOOKBACK).timestamp()))
+            await asyncio.to_thread(self.cog._case_store.prune_raid_members, guild.id, int((now - RAID_ARRIVAL_RETENTION).timestamp()))
             return await asyncio.to_thread(
                 self.cog._case_store.prune_live_observations, guild.id, cutoff
             )

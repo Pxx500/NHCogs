@@ -1373,7 +1373,7 @@ class DetectionCaseStore:
             row = db.execute("SELECT active_until FROM joinwatch_raids WHERE guild_id=?", (guild_id,)).fetchone()
             return row[0] if row else None
 
-    def observe_raid_join(self, guild_id, user_id, *, observed, earliest, extend_until, group_matches):
+    def observe_raid_join(self, guild_id, user_id, *, observed, earliest, backfill_from, extend_until, group_matches):
         with self._transaction() as db:
             row = db.execute("SELECT active_until FROM joinwatch_raids WHERE guild_id=?", (guild_id,)).fetchone()
             if row is None:
@@ -1387,9 +1387,9 @@ class DetectionCaseStore:
             if extend_until is not None:
                 db.execute("UPDATE joinwatch_raids SET active_until=MAX(active_until,?) WHERE guild_id=?",
                            (extend_until, guild_id))
-                if observed >= until:
+                if backfill_from is not None and observed >= until:
                     db.execute("""UPDATE joinwatch_raid_members SET state='queued'
-                        WHERE guild_id=? AND state='observed' AND joined BETWEEN ? AND ?""", (guild_id, earliest, observed))
+                        WHERE guild_id=? AND state='observed' AND joined BETWEEN ? AND ?""", (guild_id, backfill_from, observed))
                 until = max(until, extend_until)
             if observed < until:
                 db.execute("UPDATE joinwatch_raid_members SET state='queued' WHERE guild_id=? AND user_id=? AND state='observed'",

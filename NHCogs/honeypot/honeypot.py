@@ -2604,6 +2604,11 @@ class Honeypot(commands.Cog):
         """Show, arm or disarm automatic raid verification"""
         await joinwatch_commands.raid(self, ctx, enabled)
 
+    @joinwatch.command(name="raidthreshold", usage="[accounts]")
+    async def joinwatch_raid_threshold(self, ctx: commands.Context, accounts: int | None = None) -> None:
+        """Show or set how many matching accounts start a server raid"""
+        await joinwatch_commands.raid_threshold(self, ctx, accounts)
+
     @joinwatch.group(name="groups", invoke_without_command=True)
     async def joinwatch_groups(self, ctx: commands.Context) -> None:
         """Configure detection of groups with nearby account-creation times"""

@@ -22,7 +22,12 @@ from ..gateway_capabilities import (
 )
 from . import joinwatch_publication, joinwatch_state
 from .captcha_commands import check_configuration
-from .joinwatch_groups import MAX_HISTORY_BYTES, GroupCriteria
+from .joinwatch_groups import (
+    MAX_HISTORY_BYTES,
+    MAXIMUM_GROUP_ACCOUNTS,
+    MINIMUM_GROUP_ACCOUNTS,
+    GroupCriteria,
+)
 from .settings import (
     BOOL_OPTIONS,
     JOINWATCH_AUTO_ROLE_ACTION_OPTIONS,
@@ -75,7 +80,7 @@ async def joinwatch_toggle(cog, ctx: commands.Context, value: bool = None) -> No
         )
     else:
         await cog.config.guild(ctx.guild).joinwatch_enabled.set(value)
-        await ctx.send(_("✅ Joinwatch enabled set to {value}").format(value=value))
+        await ctx.send(_("âś… Joinwatch enabled set to {value}").format(value=value))
 
 
 async def joinwatch_alert_toggle(
@@ -91,7 +96,7 @@ async def joinwatch_alert_toggle(
         )
     else:
         await cog.config.guild(ctx.guild).joinwatch_alert_enabled.set(value)
-        await ctx.send(_("✅ Joinwatch alerts set to {value}").format(value=value))
+        await ctx.send(_("âś… Joinwatch alerts set to {value}").format(value=value))
 
 
 async def max_age(cog, ctx: commands.Context, hours: int = None) -> None:
@@ -106,7 +111,7 @@ async def max_age(cog, ctx: commands.Context, hours: int = None) -> None:
         )
     else:
         await cog.config.guild(ctx.guild).joinwatch_min_age_hours.set(hours)
-        await ctx.send(_("✅ Joinwatch max age set to {value} hours").format(value=hours))
+        await ctx.send(_("âś… Joinwatch max age set to {value} hours").format(value=hours))
 
 
 async def joinwatch_autorole_toggle(
@@ -122,7 +127,7 @@ async def joinwatch_autorole_toggle(
         )
     else:
         await cog.config.guild(ctx.guild).joinwatch_auto_role_enabled.set(value)
-        await ctx.send(_("✅ Joinwatch auto-role set to {value}").format(value=value))
+        await ctx.send(_("âś… Joinwatch auto-role set to {value}").format(value=value))
 
 
 async def joinwatch_autorole_role(
@@ -150,7 +155,7 @@ async def joinwatch_autorole_role(
         if role_permission_error is not None:
             raise commands.UserFeedbackCheckFailure(role_permission_error)
         await cog.config.guild(ctx.guild).joinwatch_auto_role_id.set(role.id)
-        await ctx.send(_("✅ Joinwatch auto-role set to {role.mention}").format(role=role))
+        await ctx.send(_("âś… Joinwatch auto-role set to {role.mention}").format(role=role))
 
 
 async def joinwatch_autorole_timer(
@@ -174,7 +179,7 @@ async def joinwatch_autorole_timer(
         )
         await ctx.send(
             _(
-                "✅ Joinwatch auto-role timer set to {value} minutes. Updated {count} active timer(s)"
+                "âś… Joinwatch auto-role timer set to {value} minutes. Updated {count} active timer(s)"
             ).format(
                 value=minutes,
                 count=updated,
@@ -202,7 +207,7 @@ async def joinwatch_autorole_action(
     else:
         await cog.config.guild(ctx.guild).joinwatch_auto_role_action.set(value)
         await ctx.send(
-            _("✅ Joinwatch auto-role action set to {value}").format(value=value)
+            _("âś… Joinwatch auto-role action set to {value}").format(value=value)
         )
 
 
@@ -305,7 +310,7 @@ async def joinwatch_autorole_randomize_toggle(
             value
         )
         await ctx.send(
-            _("✅ Joinwatch auto-role randomized delay set to {value}").format(
+            _("âś… Joinwatch auto-role randomized delay set to {value}").format(
                 value=value
             )
         )
@@ -338,13 +343,13 @@ async def joinwatch_autorole_randomize_min_time(
             )
             await ctx.send(
                 _(
-                    "✅ Joinwatch randomized delay minimum and maximum set to {value} minutes"
+                    "âś… Joinwatch randomized delay minimum and maximum set to {value} minutes"
                 ).format(value=minutes)
             )
         else:
             await ctx.send(
                 _(
-                    "✅ Joinwatch randomized delay minimum set to {value} minutes"
+                    "âś… Joinwatch randomized delay minimum set to {value} minutes"
                 ).format(value=minutes)
             )
 
@@ -378,7 +383,7 @@ async def joinwatch_autorole_randomize_max_time(
             minutes
         )
         await ctx.send(
-            _("✅ Joinwatch randomized delay maximum set to {value} minutes").format(
+            _("âś… Joinwatch randomized delay maximum set to {value} minutes").format(
                 value=minutes
             )
         )
@@ -409,6 +414,7 @@ async def config_joinwatch(cog, ctx: commands.Context) -> None:
         f"  {_('Active joinwatch timers')}: {live_counts['pending_role']}",
         f"  CAPTCHA for new joins: {str(guild_settings.joinwatch_captcha_enabled).lower()}",
         f"  Group rule: {str(guild_settings.joinwatch_groups_enabled).lower()}",
+        f"  Raid start threshold: {guild_settings.joinwatch_raid_threshold} matching accounts",
         f"  Group criteria: {guild_settings.joinwatch_groups_minimum_accounts} accounts / {guild_settings.joinwatch_groups_join_window_minutes} minutes / {guild_settings.joinwatch_groups_creation_distance_hours} hours",
     ]
     await ctx.send(_("Joinwatch config:\n") + box("\n".join(lines)))
@@ -440,6 +446,22 @@ async def groups_toggle(cog, ctx, value: bool) -> None:
         await check_configuration(cog, ctx.guild)
     await cog.config.guild(ctx.guild).joinwatch_groups_enabled.set(value)
     await ctx.send(f"Group rule for new joins: {str(value).lower()}. No historical wave was started", allowed_mentions=discord.AllowedMentions.none())
+
+
+async def raid_threshold(cog, ctx, accounts):
+    if not await _require_private(cog, ctx):
+        return
+    setting = cog.config.guild(ctx.guild).joinwatch_raid_threshold
+    if accounts is not None:
+        if not MINIMUM_GROUP_ACCOUNTS <= accounts <= MAXIMUM_GROUP_ACCOUNTS:
+            raise commands.UserFeedbackCheckFailure(
+                f"Choose between {MINIMUM_GROUP_ACCOUNTS} and {MAXIMUM_GROUP_ACCOUNTS} accounts"
+            )
+        await setting.set(accounts)
+    message = f"Raid start threshold: {await setting()} matching accounts"
+    if accounts is None:
+        message += f"\n`{ctx.clean_prefix}{ctx.command.qualified_name} {ctx.command.usage}`"
+    await ctx.send(message, allowed_mentions=discord.AllowedMentions.none())
 
 
 async def raid(cog, ctx, enabled):
