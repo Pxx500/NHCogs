@@ -526,7 +526,7 @@ class WorkflowView(discord.ui.View):
         session = self._session
         view = WorkflowView(session)
         await interaction.response.send_message(
-            content="If these controls stop responding, open View draft again in the thread.",
+            content="If these controls stop responding, open View draft again in the thread",
             embed=session.render_embed(), view=view, ephemeral=True, allowed_mentions=discord.AllowedMentions.none(),
         )
         session.view.stop()
@@ -710,7 +710,7 @@ class WorkflowSession:
         if self.draft.pending_replacement is not None:
             description = (
                 f"Send the replacement for response #{self.draft.pending_replacement + 1} in this public thread, "
-                "or open View draft and use Edit to enter it privately."
+                "or open View draft and use Edit to enter it privately"
             )
         return discord.Embed(title=self.draft.name, description=description)
 
