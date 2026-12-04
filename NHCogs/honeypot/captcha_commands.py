@@ -142,7 +142,7 @@ async def _require_member(cog, ctx, member_id, private, route) -> str:
     deadline = f"<t:{int(result.deadline.timestamp())}:R>"
     if await send_invitation(channel, member, deadline):
         return "Captcha is active, ping sent"
-    return "Verification is active but I couldn't confirm the ping, so please notify the member"
+    return "Verification is active but I couldn't confirm the ping"
 
 
 async def send_invitation(channel, member, deadline, *, ban_on_expiry=True):

@@ -421,7 +421,7 @@ class JoinwatchGroups:
             sent = await captcha_commands.send_invitation(channel, member, deadline, ban_on_expiry=result.status == "enrolled")
             if not sent:
                 await self.cog._record_operational_failure(guild.id, "joinwatch_raid_invitation",
-                                                           f"Verification is active for {uid} but I couldn't confirm the ping, so please notify the member")
+                                                           f"Verification is active for {uid} but I couldn't confirm the ping")
         await asyncio.to_thread(store.finish_raid_member, guild.id, uid)
 
     async def criteria_preview(self, guild, criteria, moderator_id, *, now=None) -> dict:
