@@ -685,6 +685,29 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
             ["#6", "#7"],
         )
 
+    async def test_open_response_forms_reject_a_changed_selection(self):
+        manager = SimpleNamespace(available=mock.AsyncMock(return_value=True), session_timeout_seconds=1800)
+        session = workflows.WorkflowSession(
+            manager, thread=SimpleNamespace(id=10), opener=SimpleNamespace(id=200),
+            draft=workflows.WorkflowDraft("hello", responses=[catalog.ResponseDraft("first")]),
+        )
+        self.addCleanup(session.thread_activity.stop)
+        self.addCleanup(lambda: session._timeout_task.cancel() if session._timeout_task else None)
+        session.select_response(0)
+        forms = (
+            workflows.ResponseModal(session, editing=True), workflows.NumberModal(session, action="weight"),
+            workflows.NumberModal(session, action="move"),
+        )
+        submit = SimpleNamespace(user=SimpleNamespace(id=200), permissions=SimpleNamespace(manage_messages=True),
+                                 response=SimpleNamespace(send_message=mock.AsyncMock()))
+        self.assertTrue(await forms[0].interaction_check(submit))
+        session.add_response("second")
+        for form in forms:
+            self.assertFalse(await form.interaction_check(submit))
+        session.select_response(0)
+        session.replace_selected("updated elsewhere")
+        self.assertFalse(await forms[0].interaction_check(submit))
+
     async def test_expired_preview_cannot_edit_the_newly_selected_response(self):
         manager = SimpleNamespace(available=mock.AsyncMock(return_value=True), session_timeout_seconds=1800)
         session = workflows.WorkflowSession(

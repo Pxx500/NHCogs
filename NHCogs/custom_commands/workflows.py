@@ -180,12 +180,20 @@ class WorkflowDraft:
 
 
 class WorkflowModal(discord.ui.Modal):
-    def __init__(self, session: WorkflowSession, *, title: str):
+    def __init__(self, session: WorkflowSession, *, title: str, target: ResponseDraft | None = None):
         super().__init__(title=title)
         self._session = session
+        self._target = target
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        return await self._session.check_interaction(interaction)
+        if not await self._session.check_interaction(interaction):
+            return False
+        if self._target is not None:
+            index = self._session.selected_index
+            if index is None or self._session.draft.responses[index] is not self._target:
+                await interaction.response.send_message("The selected response changed. Open the form again", ephemeral=True)
+                return False
+        return True
 
     async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
         await self._session.report_interaction_error(interaction, error)
@@ -272,15 +280,13 @@ class AccessModal(WorkflowModal):
 
 class ResponseModal(WorkflowModal):
     def __init__(self, session: WorkflowSession, *, editing: bool):
-        super().__init__(session, title="Edit response" if editing else "Add response")
+        target = session.draft.responses[session._require_selection()] if editing else None
+        super().__init__(session, title="Edit response" if editing else "Add response", target=target)
         self._editing = editing
-        default = None
-        if editing:
-            default = session.draft.responses[session._require_selection()].content
         self.content = discord.ui.TextInput(
             label="Response",
             style=discord.TextStyle.paragraph,
-            default=default,
+            default=target.content if target is not None else None,
             required=True,
             max_length=MAX_RESPONSE_LENGTH,
         )
@@ -307,12 +313,12 @@ class NumberModal(WorkflowModal):
     def __init__(self, session: WorkflowSession, *, action: str):
         if action not in {"weight", "move"}:
             raise ValueError("Unknown workflow number action")
-        super().__init__(
-            session, title="Set response weight" if action == "weight" else "Move response"
-        )
-        self._action = action
         selected = session._require_selection()
         current = session.draft.responses[selected]
+        super().__init__(
+            session, title="Set response weight" if action == "weight" else "Move response", target=current,
+        )
+        self._action = action
         self.value = discord.ui.TextInput(
             label="Weight" if action == "weight" else "New position",
             style=discord.TextStyle.short,
