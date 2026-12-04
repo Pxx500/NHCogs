@@ -197,9 +197,6 @@ DEFAULTS: Mapping[str, object] = MappingProxyType(
         "joinwatch_groups_minimum_accounts": 5,
         "joinwatch_groups_join_window_minutes": 15,
         "joinwatch_groups_creation_distance_hours": 6,
-        "joinwatch_groups_max_active": 50,
-        "joinwatch_groups_per_minute": 5,
-        "joinwatch_group_admission_times": [],
         "baitrole_enabled": False,
         "baitrole_channel": None,
         "baitrole_id": None,
@@ -428,9 +425,6 @@ class GuildSettings:
     joinwatch_groups_minimum_accounts: int
     joinwatch_groups_join_window_minutes: int
     joinwatch_groups_creation_distance_hours: int
-    joinwatch_groups_max_active: int
-    joinwatch_groups_per_minute: int
-    joinwatch_group_admission_times: list[float]
     baitrole_enabled: bool
     baitrole_channel: int | None
     baitrole_id: int | None
@@ -534,9 +528,6 @@ class GuildSettings:
             joinwatch_groups_minimum_accounts=_int(raw, "joinwatch_groups_minimum_accounts"),
             joinwatch_groups_join_window_minutes=_int(raw, "joinwatch_groups_join_window_minutes"),
             joinwatch_groups_creation_distance_hours=_int(raw, "joinwatch_groups_creation_distance_hours"),
-            joinwatch_groups_max_active=_int(raw, "joinwatch_groups_max_active"),
-            joinwatch_groups_per_minute=_int(raw, "joinwatch_groups_per_minute"),
-            joinwatch_group_admission_times=_list(raw, "joinwatch_group_admission_times", float),
             baitrole_enabled=_bool(raw, "baitrole_enabled"),
             baitrole_channel=_optional_int(raw, "baitrole_channel"),
             baitrole_id=_optional_int(raw, "baitrole_id"),

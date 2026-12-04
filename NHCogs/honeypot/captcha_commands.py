@@ -4,8 +4,15 @@ from __future__ import annotations
 
 import discord
 from redbot.core import commands
+from redbot.core.utils.chat_formatting import pagify
 
-from .captcha_views import PANEL_TEXT, VERIFY_CUSTOM_ID, CaptchaPracticeView, VerifyPanelView
+from .captcha_views import (
+    INVITATION_LIFETIME_SECONDS,
+    PANEL_TEXT,
+    VERIFY_CUSTOM_ID,
+    CaptchaPracticeView,
+    VerifyPanelView,
+)
 from .settings import GuildSettings
 
 
@@ -76,7 +83,7 @@ async def restore_panels(cog) -> None:
     cog.bot.add_view(VerifyPanelView(cog))
 
 
-def _can_read_panel_after_assignment(channel, member, restriction_role):
+def can_read_panel_after_assignment(channel, member, restriction_role):
     # Configuration validation already checked access with the restriction role alone
     personal = channel.overwrites_for(member)
     role_overwrites = [channel.overwrites_for(role) for role in (*member.roles, restriction_role)
@@ -92,69 +99,86 @@ def _can_read_panel_after_assignment(channel, member, restriction_role):
     return True
 
 
-async def _manual_verification_channel(cog, member):
-    guild = member.guild
+async def verification_route(cog, guild):
     await check_configuration(cog, guild)
     if missing := cog._missing_action_permission(guild, "ban"):
         raise commands.UserFeedbackCheckFailure(missing)
     config = cog.config.guild(guild)
     channel = cog._get_text_channel_or_thread(guild, await config.captcha_channel())
-    if channel is None:
-        raise commands.UserFeedbackCheckFailure("Configure a CAPTCHA channel first")
     role = guild.get_role(await config.get_raw("joinwatch_auto_role_id"))
-    if role is None or not _can_read_panel_after_assignment(channel, member, role):
-        raise commands.UserFeedbackCheckFailure("This member is denied access to the CAPTCHA panel")
-    return channel
+    if channel is None or role is None:
+        raise commands.UserFeedbackCheckFailure("Configure a CAPTCHA channel and restriction role first")
+    return channel, role
 
 
-async def require(cog, ctx, member_id: int) -> None:
-    private = _private(cog, ctx)
+async def _require_member(cog, ctx, member_id, private, route) -> str:
     member = await cog._get_member_or_fetch(ctx.guild, member_id)
     if member is None:
         raise commands.UserFeedbackCheckFailure("Couldn't find that member on this server")
+    channel, role = route
+    if not can_read_panel_after_assignment(channel, member, role):
+        if private:
+            raise commands.UserFeedbackCheckFailure("This member is denied access to the CAPTCHA panel")
+        return "Verification is unavailable"
+    result = await cog._joinwatch_verification.enroll_member(member, source="manual", moderator_id=ctx.author.id)
+    if result.status != "enrolled":
+        if not private:
+            return "No new verification was started"
+        statuses = {
+            "active": "This check is already active or being prepared, with the same deadline and penalty",
+            "pending": "A restriction is already pending, so check its CAPTCHA status",
+            "protected": "This member is protected or is a bot",
+            "ambiguous": "This member already has a separate restriction",
+            "verified": "This member is already verified",
+            "dry_run": "Dry-run mode is enabled",
+            "preparing": "CAPTCHA questions are being prepared, so try again shortly",
+        }
+        detail = statuses.get(result.status, "Couldn't confirm a new ban deadline, so check the moderator log and role permissions")
+        if result.status == "active":
+            entry = await cog._joinwatch_verification.inspect(member)
+            if entry and entry.get("test"):
+                detail = "This member already has a CAPTCHA test that can't ban them"
+        return detail
+    deadline = f"<t:{int(result.deadline.timestamp())}:R>"
+    if await send_invitation(channel, member, deadline):
+        return "Captcha is active, ping sent"
+    return "Verification is active but I couldn't confirm the ping"
+
+
+async def send_invitation(channel, member, deadline, *, ban_on_expiry=True):
+    consequence = " to avoid a ban" if ban_on_expiry else ""
     try:
-        channel = await _manual_verification_channel(cog, member)
+        await channel.send(
+            f"<@{member.id}>, please use Verify in this channel before the deadline ({deadline}){consequence}",
+            delete_after=INVITATION_LIFETIME_SECONDS,
+            allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=[member], replied_user=False),
+        )
+    except discord.HTTPException:
+        return False
+    return True
+
+
+async def require(cog, ctx, member_id, *others):
+    private = _private(cog, ctx)
+    try:
+        route = await verification_route(cog, ctx.guild)
     except commands.UserFeedbackCheckFailure:
         if private:
             raise
         await ctx.send("Verification is unavailable")
         return
-    result = await cog._joinwatch_verification.enroll_member(member, source="manual", moderator_id=ctx.author.id)
-    if result.status != "enrolled":
-        if not private:
-            await ctx.send("No new verification was started")
-            return
-        statuses = {
-            "active": "An existing check is active or being prepared. Its deadline and penalty are unchanged",
-            "pending": "A restriction is already pending. Inspect it with the CAPTCHA status command",
-            "protected": "This member is protected or is a bot",
-            "ambiguous": "This member already has a separate restriction",
-            "verified": "This member is already verified",
-            "dry_run": "Dry-run mode is enabled",
-            "preparing": "Question preparation is busy. Try again shortly",
-        }
-        detail = statuses.get(result.status, "Check the moderator log and role permissions")
-        if result.status == "active":
-            entry = await cog._joinwatch_verification.inspect(member)
-            if entry and entry.get("test"):
-                detail = "This member has an active CAPTCHA test. That test cannot ban them"
-        await ctx.send(f"No new ban deadline was confirmed for <@{member.id}>. {detail}", allowed_mentions=discord.AllowedMentions.none())
-        return
-    deadline = f"<t:{int(result.deadline.timestamp())}:R>"
-    try:
-        await channel.send(
-            f"<@{member.id}> Please use Verify in this channel before the deadline ({deadline}) to avoid a ban",
-            allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=[member], replied_user=False),
-        )
-    except discord.HTTPException:
-        notice = "Couldn't confirm delivery of the invitation. Please notify the member"
-    else:
-        notice = "Invitation sent"
-    if private:
-        notice = f"Verification is active for <@{member.id}>. Ban deadline {deadline}. {notice} in <#{channel.id}>"
-    else:
-        notice = f"Verification is active. {notice}"
-    await ctx.send(notice, allowed_mentions=discord.AllowedMentions.none())
+    ids = tuple(dict.fromkeys((member_id, *others)))
+    lines = []
+    for uid in ids:
+        try:
+            notice = await _require_member(cog, ctx, uid, private, route)
+        except commands.UserFeedbackCheckFailure as error:
+            if len(ids) == 1:
+                raise
+            notice = str(error)
+        lines.append(f"<@{uid}> {notice}" if len(ids) > 1 else notice)
+    for page in pagify("\n".join(lines), page_length=1900):
+        await ctx.send(page, allowed_mentions=discord.AllowedMentions.none())
 
 
 async def test(cog, ctx, member) -> None:

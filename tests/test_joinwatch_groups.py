@@ -202,6 +202,38 @@ class JoinwatchHistoryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(set(document["observations"]), {"3"})
                 self.assertEqual(document["import_revision"], before + 1)
 
+    async def test_raid_only_matching_first_joins_extend_the_window(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)):
+            groups = importlib.import_module("NHCogs.honeypot.joinwatch_groups")
+            now = datetime(2026, 12, 4, tzinfo=timezone.utc)
+            base = (int(now.timestamp() * 1000) - 1420070400000) << 22
+            day = 86400000 << 22
+            cfg = SimpleNamespace(joinwatch_groups_enabled=_Value(False), joinwatch_groups_minimum_accounts=_Value(2),
+                                  joinwatch_groups_join_window_minutes=_Value(5), joinwatch_groups_creation_distance_hours=_Value(1))
+            store = _history_store(directory)
+            guild = SimpleNamespace(id=123)
+            cog = SimpleNamespace(config=SimpleNamespace(guild=lambda _: cfg), _case_store=store)
+            owner = groups.JoinwatchGroups(cog)
+            await owner.set_raid(guild, True)
+            async def join(uid, minute):
+                await owner.observe(SimpleNamespace(id=uid, guild=guild), now=now + timedelta(minutes=minute))
+            await join(base - 50 * day, -11)
+            await join(base - 40 * day, -10)
+            await join(base, -1)
+            await join(base + 1, 0)
+            await join(base - 10 * day, 9)
+            await join(base - 9 * day, 10)
+            await join(base - 9 * day + 1, 12)
+            await join(base - 20 * day, 26)
+            owner = groups.JoinwatchGroups(cog)
+            await join(base - 21 * day, 27)
+            self.assertEqual(set(store.raid_queue(guild.id)), {base - 40*day, base, base+1, base - 10*day,
+                             base - 9*day, base - 9*day+1, base - 20*day})
+            self.assertEqual(store.raid_until(guild.id), int((now + timedelta(minutes=27)).timestamp()))
+            await owner.set_raid(guild, False)
+            self.assertEqual(store.raid_queue(guild.id), ())
+            self.assertIsNone(store.raid_until(guild.id))
+
     async def test_observed_joins_survive_owner_restart_and_rejoin_never_inflates_cohort(self):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)):
@@ -221,11 +253,11 @@ class JoinwatchHistoryTests(unittest.IsolatedAsyncioTestCase):
                 first = SimpleNamespace(id=base, guild=guild)
                 second = SimpleNamespace(id=base + 1, guild=guild)
                 third = SimpleNamespace(id=base + 2, guild=guild)
-                self.assertEqual(await owner.observe(first, now=now), ())
-                self.assertEqual(await owner.observe(second, now=now + timedelta(minutes=3)), ())
+                self.assertEqual(await owner.observe(first, now=now), ((), False))
+                self.assertEqual(await owner.observe(second, now=now + timedelta(minutes=3)), ((), False))
                 restarted = groups.JoinwatchGroups(cog)
-                self.assertEqual(await restarted.observe(first, now=now + timedelta(minutes=4)), ())
-                matched = await restarted.observe(third, now=now + timedelta(minutes=5))
+                self.assertEqual(await restarted.observe(first, now=now + timedelta(minutes=4)), ((), False))
+                matched, _ = await restarted.observe(third, now=now + timedelta(minutes=5))
                 self.assertEqual(matched, (base, base + 1, base + 2))
                 self.assertNotIn(base + 9, matched)
                 self.assertEqual(
@@ -258,7 +290,7 @@ class JoinwatchHistoryTests(unittest.IsolatedAsyncioTestCase):
                 cog = SimpleNamespace(config=SimpleNamespace(guild=lambda _: cfg), _case_store=store)
                 owner = groups.JoinwatchGroups(cog)
                 trigger = SimpleNamespace(id=base + 2, guild=guild)
-                matched = await owner.observe(
+                matched, _ = await owner.observe(
                     trigger, now=stored + timedelta(minutes=5, microseconds=80)
                 )
                 self.assertEqual(matched, (base, base + 1, base + 2))

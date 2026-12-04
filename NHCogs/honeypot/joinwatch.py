@@ -16,6 +16,7 @@ from NHCogs.account_snapshot import account_snapshot
 
 from . import joinwatch_publication, joinwatch_state
 from .effects import EffectStatus, ModerationOrigin
+from .joinwatch_verification import UNKNOWN_MEMBER
 from .settings import (
     JOINWATCH_SETTING_KEYS,
     GuildSettings,
@@ -133,7 +134,7 @@ def _joinwatch_kick_status_value(action_label: str | None, default: str) -> str:
 
 
 def _expiry_action(settings: GuildSettings, incident: dict | None) -> JoinwatchAutoRoleActionOption:
-    if incident and incident.get("source") == "manual":
+    if incident and incident.get("source") in ("manual", "raid"):
         return JoinwatchAutoRoleActionOption.BAN
     return settings.joinwatch_auto_role_action
 
@@ -150,7 +151,7 @@ async def _execute_joinwatch_action(
     store_name: str = "joinwatch_pending_roles",
 ) -> tuple[str | None, str | None]:
     action = _expiry_action(settings, incident).value
-    if incident and incident.get("source") == "manual":
+    if incident and incident.get("source") in ("manual", "raid"):
         reason = "CAPTCHA verification deadline expired"
     owner = getattr(cog, "_joinwatch_verification", None)
     async def finish(outcome, *, retain_pending=False):
@@ -302,7 +303,7 @@ async def _apply_joinwatch_assignment_actions_locked(
         role = guild.get_role(role_id)
         if member is None:
             # The active manual timer owns the deadline, including after a rejoin
-            if data.get("test") or data.get("source") == "manual":
+            if data.get("test") or data.get("source") in ("manual", "raid"):
                 await joinwatch_state.delete_pending_assignment(cog, guild, member_id)
                 continue
             owner = getattr(cog, "_joinwatch_verification", None)
@@ -507,7 +508,17 @@ async def _apply_joinwatch_role_actions_locked(
         data = typing.cast(dict, selected_action.data)
         member_id = typing.cast(int, selected_action.member_id)
         role_id = typing.cast(int, selected_action.role_id)
-        member = await cog._get_member_or_fetch(guild, member_id)
+        if data.get("source") == "raid" and guild.get_member(member_id) is None:
+            try:
+                member = await guild.fetch_member(member_id)
+            except discord.HTTPException as error:
+                if getattr(error, "code", None) != UNKNOWN_MEMBER:
+                    await _reschedule_joinwatch_role_retry(cog, guild, member_id_str, data, now,
+                                                          failure="Could not confirm membership at the raid verification deadline")
+                    continue
+                member = None
+        else:
+            member = await cog._get_member_or_fetch(guild, member_id)
         role = guild.get_role(role_id)
         if member is None:
             action_label, failed = await _execute_joinwatch_action(
@@ -716,14 +727,14 @@ async def joinwatch_auto_role_loop(cog) -> None:
 
 async def on_member_join(cog, member: discord.Member) -> None:
     groups = getattr(cog, "_joinwatch_groups", None)
-    candidates = ()
+    candidates, raid_join = (), False
     if (
         groups is not None
         and not member.bot
         and not await cog.bot.cog_disabled_in_guild(cog, member.guild)
     ):
         try:
-            candidates = await groups.observe(member)
+            candidates, raid_join = await groups.observe(member)
         except Exception as error:
             await cog._record_operational_failure(
                 member.guild.id,
@@ -731,7 +742,7 @@ async def on_member_join(cog, member: discord.Member) -> None:
                 f"Could not observe a JoinWatch cohort: {error}",
             )
     async with joinwatch_state.member_lock(cog, member.guild.id, member.id):
-        await _on_member_join_locked(cog, member)
+        await _on_member_join_locked(cog, member, raid_join=raid_join)
     owner = getattr(cog, "_joinwatch_verification", None)
     if owner is not None:
         for user_id in candidates:
@@ -740,7 +751,7 @@ async def on_member_join(cog, member: discord.Member) -> None:
                 await owner.schedule_group(candidate)
 
 
-async def _on_member_join_locked(cog, member: discord.Member) -> None:
+async def _on_member_join_locked(cog, member: discord.Member, *, raid_join=False) -> None:
     if await cog.bot.cog_disabled_in_guild(cog, member.guild):
         return
     if member.bot:
@@ -757,7 +768,7 @@ async def _on_member_join_locked(cog, member: discord.Member) -> None:
     if active_incident is not None and pending_incident is not None and active_incident.get("incident_id") == pending_incident.get("incident_id"):
         existing_incident = dict(active_incident)
         existing_incident["join_count"] = pending_incident.get("join_count", active_incident.get("join_count", 0))
-    if active_incident is None and existing_incident is not None and existing_incident.get("source") in ("wave", "test", "manual"):
+    if active_incident is None and existing_incident is not None and existing_incident.get("source") in ("wave", "test", "manual", "raid"):
         await cog._record_operational_failure(
             member.guild.id, "joinwatch_enrollment_reconciliation",
             "Interrupted CAPTCHA role work needs moderator reconciliation before another enrollment",
@@ -775,6 +786,8 @@ async def _on_member_join_locked(cog, member: discord.Member) -> None:
     if member.created_at > now - min_age or existing_incident is not None:
         if member.created_at > now - min_age and not (existing_incident and existing_incident.get("test")):
             await cog._increment_stat(member.guild, "joinwatch_young_joins")
+        if existing_incident is None and raid_join:
+            return
         hours = max(1, round((now - member.created_at).total_seconds() / 3600))
         default_expires_at = now + timedelta(
             minutes=guild_settings.joinwatch_auto_role_timer_minutes

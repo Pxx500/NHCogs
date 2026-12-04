@@ -14,7 +14,7 @@ import discord
 from NHCogs.storage import finish_thread
 
 from . import joinwatch_state
-from .captcha_views import VerifyPanelView
+from .captcha_views import INVITATION_LIFETIME_SECONDS, VerifyPanelView
 from .joinwatch_groups import (
     PREVIEW_LIFETIME_MINUTES,
     GroupCriteria,
@@ -355,7 +355,7 @@ class JoinwatchWaves:
             # The same persistent Verify handler handles invitations and the main panel.
             kwargs["view"] = VerifyPanelView(self.cog)
             try:
-                message = await channel.send(content, delete_after=25, **kwargs)
+                message = await channel.send(content, delete_after=INVITATION_LIFETIME_SECONDS, **kwargs)
             except Exception:
                 for uid in selected:
                     record["entries"][uid].update(status="uncertain", reason="notification_outcome_unknown")

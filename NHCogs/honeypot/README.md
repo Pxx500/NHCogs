@@ -149,9 +149,9 @@ Groups: `[p]honeypot joinwatch`, `[p]honeypot joinwatch alert`, `[p]honeypot joi
 | `[p]honeypot joinwatch captcha <true/false>` | Enable or disable CAPTCHA admission for new age-based entries, preserving existing auto-role protection |
 | `[p]honeypot joinwatch groups toggle <true/false>` | Enable or disable group detection for future joins |
 | `[p]honeypot joinwatch groups criteria <minimum_accounts> <join_window_minutes> <creation_distance_hours>` | Preview the current-member impact and confirm future-join criteria |
-| `[p]honeypot joinwatch groups limits <max_active> <per_minute>` | Set the automatic group-only enrollment budget without starting or catching up checks |
 | `[p]honeypot joinwatch history rebuild` | Backfill missing JoinWatch observations from current non-bot members. Preserves existing history and skips missing dates. A rejoin supplies the current membership date. Members who already left cannot be recovered this way. Run a fresh wave preview afterwards |
 | `[p]honeypot joinwatch history import` | Import one attached normalized first-join history JSON without role changes |
+| `[p]honeypot joinwatch raid [true/false]` | Show raid status, arm automatic verification, or stop new enrollments |
 | `[p]honeypot joinwatch wave <minimum_accounts> <join_window_minutes> <creation_distance_hours>` | Preview a saved historical wave and explicitly confirm its execution |
 | `[p]honeypot joinwatch autorole randomize toggle [true/false]` | Delay role assignment |
 | `[p]honeypot joinwatch autorole randomize min_time [minutes]` | Minimum delay, 1–10080 minutes |
@@ -169,6 +169,12 @@ The startup minimum survives later changes to `autorole timer`. A delayed first 
 
 The bait role triggers punishment when assigned. Use a dedicated role, never a review mute, JoinWatch role, or sticky role. Protected moderators, administrators, bot owners, and targets outside the bot's role hierarchy are exempt from automated role enforcement.
 
+### Automatic raid verification
+
+Run `[p]honeypot joinwatch raid true` in a private moderator channel to arm raid verification. Run `[p]honeypot joinwatch raid` to see its status. When a first-time arrival matches the group criteria, JoinWatch includes members who joined in the previous 10 minutes and new arrivals until the raid ends. The raid ends 15 minutes after the last matching first-time arrival. Other arrivals and rejoins do not extend it. Raid verification works even when ordinary group-only enrollment is off.
+
+Pending admissions survive restarts. Protected, verified and bot accounts are skipped. A new raid check uses the JoinWatch timer and bans on expiry. Existing checks retain their deadlines and penalties. Turning raid mode off clears outstanding admissions while active checks continue. Previously skipped accounts outside the lookback need a historical wave.
+
 ### CAPTCHA and historical waves
 
 Group: `[p]honeypot captcha`. Its bare invocation shows command syntax and, in a private moderator channel, the configured channel, log, panel, and existing JoinWatch role. There is no separate CAPTCHA role or role setter.
@@ -178,7 +184,7 @@ Group: `[p]honeypot captcha`. Its bare invocation shows command syntax and, in a
 | `[p]honeypot captcha channel [channel/clear]` | Set the ordinary text channel for Verify and wave invitations |
 | `[p]honeypot captcha logchannel [channel/clear]` | Set a private moderator audit destination |
 | `[p]honeypot captcha panel` | Explicitly publish or refresh one persistent Verify panel |
-| `[p]captcha <user ID or mention>` | Require verification for one current member from any server channel where the moderator has Manage Messages. Sends an invitation to the CAPTCHA channel and uses the configured JoinWatch timer. Passing lifts this check. Expiry triggers a ban even if the automatic JoinWatch action is kick or none. Existing checks and verified members are skipped. The target must be able to access the verification channel |
+| `[p]captcha <user ID or mention> [more users...]` | Require verification for one or more current members from any server channel where the moderator has Manage Messages. The bot pings each newly enrolled member in the CAPTCHA channel and deletes that invitation after 25 seconds. The configured JoinWatch timer sets the verification deadline. Passing lifts the restriction from this check. Expiry triggers a ban even if the automatic JoinWatch action is kick or none. Existing checks and verified members are skipped. The target must be able to access the verification channel |
 | `[p]honeypot captcha test <member>` | Test the full restriction flow for a regular account, or offer CAPTCHA-only practice to a protected member |
 | `[p]honeypot captcha status <member>` | Privately inspect an account's active check and deadline |
 | `[p]honeypot captcha resolve <member> <reason>` | Accept the member and settle only their JoinWatch restriction, recording the moderator and reason |
@@ -205,7 +211,7 @@ An explicit `joinwatch captcha true` also admits existing valid JoinWatch timers
 
 Group criteria support 2–100000 distinct accounts, a 1–1440 minute join window, and a 1–8760 hour creation-distance window. They compare creation dates against each triggering account, not a chain of similarities. A rejoin doesn't add another participant. Absent and banned historical participants still count toward the original cohort. Only current, eligible, unprotected members receive restrictions.
 
-Automatic group-only checks default to at most 50 active or reserved entries and five new entries per rolling minute. `groups limits` accepts 1–10000 for each value. Pending assignments reserve capacity. The budget doesn't weaken existing age-based JoinWatch protection or change an explicitly confirmed historical wave. Exceeding it stops new group-only restrictions and reports privately. Raising a limit doesn't automatically catch up previously skipped accounts. Missing CAPTCHA configuration also stops new group-only restrictions, including their delayed first application, without cancelling already-applied restrictions or age-based protection.
+Every eligible matching group member can be admitted, including during bursts. Missing CAPTCHA configuration also stops new group-only restrictions, including their delayed first application, without cancelling already-applied restrictions or age-based protection.
 
 Criteria changes show the previous and proposed values, data completeness, current matches, already handled accounts, exclusions, and new eligible accounts. Confirm and Cancel belong to the moderator who opened the preview, with Manage Messages checked again at the click. Either action updates the original preview with its final state and removes the buttons without another private reply. Expired or stale previews cannot change settings. Confirming criteria changes future joins only, not historical members.
 
