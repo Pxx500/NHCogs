@@ -316,7 +316,22 @@ class TriggerInteractionTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0)
             thread.edit.assert_not_awaited()
 
-            self.assertTrue(await view.interaction_check(SimpleNamespace(user=self.ctx.author)))
+            release = asyncio.Event()
+
+            async def delayed_edit(**_kwargs):
+                await release.wait()
+
+            thread.edit.side_effect = delayed_edit
+            check = asyncio.create_task(view.interaction_check(SimpleNamespace(user=self.ctx.author)))
+            try:
+                await asyncio.sleep(0)
+                self.assertTrue(check.done(), "A delayed archive refresh must not block a button")
+                self.assertTrue(check.result())
+                await asyncio.sleep(0)
+            finally:
+                release.set()
+                thread.edit.side_effect = None
+                await check
             thread.edit.assert_awaited_once_with(auto_archive_duration=1440)
             thread.edit.reset_mock()
             now += 31 * 60

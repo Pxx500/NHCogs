@@ -103,8 +103,6 @@ class Editor(discord.ui.View):
             return False
         if not await self.cog.authorized(interaction):
             return False
-        if not self.closed and not self.submitting:
-            await self.thread_activity.refresh(self.thread)
         if self.closed or self.is_finished():
             await notice(interaction, "This editor has closed")
             return False
@@ -112,6 +110,7 @@ class Editor(discord.ui.View):
             await notice(interaction, "The editor is busy")
             return False
         self.touch()
+        self.thread_activity.touch(self.thread)
         return True
 
     async def refresh(self, interaction):
@@ -186,6 +185,7 @@ class Editor(discord.ui.View):
 
     def _close(self):
         self.closed = True
+        self.thread_activity.stop()
         self.stop()
         if self.deadline:
             self.deadline.cancel()

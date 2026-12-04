@@ -233,7 +233,8 @@ def load_cog_module():  # noqa: PLR0915
     )
     discord.Embed = Embed
     discord.AllowedMentions = types.SimpleNamespace(none=lambda: None)
-    discord.HTTPException = type("HTTPException", (Exception,), {})
+    discord.DiscordException = type("DiscordException", (Exception,), {})
+    discord.HTTPException = type("HTTPException", (discord.DiscordException,), {})
     discord.PartialMessageable = type("PartialMessageable", (), {})
     discord.Interaction = object
     discord.Message = object

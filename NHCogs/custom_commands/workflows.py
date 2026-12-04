@@ -629,12 +629,11 @@ class WorkflowSession:
         elif not interaction.permissions.manage_messages:
             feedback = "Manage Messages is required"
         else:
-            if not self.finished and not self.submitting:
-                if not await self._manager.available(interaction):
-                    return False
-                await self.thread_activity.refresh(self.thread)
+            if not self.finished and not self.submitting and not await self._manager.available(interaction):
+                return False
             if not self.finished and not self.submitting:
                 self.touch()
+                self.thread_activity.touch(self.thread)
                 return True
             feedback = "This editor has closed" if self.finished else "The editor is busy"
         await interaction.response.send_message(feedback, ephemeral=True)
@@ -880,6 +879,7 @@ class WorkflowSession:
 
     def _close(self, status: str) -> None:
         self.finished = True
+        self.thread_activity.stop()
         current_task = asyncio.current_task()
         if self._timeout_task is not None and self._timeout_task is not current_task:
             self._timeout_task.cancel()

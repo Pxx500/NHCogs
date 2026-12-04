@@ -1,5 +1,6 @@
 """Private Discord threads for moderator editors."""
 
+import asyncio
 import json
 import logging
 from contextlib import asynccontextmanager
@@ -7,11 +8,15 @@ from io import BytesIO
 from time import monotonic
 from uuid import uuid4
 
+import aiohttp
 import discord
 from redbot.core import commands
 
 EDITOR_TIMEOUT_SECONDS = 30 * 60
 INITIAL_ARCHIVE_MINUTES = 60
+# Leave room for multipart headers and message content in Discord's 25 MiB request
+MAX_RECORD_PART_BYTES = 24 * 1024 * 1024
+DELIVERY_ERRORS = (discord.DiscordException, aiohttp.ClientError, OSError, asyncio.TimeoutError)
 log = logging.getLogger("red.NHCogs.editor_threads")
 
 
@@ -21,15 +26,30 @@ class EditorThreadActivity:
     def __init__(self):
         self.duration_minutes = INITIAL_ARCHIVE_MINUTES
         self.refresh_at = monotonic() + EDITOR_TIMEOUT_SECONDS
+        self.task = None
 
-    async def refresh(self, thread):
-        if monotonic() < self.refresh_at:
+    def touch(self, thread):
+        if monotonic() < self.refresh_at or self.task is not None:
             return
+        self.task = asyncio.create_task(self._refresh(thread))
+
+    def stop(self):
+        if self.task is not None:
+            self.task.cancel()
+
+    async def _refresh(self, thread):
         # Discord treats a change in archive duration as activity
         minutes = 1440 if self.duration_minutes == INITIAL_ARCHIVE_MINUTES else INITIAL_ARCHIVE_MINUTES
-        await thread.edit(auto_archive_duration=minutes)
-        self.duration_minutes = minutes
-        self.refresh_at = monotonic() + minutes * 60 - EDITOR_TIMEOUT_SECONDS
+        try:
+            await thread.edit(auto_archive_duration=minutes)
+        except DELIVERY_ERRORS:
+            log.warning("Could not refresh activity for editor thread %s", thread.id, exc_info=True)
+            self.refresh_at = monotonic() + 60
+        else:
+            self.duration_minutes = minutes
+            self.refresh_at = monotonic() + minutes * 60 - EDITOR_TIMEOUT_SECONDS
+        finally:
+            self.task = None
 
 
 async def _send_record_part(destination, content, filename, chunk):
@@ -39,7 +59,7 @@ async def _send_record_part(destination, content, filename, chunk):
                 content, file=discord.File(data, filename=filename),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
-    except (discord.DiscordException, OSError) as error:
+    except DELIVERY_ERRORS as error:
         raise commands.UserFeedbackCheckFailure(
             "Could not deliver the edit record to the moderation log and editor thread. Your draft is still open"
         ) from error
@@ -59,7 +79,7 @@ async def record_editor_save(support, thread, actor_id, subject, *, before, afte
     ).encode("utf-8")
     action = "edit" if before is not None else "create"
     summary = f"{subject} · {action} by <@{actor_id}>"
-    limit = thread.guild.filesize_limit
+    limit = min(thread.guild.filesize_limit, MAX_RECORD_PART_BYTES)
     count = (len(evidence) + limit - 1) // limit
     prefix = f"editor-change-{uuid4().hex}" if count > 1 else "editor-change"
     receipts = []
@@ -82,7 +102,7 @@ async def record_editor_save(support, thread, actor_id, subject, *, before, afte
                     content=f"Save not confirmed · {summary}",
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
-            except (discord.DiscordException, OSError):
+            except DELIVERY_ERRORS:
                 log.exception("Could not update unconfirmed edit record for thread %s", thread.id)
         raise
 
@@ -95,14 +115,14 @@ async def complete_editor_save(thread, receipts, subject, actor_id, revision):
                 content=f"Saved {subject} · revision {revision} · moderator <@{actor_id}>",
                 allowed_mentions=discord.AllowedMentions.none(),
             )
-    except (discord.DiscordException, OSError):
+    except DELIVERY_ERRORS:
         log.exception("Could not confirm the edit record for thread %s", thread.id)
         return "Saved, but the moderation log could not be confirmed"
     try:
         await thread.delete(reason="Editor changes saved and recorded in the moderation log")
     except discord.NotFound:
         pass
-    except (discord.DiscordException, OSError):
+    except DELIVERY_ERRORS:
         log.exception("Could not delete the completed editor thread %s", thread.id)
         return "Saved and logged, but the editor thread could not be deleted"
     return None

@@ -9,6 +9,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+import aiohttp
+
 PACKAGE_PATH = Path(__file__).parents[1] / "NHCogs" / "custom_commands"
 
 
@@ -998,7 +1000,12 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
         thread.delete.assert_awaited_once()
 
     async def test_post_commit_discord_failures_keep_a_closed_thread_and_one_catalog_write(self):
-        for failure in ("confirm", "delete", "disconnect"):
+        for failure, error in (
+            ("confirm", workflows.discord.HTTPException("denied")),
+            ("delete", ConnectionResetError()),
+            ("confirm", aiohttp.ServerDisconnectedError()),
+            ("delete", asyncio.TimeoutError()),
+        ):
             with self.subTest(failure=failure):
                 manager = SimpleNamespace(
                     catalog=SimpleNamespace(create=mock.AsyncMock(return_value=SimpleNamespace(revision=1))),
@@ -1009,7 +1016,7 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
                 )
                 receipt = manager.support.require_private_log_channel.return_value.send.return_value
                 operation = thread.delete if failure == "delete" else receipt.edit
-                operation.side_effect = (ConnectionResetError() if failure == "disconnect" else workflows.discord.HTTPException("denied"))
+                operation.side_effect = error
                 session = workflows.WorkflowSession(
                     manager, thread=thread, opener=SimpleNamespace(id=200),
                     draft=workflows.WorkflowDraft("hello", responses=[catalog.ResponseDraft("text")]),
