@@ -45,6 +45,7 @@ class DetectionPipelineLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 cog = SimpleNamespace(
                     joinwatch_auto_role_loop=Loop(running=False),
                     joinwatch_wave_loop=Loop(),
+                    joinwatch_raid_loop=Loop(),
                     purge_cache_cleanup_loop=Loop(),
                     detection_case_loop=Loop(),
                     detection_reconciliation_loop=Loop(),

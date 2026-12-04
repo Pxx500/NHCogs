@@ -1,4 +1,4 @@
-"""JoinWatch's first-join observations and creation-time cohort rules."""
+"""Live cohort detection, raid admissions and first-join history."""
 
 from __future__ import annotations
 
@@ -12,6 +12,12 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+import discord
+from redbot.core import commands
+
+from . import captcha_commands
+from .joinwatch_verification import UNKNOWN_MEMBER
+
 HISTORY_VERSION = 1
 MAX_HISTORY_BYTES = 20 * 1024 * 1024
 MAX_HISTORY_ACCOUNTS = 200_000
@@ -23,6 +29,8 @@ MINIMUM_GROUP_ACCOUNTS = 2
 MAXIMUM_GROUP_ACCOUNTS = 100_000
 PREVIEW_LIFETIME_MINUTES = 10
 LIVE_HISTORY_RETENTION_DAYS = 90
+RAID_LOOKBACK = timedelta(minutes=10)
+RAID_QUIET = timedelta(minutes=15)
 DISCORD_EPOCH_MILLISECONDS = 1420070400000
 MAX_SNOWFLAKE = (1 << 64) - 1
 
@@ -275,6 +283,7 @@ class JoinwatchGroups:
     def __init__(self, cog):
         self.cog = cog
         self._locks: dict[int, asyncio.Lock] = {}
+        self._raid_workers: dict[int, asyncio.Lock] = {}
 
     def _lock(self, guild):
         return self._locks.setdefault(guild.id, asyncio.Lock())
@@ -330,7 +339,7 @@ class JoinwatchGroups:
             store.import_observations(guild_id, {"sources": [source], "observations": rows})
         return len(rows), known, undated
 
-    async def observe(self, member, *, now=None) -> tuple[int, ...]:
+    async def observe(self, member, *, now=None) -> tuple[tuple[int, ...], bool]:
         # Use the event time. Current joined_at cannot prove a first historical join.
         # The stored row, window, and cohort trigger share one second-precision UTC time.
         observed = now or datetime.now(timezone.utc)
@@ -342,19 +351,78 @@ class JoinwatchGroups:
             inserted = await asyncio.to_thread(
                 self.cog._case_store.record_first_join, guild.id, member.id, observed
             )
-            if not inserted or not await self.cog.config.guild(guild).joinwatch_groups_enabled():
-                return ()
-            criteria = await self._read_criteria(guild)
-            earliest = observed - timedelta(minutes=criteria.join_window_minutes)
-            window = await asyncio.to_thread(
-                self.cog._case_store.observations_since, guild.id, earliest
-            )
-        rows = tuple(
-            JoinObservation(user_id, utc_timestamp(stamp), created_at(user_id))
-            for user_id, stamp in window
-        )
-        trigger = JoinObservation(member.id, observed, created_at(member.id))
-        return match_cohort(rows, trigger, criteria)
+            group_enabled = await self.cog.config.guild(guild).joinwatch_groups_enabled()
+            store = self.cog._case_store
+            armed = await asyncio.to_thread(store.raid_until, guild.id) is not None
+            matches = ()
+            if inserted and (group_enabled or armed):
+                criteria = await self._read_criteria(guild)
+                window = await asyncio.to_thread(store.observations_since, guild.id,
+                                                 observed - timedelta(minutes=criteria.join_window_minutes))
+                rows = (JoinObservation(uid, utc_timestamp(stamp), created_at(uid)) for uid, stamp in window)
+                matches = match_cohort(rows, JoinObservation(member.id, observed, created_at(member.id)), criteria)
+            if armed:
+                return await asyncio.to_thread(store.observe_raid_join, guild.id, member.id, observed=int(observed.timestamp()),
+                                               earliest=int((observed - RAID_LOOKBACK).timestamp()),
+                                               extend_until=int((observed + RAID_QUIET).timestamp()) if matches else None,
+                                               group_matches=matches if group_enabled else ())
+            return matches, False
+
+    async def set_raid(self, guild, enabled):
+        async with self._raid_workers.setdefault(guild.id, asyncio.Lock()), self._lock(guild):
+            await asyncio.to_thread(self.cog._case_store.set_raid, guild.id, enabled,
+                                    datetime.now(timezone.utc) - RAID_LOOKBACK)
+
+    async def drain_raid(self, guild):
+        store = self.cog._case_store
+        queued = await asyncio.to_thread(store.raid_queue, guild.id)
+        if not queued or self.cog._joinwatch_verification.timers_blocked(guild) or await self.cog.bot.cog_disabled_in_guild(self.cog, guild):
+            return
+        try:
+            channel, role = await captcha_commands.verification_route(self.cog, guild)
+        except commands.UserFeedbackCheckFailure as error:
+            await self.cog._record_operational_failure(guild.id, "joinwatch_raid_configuration", str(error))
+            return
+        worker = self._raid_workers.setdefault(guild.id, asyncio.Lock())
+        for uid in queued:
+            async with worker:
+                if not await asyncio.to_thread(store.raid_member_queued, guild.id, uid):
+                    continue
+                try:
+                    await self._admit_raid_member(guild, uid, channel, role)
+                except discord.HTTPException as error:
+                    await self.cog._record_operational_failure(guild.id, "joinwatch_raid_member",
+                                                               f"Discord request failed for {uid}: {error}")
+
+    async def _admit_raid_member(self, guild, uid, channel, role):
+        store = self.cog._case_store
+        member = guild.get_member(uid)
+        if member is None:
+            try:
+                member = await guild.fetch_member(uid)
+            except discord.NotFound as error:
+                if error.code != UNKNOWN_MEMBER:
+                    raise
+                await asyncio.to_thread(store.finish_raid_member, guild.id, uid)
+                return
+        if not captcha_commands.can_read_panel_after_assignment(channel, member, role):
+            await self.cog._record_operational_failure(guild.id, "joinwatch_raid_panel",
+                                                       f"Member {uid} cannot access the verification panel")
+            await asyncio.to_thread(store.finish_raid_member, guild.id, uid)
+            return
+        owner = self.cog._joinwatch_verification
+        result = await owner.enroll_member(member, source="raid", moderator_id=None)
+        if result.status in ("active", "pending"):
+            result = await owner.admit_existing_raid(member, role.id)
+        if result.status in ("preparing", "unavailable", "error", "awaiting_role"):
+            return
+        if result.status in ("enrolled", "existing"):
+            deadline = f"<t:{int(result.deadline.timestamp())}:R>"
+            sent = await captcha_commands.send_invitation(channel, member, deadline, ban_on_expiry=result.status == "enrolled")
+            if not sent:
+                await self.cog._record_operational_failure(guild.id, "joinwatch_raid_invitation",
+                                                           f"Verification is active for {uid}. Please notify the member")
+        await asyncio.to_thread(store.finish_raid_member, guild.id, uid)
 
     async def criteria_preview(self, guild, criteria, moderator_id, *, now=None) -> dict:
         preview = await self.cog._joinwatch_waves.preview(guild, criteria, moderator_id, now=now, persist=False)
@@ -375,8 +443,10 @@ class JoinwatchGroups:
         return {"criteria": asdict(criteria), "historical_enrollments": 0}
 
     async def prune(self, guild, *, now=None) -> int:
-        cutoff = (now or datetime.now(timezone.utc)) - timedelta(days=LIVE_HISTORY_RETENTION_DAYS)
+        now = now or datetime.now(timezone.utc)
+        cutoff = now - timedelta(days=LIVE_HISTORY_RETENTION_DAYS)
         async with self._lock(guild):
+            await asyncio.to_thread(self.cog._case_store.prune_raid_members, guild.id, int((now - RAID_LOOKBACK).timestamp()))
             return await asyncio.to_thread(
                 self.cog._case_store.prune_live_observations, guild.id, cutoff
             )

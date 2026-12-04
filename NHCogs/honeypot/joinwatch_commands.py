@@ -34,7 +34,6 @@ _ = Translator("Honeypot", __file__)
 JOINWATCH_MAX_ACCOUNT_AGE_HOURS = 1_000_000
 JOINWATCH_MAX_TIMER_MINUTES = 10_080
 WAVE_PROGRESS_INTERVAL_SECONDS = 10
-MAX_GROUP_ADMISSION_LIMIT = 10_000
 
 
 async def _reschedule_pending_roles(
@@ -443,6 +442,25 @@ async def groups_toggle(cog, ctx, value: bool) -> None:
     await ctx.send(f"Group rule for new joins: {str(value).lower()}. No historical wave was started", allowed_mentions=discord.AllowedMentions.none())
 
 
+async def raid(cog, ctx, enabled):
+    if not await _require_private(cog, ctx):
+        return
+    if enabled is not None:
+        if enabled:
+            await check_configuration(cog, ctx.guild)
+            if missing := cog._missing_action_permission(ctx.guild, "ban"):
+                raise commands.UserFeedbackCheckFailure(missing)
+        await cog._joinwatch_groups.set_raid(ctx.guild, enabled)
+    until = await asyncio.to_thread(cog._case_store.raid_until, ctx.guild.id)
+    if until is None:
+        message = "Raid verification is off"
+    elif until > time.time():
+        message = f"Raid verification is active until <t:{until}:R>"
+    else:
+        message = "Raid verification is armed and waiting for a matching group"
+    await ctx.send(message, allowed_mentions=discord.AllowedMentions.none())
+
+
 async def config_groups(cog, ctx) -> None:
     configured = GuildSettings.from_mapping(await cog.config.guild(ctx.guild).all())
     await cog._send_config_dump(ctx, "JoinWatch groups", [("Configuration", "\n".join((
@@ -450,21 +468,8 @@ async def config_groups(cog, ctx) -> None:
         f"Minimum accounts: {configured.joinwatch_groups_minimum_accounts}",
         f"Join window: {configured.joinwatch_groups_join_window_minutes} minutes",
         f"Creation distance: {configured.joinwatch_groups_creation_distance_hours} hours",
-        f"Maximum active group-only checks: {configured.joinwatch_groups_max_active}",
-        f"New group-only checks per rolling minute: {configured.joinwatch_groups_per_minute}",
         "Criteria changes affect future joins only, while historical waves require separate confirmation",
     )))])
-
-
-async def groups_limits(cog, ctx, max_active, per_minute):
-    if not await _require_private(cog, ctx):
-        return
-    if not 1 <= max_active <= MAX_GROUP_ADMISSION_LIMIT or not 1 <= per_minute <= MAX_GROUP_ADMISSION_LIMIT:
-        raise commands.UserFeedbackCheckFailure("Both limits must be between 1 and 10000")
-    config = cog.config.guild(ctx.guild)
-    await config.set_raw("joinwatch_groups_max_active", value=max_active)
-    await config.set_raw("joinwatch_groups_per_minute", value=per_minute)
-    await ctx.send(f"Group-only limits: {max_active} active or reserved checks, {per_minute} new checks per rolling minute. No accounts were enrolled", allowed_mentions=discord.AllowedMentions.none())
 
 
 def _criteria(minimum_accounts, join_window_minutes, creation_distance_hours):

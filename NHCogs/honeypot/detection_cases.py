@@ -540,6 +540,16 @@ def _json_value(value: object) -> object:
     return value
 
 
+def _create_raid_tables(connection: sqlite3.Connection) -> None:
+    connection.execute("""CREATE TABLE IF NOT EXISTS joinwatch_raids (
+        guild_id INTEGER PRIMARY KEY, active_until INTEGER NOT NULL DEFAULT 0)""")
+    connection.execute("""CREATE TABLE IF NOT EXISTS joinwatch_raid_members (
+        guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL, joined INTEGER NOT NULL,
+        state TEXT NOT NULL DEFAULT 'observed', PRIMARY KEY (guild_id, user_id))""")
+    connection.execute("""CREATE INDEX IF NOT EXISTS raid_queue ON joinwatch_raid_members
+        (guild_id, state, joined, user_id)""")
+
+
 class DetectionCaseStore:
     """SQLite repository for atomic detection-case admission."""
 
@@ -1104,7 +1114,7 @@ class DetectionCaseStore:
                 connection,
                 (migrate_schema_0, migrate_schema_1, migrate_schema_2,
                  migrate_schema_3, migrate_schema_4, migrate_schema_5, migrate_schema_6,
-                 migrate_schema_7, migrate_schema_8, migrate_schema_9),
+                 migrate_schema_7, migrate_schema_8, migrate_schema_9, _create_raid_tables),
                 label="detection case storage",
             )
 
@@ -1345,6 +1355,71 @@ class DetectionCaseStore:
             )
         return True
 
+    def set_raid(self, guild_id, enabled, since):
+        with self._transaction() as db:
+            if enabled:
+                inserted = db.execute("INSERT OR IGNORE INTO joinwatch_raids (guild_id) VALUES (?)", (guild_id,))
+                if inserted.rowcount:
+                    db.execute("""INSERT OR IGNORE INTO joinwatch_raid_members (guild_id, user_id, joined)
+                        SELECT guild_id, user_id, CAST(strftime('%s', first_joined_at) AS INTEGER)
+                        FROM joinwatch_observations WHERE guild_id=? AND imported=0 AND first_joined_at>=?""",
+                        (guild_id, _canonical_join_time(since)))
+            else:
+                db.execute("DELETE FROM joinwatch_raids WHERE guild_id=?", (guild_id,))
+                db.execute("DELETE FROM joinwatch_raid_members WHERE guild_id=?", (guild_id,))
+
+    def raid_until(self, guild_id):
+        with self._connection() as db:
+            row = db.execute("SELECT active_until FROM joinwatch_raids WHERE guild_id=?", (guild_id,)).fetchone()
+            return row[0] if row else None
+
+    def observe_raid_join(self, guild_id, user_id, *, observed, earliest, extend_until, group_matches):
+        with self._transaction() as db:
+            row = db.execute("SELECT active_until FROM joinwatch_raids WHERE guild_id=?", (guild_id,)).fetchone()
+            if row is None:
+                return group_matches, False
+            until = row[0]
+            db.execute("DELETE FROM joinwatch_raid_members WHERE guild_id=? AND state!='queued' AND joined<?",
+                       (guild_id, earliest))
+            db.execute("""INSERT INTO joinwatch_raid_members (guild_id,user_id,joined) VALUES (?,?,?)
+                ON CONFLICT(guild_id,user_id) DO UPDATE SET joined=MAX(joined,excluded.joined)""",
+                       (guild_id, user_id, observed))
+            if extend_until is not None:
+                db.execute("UPDATE joinwatch_raids SET active_until=MAX(active_until,?) WHERE guild_id=?",
+                           (extend_until, guild_id))
+                if observed >= until:
+                    db.execute("""UPDATE joinwatch_raid_members SET state='queued'
+                        WHERE guild_id=? AND state='observed' AND joined BETWEEN ? AND ?""", (guild_id, earliest, observed))
+                until = max(until, extend_until)
+            if observed < until:
+                db.execute("UPDATE joinwatch_raid_members SET state='queued' WHERE guild_id=? AND user_id=? AND state='observed'",
+                           (guild_id, user_id))
+
+            if group_matches:
+                reserved = {row[0] for row in db.execute(
+                    "SELECT user_id FROM joinwatch_raid_members WHERE guild_id=? AND state IN ('queued','handled')", (guild_id,))}
+                group_matches = tuple(uid for uid in group_matches if uid not in reserved)
+            return group_matches, observed < until
+
+    def raid_member_queued(self, guild_id, user_id):
+        with self._connection() as db:
+            return db.execute("SELECT 1 FROM joinwatch_raid_members WHERE guild_id=? AND user_id=? AND state='queued'",
+                              (guild_id, user_id)).fetchone() is not None
+
+    def prune_raid_members(self, guild_id, earliest):
+        with self._transaction() as db:
+            db.execute("DELETE FROM joinwatch_raid_members WHERE guild_id=? AND state!='queued' AND joined<?", (guild_id, earliest))
+
+    def raid_queue(self, guild_id):
+        with self._connection() as db:
+            return tuple(row[0] for row in db.execute("""SELECT user_id FROM joinwatch_raid_members
+                WHERE guild_id=? AND state='queued' ORDER BY joined,user_id""", (guild_id,)))
+
+    def finish_raid_member(self, guild_id, user_id):
+        with self._transaction() as db:
+            db.execute("UPDATE joinwatch_raid_members SET state='handled' WHERE guild_id=? AND user_id=? AND state='queued'",
+                       (guild_id, user_id))
+
     def observations_since(
         self, guild_id: int, since: datetime
     ) -> tuple[tuple[int, str], ...]:
@@ -1505,6 +1580,7 @@ class DetectionCaseStore:
         """Delete one account's first join. See Honeypot stored data."""
         member_id = int(user_id)
         with self._transaction() as connection:
+            connection.execute("DELETE FROM joinwatch_raid_members WHERE guild_id=? AND user_id=?", (guild_id, member_id))
             deleted = connection.execute(
                 "DELETE FROM joinwatch_observations WHERE guild_id = ? AND user_id = ?",
                 (guild_id, member_id),
@@ -1621,6 +1697,8 @@ class DetectionCaseStore:
     def clear_joinwatch_auxiliary(self, guild_id: int) -> None:
         """Delete auxiliary history and waves, leaving punishments and stats alone."""
         with self._wave_transaction(guild_id) as connection:
+            connection.execute("DELETE FROM joinwatch_raids WHERE guild_id=?", (guild_id,))
+            connection.execute("DELETE FROM joinwatch_raid_members WHERE guild_id=?", (guild_id,))
             connection.execute("DELETE FROM joinwatch_observations WHERE guild_id = ?", (guild_id,))
             connection.execute("DELETE FROM joinwatch_history_sources WHERE guild_id = ?", (guild_id,))
             connection.execute("DELETE FROM joinwatch_history_meta WHERE guild_id = ?", (guild_id,))

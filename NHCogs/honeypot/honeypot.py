@@ -1033,6 +1033,7 @@ class Honeypot(commands.Cog):
         self._joinwatch_restore_task.add_done_callback(lambda task: self._observe_background_task(task, "JoinWatch restoration"))
         self.joinwatch_auto_role_loop.start()
         self.joinwatch_wave_loop.start()
+        self.joinwatch_raid_loop.start()
         self.purge_cache_cleanup_loop.start()
         self.detection_case_loop.start()
         self.detection_reconciliation_loop.start()
@@ -1055,6 +1056,7 @@ class Honeypot(commands.Cog):
         loops = (
             (self.joinwatch_auto_role_loop, "joinwatch auto role loop"),
             (self.joinwatch_wave_loop, "joinwatch wave loop"),
+            (self.joinwatch_raid_loop, "joinwatch raid loop"),
             (self.purge_cache_cleanup_loop, "purge cache cleanup loop"),
             (self.detection_case_loop, "detection case loop"),
             (self.detection_reconciliation_loop, "detection reconciliation loop"),
@@ -1145,6 +1147,7 @@ class Honeypot(commands.Cog):
         loops = (
             self.joinwatch_auto_role_loop,
             self.joinwatch_wave_loop,
+            self.joinwatch_raid_loop,
             self.purge_cache_cleanup_loop,
             self.detection_case_loop,
             self.detection_reconciliation_loop,
@@ -1594,6 +1597,18 @@ class Honeypot(commands.Cog):
             for record in await self._joinwatch_waves.restore(guild):
                 if record.get("message_id"):
                     self.bot.add_view(joinwatch_commands.WaveControlView(self, record), message_id=record["message_id"])
+
+    @tasks.loop(seconds=5)
+    async def joinwatch_raid_loop(self) -> None:
+        for guild in self.bot.guilds:
+            try:
+                await self._joinwatch_groups.drain_raid(guild)
+            except Exception as error:
+                await self._record_operational_failure(guild.id, "joinwatch_raid", str(error))
+
+    @joinwatch_raid_loop.before_loop
+    async def before_joinwatch_raid_loop(self) -> None:
+        await self.bot.wait_until_red_ready()
 
     @tasks.loop(seconds=5)
     async def joinwatch_wave_loop(self) -> None:
@@ -2527,12 +2542,12 @@ class Honeypot(commands.Cog):
 
     # ─── joinwatch sub-group ──────────────────────────────────────────
 
-    @commands.command(name="captcha", usage="<user ID or mention>", ignore_extra=False)
+    @commands.command(name="captcha", usage="<user ID or mention> [more users...]", ignore_extra=False)
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
-    async def captcha_member(self, ctx: commands.Context, member: commands.RawUserIdConverter) -> None:
+    async def captcha_member(self, ctx: commands.Context, member: commands.RawUserIdConverter, *others: commands.RawUserIdConverter) -> None:
         """Require a member to pass verification before the ban deadline"""
-        return await captcha_commands.require(self, ctx, member)
+        return await captcha_commands.require(self, ctx, member, *others)
 
     @honeypot.group(name="captcha", invoke_without_command=True)
     async def captcha(self, ctx: commands.Context) -> None:
@@ -2584,6 +2599,11 @@ class Honeypot(commands.Cog):
         """Enable new age-case CAPTCHA admission without disabling auto-role protection"""
         return await joinwatch_commands.captcha_toggle(self, ctx, value)
 
+    @joinwatch.command(name="raid", usage="[true|false]")
+    async def joinwatch_raid(self, ctx: commands.Context, enabled: bool | None = None) -> None:
+        """Show, arm or disarm automatic raid verification"""
+        await joinwatch_commands.raid(self, ctx, enabled)
+
     @joinwatch.group(name="groups", invoke_without_command=True)
     async def joinwatch_groups(self, ctx: commands.Context) -> None:
         """Configure detection of groups with nearby account-creation times"""
@@ -2598,11 +2618,6 @@ class Honeypot(commands.Cog):
     async def joinwatch_groups_criteria(self, ctx: commands.Context, minimum_accounts: int, join_window_minutes: int, creation_distance_hours: int) -> None:
         """Preview the impact and confirm criteria for future joins"""
         return await joinwatch_commands.groups_criteria(self, ctx, minimum_accounts, join_window_minutes, creation_distance_hours)
-
-    @joinwatch_groups.command(name="limits", usage="<max_active> <per_minute>")
-    async def joinwatch_groups_limits(self, ctx: commands.Context, max_active: int, per_minute: int) -> None:
-        """Set limits for automatic group-only checks without enrolling more accounts"""
-        return await joinwatch_commands.groups_limits(self, ctx, max_active, per_minute)
 
     @joinwatch.group(name="history", invoke_without_command=True)
     async def joinwatch_history(self, ctx: commands.Context) -> None:

@@ -14,6 +14,7 @@ import discord
 from .captcha import generate_challenge, render_challenge
 
 VERIFY_CUSTOM_ID = "honeypot:captcha:verify"
+INVITATION_LIFETIME_SECONDS = 25
 PANEL_TEXT = "Complete the quick check below to lift your account restriction"
 log = logging.getLogger("red.Honeypot.captcha")
 

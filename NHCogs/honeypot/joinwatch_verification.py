@@ -51,7 +51,6 @@ class JoinwatchVerification:
         self._planned: dict[tuple[int, int], dict] = {}
         self._fill_tasks: set[asyncio.Task] = set()
         self._deleted_challenges: set[tuple] = set()
-        self._group_locks: dict[int, asyncio.Lock] = {}
         self._cancelled_waves: set[tuple[int, str]] = set()
         self._startup_grace_pending: dict[int, _StartupTimers] = {}
 
@@ -177,9 +176,6 @@ class JoinwatchVerification:
             "joinwatch_auto_role_random_delay_min_minutes",
             "joinwatch_auto_role_random_delay_max_minutes",
             "joinwatch_groups_enabled",
-            "joinwatch_groups_max_active",
-            "joinwatch_groups_per_minute",
-            "joinwatch_group_admission_times",
             "captcha_channel",
             "captcha_log_channel",
             "captcha_panel_channel_id",
@@ -451,6 +447,28 @@ class JoinwatchVerification:
             return result
         return await self.enroll_prepared(member, source=source, reasons=(source,), moderator_id=moderator_id)
 
+    async def admit_existing_raid(self, member, role_id):
+        """Add verification to an age or group restriction without resetting a live check."""
+        async with joinwatch_state.member_lock(self.cog, member.guild.id, member.id):
+            rows = await joinwatch_state.rows_for_member(self.cog, member.guild, member.id)
+            active, pending = rows.get("pending_role"), rows.get("pending_assignment")
+            entry = active or pending
+            if not entry:
+                return VerificationResult("preparing")
+            if not await self.cog._punitive_effect_allowed(member.guild):
+                return VerificationResult("dry_run")
+            if entry.get("source") == "raid" and active and entry.get("verification_state") == "active":
+                return self._result("enrolled", entry)
+            if (entry.get("test") or entry.get("history_terminal") or entry.get("verification_state") in ("release_pending", "enrolling")
+                    or entry.get("role_id") != role_id or entry.get("source", "join") not in ("join", "group")):
+                return VerificationResult("skipped")
+            if entry.get("captcha_enabled"):
+                return self._result("existing" if active else "awaiting_role", entry)
+            await self.prepare_assignment(member, entry)
+            await joinwatch_state.write_row(self.cog, member.guild, member.id,
+                                            "pending_role" if active else "pending_assignment", entry)
+            return self._result("existing" if active else "awaiting_role", entry)
+
     async def prepare_assignment(self, member, incident: dict) -> None:
         """Prepare during the existing delay without changing either timestamp."""
         if not incident.get("incident_id"):
@@ -467,10 +485,6 @@ class JoinwatchVerification:
 
     async def schedule_group(self, member):
         """Use JoinWatch's existing delayed-assignment executor for live cohorts."""
-        async with self._group_locks.setdefault(member.guild.id, asyncio.Lock()):
-            return await self._schedule_group_locked(member)
-
-    async def _schedule_group_locked(self, member):
         async with joinwatch_state.member_lock(self.cog, member.guild.id, member.id):
             settings = await self._settings(member.guild)
             if not settings.get("joinwatch_groups_enabled"):
@@ -497,26 +511,6 @@ class JoinwatchVerification:
             if not await self._group_configuration_ready(member.guild):
                 return VerificationResult("unavailable")
             now = datetime.now(timezone.utc)
-            open_cases = await joinwatch_state.open_maps(self.cog, member.guild)
-            reserved = sum(
-                isinstance(entry, dict) and entry.get("source") == "group" and not entry.get("test")
-                for kind in ("pending_role", "pending_assignment")
-                for entry in open_cases[kind].values()
-            )
-            timestamps = [
-                stamp
-                for stamp in settings.get("joinwatch_group_admission_times", [])
-                if isinstance(stamp, (int, float)) and stamp > now.timestamp() - 60
-            ]
-            if reserved >= (settings.get("joinwatch_groups_max_active") or 50) or len(
-                timestamps
-            ) >= (settings.get("joinwatch_groups_per_minute") or 5):
-                await self.cog._record_operational_failure(
-                    member.guild.id,
-                    "joinwatch_group_capacity",
-                    "Live group enrollment paused at the configured active or per-minute limit",
-                )
-                return VerificationResult("capacity")
             expires_at = now + timedelta(
                 minutes=settings.get("joinwatch_auto_role_timer_minutes", 1440)
             )
@@ -542,10 +536,6 @@ class JoinwatchVerification:
                 now + timedelta(minutes=delay),
                 expires_at=expires_at,
                 incident=incident,
-            )
-            timestamps.append(now.timestamp())
-            await self.cog.config.guild(member.guild).joinwatch_group_admission_times.set(
-                timestamps
             )
             return self._result("scheduled", incident)
 
@@ -685,7 +675,7 @@ class JoinwatchVerification:
 
     async def _interrupted_manual_assignment(self, guild, user_id):
         entry = await joinwatch_state.read_row(self.cog, guild, user_id, "pending_assignment")
-        if entry and entry.get("source") == "manual" and entry.get("verification_state") == "enrolling":
+        if entry and entry.get("source") in ("manual", "raid") and entry.get("verification_state") == "enrolling":
             return entry
         return None
 

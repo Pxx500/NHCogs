@@ -117,19 +117,22 @@ class CaptchaCommandTests(unittest.IsolatedAsyncioTestCase):
                 owner.restore.assert_not_awaited()
                 self.assertIn("40", ctx.send.await_args.args[0])
 
-    async def test_group_limits_update_only_the_two_configured_budgets(self):
-        with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                cog = honeypot.Honeypot(_Bot(), _operational_support())
-                cog._channel_is_private = mock.Mock(return_value=True)
-                guild = SimpleNamespace(id=10)
-                ctx = SimpleNamespace(guild=guild, channel=object(), send=mock.AsyncMock())
-                await cog.joinwatch_groups_limits(ctx, 80, 8)
-                self.assertEqual(
-                    cog._settings_store._cached_scope("Honeypot", 10),
-                    {"joinwatch_groups_max_active": 80, "joinwatch_groups_per_minute": 8},
-                )
-                self.assertIn("No accounts were enrolled", ctx.send.await_args.args[0])
+    async def test_moderator_can_arm_inspect_and_disarm_raid_mode(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
+            cog = honeypot.Honeypot(_Bot(), _operational_support())
+            guild = SimpleNamespace(id=123)
+            ctx = SimpleNamespace(guild=guild, channel=object(), send=mock.AsyncMock())
+            cog._channel_is_private = mock.Mock(return_value=True)
+            cog._missing_action_permission = mock.Mock(return_value=None)
+            cog._joinwatch_verification.check_configuration = mock.AsyncMock()
+            cog._case_store.initialize()
+            await cog.joinwatch_raid(ctx)
+            self.assertEqual(ctx.send.await_args.args, ("Raid verification is off",))
+            await cog.joinwatch_raid(ctx, True)
+            self.assertEqual(cog._case_store.raid_until(123), 0)
+            cog._joinwatch_verification.check_configuration.assert_awaited_once_with(guild)
+            await cog.joinwatch_raid(ctx, False)
+            self.assertIsNone(cog._case_store.raid_until(123))
 
     async def test_doctor_denies_public_channel_before_reading_configuration(self):
         with TemporaryDirectory() as directory:

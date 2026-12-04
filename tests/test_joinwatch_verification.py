@@ -115,11 +115,6 @@ def _runtime(honeypot):
         return value
 
     config.get_raw = get_raw
-    config.joinwatch_group_admission_times = SimpleNamespace(
-        set=mock.AsyncMock(
-            side_effect=lambda value: raw.update(joinwatch_group_admission_times=value)
-        )
-    )
     for key in (
         "joinwatch_pending_roles",
         "joinwatch_pending_role_assignments",
@@ -177,7 +172,7 @@ def _configured_group_runtime(honeypot):
                             permissions_for=lambda _role: SimpleNamespace(view_channel=True, read_message_history=True)),
         89: SimpleNamespace(id=89, send=mock.AsyncMock()),
     }
-    runtime.raw.update(joinwatch_groups_enabled=True, joinwatch_group_admission_times=[],
+    runtime.raw.update(joinwatch_groups_enabled=True,
                        captcha_channel=88, captcha_log_channel=89,
                        captcha_panel_channel_id=88, captcha_panel_message_id=99,
                        joinwatch_auto_role_random_delay_enabled=True,
@@ -396,6 +391,55 @@ class VerificationLifecycleTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await runtime.owner.close()
 
+    async def test_batch_captcha_deduplicates_mixed_targets_and_uses_short_confirmations(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
+            runtime, channels = _configured_group_runtime(honeypot)
+            cog, guild = runtime.cog, runtime.member.guild
+            second = copy.copy(runtime.member)
+            second.id, second.roles = 21, []
+            second.add_roles = mock.AsyncMock(side_effect=lambda role, **kw: second.roles.append(role))
+            cog._get_member_or_fetch.side_effect = lambda _guild, uid: {20: runtime.member, 21: second}.get(uid)
+            cog.config.guild(guild).captcha_channel = mock.AsyncMock(return_value=88)
+            cog._missing_action_permission = mock.Mock(return_value=None)
+            channels[88].send = mock.AsyncMock()
+            channels[88].overwrites_for = mock.Mock(return_value=SimpleNamespace(view_channel=None, read_message_history=None))
+            ctx = SimpleNamespace(guild=guild, channel=channels[89], author=SimpleNamespace(id=99), send=mock.AsyncMock())
+            try:
+                with mock.patch.object(runtime.owner, "_audit", mock.AsyncMock()):
+                    await honeypot.Honeypot.captcha_member(cog, ctx, 20, 404, 21, 20)
+                self.assertEqual(channels[88].send.await_count, 2)
+                self.assertEqual([call.kwargs["delete_after"] for call in channels[88].send.await_args_list], [25, 25])
+                self.assertEqual(ctx.send.await_args.args[0].splitlines(), [
+                    "<@20> Verification is active. Invitation sent", "<@404> Couldn't find that member on this server",
+                    "<@21> Verification is active. Invitation sent"])
+                channels[88].fetch_message.assert_awaited_once()
+            finally:
+                await runtime.owner.close()
+
+    async def test_raid_worker_enrolls_and_invites_queued_member_once(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
+            runtime, channels = _configured_group_runtime(honeypot)
+            cog, guild = runtime.cog, runtime.member.guild
+            groups = honeypot.JoinwatchGroups(cog)
+            cog.bot.cog_disabled_in_guild = mock.AsyncMock(return_value=False)
+            cog.config.guild(guild).captcha_channel = mock.AsyncMock(return_value=88)
+            cog._missing_action_permission = mock.Mock(return_value=None)
+            channels[88].send = mock.AsyncMock()
+            channels[88].overwrites_for = mock.Mock(return_value=SimpleNamespace(view_channel=None, read_message_history=None))
+            await groups.set_raid(guild, True)
+            cog._case_store.observe_raid_join(guild.id, runtime.member.id, observed=1000, earliest=400, extend_until=1900, group_matches=())
+            try:
+                with mock.patch.object(runtime.owner, "_audit", mock.AsyncMock()):
+                    await groups.drain_raid(guild)
+                    await groups.drain_raid(guild)
+                self.assertEqual(runtime.raw["joinwatch_pending_roles"]["20"]["source"], "raid")
+                self.assertIn(runtime.role, runtime.member.roles)
+                self.assertEqual(cog._case_store.raid_queue(guild.id), ())
+                self.assertEqual(channels[88].send.await_count, 1)
+                self.assertEqual(channels[88].send.await_args.kwargs["delete_after"], 25)
+            finally:
+                await runtime.owner.close()
+
     async def test_manual_captcha_command_invites_once_and_bans_only_after_expiry(self):
         with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
             runtime, channels = _configured_group_runtime(honeypot)
@@ -477,8 +521,7 @@ class VerificationLifecycleTests(unittest.IsolatedAsyncioTestCase):
                     await honeypot.Honeypot.captcha_member(cog, ctx, 20)
                 runtime.member.add_roles.assert_not_awaited()
                 overwrites[runtime.role.id] = grants
-                channel = await honeypot.captcha_commands._manual_verification_channel(cog, runtime.member)
-                self.assertIs(channel, channels[88])
+                self.assertTrue(honeypot.captcha_commands.can_read_panel_after_assignment(channels[88], runtime.member, runtime.role))
             finally:
                 await runtime.owner.close()
 
@@ -827,7 +870,7 @@ class VerificationLifecycleTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await runtime.owner.close()
 
-    async def test_group_limit_reserves_assignments_and_survives_owner_restart(self):
+    async def test_group_admission_ignores_retired_limits_after_restart(self):
         with (
             TemporaryDirectory() as directory,
             _isolated_honeypot_modules(Path(directory)) as honeypot,
@@ -852,9 +895,9 @@ class VerificationLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 await runtime.owner.close()
                 runtime.owner = runtime.module.JoinwatchVerification(runtime.cog)
                 self.assertEqual(
-                    (await runtime.owner.schedule_group(runtime.member)).status, "capacity"
+                    (await runtime.owner.schedule_group(runtime.member)).status, "scheduled"
                 )
-                self.assertEqual(runtime.raw["joinwatch_pending_role_assignments"], {})
+                self.assertIn("20", runtime.raw["joinwatch_pending_role_assignments"])
                 runtime.member.add_roles.assert_not_awaited()
             finally:
                 await runtime.owner.close()
