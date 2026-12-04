@@ -410,8 +410,8 @@ class VerificationLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(channels[88].send.await_count, 2)
                 self.assertEqual([call.kwargs["delete_after"] for call in channels[88].send.await_args_list], [25, 25])
                 self.assertEqual(ctx.send.await_args.args[0].splitlines(), [
-                    "<@20> Verification is active. Invitation sent", "<@404> Couldn't find that member on this server",
-                    "<@21> Verification is active. Invitation sent"])
+                    "<@20> Captcha is active, ping sent", "<@404> Couldn't find that member on this server",
+                    "<@21> Captcha is active, ping sent"])
                 channels[88].fetch_message.assert_awaited_once()
             finally:
                 await runtime.owner.close()
@@ -470,7 +470,7 @@ class VerificationLifecycleTests(unittest.IsolatedAsyncioTestCase):
                     cog._missing_action_permission.return_value = None
                     channels[88].overwrites_for = mock.Mock(return_value=SimpleNamespace(view_channel=None, read_message_history=None))
                     await command(cog, ctx, 20)
-                    self.assertEqual(ctx.send.await_args.args, ("Verification is active. Invitation sent",))
+                    self.assertEqual(ctx.send.await_args.args, ("Captcha is active, ping sent",))
                     entry = runtime.raw["joinwatch_pending_roles"]["20"]
                     self.assertFalse(entry["test"])
                     self.assertEqual(entry["source"], "manual")

@@ -2546,7 +2546,7 @@ class Honeypot(commands.Cog):
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
     async def captcha_member(self, ctx: commands.Context, member: commands.RawUserIdConverter, *others: commands.RawUserIdConverter) -> None:
-        """Require a member to pass verification before the ban deadline"""
+        """Require one or more members to pass verification before their ban deadlines"""
         return await captcha_commands.require(self, ctx, member, *others)
 
     @honeypot.group(name="captcha", invoke_without_command=True)
@@ -2599,7 +2599,7 @@ class Honeypot(commands.Cog):
         """Enable new age-case CAPTCHA admission without disabling auto-role protection"""
         return await joinwatch_commands.captcha_toggle(self, ctx, value)
 
-    @joinwatch.command(name="raid", usage="[true|false]")
+    @joinwatch.command(name="raid", usage="[true/false]")
     async def joinwatch_raid(self, ctx: commands.Context, enabled: bool | None = None) -> None:
         """Show, arm or disarm automatic raid verification"""
         await joinwatch_commands.raid(self, ctx, enabled)

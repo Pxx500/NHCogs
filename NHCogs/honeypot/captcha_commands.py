@@ -125,31 +125,31 @@ async def _require_member(cog, ctx, member_id, private, route) -> str:
         if not private:
             return "No new verification was started"
         statuses = {
-            "active": "An existing check is active or being prepared. Its deadline and penalty are unchanged",
-            "pending": "A restriction is already pending. Inspect it with the CAPTCHA status command",
+            "active": "This check is already active or being prepared, with the same deadline and penalty",
+            "pending": "A restriction is already pending, so check its CAPTCHA status",
             "protected": "This member is protected or is a bot",
             "ambiguous": "This member already has a separate restriction",
             "verified": "This member is already verified",
             "dry_run": "Dry-run mode is enabled",
-            "preparing": "Question preparation is busy. Try again shortly",
+            "preparing": "CAPTCHA questions are being prepared, so try again shortly",
         }
-        detail = statuses.get(result.status, "Check the moderator log and role permissions")
+        detail = statuses.get(result.status, "Couldn't confirm a new ban deadline, so check the moderator log and role permissions")
         if result.status == "active":
             entry = await cog._joinwatch_verification.inspect(member)
             if entry and entry.get("test"):
-                detail = "This member has an active CAPTCHA test. That test cannot ban them"
-        return f"No new ban deadline was confirmed. {detail}"
+                detail = "This member already has a CAPTCHA test that can't ban them"
+        return detail
     deadline = f"<t:{int(result.deadline.timestamp())}:R>"
-    sent = await send_invitation(channel, member, deadline)
-    notice = "Invitation sent" if sent else "Couldn't confirm delivery of the invitation. Please notify the member"
-    return f"Verification is active. {notice}"
+    if await send_invitation(channel, member, deadline):
+        return "Captcha is active, ping sent"
+    return "Verification is active but I couldn't confirm the ping, so please notify the member"
 
 
 async def send_invitation(channel, member, deadline, *, ban_on_expiry=True):
     consequence = " to avoid a ban" if ban_on_expiry else ""
     try:
         await channel.send(
-            f"<@{member.id}> Please use Verify in this channel before the deadline ({deadline}){consequence}",
+            f"<@{member.id}>, please use Verify in this channel before the deadline ({deadline}){consequence}",
             delete_after=INVITATION_LIFETIME_SECONDS,
             allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=[member], replied_user=False),
         )

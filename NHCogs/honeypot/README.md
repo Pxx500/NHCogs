@@ -171,7 +171,7 @@ The bait role triggers punishment when assigned. Use a dedicated role, never a r
 
 ### Automatic raid verification
 
-Run `[p]honeypot joinwatch raid true` in a private moderator channel to arm detection and omit the argument to check its status. A new first join matching the configured group criteria starts the raid, even when ordinary group-only enrollment is off. JoinWatch includes arrivals from the preceding 10 minutes and everyone arriving during the next 15 minutes. Each new matching first join extends the window. Ordinary arrivals and rejoins do not extend it.
+Run `[p]honeypot joinwatch raid true` in a private moderator channel to arm raid verification. Run `[p]honeypot joinwatch raid` to see its status. When a first-time arrival matches the group criteria, JoinWatch includes members who joined in the previous 10 minutes and new arrivals until the raid ends. The raid ends 15 minutes after the last matching first-time arrival. Other arrivals and rejoins do not extend it. Raid verification works even when ordinary group-only enrollment is off.
 
 Pending admissions survive restarts. Protected, verified and bot accounts are skipped. A new raid check uses the JoinWatch timer and bans on expiry. Existing checks retain their deadlines and penalties. Turning raid mode off clears outstanding admissions while active checks continue. Previously skipped accounts outside the lookback need a historical wave.
 
@@ -184,7 +184,7 @@ Group: `[p]honeypot captcha`. Its bare invocation shows command syntax and, in a
 | `[p]honeypot captcha channel [channel/clear]` | Set the ordinary text channel for Verify and wave invitations |
 | `[p]honeypot captcha logchannel [channel/clear]` | Set a private moderator audit destination |
 | `[p]honeypot captcha panel` | Explicitly publish or refresh one persistent Verify panel |
-| `[p]captcha <user ID or mention> [more users...]` | Require verification for one or more current members from any server channel where the moderator has Manage Messages. Mentions each member in the CAPTCHA channel and deletes the invitation after 25 seconds and uses the configured JoinWatch timer. Passing lifts this check. Expiry triggers a ban even if the automatic JoinWatch action is kick or none. Existing checks and verified members are skipped. The target must be able to access the verification channel |
+| `[p]captcha <user ID or mention> [more users...]` | Require verification for one or more current members from any server channel where the moderator has Manage Messages. The bot pings each newly enrolled member in the CAPTCHA channel and deletes that invitation after 25 seconds. The configured JoinWatch timer sets the verification deadline. Passing lifts the restriction from this check. Expiry triggers a ban even if the automatic JoinWatch action is kick or none. Existing checks and verified members are skipped. The target must be able to access the verification channel |
 | `[p]honeypot captcha test <member>` | Test the full restriction flow for a regular account, or offer CAPTCHA-only practice to a protected member |
 | `[p]honeypot captcha status <member>` | Privately inspect an account's active check and deadline |
 | `[p]honeypot captcha resolve <member> <reason>` | Accept the member and settle only their JoinWatch restriction, recording the moderator and reason |

@@ -455,9 +455,11 @@ async def raid(cog, ctx, enabled):
     if until is None:
         message = "Raid verification is off"
     elif until > time.time():
-        message = f"Raid verification is active until <t:{until}:R>"
+        message = f"Raid verification ends <t:{until}:R> unless another matching account joins"
     else:
         message = "Raid verification is armed and waiting for a matching group"
+    if enabled is None:
+        message += f"\n`{ctx.clean_prefix}{ctx.command.qualified_name} {ctx.command.usage}`"
     await ctx.send(message, allowed_mentions=discord.AllowedMentions.none())
 
 
