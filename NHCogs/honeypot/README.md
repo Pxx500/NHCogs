@@ -60,10 +60,10 @@ Groups: `[p]honeypot honeypot`, `[p]honeypot honeypot roles`, `[p]honeypot honey
 | `[p]honeypot honeypot keywords attachments reset` | Restore default patterns |
 | `[p]honeypot spam toggle [true/false]` | Detect repeats across channels |
 | `[p]honeypot spam action [review/kick/ban/none]` | Spam action: review, kick, ban, none |
-| `[p]honeypot spam window [seconds]` | Matching window, 3â€“60 seconds |
-| `[p]honeypot spam channels [count]` | Required distinct channels, 2â€“10 |
-| `[p]honeypot purge backward [seconds]` | Backward deletion window, 60â€“3600 seconds |
-| `[p]honeypot purge forward [seconds]` | Forward window, 0â€“300 seconds. Zero disables it |
+| `[p]honeypot spam window [seconds]` | Matching window, 3–60 seconds |
+| `[p]honeypot spam channels [count]` | Required distinct channels, 2–10 |
+| `[p]honeypot purge backward [seconds]` | Backward deletion window, 60–3600 seconds |
+| `[p]honeypot purge forward [seconds]` | Forward window, 0–300 seconds. Zero disables it |
 
 Detection combines account age, scam phrases, attachment counts and filenames, and enabled image matching. Spam detection requires matching messages with attachments or scam phrases. The main switch does not control JoinWatch, bait roles, or GIF interception.
 
@@ -106,7 +106,7 @@ Groups: `[p]honeypot imagescan`, `[p]honeypot imagescan detector`
 | `[p]honeypot imagescan status` | Show samples, settings, and timing |
 | `[p]honeypot imagescan detector toggle [true/false]` | Enable image enforcement |
 | `[p]honeypot imagescan detector action [none/review/kick/ban]` | Match action: none, review, kick, ban |
-| `[p]honeypot imagescan detector threshold [threshold]` | Maximum hash difference, 0â€“100 |
+| `[p]honeypot imagescan detector threshold [threshold]` | Maximum hash difference, 0–100 |
 
 ### Review and manual punishment
 
@@ -140,10 +140,10 @@ Groups: `[p]honeypot joinwatch`, `[p]honeypot joinwatch alert`, `[p]honeypot joi
 | `[p]honeypot joinwatch toggle [true/false]` | Monitor young accounts joining |
 | `[p]honeypot joinwatch alert toggle [true/false]` | Enable alerts independently of role assignment |
 | `[p]honeypot joinwatch channel [channel/clear]` | Alert destination |
-| `[p]honeypot joinwatch max_age [hours]` | Account-age limit, 1â€“1000000 hours |
+| `[p]honeypot joinwatch max_age [hours]` | Account-age limit, 1–1000000 hours |
 | `[p]honeypot joinwatch autorole toggle [true/false]` | Enable temporary role assignment |
 | `[p]honeypot joinwatch autorole role [role/clear]` | Temporary role |
-| `[p]honeypot joinwatch autorole timer [minutes]` | Time until escalation, 1â€“10080 minutes |
+| `[p]honeypot joinwatch autorole timer [minutes]` | Time until escalation, 1–10080 minutes |
 | `[p]honeypot joinwatch autorole action [none/kick/ban]` | Timer action: none, kick, ban |
 | `[p]honeypot joinwatch bantimers` | Privately list timers and untimed role holders |
 | `[p]honeypot joinwatch captcha <true/false>` | Enable or disable CAPTCHA admission for new age-based entries, preserving existing auto-role protection |
@@ -155,8 +155,8 @@ Groups: `[p]honeypot joinwatch`, `[p]honeypot joinwatch alert`, `[p]honeypot joi
 | `[p]honeypot joinwatch raid [true/false]` | Show raid status, arm automatic verification, or stop new enrollments |
 | `[p]honeypot joinwatch wave <minimum_accounts> <join_window_minutes> <creation_distance_hours>` | Preview a saved historical wave and explicitly confirm its execution |
 | `[p]honeypot joinwatch autorole randomize toggle [true/false]` | Delay role assignment |
-| `[p]honeypot joinwatch autorole randomize min_time [minutes]` | Minimum delay, 1â€“10080 minutes |
-| `[p]honeypot joinwatch autorole randomize max_time [minutes]` | Maximum delay, 1â€“10080 minutes |
+| `[p]honeypot joinwatch autorole randomize min_time [minutes]` | Minimum delay, 1–10080 minutes |
+| `[p]honeypot joinwatch autorole randomize max_time [minutes]` | Maximum delay, 1–10080 minutes |
 | `[p]honeypot bait_role toggle [true/false]` | Enable the bait-role trap |
 | `[p]honeypot bait_role role [role/clear]` | Bait role |
 | `[p]honeypot bait_role action [kick/ban]` | Trap action: kick, ban |
@@ -210,13 +210,13 @@ New wave invitations include the member mentions, a short verification prompt, a
 
 An explicit `joinwatch captcha true` also admits existing valid JoinWatch timers, including entries created while CAPTCHA was off. It reports the admitted count and prepares questions in the bounded background queue. Role assignments, deadlines, already used attempts, and existing question progress stay unchanged. Repeating `true` doesn't reset checks. Startup restoration alone doesn't adopt unknown old timers.
 
-Group criteria support 2â€“100000 distinct accounts, a 1â€“1440 minute join window, and a 1â€“8760 hour creation-distance window. They compare creation dates against each triggering account, not a chain of similarities. A rejoin doesn't add another participant. Absent and banned historical participants still count toward the original cohort. Only current, eligible, unprotected members receive restrictions.
+Group criteria support 2–100000 distinct accounts, a 1–1440 minute join window, and a 1–8760 hour creation-distance window. They compare creation dates against each triggering account, not a chain of similarities. A rejoin doesn't add another participant. Absent and banned historical participants still count toward the original cohort. Only current, eligible, unprotected members receive restrictions.
 
 Every eligible matching group member can be admitted, including during bursts. Missing CAPTCHA configuration also stops new group-only restrictions, including their delayed first application, without cancelling already-applied restrictions or age-based protection.
 
 Criteria changes show the previous and proposed values, data completeness, current matches, already handled accounts, exclusions, and new eligible accounts. Confirm and Cancel belong to the moderator who opened the preview, with Manage Messages checked again at the click. Either action updates the original preview with its final state and removes the buttons without another private reply. Expired or stale previews cannot change settings. Confirming criteria changes future joins only, not historical members.
 
-`wave` is a leaf command. It saves a fixed candidate list, sends a private candidate attachment, and offers Start wave with the new-account count. Start rechecks eligibility and never grows the saved list. The private progress message shows Pause while running and Resume while paused, next to Rollback. After completion it shows Rollback and Mark finished. Successful controls update that message without an extra private status reply. Errors and rollback confirmation still get private replies. Mark finished permanently closes the controls without changing roles, timers, or CAPTCHA access. Pause stops new role assignments and invitations, not existing ban deadlines or participants' ability to pass. Restart pauses unfinished waves until explicit Resume. Rollback needs a second confirmation and settles only that wave's own reasons and timers, keeping independent moderation restrictions. Invitations name at most five newly restricted members with at least 10 seconds between batches and use the same Verify handler. Account processing and Discord requests can extend the interval. Uncertain sends are never silently repeated. When a role request fails, Resume checks the member directly with Discord. It skips an unapplied restriction and retires only that wave incidentâ€™s pending assignment. A conflicting role or incident keeps the wave paused and the reply identifies the member.
+`wave` is a leaf command. It saves a fixed candidate list, sends a private candidate attachment, and offers Start wave with the new-account count. Start rechecks eligibility and never grows the saved list. The private progress message shows Pause while running and Resume while paused, next to Rollback. After completion it shows Rollback and Mark finished. Successful controls update that message without an extra private status reply. Errors and rollback confirmation still get private replies. Mark finished permanently closes the controls without changing roles, timers, or CAPTCHA access. Pause stops new role assignments and invitations, not existing ban deadlines or participants' ability to pass. Restart pauses unfinished waves until explicit Resume. Rollback needs a second confirmation and settles only that wave's own reasons and timers, keeping independent moderation restrictions. Invitations name at most five newly restricted members with at least 10 seconds between batches and use the same Verify handler. Account processing and Discord requests can extend the interval. Uncertain sends are never silently repeated. When a role request fails, Resume checks the member directly with Discord. It skips an unapplied restriction and retires only that wave incident’s pending assignment. A conflicting role or incident keeps the wave paused and the reply identifies the member.
 
 History imports accept version 1 JSON, at most 20 MiB per file and 200000 observations in total. Top-level fields are `version`, `guild_id`, `source`, `generated_at`, `range_start`, `range_end`, `complete`, and `observations`. Each observation contains `user_id` and `first_joined_at`. IDs are Discord IDs as decimal strings. Dates are UTC ISO timestamps. The source range must contain the observed first joins and end no later than generation. Imported rows preserve the earliest observed first join, including absent or banned participants. Import is idempotent and doesn't infer historical first joins from a member's current rejoin date. Keep these history files private.
 
@@ -228,10 +228,10 @@ Groups: `[p]honeypot gifdetector`, `[p]honeypot gifdetector channel`, `[p]honeyp
 |---|---|
 | `[p]honeypot gifdetector toggle <true/false>` | Enable GIF interception |
 | `[p]honeypot gifdetector animation <true/false>` | Enable the ICBM animation |
-| `[p]honeypot gifdetector retention [seconds]` | GIF visibility, 0â€“60 seconds. Default: 5 |
-| `[p]honeypot gifdetector threshold [count]` | GIFs before a mute, 2â€“20. Default: 3 |
-| `[p]honeypot gifdetector window [seconds]` | Burst window, 5â€“3600 seconds. Default: 60 |
-| `[p]honeypot gifdetector muteduration [seconds]` | Mute duration, 60â€“604800 seconds. Default: 3600 |
+| `[p]honeypot gifdetector retention [seconds]` | GIF visibility, 0–60 seconds. Default: 5 |
+| `[p]honeypot gifdetector threshold [count]` | GIFs before a mute, 2–20. Default: 3 |
+| `[p]honeypot gifdetector window [seconds]` | Burst window, 5–3600 seconds. Default: 60 |
+| `[p]honeypot gifdetector muteduration [seconds]` | Mute duration, 60–604800 seconds. Default: 3600 |
 | `[p]honeypot gifdetector channel add [channel]` | Monitor a channel, defaulting to the current channel |
 | `[p]honeypot gifdetector channel remove [channel]` | Stop monitoring a channel, defaulting to the current channel |
 | `[p]honeypot gifdetector channel list` | List monitored channels |

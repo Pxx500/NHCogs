@@ -80,7 +80,7 @@ async def joinwatch_toggle(cog, ctx: commands.Context, value: bool = None) -> No
         )
     else:
         await cog.config.guild(ctx.guild).joinwatch_enabled.set(value)
-        await ctx.send(_("âś… Joinwatch enabled set to {value}").format(value=value))
+        await ctx.send(_("✅ Joinwatch enabled set to {value}").format(value=value))
 
 
 async def joinwatch_alert_toggle(
@@ -96,7 +96,7 @@ async def joinwatch_alert_toggle(
         )
     else:
         await cog.config.guild(ctx.guild).joinwatch_alert_enabled.set(value)
-        await ctx.send(_("âś… Joinwatch alerts set to {value}").format(value=value))
+        await ctx.send(_("✅ Joinwatch alerts set to {value}").format(value=value))
 
 
 async def max_age(cog, ctx: commands.Context, hours: int = None) -> None:
@@ -111,7 +111,7 @@ async def max_age(cog, ctx: commands.Context, hours: int = None) -> None:
         )
     else:
         await cog.config.guild(ctx.guild).joinwatch_min_age_hours.set(hours)
-        await ctx.send(_("âś… Joinwatch max age set to {value} hours").format(value=hours))
+        await ctx.send(_("✅ Joinwatch max age set to {value} hours").format(value=hours))
 
 
 async def joinwatch_autorole_toggle(
@@ -127,7 +127,7 @@ async def joinwatch_autorole_toggle(
         )
     else:
         await cog.config.guild(ctx.guild).joinwatch_auto_role_enabled.set(value)
-        await ctx.send(_("âś… Joinwatch auto-role set to {value}").format(value=value))
+        await ctx.send(_("✅ Joinwatch auto-role set to {value}").format(value=value))
 
 
 async def joinwatch_autorole_role(
@@ -155,7 +155,7 @@ async def joinwatch_autorole_role(
         if role_permission_error is not None:
             raise commands.UserFeedbackCheckFailure(role_permission_error)
         await cog.config.guild(ctx.guild).joinwatch_auto_role_id.set(role.id)
-        await ctx.send(_("âś… Joinwatch auto-role set to {role.mention}").format(role=role))
+        await ctx.send(_("✅ Joinwatch auto-role set to {role.mention}").format(role=role))
 
 
 async def joinwatch_autorole_timer(
@@ -179,7 +179,7 @@ async def joinwatch_autorole_timer(
         )
         await ctx.send(
             _(
-                "âś… Joinwatch auto-role timer set to {value} minutes. Updated {count} active timer(s)"
+                "✅ Joinwatch auto-role timer set to {value} minutes. Updated {count} active timer(s)"
             ).format(
                 value=minutes,
                 count=updated,
@@ -207,7 +207,7 @@ async def joinwatch_autorole_action(
     else:
         await cog.config.guild(ctx.guild).joinwatch_auto_role_action.set(value)
         await ctx.send(
-            _("âś… Joinwatch auto-role action set to {value}").format(value=value)
+            _("✅ Joinwatch auto-role action set to {value}").format(value=value)
         )
 
 
@@ -310,7 +310,7 @@ async def joinwatch_autorole_randomize_toggle(
             value
         )
         await ctx.send(
-            _("âś… Joinwatch auto-role randomized delay set to {value}").format(
+            _("✅ Joinwatch auto-role randomized delay set to {value}").format(
                 value=value
             )
         )
@@ -343,13 +343,13 @@ async def joinwatch_autorole_randomize_min_time(
             )
             await ctx.send(
                 _(
-                    "âś… Joinwatch randomized delay minimum and maximum set to {value} minutes"
+                    "✅ Joinwatch randomized delay minimum and maximum set to {value} minutes"
                 ).format(value=minutes)
             )
         else:
             await ctx.send(
                 _(
-                    "âś… Joinwatch randomized delay minimum set to {value} minutes"
+                    "✅ Joinwatch randomized delay minimum set to {value} minutes"
                 ).format(value=minutes)
             )
 
@@ -383,7 +383,7 @@ async def joinwatch_autorole_randomize_max_time(
             minutes
         )
         await ctx.send(
-            _("âś… Joinwatch randomized delay maximum set to {value} minutes").format(
+            _("✅ Joinwatch randomized delay maximum set to {value} minutes").format(
                 value=minutes
             )
         )
