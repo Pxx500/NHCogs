@@ -292,7 +292,9 @@ class JoinwatchVerification:
             if ready is None:
                 if self.preparation.failed(preparation_key):
                     await self._audit(member, entry, "Image preparation failed")
-                    return self._result("error", entry)
+                    if source == "wave":
+                        self.preparation.forget(preparation_key)
+                        return self._result("error", entry)
                 self.preparation.request(preparation_key, entry["challenge"])
             return self._result("ready" if ready else "preparing", entry)
 
@@ -589,7 +591,6 @@ class JoinwatchVerification:
                 if self.preparation.failed(key):
                     await self._infrastructure_failure(member, entry, "preparation_failed")
                     await self._audit(member, entry, "Image preparation failed")
-                    return self._result("error", entry)
                 self.preparation.request(key, entry["challenge"], priority=0)
                 return self._result("preparing", entry)
             session_expiry = entry.get("session_expires_at")

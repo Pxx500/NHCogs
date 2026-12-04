@@ -320,12 +320,17 @@ class VerificationLifecycleTests(unittest.IsolatedAsyncioTestCase):
         with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
             runtime = _runtime(honeypot)
             try:
-                with mock.patch.object(runtime.owner.preparation, "get", return_value=None), \
-                     mock.patch.object(runtime.owner.preparation, "failed", return_value=True):
-                    self.assertEqual((await runtime.owner.start(runtime.member)).status, "error")
-                    await runtime.owner.start(runtime.member)
+                captcha = importlib.import_module(f"{honeypot.__package__}.captcha")
+                with mock.patch.object(captcha, "render_challenge", side_effect=OSError("render failed")) as failed:
+                    self.assertEqual((await runtime.owner.start(runtime.member)).status, "preparing")
+                    await runtime.owner.preparation.wait()
+                with mock.patch.object(captcha, "render_challenge", wraps=captcha.render_challenge) as retry:
+                    self.assertEqual((await runtime.owner.start(runtime.member)).status, "preparing")
+                    await runtime.owner.preparation.wait()
+                    self.assertEqual((await runtime.owner.start(runtime.member)).status, "question")
+                self.assertEqual(retry.call_args_list[0], failed.call_args)
                 history = await runtime.owner.export_history(10)
-                self.assertEqual([event["kind"] for event in history["events"]], ["preparation_failed"])
+                self.assertEqual([event["kind"] for event in history["events"]].count("preparation_failed"), 1)
                 self.assertEqual(history["incidents"][0]["failures"], 0)
             finally:
                 await runtime.owner.close()
@@ -429,8 +434,15 @@ class VerificationLifecycleTests(unittest.IsolatedAsyncioTestCase):
             await groups.set_raid(guild, True)
             cog._case_store.observe_raid_join(guild.id, runtime.member.id, observed=1000, earliest=400, extend_until=1900, group_matches=())
             try:
+                captcha = importlib.import_module(f"{honeypot.__package__}.captcha")
                 with mock.patch.object(runtime.owner, "_audit", mock.AsyncMock()):
-                    await groups.drain_raid(guild)
+                    with mock.patch.object(captcha, "render_challenge", side_effect=OSError("render failed")) as failed:
+                        await groups.drain_raid(guild)
+                    self.assertEqual(cog._case_store.raid_queue(guild.id), (runtime.member.id,))
+                    runtime.member.add_roles.assert_not_awaited()
+                    with mock.patch.object(captcha, "render_challenge", wraps=captcha.render_challenge) as retry:
+                        await groups.drain_raid(guild)
+                        self.assertEqual(retry.call_args_list[0], failed.call_args)
                     await groups.drain_raid(guild)
                 self.assertEqual(runtime.raw["joinwatch_pending_roles"]["20"]["source"], "raid")
                 self.assertIn(runtime.role, runtime.member.roles)
