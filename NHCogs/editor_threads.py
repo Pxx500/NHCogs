@@ -1,4 +1,4 @@
-"""Private Discord threads for moderator editors."""
+"""Message-attached Discord threads for moderator editors."""
 
 import asyncio
 import json
@@ -61,8 +61,17 @@ async def _send_record_part(destination, content, filename, chunk):
             )
     except DELIVERY_ERRORS as error:
         raise commands.UserFeedbackCheckFailure(
-            "Could not deliver the edit record to the moderation log and editor thread. Your draft is still open"
+            "Could not deliver the edit record to the private moderation log. Your draft is still open"
         ) from error
+
+
+async def _remove_recovery_copy(message, thread_id):
+    try:
+        await message.delete()
+    except discord.NotFound:
+        pass
+    except DELIVERY_ERRORS:
+        log.warning("Could not remove a redundant private edit record for thread %s", thread_id, exc_info=True)
 
 
 @asynccontextmanager
@@ -83,6 +92,7 @@ async def record_editor_save(support, thread, actor_id, subject, *, before, afte
     count = (len(evidence) + limit - 1) // limit
     prefix = f"editor-change-{uuid4().hex}" if count > 1 else "editor-change"
     receipts = []
+    recovery = []
     try:
         for index, offset in enumerate(range(0, len(evidence), limit), start=1):
             filename = f"{prefix}.json"
@@ -93,10 +103,10 @@ async def record_editor_save(support, thread, actor_id, subject, *, before, afte
             chunk = evidence[offset:offset + limit]
             receipt = await _send_record_part(channel, f"Pending · {label}", filename, chunk)
             receipts.append(receipt)
-            await _send_record_part(thread, f"Recovery copy · {label}", filename, chunk)
-        yield receipts
+            recovery.append(await _send_record_part(channel, f"Recovery copy · {label}", filename, chunk))
+        yield receipts, recovery
     except Exception:
-        for receipt in receipts:
+        for index, receipt in enumerate(receipts):
             try:
                 await receipt.edit(
                     content=f"Save not confirmed · {summary}",
@@ -104,11 +114,15 @@ async def record_editor_save(support, thread, actor_id, subject, *, before, afte
                 )
             except DELIVERY_ERRORS:
                 log.exception("Could not update unconfirmed edit record for thread %s", thread.id)
+            else:
+                if index < len(recovery):
+                    await _remove_recovery_copy(recovery[index], thread.id)
         raise
 
 
-async def complete_editor_save(thread, receipts, subject, actor_id, revision):
+async def complete_editor_save(thread, record, subject, actor_id, revision):
     """Only delete the thread owned by this session after confirming its saved revision."""
+    receipts, recovery = record
     try:
         for receipt in receipts:
             await receipt.edit(
@@ -118,14 +132,23 @@ async def complete_editor_save(thread, receipts, subject, actor_id, revision):
     except DELIVERY_ERRORS:
         log.exception("Could not confirm the edit record for thread %s", thread.id)
         return "Saved, but the moderation log could not be confirmed"
+    deleted = await delete_editor_thread(thread, "Editor changes saved and recorded in the moderation log")
+    for copy in recovery:
+        await _remove_recovery_copy(copy, thread.id)
+    if not deleted:
+        return "Saved and logged, but the editor thread could not be deleted"
+    return None
+
+
+async def delete_editor_thread(thread, reason):
     try:
-        await thread.delete(reason="Editor changes saved and recorded in the moderation log")
+        await thread.delete(reason=reason)
     except discord.NotFound:
         pass
     except DELIVERY_ERRORS:
         log.exception("Could not delete the completed editor thread %s", thread.id)
-        return "Saved and logged, but the editor thread could not be deleted"
-    return None
+        return False
+    return True
 
 
 @asynccontextmanager
@@ -135,13 +158,10 @@ async def open_editor_thread(ctx, name, *, report_cleanup_error):
 
     thread = None
     try:
-        thread = await ctx.channel.create_thread(
+        thread = await ctx.message.create_thread(
             name=name,
-            type=discord.ChannelType.private_thread,
-            invitable=False,
             auto_archive_duration=INITIAL_ARCHIVE_MINUTES,
         )
-        await thread.add_user(ctx.author)
         yield thread
     except Exception as error:
         if thread is not None:

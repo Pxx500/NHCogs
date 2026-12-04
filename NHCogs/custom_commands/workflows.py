@@ -13,6 +13,7 @@ from NHCogs.editor_threads import (
     EDITOR_TIMEOUT_SECONDS,
     EditorThreadActivity,
     complete_editor_save,
+    delete_editor_thread,
     open_editor_thread,
     record_editor_save,
 )
@@ -96,9 +97,16 @@ class WorkflowDraft:
             weight=current.weight,
             response_id=current.response_id,
         )
+        if self.pending_replacement == index:
+            self.pending_replacement = None
 
     def remove_response(self, index: int) -> ResponseDraft:
-        return self.responses.pop(self._existing_index(index))
+        removed = self.responses.pop(self._existing_index(index))
+        if self.pending_replacement == index:
+            self.pending_replacement = None
+        elif self.pending_replacement is not None and index < self.pending_replacement:
+            self.pending_replacement -= 1
+        return removed
 
     def set_weight(self, index: int, weight: int) -> None:
         index = self._existing_index(index)
@@ -114,8 +122,11 @@ class WorkflowDraft:
     def move_response(self, source: int, destination: int) -> int:
         source = self._existing_index(source)
         destination = self._existing_index(destination)
+        pending = self.responses[self.pending_replacement] if self.pending_replacement is not None else None
         response = self.responses.pop(source)
         self.responses.insert(destination, response)
+        if pending is not None:
+            self.pending_replacement = next(i for i, item in enumerate(self.responses) if item is pending)
         return destination
 
     def process_message(self, content: str) -> str:
@@ -123,7 +134,6 @@ class WorkflowDraft:
         if self.pending_replacement is not None:
             index = self.pending_replacement
             self.replace_response(index, content)
-            self.pending_replacement = None
             return "response replaced"
 
         parts = content.split()
@@ -179,12 +189,20 @@ class WorkflowDraft:
 
 
 class WorkflowModal(discord.ui.Modal):
-    def __init__(self, session: WorkflowSession, *, title: str):
+    def __init__(self, session: WorkflowSession, *, title: str, target: ResponseDraft | None = None):
         super().__init__(title=title)
         self._session = session
+        self._target = target
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        return await self._session.check_interaction(interaction)
+        if not await self._session.check_interaction(interaction):
+            return False
+        if self._target is not None:
+            index = self._session.selected_index
+            if index is None or self._session.draft.responses[index] is not self._target:
+                await interaction.response.send_message("The selected response changed. Open the form again", ephemeral=True)
+                return False
+        return True
 
     async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
         await self._session.report_interaction_error(interaction, error)
@@ -271,15 +289,13 @@ class AccessModal(WorkflowModal):
 
 class ResponseModal(WorkflowModal):
     def __init__(self, session: WorkflowSession, *, editing: bool):
-        super().__init__(session, title="Edit response" if editing else "Add response")
+        target = session.draft.responses[session._require_selection()] if editing else None
+        super().__init__(session, title="Edit response" if editing else "Add response", target=target)
         self._editing = editing
-        default = None
-        if editing:
-            default = session.draft.responses[session._require_selection()].content
         self.content = discord.ui.TextInput(
             label="Response",
             style=discord.TextStyle.paragraph,
-            default=default,
+            default=target.content if target is not None else None,
             required=True,
             max_length=MAX_RESPONSE_LENGTH,
         )
@@ -306,12 +322,12 @@ class NumberModal(WorkflowModal):
     def __init__(self, session: WorkflowSession, *, action: str):
         if action not in {"weight", "move"}:
             raise ValueError("Unknown workflow number action")
-        super().__init__(
-            session, title="Set response weight" if action == "weight" else "Move response"
-        )
-        self._action = action
         selected = session._require_selection()
         current = session.draft.responses[selected]
+        super().__init__(
+            session, title="Set response weight" if action == "weight" else "Move response", target=current,
+        )
+        self._action = action
         self.value = discord.ui.TextInput(
             label="Weight" if action == "weight" else "New position",
             style=discord.TextStyle.short,
@@ -349,13 +365,26 @@ class NumberModal(WorkflowModal):
 
 
 class WorkflowView(discord.ui.View):
-    def __init__(self, session: WorkflowSession):
+    def __init__(self, session: WorkflowSession, *, public: bool = False):
         super().__init__(timeout=None)
         self._session = session
+        self.public = public
         self.refresh()
 
     def refresh(self) -> None:
         self.clear_items()
+        if self.public:
+            for label, style, callback in (
+                ("View draft", discord.ButtonStyle.primary, self._preview),
+                ("Add", discord.ButtonStyle.secondary, self._add),
+                ("Access", discord.ButtonStyle.secondary, self._access),
+                ("Save", discord.ButtonStyle.green, self._save),
+                ("Cancel", discord.ButtonStyle.secondary, self._cancel),
+            ):
+                button = discord.ui.Button(label=label, style=style)
+                button.callback = callback
+                self.add_item(button)
+            return
         visible = self._session.visible_response_indices
         if visible:
             select = discord.ui.Select(
@@ -434,7 +463,14 @@ class WorkflowView(discord.ui.View):
         self.add_item(access_button)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        return await self._session.check_interaction(interaction)
+        if not await self._session.check_interaction(interaction):
+            return False
+        if not self.public:
+            preview = self._session.preview_interaction
+            if self is not self._session.view or preview is None or preview.is_expired():
+                await interaction.response.send_message("Open View draft again to refresh these controls", ephemeral=True)
+                return False
+        return True
 
     async def _select_response(self, interaction: discord.Interaction) -> None:
         select = next(
@@ -486,6 +522,17 @@ class WorkflowView(discord.ui.View):
     async def _view_exact(self, interaction: discord.Interaction) -> None:
         await self._session.send_exact_response(interaction)
 
+    async def _preview(self, interaction: discord.Interaction) -> None:
+        session = self._session
+        view = WorkflowView(session)
+        await interaction.response.send_message(
+            content="If these controls stop responding, open View draft again in the thread",
+            embed=session.render_embed(), view=view, ephemeral=True, allowed_mentions=discord.AllowedMentions.none(),
+        )
+        session.view.stop()
+        session.view = view
+        session.preview_interaction = interaction
+
     async def _edit_dashboard(self, interaction: discord.Interaction) -> None:
         self.refresh()
         await interaction.response.edit_message(
@@ -533,6 +580,8 @@ class WorkflowSession:
         self.delete_confirmation_index: int | None = None
         self._timeout_task: asyncio.Task[None] | None = None
         self.view = WorkflowView(self)
+        self.public_view = WorkflowView(self, public=True)
+        self.preview_interaction: discord.Interaction | None = None
 
     @property
     def page_count(self) -> int:
@@ -656,13 +705,19 @@ class WorkflowSession:
                 thread_id=self.thread.id,
             )
 
+    def dashboard_embed(self) -> discord.Embed:
+        description = self.status
+        if self.draft.pending_replacement is not None:
+            description = (
+                f"Send the replacement for response #{self.draft.pending_replacement + 1} in this public thread, "
+                "or open View draft and use Edit to enter it privately"
+            )
+        return discord.Embed(title=self.draft.name, description=description)
+
     def render_embed(self) -> discord.Embed:
         response_count = len(self.draft.responses)
         total_weight = sum(response.weight for response in self.draft.responses)
-        embed = discord.Embed(
-            title=self.draft.name,
-            description=self.status,
-        )
+        embed = self.dashboard_embed()
         lines: list[str] = []
         visible = self.visible_response_indices
         for index in visible:
@@ -789,11 +844,7 @@ class WorkflowSession:
                 delete_after=15,
             )
         else:
-            self.validation_error = (
-                "Send the replacement response now"
-                if outcome == "replacement requested"
-                else None
-            )
+            self.validation_error = None
             if outcome == "added":
                 self._show_response(len(self.draft.responses) - 1)
             elif outcome == "replacement requested":
@@ -806,8 +857,17 @@ class WorkflowSession:
 
     async def update_dashboard(self) -> None:
         if self.dashboard is not None:
+            await self.dashboard.edit(embed=self.dashboard_embed(), view=self.public_view)
+        preview = self.preview_interaction
+        if preview is not None and not preview.is_expired():
             self.view.refresh()
-            await self.dashboard.edit(embed=self.render_embed(), view=self.view)
+            try:
+                await preview.edit_original_response(embed=self.render_embed(), view=self.view)
+            except discord.NotFound:
+                self.preview_interaction = None
+            except Exception:
+                self.preview_interaction = None
+                raise
 
     async def save(self, interaction: discord.Interaction) -> None:
         if self.finished or self.submitting:
@@ -871,7 +931,9 @@ class WorkflowSession:
         self.submitting = True
         try:
             await interaction.response.defer()
-            await self.finish("Cancelled")
+            self._close("Cancelled")
+            if not await delete_editor_thread(self.thread, "Custom command editor cancelled"):
+                await self._archive("Cancelled, but the editor thread could not be deleted")
         finally:
             self.submitting = False
             if not self.finished:
@@ -886,6 +948,7 @@ class WorkflowSession:
         self._timeout_task = None
         self.status = status
         self.view.stop()
+        self.public_view.stop()
         self._manager.remove(self.thread.id)
 
     async def finish(self, status: str) -> None:
@@ -968,8 +1031,8 @@ class WorkflowManager:
         ) as thread:
             session = WorkflowSession(self, thread=thread, opener=ctx.author, draft=draft)
             session.dashboard = await thread.send(
-                embed=session.render_embed(),
-                view=session.view,
+                embed=session.dashboard_embed(),
+                view=session.public_view,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
         self._sessions[thread.id] = session

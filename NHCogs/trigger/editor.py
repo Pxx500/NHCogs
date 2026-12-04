@@ -1,4 +1,4 @@
-"""Private thread editor for a single moderator's trigger draft."""
+"""Thread editor for a single moderator's trigger draft."""
 
 import asyncio
 from dataclasses import asdict, replace
@@ -10,6 +10,7 @@ from ..editor_threads import (
     EDITOR_TIMEOUT_SECONDS,
     EditorThreadActivity,
     complete_editor_save,
+    delete_editor_thread,
     record_editor_save,
 )
 from .rules import MAX_RESPONSE
@@ -115,7 +116,16 @@ class Editor(discord.ui.View):
 
     async def refresh(self, interaction):
         await interaction.response.edit_message(
-            embed=rule_embed(self.thread.guild, self.draft), view=self, allowed_mentions=QUIET
+            embed=self.dashboard_embed(), view=self, allowed_mentions=QUIET
+        )
+
+    def dashboard_embed(self):
+        return discord.Embed(title="Trigger editor" if self.original else "New trigger")
+
+    @discord.ui.button(label="View draft", row=2)
+    async def preview(self, interaction, button):
+        await interaction.response.send_message(
+            embed=rule_embed(self.thread.guild, self.draft), ephemeral=True, allowed_mentions=QUIET
         )
 
     @discord.ui.select(
@@ -178,7 +188,9 @@ class Editor(discord.ui.View):
         self.submitting = True
         try:
             await interaction.response.defer()
-            await self.finish("Cancelled")
+            self._close()
+            if not await delete_editor_thread(self.thread, "Trigger editor cancelled"):
+                await self._archive("Cancelled, but the editor thread could not be deleted")
         finally:
             self.submitting = False
             self.touch()

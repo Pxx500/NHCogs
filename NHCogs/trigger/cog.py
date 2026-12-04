@@ -14,7 +14,7 @@ from ..command_overview import send_group_overview
 from ..editor_threads import open_editor_thread
 from ..gateway_capabilities import available
 from ..settings_store import resolve_settings_store
-from .editor import QUIET, Editor, channel_list, notice, rule_embed
+from .editor import QUIET, Editor, channel_list, notice
 from .rules import COOLDOWN_ERROR, MAX_SECONDS, Catalog, Rule
 
 DISCORD_TEXT_LIMIT = 2000
@@ -218,7 +218,7 @@ class MessageTriggers(commands.Cog):
         ) as thread:
             editor = Editor(self, ctx.author.id, thread, draft)
             editor.message = await thread.send(
-                embed=rule_embed(ctx.guild, draft), view=editor, allowed_mentions=QUIET
+                embed=editor.dashboard_embed(), view=editor, allowed_mentions=QUIET
             )
         self.editors.add(editor)
         editor.touch()
