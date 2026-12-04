@@ -1,8 +1,11 @@
 """Run against Red's command parser and discord.py with local Discord objects."""
 
+import asyncio
+import json
 import sys
 import unittest
 from contextlib import AsyncExitStack
+from dataclasses import replace
 from importlib.util import find_spec
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -31,13 +34,20 @@ class TriggerInteractionTests(unittest.IsolatedAsyncioTestCase):
         config = Mock()
         config.all_guilds = AsyncMock(return_value={})
         config.guild.return_value.catalog.set = AsyncMock()
-        with patch("NHCogs.trigger.cog.Config.get_conf", return_value=config):
+        config.migrate_from_red_config = AsyncMock()
+        settings_store = Mock(initialize=AsyncMock(), namespace=Mock(return_value=config))
+        with (
+            patch("NHCogs.trigger.cog.Config.get_conf", return_value=config),
+            patch("NHCogs.trigger.cog.cog_data_path"),
+            patch("NHCogs.trigger.cog.resolve_settings_store", return_value=settings_store),
+        ):
             self.cog = MessageTriggers(self.bot, Mock())
         await self.bot.add_cog(self.cog)
         self.guild = Mock()
         self.guild.id = 1
         self.channel = Mock(spec=discord.TextChannel)
         self.channel.id = 42
+        self.channel.type = discord.ChannelType.text
         self.channel.guild = self.guild
         message = Mock(spec=discord.Message)
         message.attachments = []
@@ -183,19 +193,133 @@ class TriggerInteractionTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn("0 s", (await invoke("cooldown")).args[0])
 
+    async def test_create_opens_a_private_editor_and_invites_the_moderator(self):
+        thread = Mock(spec=discord.Thread)
+        thread.guild = self.guild
+        dashboard_message = Mock(spec=discord.Message)
+        thread.send.return_value = dashboard_message
+        self.channel.create_thread.return_value = thread
+
+        await self.invoke_setting("create")
+
+        self.channel.create_thread.assert_awaited_once_with(
+            name="Trigger editor",
+            type=discord.ChannelType.private_thread,
+            invitable=False,
+            auto_archive_duration=60,
+        )
+        self.ctx.message.create_thread.assert_not_awaited()
+        thread.add_user.assert_awaited_once_with(self.ctx.author)
+        thread.send.assert_awaited_once()
+        dashboard = thread.send.await_args.kwargs
+        self.assertEqual(dashboard["embed"].title, "New trigger")
+        buttons = {
+            item.label: item
+            for item in dashboard["view"].children
+            if isinstance(item, discord.ui.Button)
+        }
+        self.assertIn("Save", buttons)
+        self.ctx.send.assert_not_awaited()
+
+        await buttons["Cancel"].callback(
+            SimpleNamespace(response=SimpleNamespace(defer=AsyncMock()))
+        )
+
+        self.assertEqual(dashboard_message.edit.await_args.kwargs["content"], "Cancelled")
+        self.assertIsNone(dashboard_message.edit.await_args.kwargs["view"])
+        thread.edit.assert_awaited_once_with(archived=True, locked=True)
+        self.assertFalse(self.cog.catalog(self.guild).rules)
+
+    async def test_save_requires_evidence_before_committing_and_deleting_the_thread(self):
+        stored = self.cog.catalog(self.guild).save(Rule(name="map", phrase="map", response="old"))
+        thread = Mock(spec=discord.Thread, id=123, guild=self.guild)
+        self.ctx.author.id = 42
+        self.channel.create_thread.return_value = thread
+        await self.invoke_setting("edit", "map")
+        editor = thread.send.await_args.kwargs["view"]
+        editor.draft = replace(editor.draft, response="new")
+        interaction = SimpleNamespace(
+            guild=self.guild, response=SimpleNamespace(defer=AsyncMock(), is_done=lambda: True),
+            followup=SimpleNamespace(send=AsyncMock()),
+        )
+        log_channel = Mock(spec=discord.TextChannel, guild=self.guild)
+        self.cog.support.require_private_log_channel = AsyncMock(return_value=log_channel)
+        denied = discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "denied")
+        log_channel.send.side_effect = denied
+
+        await editor.save.callback(interaction)
+
+        self.assertEqual(self.cog.catalog(self.guild).resolve("map"), stored)
+        self.assertFalse(editor.closed)
+        thread.delete.assert_not_awaited()
+
+        receipt = Mock(spec=discord.Message)
+
+        async def deliver(_content, *, file, allowed_mentions):
+            self.assertEqual(allowed_mentions.to_dict(), discord.AllowedMentions.none().to_dict())
+            record = json.load(file.fp)
+            self.assertEqual(record["before"]["response"], "old")
+            self.assertEqual(record["after"]["response"], "new")
+            self.assertEqual(record["moderator_id"], 42)
+            self.assertEqual(record["thread_id"], 123)
+            self.assertEqual(self.cog.catalog(self.guild).resolve("map"), stored)
+            return receipt
+
+        async def delete(*, reason):
+            self.assertEqual(self.cog.catalog(self.guild).resolve("map").response, "new")
+            self.assertIn("revision 2", receipt.edit.await_args.kwargs["content"])
+
+        log_channel.send.side_effect = deliver
+        thread.delete.side_effect = delete
+        await editor.save.callback(interaction)
+
+        thread.delete.assert_awaited_once()
+        self.assertTrue(editor.closed)
+        self.ctx.send.assert_not_awaited()
+
     async def test_failed_editor_cleanup_reports_once(self):
         forbidden = discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "denied")
         thread = self.channel.create_thread.return_value
+        thread.id = 123
+        thread.add_user = AsyncMock()
         thread.send = AsyncMock(side_effect=forbidden)
         thread.edit = AsyncMock(side_effect=forbidden)
-        await self.cog.open_editor(self.ctx, Rule())
-        self.ctx.send.assert_awaited_once()
-        self.assertEqual(
-            self.ctx.send.await_args.args,
-            ("Could not open the editor. Check my thread permissions",),
-        )
-        self.cog.support.schedule_error.assert_called_once()
+        self.cog.support.report_operational_error = AsyncMock()
+        with self.assertRaisesRegex(commands.UserFeedbackCheckFailure, "Check my thread permissions"):
+            await self.invoke_setting("create")
+        self.ctx.send.assert_not_awaited()
+        self.cog.support.report_operational_error.assert_awaited_once()
         self.assertFalse(self.cog.editors)
+
+    async def test_trigger_editor_expires_after_inactivity_instead_of_time_since_open(self):
+        thread = Mock(spec=discord.Thread)
+        thread.guild = self.guild
+        dashboard = Mock(spec=discord.Message)
+        thread.send.return_value = dashboard
+        self.channel.create_thread.return_value = thread
+        loop = asyncio.get_running_loop()
+        now = loop.time()
+
+        with (
+            patch.object(loop, "time", side_effect=lambda: now),
+            patch.object(self.cog, "authorized", new=AsyncMock(return_value=True)),
+        ):
+            await self.invoke_setting("create")
+            view = thread.send.await_args.kwargs["view"]
+            now += 20 * 60
+            self.assertTrue(await view.interaction_check(SimpleNamespace(user=self.ctx.author)))
+
+            now += 15 * 60
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            thread.edit.assert_not_awaited()
+
+            now += 16 * 60
+            for _ in range(3):
+                await asyncio.sleep(0)
+
+        self.assertEqual(dashboard.edit.await_args.kwargs["content"], "Timed out")
+        thread.edit.assert_awaited_once_with(archived=True, locked=True)
 
     async def test_last_channel_warning_and_recoverable_server_filter(self):
         catalog = self.cog.catalog(self.guild)

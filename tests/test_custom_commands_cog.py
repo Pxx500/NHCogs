@@ -972,9 +972,12 @@ class CustomCommandsCopyTests(unittest.IsolatedAsyncioTestCase):
                     send=mock.AsyncMock(),
                 )
                 await cog.CustomCommands.cc_create.callback(subject, ctx, "new")
-                await cog.CustomCommands.cc_edit.callback(subject, ctx, "existing")
+                await cog.CustomCommands.cc_edit.callback(subject, ctx, "existing", text="replacement")
                 self.assertEqual(subject.workflows.open.await_count, 2)
-                self.assertEqual(subject.workflows.open.await_args.args[1].access, stored.access)
+                draft = subject.workflows.open.await_args.args[1]
+                self.assertEqual(draft.access, stored.access)
+                self.assertEqual(draft.original["responses"][0]["content"], "response")
+                self.assertEqual(draft.responses[0].content, "replacement")
                 ctx.send.assert_not_awaited()
 
     async def test_response_previews_hide_commands_from_ineligible_members(self):

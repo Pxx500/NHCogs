@@ -1,6 +1,7 @@
 import asyncio
 import importlib.util
 import inspect
+import json
 import sys
 import types
 import unittest
@@ -174,6 +175,7 @@ def load_workflow_modules():
     )
     discord.AllowedMentions = types.SimpleNamespace(none=lambda: None)
     discord.HTTPException = type("HTTPException", (Exception,), {})
+    discord.NotFound = type("NotFound", (discord.HTTPException,), {})
     discord.Interaction = object
     discord.Thread = object
     discord.Member = object
@@ -195,9 +197,23 @@ def load_workflow_modules():
         "redbot.core": core,
         "redbot.core.commands": commands,
     }
+    catalog, workflows = load_workflow_subjects(package_name, temporary)
+    return catalog, workflows, commands
+
+
+def load_workflow_subjects(package_name, temporary):
+    editor_threads_name = "NHCogs.editor_threads"
+    editor_threads_spec = importlib.util.spec_from_file_location(
+        editor_threads_name, PACKAGE_PATH.parent / "editor_threads.py",
+    )
+    assert editor_threads_spec is not None
+    assert editor_threads_spec.loader is not None
+    editor_threads = importlib.util.module_from_spec(editor_threads_spec)
+    temporary[editor_threads_name] = editor_threads
     previous = {name: sys.modules.get(name) for name in temporary}
     sys.modules.update(temporary)
     try:
+        editor_threads_spec.loader.exec_module(editor_threads)
         for module_name in ("arguments", "catalog", "workflows"):
             qualified_name = f"{package_name}.{module_name}"
             spec = importlib.util.spec_from_file_location(
@@ -221,7 +237,7 @@ def load_workflow_modules():
     )
 
 
-catalog, workflows = load_workflow_modules()
+catalog, workflows, workflow_commands = load_workflow_modules()
 
 
 class WorkflowDraftTests(unittest.TestCase):
@@ -285,6 +301,11 @@ class WorkflowDraftTests(unittest.TestCase):
         self.assertEqual(draft.responses, [third, first, second])
 
 
+def editor_log_support():
+    channel = SimpleNamespace(guild=SimpleNamespace(id=100), send=mock.AsyncMock())
+    return SimpleNamespace(require_private_log_channel=mock.AsyncMock(return_value=channel))
+
+
 class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
     def test_maximum_access_list_fits_one_discord_embed_field(self):
         ids = tuple(1_000_000_000_000_000_000 + value for value in range(25))
@@ -331,7 +352,7 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
         stored = SimpleNamespace(create=mock.AsyncMock())
         manager = SimpleNamespace(
             catalog=stored, session_timeout_seconds=30 * 60,
-            remove=mock.Mock(), log_moderation_action=mock.AsyncMock(),
+            remove=mock.Mock(), support=editor_log_support(),
         )
         guild = SimpleNamespace(
             id=100,
@@ -340,7 +361,7 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
             get_channel_or_thread=lambda channel_id: SimpleNamespace(name="channel")
             if channel_id == 400 else None,
         )
-        thread = SimpleNamespace(id=10, guild=guild, mention="#thread", edit=mock.AsyncMock())
+        thread = SimpleNamespace(id=10, guild=guild, delete=mock.AsyncMock(), edit=mock.AsyncMock())
         session = workflows.WorkflowSession(
             manager, thread=thread, opener=SimpleNamespace(id=200),
             draft=workflows.WorkflowDraft(
@@ -395,8 +416,14 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
         reopened.channels.values = []
         reopened.private.value = "off"
         reopened.hide.value = "off"
-        await reopened.on_submit(SimpleNamespace(response=SimpleNamespace(defer=mock.AsyncMock())))
-        self.assertEqual(session.draft.access, catalog.AccessRules())
+        late_submission = SimpleNamespace(
+            user=SimpleNamespace(id=200),
+            permissions=SimpleNamespace(manage_messages=True),
+            response=SimpleNamespace(send_message=mock.AsyncMock()),
+        )
+        self.assertFalse(await reopened.interaction_check(late_submission))
+        late_submission.response.send_message.assert_awaited_once()
+        self.assertEqual(stored.create.await_args.kwargs["access"], session.draft.access)
 
     async def test_add_modal_preserves_content_and_refreshes_the_dashboard(self):
         manager = SimpleNamespace(
@@ -405,7 +432,6 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
             remove=mock.Mock(),
             logger=mock.Mock(),
         )
-        manager.log_moderation_action = mock.AsyncMock()
         session = workflows.WorkflowSession(
             manager,
             thread=SimpleNamespace(id=10),
@@ -439,7 +465,6 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
             remove=mock.Mock(),
             logger=mock.Mock(),
         )
-        manager.log_moderation_action = mock.AsyncMock()
         session = workflows.WorkflowSession(
             manager,
             thread=SimpleNamespace(id=10),
@@ -523,7 +548,6 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
             remove=mock.Mock(),
             logger=mock.Mock(),
         )
-        manager.log_moderation_action = mock.AsyncMock()
         content = "  left   right\ntrailing  "
         session = workflows.WorkflowSession(
             manager,
@@ -557,7 +581,6 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
             session_timeout_seconds=workflows.SESSION_TIMEOUT_SECONDS,
             remove=mock.Mock(),
             logger=mock.Mock(),
-            log_moderation_action=mock.AsyncMock(),
         )
         content = "  before\n```py\nprint('exact')\n```\nafter  "
         session = workflows.WorkflowSession(
@@ -588,7 +611,6 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
             remove=mock.Mock(),
             logger=mock.Mock(),
         )
-        manager.log_moderation_action = mock.AsyncMock()
         session = workflows.WorkflowSession(
             manager,
             thread=SimpleNamespace(id=10),
@@ -647,7 +669,6 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
             session_timeout_seconds=workflows.SESSION_TIMEOUT_SECONDS,
             remove=mock.Mock(),
             logger=mock.Mock(),
-            log_moderation_action=mock.AsyncMock(),
         )
         session = workflows.WorkflowSession(
             manager,
@@ -690,7 +711,6 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
             remove=mock.Mock(),
             logger=mock.Mock(),
         )
-        manager.log_moderation_action = mock.AsyncMock()
         responses = [
             catalog.ResponseDraft(
                 f"response {index}\nsecond   line",
@@ -730,7 +750,6 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
             session_timeout_seconds=workflows.SESSION_TIMEOUT_SECONDS,
             remove=mock.Mock(),
             logger=mock.Mock(),
-            log_moderation_action=mock.AsyncMock(),
         )
         session = workflows.WorkflowSession(
             manager,
@@ -752,7 +771,6 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
             session_timeout_seconds=workflows.SESSION_TIMEOUT_SECONDS,
             remove=mock.Mock(),
             logger=mock.Mock(),
-            log_moderation_action=mock.AsyncMock(),
         )
         session = workflows.WorkflowSession(
             manager,
@@ -778,7 +796,6 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
             remove=mock.Mock(),
             logger=mock.Mock(),
         )
-        manager.log_moderation_action = mock.AsyncMock()
         session = workflows.WorkflowSession(
             manager,
             thread=SimpleNamespace(id=10),
@@ -816,11 +833,11 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
             remove=mock.Mock(),
             logger=mock.Mock(),
         )
-        manager.log_moderation_action = mock.AsyncMock()
         thread = SimpleNamespace(
             id=10,
             guild=SimpleNamespace(id=100),
             mention="#thread",
+            permissions_for=mock.Mock(return_value=SimpleNamespace(manage_messages=True)),
             send=mock.AsyncMock(),
             edit=mock.AsyncMock(),
         )
@@ -838,6 +855,10 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
         await session.handle_message(
             SimpleNamespace(author=SimpleNamespace(id=200), content="accepted")
         )
+        thread.permissions_for.return_value.manage_messages = False
+        await session.handle_message(
+            SimpleNamespace(author=SimpleNamespace(id=200), content="permission revoked")
+        )
 
         self.assertEqual(
             session.draft.responses,
@@ -852,12 +873,12 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
             session_timeout_seconds=workflows.SESSION_TIMEOUT_SECONDS,
             remove=mock.Mock(),
             logger=mock.Mock(),
-            log_moderation_action=mock.AsyncMock(),
         )
         thread = SimpleNamespace(
             id=10,
             guild=SimpleNamespace(id=100),
             mention="#thread",
+            permissions_for=mock.Mock(return_value=SimpleNamespace(manage_messages=True)),
             send=mock.AsyncMock(),
             edit=mock.AsyncMock(),
         )
@@ -882,19 +903,19 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(session.draft.responses[5].content, "sixth response")
 
     async def test_save_uses_one_catalog_operation_and_closes_thread(self):
-        stored = SimpleNamespace()
+        stored = SimpleNamespace(revision=1)
         catalog_store = SimpleNamespace(create=mock.AsyncMock(return_value=stored))
         manager = SimpleNamespace(
             catalog=catalog_store,
             session_timeout_seconds=workflows.SESSION_TIMEOUT_SECONDS,
+            support=editor_log_support(),
             remove=mock.Mock(),
             logger=mock.Mock(),
-            log_moderation_action=mock.AsyncMock(),
         )
         thread = SimpleNamespace(
             id=10,
             guild=SimpleNamespace(id=100),
-            mention="#thread",
+            delete=mock.AsyncMock(),
             edit=mock.AsyncMock(),
         )
         opener = SimpleNamespace(id=200)
@@ -913,13 +934,95 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
             followup=SimpleNamespace(send=mock.AsyncMock()),
         )
 
+        channel = manager.support.require_private_log_channel.return_value
+        evidence = {}
+
+        async def deliver(_content, *, file, allowed_mentions):
+            evidence.update(json.load(file.fp))
+            catalog_store.create.assert_not_awaited()
+            return channel.send.return_value
+
+        channel.send.side_effect = deliver
         await session.save(interaction)
 
         catalog_store.create.assert_awaited_once()
-        manager.log_moderation_action.assert_awaited_once()
+        self.assertEqual(evidence["moderator_id"], 200)
+        self.assertIsNone(evidence["before"])
+        self.assertEqual(evidence["after"]["responses"][0]["content"], "response")
+        self.assertIn("revision 1", channel.send.return_value.edit.await_args.kwargs["content"])
         manager.remove.assert_called_once_with(10)
-        thread.edit.assert_awaited_once_with(archived=True, locked=True)
+        thread.delete.assert_awaited_once()
         self.assertTrue(session.finished)
+
+    async def test_edit_cannot_save_twice_or_cancel_while_the_write_is_pending(self):
+        writing = asyncio.Event()
+        release_write = asyncio.Event()
+
+        async def edit(**_kwargs):
+            writing.set()
+            await release_write.wait()
+            return SimpleNamespace(revision=3)
+
+        manager = SimpleNamespace(
+            catalog=SimpleNamespace(edit=mock.AsyncMock(side_effect=edit)),
+            session_timeout_seconds=60,
+            support=editor_log_support(),
+            remove=mock.Mock(),
+        )
+        thread = SimpleNamespace(
+            id=10, guild=SimpleNamespace(id=100), delete=mock.AsyncMock(), edit=mock.AsyncMock(),
+        )
+        session = workflows.WorkflowSession(
+            manager,
+            thread=thread,
+            opener=SimpleNamespace(id=200),
+            draft=workflows.WorkflowDraft(
+                "hello", responses=[catalog.ResponseDraft("new response")], expected_revision=2,
+            ),
+        )
+        controls = {item.label: item for item in session.view.children if hasattr(item, "label")}
+        interaction = SimpleNamespace(response=SimpleNamespace(defer=mock.AsyncMock()))
+        saving = asyncio.create_task(controls["Save"].callback(interaction))
+        try:
+            await asyncio.wait_for(writing.wait(), timeout=1)
+            await asyncio.wait_for(controls["Save"].callback(interaction), timeout=1)
+            await controls["Cancel"].callback(interaction)
+            thread.edit.assert_not_awaited()
+        finally:
+            release_write.set()
+            await saving
+
+        manager.catalog.edit.assert_awaited_once()
+        self.assertEqual(manager.catalog.edit.await_args.kwargs["expected_revision"], 2)
+        thread.delete.assert_awaited_once()
+
+    async def test_post_commit_discord_failures_keep_a_closed_thread_and_one_catalog_write(self):
+        for failure in ("confirm", "delete"):
+            with self.subTest(failure=failure):
+                manager = SimpleNamespace(
+                    catalog=SimpleNamespace(create=mock.AsyncMock(return_value=SimpleNamespace(revision=1))),
+                    support=editor_log_support(), remove=mock.Mock(), session_timeout_seconds=60,
+                )
+                thread = SimpleNamespace(
+                    id=10, guild=SimpleNamespace(id=100), edit=mock.AsyncMock(), delete=mock.AsyncMock(),
+                )
+                receipt = manager.support.require_private_log_channel.return_value.send.return_value
+                operation = receipt.edit if failure == "confirm" else thread.delete
+                operation.side_effect = workflows.discord.HTTPException("denied")
+                session = workflows.WorkflowSession(
+                    manager, thread=thread, opener=SimpleNamespace(id=200),
+                    draft=workflows.WorkflowDraft("hello", responses=[catalog.ResponseDraft("text")]),
+                )
+                session.dashboard = SimpleNamespace(edit=mock.AsyncMock())
+                interaction = SimpleNamespace(response=SimpleNamespace(defer=mock.AsyncMock()))
+                await session.save(interaction)
+                await session.save(interaction)
+
+                manager.catalog.create.assert_awaited_once()
+                thread.edit.assert_awaited_once_with(archived=True, locked=True)
+                if failure == "confirm":
+                    thread.delete.assert_not_awaited()
+                self.assertIn("Saved", session.dashboard.edit.await_args.kwargs["content"])
 
     async def test_dashboard_send_failure_archives_thread_without_registering_session(self):
         reporter = SimpleNamespace(report=mock.AsyncMock())
@@ -932,13 +1035,14 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
         thread = SimpleNamespace(
             id=10,
             guild=SimpleNamespace(id=100),
+            add_user=mock.AsyncMock(),
             send=mock.AsyncMock(side_effect=RuntimeError("send failed")),
             edit=mock.AsyncMock(),
         )
         ctx = SimpleNamespace(
             author=SimpleNamespace(id=200),
-            channel=SimpleNamespace(type=workflows.discord.ChannelType.text),
-            message=SimpleNamespace(
+            channel=SimpleNamespace(
+                type=workflows.discord.ChannelType.text,
                 create_thread=mock.AsyncMock(return_value=thread),
             ),
         )
@@ -956,21 +1060,22 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
             logger=mock.Mock(),
         )
         for channel_type in (
+            workflows.discord.ChannelType.news,
             workflows.discord.ChannelType.public_thread,
             workflows.discord.ChannelType.news_thread,
             workflows.discord.ChannelType.voice,
         ):
             create_thread = mock.AsyncMock()
             ctx = SimpleNamespace(
-                channel=SimpleNamespace(type=channel_type),
+                channel=SimpleNamespace(type=channel_type, create_thread=create_thread),
                 message=SimpleNamespace(create_thread=create_thread),
             )
-            with self.assertRaises(workflows.commands.UserFeedbackCheckFailure) as caught:
+            with self.assertRaises(workflow_commands.UserFeedbackCheckFailure) as caught:
                 await manager.open(ctx, workflows.WorkflowDraft("hello"))
-            self.assertEqual(str(caught.exception), "Only allowed in standard text channels")
+            self.assertEqual(str(caught.exception), "Open the editor in a server text channel")
             create_thread.assert_not_awaited()
 
-    async def test_open_allows_announcement_channels(self):
+    async def test_edit_opens_a_private_thread_without_a_channel_announcement(self):
         manager = workflows.WorkflowManager(
             SimpleNamespace(),
             SimpleNamespace(operational_errors=SimpleNamespace(report=mock.AsyncMock())),
@@ -979,21 +1084,33 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
         thread = SimpleNamespace(
             id=11,
             guild=SimpleNamespace(id=100),
-            send=mock.AsyncMock(side_effect=RuntimeError("send failed")),
+            add_user=mock.AsyncMock(),
+            send=mock.AsyncMock(),
             edit=mock.AsyncMock(),
         )
         ctx = SimpleNamespace(
             author=SimpleNamespace(id=200),
-            channel=SimpleNamespace(type=workflows.discord.ChannelType.news),
-            message=SimpleNamespace(
+            channel=SimpleNamespace(
+                type=workflows.discord.ChannelType.text,
                 create_thread=mock.AsyncMock(return_value=thread),
             ),
+            message=SimpleNamespace(create_thread=mock.AsyncMock()),
+            send=mock.AsyncMock(),
         )
 
-        with self.assertRaisesRegex(RuntimeError, "send failed"):
-            await manager.open(ctx, workflows.WorkflowDraft("hello"))
+        await manager.open(ctx, workflows.WorkflowDraft("hello", expected_revision=2))
+        self.addAsyncCleanup(manager.close_all)
 
-        ctx.message.create_thread.assert_awaited_once()
+        ctx.channel.create_thread.assert_awaited_once_with(
+            name="Custom command editor",
+            type=workflows.discord.ChannelType.private_thread,
+            invitable=False,
+            auto_archive_duration=60,
+        )
+        ctx.message.create_thread.assert_not_awaited()
+        ctx.send.assert_not_awaited()
+        thread.add_user.assert_awaited_once_with(ctx.author)
+        self.assertEqual(thread.send.await_args.kwargs["embed"].kwargs["title"], "hello")
 
     async def test_activity_replaces_the_pending_inactivity_timeout(self):
         manager = SimpleNamespace(
@@ -1049,8 +1166,8 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
         await session.finish("Cancelled")
 
         edited = session.dashboard.edit.await_args.kwargs
-        self.assertEqual(edited["embed"].kwargs["title"], "hello")
-        self.assertEqual(edited["embed"].kwargs["description"], "Cancelled")
+        self.assertEqual(edited["content"], "Cancelled")
+        self.assertIsNone(edited["embed"])
         self.assertIsNone(edited["view"])
 
     async def test_zero_inactivity_timeout_finishes_and_archives_session(self):

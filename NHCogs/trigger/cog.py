@@ -11,6 +11,7 @@ from redbot.core.data_manager import cog_data_path
 
 from ..command_feedback import respond_to_command_error
 from ..command_overview import send_group_overview
+from ..editor_threads import open_editor_thread
 from ..gateway_capabilities import available
 from ..settings_store import resolve_settings_store
 from .editor import QUIET, Editor, channel_list, notice, rule_embed
@@ -203,37 +204,24 @@ class MessageTriggers(commands.Cog):
         return rule
 
     async def open_editor(self, ctx, draft):
-        if not isinstance(ctx.channel, discord.TextChannel):
-            await ctx.send("Open the editor in a server text channel", allowed_mentions=QUIET)
-            return
-        thread = None
-        try:
-            thread = await ctx.channel.create_thread(
-                name=f"Trigger editor · {draft.name or 'New trigger'}"[:100],
-                type=discord.ChannelType.public_thread,
+        async def report_cleanup_error(thread, error):
+            await self.support.report_operational_error(
+                source="MessageTriggers",
+                action="close incomplete trigger editor",
+                guild_id=ctx.guild.id,
+                thread_id=thread.id,
+                error=error,
             )
+
+        async with open_editor_thread(
+            ctx, "Trigger editor", report_cleanup_error=report_cleanup_error
+        ) as thread:
             editor = Editor(self, ctx.author.id, thread, draft)
             editor.message = await thread.send(
                 embed=rule_embed(ctx.guild, draft), view=editor, allowed_mentions=QUIET
             )
-        except discord.HTTPException:
-            await ctx.send(
-                "Could not open the editor. Check my thread permissions", allowed_mentions=QUIET
-            )
-            if thread is not None:
-                try:
-                    await thread.edit(locked=True, archived=True)
-                except discord.HTTPException as error:
-                    self.support.schedule_error(
-                        source="MessageTriggers",
-                        action="close incomplete trigger editor",
-                        guild_id=ctx.guild.id,
-                        error=error,
-                    )
-            return
         self.editors.add(editor)
-        editor.start_deadline()
-        await ctx.send(f"Editor opened in {thread.mention}", allowed_mentions=QUIET)
+        editor.touch()
 
     @trigger.command(name="create", help="Create a message trigger")
     async def create(self, ctx: commands.Context):

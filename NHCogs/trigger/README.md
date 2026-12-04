@@ -6,7 +6,7 @@ Run `[p]trigger` to see how many triggers are enabled or disabled, the active se
 
 | Command | What it does |
 |---|---|
-| `[p]trigger create` | Open a draft in a public editor thread. Saving it for the first time enables the trigger |
+| `[p]trigger create` | Open a draft in a private editor thread. Saving it for the first time enables the trigger |
 | `[p]trigger edit <reference>` | Edit the phrase, reply, channels or enabled state |
 | `[p]trigger show <reference>` | Show a saved trigger |
 | `[p]trigger list` | List trigger names, IDs, scopes and states |
@@ -17,7 +17,11 @@ Run `[p]trigger` to see how many triggers are enabled or disabled, the active se
 | `[p]trigger global-filter` | Show both server channel lists and the commands to change them |
 | `[p]trigger global-filter whitelist` or `blacklist` | Show that list and its add and remove commands |
 
-A reference is a trigger name or a numeric ID written as `id:42`. Only the moderator who opened an editor can change that draft.
+A reference is a trigger name or a numeric ID written as `id:42`.
+
+Run `create` and `edit` in a server text channel, including a public one. The bot adds the invoking moderator to a private thread. Only that moderator can change the draft while they have Manage Messages. The bot needs Create Private Threads and Send Messages in Threads to open the editor, and Manage Threads to delete or lock the thread on completion.
+
+Use the editor controls to change the draft and select Save or Cancel. Cancel and 30 minutes of inactivity discard unsaved changes. Save requires a configured private moderation log where the bot can send messages and attach files. Each save records the moderator and the complete settings before and after the edit. The bot confirms the saved revision in that log and immediately deletes its editor thread. If the record cannot be delivered, the draft stays open for retry. If confirmation or deletion fails after the save, the bot keeps the thread and shows the outcome. Cancelled and expired threads are locked and archived.
 
 For example, `[p]trigger cooldown 10 60` allows another trigger to reply after 10 seconds and the same trigger to repeat after 60 seconds. Each channel has its own timers.
 

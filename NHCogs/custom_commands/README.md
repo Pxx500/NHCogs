@@ -121,9 +121,9 @@ These commands require Manage Messages:
 [p]customcom edit <name> [replacement response]
 ```
 
-`create` with no name lists `simple` and `random`. `create <name>` still opens a simple command, and `add` remains an alias of `create`. Create and edit work in any channel where the moderator can run them. The bot opens a
-public thread attached to the moderator's message. Only that moderator
-can change the draft or use its controls. The same editor is used for creation and
+`create` with no name lists `simple` and `random`. `create <name>` still opens a simple command, and `add` remains an alias of `create`. Run create and edit in a server text channel, including a public one. The bot adds the invoking moderator to a private thread. Only that moderator can change the draft while they have Manage Messages. The bot needs Create Private Threads and Send Messages in Threads to open the editor, and Manage Threads to delete or lock the thread on completion.
+
+Any response text passed as a command argument is part of the invoking message. To enter a response privately, omit that argument and add or edit the response in the thread. The same editor is used for creation and
 editing. It shows five responses per page and provides a response selector plus Previous,
 Next, Add, Edit, Delete, Weight, Move, View exact, Save, and Cancel controls. View exact
 uses a code block or an exact `.txt` attachment when the response contains a code fence.
@@ -140,8 +140,7 @@ replace <response number>
 move <response number> <new position>
 ```
 
-Save validates and writes the complete draft in one transaction. Cancel and the
-30-minute timeout make no changes. Completed threads are locked and archived.
+Save validates and writes the complete draft in one transaction. Cancel and 30 minutes of inactivity discard unsaved changes. Save requires a configured private moderation log where the bot can send messages and attach files. Each save records the moderator and the complete settings before and after the edit. The bot confirms the saved revision in that log and immediately deletes its editor thread. If the record cannot be delivered, the draft stays open for retry. If confirmation or deletion fails after the save, the bot keeps the thread and shows the outcome. Cancelled and expired threads are locked and archived.
 
 Missing arguments, invalid values, cooldowns, and other expected command failures use
 Red's normal command feedback. Unexpected failures are also reported through the shared
