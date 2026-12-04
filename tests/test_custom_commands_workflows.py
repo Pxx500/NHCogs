@@ -630,8 +630,17 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
             response=SimpleNamespace(edit_message=mock.AsyncMock())
         )
 
-        select = session.view.children[0]
-        buttons = {item.label: item for item in session.view.children[1:]}
+        public_buttons = {item.label: item for item in session.public_view.children}
+        self.assertEqual(set(public_buttons), {"View draft", "Add", "Access", "Save", "Cancel"})
+        self.assertTrue(all(not button.disabled for button in public_buttons.values()))
+        interaction.response.send_message = mock.AsyncMock()
+        await public_buttons["View draft"].callback(interaction)
+        preview = interaction.response.send_message.await_args.kwargs
+        self.assertTrue(preview["ephemeral"])
+        self.assertIn("response 0", str(preview["embed"].fields))
+        self.assertFalse(session.dashboard_embed().fields)
+        select = preview["view"].children[0]
+        buttons = {item.label: item for item in preview["view"].children[1:]}
         self.assertEqual([option.label for option in select.options], ["#1", "#2", "#3", "#4", "#5"])
         self.assertEqual({item.row for item in session.view.children}, {0, 1, 2, 3})
         self.assertEqual(
@@ -653,6 +662,16 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
         for label in ("Edit", "Delete", "Weight", "Move", "View exact"):
             self.assertTrue(buttons[label].disabled)
 
+        session.dashboard = SimpleNamespace(edit=mock.AsyncMock())
+        interaction.is_expired = lambda: False
+        interaction.edit_original_response = mock.AsyncMock()
+        await session.update_dashboard()
+        public_edit = session.dashboard.edit.await_args.kwargs
+        self.assertIs(public_edit["view"], session.public_view)
+        self.assertFalse(public_edit["embed"].fields)
+        private_edit = interaction.edit_original_response.await_args.kwargs
+        self.assertIn("response 0", str(private_edit["embed"].fields))
+        select = private_edit["view"].children[0]
         select.values = ["1"]
         await select.callback(interaction)
         self.assertEqual(session.selected_index, 1)
@@ -858,6 +877,8 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
         await session.handle_message(
             SimpleNamespace(author=SimpleNamespace(id=200), content="accepted")
         )
+        await session.handle_message(SimpleNamespace(author=opener, content="replace 1"))
+        self.assertIn("replacement for response #1", session.dashboard_embed().kwargs["description"])
         thread.permissions_for.return_value.manage_messages = False
         await session.handle_message(
             SimpleNamespace(author=SimpleNamespace(id=200), content="permission revoked")
@@ -1032,7 +1053,7 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
                     thread.delete.assert_not_awaited()
                 self.assertIn("Saved", session.dashboard.edit.await_args.kwargs["content"])
 
-    async def test_missing_receipt_leaves_complete_multipart_evidence_in_the_editor(self):
+    async def test_missing_receipt_keeps_complete_multipart_evidence_in_the_private_log(self):
         manager = SimpleNamespace(
             catalog=SimpleNamespace(edit=mock.AsyncMock(return_value=SimpleNamespace(revision=2))),
             support=editor_log_support(), remove=mock.Mock(), session_timeout_seconds=60,
@@ -1049,26 +1070,25 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
         draft.replace_response(0, "replacement")
         session = workflows.WorkflowSession(manager, thread=thread, opener=SimpleNamespace(id=200), draft=draft)
         channel = manager.support.require_private_log_channel.return_value
-        log_parts, thread_parts = {}, {}
+        log_parts, recovery_parts = {}, {}
 
-        def capture(parts):
-            def send(_content, *, file, allowed_mentions):
-                manager.catalog.edit.assert_not_awaited()
-                data = file.fp.read()
-                self.assertLessEqual(len(data), thread.guild.filesize_limit)
-                parts[file.filename] = data
-                return SimpleNamespace(edit=mock.AsyncMock(side_effect=workflows.discord.NotFound("removed")))
-            return send
+        def deliver(content, *, file, allowed_mentions):
+            manager.catalog.edit.assert_not_awaited()
+            data = file.fp.read()
+            self.assertLessEqual(len(data), thread.guild.filesize_limit)
+            parts = recovery_parts if content.startswith("Recovery copy") else log_parts
+            parts[file.filename] = data
+            return SimpleNamespace(edit=mock.AsyncMock(side_effect=workflows.discord.NotFound("removed")))
 
-        channel.send.side_effect = capture(log_parts)
-        thread.send.side_effect = capture(thread_parts)
+        channel.send.side_effect = deliver
         interaction = SimpleNamespace(response=SimpleNamespace(defer=mock.AsyncMock()))
         await session.save(interaction)
         await session.save(interaction)
 
-        self.assertGreater(len(thread_parts), 1)
-        self.assertEqual(log_parts, thread_parts)
-        evidence = json.loads(b"".join(thread_parts[name] for name in sorted(thread_parts)))
+        thread.send.assert_not_awaited()
+        self.assertGreater(len(recovery_parts), 1)
+        self.assertEqual(log_parts, recovery_parts)
+        evidence = json.loads(b"".join(recovery_parts[name] for name in sorted(recovery_parts)))
         self.assertEqual(evidence["before"]["responses"][0]["content"], "original")
         self.assertEqual(evidence["after"]["responses"][0]["content"], "replacement")
         manager.catalog.edit.assert_awaited_once()
@@ -1107,8 +1127,8 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
             author=SimpleNamespace(id=200),
             channel=SimpleNamespace(
                 type=workflows.discord.ChannelType.text,
-                create_thread=mock.AsyncMock(return_value=thread),
             ),
+            message=SimpleNamespace(create_thread=mock.AsyncMock(return_value=thread)),
         )
 
         with self.assertRaisesRegex(RuntimeError, "send failed"):
@@ -1139,7 +1159,7 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(str(caught.exception), "Open the editor in a server text channel")
             create_thread.assert_not_awaited()
 
-    async def test_edit_opens_a_private_thread_without_a_channel_announcement(self):
+    async def test_edit_opens_on_the_command_message_and_cancel_deletes_the_thread(self):
         manager = workflows.WorkflowManager(
             SimpleNamespace(),
             SimpleNamespace(operational_errors=SimpleNamespace(report=mock.AsyncMock())),
@@ -1148,6 +1168,7 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
         thread = SimpleNamespace(
             id=11,
             guild=SimpleNamespace(id=100, filesize_limit=10_485_760),
+            delete=mock.AsyncMock(),
             add_user=mock.AsyncMock(),
             send=mock.AsyncMock(),
             edit=mock.AsyncMock(),
@@ -1158,23 +1179,28 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
                 type=workflows.discord.ChannelType.text,
                 create_thread=mock.AsyncMock(return_value=thread),
             ),
-            message=SimpleNamespace(create_thread=mock.AsyncMock()),
+            message=SimpleNamespace(create_thread=mock.AsyncMock(return_value=thread)),
             send=mock.AsyncMock(),
         )
 
         await manager.open(ctx, workflows.WorkflowDraft("hello", expected_revision=2))
         self.addAsyncCleanup(manager.close_all)
 
-        ctx.channel.create_thread.assert_awaited_once_with(
+        ctx.message.create_thread.assert_awaited_once_with(
             name="Custom command editor",
-            type=workflows.discord.ChannelType.private_thread,
-            invitable=False,
             auto_archive_duration=60,
         )
-        ctx.message.create_thread.assert_not_awaited()
+        ctx.channel.create_thread.assert_not_awaited()
         ctx.send.assert_not_awaited()
-        thread.add_user.assert_awaited_once_with(ctx.author)
+        thread.add_user.assert_not_awaited()
         self.assertEqual(thread.send.await_args.kwargs["embed"].kwargs["title"], "hello")
+
+        cancel = next(item for item in thread.send.await_args.kwargs["view"].children if item.label == "Cancel")
+        interaction = SimpleNamespace(response=SimpleNamespace(defer=mock.AsyncMock()))
+        await cancel.callback(interaction)
+        thread.delete.assert_awaited_once()
+        thread.edit.assert_not_awaited()
+        self.assertNotIn(thread.id, manager._sessions)
 
     async def test_activity_replaces_the_pending_inactivity_timeout(self):
         manager = SimpleNamespace(
@@ -1201,7 +1227,7 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIsNot(first_timeout, second_timeout)
         self.assertTrue(first_timeout.cancelled())
-        await session.finish("Cancelled")
+        await session.finish("Editor closed")
         await asyncio.sleep(0)
         self.assertTrue(second_timeout.done())
 
@@ -1227,10 +1253,10 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
         )
         session.dashboard = SimpleNamespace(id=300, edit=mock.AsyncMock())
 
-        await session.finish("Cancelled")
+        await session.finish("Editor closed")
 
         edited = session.dashboard.edit.await_args.kwargs
-        self.assertEqual(edited["content"], "Cancelled")
+        self.assertEqual(edited["content"], "Editor closed")
         self.assertIsNone(edited["embed"])
         self.assertIsNone(edited["view"])
 

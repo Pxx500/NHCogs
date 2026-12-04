@@ -13,6 +13,7 @@ from NHCogs.editor_threads import (
     EDITOR_TIMEOUT_SECONDS,
     EditorThreadActivity,
     complete_editor_save,
+    delete_editor_thread,
     open_editor_thread,
     record_editor_save,
 )
@@ -349,13 +350,26 @@ class NumberModal(WorkflowModal):
 
 
 class WorkflowView(discord.ui.View):
-    def __init__(self, session: WorkflowSession):
+    def __init__(self, session: WorkflowSession, *, public: bool = False):
         super().__init__(timeout=None)
         self._session = session
+        self.public = public
         self.refresh()
 
     def refresh(self) -> None:
         self.clear_items()
+        if self.public:
+            for label, style, callback in (
+                ("View draft", discord.ButtonStyle.primary, self._preview),
+                ("Add", discord.ButtonStyle.secondary, self._add),
+                ("Access", discord.ButtonStyle.secondary, self._access),
+                ("Save", discord.ButtonStyle.green, self._save),
+                ("Cancel", discord.ButtonStyle.secondary, self._cancel),
+            ):
+                button = discord.ui.Button(label=label, style=style)
+                button.callback = callback
+                self.add_item(button)
+            return
         visible = self._session.visible_response_indices
         if visible:
             select = discord.ui.Select(
@@ -486,6 +500,16 @@ class WorkflowView(discord.ui.View):
     async def _view_exact(self, interaction: discord.Interaction) -> None:
         await self._session.send_exact_response(interaction)
 
+    async def _preview(self, interaction: discord.Interaction) -> None:
+        session = self._session
+        view = WorkflowView(session)
+        await interaction.response.send_message(
+            embed=session.render_embed(), view=view, ephemeral=True, allowed_mentions=discord.AllowedMentions.none(),
+        )
+        session.view.stop()
+        session.view = view
+        session.preview_interaction = interaction
+
     async def _edit_dashboard(self, interaction: discord.Interaction) -> None:
         self.refresh()
         await interaction.response.edit_message(
@@ -533,6 +557,8 @@ class WorkflowSession:
         self.delete_confirmation_index: int | None = None
         self._timeout_task: asyncio.Task[None] | None = None
         self.view = WorkflowView(self)
+        self.public_view = WorkflowView(self, public=True)
+        self.preview_interaction: discord.Interaction | None = None
 
     @property
     def page_count(self) -> int:
@@ -656,13 +682,16 @@ class WorkflowSession:
                 thread_id=self.thread.id,
             )
 
+    def dashboard_embed(self) -> discord.Embed:
+        description = self.status
+        if self.draft.pending_replacement is not None:
+            description = f"Send the replacement for response #{self.draft.pending_replacement + 1} now"
+        return discord.Embed(title=self.draft.name, description=description)
+
     def render_embed(self) -> discord.Embed:
         response_count = len(self.draft.responses)
         total_weight = sum(response.weight for response in self.draft.responses)
-        embed = discord.Embed(
-            title=self.draft.name,
-            description=self.status,
-        )
+        embed = self.dashboard_embed()
         lines: list[str] = []
         visible = self.visible_response_indices
         for index in visible:
@@ -789,11 +818,7 @@ class WorkflowSession:
                 delete_after=15,
             )
         else:
-            self.validation_error = (
-                "Send the replacement response now"
-                if outcome == "replacement requested"
-                else None
-            )
+            self.validation_error = None
             if outcome == "added":
                 self._show_response(len(self.draft.responses) - 1)
             elif outcome == "replacement requested":
@@ -806,8 +831,14 @@ class WorkflowSession:
 
     async def update_dashboard(self) -> None:
         if self.dashboard is not None:
+            await self.dashboard.edit(embed=self.dashboard_embed(), view=self.public_view)
+        preview = self.preview_interaction
+        if preview is not None and not preview.is_expired():
             self.view.refresh()
-            await self.dashboard.edit(embed=self.render_embed(), view=self.view)
+            try:
+                await preview.edit_original_response(embed=self.render_embed(), view=self.view)
+            except discord.NotFound:
+                self.preview_interaction = None
 
     async def save(self, interaction: discord.Interaction) -> None:
         if self.finished or self.submitting:
@@ -871,7 +902,9 @@ class WorkflowSession:
         self.submitting = True
         try:
             await interaction.response.defer()
-            await self.finish("Cancelled")
+            self._close("Cancelled")
+            if not await delete_editor_thread(self.thread, "Custom command editor cancelled"):
+                await self._archive("Cancelled, but the editor thread could not be deleted")
         finally:
             self.submitting = False
             if not self.finished:
@@ -886,6 +919,7 @@ class WorkflowSession:
         self._timeout_task = None
         self.status = status
         self.view.stop()
+        self.public_view.stop()
         self._manager.remove(self.thread.id)
 
     async def finish(self, status: str) -> None:
@@ -968,8 +1002,8 @@ class WorkflowManager:
         ) as thread:
             session = WorkflowSession(self, thread=thread, opener=ctx.author, draft=draft)
             session.dashboard = await thread.send(
-                embed=session.render_embed(),
-                view=session.view,
+                embed=session.dashboard_embed(),
+                view=session.public_view,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
         self._sessions[thread.id] = session

@@ -194,23 +194,21 @@ class TriggerInteractionTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn("0 s", (await invoke("cooldown")).args[0])
 
-    async def test_create_opens_a_private_editor_and_invites_the_moderator(self):
+    async def test_create_opens_on_the_command_message_and_cancel_deletes_the_thread(self):
         thread = Mock(spec=discord.Thread)
         thread.guild = self.guild
         dashboard_message = Mock(spec=discord.Message)
         thread.send.return_value = dashboard_message
-        self.channel.create_thread.return_value = thread
+        self.ctx.message.create_thread.return_value = thread
 
         await self.invoke_setting("create")
 
-        self.channel.create_thread.assert_awaited_once_with(
+        self.ctx.message.create_thread.assert_awaited_once_with(
             name="Trigger editor",
-            type=discord.ChannelType.private_thread,
-            invitable=False,
             auto_archive_duration=60,
         )
-        self.ctx.message.create_thread.assert_not_awaited()
-        thread.add_user.assert_awaited_once_with(self.ctx.author)
+        self.channel.create_thread.assert_not_awaited()
+        thread.add_user.assert_not_awaited()
         thread.send.assert_awaited_once()
         dashboard = thread.send.await_args.kwargs
         self.assertEqual(dashboard["embed"].title, "New trigger")
@@ -226,18 +224,36 @@ class TriggerInteractionTests(unittest.IsolatedAsyncioTestCase):
             SimpleNamespace(response=SimpleNamespace(defer=AsyncMock()))
         )
 
-        self.assertEqual(dashboard_message.edit.await_args.kwargs["content"], "Cancelled")
-        self.assertIsNone(dashboard_message.edit.await_args.kwargs["view"])
+        thread.delete.assert_awaited_once()
+        dashboard_message.edit.assert_not_awaited()
+        thread.edit.assert_not_awaited()
+        self.assertFalse(self.cog.catalog(self.guild).rules)
+
+    async def test_cancel_discards_and_archives_when_discord_denies_deletion(self):
+        thread = Mock(spec=discord.Thread, guild=self.guild)
+        thread.delete.side_effect = discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "denied")
+        self.ctx.message.create_thread.return_value = thread
+        await self.invoke_setting("create")
+        editor = thread.send.await_args.kwargs["view"]
+        await editor.cancel.callback(SimpleNamespace(response=SimpleNamespace(defer=AsyncMock())))
         thread.edit.assert_awaited_once_with(archived=True, locked=True)
+        self.assertIn("could not be deleted", thread.send.return_value.edit.await_args.kwargs["content"])
+        self.assertFalse(self.cog.editors)
         self.assertFalse(self.cog.catalog(self.guild).rules)
 
     async def test_save_requires_evidence_before_committing_and_deleting_the_thread(self):
         stored = self.cog.catalog(self.guild).save(Rule(name="map", phrase="map", response="old"))
         thread = Mock(spec=discord.Thread, id=123, guild=self.guild)
         self.ctx.author.id = 42
-        self.channel.create_thread.return_value = thread
+        self.ctx.message.create_thread.return_value = thread
         await self.invoke_setting("edit", "map")
         editor = thread.send.await_args.kwargs["view"]
+        self.assertFalse(thread.send.await_args.kwargs["embed"].fields)
+        preview = SimpleNamespace(response=SimpleNamespace(send_message=AsyncMock()))
+        await editor.preview.callback(preview)
+        reply = preview.response.send_message.await_args.kwargs
+        self.assertTrue(reply["ephemeral"])
+        self.assertIn("old", str(reply["embed"].to_dict()))
         editor.draft = replace(editor.draft, response="new")
         interaction = SimpleNamespace(
             guild=self.guild, response=SimpleNamespace(defer=AsyncMock(), is_done=lambda: True),
@@ -255,6 +271,7 @@ class TriggerInteractionTests(unittest.IsolatedAsyncioTestCase):
         thread.delete.assert_not_awaited()
 
         receipt = Mock(spec=discord.Message)
+        recovery = Mock(spec=discord.Message)
 
         async def deliver(_content, *, file, allowed_mentions):
             self.assertEqual(allowed_mentions.to_dict(), discord.AllowedMentions.none().to_dict())
@@ -264,7 +281,7 @@ class TriggerInteractionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(record["moderator_id"], 42)
             self.assertEqual(record["thread_id"], 123)
             self.assertEqual(self.cog.catalog(self.guild).resolve("map"), stored)
-            return receipt
+            return recovery if _content.startswith("Recovery copy") else receipt
 
         async def delete(*, reason):
             self.assertEqual(self.cog.catalog(self.guild).resolve("map").response, "new")
@@ -275,12 +292,14 @@ class TriggerInteractionTests(unittest.IsolatedAsyncioTestCase):
         await editor.save.callback(interaction)
 
         thread.delete.assert_awaited_once()
+        recovery.delete.assert_awaited_once()
+        thread.send.assert_awaited_once()
         self.assertTrue(editor.closed)
         self.ctx.send.assert_not_awaited()
 
     async def test_failed_editor_cleanup_reports_once(self):
         forbidden = discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "denied")
-        thread = self.channel.create_thread.return_value
+        thread = self.ctx.message.create_thread.return_value
         thread.id = 123
         thread.add_user = AsyncMock()
         thread.send = AsyncMock(side_effect=forbidden)
@@ -297,7 +316,7 @@ class TriggerInteractionTests(unittest.IsolatedAsyncioTestCase):
         thread.guild = self.guild
         dashboard = Mock(spec=discord.Message)
         thread.send.return_value = dashboard
-        self.channel.create_thread.return_value = thread
+        self.ctx.message.create_thread.return_value = thread
         loop = asyncio.get_running_loop()
         now = loop.time()
 

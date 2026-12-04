@@ -121,9 +121,9 @@ These commands require Manage Messages:
 [p]customcom edit <name> [replacement response]
 ```
 
-`create` with no name lists `simple` and `random`. `create <name>` still opens a simple command, and `add` remains an alias of `create`. Run create and edit in a server text channel, including a public one. The bot adds the invoking moderator to a private thread. Only that moderator can change the draft while they have Manage Messages. Give the bot Create Private Threads, Send Messages in Threads and Manage Threads so it can open the private editor, invite the moderator and remove or lock the thread. Give it Attach Files in the thread and the private moderation log.
+`create` with no name lists `simple` and `random`. `create <name>` still opens a simple command, and `add` remains an alias of `create`. Run create and edit in a server text channel, including a public one. The bot opens a public thread on the command message. Anyone who can see the channel can see the thread. Only the moderator who opened it can use the controls while they have Manage Messages. Use **View draft** to see responses and edit them privately. Add, Access, Save and Cancel are also available directly in the thread. Give the bot Create Public Threads, Send Messages in Threads and Manage Threads in the editor channel.
 
-Any response text passed as a command argument is part of the invoking message. To enter a response privately, omit that argument and add or edit the response in the thread. The same editor is used for creation and
+Any response text passed as a command argument is part of the invoking message. To enter a response privately, omit that argument and use the Add or Edit form. Messages typed directly in the thread are visible to its readers. The same editor is used for creation and
 editing. It shows five responses per page and provides a response selector plus Previous,
 Next, Add, Edit, Delete, Weight, Move, View exact, Save, and Cancel controls. View exact
 uses a code block or an exact `.txt` attachment when the response contains a code fence.
@@ -140,7 +140,7 @@ replace <response number>
 move <response number> <new position>
 ```
 
-Save validates and writes the complete draft in one transaction. Cancel and 30 minutes of inactivity discard unsaved changes. Save requires a configured private moderation log where the bot can send messages and attach files. Before writing changes, the bot delivers the moderator ID and complete before-and-after settings to the log and the private thread. Large records use numbered parts that can be joined in order. The bot confirms the saved revision in that log and immediately deletes its editor thread. If the record cannot be delivered, the draft stays open for retry. If confirmation or deletion fails after the save, the bot keeps the thread and shows the outcome. Cancelled and expired threads are locked and archived.
+Save validates and writes the complete draft in one transaction. Cancel discards the draft and immediately deletes the thread. After 30 minutes of inactivity the bot discards the draft and locks and archives the thread. Save requires a private moderation log where the bot can send messages and attach files. Before saving, the bot records the moderator and the complete before-and-after settings there. Large records use numbered parts. Keep the moderation log channel to retain the edit history. If delivery fails, the draft stays open for retry. Once the bot confirms the saved revision in the log, it deletes the editor thread. If confirmation or deletion fails, it shows the outcome and attempts to lock and archive the thread.
 
 Missing arguments, invalid values, cooldowns, and other expected command failures use
 Red's normal command feedback. Unexpected failures are also reported through the shared
