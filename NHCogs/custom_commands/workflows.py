@@ -448,7 +448,14 @@ class WorkflowView(discord.ui.View):
         self.add_item(access_button)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        return await self._session.check_interaction(interaction)
+        if not await self._session.check_interaction(interaction):
+            return False
+        if not self.public:
+            preview = self._session.preview_interaction
+            if self is not self._session.view or preview is None or preview.is_expired():
+                await interaction.response.send_message("Open View draft again to refresh these controls", ephemeral=True)
+                return False
+        return True
 
     async def _select_response(self, interaction: discord.Interaction) -> None:
         select = next(
@@ -839,6 +846,9 @@ class WorkflowSession:
                 await preview.edit_original_response(embed=self.render_embed(), view=self.view)
             except discord.NotFound:
                 self.preview_interaction = None
+            except Exception:
+                self.preview_interaction = None
+                raise
 
     async def save(self, interaction: discord.Interaction) -> None:
         if self.finished or self.submitting:

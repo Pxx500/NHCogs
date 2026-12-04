@@ -685,6 +685,22 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
             ["#6", "#7"],
         )
 
+    async def test_expired_preview_cannot_edit_the_newly_selected_response(self):
+        manager = SimpleNamespace(available=mock.AsyncMock(return_value=True), session_timeout_seconds=1800)
+        session = workflows.WorkflowSession(
+            manager, thread=SimpleNamespace(id=10), opener=SimpleNamespace(id=200),
+            draft=workflows.WorkflowDraft("hello", responses=[catalog.ResponseDraft("first")]),
+        )
+        self.addCleanup(lambda: session._timeout_task.cancel() if session._timeout_task else None)
+        session.preview_interaction = SimpleNamespace(is_expired=lambda: True)
+        session.add_response("second")
+        await session.update_dashboard()
+        click = SimpleNamespace(user=SimpleNamespace(id=200), permissions=SimpleNamespace(manage_messages=True),
+                                response=SimpleNamespace(send_message=mock.AsyncMock()))
+        self.assertFalse(await session.view.interaction_check(click))
+        self.assertIn("Open View draft", click.response.send_message.await_args.args[0])
+        self.assertTrue(await session.public_view.interaction_check(click))
+
     async def test_page_navigation_clears_pending_delete_confirmation(self):
         manager = SimpleNamespace(
             catalog=SimpleNamespace(),
