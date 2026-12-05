@@ -62,6 +62,49 @@ class DetectionCaseStoreTests(unittest.TestCase):
         self.store = DetectionCaseStore(self.database_path)
         self.store.initialize()
 
+    def test_startup_settles_only_raid_windows_that_expired_offline(self):
+        now = datetime.now(timezone.utc)
+        stamp = int(now.timestamp())
+        for guild, deadline in ((1, stamp - 60), (2, stamp + 900)):
+            self.store.set_raid(guild, True, now)
+            self.store.observe_raid_join(guild, 42, observed=stamp - 100, earliest=0,
+                                         backfill_from=0, extend_until=deadline, group_matches=())
+        self.store.set_raid(3, True, now)
+        restarted = DetectionCaseStore(self.database_path)
+        restarted.verify_read_write()
+        self.assertEqual(restarted.expired_raids(stamp), {1})
+        restarted.initialize(startup=True)
+        self.assertEqual(restarted.expired_raids(stamp), set())
+        self.assertEqual([row[1] for row in restarted.pending_raid_notices()], [2])
+        self.assertEqual(restarted.raid_until(1), 0)
+        self.assertEqual(restarted.raid_queue(1), (42,))
+        self.assertEqual(restarted.raid_until(2), stamp + 900)
+        self.assertTrue(restarted.end_expired_raid(2, stamp + 900))
+        self.assertEqual(restarted.raid_until(3), 0)
+        self.assertIsNone(restarted.raid_until(4))
+
+    def test_raid_recovers_pruned_first_joins_and_requeues_returning_members(self):
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        stamp = int(now.timestamp())
+        self.store.set_raid(1, True, now)
+        for uid, offset in ((1, -601), (2, -600), (3, -300)):
+            self.store.record_first_join(1, uid, now + timedelta(seconds=offset))
+        self.store.observe_raid_join(1, 4, observed=stamp, earliest=0, backfill_from=stamp - 600,
+                                     extend_until=stamp + 900, group_matches=())
+        self.assertEqual(self.store.raid_queue(1), (2, 3, 4))
+        self.store.finish_raid_member(1, 2, self.store.queued_raid_arrival(1, 2))
+        self.store.end_expired_raid(1, stamp + 900)
+        self.store.observe_raid_join(1, 5, observed=stamp + 7200, earliest=0, backfill_from=stamp + 6600,
+                                     extend_until=stamp + 8100, group_matches=())
+        self.assertNotIn(2, self.store.raid_queue(1))
+        self.store.observe_raid_join(1, 2, observed=stamp + 7210, earliest=0, backfill_from=None,
+                                     extend_until=None, group_matches=())
+        old_arrival = self.store.queued_raid_arrival(1, 2)
+        self.store.observe_raid_join(1, 2, observed=stamp + 7210, earliest=0, backfill_from=None,
+                                     extend_until=None, group_matches=())
+        self.store.finish_raid_member(1, 2, old_arrival)
+        self.assertIn(2, self.store.raid_queue(1))
+
     def test_active_case_keeps_first_available_context_with_actual_capture_time(self):
         created_at = datetime(2026, 10, 4, 12, tzinfo=timezone.utc)
         captured_at = created_at + timedelta(hours=1)
@@ -96,7 +139,7 @@ class DetectionCaseStoreTests(unittest.TestCase):
                 )
             }
 
-        self.assertEqual(version, 11)
+        self.assertEqual(version, 12)
         self.assertIn("detection_cases", tables)
         self.assertIn("detection_attachments", tables)
         self.assertIn("public_daily_stats", tables)
@@ -166,7 +209,7 @@ class DetectionCaseStoreTests(unittest.TestCase):
         self.assertEqual(snapshot.messages[0].message_id, 40)
         self.assertEqual(snapshot.signals[0].signal.detector, "firstpost")
         self.assertEqual(snapshot.operations[0].status, OperationStatus.PENDING)
-        self.assertEqual(version, 11)
+        self.assertEqual(version, 12)
 
     def test_initialize_preserves_timeline_publications_from_previous_schema(self):
         now = datetime(2026, 7, 14, 12, tzinfo=timezone.utc)
@@ -494,7 +537,7 @@ class DetectionCaseStoreTests(unittest.TestCase):
             version = connection.execute("PRAGMA user_version").fetchone()[0]
         history = copied.all_observations(100)
         self.assertEqual(retained, payload)
-        self.assertEqual(version, 11)
+        self.assertEqual(version, 12)
         self.assertEqual(history["revision"], 5)
         self.assertEqual(history["import_revision"], 2)
         self.assertEqual(history["sources"], document["sources"])
@@ -835,7 +878,7 @@ class DetectionCaseStoreTests(unittest.TestCase):
         self.assertIn("description", columns)
         self.assertIn("spoiler", columns)
         self.assertEqual(row, ("legacy.png", None, 0))
-        self.assertEqual(version, 11)
+        self.assertEqual(version, 12)
 
     def test_projection_endpoint_survives_store_restart(self):
         now = datetime(2026, 7, 14, 12, tzinfo=timezone.utc)

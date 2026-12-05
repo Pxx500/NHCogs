@@ -385,32 +385,39 @@ class JoinwatchGroups:
                 earliest=int((observed - RAID_ARRIVAL_RETENTION).timestamp()), backfill_from=backfill_from,
                 extend_until=deadline, group_matches=matches if group_enabled else (),
             )
-            if backfill_from is not None and active:
-                if until:
-                    await self._log_raid(guild, "JoinWatch raid ended")
-                await self._log_raid(guild, "JoinWatch raid detected")
         return candidates, active
 
-    async def _log_raid(self, guild, message):
-        try:
-            channel_id = await self.cog.config.guild(guild).captcha_log_channel()
-            channel = self.cog._get_text_channel_or_thread(guild, channel_id) if channel_id else None
-            if channel and self.cog._channel_is_private(guild, channel):
+    async def publish_raid_notices(self):
+        store = self.cog._case_store
+        notices = await asyncio.to_thread(store.pending_raid_notices)
+        deferred = set()
+        for notice_id, guild_id, message in notices:
+            guild = self.cog.bot.get_guild(guild_id)
+            if guild is None or guild_id in deferred:
+                continue
+            try:
+                if await self.cog.bot.cog_disabled_in_guild(self.cog, guild):
+                    deferred.add(guild_id)
+                    continue
+                channel_id = await self.cog.config.guild(guild).captcha_log_channel()
+                channel = self.cog._get_text_channel_or_thread(guild, channel_id) if channel_id else None
+                if not channel or not self.cog._channel_is_private(guild, channel):
+                    deferred.add(guild_id)
+                    continue
                 await channel.send(message, allowed_mentions=discord.AllowedMentions.none())
-        except discord.HTTPException:
-            logging.getLogger(__name__).exception("Could not post the raid notice for guild %s", guild.id)
+                await asyncio.to_thread(store.acknowledge_raid_notice, notice_id)
+            except Exception:
+                logging.getLogger(__name__).exception("Could not publish raid notice for guild %s", guild_id)
+                deferred.add(guild_id)
 
     async def set_raid(self, guild, enabled):
         async with self._raid_workers.setdefault(guild.id, asyncio.Lock()), self._lock(guild):
-            ended = await asyncio.to_thread(self.cog._case_store.set_raid, guild.id, enabled,
-                                            datetime.now(timezone.utc) - RAID_ARRIVAL_RETENTION)
-            if ended:
-                await self._log_raid(guild, "JoinWatch raid ended")
+            await asyncio.to_thread(self.cog._case_store.set_raid, guild.id, enabled,
+                                    datetime.now(timezone.utc) - RAID_ARRIVAL_RETENTION)
 
     async def end_expired_raid(self, guild, now):
         async with self._lock(guild):
-            if await asyncio.to_thread(self.cog._case_store.end_expired_raid, guild.id, now):
-                await self._log_raid(guild, "JoinWatch raid ended")
+            await asyncio.to_thread(self.cog._case_store.end_expired_raid, guild.id, now)
 
     async def drain_raid(self, guild):
         store = self.cog._case_store
@@ -425,15 +432,16 @@ class JoinwatchGroups:
         worker = self._raid_workers.setdefault(guild.id, asyncio.Lock())
         for uid in queued:
             async with worker:
-                if not await asyncio.to_thread(store.raid_member_queued, guild.id, uid):
+                arrival = await asyncio.to_thread(store.queued_raid_arrival, guild.id, uid)
+                if arrival is None:
                     continue
                 try:
-                    await self._admit_raid_member(guild, uid, channel, role)
+                    await self._admit_raid_member(guild, uid, channel, role, arrival)
                 except discord.HTTPException as error:
                     await self.cog._record_operational_failure(guild.id, "joinwatch_raid_member",
                                                                f"Discord request failed for {uid}: {error}")
 
-    async def _admit_raid_member(self, guild, uid, channel, role):
+    async def _admit_raid_member(self, guild, uid, channel, role, arrival):
         store = self.cog._case_store
         member = guild.get_member(uid)
         if member is None:
@@ -442,12 +450,12 @@ class JoinwatchGroups:
             except discord.NotFound as error:
                 if error.code != UNKNOWN_MEMBER:
                     raise
-                await asyncio.to_thread(store.finish_raid_member, guild.id, uid)
+                await asyncio.to_thread(store.finish_raid_member, guild.id, uid, arrival)
                 return
         if not captcha_commands.can_read_panel_after_assignment(channel, member, role):
             await self.cog._record_operational_failure(guild.id, "joinwatch_raid_panel",
                                                        f"Member {uid} cannot access the verification panel")
-            await asyncio.to_thread(store.finish_raid_member, guild.id, uid)
+            await asyncio.to_thread(store.finish_raid_member, guild.id, uid, arrival)
             return
         owner = self.cog._joinwatch_verification
         result = await owner.enroll_member(member, source="raid", moderator_id=None)
@@ -461,7 +469,7 @@ class JoinwatchGroups:
             if not sent:
                 await self.cog._record_operational_failure(guild.id, "joinwatch_raid_invitation",
                                                            f"Verification is active for {uid} but I couldn't confirm the ping")
-        await asyncio.to_thread(store.finish_raid_member, guild.id, uid)
+        await asyncio.to_thread(store.finish_raid_member, guild.id, uid, arrival)
 
     async def criteria_preview(self, guild, criteria, moderator_id, *, now=None) -> dict:
         preview = await self.cog._joinwatch_waves.preview(guild, criteria, moderator_id, now=now, persist=False)

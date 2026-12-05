@@ -550,6 +550,19 @@ def _create_raid_tables(connection: sqlite3.Connection) -> None:
         (guild_id, state, joined, user_id)""")
 
 
+def _create_raid_notices(connection: sqlite3.Connection) -> None:
+    columns = {row["name"] for row in connection.execute("PRAGMA table_info(joinwatch_raid_members)")}
+    if "arrival_token" not in columns:
+        connection.execute("ALTER TABLE joinwatch_raid_members ADD COLUMN arrival_token TEXT NOT NULL DEFAULT ''")
+    connection.execute("""CREATE TABLE IF NOT EXISTS joinwatch_raid_notices (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, message TEXT NOT NULL)""")
+    connection.execute("CREATE INDEX IF NOT EXISTS raid_notices_by_guild ON joinwatch_raid_notices (guild_id, id)")
+
+
+def _raid_notice(db, guild_id, message):
+    db.execute("INSERT INTO joinwatch_raid_notices (guild_id, message) VALUES (?, ?)", (guild_id, message))
+
+
 class DetectionCaseStore:
     """SQLite repository for atomic detection-case admission."""
 
@@ -666,7 +679,7 @@ class DetectionCaseStore:
                     self._coord.wave_generations.get(guild_id, 0) + 1
                 )
 
-    def initialize(self) -> None:
+    def initialize(self, *, startup=False) -> None:
         def migrate_schema_0(connection: sqlite3.Connection) -> None:
             _execute_script(
                 connection,
@@ -1114,9 +1127,20 @@ class DetectionCaseStore:
                 connection,
                 (migrate_schema_0, migrate_schema_1, migrate_schema_2,
                  migrate_schema_3, migrate_schema_4, migrate_schema_5, migrate_schema_6,
-                 migrate_schema_7, migrate_schema_8, migrate_schema_9, _create_raid_tables),
+                 migrate_schema_7, migrate_schema_8, migrate_schema_9, _create_raid_tables, _create_raid_notices),
                 label="detection case storage",
             )
+        # Announce live expirations only after clearing deadlines that passed before startup
+        if startup:
+            self._settle_offline_raids(int(datetime.now(timezone.utc).timestamp()))
+
+    def _settle_offline_raids(self, now):
+        with self._transaction() as connection:
+            # A queued start for a raid that ended offline would announce an inactive raid
+            connection.execute("""DELETE FROM joinwatch_raid_notices WHERE message='JoinWatch raid detected'
+                AND id IN (SELECT MAX(n.id) FROM joinwatch_raid_notices n JOIN joinwatch_raids r USING (guild_id)
+                           WHERE r.active_until BETWEEN 1 AND ? GROUP BY n.guild_id)""", (now,))
+            connection.execute("UPDATE joinwatch_raids SET active_until=0 WHERE active_until BETWEEN 1 AND ?", (now,))
 
     def save_verification_history(self, incident: Mapping, events: Iterable[Mapping]) -> None:
         """Atomically retain an incident projection and idempotent factual events."""
@@ -1368,8 +1392,8 @@ class DetectionCaseStore:
                 until = db.execute("SELECT active_until FROM joinwatch_raids WHERE guild_id=?", (guild_id,)).fetchone()
                 db.execute("DELETE FROM joinwatch_raids WHERE guild_id=?", (guild_id,))
                 db.execute("DELETE FROM joinwatch_raid_members WHERE guild_id=?", (guild_id,))
-                return bool(until and until[0])
-            return False
+                if until and until[0]:
+                    _raid_notice(db, guild_id, "JoinWatch raid ended")
 
     def expired_raids(self, now):
         with self._connection() as db:
@@ -1379,10 +1403,21 @@ class DetectionCaseStore:
 
     def end_expired_raid(self, guild_id, now):
         with self._transaction() as db:
-            return bool(db.execute(
+            ended = db.execute(
                 "UPDATE joinwatch_raids SET active_until=0 WHERE guild_id=? AND active_until BETWEEN 1 AND ?",
                 (guild_id, now),
-            ).rowcount)
+            ).rowcount
+            if ended:
+                _raid_notice(db, guild_id, "JoinWatch raid ended")
+            return bool(ended)
+
+    def pending_raid_notices(self):
+        with self._connection() as db:
+            return tuple(db.execute("SELECT id, guild_id, message FROM joinwatch_raid_notices ORDER BY id"))
+
+    def acknowledge_raid_notice(self, notice_id):
+        with self._transaction() as db:
+            db.execute("DELETE FROM joinwatch_raid_notices WHERE id=?", (notice_id,))
 
     def raid_until(self, guild_id):
         with self._connection() as db:
@@ -1397,13 +1432,22 @@ class DetectionCaseStore:
             until = row[0]
             db.execute("DELETE FROM joinwatch_raid_members WHERE guild_id=? AND state!='queued' AND joined<?",
                        (guild_id, earliest))
-            db.execute("""INSERT INTO joinwatch_raid_members (guild_id,user_id,joined) VALUES (?,?,?)
-                ON CONFLICT(guild_id,user_id) DO UPDATE SET joined=MAX(joined,excluded.joined)""",
+            db.execute("""INSERT INTO joinwatch_raid_members (guild_id,user_id,joined,arrival_token) VALUES (?,?,?,hex(randomblob(16)))
+                ON CONFLICT(guild_id,user_id) DO UPDATE SET joined=MAX(joined,excluded.joined),
+                arrival_token=excluded.arrival_token, state=CASE WHEN state='handled' THEN 'observed' ELSE state END""",
                        (guild_id, user_id, observed))
             if extend_until is not None:
                 db.execute("UPDATE joinwatch_raids SET active_until=MAX(active_until,?) WHERE guild_id=?",
                            (extend_until, guild_id))
                 if backfill_from is not None and observed >= until:
+                    if until:
+                        _raid_notice(db, guild_id, "JoinWatch raid ended")
+                    _raid_notice(db, guild_id, "JoinWatch raid detected")
+                    db.execute("""INSERT OR IGNORE INTO joinwatch_raid_members (guild_id, user_id, joined)
+                        SELECT guild_id, user_id, CAST(strftime('%s', first_joined_at) AS INTEGER)
+                        FROM joinwatch_observations WHERE guild_id=? AND imported=0 AND first_joined_at BETWEEN ? AND ?""",
+                        (guild_id, _canonical_join_time(datetime.fromtimestamp(backfill_from, timezone.utc)),
+                         _canonical_join_time(datetime.fromtimestamp(observed, timezone.utc))))
                     db.execute("""UPDATE joinwatch_raid_members SET state='queued'
                         WHERE guild_id=? AND state='observed' AND joined BETWEEN ? AND ?""", (guild_id, backfill_from, observed))
                 until = max(until, extend_until)
@@ -1417,10 +1461,11 @@ class DetectionCaseStore:
                 group_matches = tuple(uid for uid in group_matches if uid not in reserved)
             return group_matches, observed < until
 
-    def raid_member_queued(self, guild_id, user_id):
+    def queued_raid_arrival(self, guild_id, user_id):
         with self._connection() as db:
-            return db.execute("SELECT 1 FROM joinwatch_raid_members WHERE guild_id=? AND user_id=? AND state='queued'",
-                              (guild_id, user_id)).fetchone() is not None
+            row = db.execute("SELECT arrival_token FROM joinwatch_raid_members WHERE guild_id=? AND user_id=? AND state='queued'",
+                              (guild_id, user_id)).fetchone()
+            return row[0] if row else None
 
     def prune_raid_members(self, guild_id, earliest):
         with self._transaction() as db:
@@ -1431,10 +1476,10 @@ class DetectionCaseStore:
             return tuple(row[0] for row in db.execute("""SELECT user_id FROM joinwatch_raid_members
                 WHERE guild_id=? AND state='queued' ORDER BY joined,user_id""", (guild_id,)))
 
-    def finish_raid_member(self, guild_id, user_id):
+    def finish_raid_member(self, guild_id, user_id, arrival_token):
         with self._transaction() as db:
-            db.execute("UPDATE joinwatch_raid_members SET state='handled' WHERE guild_id=? AND user_id=? AND state='queued'",
-                       (guild_id, user_id))
+            db.execute("UPDATE joinwatch_raid_members SET state='handled' WHERE guild_id=? AND user_id=? AND state='queued' AND arrival_token=?",
+                       (guild_id, user_id, arrival_token))
 
     def observations_since(
         self, guild_id: int, since: datetime
@@ -1713,6 +1758,7 @@ class DetectionCaseStore:
     def clear_joinwatch_auxiliary(self, guild_id: int) -> None:
         """Delete auxiliary history and waves, leaving punishments and stats alone."""
         with self._wave_transaction(guild_id) as connection:
+            connection.execute("DELETE FROM joinwatch_raid_notices WHERE guild_id=?", (guild_id,))
             connection.execute("DELETE FROM joinwatch_raids WHERE guild_id=?", (guild_id,))
             connection.execute("DELETE FROM joinwatch_raid_members WHERE guild_id=?", (guild_id,))
             connection.execute("DELETE FROM joinwatch_observations WHERE guild_id = ?", (guild_id,))
