@@ -127,7 +127,7 @@ class CaptchaCommandTests(unittest.IsolatedAsyncioTestCase):
             cog._joinwatch_verification.check_configuration = mock.AsyncMock()
             cog._case_store.initialize()
             await cog.joinwatch_raid(ctx)
-            self.assertEqual(ctx.send.await_args.args, ("Raid verification is off\n`!honeypot joinwatch raid [true/false]`",))
+            self.assertEqual(ctx.send.await_args.args, ("Raid verification is off\n`!honeypot joinwatch raid [true|false]`",))
             await cog.joinwatch_raid(ctx, True)
             self.assertEqual(cog._case_store.raid_until(123), 0)
             cog._joinwatch_verification.check_configuration.assert_awaited_once_with(guild)

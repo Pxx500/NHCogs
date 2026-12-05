@@ -564,7 +564,7 @@ for the main activity tables.
 
 ```ini
 [p]nhmisc usermodstats
-[p]nhmisc usermodstats @User 7
+[p]nhmisc usermodstats <target> <range>
 [p]nhmisc usermodstats user @User 7
 ```
 
@@ -627,8 +627,8 @@ The result count must be between 1 and 20.
 ### Emoji Chart
 
 ```ini
-[p]emojichart <summary|days> [amount] [all|messages|reactions]
-[p]emojichart <channel_or_thread> [summary|days] [amount] [all|messages|reactions]
+[p]emojichart [channel_or_thread] <summary|days> [amount] [all|messages|reactions]
+[p]emojichart <channel_or_thread>
 ```
 
 Charts custom emoji belonging to this server. Unicode emoji, emoji from other servers,

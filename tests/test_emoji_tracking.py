@@ -156,7 +156,7 @@ class EmojiTrackingTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(ctx.sent[0]["embed"].description.startswith("All time\n\n**1.**"))
                 self.assertIn("Reactions: 2", ctx.sent[0]["embed"].description)
                 ctx.sent.clear()
-                await nhmisc.NHMisc.nhmisc_emojichart.callback(cog, ctx, arguments="<#100> summary")
+                await nhmisc.NHMisc.nhmisc_emojichart.callback(cog, ctx, arguments="<#100>")
                 self.assertEqual(render.call_args.kwargs["title"], "#general emoji usage - All time")
                 self.assertIn("Reactions: 1", ctx.sent[0]["embed"].description)
                 ctx.sent.clear()

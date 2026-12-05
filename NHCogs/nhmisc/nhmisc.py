@@ -6579,7 +6579,9 @@ class NHMisc(commands.Cog):
     @nhmisc.group(
         name="usermodstats",
         invoke_without_command=True,
-        usage="[target] [range]",
+        usage="<target> <range>",
+        brief="Show activity for a user and range",
+        extras={"read_help": "List user activity reports"},
     )
     async def nhmisc_usermodstats(
         self,
@@ -6587,7 +6589,7 @@ class NHMisc(commands.Cog):
         target: str | None = None,
         range_text: str | None = None,
     ) -> None:
-        """Show user activity reports, or run one when a user and range are given"""
+        """List reports with no arguments, or pass both a user and a range to see their activity"""
         await self._require_activity_staff(ctx)
         if target is None and range_text is None:
             await self._send_nhmisc_overview(ctx, title="User activity reports")
@@ -6731,8 +6733,7 @@ class NHMisc(commands.Cog):
     @commands.command(
         name="emojichart",
         usage=(
-            "<summary|days> [amount] [all|messages|reactions] | "
-            "<channel_or_thread> [summary|days] [amount] [all|messages|reactions]"
+            "[channel_or_thread] <summary|days> [amount] [all|messages|reactions] | <channel_or_thread>"
         ),
     )
     @commands.guild_only()
