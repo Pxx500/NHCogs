@@ -6787,8 +6787,8 @@ class NHMisc(commands.Cog):
             render_ranked_donut_chart,
             [(f":{row.emoji.name}:", self._emoji_chart_value(row, mode)) for row in selected],
             other_count=sum(self._emoji_chart_value(row, mode) for row in counts[amount:]),
-            title=f"Server emoji usage - {period_label}",
-            context_label=location,
+            title=f"{location if target is not None else 'Server'} emoji usage - {period_label}",
+            context_label=ctx.guild.name,
             center_unit="uses",
             donut_title=f"Emoji share ({mode})",
             filename="emojichart.png",
@@ -6801,8 +6801,7 @@ class NHMisc(commands.Cog):
         )
         embed = discord.Embed(
             title=f"Emoji usage - {location}",
-            description=(f"{period_label}\nMessages count each emoji once per message. "
-                         f"Reactions show additions minus removals, including super reactions.\n\n{ranking}"),
+            description=f"{period_label}\n\n{ranking}",
             color=discord.Color.blue(),
         )
         await ctx.send(embed=embed, file=file, allowed_mentions=discord.AllowedMentions.none())
