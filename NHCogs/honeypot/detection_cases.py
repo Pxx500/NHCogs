@@ -1365,15 +1365,31 @@ class DetectionCaseStore:
                         FROM joinwatch_observations WHERE guild_id=? AND imported=0 AND first_joined_at>=?""",
                         (guild_id, _canonical_join_time(since)))
             else:
+                until = db.execute("SELECT active_until FROM joinwatch_raids WHERE guild_id=?", (guild_id,)).fetchone()
                 db.execute("DELETE FROM joinwatch_raids WHERE guild_id=?", (guild_id,))
                 db.execute("DELETE FROM joinwatch_raid_members WHERE guild_id=?", (guild_id,))
+                return bool(until and until[0])
+            return False
+
+    def expired_raids(self, now):
+        with self._connection() as db:
+            return {row[0] for row in db.execute(
+                "SELECT guild_id FROM joinwatch_raids WHERE active_until BETWEEN 1 AND ?", (now,)
+            )}
+
+    def end_expired_raid(self, guild_id, now):
+        with self._transaction() as db:
+            return bool(db.execute(
+                "UPDATE joinwatch_raids SET active_until=0 WHERE guild_id=? AND active_until BETWEEN 1 AND ?",
+                (guild_id, now),
+            ).rowcount)
 
     def raid_until(self, guild_id):
         with self._connection() as db:
             row = db.execute("SELECT active_until FROM joinwatch_raids WHERE guild_id=?", (guild_id,)).fetchone()
             return row[0] if row else None
 
-    def observe_raid_join(self, guild_id, user_id, *, observed, earliest, extend_until, group_matches):
+    def observe_raid_join(self, guild_id, user_id, *, observed, earliest, backfill_from, extend_until, group_matches):
         with self._transaction() as db:
             row = db.execute("SELECT active_until FROM joinwatch_raids WHERE guild_id=?", (guild_id,)).fetchone()
             if row is None:
@@ -1387,9 +1403,9 @@ class DetectionCaseStore:
             if extend_until is not None:
                 db.execute("UPDATE joinwatch_raids SET active_until=MAX(active_until,?) WHERE guild_id=?",
                            (extend_until, guild_id))
-                if observed >= until:
+                if backfill_from is not None and observed >= until:
                     db.execute("""UPDATE joinwatch_raid_members SET state='queued'
-                        WHERE guild_id=? AND state='observed' AND joined BETWEEN ? AND ?""", (guild_id, earliest, observed))
+                        WHERE guild_id=? AND state='observed' AND joined BETWEEN ? AND ?""", (guild_id, backfill_from, observed))
                 until = max(until, extend_until)
             if observed < until:
                 db.execute("UPDATE joinwatch_raid_members SET state='queued' WHERE guild_id=? AND user_id=? AND state='observed'",

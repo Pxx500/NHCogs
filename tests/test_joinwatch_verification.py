@@ -432,7 +432,7 @@ class VerificationLifecycleTests(unittest.IsolatedAsyncioTestCase):
             channels[88].send = mock.AsyncMock()
             channels[88].overwrites_for = mock.Mock(return_value=SimpleNamespace(view_channel=None, read_message_history=None))
             await groups.set_raid(guild, True)
-            cog._case_store.observe_raid_join(guild.id, runtime.member.id, observed=1000, earliest=400, extend_until=1900, group_matches=())
+            cog._case_store.observe_raid_join(guild.id, runtime.member.id, observed=1000, earliest=400, backfill_from=400, extend_until=1900, group_matches=())
             try:
                 captcha = importlib.import_module(f"{honeypot.__package__}.captcha")
                 with mock.patch.object(runtime.owner, "_audit", mock.AsyncMock()):

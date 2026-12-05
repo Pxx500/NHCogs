@@ -1600,8 +1600,16 @@ class Honeypot(commands.Cog):
 
     @tasks.loop(seconds=5)
     async def joinwatch_raid_loop(self) -> None:
+        now = int(datetime.now(timezone.utc).timestamp())
+        try:
+            expired = await asyncio.to_thread(self._case_store.expired_raids, now)
+        except Exception:
+            log.exception("Could not check for expired JoinWatch raids")
+            expired = set()
         for guild in self.bot.guilds:
             try:
+                if guild.id in expired and not await self.bot.cog_disabled_in_guild(self, guild):
+                    await self._joinwatch_groups.end_expired_raid(guild, now)
                 await self._joinwatch_groups.drain_raid(guild)
             except Exception as error:
                 await self._record_operational_failure(guild.id, "joinwatch_raid", str(error))
@@ -2603,6 +2611,11 @@ class Honeypot(commands.Cog):
     async def joinwatch_raid(self, ctx: commands.Context, enabled: bool | None = None) -> None:
         """Show, arm or disarm automatic raid verification"""
         await joinwatch_commands.raid(self, ctx, enabled)
+
+    @joinwatch.command(name="raidthreshold", usage="[accounts]")
+    async def joinwatch_raid_threshold(self, ctx: commands.Context, accounts: int | None = None) -> None:
+        """Show or set how many matching accounts start a server raid"""
+        await joinwatch_commands.raid_threshold(self, ctx, accounts)
 
     @joinwatch.group(name="groups", invoke_without_command=True)
     async def joinwatch_groups(self, ctx: commands.Context) -> None:

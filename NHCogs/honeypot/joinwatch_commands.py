@@ -22,7 +22,12 @@ from ..gateway_capabilities import (
 )
 from . import joinwatch_publication, joinwatch_state
 from .captcha_commands import check_configuration
-from .joinwatch_groups import MAX_HISTORY_BYTES, GroupCriteria
+from .joinwatch_groups import (
+    MAX_HISTORY_BYTES,
+    MAXIMUM_GROUP_ACCOUNTS,
+    MINIMUM_GROUP_ACCOUNTS,
+    GroupCriteria,
+)
 from .settings import (
     BOOL_OPTIONS,
     JOINWATCH_AUTO_ROLE_ACTION_OPTIONS,
@@ -409,6 +414,7 @@ async def config_joinwatch(cog, ctx: commands.Context) -> None:
         f"  {_('Active joinwatch timers')}: {live_counts['pending_role']}",
         f"  CAPTCHA for new joins: {str(guild_settings.joinwatch_captcha_enabled).lower()}",
         f"  Group rule: {str(guild_settings.joinwatch_groups_enabled).lower()}",
+        f"  Raid start threshold: {guild_settings.joinwatch_raid_threshold} matching accounts",
         f"  Group criteria: {guild_settings.joinwatch_groups_minimum_accounts} accounts / {guild_settings.joinwatch_groups_join_window_minutes} minutes / {guild_settings.joinwatch_groups_creation_distance_hours} hours",
     ]
     await ctx.send(_("Joinwatch config:\n") + box("\n".join(lines)))
@@ -440,6 +446,22 @@ async def groups_toggle(cog, ctx, value: bool) -> None:
         await check_configuration(cog, ctx.guild)
     await cog.config.guild(ctx.guild).joinwatch_groups_enabled.set(value)
     await ctx.send(f"Group rule for new joins: {str(value).lower()}. No historical wave was started", allowed_mentions=discord.AllowedMentions.none())
+
+
+async def raid_threshold(cog, ctx, accounts):
+    if not await _require_private(cog, ctx):
+        return
+    setting = cog.config.guild(ctx.guild).joinwatch_raid_threshold
+    if accounts is not None:
+        if not MINIMUM_GROUP_ACCOUNTS <= accounts <= MAXIMUM_GROUP_ACCOUNTS:
+            raise commands.UserFeedbackCheckFailure(
+                f"Choose between {MINIMUM_GROUP_ACCOUNTS} and {MAXIMUM_GROUP_ACCOUNTS} accounts"
+            )
+        await setting.set(accounts)
+    message = f"Raid start threshold: {await setting()} matching accounts"
+    if accounts is None:
+        message += f"\n`{ctx.clean_prefix}{ctx.command.qualified_name} {ctx.command.usage}`"
+    await ctx.send(message, allowed_mentions=discord.AllowedMentions.none())
 
 
 async def raid(cog, ctx, enabled):

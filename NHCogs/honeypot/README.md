@@ -151,6 +151,7 @@ Groups: `[p]honeypot joinwatch`, `[p]honeypot joinwatch alert`, `[p]honeypot joi
 | `[p]honeypot joinwatch groups criteria <minimum_accounts> <join_window_minutes> <creation_distance_hours>` | Preview the current-member impact and confirm future-join criteria |
 | `[p]honeypot joinwatch history rebuild` | Backfill missing JoinWatch observations from current non-bot members. Preserves existing history and skips missing dates. A rejoin supplies the current membership date. Members who already left cannot be recovered this way. Run a fresh wave preview afterwards |
 | `[p]honeypot joinwatch history import` | Import one attached normalized first-join history JSON without role changes |
+| `[p]honeypot joinwatch raidthreshold [accounts]` | Show or set the number of matching accounts needed to start a raid (default 5) |
 | `[p]honeypot joinwatch raid [true/false]` | Show raid status, arm automatic verification, or stop new enrollments |
 | `[p]honeypot joinwatch wave <minimum_accounts> <join_window_minutes> <creation_distance_hours>` | Preview a saved historical wave and explicitly confirm its execution |
 | `[p]honeypot joinwatch autorole randomize toggle [true/false]` | Delay role assignment |
@@ -171,7 +172,7 @@ The bait role triggers punishment when assigned. Use a dedicated role, never a r
 
 ### Automatic raid verification
 
-Run `[p]honeypot joinwatch raid true` in a private moderator channel to arm raid verification. Run `[p]honeypot joinwatch raid` to see its status. When a first-time arrival matches the group criteria, JoinWatch includes members who joined in the previous 10 minutes and new arrivals until the raid ends. The raid ends 15 minutes after the last matching first-time arrival. Other arrivals and rejoins do not extend it. Raid verification works even when ordinary group-only enrollment is off.
+Run `[p]honeypot joinwatch raid true` in a private moderator channel to arm raid verification. Run `[p]honeypot joinwatch raid` to see its status. The raid starts when first-time arrivals in one matching group reach the raid threshold (default 5). The ordinary group rule still uses its own minimum. JoinWatch covers arrivals starting 10 minutes before the first account in the triggering group and posts `JoinWatch raid detected` in the configured private CAPTCHA log. When the raid expires or a moderator disarms it during a raid, the bot posts `JoinWatch raid ended`. While the raid is active, each new group flag extends the single server-wide deadline to 15 minutes after that arrival, even if a different group triggered the flag. Ordinary arrivals and rejoins are included without extending the deadline. Raid detection also works when ordinary group-only enrollment is off.
 
 Pending admissions survive restarts. Protected, verified and bot accounts are skipped. A new raid check uses the JoinWatch timer and bans on expiry. Existing checks retain their deadlines and penalties. Turning raid mode off clears outstanding admissions while active checks continue. Previously skipped accounts outside the lookback need a historical wave.
 
