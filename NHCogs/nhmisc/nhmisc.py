@@ -989,7 +989,7 @@ class NHMisc(commands.Cog):
         if members is None or reported_member_count is None:
             detail = member_issue or describe_incomplete_member_cache(guild)
             raise commands.UserFeedbackCheckFailure(
-                f"Discord member cache is incomplete ({detail}), run `!rolesync` first"
+                f"Discord member cache is incomplete ({detail}), run `[p]rolesync` first"
             )
         cached_member_count = len(members)
 
@@ -1008,7 +1008,7 @@ class NHMisc(commands.Cog):
             return None
         if analytics_member_count != len(cached_non_bot_members):
             raise commands.UserFeedbackCheckFailure(
-                "Role analytics member count does not match Discord. Run `!rolesync` first"
+                "Role analytics member count does not match Discord. Run `[p]rolesync` first"
             )
         if await self._achievement_store.is_bootstrapped(guild_id):
             definitions = await self._achievement_store.list_definitions(guild_id)
@@ -1044,7 +1044,7 @@ class NHMisc(commands.Cog):
         )
         if users_by_role != cached_users_by_role:
             raise commands.UserFeedbackCheckFailure(
-                "Role analytics role holders do not match Discord. Run `!rolesync` first"
+                "Role analytics role holders do not match Discord. Run `[p]rolesync` first"
             )
         gate_role_count = len(GATE_TIER_ROLE_IDS)
         return build_discord_role_snapshot(
@@ -1383,7 +1383,7 @@ class NHMisc(commands.Cog):
                         "Achievement initialization is required\n\n"
                         "The achievement database has not been initialized from the "
                         "current Discord roles.\n"
-                        "Run `!rolesync discord`",
+                        "Run `[p]rolesync discord`",
                         ping=False,
                     )
                     continue
@@ -2979,7 +2979,7 @@ class NHMisc(commands.Cog):
         """Create a boolean achievement without a Discord role"""
         if not await self._achievement_store.is_bootstrapped(ctx.guild.id):
             raise commands.UserFeedbackCheckFailure(
-                "Achievement data is still initializing. Run `!rolesync discord` first"
+                "Achievement data is still initializing. Run `[p]rolesync discord` first"
             )
         try:
             definition = await self._achievement_store.create_boolean_definition(
@@ -3011,7 +3011,7 @@ class NHMisc(commands.Cog):
         self._require_private_achievement_channel(ctx)
         if not await self._achievement_store.is_bootstrapped(ctx.guild.id):
             raise commands.UserFeedbackCheckFailure(
-                "Achievement data is still initializing. Run `!rolesync discord` first"
+                "Achievement data is still initializing. Run `[p]rolesync discord` first"
             )
         definitions = await self._achievement_store.list_definitions(ctx.guild.id)
         if not definitions:
@@ -3042,7 +3042,7 @@ class NHMisc(commands.Cog):
         self._require_private_achievement_export_channel(ctx)
         if not await self._achievement_store.is_bootstrapped(ctx.guild.id):
             raise commands.UserFeedbackCheckFailure(
-                "Achievement data is still initializing. Run `!rolesync discord` first"
+                "Achievement data is still initializing. Run `[p]rolesync discord` first"
             )
         try:
             require(self.bot, "members")
@@ -3053,7 +3053,7 @@ class NHMisc(commands.Cog):
         members, member_issue = await self._resolve_guild_members(ctx.guild)
         if members is None:
             raise commands.UserFeedbackCheckFailure(
-                f"The member cache is incomplete ({member_issue}), run `!rolesync` first"
+                f"The member cache is incomplete ({member_issue}), run `[p]rolesync` first"
             )
 
         missing_by_user = (
@@ -3131,7 +3131,7 @@ class NHMisc(commands.Cog):
         self._require_private_achievement_channel(ctx)
         if not await self._achievement_store.is_bootstrapped(ctx.guild.id):
             raise commands.UserFeedbackCheckFailure(
-                "Achievement data is still initializing. Run `!rolesync discord` first"
+                "Achievement data is still initializing. Run `[p]rolesync discord` first"
             )
         try:
             definition = await self._achievement_store.rename_definition(
@@ -3164,7 +3164,7 @@ class NHMisc(commands.Cog):
         self._require_private_achievement_channel(ctx)
         if not await self._achievement_store.is_bootstrapped(ctx.guild.id):
             raise commands.UserFeedbackCheckFailure(
-                "Achievement data is still initializing. Run `!rolesync discord` first"
+                "Achievement data is still initializing. Run `[p]rolesync discord` first"
             )
         try:
             preview = await self._achievement_store.prepare_definition_deletion(
@@ -3249,7 +3249,7 @@ class NHMisc(commands.Cog):
         """Choose an achievement and bind it to an existing Discord role"""
         if not await self._achievement_store.is_bootstrapped(ctx.guild.id):
             raise commands.UserFeedbackCheckFailure(
-                "Achievement data is still initializing. Run `!rolesync discord` first"
+                "Achievement data is still initializing. Run `[p]rolesync discord` first"
             )
         if role.id in GATE_TIER_ROLE_IDS:
             raise commands.UserFeedbackCheckFailure(
@@ -3277,7 +3277,7 @@ class NHMisc(commands.Cog):
         )
         if users_by_role is None:
             raise commands.UserFeedbackCheckFailure(
-                "Role analytics is not ready. Run `!rolesync` first"
+                "Role analytics is not ready. Run `[p]rolesync` first"
             )
         from .achievement_views import AchievementRoleBindView
 
@@ -3451,7 +3451,7 @@ class NHMisc(commands.Cog):
         """Stop tracking a Discord role without deleting achievement history"""
         if not await self._achievement_store.is_bootstrapped(ctx.guild.id):
             raise commands.UserFeedbackCheckFailure(
-                "Achievement data is still initializing. Run `!rolesync discord` first"
+                "Achievement data is still initializing. Run `[p]rolesync discord` first"
             )
         try:
             definition = await self._achievement_store.unbind_role(
@@ -3486,7 +3486,7 @@ class NHMisc(commands.Cog):
         """Move an achievement binding to another Discord role"""
         if not await self._achievement_store.is_bootstrapped(ctx.guild.id):
             raise commands.UserFeedbackCheckFailure(
-                "Achievement data is still initializing. Run `!rolesync discord` first"
+                "Achievement data is still initializing. Run `[p]rolesync discord` first"
             )
         if old_role.id == new_role.id:
             raise commands.UserFeedbackCheckFailure("Choose two different roles")
@@ -3515,7 +3515,7 @@ class NHMisc(commands.Cog):
         )
         if users_by_role is None:
             raise commands.UserFeedbackCheckFailure(
-                "Role analytics is not ready. Run `!rolesync` first"
+                "Role analytics is not ready. Run `[p]rolesync` first"
             )
         stored_holder_ids = tuple(
             await self._achievement_store.projected_users_for_boolean(
@@ -3712,7 +3712,7 @@ class NHMisc(commands.Cog):
         """List all active achievement role bindings"""
         if not await self._achievement_store.is_bootstrapped(ctx.guild.id):
             raise commands.UserFeedbackCheckFailure(
-                "Achievement data is still initializing. Run `!rolesync discord` first"
+                "Achievement data is still initializing. Run `[p]rolesync discord` first"
             )
         definitions = await self._achievement_store.list_definitions(ctx.guild.id)
         lines = [
@@ -4046,7 +4046,7 @@ class NHMisc(commands.Cog):
         members_by_id = {member.id: member for member in guild.members}
         if not holder_ids.issubset(members_by_id):
             raise commands.UserFeedbackCheckFailure(
-                "Discord member cache changed. Run `!rolesync discord` again"
+                "Discord member cache changed. Run `[p]rolesync discord` again"
             )
         discord_roles_bytes = build_discord_role_backup(
             guild_id=guild.id,
@@ -4205,8 +4205,8 @@ class NHMisc(commands.Cog):
             snapshot = await self._achievement_discord_snapshot(ctx.guild)
             if snapshot is None:
                 await ctx.send(
-                    "Role analytics is not ready. Run `!rolesync` first, then run "
-                    "`!rolesync discord` again"
+                    "Role analytics is not ready. Run `[p]rolesync` first, then run "
+                    "`[p]rolesync discord` again"
                 )
                 return
 
@@ -4240,7 +4240,7 @@ class NHMisc(commands.Cog):
             if fresh_snapshot != snapshot:
                 await self._support.send_log_message(
                     error_channel,
-                    "Role analytics changed, run `!rolesync discord` again",
+                    "Role analytics changed, run `[p]rolesync discord` again",
                 )
                 return
 
@@ -4253,7 +4253,7 @@ class NHMisc(commands.Cog):
             if fresh_bootstrapped != bootstrapped or fresh_summary != summary:
                 await self._support.send_log_message(
                     error_channel,
-                    "Achievement data changed, run `!rolesync discord` again",
+                    "Achievement data changed, run `[p]rolesync discord` again",
                 )
                 return
 
@@ -4403,7 +4403,7 @@ class NHMisc(commands.Cog):
             log.warning("Role export refused for guild %s: %s", ctx.guild.id, issue)
             await self._repair_role_analytics_cache(ctx.guild)
             raise commands.UserFeedbackCheckFailure(
-                f"Cannot export role users: {issue}, background sync scheduled or run `!rolesync`"
+                f"Cannot export role users: {issue}, background sync scheduled or run `[p]rolesync`"
             )
 
         try:
@@ -4432,7 +4432,7 @@ class NHMisc(commands.Cog):
             await self._repair_role_analytics_cache(ctx.guild)
             raise commands.UserFeedbackCheckFailure(
                 f"Cannot export role users: {missing_count} of {len(user_ids)} matching users are missing "
-                f"from the member cache ({cache_summary}), background sync scheduled or run `!rolesync`"
+                f"from the member cache ({cache_summary}), background sync scheduled or run `[p]rolesync`"
             )
 
         export_members = tuple(
@@ -6579,7 +6579,9 @@ class NHMisc(commands.Cog):
     @nhmisc.group(
         name="usermodstats",
         invoke_without_command=True,
-        usage="[target] [range]",
+        usage="<target> <range>",
+        brief="Show activity for a user and range",
+        extras={"read_help": "List user activity reports"},
     )
     async def nhmisc_usermodstats(
         self,
@@ -6587,7 +6589,7 @@ class NHMisc(commands.Cog):
         target: str | None = None,
         range_text: str | None = None,
     ) -> None:
-        """Show user activity reports, or run one when a user and range are given"""
+        """List reports with no arguments, or pass both a user and a range to see their activity"""
         await self._require_activity_staff(ctx)
         if target is None and range_text is None:
             await self._send_nhmisc_overview(ctx, title="User activity reports")
@@ -6706,8 +6708,7 @@ class NHMisc(commands.Cog):
             title=f"Emoji usage report - {ctx.guild.name}",
             description=(
                 f"Current server emoji: {len(rows):,}\nZero recorded uses: {len(unused):,}\n"
-                "The CSV lists all emoji, least used first. Rates include messages and the "
-                "reaction balance. Days start at tracking, or creation for newer emoji (UTC)"
+                "CSV sorted by least used first"
             ),
             color=discord.Color.blue(),
         )
@@ -6731,15 +6732,19 @@ class NHMisc(commands.Cog):
 
     @commands.command(
         name="emojichart",
-        usage=(
-            "<summary|days> [amount] [all|messages|reactions] | "
-            "<channel_or_thread> [summary|days] [amount] [all|messages|reactions]"
-        ),
+        usage="[channel_or_thread] [all|days] [amount] [messages|reactions|all]",
     )
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
     async def nhmisc_emojichart(self, ctx: commands.Context, *, arguments: str = "") -> None:
-        """Chart server emoji usage since tracking began or over the last 1-30 days"""
+        """Chart emoji usage for the server or a selected channel or thread
+
+        Period: all for the full history (default), or 1-30 days. The keyword `summary` also selects the full history.
+        Amount: number of emoji to show, from 1 to 20 (default 10).
+        Mode: messages for emoji used in messages, reactions for emoji used as reactions, or all for both (default).
+
+        For example, `all 5 reactions` shows the five most-used reactions since tracking began.
+        """
         tokens = arguments.split()
         if not tokens:
             await ctx.send_help(ctx.command)
@@ -6752,23 +6757,24 @@ class NHMisc(commands.Cog):
             target = self._resolve_text_channel_or_thread(ctx.guild, tokens.pop(0))
             if not target.permissions_for(ctx.author).view_channel:
                 raise commands.UserFeedbackCheckFailure("You cannot view that channel or thread")
-        period = tokens.pop(0).lower() if tokens else "summary"
-        if period == "summary":
+        mode = "all"
+        if tokens and tokens[-1].lower() in {"all", "messages", "reactions"}:
+            mode = tokens.pop().lower()
+        period = tokens.pop(0).lower() if tokens else "all"
+        if period in {"all", "summary"}:
             days = None
-        elif period.isdigit() and 1 <= int(period) <= 30:
+        elif period.isdecimal() and 1 <= int(period) <= 30:
             days = int(period)
         else:
-            raise commands.UserFeedbackCheckFailure("Use summary or a day count from 1 through 30")
-        amount_text = (
-            tokens.pop(0) if tokens and tokens[0].isdigit()
-            else str(DEFAULT_CHATCHART_USER_COUNT)
-        )
-        if not amount_text.isdigit() or not 1 <= int(amount_text) <= MAX_CHATCHART_USER_COUNT:
-            raise commands.UserFeedbackCheckFailure("Amount must be between 1 and 20")
-        amount = int(amount_text)
-        mode = tokens.pop(0).lower() if tokens else "all"
-        if mode not in {"all", "messages", "reactions"} or tokens:
-            raise commands.UserFeedbackCheckFailure("Use all, messages, or reactions after amount")
+            raise commands.UserFeedbackCheckFailure("Use all for the full history or a day count from 1 through 30")
+        amount = DEFAULT_CHATCHART_USER_COUNT
+        if tokens:
+            amount_text = tokens.pop(0)
+            if not amount_text.isdecimal() or not 1 <= int(amount_text) <= MAX_CHATCHART_USER_COUNT:
+                raise commands.UserFeedbackCheckFailure("Use an amount from 1 through 20 or a mode: all, messages, reactions")
+            amount = int(amount_text)
+        if tokens:
+            raise commands.UserFeedbackCheckFailure("Use all, messages, or reactions as the final argument")
         self._require_emoji_intents(mode)
         await self._close_stale_activity_days_for_guild(ctx.guild, send_reports=True)
         counts = await self._activity_store.get_emoji_counts(
@@ -6777,7 +6783,8 @@ class NHMisc(commands.Cog):
         counts = sorted(counts, key=lambda row: (-self._emoji_chart_value(row, mode), row.emoji_id))
         counts = [row for row in counts if self._emoji_chart_value(row, mode) > 0]
         if not counts:
-            await ctx.send("No recorded server emoji usage for this selection")
+            scope = f"in #{target.name}" if target is not None else "on this server"
+            await ctx.send(f"No emoji usage recorded {scope} for this period", allowed_mentions=discord.AllowedMentions.none())
             return
         period_label = "All time" if days is None else f"Last {days} days (UTC)"
         location = f"#{target.name}" if target is not None else ctx.guild.name
@@ -6787,8 +6794,8 @@ class NHMisc(commands.Cog):
             render_ranked_donut_chart,
             [(f":{row.emoji.name}:", self._emoji_chart_value(row, mode)) for row in selected],
             other_count=sum(self._emoji_chart_value(row, mode) for row in counts[amount:]),
-            title=f"Server emoji usage - {period_label}",
-            context_label=location,
+            title=f"{location if target is not None else 'Server'} emoji usage - {period_label}",
+            context_label=ctx.guild.name,
             center_unit="uses",
             donut_title=f"Emoji share ({mode})",
             filename="emojichart.png",
@@ -6801,8 +6808,7 @@ class NHMisc(commands.Cog):
         )
         embed = discord.Embed(
             title=f"Emoji usage - {location}",
-            description=(f"{period_label}\nMessages count each emoji once per message. "
-                         f"Reactions show additions minus removals, including super reactions.\n\n{ranking}"),
+            description=f"{period_label}\n\n{ranking}",
             color=discord.Color.blue(),
         )
         await ctx.send(embed=embed, file=file, allowed_mentions=discord.AllowedMentions.none())
@@ -6857,7 +6863,7 @@ class NHMisc(commands.Cog):
 
     @commands.command(
         name="chatchart",
-        usage="<days> [amount] | <channel_or_thread> <days> [amount]",
+        usage="[channel_or_thread] <days> [amount]",
     )
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
@@ -7872,19 +7878,9 @@ class NHMisc(commands.Cog):
     async def _role_analytics_unavailable_message(self, guild_id: int) -> str:
         state = await self._role_analytics_store.get_state(guild_id)
         status = getattr(state, "status", None)
-        if not isinstance(status, SyncStatus):
-            return "Role analytics have no active snapshot, run `!rolesync`"
-        if not state.enabled and status is SyncStatus.DISABLED:
-            return "Role analytics have not been initialized yet, run `!rolesync` first"
         if status is SyncStatus.SYNCING:
-            return "Role analytics are still synchronizing, try again in a moment"
-        status_label = status.value.replace("_", " ").lower()
-        if state.last_error_code:
-            return (
-                f"Role analytics have no active snapshot "
-                f"(status: {status_label}, error: `{state.last_error_code}`), run `!rolesync`"
-            )
-        return f"Role analytics have no active snapshot (status: {status_label}), run `!rolesync`"
+            return "Role data is still syncing, try again in a moment"
+        return "Role data is unavailable. Run `[p]rolesync` and try again"
 
     async def _count_role_expression(
         self, guild: discord.Guild, expression: str

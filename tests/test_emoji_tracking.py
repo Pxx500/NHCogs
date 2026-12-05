@@ -140,26 +140,45 @@ class EmojiTrackingTests(unittest.IsolatedAsyncioTestCase):
                 emojis_and_stickers=True))
             with (
                 mock.patch.object(nhmisc.discord, "Embed", Embed),
+                mock.patch.object(nhmisc, "render_ranked_donut_chart", wraps=nhmisc.render_ranked_donut_chart) as render,
                 mock.patch.object(nhmisc.aiohttp, "ClientSession") as session_factory,
             ):
                 session = mock.MagicMock()
                 session_factory.return_value.__aenter__.return_value = session
                 session.get.return_value.__aenter__.return_value.status = 404
                 ctx.command = nhmisc.NHMisc.nhmisc_emojichart
+                self.assertEqual(ctx.command.attrs["usage"], "[channel_or_thread] [all|days] [amount] [messages|reactions|all]")
                 await ctx.command.callback(cog, ctx)
                 ctx.send_help.assert_awaited_once_with(ctx.command)
                 self.assertFalse(ctx.sent)
                 await nhmisc.NHMisc.nhmisc_emojichart.callback(cog, ctx, arguments="summary")
                 self.assertTrue(ctx.sent[0]["file"].data.startswith(b"\x89PNG"))
-                self.assertTrue(ctx.sent[0]["embed"].description.startswith("All time\n"))
+                self.assertEqual(render.call_args.kwargs["title"], "Server emoji usage - All time")
+                self.assertTrue(ctx.sent[0]["embed"].description.startswith("All time\n\n**1.**"))
                 self.assertIn("Reactions: 2", ctx.sent[0]["embed"].description)
+                ctx.sent.clear()
+                await nhmisc.NHMisc.nhmisc_emojichart.callback(cog, ctx, arguments="<#100>")
+                self.assertEqual(render.call_args.kwargs["title"], "#general emoji usage - All time")
+                self.assertIn("Reactions: 1", ctx.sent[0]["embed"].description)
                 ctx.sent.clear()
                 await nhmisc.NHMisc.nhmisc_emojichart.callback(cog, ctx, arguments="1 reactions")
                 self.assertIn("Reactions: 1", ctx.sent[0]["embed"].description)
                 ctx.sent.clear()
                 await nhmisc.NHMisc.nhmisc_emojichart.callback(
                     cog, ctx, arguments="<#100> 30 10 reactions")
-                self.assertEqual(ctx.sent[0]["content"], "No recorded server emoji usage for this selection")
+                self.assertEqual(ctx.sent[0]["content"], "No emoji usage recorded in #general for this period")
+                for arguments, title, mode in (
+                    ("reactions", "Server emoji usage - All time", "reactions"),
+                    ("<#100> reactions", "#general emoji usage - All time", "reactions"),
+                    ("all 5 reactions", "Server emoji usage - All time", "reactions"),
+                    ("<#100> all reactions", "#general emoji usage - All time", "reactions"),
+                    ("7 all", "Server emoji usage - Last 7 days (UTC)", "all"),
+                ):
+                    with self.subTest(arguments=arguments):
+                        render.reset_mock()
+                        await ctx.command.callback(cog, ctx, arguments=arguments)
+                        self.assertEqual(render.call_args.kwargs["title"], title)
+                        self.assertEqual(render.call_args.kwargs["donut_title"], f"Emoji share ({mode})")
                 for arguments in ("0", "31", "summary 21", "summary 10 invalid"):
                     with self.subTest(arguments=arguments), self.assertRaises(nhmisc.commands.UserFeedbackCheckFailure):
                         await nhmisc.NHMisc.nhmisc_emojichart.callback(cog, ctx, arguments=arguments)

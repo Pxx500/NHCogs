@@ -564,7 +564,7 @@ for the main activity tables.
 
 ```ini
 [p]nhmisc usermodstats
-[p]nhmisc usermodstats @User 7
+[p]nhmisc usermodstats <target> <range>
 [p]nhmisc usermodstats user @User 7
 ```
 
@@ -601,8 +601,7 @@ shown as separate locations. The output includes total messages, active days, lo
 used, top locations in the range, and the dominant location for each retained day.
 
 ```ini
-[p]chatchart <days> [amount]
-[p]chatchart <channel_or_thread> <days> [amount]
+[p]chatchart [channel_or_thread] <days> [amount]
 ```
 
 Running `[p]chatchart` without arguments shows the command help and both accepted
@@ -627,8 +626,7 @@ The result count must be between 1 and 20.
 ### Emoji Chart
 
 ```ini
-[p]emojichart <summary|days> [amount] [all|messages|reactions]
-[p]emojichart <channel_or_thread> [summary|days] [amount] [all|messages|reactions]
+[p]emojichart [channel_or_thread] [all|days] [amount] [messages|reactions|all]
 ```
 
 Charts custom emoji belonging to this server. Unicode emoji, emoji from other servers,
@@ -637,16 +635,18 @@ Animated server emoji are included. One message contributes at most one use per 
 even if it repeats that emoji. Different emoji in the same message count separately.
 
 The command requires Manage Messages. With no arguments, it shows command help.
-`[p]emojichart summary` shows the server-wide top 10 emoji ranked by message uses
-plus reaction balance. A channel or thread on its own shows its summary. `summary` covers
-all observations since tracking began. A numeric range accepts only 1 through 30 and
-includes today and the preceding UTC days. `amount` accepts 1 through 20.
+With no channel selected, the chart covers the server. Select a channel or thread on its own for its all-time summary.
+
+- Period: `all` (default) or `summary` covers the full history. A number from 1 to 30 selects the last N UTC days, including today.
+- Amount: show 1 to 20 emoji (default 10). Use `all 5` for the all-time top five.
+- Mode: `messages` shows emoji used in messages, `reactions` shows emoji used as reactions, and `all` includes both (default).
 
 ```ini
 [p]emojichart summary
 [p]emojichart 7 10
 [p]emojichart 30 20 reactions
-[p]emojichart #general summary 10 messages
+[p]emojichart #general reactions
+[p]emojichart #general all 5 messages
 [p]emojichart #thread 7 10 all
 ```
 

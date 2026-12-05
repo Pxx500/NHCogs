@@ -89,9 +89,7 @@ It uses the same ranked bars and donut chart as `chatchart`, with the top 10 cus
 commands, counts, percentages, and an Other slice for the remaining commands.
 
 ```ini
-[p]comchart <days>
-[p]comchart <channel_or_thread> <days>
-[p]comchart server <days>
+[p]comchart [channel_or_thread|server] <days>
 ```
 
 Without a target, the chart covers the current channel. A channel or thread accepts

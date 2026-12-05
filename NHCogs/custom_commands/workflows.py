@@ -280,7 +280,6 @@ class AccessModal(WorkflowModal):
             private_only=self.private.value == "on",
             hide_preview=self.hide.value == "on",
         )
-        self._session.validation_error = None
         await interaction.response.defer()
         await self._session.update_dashboard()
 
@@ -306,11 +305,9 @@ class ResponseModal(WorkflowModal):
             else:
                 self._session.add_response(self.content.value)
         except WorkflowInputError as error:
-            self._session.validation_error = str(error)
             await interaction.response.send_message(str(error), ephemeral=True)
             await self._session.update_dashboard()
             return
-        self._session.validation_error = None
         self._session.delete_confirmation_index = None
         await interaction.response.defer()
         await self._session.update_dashboard()
@@ -352,11 +349,9 @@ class NumberModal(WorkflowModal):
             else:
                 self._session.move_selected(number - 1)
         except WorkflowInputError as error:
-            self._session.validation_error = str(error)
             await interaction.response.send_message(str(error), ephemeral=True)
             await self._session.update_dashboard()
             return
-        self._session.validation_error = None
         self._session.delete_confirmation_index = None
         await interaction.response.defer()
         await self._session.update_dashboard()
@@ -461,19 +456,16 @@ class WorkflowView(discord.ui.View):
         )
         self._session.select_response(int(select.values[0]))
         self._session.delete_confirmation_index = None
-        self._session.validation_error = None
         await self._edit_dashboard(interaction)
 
     async def _previous(self, interaction: discord.Interaction) -> None:
         self._session.set_page(self._session.page - 1)
         self._session.delete_confirmation_index = None
-        self._session.validation_error = None
         await self._edit_dashboard(interaction)
 
     async def _next(self, interaction: discord.Interaction) -> None:
         self._session.set_page(self._session.page + 1)
         self._session.delete_confirmation_index = None
-        self._session.validation_error = None
         await self._edit_dashboard(interaction)
 
     async def _add(self, interaction: discord.Interaction) -> None:
@@ -486,11 +478,9 @@ class WorkflowView(discord.ui.View):
         selected = self._session._require_selection()
         if self._session.delete_confirmation_index != selected:
             self._session.delete_confirmation_index = selected
-            self._session.validation_error = None
         else:
             self._session.remove_selected()
             self._session.delete_confirmation_index = None
-            self._session.validation_error = None
         await self._edit_dashboard(interaction)
 
     async def _weight(self, interaction: discord.Interaction) -> None:
@@ -539,7 +529,6 @@ class WorkflowSession:
         self.draft = draft
         self.dashboard: discord.Message | None = None
         self.status = "Editing"
-        self.validation_error: str | None = None
         self.thread_activity = EditorThreadActivity()
         self.finished = False
         self.submitting = False
@@ -721,12 +710,6 @@ class WorkflowSession:
         signature = self._signature_label()
         if signature != "None":
             embed.add_field(name="Arguments", value=signature[:1024], inline=True)
-        if self.validation_error is not None:
-            embed.add_field(
-                name="Error",
-                value="Check the editor feedback and try again",
-                inline=False,
-            )
         return embed
 
     def _signature_label(self) -> str:
@@ -761,14 +744,12 @@ class WorkflowSession:
         try:
             outcome = self.draft.process_message(message.content)
         except WorkflowInputError as error:
-            self.validation_error = str(error)
             await self.thread.send(
                 str(error),
                 allowed_mentions=discord.AllowedMentions.none(),
                 delete_after=15,
             )
         else:
-            self.validation_error = None
             if outcome == "added":
                 self._show_response(len(self.draft.responses) - 1)
             elif outcome == "replacement requested":
@@ -814,15 +795,13 @@ class WorkflowSession:
             ) as receipt:
                 saved = await self._write_draft()
         except StaleRevision:
-            self.validation_error = (
-                "This command changed after you opened this session, start a new edit session"
+            await interaction.followup.send(
+                "This command changed after you opened this session, start a new edit session", ephemeral=True,
             )
-            await interaction.followup.send(self.validation_error, ephemeral=True)
             await self.update_dashboard()
             return
         except (CatalogError, commands.UserFeedbackCheckFailure) as error:
-            self.validation_error = str(error)
-            await interaction.followup.send(self.validation_error, ephemeral=True)
+            await interaction.followup.send(str(error), ephemeral=True)
             await self.update_dashboard()
             return
         self._close("Saved")

@@ -2,6 +2,17 @@
 
 Prefix command groups share one overview helper, `NHCogs/command_overview.py`. Cog READMEs list the commands. This file is the shape those overviews follow.
 
+## Argument notation
+
+Use the same notation in Discord help, command overviews, feedback and cog READMEs.
+
+- `<argument>` is required for the displayed form of the command.
+- `[argument]` can be omitted. For example, `[amount]` lets the bot use its default.
+- A vertical bar separates choices. In `<summary|days>`, enter the word `summary` or a number of days. In `[all|messages|reactions]`, choose one mode or omit it.
+- Show forms separately when one argument changes which others are required. A command that only shows help when called without arguments still needs its required arguments to perform the action.
+
+Write `[p]` for the bot prefix in documentation. When typing a command, substitute the server's prefix and leave out the brackets and choice separators.
+
 ## Overviews
 
 When a moderator runs a command group without arguments, show each available path up to its next branch. Apply this rule at every level of the tree.

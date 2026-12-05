@@ -526,8 +526,13 @@ class CommandUsageChartTests(unittest.IsolatedAsyncioTestCase):
         ctx.send_help.assert_awaited_once_with(ctx.command)
 
     async def test_channel_server_and_current_channel_use_shared_chart(self):
-        for args, channel_id in ((('7',), 10), (('<#10>', 30), 10),
-                                 (('123456789012345678', 7), 10), (('server', 30), None)):
+        for args, channel_id, days, title in (
+            (('1',), 10, 1, '#general command usage - Last day'),
+            (('7',), 10, 7, '#general command usage - Last 7 days'),
+            (('<#10>', 30), 10, 30, '#general command usage - Last 30 days'),
+            (('123456789012345678', 7), 10, 7, '#general command usage - Last 7 days'),
+            (('server', 30), None, 30, 'Server command usage - Last 30 days'),
+        ):
             with self.subTest(args=args):
                 subject = object.__new__(cog.CustomCommands)
                 subject.catalog = types.SimpleNamespace(
@@ -540,7 +545,8 @@ class CommandUsageChartTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(query.args, (1,))
                 self.assertEqual(query.kwargs['channel_id'], channel_id)
                 self.assertEqual((query.kwargs['end_day'] - query.kwargs['start_day']).days,
-                                 30 if 30 in args else 7)
+                                 days)
+                self.assertEqual(render.call_args.kwargs['title'], title)
                 self.assertEqual(len(render.call_args.args[0]), 10)
                 self.assertEqual(render.call_args.kwargs['other_count'], 19)
                 self.assertEqual(ctx.send.call_args.kwargs['file'], 'file')

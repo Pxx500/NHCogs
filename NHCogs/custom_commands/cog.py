@@ -630,7 +630,7 @@ class CustomCommands(commands.Cog):
 
     @commands.command(
         name="comchart",
-        usage="<days> | <channel_or_thread> <days> | server <days>",
+        usage="[channel_or_thread|server] <days>",
     )
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
@@ -664,12 +664,14 @@ class CustomCommands(commands.Cog):
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
+        scope = f"#{target.name}" if target is not None else "Server"
+        period = "Last day" if days == 1 else f"Last {days} days"
         chart = await asyncio.to_thread(
             render_ranked_donut_chart,
             rows[:10],
             other_count=sum(count for _, count in rows[10:]),
-            title=f"Custom commands | {days} days",
-            context_label=ctx.guild.name if target is None else f"#{target.name}",
+            title=f"{scope} command usage - {period}",
+            context_label=ctx.guild.name,
             center_unit="uses",
             donut_title="Command usage",
             filename="comchart.png",

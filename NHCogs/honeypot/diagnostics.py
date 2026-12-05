@@ -701,7 +701,7 @@ async def honeypot_doctor(cog, ctx: commands.Context) -> None:
     )
     me = ctx.guild.me
     if me is None:
-        await ctx.send(_("**Honeypot doctor:**\n❌ I couldn't find my server member"))
+        await ctx.send(_("**Honeypot doctor:**\n❌ I couldn't check my permissions in this server"))
         return
 
     honeypot_channels = tuple(

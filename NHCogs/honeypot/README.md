@@ -30,7 +30,7 @@ Enable the privileged Server Members and Message Content intents. Configure tech
 ## Command reference
 
 - `[p]` means your bot's prefix. All Honeypot text commands and the `Punish` message menu require Manage Messages and a server context
-- `<argument>` is required, `[argument]` is optional. A slash separates choices: `[true/false]` means an optional boolean. Write one value without brackets or the slash. Most optional configuration arguments show the current value when omitted
+- `<argument>` is required, `[argument]` is optional. In `[true|false]`, choose one value or omit it. See the [argument notation](../../docs/command-trees.md#argument-notation). Most optional configuration arguments show the current value when omitted
 - `[confirm]` means the optional literal word `confirm`, not a boolean. For example, `[p]honeypot debug imagescan cleanup_events confirm` deletes event files. Omitting `confirm` only previews the cleanup
 - Use `clear` to unset a channel or role destination where supported
 - Bare `[p]honeypot` shows direct categories. Nested groups show descendant commands and full syntax, with current configuration only when `@everyone` cannot view the channel. The `gifdetector message` group instead shows or sets its warning text
@@ -41,12 +41,12 @@ Groups: `[p]honeypot honeypot`, `[p]honeypot honeypot roles`, `[p]honeypot honey
 
 | Command | What it does |
 |---|---|
-| `[p]honeypot honeypot toggle [true/false]` | Main message-detection switch |
-| `[p]honeypot honeypot action [kick/ban/review/none]` | Suspicious-message action: kick, ban, review, none |
-| `[p]honeypot honeypot fallback_action [review/kick/ban/none]` | Fallback action: review, kick, ban, none |
-| `[p]honeypot honeypot dry_run [true/false]` | Suppress punitive effects, not evidence capture or deletion |
-| `[p]honeypot honeypot whitelist_mode [bypass/review/fallback/none]` | Trusted-role handling: bypass, review, fallback, none |
-| `[p]honeypot honeypot automated_kick_fail_warn [true/false]` | Warn when an automated kick target has left |
+| `[p]honeypot honeypot toggle [true\|false]` | Main message-detection switch |
+| `[p]honeypot honeypot action [kick\|ban\|review\|none]` | Suspicious-message action: kick, ban, review, none |
+| `[p]honeypot honeypot fallback_action [review\|kick\|ban\|none]` | Fallback action: review, kick, ban, none |
+| `[p]honeypot honeypot dry_run [true\|false]` | Suppress punitive effects, not evidence capture or deletion |
+| `[p]honeypot honeypot whitelist_mode [bypass\|review\|fallback\|none]` | Trusted-role handling: bypass, review, fallback, none |
+| `[p]honeypot honeypot automated_kick_fail_warn [true\|false]` | Warn when an automated kick target has left |
 | `[p]honeypot honeypot roles add <role>` | Trust a role |
 | `[p]honeypot honeypot roles remove <role>` | Remove a trusted role |
 | `[p]honeypot honeypot roles list` | List trusted roles |
@@ -58,8 +58,8 @@ Groups: `[p]honeypot honeypot`, `[p]honeypot honeypot roles`, `[p]honeypot honey
 | `[p]honeypot honeypot keywords attachments remove <pattern>` | Remove a filename-base regex |
 | `[p]honeypot honeypot keywords attachments list` | List filename patterns |
 | `[p]honeypot honeypot keywords attachments reset` | Restore default patterns |
-| `[p]honeypot spam toggle [true/false]` | Detect repeats across channels |
-| `[p]honeypot spam action [review/kick/ban/none]` | Spam action: review, kick, ban, none |
+| `[p]honeypot spam toggle [true\|false]` | Detect repeats across channels |
+| `[p]honeypot spam action [review\|kick\|ban\|none]` | Spam action: review, kick, ban, none |
 | `[p]honeypot spam window [seconds]` | Matching window, 3–60 seconds |
 | `[p]honeypot spam channels [count]` | Required distinct channels, 2–10 |
 | `[p]honeypot purge backward [seconds]` | Backward deletion window, 60–3600 seconds |
@@ -77,14 +77,14 @@ Destinations are independent. Module-specific setters update the same settings a
 
 | Command | What it does |
 |---|---|
-| `[p]honeypot channels review [channel/clear]` | Review destination |
-| `[p]honeypot channels daily-stats [channel/clear]` | Public daily summaries |
-| `[p]honeypot channels manual-evidence [channel/clear]` | Private manual evidence |
-| `[p]honeypot channels joinwatch [channel/clear]` | JoinWatch alerts |
-| `[p]honeypot channels captcha [channel/clear]` | CAPTCHA panel and wave invitations |
-| `[p]honeypot channels captcha-log [channel/clear]` | Private CAPTCHA audit destination |
-| `[p]honeypot channels bait-role [channel/clear]` | Bait-role notifications |
-| `[p]honeypot channels gif-debug [channel/clear]` | GIF diagnostics |
+| `[p]honeypot channels review [channel\|clear]` | Review destination |
+| `[p]honeypot channels daily-stats [channel\|clear]` | Public daily summaries |
+| `[p]honeypot channels manual-evidence [channel\|clear]` | Private manual evidence |
+| `[p]honeypot channels joinwatch [channel\|clear]` | JoinWatch alerts |
+| `[p]honeypot channels captcha [channel\|clear]` | CAPTCHA panel and wave invitations |
+| `[p]honeypot channels captcha-log [channel\|clear]` | Private CAPTCHA audit destination |
+| `[p]honeypot channels bait-role [channel\|clear]` | Bait-role notifications |
+| `[p]honeypot channels gif-debug [channel\|clear]` | GIF diagnostics |
 | `[p]honeypot channels honeypot create` | Create a trap channel |
 | `[p]honeypot channels honeypot add <channel>` | Add a trap channel |
 | `[p]honeypot channels honeypot remove <channel>` | Remove a trap channel |
@@ -104,8 +104,8 @@ Groups: `[p]honeypot imagescan`, `[p]honeypot imagescan detector`
 | `[p]honeypot imagescan dropfile <identifier>` | Remove its file, keep matching hashes |
 | `[p]honeypot imagescan rebuild` | Rebuild detector thresholds |
 | `[p]honeypot imagescan status` | Show samples, settings, and timing |
-| `[p]honeypot imagescan detector toggle [true/false]` | Enable image enforcement |
-| `[p]honeypot imagescan detector action [none/review/kick/ban]` | Match action: none, review, kick, ban |
+| `[p]honeypot imagescan detector toggle [true\|false]` | Enable image enforcement |
+| `[p]honeypot imagescan detector action [none\|review\|kick\|ban]` | Match action: none, review, kick, ban |
 | `[p]honeypot imagescan detector threshold [threshold]` | Maximum hash difference, 0–100 |
 
 ### Review and manual punishment
@@ -114,12 +114,12 @@ Groups: `[p]honeypot review`, `[p]honeypot evidence`, `[p]honeypot punishment`, 
 
 | Command | What it does |
 |---|---|
-| `[p]honeypot review toggle [true/false]` | Route detections to review |
-| `[p]honeypot review channel [channel/clear]` | Review destination |
-| `[p]honeypot review kick_fail_warn [false/true/manual]` | Missing kick-target warning: false, true, manual |
-| `[p]honeypot punishment mute_role [role/clear]` | Temporary review containment role |
+| `[p]honeypot review toggle [true\|false]` | Route detections to review |
+| `[p]honeypot review channel [channel\|clear]` | Review destination |
+| `[p]honeypot review kick_fail_warn [false\|true\|manual]` | Missing kick-target warning: false, true, manual |
+| `[p]honeypot punishment mute_role [role\|clear]` | Temporary review containment role |
 | `[p]honeypot evidence status` | Show manual evidence settings |
-| `[p]honeypot evidence channel [channel/clear]` | Private evidence destination |
+| `[p]honeypot evidence channel [channel\|clear]` | Private evidence destination |
 | `[p]honeypot punishment role-nt add <role> <channel> [channels...]` | Assign source channels to a Role n't |
 | `[p]honeypot punishment role-nt remove-channel <role> <channel> [channels...]` | Remove source channels from a Role n't |
 | `[p]honeypot punishment role-nt notification <role> [channel]` | Show or set its notification destination |
@@ -137,30 +137,30 @@ Groups: `[p]honeypot joinwatch`, `[p]honeypot joinwatch alert`, `[p]honeypot joi
 
 | Command | What it does |
 |---|---|
-| `[p]honeypot joinwatch toggle [true/false]` | Monitor young accounts joining |
-| `[p]honeypot joinwatch alert toggle [true/false]` | Enable alerts independently of role assignment |
-| `[p]honeypot joinwatch channel [channel/clear]` | Alert destination |
+| `[p]honeypot joinwatch toggle [true\|false]` | Monitor young accounts joining |
+| `[p]honeypot joinwatch alert toggle [true\|false]` | Enable alerts independently of role assignment |
+| `[p]honeypot joinwatch channel [channel\|clear]` | Alert destination |
 | `[p]honeypot joinwatch max_age [hours]` | Account-age limit, 1–1000000 hours |
-| `[p]honeypot joinwatch autorole toggle [true/false]` | Enable temporary role assignment |
-| `[p]honeypot joinwatch autorole role [role/clear]` | Temporary role |
+| `[p]honeypot joinwatch autorole toggle [true\|false]` | Enable temporary role assignment |
+| `[p]honeypot joinwatch autorole role [role\|clear]` | Temporary role |
 | `[p]honeypot joinwatch autorole timer [minutes]` | Time until escalation, 1–10080 minutes |
-| `[p]honeypot joinwatch autorole action [none/kick/ban]` | Timer action: none, kick, ban |
+| `[p]honeypot joinwatch autorole action [none\|kick\|ban]` | Timer action: none, kick, ban |
 | `[p]honeypot joinwatch bantimers` | Privately list timers and untimed role holders |
-| `[p]honeypot joinwatch captcha <true/false>` | Enable or disable CAPTCHA admission for new age-based entries, preserving existing auto-role protection |
-| `[p]honeypot joinwatch groups toggle <true/false>` | Enable or disable group detection for future joins |
+| `[p]honeypot joinwatch captcha <true\|false>` | Enable or disable CAPTCHA admission for new age-based entries, preserving existing auto-role protection |
+| `[p]honeypot joinwatch groups toggle <true\|false>` | Enable or disable group detection for future joins |
 | `[p]honeypot joinwatch groups criteria <minimum_accounts> <join_window_minutes> <creation_distance_hours>` | Preview the current-member impact and confirm future-join criteria |
 | `[p]honeypot joinwatch history rebuild` | Backfill missing JoinWatch observations from current non-bot members. Preserves existing history and skips missing dates. A rejoin supplies the current membership date. Members who already left cannot be recovered this way. Run a fresh wave preview afterwards |
 | `[p]honeypot joinwatch history import` | Import one attached normalized first-join history JSON without role changes |
 | `[p]honeypot joinwatch raidthreshold [accounts]` | Show or set the number of matching accounts needed to start a raid (default 5) |
-| `[p]honeypot joinwatch raid [true/false]` | Show raid status, arm automatic verification, or stop new enrollments |
+| `[p]honeypot joinwatch raid [true\|false]` | Show raid status, arm automatic verification, or stop new enrollments |
 | `[p]honeypot joinwatch wave <minimum_accounts> <join_window_minutes> <creation_distance_hours>` | Preview a saved historical wave and explicitly confirm its execution |
-| `[p]honeypot joinwatch autorole randomize toggle [true/false]` | Delay role assignment |
+| `[p]honeypot joinwatch autorole randomize toggle [true\|false]` | Delay role assignment |
 | `[p]honeypot joinwatch autorole randomize min_time [minutes]` | Minimum delay, 1–10080 minutes |
 | `[p]honeypot joinwatch autorole randomize max_time [minutes]` | Maximum delay, 1–10080 minutes |
-| `[p]honeypot bait_role toggle [true/false]` | Enable the bait-role trap |
-| `[p]honeypot bait_role role [role/clear]` | Bait role |
-| `[p]honeypot bait_role action [kick/ban]` | Trap action: kick, ban |
-| `[p]honeypot bait_role channel [channel/clear]` | Notification destination |
+| `[p]honeypot bait_role toggle [true\|false]` | Enable the bait-role trap |
+| `[p]honeypot bait_role role [role\|clear]` | Bait role |
+| `[p]honeypot bait_role action [kick\|ban]` | Trap action: kick, ban |
+| `[p]honeypot bait_role channel [channel\|clear]` | Notification destination |
 
 JoinWatch measures account age, not time on the server. Its deadline is set when the account is enrolled, before any delayed role assignment. Removing the role clears the timer. Changing the duration recalculates active deadlines and can trigger overdue punishments. `bantimers` shows manually assigned roles without creating timers, using the local member cache and warning when it is incomplete.
 
@@ -182,8 +182,8 @@ Group: `[p]honeypot captcha`. Its bare invocation shows command syntax and, in a
 
 | Command | What it does |
 |---|---|
-| `[p]honeypot captcha channel [channel/clear]` | Set the ordinary text channel for Verify and wave invitations |
-| `[p]honeypot captcha logchannel [channel/clear]` | Set a private moderator audit destination |
+| `[p]honeypot captcha channel [channel\|clear]` | Set the ordinary text channel for Verify and wave invitations |
+| `[p]honeypot captcha logchannel [channel\|clear]` | Set a private moderator audit destination |
 | `[p]honeypot captcha panel` | Explicitly publish or refresh one persistent Verify panel |
 | `[p]captcha <user ID or mention> [more users...]` | Require verification for one or more current members from any server channel where the moderator has Manage Messages. The bot pings each newly enrolled member in the CAPTCHA channel and deletes that invitation after 25 seconds. The configured JoinWatch timer sets the verification deadline. Passing lifts the restriction from this check. Expiry triggers a ban even if the automatic JoinWatch action is kick or none. Existing checks and verified members are skipped. The target must be able to access the verification channel |
 | `[p]honeypot captcha test <member>` | Test the full restriction flow for a regular account, or offer CAPTCHA-only practice to a protected member |
@@ -226,8 +226,8 @@ Groups: `[p]honeypot gifdetector`, `[p]honeypot gifdetector channel`, `[p]honeyp
 
 | Command | What it does |
 |---|---|
-| `[p]honeypot gifdetector toggle <true/false>` | Enable GIF interception |
-| `[p]honeypot gifdetector animation <true/false>` | Enable the ICBM animation |
+| `[p]honeypot gifdetector toggle <true\|false>` | Enable GIF interception |
+| `[p]honeypot gifdetector animation <true\|false>` | Enable the ICBM animation |
 | `[p]honeypot gifdetector retention [seconds]` | GIF visibility, 0–60 seconds. Default: 5 |
 | `[p]honeypot gifdetector threshold [count]` | GIFs before a mute, 2–20. Default: 3 |
 | `[p]honeypot gifdetector window [seconds]` | Burst window, 5–3600 seconds. Default: 60 |
@@ -235,8 +235,8 @@ Groups: `[p]honeypot gifdetector`, `[p]honeypot gifdetector channel`, `[p]honeyp
 | `[p]honeypot gifdetector channel add [channel]` | Monitor a channel, defaulting to the current channel |
 | `[p]honeypot gifdetector channel remove [channel]` | Stop monitoring a channel, defaulting to the current channel |
 | `[p]honeypot gifdetector channel list` | List monitored channels |
-| `[p]honeypot gifdetector debug toggle <true/false>` | Enable one diagnostic record per completed interception |
-| `[p]honeypot gifdetector debug channel [channel/clear]` | Diagnostic destination |
+| `[p]honeypot gifdetector debug toggle <true\|false>` | Enable one diagnostic record per completed interception |
+| `[p]honeypot gifdetector debug channel [channel\|clear]` | Diagnostic destination |
 | `[p]honeypot gifdetector message [text]` | Show or set the static warning |
 | `[p]honeypot gifdetector message set <text>` | Explicit warning setter, hidden from normal help |
 | `[p]honeypot gifdetector message reset` | Restore `No gifs!` |
@@ -253,7 +253,7 @@ Groups: `[p]honeypot stats`, `[p]honeypot config`
 |---|---|
 | `[p]honeypot stats show` | Show aggregate server statistics |
 | `[p]honeypot stats preview` | Preview this server's current UTC-day statistics in the invocation channel, including zero fields, without changing counters or publication state |
-| `[p]honeypot stats channel [channel/clear]` | Daily summary destination |
+| `[p]honeypot stats channel [channel\|clear]` | Daily summary destination |
 | `[p]honeypot modstats` | Moderator counters and current workload |
 | `[p]honeypot doctor` | Privately check configuration, permissions, and runtime health |
 | `[p]honeypot config all` | Compact configuration summary |
@@ -280,7 +280,7 @@ Groups: `[p]honeypot research`, `[p]honeypot debug`, `[p]honeypot debug imagesca
 
 | Command | What it does |
 |---|---|
-| `[p]honeypot research dump <channel_id> [channel_ids...] [--limit N] [--after DATE/ID] [--before DATE/ID] [--order newest/oldest] [--author ID] [--has attachments/images/videos/embeds/links] [--attachments]` | Export selected history from text channels or individual forum posts by ID |
+| `[p]honeypot research dump <channel_id> [channel_ids...] [--limit N] [--after DATE\|ID] [--before DATE\|ID] [--order newest\|oldest] [--author ID] [--has attachments\|images\|videos\|embeds\|links] [--attachments]` | Export selected history from text channels or individual forum posts by ID |
 | `[p]honeypot research cancel` | Stop this server's dump and clean temporary files |
 | `[p]honeypot debug imagescan dump` | Export image-review events, sample files, and dates |
 | `[p]honeypot debug imagescan importtpzip` | Import TP images from ZIPs attached to the command |

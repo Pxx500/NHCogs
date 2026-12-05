@@ -822,7 +822,7 @@ class Honeypot(commands.Cog):
     ) -> str | None:
         me = guild.me
         if me is None:
-            return _("I couldn't find my server member")
+            return _("I couldn't check my permissions in this channel")
         perms = channel.permissions_for(me)
         if not perms.view_channel:
             return _("I need `View Channel` in {channel}").format(channel=channel.mention)
@@ -1735,7 +1735,7 @@ class Honeypot(commands.Cog):
             if not await self._research_dump_update_status(ctx, message, progress, started):
                 return
 
-    @research.command(name="dump", usage="<channel_id> [channel_ids...] [--limit N] [--after DATE/ID] [--before DATE/ID] [--order newest/oldest] [--author ID] [--has attachments/images/videos/embeds/links] [--attachments]", ignore_extra=False)
+    @research.command(name="dump", usage="<channel_id> [channel_ids...] [--limit N] [--after DATE|ID] [--before DATE|ID] [--order newest|oldest] [--author ID] [--has attachments|images|videos|embeds|links] [--attachments]", ignore_extra=False)
     async def research_dump(
         self,
         ctx: commands.Context,
@@ -2621,7 +2621,7 @@ class Honeypot(commands.Cog):
         """Enable new age-case CAPTCHA admission without disabling auto-role protection"""
         return await joinwatch_commands.captcha_toggle(self, ctx, value)
 
-    @joinwatch.command(name="raid", usage="[true/false]")
+    @joinwatch.command(name="raid", usage="[true|false]")
     async def joinwatch_raid(self, ctx: commands.Context, enabled: bool | None = None) -> None:
         """Show, arm or disarm automatic raid verification"""
         await joinwatch_commands.raid(self, ctx, enabled)

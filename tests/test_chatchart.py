@@ -275,7 +275,7 @@ class ChatChartCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await child.can_run(allowed))
         self.assertEqual(
             command.attrs["usage"],
-            "<days> [amount] | <channel_or_thread> <days> [amount]",
+            "[channel_or_thread] <days> [amount]",
         )
 
     async def test_bare_chatchart_shows_its_runtime_help(self):
