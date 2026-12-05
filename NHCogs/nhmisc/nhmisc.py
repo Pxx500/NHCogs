@@ -6732,19 +6732,18 @@ class NHMisc(commands.Cog):
 
     @commands.command(
         name="emojichart",
-        usage="[channel_or_thread] [period] [amount] [mode]",
+        usage="[channel_or_thread] [all|days] [amount] [messages|reactions|all]",
     )
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
     async def nhmisc_emojichart(self, ctx: commands.Context, *, arguments: str = "") -> None:
         """Chart emoji usage for the server or a selected channel or thread
 
-        Period: summary (all time, the default) or 1-30 days.
-        Amount: 1-20 emoji, default 10. Use summary before an all-time limit.
-        Mode: all (default), messages, or reactions.
+        Period: all for the full history (default), or 1-30 days. The keyword `summary` also selects the full history.
+        Amount: number of emoji to show, from 1 to 20 (default 10).
+        Mode: messages for emoji used in messages, reactions for emoji used as reactions, or all for both (default).
 
-        For example, `7 reactions` shows server reactions over the last 7 days.
-        Select a channel on its own for its all-time summary.
+        For example, `all 5 reactions` shows the five most-used reactions since tracking began.
         """
         tokens = arguments.split()
         if not tokens:
@@ -6761,13 +6760,13 @@ class NHMisc(commands.Cog):
         mode = "all"
         if tokens and tokens[-1].lower() in {"all", "messages", "reactions"}:
             mode = tokens.pop().lower()
-        period = tokens.pop(0).lower() if tokens else "summary"
-        if period == "summary":
+        period = tokens.pop(0).lower() if tokens else "all"
+        if period in {"all", "summary"}:
             days = None
         elif period.isdecimal() and 1 <= int(period) <= 30:
             days = int(period)
         else:
-            raise commands.UserFeedbackCheckFailure("Use summary or a day count from 1 through 30")
+            raise commands.UserFeedbackCheckFailure("Use all for the full history or a day count from 1 through 30")
         amount = DEFAULT_CHATCHART_USER_COUNT
         if tokens:
             amount_text = tokens.pop(0)
