@@ -214,7 +214,8 @@ class JoinwatchHistoryTests(unittest.IsolatedAsyncioTestCase):
             store = _history_store(directory)
             guild = SimpleNamespace(id=123)
             channel = SimpleNamespace(send=AsyncMock())
-            cog = SimpleNamespace(config=SimpleNamespace(guild=lambda _: cfg), _case_store=store,
+            bot = SimpleNamespace(get_guild=lambda _: guild, cog_disabled_in_guild=AsyncMock(return_value=False))
+            cog = SimpleNamespace(config=SimpleNamespace(guild=lambda _: cfg), _case_store=store, bot=bot,
                                   _get_text_channel_or_thread=lambda _, cid: channel if cid == 55 else None,
                                   _channel_is_private=lambda *_: True)
             owner = groups.JoinwatchGroups(cog)
@@ -233,10 +234,10 @@ class JoinwatchHistoryTests(unittest.IsolatedAsyncioTestCase):
             channel.send.assert_not_awaited()
             await owner.prune(guild, now=now + timedelta(minutes=7))
             await join(base + 4, 8)
+            await owner.publish_raid_notices()
             self.assertEqual(set(store.raid_queue(guild.id)), {base - 40 * day, *range(base, base + 5)})
             self.assertEqual(store.raid_until(guild.id), int(now.timestamp()) + 23 * 60)
             channel.send.assert_awaited_once()
-            self.assertEqual(channel.send.await_args.args[0], "JoinWatch raid detected")
             owner = groups.JoinwatchGroups(cog)
             other = base - 9 * day
             await join(other, 16)
@@ -247,15 +248,15 @@ class JoinwatchHistoryTests(unittest.IsolatedAsyncioTestCase):
             await join(base - 20 * day, 32)
             self.assertEqual(store.raid_until(guild.id), int(now.timestamp()) + 33 * 60)
             self.assertEqual(await join(base - 21 * day, 33), ((), False))
-            original_deadline = int(now.timestamp()) + 23 * 60
             current_deadline = int(now.timestamp()) + 33 * 60
-            self.assertEqual(store.expired_raids(original_deadline), set())
-            await owner.end_expired_raid(guild, original_deadline)
+            self.assertEqual(store.expired_raids(int(now.timestamp()) + 23 * 60), set())
+            await owner.end_expired_raid(guild, int(now.timestamp()) + 23 * 60)
             channel.send.assert_awaited_once()
             self.assertEqual(store.expired_raids(current_deadline), {guild.id})
             await owner.end_expired_raid(guild, current_deadline)
             await owner.end_expired_raid(guild, current_deadline)
             await owner.set_raid(guild, False)
+            await owner.publish_raid_notices()
             self.assertEqual([call.args[0] for call in channel.send.await_args_list],
                              ["JoinWatch raid detected", "JoinWatch raid ended"])
             self.assertEqual(store.raid_queue(guild.id), ())
@@ -268,7 +269,8 @@ class JoinwatchHistoryTests(unittest.IsolatedAsyncioTestCase):
             guild = SimpleNamespace(id=123)
             channel = SimpleNamespace(send=AsyncMock())
             cfg = SimpleNamespace(captcha_log_channel=_Value(55))
-            cog = SimpleNamespace(config=SimpleNamespace(guild=lambda _: cfg), _case_store=store,
+            bot = SimpleNamespace(get_guild=lambda _: guild, cog_disabled_in_guild=AsyncMock(return_value=False))
+            cog = SimpleNamespace(bot=bot, config=SimpleNamespace(guild=lambda _: cfg), _case_store=store,
                                   _get_text_channel_or_thread=lambda *_: channel, _channel_is_private=lambda *_: True)
             owner = groups.JoinwatchGroups(cog)
             await owner.set_raid(guild, True)
@@ -276,8 +278,17 @@ class JoinwatchHistoryTests(unittest.IsolatedAsyncioTestCase):
                                     extend_until=1900, group_matches=())
             await owner.set_raid(guild, False)
             await owner.set_raid(guild, False)
-            channel.send.assert_awaited_once()
-            self.assertEqual(channel.send.await_args.args, ("JoinWatch raid ended",))
+            channel.send.assert_not_awaited()
+            channel.send.side_effect = OSError("delivery interrupted")
+            with self.assertLogs(groups.__name__, level="ERROR"):
+                await owner.publish_raid_notices()
+            channel.send.side_effect = None
+            cog._case_store = _history_store(directory)
+            await groups.JoinwatchGroups(cog).publish_raid_notices()
+            await owner.publish_raid_notices()
+            self.assertEqual([call.args[0] for call in channel.send.await_args_list],
+                             ["JoinWatch raid detected", "JoinWatch raid detected", "JoinWatch raid ended"])
+            self.assertEqual(cog._case_store.pending_raid_notices(), ())
 
     async def test_observed_joins_survive_owner_restart_and_rejoin_never_inflates_cohort(self):
         with TemporaryDirectory() as directory:

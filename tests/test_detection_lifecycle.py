@@ -46,6 +46,7 @@ class DetectionPipelineLifecycleTests(unittest.IsolatedAsyncioTestCase):
                     joinwatch_auto_role_loop=Loop(running=False),
                     joinwatch_wave_loop=Loop(),
                     joinwatch_raid_loop=Loop(),
+                    joinwatch_raid_notice_loop=Loop(),
                     purge_cache_cleanup_loop=Loop(),
                     detection_case_loop=Loop(),
                     detection_reconciliation_loop=Loop(),
@@ -331,7 +332,7 @@ class DetectionPipelineLifecycleTests(unittest.IsolatedAsyncioTestCase):
                         return GuildConfig()
 
                 class Store:
-                    def initialize(self):
+                    def initialize(self, *, startup=False):
                         return None
 
                     def reconcile_moderator_actions(self, now):
@@ -386,7 +387,7 @@ class DetectionPipelineLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 event_loop_thread_id = get_ident()
 
                 class Store:
-                    def initialize(self):
+                    def initialize(self, *, startup=False):
                         initialize_observations.append(
                             (get_ident(), cog._detection_case_files_path.is_dir())
                         )
@@ -562,7 +563,7 @@ class DetectionPipelineLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 restore_failed = Event()
 
                 class Store:
-                    def initialize(self):
+                    def initialize(self, *, startup=False):
                         return None
 
                     def reconcile_moderator_actions(self, now):

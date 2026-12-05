@@ -1018,7 +1018,7 @@ class Honeypot(commands.Cog):
             open_case_store = getattr(self._case_store, "open", None)
             if callable(open_case_store):
                 open_case_store()
-            await asyncio.to_thread(self._case_store.initialize)
+            await asyncio.to_thread(self._case_store.initialize, startup=True)
             await self._prune_unknown_guild_config()
         except BaseException:
             try:
@@ -1034,6 +1034,7 @@ class Honeypot(commands.Cog):
         self.joinwatch_auto_role_loop.start()
         self.joinwatch_wave_loop.start()
         self.joinwatch_raid_loop.start()
+        self.joinwatch_raid_notice_loop.start()
         self.purge_cache_cleanup_loop.start()
         self.detection_case_loop.start()
         self.detection_reconciliation_loop.start()
@@ -1057,6 +1058,7 @@ class Honeypot(commands.Cog):
             (self.joinwatch_auto_role_loop, "joinwatch auto role loop"),
             (self.joinwatch_wave_loop, "joinwatch wave loop"),
             (self.joinwatch_raid_loop, "joinwatch raid loop"),
+            (self.joinwatch_raid_notice_loop, "joinwatch raid notice loop"),
             (self.purge_cache_cleanup_loop, "purge cache cleanup loop"),
             (self.detection_case_loop, "detection case loop"),
             (self.detection_reconciliation_loop, "detection reconciliation loop"),
@@ -1148,6 +1150,7 @@ class Honeypot(commands.Cog):
             self.joinwatch_auto_role_loop,
             self.joinwatch_wave_loop,
             self.joinwatch_raid_loop,
+            self.joinwatch_raid_notice_loop,
             self.purge_cache_cleanup_loop,
             self.detection_case_loop,
             self.detection_reconciliation_loop,
@@ -1597,6 +1600,17 @@ class Honeypot(commands.Cog):
             for record in await self._joinwatch_waves.restore(guild):
                 if record.get("message_id"):
                     self.bot.add_view(joinwatch_commands.WaveControlView(self, record), message_id=record["message_id"])
+
+    @tasks.loop(seconds=15)
+    async def joinwatch_raid_notice_loop(self) -> None:
+        try:
+            await self._joinwatch_groups.publish_raid_notices()
+        except Exception:
+            log.exception("Could not read queued JoinWatch raid notices")
+
+    @joinwatch_raid_notice_loop.before_loop
+    async def before_joinwatch_raid_notice_loop(self) -> None:
+        await self.bot.wait_until_red_ready()
 
     @tasks.loop(seconds=5)
     async def joinwatch_raid_loop(self) -> None:
