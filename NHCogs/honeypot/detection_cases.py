@@ -1117,6 +1117,12 @@ class DetectionCaseStore:
                  migrate_schema_7, migrate_schema_8, migrate_schema_9, _create_raid_tables),
                 label="detection case storage",
             )
+        # Announce live expirations only after clearing deadlines that passed before startup
+        with self._transaction() as connection:
+            connection.execute(
+                "UPDATE joinwatch_raids SET active_until=0 WHERE active_until BETWEEN 1 AND ?",
+                (int(datetime.now(timezone.utc).timestamp()),),
+            )
 
     def save_verification_history(self, incident: Mapping, events: Iterable[Mapping]) -> None:
         """Atomically retain an incident projection and idempotent factual events."""

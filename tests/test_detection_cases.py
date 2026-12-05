@@ -62,6 +62,24 @@ class DetectionCaseStoreTests(unittest.TestCase):
         self.store = DetectionCaseStore(self.database_path)
         self.store.initialize()
 
+    def test_startup_settles_only_raid_windows_that_expired_offline(self):
+        now = datetime.now(timezone.utc)
+        stamp = int(now.timestamp())
+        for guild, deadline in ((1, stamp - 60), (2, stamp + 900)):
+            self.store.set_raid(guild, True, now)
+            self.store.observe_raid_join(guild, 42, observed=stamp - 100, earliest=0,
+                                         backfill_from=0, extend_until=deadline, group_matches=())
+        self.store.set_raid(3, True, now)
+        restarted = DetectionCaseStore(self.database_path)
+        restarted.initialize()
+        self.assertEqual(restarted.expired_raids(stamp), set())
+        self.assertEqual(restarted.raid_until(1), 0)
+        self.assertEqual(restarted.raid_queue(1), (42,))
+        self.assertEqual(restarted.raid_until(2), stamp + 900)
+        self.assertTrue(restarted.end_expired_raid(2, stamp + 900))
+        self.assertEqual(restarted.raid_until(3), 0)
+        self.assertIsNone(restarted.raid_until(4))
+
     def test_active_case_keeps_first_available_context_with_actual_capture_time(self):
         created_at = datetime(2026, 10, 4, 12, tzinfo=timezone.utc)
         captured_at = created_at + timedelta(hours=1)
