@@ -147,7 +147,7 @@ class EmojiTrackingTests(unittest.IsolatedAsyncioTestCase):
                 session_factory.return_value.__aenter__.return_value = session
                 session.get.return_value.__aenter__.return_value.status = 404
                 ctx.command = nhmisc.NHMisc.nhmisc_emojichart
-                self.assertEqual(ctx.command.attrs["usage"], "[channel_or_thread] [all|days] [amount] [messages|reactions|all]")
+                self.assertEqual(ctx.command.attrs["usage"], "[channel_or_thread] <all|days> [amount] [messages|reactions|all]")
                 await ctx.command.callback(cog, ctx)
                 ctx.send_help.assert_awaited_once_with(ctx.command)
                 self.assertFalse(ctx.sent)
@@ -168,6 +168,7 @@ class EmojiTrackingTests(unittest.IsolatedAsyncioTestCase):
                     cog, ctx, arguments="<#100> 30 10 reactions")
                 self.assertEqual(ctx.sent[0]["content"], "No emoji usage recorded in #general for this period")
                 for arguments, title, mode in (
+                    ("all", "Server emoji usage - All time", "all"),
                     ("reactions", "Server emoji usage - All time", "reactions"),
                     ("<#100> reactions", "#general emoji usage - All time", "reactions"),
                     ("all 5 reactions", "Server emoji usage - All time", "reactions"),
