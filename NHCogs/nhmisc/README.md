@@ -601,8 +601,7 @@ shown as separate locations. The output includes total messages, active days, lo
 used, top locations in the range, and the dominant location for each retained day.
 
 ```ini
-[p]chatchart <days> [amount]
-[p]chatchart <channel_or_thread> <days> [amount]
+[p]chatchart [channel_or_thread] <days> [amount]
 ```
 
 Running `[p]chatchart` without arguments shows the command help and both accepted
@@ -627,8 +626,7 @@ The result count must be between 1 and 20.
 ### Emoji Chart
 
 ```ini
-[p]emojichart [channel_or_thread] <summary|days> [amount] [all|messages|reactions]
-[p]emojichart <channel_or_thread>
+[p]emojichart [channel_or_thread] [period] [amount] [mode]
 ```
 
 Charts custom emoji belonging to this server. Unicode emoji, emoji from other servers,
@@ -640,12 +638,13 @@ The command requires Manage Messages. With no arguments, it shows command help.
 `[p]emojichart summary` shows the server-wide top 10 emoji ranked by message uses
 plus reaction balance. A channel or thread on its own shows its summary. `summary` covers
 all observations since tracking began. A numeric range accepts only 1 through 30 and
-includes today and the preceding UTC days. `amount` accepts 1 through 20.
+includes today and the preceding UTC days. The first number is the period in days. To set an all-time limit, use `summary` before the amount (1-20). Mode accepts `all` (default), `messages`, or `reactions` and can be used on its own.
 
 ```ini
 [p]emojichart summary
 [p]emojichart 7 10
 [p]emojichart 30 20 reactions
+[p]emojichart #general reactions
 [p]emojichart #general summary 10 messages
 [p]emojichart #thread 7 10 all
 ```

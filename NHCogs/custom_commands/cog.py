@@ -630,7 +630,7 @@ class CustomCommands(commands.Cog):
 
     @commands.command(
         name="comchart",
-        usage="<days> | <channel_or_thread> <days> | server <days>",
+        usage="[channel_or_thread|server] <days>",
     )
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)

@@ -6732,14 +6732,20 @@ class NHMisc(commands.Cog):
 
     @commands.command(
         name="emojichart",
-        usage=(
-            "[channel_or_thread] <summary|days> [amount] [all|messages|reactions] | <channel_or_thread>"
-        ),
+        usage="[channel_or_thread] [period] [amount] [mode]",
     )
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
     async def nhmisc_emojichart(self, ctx: commands.Context, *, arguments: str = "") -> None:
-        """Chart server emoji usage since tracking began or over the last 1-30 days"""
+        """Chart emoji usage for the server or a selected channel or thread
+
+        Period: summary (all time, the default) or 1-30 days.
+        Amount: 1-20 emoji, default 10. Use summary before an all-time limit.
+        Mode: all (default), messages, or reactions.
+
+        For example, `7 reactions` shows server reactions over the last 7 days.
+        Select a channel on its own for its all-time summary.
+        """
         tokens = arguments.split()
         if not tokens:
             await ctx.send_help(ctx.command)
@@ -6752,23 +6758,24 @@ class NHMisc(commands.Cog):
             target = self._resolve_text_channel_or_thread(ctx.guild, tokens.pop(0))
             if not target.permissions_for(ctx.author).view_channel:
                 raise commands.UserFeedbackCheckFailure("You cannot view that channel or thread")
+        mode = "all"
+        if tokens and tokens[-1].lower() in {"all", "messages", "reactions"}:
+            mode = tokens.pop().lower()
         period = tokens.pop(0).lower() if tokens else "summary"
         if period == "summary":
             days = None
-        elif period.isdigit() and 1 <= int(period) <= 30:
+        elif period.isdecimal() and 1 <= int(period) <= 30:
             days = int(period)
         else:
             raise commands.UserFeedbackCheckFailure("Use summary or a day count from 1 through 30")
-        amount_text = (
-            tokens.pop(0) if tokens and tokens[0].isdigit()
-            else str(DEFAULT_CHATCHART_USER_COUNT)
-        )
-        if not amount_text.isdigit() or not 1 <= int(amount_text) <= MAX_CHATCHART_USER_COUNT:
-            raise commands.UserFeedbackCheckFailure("Amount must be between 1 and 20")
-        amount = int(amount_text)
-        mode = tokens.pop(0).lower() if tokens else "all"
-        if mode not in {"all", "messages", "reactions"} or tokens:
-            raise commands.UserFeedbackCheckFailure("Use all, messages, or reactions after amount")
+        amount = DEFAULT_CHATCHART_USER_COUNT
+        if tokens:
+            amount_text = tokens.pop(0)
+            if not amount_text.isdecimal() or not 1 <= int(amount_text) <= MAX_CHATCHART_USER_COUNT:
+                raise commands.UserFeedbackCheckFailure("Use an amount from 1 through 20 or a mode: all, messages, reactions")
+            amount = int(amount_text)
+        if tokens:
+            raise commands.UserFeedbackCheckFailure("Use all, messages, or reactions as the final argument")
         self._require_emoji_intents(mode)
         await self._close_stale_activity_days_for_guild(ctx.guild, send_reports=True)
         counts = await self._activity_store.get_emoji_counts(
@@ -6857,7 +6864,7 @@ class NHMisc(commands.Cog):
 
     @commands.command(
         name="chatchart",
-        usage="<days> [amount] | <channel_or_thread> <days> [amount]",
+        usage="[channel_or_thread] <days> [amount]",
     )
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
