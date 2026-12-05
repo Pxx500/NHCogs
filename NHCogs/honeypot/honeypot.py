@@ -822,7 +822,7 @@ class Honeypot(commands.Cog):
     ) -> str | None:
         me = guild.me
         if me is None:
-            return _("I couldn't find my server member")
+            return _("I couldn't check my permissions in this channel")
         perms = channel.permissions_for(me)
         if not perms.view_channel:
             return _("I need `View Channel` in {channel}").format(channel=channel.mention)

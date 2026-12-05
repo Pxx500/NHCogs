@@ -469,7 +469,7 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
             "Achievement initialization is required\n\n"
             "The achievement database has not been initialized from the current "
             "Discord roles.\n"
-            "Run `!rolesync discord`",
+            "Run `[p]rolesync discord`",
             ping=False,
         )
 
@@ -837,7 +837,7 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
 
         with self.assertRaisesRegex(
             nhmisc.commands.UserFeedbackCheckFailure,
-            r"0/1 members \(chunked: yes\).*run `!rolesync` first",
+            r"0/1 members \(chunked: yes\).*run `\[p\]rolesync` first",
         ):
             await nhmisc.NHMisc.achievement_missingproofs(cog, ctx)
 
@@ -910,7 +910,7 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
 
         with self.assertRaisesRegex(
             nhmisc.commands.UserFeedbackCheckFailure,
-            "Run `!rolesync discord` first",
+            r"Run `\[p\]rolesync discord` first",
         ):
             await nhmisc.NHMisc.achievement_missingproofs(cog, ctx)
 

@@ -314,6 +314,8 @@ def ping_profile_pages(*, enabled: bool, users: Sequence[str]) -> tuple[str, ...
         "\n".join(users) if users else NO_USERS_FOUND,
         limit=DISCORD_MESSAGE_LIMIT - len(heading) - page_counter_space,
     )
+    if len(chunks) == 1:
+        return (f"{heading}\n{chunks[0].rstrip()}",)
     return tuple(
         f"{heading}\n{chunk.rstrip()}\nPage {index} of {len(chunks)}"
         for index, chunk in enumerate(chunks, start=1)

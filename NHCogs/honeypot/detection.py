@@ -282,7 +282,7 @@ def _ban_delete_message_seconds() -> int:
 def _missing_action_permission(cog, guild: discord.Guild, action: str) -> str | None:
     me = guild.me
     if me is None:
-        return _("**Failed:** I couldn't find my server member")
+        return _("**Failed:** I couldn't check my permissions in this server")
     permissions = me.guild_permissions
     if action == "kick" and not permissions.kick_members:
         return _("**Failed:** I do not have the `Kick Members` permission")
@@ -294,7 +294,7 @@ def _missing_action_permission(cog, guild: discord.Guild, action: str) -> str | 
 def _missing_role_assignment_permission(cog, guild: discord.Guild, role: discord.Role) -> str | None:
     me = guild.me
     if me is None:
-        return _("I couldn't find my server member")
+        return _("I couldn't check my permissions in this server")
     if not me.guild_permissions.manage_roles:
         return _("I need `Manage Roles` permission to apply the joinwatch auto-role")
     if me.top_role <= role:
@@ -1892,7 +1892,7 @@ async def automated_kick_fail_warn(cog, ctx: commands.Context, value: bool = Non
 async def create(cog, ctx: commands.Context) -> None:
     me = ctx.guild.me
     if me is None:
-        raise commands.UserFeedbackCheckFailure(_("I couldn't find my server member"))
+        raise commands.UserFeedbackCheckFailure(_("I couldn't set up my access to the honeypot channel"))
     honeypot_channel = await ctx.guild.create_text_channel(
         name="honeypot",
         position=0,

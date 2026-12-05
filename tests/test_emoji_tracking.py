@@ -165,7 +165,7 @@ class EmojiTrackingTests(unittest.IsolatedAsyncioTestCase):
                 ctx.sent.clear()
                 await nhmisc.NHMisc.nhmisc_emojichart.callback(
                     cog, ctx, arguments="<#100> 30 10 reactions")
-                self.assertEqual(ctx.sent[0]["content"], "No recorded server emoji usage for this selection")
+                self.assertEqual(ctx.sent[0]["content"], "No emoji usage recorded in #general for this period")
                 for arguments in ("0", "31", "summary 21", "summary 10 invalid"):
                     with self.subTest(arguments=arguments), self.assertRaises(nhmisc.commands.UserFeedbackCheckFailure):
                         await nhmisc.NHMisc.nhmisc_emojichart.callback(cog, ctx, arguments=arguments)

@@ -804,8 +804,8 @@ class RoleAnalyticsCommandTests(unittest.IsolatedAsyncioTestCase):
         await nhmisc.NHMisc.rolesync_discord.callback(cog, ctx)
 
         ctx.send.assert_awaited_once_with(
-            "Role analytics is not ready. Run `!rolesync` first, then run "
-            "`!rolesync discord` again"
+            "Role analytics is not ready. Run `[p]rolesync` first, then run "
+            "`[p]rolesync discord` again"
         )
         cog._achievement_store.bootstrap_guild.assert_not_awaited()
         self.assertNotIn(guild.id, cog._achievement_syncing_guilds)
@@ -1003,7 +1003,7 @@ class RoleAnalyticsCommandTests(unittest.IsolatedAsyncioTestCase):
             cog._support.send_log_message.await_args_list[-1].args,
             (
                 ctx.channel,
-                "Achievement data changed, run `!rolesync discord` again",
+                "Achievement data changed, run `[p]rolesync discord` again",
             ),
         )
         cog._achievement_store.apply_discord_snapshot.assert_not_awaited()
@@ -1262,7 +1262,7 @@ class RoleAnalyticsCommandTests(unittest.IsolatedAsyncioTestCase):
         )
         with self.assertRaisesRegex(
             UserFeedbackCheckFailure,
-            r"status: retrying, error: `member_cache_incomplete`",
+            r"Role data is unavailable\. Run `\[p\]rolesync` and try again",
         ):
             await nhmisc.NHMisc.rolestats.callback(cog, ctx, expression="10")
 

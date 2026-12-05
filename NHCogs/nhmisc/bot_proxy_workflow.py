@@ -837,8 +837,7 @@ class BotProxyWorkflowSession:
                 f"Destination: {destination}\n"
                 f"Identity: {identity}\n"
                 f"Content:\n{content}\n\n"
-                f"Status: {'Ready' if not errors else errors[0]}\n"
-                "Use Help for button instructions"
+                f"Status: {'Ready' if not errors else errors[0]}"
             ),
             color=discord.Color.blue(),
         )

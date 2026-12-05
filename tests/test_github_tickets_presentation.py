@@ -110,6 +110,16 @@ class GitHubTicketsPresentationTests(unittest.TestCase):
             "@Mira\nrendering",
         )
 
+    def test_ping_profiles_show_page_numbers_only_for_multiple_pages(self):
+        presentation = load_presentation_module()
+        for users in ([], ["Alice"]):
+            pages = presentation.ping_profile_pages(enabled=True, users=users)
+            self.assertEqual(len(pages), 1)
+            self.assertNotIn("Page ", pages[0])
+        pages = presentation.ping_profile_pages(enabled=True, users=["Alice" for _ in range(500)])
+        self.assertGreater(len(pages), 1)
+        self.assertTrue(pages[0].endswith(f"Page 1 of {len(pages)}"))
+
     def test_category_page_is_flat_and_only_shows_pagination_when_needed(self):
         presentation = load_presentation_module()
 

@@ -989,7 +989,7 @@ class NHMisc(commands.Cog):
         if members is None or reported_member_count is None:
             detail = member_issue or describe_incomplete_member_cache(guild)
             raise commands.UserFeedbackCheckFailure(
-                f"Discord member cache is incomplete ({detail}), run `!rolesync` first"
+                f"Discord member cache is incomplete ({detail}), run `[p]rolesync` first"
             )
         cached_member_count = len(members)
 
@@ -1008,7 +1008,7 @@ class NHMisc(commands.Cog):
             return None
         if analytics_member_count != len(cached_non_bot_members):
             raise commands.UserFeedbackCheckFailure(
-                "Role analytics member count does not match Discord. Run `!rolesync` first"
+                "Role analytics member count does not match Discord. Run `[p]rolesync` first"
             )
         if await self._achievement_store.is_bootstrapped(guild_id):
             definitions = await self._achievement_store.list_definitions(guild_id)
@@ -1044,7 +1044,7 @@ class NHMisc(commands.Cog):
         )
         if users_by_role != cached_users_by_role:
             raise commands.UserFeedbackCheckFailure(
-                "Role analytics role holders do not match Discord. Run `!rolesync` first"
+                "Role analytics role holders do not match Discord. Run `[p]rolesync` first"
             )
         gate_role_count = len(GATE_TIER_ROLE_IDS)
         return build_discord_role_snapshot(
@@ -1383,7 +1383,7 @@ class NHMisc(commands.Cog):
                         "Achievement initialization is required\n\n"
                         "The achievement database has not been initialized from the "
                         "current Discord roles.\n"
-                        "Run `!rolesync discord`",
+                        "Run `[p]rolesync discord`",
                         ping=False,
                     )
                     continue
@@ -2979,7 +2979,7 @@ class NHMisc(commands.Cog):
         """Create a boolean achievement without a Discord role"""
         if not await self._achievement_store.is_bootstrapped(ctx.guild.id):
             raise commands.UserFeedbackCheckFailure(
-                "Achievement data is still initializing. Run `!rolesync discord` first"
+                "Achievement data is still initializing. Run `[p]rolesync discord` first"
             )
         try:
             definition = await self._achievement_store.create_boolean_definition(
@@ -3011,7 +3011,7 @@ class NHMisc(commands.Cog):
         self._require_private_achievement_channel(ctx)
         if not await self._achievement_store.is_bootstrapped(ctx.guild.id):
             raise commands.UserFeedbackCheckFailure(
-                "Achievement data is still initializing. Run `!rolesync discord` first"
+                "Achievement data is still initializing. Run `[p]rolesync discord` first"
             )
         definitions = await self._achievement_store.list_definitions(ctx.guild.id)
         if not definitions:
@@ -3042,7 +3042,7 @@ class NHMisc(commands.Cog):
         self._require_private_achievement_export_channel(ctx)
         if not await self._achievement_store.is_bootstrapped(ctx.guild.id):
             raise commands.UserFeedbackCheckFailure(
-                "Achievement data is still initializing. Run `!rolesync discord` first"
+                "Achievement data is still initializing. Run `[p]rolesync discord` first"
             )
         try:
             require(self.bot, "members")
@@ -3053,7 +3053,7 @@ class NHMisc(commands.Cog):
         members, member_issue = await self._resolve_guild_members(ctx.guild)
         if members is None:
             raise commands.UserFeedbackCheckFailure(
-                f"The member cache is incomplete ({member_issue}), run `!rolesync` first"
+                f"The member cache is incomplete ({member_issue}), run `[p]rolesync` first"
             )
 
         missing_by_user = (
@@ -3131,7 +3131,7 @@ class NHMisc(commands.Cog):
         self._require_private_achievement_channel(ctx)
         if not await self._achievement_store.is_bootstrapped(ctx.guild.id):
             raise commands.UserFeedbackCheckFailure(
-                "Achievement data is still initializing. Run `!rolesync discord` first"
+                "Achievement data is still initializing. Run `[p]rolesync discord` first"
             )
         try:
             definition = await self._achievement_store.rename_definition(
@@ -3164,7 +3164,7 @@ class NHMisc(commands.Cog):
         self._require_private_achievement_channel(ctx)
         if not await self._achievement_store.is_bootstrapped(ctx.guild.id):
             raise commands.UserFeedbackCheckFailure(
-                "Achievement data is still initializing. Run `!rolesync discord` first"
+                "Achievement data is still initializing. Run `[p]rolesync discord` first"
             )
         try:
             preview = await self._achievement_store.prepare_definition_deletion(
@@ -3249,7 +3249,7 @@ class NHMisc(commands.Cog):
         """Choose an achievement and bind it to an existing Discord role"""
         if not await self._achievement_store.is_bootstrapped(ctx.guild.id):
             raise commands.UserFeedbackCheckFailure(
-                "Achievement data is still initializing. Run `!rolesync discord` first"
+                "Achievement data is still initializing. Run `[p]rolesync discord` first"
             )
         if role.id in GATE_TIER_ROLE_IDS:
             raise commands.UserFeedbackCheckFailure(
@@ -3277,7 +3277,7 @@ class NHMisc(commands.Cog):
         )
         if users_by_role is None:
             raise commands.UserFeedbackCheckFailure(
-                "Role analytics is not ready. Run `!rolesync` first"
+                "Role analytics is not ready. Run `[p]rolesync` first"
             )
         from .achievement_views import AchievementRoleBindView
 
@@ -3451,7 +3451,7 @@ class NHMisc(commands.Cog):
         """Stop tracking a Discord role without deleting achievement history"""
         if not await self._achievement_store.is_bootstrapped(ctx.guild.id):
             raise commands.UserFeedbackCheckFailure(
-                "Achievement data is still initializing. Run `!rolesync discord` first"
+                "Achievement data is still initializing. Run `[p]rolesync discord` first"
             )
         try:
             definition = await self._achievement_store.unbind_role(
@@ -3486,7 +3486,7 @@ class NHMisc(commands.Cog):
         """Move an achievement binding to another Discord role"""
         if not await self._achievement_store.is_bootstrapped(ctx.guild.id):
             raise commands.UserFeedbackCheckFailure(
-                "Achievement data is still initializing. Run `!rolesync discord` first"
+                "Achievement data is still initializing. Run `[p]rolesync discord` first"
             )
         if old_role.id == new_role.id:
             raise commands.UserFeedbackCheckFailure("Choose two different roles")
@@ -3515,7 +3515,7 @@ class NHMisc(commands.Cog):
         )
         if users_by_role is None:
             raise commands.UserFeedbackCheckFailure(
-                "Role analytics is not ready. Run `!rolesync` first"
+                "Role analytics is not ready. Run `[p]rolesync` first"
             )
         stored_holder_ids = tuple(
             await self._achievement_store.projected_users_for_boolean(
@@ -3712,7 +3712,7 @@ class NHMisc(commands.Cog):
         """List all active achievement role bindings"""
         if not await self._achievement_store.is_bootstrapped(ctx.guild.id):
             raise commands.UserFeedbackCheckFailure(
-                "Achievement data is still initializing. Run `!rolesync discord` first"
+                "Achievement data is still initializing. Run `[p]rolesync discord` first"
             )
         definitions = await self._achievement_store.list_definitions(ctx.guild.id)
         lines = [
@@ -4046,7 +4046,7 @@ class NHMisc(commands.Cog):
         members_by_id = {member.id: member for member in guild.members}
         if not holder_ids.issubset(members_by_id):
             raise commands.UserFeedbackCheckFailure(
-                "Discord member cache changed. Run `!rolesync discord` again"
+                "Discord member cache changed. Run `[p]rolesync discord` again"
             )
         discord_roles_bytes = build_discord_role_backup(
             guild_id=guild.id,
@@ -4205,8 +4205,8 @@ class NHMisc(commands.Cog):
             snapshot = await self._achievement_discord_snapshot(ctx.guild)
             if snapshot is None:
                 await ctx.send(
-                    "Role analytics is not ready. Run `!rolesync` first, then run "
-                    "`!rolesync discord` again"
+                    "Role analytics is not ready. Run `[p]rolesync` first, then run "
+                    "`[p]rolesync discord` again"
                 )
                 return
 
@@ -4240,7 +4240,7 @@ class NHMisc(commands.Cog):
             if fresh_snapshot != snapshot:
                 await self._support.send_log_message(
                     error_channel,
-                    "Role analytics changed, run `!rolesync discord` again",
+                    "Role analytics changed, run `[p]rolesync discord` again",
                 )
                 return
 
@@ -4253,7 +4253,7 @@ class NHMisc(commands.Cog):
             if fresh_bootstrapped != bootstrapped or fresh_summary != summary:
                 await self._support.send_log_message(
                     error_channel,
-                    "Achievement data changed, run `!rolesync discord` again",
+                    "Achievement data changed, run `[p]rolesync discord` again",
                 )
                 return
 
@@ -4403,7 +4403,7 @@ class NHMisc(commands.Cog):
             log.warning("Role export refused for guild %s: %s", ctx.guild.id, issue)
             await self._repair_role_analytics_cache(ctx.guild)
             raise commands.UserFeedbackCheckFailure(
-                f"Cannot export role users: {issue}, background sync scheduled or run `!rolesync`"
+                f"Cannot export role users: {issue}, background sync scheduled or run `[p]rolesync`"
             )
 
         try:
@@ -4432,7 +4432,7 @@ class NHMisc(commands.Cog):
             await self._repair_role_analytics_cache(ctx.guild)
             raise commands.UserFeedbackCheckFailure(
                 f"Cannot export role users: {missing_count} of {len(user_ids)} matching users are missing "
-                f"from the member cache ({cache_summary}), background sync scheduled or run `!rolesync`"
+                f"from the member cache ({cache_summary}), background sync scheduled or run `[p]rolesync`"
             )
 
         export_members = tuple(
@@ -6706,8 +6706,7 @@ class NHMisc(commands.Cog):
             title=f"Emoji usage report - {ctx.guild.name}",
             description=(
                 f"Current server emoji: {len(rows):,}\nZero recorded uses: {len(unused):,}\n"
-                "The CSV lists all emoji, least used first. Rates include messages and the "
-                "reaction balance. Days start at tracking, or creation for newer emoji (UTC)"
+                "CSV sorted by least used first"
             ),
             color=discord.Color.blue(),
         )
@@ -6777,7 +6776,8 @@ class NHMisc(commands.Cog):
         counts = sorted(counts, key=lambda row: (-self._emoji_chart_value(row, mode), row.emoji_id))
         counts = [row for row in counts if self._emoji_chart_value(row, mode) > 0]
         if not counts:
-            await ctx.send("No recorded server emoji usage for this selection")
+            scope = f"in #{target.name}" if target is not None else "on this server"
+            await ctx.send(f"No emoji usage recorded {scope} for this period", allowed_mentions=discord.AllowedMentions.none())
             return
         period_label = "All time" if days is None else f"Last {days} days (UTC)"
         location = f"#{target.name}" if target is not None else ctx.guild.name
@@ -7871,19 +7871,9 @@ class NHMisc(commands.Cog):
     async def _role_analytics_unavailable_message(self, guild_id: int) -> str:
         state = await self._role_analytics_store.get_state(guild_id)
         status = getattr(state, "status", None)
-        if not isinstance(status, SyncStatus):
-            return "Role analytics have no active snapshot, run `!rolesync`"
-        if not state.enabled and status is SyncStatus.DISABLED:
-            return "Role analytics have not been initialized yet, run `!rolesync` first"
         if status is SyncStatus.SYNCING:
-            return "Role analytics are still synchronizing, try again in a moment"
-        status_label = status.value.replace("_", " ").lower()
-        if state.last_error_code:
-            return (
-                f"Role analytics have no active snapshot "
-                f"(status: {status_label}, error: `{state.last_error_code}`), run `!rolesync`"
-            )
-        return f"Role analytics have no active snapshot (status: {status_label}), run `!rolesync`"
+            return "Role data is still syncing, try again in a moment"
+        return "Role data is unavailable. Run `[p]rolesync` and try again"
 
     async def _count_role_expression(
         self, guild: discord.Guild, expression: str

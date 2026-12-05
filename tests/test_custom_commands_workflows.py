@@ -760,7 +760,6 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
         await next_button.callback(interaction)
 
         self.assertIsNone(session.delete_confirmation_index)
-        self.assertIsNone(session.validation_error)
         self.assertNotIn("Error", {field["name"] for field in session.render_embed().fields})
     def test_dashboard_renders_only_the_current_five_response_page(self):
         manager = SimpleNamespace(
