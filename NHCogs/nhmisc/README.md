@@ -626,7 +626,7 @@ The result count must be between 1 and 20.
 ### Emoji Chart
 
 ```ini
-[p]emojichart [channel_or_thread] [all|days] [amount] [messages|reactions|all]
+[p]emojichart [channel_or_thread] <all|days> [amount] [messages|reactions|all]
 ```
 
 Charts custom emoji belonging to this server. Unicode emoji, emoji from other servers,
@@ -635,7 +635,7 @@ Animated server emoji are included. One message contributes at most one use per 
 even if it repeats that emoji. Different emoji in the same message count separately.
 
 The command requires Manage Messages. With no arguments, it shows command help.
-With no channel selected, the chart covers the server. Select a channel or thread on its own for its all-time summary.
+Enter `[p]emojichart all` for the server chart. For an all-time chart you can also pass just a channel or thread, just a mode, or a channel followed by a mode.
 
 - Period: `all` (default) or `summary` covers the full history. A number from 1 to 30 selects the last N UTC days, including today.
 - Amount: show 1 to 20 emoji (default 10). Use `all 5` for the all-time top five.

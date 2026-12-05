@@ -6732,14 +6732,18 @@ class NHMisc(commands.Cog):
 
     @commands.command(
         name="emojichart",
-        usage="[channel_or_thread] [all|days] [amount] [messages|reactions|all]",
+        usage="[channel_or_thread] <all|days> [amount] [messages|reactions|all]",
     )
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
     async def nhmisc_emojichart(self, ctx: commands.Context, *, arguments: str = "") -> None:
         """Chart emoji usage for the server or a selected channel or thread
 
-        Period: all for the full history (default), or 1-30 days. The keyword `summary` also selects the full history.
+        With no arguments this command shows help. Enter `all` for the server chart.
+        Shortcuts: a channel or thread on its own shows its all-time chart. You can also use
+        `messages` or `reactions` on its own or after a channel for an all-time chart.
+
+        Period: all for the full history, or 1-30 days. The keyword `summary` also selects the full history.
         Amount: number of emoji to show, from 1 to 20 (default 10).
         Mode: messages for emoji used in messages, reactions for emoji used as reactions, or all for both (default).
 
