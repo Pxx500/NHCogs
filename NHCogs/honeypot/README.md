@@ -274,51 +274,16 @@ Daily summaries are published at 00:05 UTC for the completed UTC day. They conta
 
 Historical wave enrollments add `Extra party guests` with the configured `boubs_ultra` emoji only on days with a positive count. This counts unique accounts actually restricted by an approved wave, not bans, previews, pings, tests, or already enrolled members. Ordinary JoinWatch entries remain in their existing line. `stats preview` uses the same renderer with real counters for the current UTC day, not the previous completed day. It also shows normally hidden zero-count fields, including `Extra party guests: 0`, without inventing sample values. It can be posted publicly by a moderator and never changes the counters or publication schedule.
 
-### Research and maintenance
+### Maintenance
 
-Groups: `[p]honeypot research`, `[p]honeypot debug`, `[p]honeypot debug imagescan`
+Groups: `[p]honeypot debug`, `[p]honeypot debug imagescan`
 
 | Command | What it does |
 |---|---|
-| `[p]honeypot research dump <channel_id> [channel_ids...] [--limit N] [--after DATE\|ID] [--before DATE\|ID] [--order newest\|oldest] [--author ID] [--has attachments\|images\|videos\|embeds\|links] [--attachments]` | Export selected history from text channels or individual forum posts by ID |
-| `[p]honeypot research cancel` | Stop this server's dump and clean temporary files |
 | `[p]honeypot debug imagescan dump` | Export image-review events, sample files, and dates |
 | `[p]honeypot debug imagescan importtpzip` | Import TP images from ZIPs attached to the command |
 | `[p]honeypot debug imagescan cleanup_events [confirm]` | Preview event-file cleanup. Supply literal `confirm` to delete, leaving samples intact |
 | `[p]honeypot debug resetstats` | Reset stored Honeypot counters |
-
-Run `[p]honeypot research dump` without arguments in a private moderator channel to see the full syntax and available options.
-
-To start an export, provide one or more text channel or forum post IDs separated by spaces. For a forum post, use the post's own ID, including for archived posts. The export reads its opening message and replies. Without options, every source is exported from oldest to newest, including all authors and message formats, up to the run's start time. Duplicate IDs are scanned once. Run it in a private moderator channel. The bot needs View Channel and Read Message History in every source, plus Attach Files in the destination. Only one dump can run per server.
-
-| Option | Selection |
-|---|---|
-| `--limit N` | Export up to N matching messages per channel. Defaults to newest first when a limit is supplied |
-| `--after DATE/ID` | Messages strictly after an ISO date/time or message ID |
-| `--before DATE/ID` | Messages strictly before an ISO date/time or message ID |
-| `--order newest/oldest` | Choose export order explicitly |
-| `--author ID` | Match the actual message sender, including bot senders. Does not interpret account IDs inside log embeds |
-| `--has attachments/images/videos/embeds/links` | Select one content filter. Images and videos include attachments and embeds. Links include URLs in message text and embed URLs |
-| `--attachments` | Download attachment files from selected messages into the ZIPs |
-
-Options can appear before or after the channel IDs and combine. Dates without a timezone use UTC. For example, `2026-10-01` means midnight UTC, and `2026-10-01T12:00:00+02:00` includes an explicit offset. The run's start time remains the upper bound even when a later `--before` is supplied. Filters apply before the per-channel limit, so finding matching messages can require reading more history than the exported count.
-
-Progress is always active. One status message updates every 30 seconds with the current channel, exported message count, current message date, and elapsed time. Downloads also show completed and failed files and bytes received. Temporary API failures wait and resume after the last fetched message. Permanent history failures and unavailable attachment files produce explicitly incomplete exports containing the data collected so far.
-
-ZIPs contain one `channel-<id>.jsonl` per source and `metadata.json` with channel names, counts, selection, completeness, and format version 3. Records preserve IDs, dates, authors, text, embeds, attachment metadata, reply references, and source links. Forwarded text, embeds, attachment metadata and original timestamps appear under `message_snapshots`. The record author is the person who forwarded the message. The `--has` filters also check each snapshot. Cached names and role labels are current observations, not historical snapshots. Keep exports private.
-
-Without `--attachments`, attachment records contain metadata and URLs only. With it, downloaded files live under `attachments/` and their names start with the source message ID and attachment index, followed by a sanitized original filename. For forwarded files, the filename also includes the snapshot index. The record keeps Discord's reported `size` and stores the received byte count in `downloaded_size`. Each JSONL attachment record adds `download_status`, an ordered `local_files` list, and the original file's `sha256` checksum. Failed downloads have an empty list and `download_error` instead. Avatars and external media referenced by embeds are not downloaded.
-
-ZIP sizes use the current server upload limit reported by Discord. A large export becomes numbered, independently readable ZIPs. Concatenate matching JSONL filenames in numbered ZIP order. An attachment too large for one archive is divided into raw `.part001`, `.part002`, and later parts. Extract them, concatenate their bytes in the exact `local_files` order, and verify the resulting file against `sha256`. Parts are not individually usable copies of the original file.
-
-```text
-[p]honeypot research dump 123456789012345678
-[p]honeypot research dump 123456789012345678 234567890123456789
-[p]honeypot research dump 123456789012345678 --limit 500
-[p]honeypot research dump 123456789012345678 --after 2026-10-01 --before 2026-10-15 --order oldest
-[p]honeypot research dump 123456789012345678 --author 345678901234567890 --has attachments --attachments
-[p]honeypot research cancel
-```
 
 ## Stored data
 

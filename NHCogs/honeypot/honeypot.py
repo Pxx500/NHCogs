@@ -2,10 +2,8 @@ import asyncio
 import logging
 import typing
 from collections import defaultdict, deque
-from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 import discord
 from discord.ext import tasks
@@ -14,7 +12,7 @@ from redbot.core.bot import Red
 from redbot.core.data_manager import cog_data_path
 from redbot.core.i18n import Translator, cog_i18n
 
-from NHCogs.storage import close_sqlite_async, finish_thread
+from NHCogs.storage import close_sqlite_async
 
 from .. import command_overview
 from ..settings_store import resolve_settings_store
@@ -35,9 +33,6 @@ from . import (
     manual_punishment,
     review_publication,
     settings,
-)
-from . import (
-    research_dump as research_export,
 )
 from .case_review import (
     CaseFeedbackItem,  # noqa: F401 - public module re-export
@@ -113,26 +108,11 @@ IMAGE_SCAN_EXTENSIONS = imagescan.IMAGE_SCAN_EXTENSIONS
 IMAGE_SCAN_MAX_ATTACHMENTS = imagescan.IMAGE_SCAN_MAX_ATTACHMENTS
 DETECTION_ATTACHMENT_TIMEOUT_SECONDS = detection_runtime.DETECTION_ATTACHMENT_TIMEOUT_SECONDS
 DETECTION_HEARTBEAT_INTERVAL_SECONDS = 60.0
-RESEARCH_DUMP_PROGRESS_INTERVAL_SECONDS = 30.0
 JOINWATCH_PRUNE_INTERVAL_SECONDS = 24 * 60 * 60
 
 
 DoctorResult = diagnostics.DoctorResult
 DoctorCheck = diagnostics.DoctorCheck
-
-
-@dataclass
-class _ResearchDumpRun:
-    task: asyncio.Task
-    progress: research_export.DumpProgress
-    cancellation_requested: bool = False
-
-    def cancel(self) -> bool:
-        if self.cancellation_requested or self.task.done():
-            return False
-        self.cancellation_requested = True
-        self.task.cancel()
-        return True
 
 
 KICK_FAIL_WARNING_REASON = "Suspicious activity: target left before the kick could be applied"
@@ -217,7 +197,6 @@ class Honeypot(commands.Cog):
         )
         self._intent_backlog = intent_backlog.IntentBacklog(cog_data_path(self) / "intent_backlog.sqlite")
         self._intent_backlog_task: asyncio.Task | None = None
-        self._research_dump_jobs: dict[int, _ResearchDumpRun] = {}
         self._imagescan_db_path = cog_data_path(self) / "imagescan.sqlite"
         self._imagescan_files_path = cog_data_path(self) / "imagescan_files"
         self._imagescan_store = ImageScanStore(
@@ -1105,12 +1084,6 @@ class Honeypot(commands.Cog):
             # The done callback observes and logs task failures.
             pass
 
-    async def _stop_research_dumps(self) -> None:
-        dump_runs = tuple(self._research_dump_jobs.values())
-        for run in dump_runs:
-            run.cancel()
-        await asyncio.gather(*(run.task for run in dump_runs), return_exceptions=True)
-
     async def _cancel_task_group(self, tasks_set: set[asyncio.Task]) -> None:
         pending = tuple(tasks_set)
         for task in pending:
@@ -1124,12 +1097,12 @@ class Honeypot(commands.Cog):
         seen: set[int] = set()
 
         def register(
-            task: asyncio.Task[typing.Any] | None, *, cancel_task: bool = True
+            task: asyncio.Task[typing.Any] | None
         ) -> None:
             if task is None or id(task) in seen:
                 return
             seen.add(id(task))
-            if cancel_task and not task.done():
+            if not task.done():
                 task.cancel()
             tasks_to_await.append(task)
 
@@ -1141,10 +1114,6 @@ class Honeypot(commands.Cog):
         ):
             register(getattr(self, attr))
             setattr(self, attr, None)
-
-        for run in tuple(self._research_dump_jobs.values()):
-            run.cancel()
-            register(run.task, cancel_task=False)
 
         loops = (
             self.joinwatch_auto_role_loop,
@@ -1677,248 +1646,6 @@ class Honeypot(commands.Cog):
             ctx,
             detection.config_all,
         )
-
-    @honeypot.group(name="research", invoke_without_command=True)
-    async def research(self, ctx: commands.Context) -> None:
-        """Dump channel history for offline research"""
-        return await self._send_group_overview(ctx)
-
-    def _research_dump_status(self, progress, started: float, status: str = "running") -> str:
-        elapsed = int(asyncio.get_running_loop().time() - started)
-        hours, remainder = divmod(elapsed, 3600)
-        minutes, seconds = divmod(remainder, 60)
-        phases = {
-            "starting": "Preparing channel dump",
-            "reading": f"Reading #{progress.channel_name}",
-            "attachments": f"Downloading attachments from #{progress.channel_name}",
-            "packaging": "Packing ZIP files",
-            "uploading": "Uploading ZIP files",
-        }
-        current = progress.latest_message_at.strftime("%Y-%m-%d %H:%M UTC") if progress.latest_message_at else "starting"
-        text = (
-            f"**Research dump: {status}**\n"
-            f"Stage: {phases[progress.phase]}\n"
-            f"Source channels: {len(progress.counts)}\n"
-            f"Messages exported: {sum(progress.counts.values()):,}\n"
-            f"Current log date: {current}\n"
-            f"Elapsed: {hours:02}:{minutes:02}:{seconds:02}"
-        )
-        if progress.retry_until is not None:
-            remaining = max(0, int(progress.retry_until - asyncio.get_running_loop().time()))
-            text += f"\nWaiting for Discord, retry in {remaining}s"
-        if progress.attachments_downloaded or progress.attachments_failed or progress.phase == "attachments":
-            text += (f"\nAttachments: {progress.attachments_downloaded} downloaded, "
-                     f"{progress.attachments_failed} failed, {progress.attachment_bytes / (1024 ** 2):.1f} MiB received")
-        if status == "incomplete":
-            text += "\nSome history or attachments couldn't be read. See the error metadata in the ZIP"
-        return text
-
-    async def _research_dump_update_status(self, ctx, message, progress, started, status="running") -> bool:
-        if not self._channel_is_private(ctx.guild, ctx.channel):
-            return False
-        try:
-            await message.edit(
-                content=self._research_dump_status(progress, started, status),
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-        except discord.HTTPException as error:
-            await self._support.report_operational_error(
-                guild_id=ctx.guild.id, source="Honeypot", action="Research dump status update",
-                error=error, channel_id=ctx.channel.id,
-            )
-            return False
-        return True
-
-    async def _research_dump_heartbeat(self, ctx, message, progress, started) -> None:
-        while True:
-            await asyncio.sleep(RESEARCH_DUMP_PROGRESS_INTERVAL_SECONDS)
-            if not await self._research_dump_update_status(ctx, message, progress, started):
-                return
-
-    @research.command(name="dump", usage="<channel_id> [channel_ids...] [--limit N] [--after DATE|ID] [--before DATE|ID] [--order newest|oldest] [--author ID] [--has attachments|images|videos|embeds|links] [--attachments]", ignore_extra=False)
-    async def research_dump(
-        self,
-        ctx: commands.Context,
-        *, arguments: str = "",
-    ) -> None:
-        """Dump text channels or individual forum posts by ID, with progress updates"""
-        mentions = discord.AllowedMentions.none()
-        if not self._channel_is_private(ctx.guild, ctx.channel):
-            await ctx.send(
-                _("Run this export in a private moderator channel"),
-                allowed_mentions=mentions,
-            )
-            return
-        if not arguments.strip():
-            await ctx.send_help(ctx.command)
-            return
-        try:
-            channel_ids, options = research_export.parse_arguments(arguments)
-        except ValueError as error:
-            await ctx.send(str(error), allowed_mentions=mentions)
-            return
-        channels = []
-        for channel_id in channel_ids:
-            try:
-                channel = await self._fetch_text_channel_or_thread(ctx.guild, channel_id)
-            except discord.InvalidData:
-                channel = None
-            except discord.Forbidden:
-                await ctx.send(
-                    _("I don't have access to {channel_id}").format(channel_id=channel_id),
-                    allowed_mentions=mentions,
-                )
-                return
-            except discord.HTTPException:
-                await ctx.send(
-                    _("Discord couldn't fetch {channel_id}, try again later").format(channel_id=channel_id),
-                    allowed_mentions=mentions,
-                )
-                return
-            if channel is None or channel.guild.id != ctx.guild.id or not (
-                isinstance(channel, discord.TextChannel)
-                or isinstance(channel.parent, discord.ForumChannel)
-            ):
-                await ctx.send(
-                    _("{channel_id} isn't a text channel or forum post in this server").format(channel_id=channel_id),
-                    allowed_mentions=mentions,
-                )
-                return
-            permissions = channel.permissions_for(ctx.guild.me)
-            if not permissions.view_channel or not permissions.read_message_history:
-                await ctx.send(
-                    _("I need View Channel and Read Message History in every source channel"),
-                    allowed_mentions=mentions,
-                )
-                return
-            channels.append(channel)
-        if not ctx.channel.permissions_for(ctx.guild.me).attach_files:
-            await ctx.send(
-                _("I need Attach Files in this channel"), allowed_mentions=mentions
-            )
-            return
-        if ctx.guild.id in self._research_dump_jobs:
-            await ctx.send(
-                _("A research dump is already running for this server"),
-                allowed_mentions=mentions,
-            )
-            return
-
-        await self._run_research_dump(ctx, channels, options)
-
-    async def _run_research_dump(self, ctx, channels, options) -> None:
-        if getattr(self, "_unloading", False):
-            return
-        mentions = discord.AllowedMentions.none()
-        run = _ResearchDumpRun(
-            asyncio.current_task(),
-            research_export.DumpProgress(counts=dict.fromkeys((channel.id for channel in channels), 0)),
-        )
-        self._research_dump_jobs[ctx.guild.id] = run
-        cutoff = datetime.now(timezone.utc)
-        started = asyncio.get_running_loop().time()
-        temporary = None
-        heartbeat = None
-        status_message = None
-        status = "failed"
-        try:
-            status_message = await ctx.send(
-                self._research_dump_status(run.progress, started),
-                allowed_mentions=mentions,
-            )
-            heartbeat = asyncio.create_task(self._research_dump_heartbeat(ctx, status_message, run.progress, started))
-            temporary = TemporaryDirectory(prefix="research-dump-", dir=cog_data_path(self))
-            result = await research_export.dump_channels(
-                channels,
-                Path(temporary.name),
-                bot_id=self.bot.user.id,
-                upload_limit=ctx.guild.filesize_limit,
-                cutoff=cutoff,
-                progress=run.progress,
-                options=options,
-            )
-            for archive in result.archives:
-                if getattr(self, "_unloading", False):
-                    status = "cancelled"
-                    return
-                if not self._channel_is_private(ctx.guild, ctx.channel):
-                    await ctx.send(
-                        _("This channel is no longer private. The remaining dump wasn't sent"),
-                        allowed_mentions=mentions,
-                    )
-                    return
-                await ctx.send(
-                    file=discord.File(str(archive), filename=archive.name),
-                    allowed_mentions=mentions,
-                )
-            status = "complete" if result.complete else "incomplete"
-            for channel_id, error in result.failures:
-                await self._support.report_operational_error(
-                    guild_id=ctx.guild.id, source="Honeypot", action="Research dump channel read",
-                    error=error, channel_id=channel_id,
-                )
-        except asyncio.CancelledError:
-            status = "cancelled"
-        finally:
-            await self._finalize_research_dump(
-                ctx, heartbeat, temporary, status_message, run.progress, started, status
-            )
-
-    async def _finalize_research_dump(
-        self,
-        ctx,
-        heartbeat: asyncio.Task[typing.Any] | None,
-        temporary: TemporaryDirectory | None,
-        status_message,
-        progress,
-        started: float,
-        status: str,
-    ) -> None:
-        try:
-            if heartbeat is not None:
-                heartbeat.cancel()
-                while not heartbeat.done():
-                    try:
-                        await asyncio.wait({heartbeat})
-                    except asyncio.CancelledError:
-                        pass
-                if not heartbeat.cancelled():
-                    heartbeat.exception()
-            if temporary is not None:
-                try:
-                    await finish_thread(temporary.cleanup)
-                except asyncio.CancelledError:
-                    pass
-            if status_message is not None:
-                update_task = asyncio.create_task(
-                    self._research_dump_update_status(
-                        ctx, status_message, progress, started, status
-                    )
-                )
-                while not update_task.done():
-                    try:
-                        await asyncio.wait({update_task})
-                    except asyncio.CancelledError:
-                        pass
-                if not update_task.cancelled():
-                    update_task.exception()
-        finally:
-            self._research_dump_jobs.pop(ctx.guild.id, None)
-
-    @research.command(name="cancel")
-    async def research_cancel(self, ctx: commands.Context) -> None:
-        """Cancel the active research dump on this server"""
-        mentions = discord.AllowedMentions.none()
-        if not self._channel_is_private(ctx.guild, ctx.channel):
-            await ctx.send(_("Run this command in a private moderator channel"), allowed_mentions=mentions)
-            return
-        run = self._research_dump_jobs.get(ctx.guild.id)
-        if run is None:
-            await ctx.send(_("No research dump is running for this server"), allowed_mentions=mentions)
-        elif run.cancel():
-            await ctx.send(_("Cancellation requested. Waiting for file cleanup"), allowed_mentions=mentions)
-        else:
-            await ctx.send(_("Cancellation is already in progress"), allowed_mentions=mentions)
 
     @honeypot.group(name="evidence", invoke_without_command=True)
     async def manual_evidence_settings(self, ctx: commands.Context) -> None:

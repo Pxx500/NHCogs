@@ -27,7 +27,7 @@ Show short values with their units and explain special values such as `0 s (off)
 
 Moderators can edit commands and triggers, start a CAPTCHA check, take moderation actions, and look up a member's public punishment history in a public channel. Keep each command's existing caller permissions.
 
-Require a private channel only when the invocation or its required output would disclose bot-detection settings or private user data. Examples include detection thresholds in the command text and a downloadable user dump. If only optional details are sensitive, perform the action in the current channel, acknowledge the result there, and keep those details private. A public punishment record can be shown without its private evidence or staff notes.
+Require a private channel only when the invocation or its required output would disclose bot-detection settings or private user data. Examples include detection thresholds in the command text and a moderation history export. If only optional details are sensitive, perform the action in the current channel, acknowledge the result there, and keep those details private. A public punishment record can be shown without its private evidence or staff notes.
 
 Apply the same visibility rules to a summary as to the underlying settings. Show private settings in a private moderator channel. In a public channel, keep private values and counts hidden and direct moderators to a private channel. Overview output does not ping anyone.
 
