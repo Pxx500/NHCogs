@@ -1,6 +1,6 @@
 # NHBot privacy policy
 
-Last updated: 9 October 2026
+Last updated: 6 December 2026
 
 NHBot supports moderation and community features in the NewHorizons Discord server. This policy covers its NHCogs features, depending on which are enabled.
 
@@ -30,8 +30,6 @@ Disable **Allow automatic pings** or clear your developer profile to stop this s
 ## Storage and access
 
 Data is stored on the computer or server running the bot. Access to files on that machine is restricted to administrators and authorized staff. Staff use moderation and export tools according to their permissions. Messages and reports posted to Discord are visible to people with access to their channels or threads.
-
-Staff can export selected channels' full available history for offline analysis, including message text, author details, and attachment links.
 
 Discord handles data on its platform under its own [privacy policy](https://discord.com/privacy).
 
