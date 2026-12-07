@@ -86,7 +86,7 @@ A gallery keeps a new message if it contains any attached file, or if its text c
 
 The gallery checks the text of the bot's own messages, including long `/cc` responses sent in a single text component. The plain attribution line counts as a caption.
 
-The gallery checks the author of each message separately. A moderator's text command and a bot's text reply are both removed unless their respective authors hold the exempt role. A bot or webhook posting a file can keep it even when an ordinary user triggered the command. To keep management replies visible, run the commands outside the gallery. Discord system notices, messages inside threads, edits, and existing history are outside the gallery rule. The phrase filter still applies independently, without a gallery delay or role exemption.
+Members with Manage Messages in the gallery channel or the configured exempt role can post text there. The gallery checks each message's author separately, including the bot when it replies to a command. With a deletion delay, the gallery checks the author's channel permission again before deleting. Discord system notices, messages inside threads, edits, and existing history are outside the gallery rule. The phrase filter still applies independently.
 
 If Message Content access is lost, gallery deletions pause. When the bot sees no text, embeds, components, poll, or attachments, it leaves the message alone: a sticker-only message and an upload whose attachment Discord has hidden can both look this way.
 
