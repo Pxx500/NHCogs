@@ -2,8 +2,12 @@ from __future__ import annotations
 
 import asyncio
 from functools import partial
+from itertools import chain
 
 import discord
+
+from .catalog import PREVIEW_LENGTH
+from .preview import preview_links
 
 CATALOG_PAGE_SIZE = 20
 MATCH_PAGE_SIZE = 6
@@ -21,27 +25,84 @@ def clip_markdown(text, budget):
     return prefix + "…"
 
 
-def preview_line(name, preview, *, budget):
-    label = discord.utils.escape_markdown(name)
-    text = discord.utils.escape_markdown(preview)
-    gap = "\u2003"
-    line = f"**{label}**{gap}{text}"
-    if len(line.encode("utf-16-le")) <= budget * 2:
-        return line
-    available = budget - 4 - len(gap)
-    label = clip_markdown(label, available - min(24, len(text.encode("utf-16-le")) // 2))
-    remaining = available - len(label.encode("utf-16-le")) // 2
-    if preview.lower().startswith(("http://", "https://")) and " " not in preview:
-        encoded = preview.replace("`", "%60").encode("utf-16-le")
-        if len(encoded) > remaining * 2:
-            # Keep the destination recognizable without making a shortened URL clickable
-            head = (remaining - 3) // 2
-            tail = remaining - 3 - head
-            prefix = encoded[:2 * head].decode("utf-16-le", errors="ignore")
-            suffix = encoded[-2 * tail:].decode("utf-16-le", errors="ignore")
-            return f"**{label}**{gap}`{prefix}…{suffix}`"
-    return f"**{label}**{gap}{clip_markdown(text, remaining)}"
+def utf16_length(text):
+    return len(text.encode("utf-16-le")) // 2
 
+
+def preview_line(name, preview, *, budget, text_row_budget=None):
+    links = iter(preview_links(preview))
+    first = next(links, None)
+    name = discord.utils.escape_markdown(name)
+    if first is None:
+        budget = min(budget, text_row_budget or budget)
+        text = discord.utils.escape_markdown(preview)
+        name = clip_markdown(name, budget - 5 - min(24, utf16_length(text)))
+        return f"**{name}**\u2003{clip_markdown(text, budget - 5 - utf16_length(name))}"
+
+    # Keep room for the first destination when a long command name competes with it.
+    preceding = min(utf16_length(preview[:first.start]), PREVIEW_LENGTH)
+    name_space = budget - preceding - utf16_length(first.target) - 12
+    if name_space > 0:
+        name = clip_markdown(name, name_space)
+    prefix = f"**{name}**\u2003"
+    remaining = budget - utf16_length(prefix)
+    visible = PREVIEW_LENGTH
+    pieces = [prefix]
+    offset = 0
+    for link in chain((first,), links):
+        before = discord.utils.escape_markdown(preview[offset:link.start])
+        if utf16_length(before) >= min(remaining, visible):
+            pieces.append(clip_markdown(before + "…", min(remaining, visible)))
+            return "".join(pieces)
+        pieces.append(before)
+        remaining -= utf16_length(before)
+        visible -= utf16_length(before)
+        label = link.label
+        if not link.authored:
+            label = discord.utils.escape_markdown(label)
+            label = label.replace("[", r"\[").replace("]", r"\]")
+        # Angle brackets delimit destinations with parentheses unambiguously.
+        target = link.target
+        if "(" in target or ")" in target or preview[link.start:link.end].endswith(">)"):
+            target = f"<{target}>"
+        overhead = 4 + utf16_length(target)
+        allowance = min(visible, remaining - overhead)
+        if allowance < 1:
+            pieces.append(clip_markdown(discord.utils.escape_markdown(label) if link.authored else label,
+                                        min(remaining, visible)))
+            return "".join(pieces)
+        caption = clip_markdown(label, allowance)
+        pieces.append(f"[{caption}]({target})")
+        visible -= utf16_length(caption)
+        remaining -= overhead + utf16_length(caption)
+        offset = link.end
+        if not visible or not remaining:
+            break
+    if remaining and visible:
+        pieces.append(clip_markdown(discord.utils.escape_markdown(preview[offset:]), min(remaining, visible)))
+    return "".join(pieces)
+
+
+def catalog_pages(entries, heading):
+    # Each entry could occupy its own page, so reserve that many counter digits
+    digits = len(str(len(entries)))
+    capacity = 4000 - utf16_length(heading) - 2 * digits - 4
+    pages = []
+    rows = []
+    used = 0
+    text_row_budget = capacity // max(1, min(len(entries), CATALOG_PAGE_SIZE)) - 1
+    for name, preview in entries:
+        line = preview_line(name, preview, budget=capacity, text_row_budget=text_row_budget)
+        cost = utf16_length(line) + bool(rows)
+        if rows and (len(rows) == CATALOG_PAGE_SIZE or used + cost > capacity):
+            pages.append(rows)
+            rows = []
+            used = 0
+        used += utf16_length(line) + bool(rows)
+        rows.append((name, line))
+    if rows:
+        pages.append(rows)
+    return pages
 
 
 class CatalogSearch(discord.ui.Modal):
@@ -72,18 +133,19 @@ class CommandResults(discord.ui.LayoutView):
         self.catalog = catalog
         self.arguments = arguments
         self.ping = ping
-        size = CATALOG_PAGE_SIZE if catalog else MATCH_PAGE_SIZE
-        pages = max(1, (len(entries) + size - 1) // size)
+        title = f"**Custom commands** · {len(entries)} results"
+        search = f"\nSearch: {discord.utils.escape_markdown(query)}" if catalog and query else ""
+        if catalog:
+            grouped = catalog_pages(entries, title + search)
+        else:
+            grouped = [entries[i:i + MATCH_PAGE_SIZE] for i in range(0, len(entries), MATCH_PAGE_SIZE)]
+        pages = max(1, len(grouped))
         page = min(page, pages - 1)
-        visible = entries[page * size:(page + 1) * size]
-        heading = f"**Custom commands** · {len(entries)} results · {page + 1}/{pages}"
-        if catalog and query:
-            heading += f"\nSearch: {discord.utils.escape_markdown(query)}"
+        visible = grouped[page] if grouped else []
+        heading = f"{title} · {page + 1}/{pages}{search}"
         self.add_item(discord.ui.TextDisplay(heading if entries else heading + "\nNo matching custom commands"))
         if catalog and visible:
-            budget = (4000 - len(heading.encode("utf-16-le")) // 2 - len(visible)) // len(visible)
-            lines = [preview_line(name, preview, budget=budget) for name, preview in visible]
-            self.add_item(discord.ui.TextDisplay("\n".join(lines)))
+            self.add_item(discord.ui.TextDisplay("\n".join(line for _, line in visible)))
             self.select = discord.ui.Select(
                 placeholder="Run a command from this page",
                 options=[discord.SelectOption(label=name, value=name) for name, _ in visible],

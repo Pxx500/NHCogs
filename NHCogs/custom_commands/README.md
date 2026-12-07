@@ -13,13 +13,15 @@ same field, for example `lookup copper pipe` for a command named `lookup`.
 Use the optional **ping** field to mention a member in the public result. When browsing or searching,
 the bot mentions that member only after you select and successfully run a command.
 
-Enter `list` to browse this channel's available commands privately, 20 per page.
+Enter `list` to browse this channel's available commands privately, up to 20 per page.
 Commands with several visible responses show their count, for example `3 responses`.
-Other visible entries show a short response preview. Link previews show the URL, with the middle shortened when it exceeds the row's space. Select a name in **Run a command from this page**
+Other visible entries show a short response preview. A web address appears as a clickable filename, last path segment, or domain.
+Links written as `[label](URL)` keep the author's label, including inside a sentence.
+Long targets count toward the page limit, so a page may contain fewer commands.
+If a target cannot fit even on its own page, the preview shows its label as text. Select a name in **Run a command from this page**
 to execute it. **Search** checks names and visible response text across the whole catalog,
 showing name matches first. Name matches preview the first response, and text matches preview the first
-response containing the search term. When a link matches the search text, its preview shows the
-matching part of the address. **Clear search** or submitting an empty search returns to
+response containing the search term. Searching also matches text in link destinations. **Clear search** or submitting an empty search returns to
 the full list. Hidden previews
 display as `[redacted]` and can only be found by command name.
 Enter part of a name, such as `pip`, for a shortlist with previews and a **Use**

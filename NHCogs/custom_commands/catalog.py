@@ -15,6 +15,7 @@ from uuid import uuid4
 from NHCogs.storage import SQLiteConnectionManager
 
 from .arguments import ArgumentSignatureError, argument_signature
+from .preview import preview_links
 
 PREVIEW_LENGTH = 56
 MAX_NAME_LENGTH = 100
@@ -45,10 +46,14 @@ def command_preview(content: str | None, match_start: int | None = None) -> str:
     if content is None:
         return "[redacted]"
     text = " ".join(content.split())
-    address = text.removeprefix("<").removesuffix(">")
-    if (match_start is None or len(text) <= PREVIEW_LENGTH) and " " not in address and address.lower().startswith(("http://", "https://")):
-        return address
     start = max(0, (match_start or 0) - 15)
+    for link in preview_links(text):
+        if link.end <= start:
+            continue
+        if link.start < start:
+            start = link.start if (match_start or 0) < link.end else link.end
+        # The renderer clips visible text after it has separated labels from targets.
+        return ("…" if start else "") + text[start:]
     end = start + PREVIEW_LENGTH
     return ("…" if start else "") + text[start:end] + ("…" if end < len(text) else "")
 
