@@ -406,7 +406,8 @@ class JoinwatchGroups:
                 if not channel or not self.cog._channel_is_private(guild, channel):
                     deferred.add(guild_id)
                     continue
-                await channel.send(message, allowed_mentions=discord.AllowedMentions.none())
+                heading = f"# JoinWatch {message.removeprefix('JoinWatch ').title()}"
+                await channel.send(heading, allowed_mentions=discord.AllowedMentions.none())
                 await asyncio.to_thread(store.acknowledge_raid_notice, notice_id)
             except Exception:
                 logging.getLogger(__name__).exception("Could not publish raid notice for guild %s", guild_id)

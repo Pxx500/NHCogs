@@ -258,7 +258,7 @@ class JoinwatchHistoryTests(unittest.IsolatedAsyncioTestCase):
             await owner.set_raid(guild, False)
             await owner.publish_raid_notices()
             self.assertEqual([call.args[0] for call in channel.send.await_args_list],
-                             ["JoinWatch raid detected", "JoinWatch raid ended"])
+                             ["# JoinWatch Raid Detected", "# JoinWatch Raid Ended"])
             self.assertEqual(store.raid_queue(guild.id), ())
             self.assertIsNone(store.raid_until(guild.id))
 
@@ -322,7 +322,7 @@ class JoinwatchHistoryTests(unittest.IsolatedAsyncioTestCase):
             await groups.JoinwatchGroups(cog).publish_raid_notices()
             await owner.publish_raid_notices()
             self.assertEqual([call.args[0] for call in channel.send.await_args_list],
-                             ["JoinWatch raid detected", "JoinWatch raid detected", "JoinWatch raid ended"])
+                             ["# JoinWatch Raid Detected", "# JoinWatch Raid Detected", "# JoinWatch Raid Ended"])
             self.assertEqual(cog._case_store.pending_raid_notices(), ())
 
     async def test_observed_joins_survive_owner_restart_and_rejoin_never_inflates_cohort(self):
