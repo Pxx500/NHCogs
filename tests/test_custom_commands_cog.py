@@ -816,17 +816,46 @@ class CustomCommandSlashTests(unittest.IsolatedAsyncioTestCase):
         displays = view.children[0].content + view.children[1].content
         self.assertLessEqual(len(displays.encode("utf-16-le")) // 2, 4000)
 
-    async def test_catalog_clips_long_urls_as_text_with_both_ends_visible(self):
-        url = "https://example.org/" + "path/" * 80 + "boiler.gif"
+    async def test_catalog_paginates_complete_link_targets_and_select_options(self):
+        url = "https://example.org/attachment/boiler.gif?sig=" + "a" * 1800 + "&quality=high"
         entries = [(str(i), url) for i in range(20)]
-        view = cog.CommandResults(self.subject, self.interaction, "", entries, "", catalog=True)
-        lines = view.children[1].content.splitlines()
-        self.assertEqual(len(lines), 20)
-        self.assertTrue(lines[0].startswith("**0**\u2003`https://example.org/"))
-        self.assertTrue(lines[0].endswith("boiler.gif`"))
-        self.assertIn("\u2026", lines[0])
-        displays = view.children[0].content + view.children[1].content
-        self.assertLessEqual(len(displays.encode("utf-16-le")) // 2, 4000)
+        names = []
+        page = 0
+        while len(names) < len(entries):
+            view = cog.CommandResults(self.subject, self.interaction, "", entries, "", page=page, catalog=True)
+            lines = view.children[1].content.splitlines()
+            for line, option in zip(lines, view.select.options, strict=True):
+                self.assertEqual(line, f"**{option.value}**\u2003[boiler.gif]({url})")
+                names.append(option.value)
+            displays = view.children[0].content + view.children[1].content
+            self.assertLessEqual(len(displays.encode("utf-16-le")) // 2, 4000)
+            page += 1
+        self.assertEqual(names, [name for name, _ in entries])
+        self.assertGreater(page, 1)
+
+    async def test_catalog_renders_unabridged_response_links_in_excerpts(self):
+        url = "https://example.org/image.png?sig=" + "a" * 256 + "&end=1"
+        for content, expected in (
+            (f"See [full image]({url}) here.", f"See [full image]({url}) here."),
+            (f"See {url} here.", f"See [image.png]({url}) here."),
+            (f"<{url}>", f"[image.png]({url})"),
+            ("https://example.org/?q=abc", "[example.org](https://example.org/?q=abc)"),
+        ):
+            for offset in (None, max(0, content.find("&end"))):
+                with self.subTest(content=content, offset=offset):
+                    preview = sys.modules[f"{cog.__package__}.catalog"].command_preview(content, offset)
+                    view = cog.CommandResults(self.subject, self.interaction, "", [("sample", preview)], "", catalog=True)
+                    excerpt = expected
+                    if offset and content.startswith("See "):
+                        excerpt = "…" + expected.removeprefix("See ")
+                    self.assertEqual(view.children[1].content, "**sample**\u2003" + excerpt)
+
+    async def test_catalog_oversize_unicode_destination_keeps_only_the_filename(self):
+        target = "https://example.org/a.png?" + "🔥" * 1970
+        view = cog.CommandResults(self.subject, self.interaction, "s" * 100,
+                                  [("pic", target)], "", catalog=True)
+        self.assertEqual(view.children[1].content, "**pic**\u2003a.png")
+        self.assertEqual(view.select.options[0].value, "pic")
 
     async def test_catalog_pages_search_and_select_use_the_same_private_message(self):
         entries = [(f"cmd{i}", f"preview {i}") for i in range(21)]

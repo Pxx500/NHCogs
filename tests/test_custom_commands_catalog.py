@@ -62,7 +62,20 @@ class CustomCommandCatalogTests(unittest.IsolatedAsyncioTestCase):
         url = "https://cdn.discordapp.com/attachments/123/456/boiler%20setup.gif?ex=123#image"
         for response in (url, f"<{url}>"):
             with self.subTest(response=response):
-                self.assertEqual(catalog.command_preview(response), url)
+                self.assertIn(url, catalog.command_preview(response))
+
+    async def test_browse_keeps_signed_destination_when_search_matches_its_query(self):
+        target = "https://example.org/img.png?signature=" + "a" * 250 + "&format=webp"
+        content = f"Download [the image]({target}) here."
+        with TemporaryDirectory() as directory:
+            store = catalog.CustomCommandCatalog(Path(directory) / "commands.sqlite")
+            await store.initialize()
+            await store.create(guild_id=1, name="pic", author_id=2, author_name="Mod",
+                               responses=(catalog.ResponseDraft(content),))
+            facts = {"user_id": 2, "role_ids": set(), "channel_id": 4, "private": False}
+            for query in ("", "format=webp"):
+                results = await store.browse(1, query, search_text=True, **facts)
+                self.assertIn(f"[the image]({target}) here.", dict(results)["pic"])
 
     async def test_catalog_search_orders_names_before_visible_response_matches(self):
         with TemporaryDirectory() as directory:
