@@ -110,6 +110,23 @@ class EmojiTrackingTests(unittest.IsolatedAsyncioTestCase):
             counts = await store.get_emoji_counts(1, today, None, 200)
             self.assertEqual([row.emoji_id for row in counts], [8])
 
+            # A bot removing its ignored reaction must leave the human reaction intact
+            payload.emoji.id = 8
+            payload.user_id = 99
+            await cog.on_raw_reaction_add(payload)
+            guild.get_member = lambda _: None
+            cog.bot.get_user = lambda _: None
+            cog.bot.fetch_user = mock.AsyncMock(return_value=SimpleNamespace(bot=True))
+            await cog.on_raw_reaction_remove(payload)
+            counts = await store.get_emoji_counts(1, today, None, 200)
+            self.assertEqual(sum(row.reaction_uses for row in counts), 1)
+
+            payload.user_id = member.id
+            cog.bot.fetch_user.return_value = member
+            await cog.on_raw_reaction_remove(payload)
+            counts = await store.get_emoji_counts(1, today, None, 200)
+            self.assertEqual(sum(row.reaction_uses for row in counts), 0)
+
     async def test_chart_requires_manage_messages(self):
         command = nhmisc.NHMisc.nhmisc_emojichart
         for allowed in (False, True):
