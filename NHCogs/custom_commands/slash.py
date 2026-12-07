@@ -57,10 +57,6 @@ def preview_line(name, preview, *, budget, text_row_budget=None):
         pieces.append(before)
         remaining -= utf16_length(before)
         visible -= utf16_length(before)
-        label = link.label
-        if not link.authored:
-            label = discord.utils.escape_markdown(label)
-            label = label.replace("[", r"\[").replace("]", r"\]")
         # Angle brackets delimit destinations with parentheses unambiguously.
         target = link.target
         if "(" in target or ")" in target or preview[link.start:link.end].endswith(">)"):
@@ -68,9 +64,12 @@ def preview_line(name, preview, *, budget, text_row_budget=None):
         overhead = 4 + utf16_length(target)
         allowance = min(visible, remaining - overhead)
         if allowance < 1:
-            pieces.append(clip_markdown(discord.utils.escape_markdown(label) if link.authored else label,
-                                        min(remaining, visible)))
+            text = discord.utils.escape_markdown(link.label)
+            pieces.append(clip_markdown(text, min(remaining, visible)))
             return "".join(pieces)
+        label = link.label
+        if not link.authored:
+            label = label.replace("\\", r"\\").replace("[", r"\[").replace("]", r"\]")
         caption = clip_markdown(label, allowance)
         pieces.append(f"[{caption}]({target})")
         visible -= utf16_length(caption)

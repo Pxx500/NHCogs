@@ -243,7 +243,7 @@ def load_cog_module():  # noqa: PLR0915
     discord.Member = type("Member", (), {})
     discord.File = File
     discord.utils = types.SimpleNamespace(
-        escape_markdown=lambda value: value.replace("*", r"\*"),
+        escape_markdown=lambda value: value.replace("*", r"\*").replace("_", r"\_"),
         format_dt=lambda value: value.isoformat(),
     )
 
@@ -849,6 +849,13 @@ class CustomCommandSlashTests(unittest.IsolatedAsyncioTestCase):
                     if offset and content.startswith("See "):
                         excerpt = "…" + expected.removeprefix("See ")
                     self.assertEqual(view.children[1].content, "**sample**\u2003" + excerpt)
+
+    async def test_catalog_link_labels_keep_literal_underscores(self):
+        for label in ("IMG_20250906_195602.jpg", "Good_Practices_With_AE", "unknown_2.png"):
+            with self.subTest(label=label):
+                target = f"https://example.org/{label}?sig=a_b"
+                view = cog.CommandResults(self.subject, self.interaction, "", [("sample", target)], "", catalog=True)
+                self.assertEqual(view.children[1].content, f"**sample**\u2003[{label}]({target})")
 
     async def test_catalog_oversize_unicode_destination_keeps_only_the_filename(self):
         target = "https://example.org/a.png?" + "🔥" * 1970

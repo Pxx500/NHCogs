@@ -15,7 +15,7 @@ the bot mentions that member only after you select and successfully run a comman
 
 Enter `list` to browse this channel's available commands privately, up to 20 per page.
 Commands with several visible responses show their count, for example `3 responses`.
-Other visible entries show a short response preview. A web address appears as a clickable filename, last path segment, or domain.
+Other visible entries show a short response preview. A web address appears as a clickable filename, last path segment, or domain. Underscores in filenames and page names appear as written.
 Links written as `[label](URL)` keep the author's label, including inside a sentence.
 Long targets count toward the page limit, so a page may contain fewer commands.
 If a target cannot fit even on its own page, the preview shows its label as text. Select a name in **Run a command from this page**
