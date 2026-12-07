@@ -152,6 +152,25 @@ class CaptchaCommandTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(ctx.send.await_args.args[0],
                              "Raid start threshold: 7 matching accounts\n`!honeypot joinwatch raidthreshold [accounts]`")
 
+    async def test_raid_window_can_be_set_and_inspected_privately(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
+            window = _ScalarSetting(120)
+            cog = honeypot.Honeypot(_Bot(), _operational_support())
+            cog.config = SimpleNamespace(guild=lambda _: SimpleNamespace(joinwatch_raid_join_window_minutes=window))
+            ctx = SimpleNamespace(guild=object(), channel=object(), command=cog.joinwatch_raid_window,
+                                  clean_prefix="!", send=mock.AsyncMock())
+            cog._channel_is_private = mock.Mock(return_value=False)
+            await cog.joinwatch_raid_window(ctx, 30)
+            self.assertEqual(window.value, 120)
+            cog._channel_is_private.return_value = True
+            for invalid in (0, 1441):
+                with self.assertRaises(honeypot.commands.UserFeedbackCheckFailure):
+                    await cog.joinwatch_raid_window(ctx, invalid)
+            await cog.joinwatch_raid_window(ctx, 30)
+            await cog.joinwatch_raid_window(ctx)
+            self.assertEqual(ctx.send.await_args.args[0],
+                             "Raid join window: 30 minutes\n`!honeypot joinwatch raidwindow [minutes]`")
+
     async def test_doctor_denies_public_channel_before_reading_configuration(self):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:

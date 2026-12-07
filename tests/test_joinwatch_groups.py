@@ -210,7 +210,7 @@ class JoinwatchHistoryTests(unittest.IsolatedAsyncioTestCase):
             day = 86400000 << 22
             cfg = SimpleNamespace(joinwatch_groups_enabled=_Value(True), joinwatch_groups_minimum_accounts=_Value(3),
                                   joinwatch_groups_join_window_minutes=_Value(30), joinwatch_groups_creation_distance_hours=_Value(1),
-                                  joinwatch_raid_threshold=_Value(5), captcha_log_channel=_Value(55))
+                                  joinwatch_raid_threshold=_Value(5), joinwatch_raid_join_window_minutes=_Value(120), captcha_log_channel=_Value(55))
             store = _history_store(directory)
             guild = SimpleNamespace(id=123)
             channel = SimpleNamespace(send=AsyncMock())
@@ -261,6 +261,41 @@ class JoinwatchHistoryTests(unittest.IsolatedAsyncioTestCase):
                              ["JoinWatch raid detected", "JoinWatch raid ended"])
             self.assertEqual(store.raid_queue(guild.id), ())
             self.assertIsNone(store.raid_until(guild.id))
+
+    async def test_raid_uses_its_own_join_window_for_start_backfill_and_extension(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)):
+            groups = importlib.import_module("NHCogs.honeypot.joinwatch_groups")
+            now = datetime(2026, 12, 4, tzinfo=timezone.utc)
+            base = (int(now.timestamp() * 1000) - 1420070400000) << 22
+            guild = SimpleNamespace(id=123)
+            cfg = SimpleNamespace(joinwatch_groups_enabled=_Value(True), joinwatch_groups_minimum_accounts=_Value(3),
+                                  joinwatch_groups_join_window_minutes=_Value(1440), joinwatch_groups_creation_distance_hours=_Value(1),
+                                  joinwatch_raid_threshold=_Value(5), joinwatch_raid_join_window_minutes=_Value(120))
+            store = _history_store(directory)
+            owner = groups.JoinwatchGroups(SimpleNamespace(config=SimpleNamespace(guild=lambda _: cfg), _case_store=store))
+            await owner.set_raid(guild, True)
+
+            async def join(uid, minute):
+                return await owner.observe(SimpleNamespace(id=uid, guild=guild), now=now + timedelta(minutes=minute))
+
+            other = base - (86400000 << 22)
+            for uid, minute in ((other, -50), (other + 1, -30)):
+                await join(uid, minute)
+            for index, minute in enumerate((0, 300, 600, 900, 1200)):
+                peers, active = await join(base + index, minute)
+            self.assertEqual(peers, tuple(range(base, base + 5)))
+            self.assertFalse(active)
+            self.assertEqual(store.raid_until(guild.id), 0)
+
+            for index, minute in enumerate((1210, 1220, 1230, 1320), start=5):
+                await join(base + index, minute)
+            self.assertEqual(set(store.raid_queue(guild.id)), set(range(base + 4, base + 9)))
+            deadline = int((now + timedelta(minutes=1335)).timestamp())
+            self.assertEqual(store.raid_until(guild.id), deadline)
+            await join(other + 2, 1333)
+            self.assertEqual(store.raid_until(guild.id), deadline)
+            await join(base + 9, 1334)
+            self.assertEqual(store.raid_until(guild.id), deadline + 14 * 60)
 
     async def test_disarming_an_active_raid_logs_the_end_once(self):
         with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)):
