@@ -7352,11 +7352,18 @@ class NHMisc(commands.Cog):
         guild = self.bot.get_guild(payload.guild_id)
         if guild is None:
             return
-        member = payload.member if delta > 0 else guild.get_member(payload.user_id)
-        if member is not None and member.bot:
-            return
         emoji = next((emoji for emoji in guild.emojis if emoji.id == payload.emoji.id), None)
         if emoji is None:
+            return
+        user = payload.member if delta > 0 else guild.get_member(payload.user_id)
+        if user is None:
+            user = self.bot.get_user(payload.user_id)
+        if user is None:
+            try:
+                user = await self.bot.fetch_user(payload.user_id)
+            except discord.HTTPException:
+                return
+        if user.bot:
             return
         async with self._activity_guild_locks.setdefault(guild.id, asyncio.Lock()):
             today = self._utc_today()
