@@ -2358,6 +2358,11 @@ class Honeypot(commands.Cog):
         """Show or set how many matching accounts start a server raid"""
         await joinwatch_commands.raid_threshold(self, ctx, accounts)
 
+    @joinwatch.command(name="raidwindow", usage="[minutes]")
+    async def joinwatch_raid_window(self, ctx: commands.Context, minutes: int | None = None) -> None:
+        """Show or set the first-join window for detecting a raid"""
+        await joinwatch_commands.raid_window(self, ctx, minutes)
+
     @joinwatch.group(name="groups", invoke_without_command=True)
     async def joinwatch_groups(self, ctx: commands.Context) -> None:
         """Configure detection of groups with nearby account-creation times"""

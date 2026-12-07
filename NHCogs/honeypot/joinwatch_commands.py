@@ -24,6 +24,7 @@ from . import joinwatch_publication, joinwatch_state
 from .captcha_commands import check_configuration
 from .joinwatch_groups import (
     MAX_HISTORY_BYTES,
+    MAX_JOIN_WINDOW_MINUTES,
     MAXIMUM_GROUP_ACCOUNTS,
     MINIMUM_GROUP_ACCOUNTS,
     GroupCriteria,
@@ -415,6 +416,7 @@ async def config_joinwatch(cog, ctx: commands.Context) -> None:
         f"  CAPTCHA for new joins: {str(guild_settings.joinwatch_captcha_enabled).lower()}",
         f"  Group rule: {str(guild_settings.joinwatch_groups_enabled).lower()}",
         f"  Raid start threshold: {guild_settings.joinwatch_raid_threshold} matching accounts",
+        f"  Raid join window: {guild_settings.joinwatch_raid_join_window_minutes} minutes",
         f"  Group criteria: {guild_settings.joinwatch_groups_minimum_accounts} accounts / {guild_settings.joinwatch_groups_join_window_minutes} minutes / {guild_settings.joinwatch_groups_creation_distance_hours} hours",
     ]
     await ctx.send(_("Joinwatch config:\n") + box("\n".join(lines)))
@@ -460,6 +462,20 @@ async def raid_threshold(cog, ctx, accounts):
         await setting.set(accounts)
     message = f"Raid start threshold: {await setting()} matching accounts"
     if accounts is None:
+        message += f"\n`{ctx.clean_prefix}{ctx.command.qualified_name} {ctx.command.usage}`"
+    await ctx.send(message, allowed_mentions=discord.AllowedMentions.none())
+
+
+async def raid_window(cog, ctx, minutes):
+    if not await _require_private(cog, ctx):
+        return
+    setting = cog.config.guild(ctx.guild).joinwatch_raid_join_window_minutes
+    if minutes is not None:
+        if not 1 <= minutes <= MAX_JOIN_WINDOW_MINUTES:
+            raise commands.UserFeedbackCheckFailure(f"Choose between 1 and {MAX_JOIN_WINDOW_MINUTES} minutes")
+        await setting.set(minutes)
+    message = f"Raid join window: {await setting()} minutes"
+    if minutes is None:
         message += f"\n`{ctx.clean_prefix}{ctx.command.qualified_name} {ctx.command.usage}`"
     await ctx.send(message, allowed_mentions=discord.AllowedMentions.none())
 

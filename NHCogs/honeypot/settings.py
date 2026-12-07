@@ -195,6 +195,7 @@ DEFAULTS: Mapping[str, object] = MappingProxyType(
         "captcha_panel_message_id": None,
         "joinwatch_groups_enabled": False,
         "joinwatch_raid_threshold": 5,
+        "joinwatch_raid_join_window_minutes": 120,
         "joinwatch_groups_minimum_accounts": 5,
         "joinwatch_groups_join_window_minutes": 15,
         "joinwatch_groups_creation_distance_hours": 6,
@@ -424,6 +425,7 @@ class GuildSettings:
     captcha_panel_message_id: int | None
     joinwatch_groups_enabled: bool
     joinwatch_raid_threshold: int
+    joinwatch_raid_join_window_minutes: int
     joinwatch_groups_minimum_accounts: int
     joinwatch_groups_join_window_minutes: int
     joinwatch_groups_creation_distance_hours: int
@@ -528,6 +530,7 @@ class GuildSettings:
             captcha_panel_message_id=_optional_int(raw, "captcha_panel_message_id"),
             joinwatch_groups_enabled=_bool(raw, "joinwatch_groups_enabled"),
             joinwatch_raid_threshold=_int(raw, "joinwatch_raid_threshold"),
+            joinwatch_raid_join_window_minutes=_int(raw, "joinwatch_raid_join_window_minutes"),
             joinwatch_groups_minimum_accounts=_int(raw, "joinwatch_groups_minimum_accounts"),
             joinwatch_groups_join_window_minutes=_int(raw, "joinwatch_groups_join_window_minutes"),
             joinwatch_groups_creation_distance_hours=_int(raw, "joinwatch_groups_creation_distance_hours"),

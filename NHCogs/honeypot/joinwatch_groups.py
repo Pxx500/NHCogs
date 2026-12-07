@@ -362,21 +362,23 @@ class JoinwatchGroups:
             extend = False
             if inserted and (group_enabled or until is not None):
                 criteria = await self._read_criteria(guild)
-                threshold = await cfg.joinwatch_raid_threshold() if until is not None else criteria.minimum_accounts
+                raid_window = await cfg.joinwatch_raid_join_window_minutes() if until is not None else 0
+                minutes = max(criteria.join_window_minutes if group_enabled else 0, raid_window)
                 window = await asyncio.to_thread(store.observations_since, guild.id,
-                                                 observed - timedelta(minutes=criteria.join_window_minutes))
-                rows = (JoinObservation(uid, utc_timestamp(stamp), created_at(uid)) for uid, stamp in window)
-                peers = match_cohort(rows, JoinObservation(member.id, observed, created_at(member.id)),
-                                     replace(criteria, minimum_accounts=min(threshold, criteria.minimum_accounts)))
-                if len(peers) >= criteria.minimum_accounts:
-                    matches = peers
+                                                 observed - timedelta(minutes=minutes))
+                rows = [JoinObservation(uid, utc_timestamp(stamp), created_at(uid)) for uid, stamp in window]
+                trigger = JoinObservation(member.id, observed, created_at(member.id))
+                if group_enabled:
+                    matches = match_cohort(rows, trigger, criteria)
                 if until is not None:
-                    if observed.timestamp() < until:
-                        extend = bool(matches)
-                    elif len(peers) >= threshold:
-                        first = next(stamp for uid, stamp in window if uid == peers[0])
-                        backfill_from = int((utc_timestamp(first) - RAID_LOOKBACK).timestamp())
-                        extend = True
+                    active = observed.timestamp() < until
+                    minimum = criteria.minimum_accounts if active else await cfg.joinwatch_raid_threshold()
+                    raid_criteria = replace(criteria, join_window_minutes=raid_window, minimum_accounts=minimum)
+                    raid_peers = match_cohort(rows, trigger, raid_criteria)
+                    extend = bool(raid_peers)
+                    if raid_peers and not active:
+                        first = next(row.first_joined_at for row in rows if row.user_id == raid_peers[0])
+                        backfill_from = int((first - RAID_LOOKBACK).timestamp())
             if until is None:
                 return matches, False
             deadline = int((observed + RAID_QUIET).timestamp()) if extend else None
@@ -404,7 +406,8 @@ class JoinwatchGroups:
                 if not channel or not self.cog._channel_is_private(guild, channel):
                     deferred.add(guild_id)
                     continue
-                await channel.send(message, allowed_mentions=discord.AllowedMentions.none())
+                heading = f"# JoinWatch {message.removeprefix('JoinWatch ').title()}"
+                await channel.send(heading, allowed_mentions=discord.AllowedMentions.none())
                 await asyncio.to_thread(store.acknowledge_raid_notice, notice_id)
             except Exception:
                 logging.getLogger(__name__).exception("Could not publish raid notice for guild %s", guild_id)
