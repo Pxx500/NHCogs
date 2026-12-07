@@ -293,7 +293,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
                 id=20,
                 guild=guild,
                 mention="<#20>",
-                permissions_for=lambda member: SimpleNamespace(view_channel=True, manage_messages=True),
+                permissions_for=lambda member: SimpleNamespace(view_channel=True, manage_messages=member is guild.me),
             )
             guild.get_channel = lambda channel_id: gallery if channel_id == gallery.id else None
             ctx = SimpleNamespace(
@@ -418,7 +418,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
             try:
                 message = SimpleNamespace(
                     guild=SimpleNamespace(id=10),
-                    channel=SimpleNamespace(id=20),
+                    channel=SimpleNamespace(id=20, permissions_for=lambda member: SimpleNamespace(manage_messages=False)),
                     author=SimpleNamespace(id=60, bot=True), webhook_id=None,
                     attachments=[],
                     is_system=lambda: False,
@@ -512,7 +512,8 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
                     signed = f"{slash_response_header('/cc', user, 'cat')}\n{body}"
                     message = SimpleNamespace(
                         author=SimpleNamespace(id=author_id), guild=guild,
-                        channel=SimpleNamespace(id=20), is_system=lambda: False, attachments=[], embeds=[],
+                        channel=SimpleNamespace(id=20, permissions_for=lambda member: SimpleNamespace(manage_messages=False)),
+                        is_system=lambda: False, attachments=[], embeds=[],
                         content="" if component else signed,
                         components=[SimpleNamespace(content=signed)] if component else [],
                     )
@@ -543,7 +544,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
             with mock.patch.object(module.discord, "Member", Member):
                 for author, webhook, content, attachments, action in (
                     (Member(id=50, bot=True), None, "gallery enabled", (), "delete message without gallery media"),
-                    (Member(id=60, bot=False), None, "!nhmod gallery", (), "delete message without gallery media"),
+                    (Member(id=60, bot=False), None, "!nhmod gallery", (), None),
                     (Member(id=63, bot=False), None, "!nhmod gallery", (), None),
                     (Member(id=63, bot=False), None, "blocked", (), "delete filtered message"),
                     (Member(id=62, bot=True), None, "other bot", (), "delete message without gallery media"),
@@ -573,6 +574,8 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
             await subject.nhmod_gallery_role.callback(subject, ctx, role="clear")
             self.assertIsNone((await subject._settings_store.load_galleries())[10].role_id)
             await subject.nhmod_gallery_time.callback(subject, ctx, 5)
+            guild.get_channel = lambda channel_id: channel
+            guild.get_member = lambda member_id: None
             message = SimpleNamespace(guild=guild, channel=channel, author=Member(id=63, bot=False),
                                       content="plain text", embeds=[], components=[], attachments=[], is_system=lambda: False,
                                       delete=mock.AsyncMock())
@@ -580,6 +583,16 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
                 await subject.on_message(message)
                 sleep.assert_awaited_once_with(5)
                 message.delete.assert_awaited_once()
+
+            # A role granted during the delay is visible on the cached member
+            guild.get_member = lambda member_id: Member(id=member_id, can_manage=True)
+            channel.permissions_for = lambda member: SimpleNamespace(manage_messages=member.can_manage)
+            message.author = Member(id=61, bot=False, can_manage=False)
+            message.delete.reset_mock()
+            with mock.patch.object(module.discord, "Member", Member), mock.patch.object(module.asyncio, "sleep", new_callable=mock.AsyncMock) as sleep:
+                await subject.on_message(message)
+                sleep.assert_awaited_once_with(5)
+                message.delete.assert_not_awaited()
 
     async def test_message_filter_deletes_case_insensitive_substring_matches(self):
         with loaded_nhmoderation() as module:

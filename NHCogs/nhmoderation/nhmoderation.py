@@ -199,7 +199,10 @@ class NHModeration(commands.Cog):
         if not (message.content or message.embeds or message.components or message.poll is not None):
             return
         role_id = settings.role_id
-        if role_id and isinstance(message.author, discord.Member) and message.author.get_role(role_id):
+        if isinstance(message.author, discord.Member) and (
+            message.channel.permissions_for(message.author).manage_messages
+            or (role_id and message.author.get_role(role_id))
+        ):
             return
         if delay := settings.delay:
             waiter = asyncio.create_task(asyncio.sleep(delay))
@@ -208,10 +211,19 @@ class NHModeration(commands.Cog):
                 await waiter
             finally:
                 self._gallery_waiters.discard(waiter)
-            if (message.channel.id not in self._galleries.get(message.guild.id, GallerySettings()).channels
-                    or not available(self.bot, "message_content")):
+            if not self._can_delete_after_gallery_delay(message):
                 return
         await self._delete_moderated_message(message, "delete message without gallery media")
+
+    def _can_delete_after_gallery_delay(self, message: discord.Message) -> bool:
+        settings = self._galleries.get(message.guild.id)
+        if not settings or message.channel.id not in settings.channels or not available(self.bot, "message_content"):
+            return False
+        if isinstance(message.author, discord.Member):
+            channel = message.guild.get_channel(message.channel.id)
+            member = message.guild.get_member(message.author.id) or message.author
+            return channel is not None and not channel.permissions_for(member).manage_messages
+        return True
 
     @commands.Cog.listener()
     async def on_message_edit(
