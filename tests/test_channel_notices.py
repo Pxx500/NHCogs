@@ -66,13 +66,47 @@ class ChannelNoticeTests(unittest.IsolatedAsyncioTestCase):
             channel.get_partial_message.return_value.delete = mock.AsyncMock()
             await cog.notices.approve(channel, "notice")
             first = asyncio.create_task(cog.notices.refresh(channel, 101))
-            with mock.patch("NHCogs.nhmoderation.notices.REFRESH_DELAY_SECONDS", 0):
+            with mock.patch("NHCogs.nhmoderation.notices.DEFAULT_REFRESH_DELAY_SECONDS", 0):
                 await asyncio.sleep(0)
                 await cog.notices.refresh(channel, 102)
                 await first
             self.assertEqual(channel.send.await_count, 2)
             channel.get_partial_message.assert_called_once_with(100)
             self.assertFalse(cog.notices.pending)
+
+    async def test_per_channel_limits_survive_reload_and_apply_on_the_next_batch(self):
+        with loaded_nhmoderation() as module:
+            cog, ctx, channel, _ = world(module)
+            other = SimpleNamespace(id=21, guild=ctx.guild)
+            ctx.clean_prefix = "!"
+            ctx.command = module.NHModeration.nhmod_notice_refresh
+            update = ctx.command.callback
+            await update(cog, ctx, channel)
+            self.assertIn("30 s or 5 messages", ctx.send.await_args.args[0])
+            self.assertIn("!nhmod notice refresh <channel> <seconds> <messages>", ctx.send.await_args.args[0])
+            await update(cog, ctx, channel, 1, 2)
+            for args in ((1,), (0, 3), (3, 0)):
+                with self.assertRaises(module.commands.UserFeedbackCheckFailure):
+                    await update(cog, ctx, channel, *args)
+            reloaded = module.ChannelNotices(cog.config)
+            self.assertEqual(await reloaded.refresh_settings(other), (30, 5))
+            self.assertEqual(await reloaded.refresh_settings(channel), (1, 2))
+            channel.send.side_effect = [SimpleNamespace(id=n) for n in (100, 110, 120, 130)]
+            channel.get_partial_message.return_value.delete = mock.AsyncMock()
+            await cog.notices.approve(channel, "notice")
+            await asyncio.wait_for(cog.notices.refresh(channel, 101), 3)
+            self.assertEqual(channel.send.await_count, 2)
+            await update(cog, ctx, channel, 60, 2)
+            pending = asyncio.create_task(cog.notices.refresh(channel, 111))
+            await asyncio.sleep(0)
+            await update(cog, ctx, channel, 60, 1)
+            self.assertEqual(channel.send.await_count, 2)
+            await cog.notices.refresh(channel, 112)
+            await asyncio.wait_for(pending, 1)
+            await asyncio.wait_for(cog.notices.refresh(channel, 121), 1)
+            self.assertEqual(channel.send.await_count, 4)
+            await cog.notices.clear(channel, deleted=True)
+            self.assertEqual(await cog.notices.refresh_settings(channel), (30, 5))
 
     async def test_pending_refresh_cannot_repost_cleared_or_replaced_notice(self):
         with loaded_nhmoderation() as module:

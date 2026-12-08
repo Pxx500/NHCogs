@@ -866,6 +866,27 @@ class NHModeration(commands.Cog):
             message, view=view, mention_author=False, allowed_mentions=discord.AllowedMentions.none(),
         )
 
+    @nhmod_notice.command(name="refresh", usage="<channel> [seconds messages]")
+    async def nhmod_notice_refresh(
+        self, ctx: commands.Context, channel: discord.TextChannel, seconds: int = None, messages: int = None
+    ) -> None:
+        """Show the refresh settings or set both limits for a channel"""
+        require_notice_permissions(ctx.guild, channel, ctx.author)
+        syntax = f"`{ctx.clean_prefix}{ctx.command.qualified_name} <channel> <seconds> <messages>`"
+        if seconds is None and messages is None:
+            seconds, messages = await self.notices.refresh_settings(channel)
+            suffix = f"\n{syntax}"
+        else:
+            if seconds is None or messages is None:
+                raise commands.UserFeedbackCheckFailure(f"Enter both limits: {syntax}")
+            await self.notices.set_refresh(channel, seconds, messages)
+            suffix = ""
+        unit = "message" if messages == 1 else "messages"
+        await ctx.send(
+            f"{channel.mention}: {seconds} s or {messages} {unit}, whichever comes first{suffix}",
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
     @nhmod_notice.command(name="clear", usage="<channel>")
     async def nhmod_notice_clear(self, ctx: commands.Context, channel: discord.TextChannel) -> None:
         """Remove the notice from a channel"""

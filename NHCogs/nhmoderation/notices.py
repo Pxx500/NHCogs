@@ -12,12 +12,13 @@ from redbot.core import commands
 
 MAX_NOTICE_LENGTH = 2000
 MAX_BUTTON_LABEL = 80
-REFRESH_DELAY_SECONDS = 30
-REFRESH_MESSAGE_COUNT = 5
+DEFAULT_REFRESH_DELAY_SECONDS = 30
+DEFAULT_REFRESH_MESSAGE_COUNT = 5
 
 
 @dataclass
 class PendingRefresh:
+    message_limit: int
     message_ids: set[int] = field(default_factory=set)
     ready: asyncio.Event = field(default_factory=asyncio.Event)
 
@@ -103,6 +104,18 @@ class ChannelNotices:
             notice = self.active.get(channel_id)
             return notice is not None and message.id == notice["message"]
 
+    async def refresh_settings(self, channel: discord.TextChannel) -> tuple[int, int]:
+        settings = await self.config.guild(channel.guild).get_raw("notice_refresh", str(channel.id), default={})
+        return (settings.get("seconds", DEFAULT_REFRESH_DELAY_SECONDS),
+                settings.get("messages", DEFAULT_REFRESH_MESSAGE_COUNT))
+
+    async def set_refresh(self, channel: discord.TextChannel, seconds: int, messages: int) -> None:
+        if seconds < 1 or messages < 1:
+            raise commands.UserFeedbackCheckFailure("Enter at least 1 second and 1 message")
+        await self.config.guild(channel.guild).set_raw(
+            "notice_refresh", str(channel.id), value={"seconds": seconds, "messages": messages}
+        )
+
     async def refresh(self, channel: discord.TextChannel, message_id: int) -> None:
         async with self.lock(channel.id):
             notice = self.active.get(channel.id)
@@ -111,16 +124,20 @@ class ChannelNotices:
             if batch := self.pending.get(channel.id):
                 if not batch.ready.is_set():
                     batch.message_ids.add(message_id)
-                    if len(batch.message_ids) >= REFRESH_MESSAGE_COUNT:
+                    if len(batch.message_ids) >= batch.message_limit:
                         batch.ready.set()
                 return
-            batch = PendingRefresh({message_id})
+            seconds, message_limit = await self.refresh_settings(channel)
+            if message_limit == 1:
+                await self._publish(channel, notice["text"])
+                return
+            batch = PendingRefresh(message_limit, {message_id})
             self.pending[channel.id] = batch
 
         # The first listener waits. Later messages can wake it but never restart its timer
         try:
             with suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(batch.ready.wait(), REFRESH_DELAY_SECONDS)
+                await asyncio.wait_for(batch.ready.wait(), seconds)
             async with self.lock(channel.id):
                 if self.pending.get(channel.id) is batch:
                     await self._publish(channel, notice["text"])
@@ -138,6 +155,8 @@ class ChannelNotices:
 
     async def clear(self, channel, *, deleted=False):
         async with self.lock(channel.id):
+            if deleted:
+                await self.config.guild(channel.guild).clear_raw("notice_refresh", str(channel.id))
             if notice := self.active.get(channel.id):
                 if not deleted:
                     await self._remove_previous(channel, notice)

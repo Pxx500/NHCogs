@@ -76,13 +76,14 @@ The `nhmod` root, all maintenance commands, and BanChart require Manage Messages
 |---|---|
 | `[p]nhmod notice` | Show the notice commands |
 | `[p]nhmod notice set <channel> <message>` | Preview a notice as a reply to your command |
+| `[p]nhmod notice refresh <channel> [seconds messages]` | Show the channel’s limits, or set both to positive whole numbers |
 | `[p]nhmod notice clear <channel>` | Stop reposting and remove the current notice |
 
 Set and clear require Manage Messages in the target channel. The bot needs View Channel, Send Messages and Read Message History there. Enter the notice after the channel, or start it on the next line. Markdown, line breaks, indentation and custom emoji are sent exactly as entered. Mentions in the preview and notice do not ping anyone.
 
 Only the moderator who opened the preview can use its buttons. **Approve** publishes the notice. **Reject** discards the preview. The preview expires after five minutes. Each channel keeps its own approved notice at the bottom as new messages arrive. The bot stores the approved text and its message ID until the notice is cleared, the channel is deleted or the bot leaves the server.
 
-After the first new message, the bot waits 30 seconds or until five new messages have arrived in that channel, whichever comes first. Approving a notice publishes it immediately.
+By default the bot refreshes 30 seconds after the first new message or on the fifth new message, whichever comes first. For example, `[p]nhmod notice refresh #memes 60 10` sets those limits to 60 seconds and 10 messages for that channel. New limits apply from the next batch. Approving a notice publishes it immediately.
 
 ## Gallery channels
 
