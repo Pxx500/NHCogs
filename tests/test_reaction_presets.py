@@ -138,14 +138,14 @@ class ReactionPresetTests(unittest.IsolatedAsyncioTestCase):
             guild.me = SimpleNamespace(id=50)
 
             await subject.nhmod_reactions_toggle.callback(subject, ctx, True)
-            self.assertIn("Automatic reactions are on.", ctx.send.await_args.args[0])
+            self.assertEqual("Automatic reactions are on", ctx.send.await_args.args[0])
             stored = await subject._settings_store.load_reaction_presets()
             self.assertEqual(stored[10].channels, frozenset({20}))
             self.assertEqual(stored[10].emojis, ("😂",))
             self.assertTrue(stored[10].enabled)
 
             await subject.nhmod_reactions_emoji_clear.callback(subject, ctx)
-            self.assertEqual(ctx.send.await_args.args[0], "Reaction list cleared.")
+            self.assertEqual(ctx.send.await_args.args[0], "Reaction list cleared")
             cleared = (await subject._settings_store.load_reaction_presets())[10]
             self.assertEqual(cleared.emojis, ())
             self.assertEqual(cleared.channels, frozenset({20}))

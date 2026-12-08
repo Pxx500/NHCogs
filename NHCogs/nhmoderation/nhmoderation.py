@@ -85,7 +85,7 @@ def gallery_message_text(message: discord.Message, bot_user: discord.ClientUser 
 
 
 class NHModeration(commands.Cog):
-    """Store moderation history, render charts, enforce message rules, and add automatic reactions."""
+    """Store moderation history, render charts, enforce message rules, and add automatic reactions"""
 
     CONFIG_IDENTIFIER = 205192943327321000143939875896557571751
 
@@ -855,7 +855,7 @@ class NHModeration(commands.Cog):
             current = self._reaction_presets.get(ctx.guild.id, ReactionPresetSettings()).enabled
             state = "on" if current else "off"
             await ctx.send(
-                f"Automatic reactions are {state}.\n"
+                f"Automatic reactions are {state}\n"
                 f"`{ctx.clean_prefix}{ctx.command.qualified_name} {public_usage(ctx.command)}`",
                 allowed_mentions=discord.AllowedMentions.none(),
             )
@@ -863,15 +863,15 @@ class NHModeration(commands.Cog):
         await self._update_reactions(ctx.guild.id, lambda settings: replace(settings, enabled=enabled))
         settings = self._reaction_presets.get(ctx.guild.id, ReactionPresetSettings())
         if not enabled:
-            await ctx.send("Automatic reactions are off.")
+            await ctx.send("Automatic reactions are off")
             return
         missing = []
         if not settings.channels:
             missing.append("a channel")
         if not settings.emojis:
             missing.append("an emoji")
-        suffix = f" Add {' and '.join(missing)} before messages receive reactions." if missing else ""
-        await ctx.send(f"Automatic reactions are on.{suffix}")
+        suffix = f", but add {' and '.join(missing)} before messages receive reactions" if missing else ""
+        await ctx.send(f"Automatic reactions are on{suffix}")
 
     @nhmod_reactions.group(name="channel", invoke_without_command=True)
     async def nhmod_reactions_channel(self, ctx: commands.Context) -> None:
@@ -889,10 +889,10 @@ class NHModeration(commands.Cog):
         if channel.guild.id != ctx.guild.id:
             raise commands.UserFeedbackCheckFailure("Choose a text channel in this server")
         if not can_seed_reactions(channel, ctx.guild.me):
-            raise commands.UserFeedbackCheckFailure(f"I need View Channel, Read Message History and Add Reactions in {channel.mention}.")
+            raise commands.UserFeedbackCheckFailure(f"I need View Channel, Read Message History and Add Reactions in {channel.mention}")
         await self._set_reaction_channel(ctx.guild, channel.id, enabled=True)
         await ctx.send(
-            f"Added {channel.mention}.",
+            f"Added {channel.mention}",
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
@@ -903,7 +903,7 @@ class NHModeration(commands.Cog):
         """Remove a channel from automatic reactions"""
         if isinstance(channel, int):
             if channel not in self._reaction_presets.get(ctx.guild.id, ReactionPresetSettings()).channels:
-                raise commands.UserFeedbackCheckFailure("That channel is not on the reaction list.")
+                raise commands.UserFeedbackCheckFailure("That channel is not on the reaction list")
             channel_id, label = channel, str(channel)
         else:
             if channel.guild.id != ctx.guild.id:
@@ -911,7 +911,7 @@ class NHModeration(commands.Cog):
             channel_id, label = channel.id, channel.mention
         await self._set_reaction_channel(ctx.guild, channel_id, enabled=False)
         await ctx.send(
-            f"Removed {label}.",
+            f"Removed {label}",
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
@@ -943,7 +943,7 @@ class NHModeration(commands.Cog):
     async def nhmod_reactions_emoji_clear(self, ctx: commands.Context) -> None:
         """Clear the reaction list"""
         await self._update_reactions(ctx.guild.id, lambda settings: replace(settings, emojis=()))
-        await ctx.send("Reaction list cleared.")
+        await ctx.send("Reaction list cleared")
 
     def _reaction_channel_listing(self, guild: discord.Guild) -> str:
         channels = self._reaction_presets.get(guild.id, ReactionPresetSettings()).channels
@@ -955,7 +955,7 @@ class NHModeration(commands.Cog):
     def _reaction_emoji_listing(self, guild_id: int) -> str:
         emojis = self._reaction_presets.get(guild_id, ReactionPresetSettings()).emojis
         if not emojis:
-            return "No emoji configured."
+            return "No emoji configured"
         return " ".join(emojis)
 
     async def _clear_reaction_presets(self, guild_id: int) -> None:

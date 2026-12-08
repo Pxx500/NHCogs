@@ -26,22 +26,22 @@ def parse_reaction_order(guild: discord.Guild, text: str) -> tuple[str, ...]:
     for match in _CUSTOM_EMOJI.finditer(text):
         emoji = guild.get_emoji(int(match[1]))
         if emoji is None:
-            raise commands.UserFeedbackCheckFailure("Choose custom emoji from this server.")
+            raise commands.UserFeedbackCheckFailure("Choose custom emoji from this server")
         spans.append((match.start(), match.end(), str(emoji)))
 
     order = []
     end = 0
     for start, stop, token in sorted(spans):
         if text[end:start].strip():
-            raise commands.UserFeedbackCheckFailure("Enter only emoji, together or separated by spaces.")
+            raise commands.UserFeedbackCheckFailure("Enter only emoji, together or separated by spaces")
         order.append(token)
         end = stop
     if not order or text[end:].strip():
-        raise commands.UserFeedbackCheckFailure("Enter only emoji, together or separated by spaces.")
+        raise commands.UserFeedbackCheckFailure("Enter only emoji, together or separated by spaces")
     if len(order) > MAX_PRESET_REACTIONS:
-        raise commands.UserFeedbackCheckFailure(f"Choose up to {MAX_PRESET_REACTIONS} emoji.")
+        raise commands.UserFeedbackCheckFailure(f"Choose up to {MAX_PRESET_REACTIONS} emoji")
     if len({_emoji_key(token.replace("\ufe0f", "")) for token in order}) != len(order):
-        raise commands.UserFeedbackCheckFailure("Use each emoji once.")
+        raise commands.UserFeedbackCheckFailure("Use each emoji once")
     return tuple(order)
 
 
