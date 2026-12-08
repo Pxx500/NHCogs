@@ -1471,6 +1471,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
     async def test_cog_unload_cancels_and_awaits_every_owned_task(self):
         with loaded_nhmoderation() as module:
             subject = object.__new__(module.NHModeration)
+            subject.notices = module.ChannelNotices(None)
             started = asyncio.Event()
             finished = asyncio.Event()
 

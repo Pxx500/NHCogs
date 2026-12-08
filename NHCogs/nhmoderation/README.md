@@ -82,6 +82,8 @@ Set and clear require Manage Messages in the target channel. The bot needs View 
 
 Only the moderator who opened the preview can use its buttons. **Approve** publishes the notice. **Reject** discards the preview. The preview expires after five minutes. Each channel keeps its own approved notice at the bottom as new messages arrive. The bot stores the approved text and its message ID until the notice is cleared, the channel is deleted or the bot leaves the server.
 
+After the first new message, the bot waits 30 seconds or until five new messages have arrived in that channel, whichever comes first. Approving a notice publishes it immediately.
+
 ## Gallery channels
 
 | Command | Description |
@@ -132,7 +134,7 @@ Paste up to 20 different emoji together or separated by spaces. You can mix Unic
 
 Give the bot View Channel, Read Message History and Add Reactions. To limit members to existing reactions, deny Add Reactions for `@everyone` and grant it to the bot.
 
-The bot reacts after phrase and gallery filtering. It skips its own messages, system notices and threads. Automatic reactions work without the Message Content intent.
+The bot reacts after phrase and gallery filtering. It skips messages from all bots, system notices and threads. Automatic reactions work without the Message Content intent.
 
 To flag posts for review, choose an alert channel and a flag emoji. For example, run `[p]nhmod reactions alert channel #auto-mod` and `[p]nhmod reactions alert emoji 🚩`. When automatic reactions are on, the bot watches only the configured reaction channels. By default, 10 distinct people flagging the same message trigger one alert with its link. For example, `[p]nhmod reactions alert threshold 5` sends the alert on the fifth flag. Normal and super reactions from the same person count once. The bot needs the server reaction events intent and permission to send messages in the alert channel. Alerts mention no one.
 

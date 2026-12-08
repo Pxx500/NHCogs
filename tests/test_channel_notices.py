@@ -34,13 +34,20 @@ class ChannelNoticeTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(kwargs["allowed_mentions"].everyone or kwargs["allowed_mentions"].users)
             self.assertFalse(kwargs["mention_author"])
             channel.send.assert_not_awaited()
-            channel.send.side_effect = [SimpleNamespace(id=100), SimpleNamespace(id=104)]
+            channel.send.side_effect = [SimpleNamespace(id=100), SimpleNamespace(id=106)]
             channel.get_partial_message.return_value.delete = mock.AsyncMock()
             view = kwargs["view"]
             await view.approve(interaction, None)
             await view.approve(interaction, None)
             self.assertEqual(channel.send.await_count, 1)
-            await asyncio.gather(*(cog.notices.refresh(channel, n) for n in (100, 101, 102, 103, 104)))
+            waiting = asyncio.create_task(cog.notices.refresh(channel, 101))
+            await asyncio.sleep(0)
+            for n in (100, 101, 102, 103, 104):
+                await cog.notices.refresh(channel, n)
+            self.assertEqual(channel.send.await_count, 1)
+            await cog.notices.refresh(channel, 105)
+            await asyncio.wait_for(waiting, 1)
+            await cog.notices.refresh(channel, 106)
             self.assertEqual([call.args for call in channel.send.await_args_list], [(body,), (body,)])
             for call in channel.send.await_args_list:
                 self.assertFalse(call.kwargs["allowed_mentions"].everyone or call.kwargs["allowed_mentions"].roles)
@@ -49,8 +56,39 @@ class ChannelNoticeTests(unittest.IsolatedAsyncioTestCase):
             reloaded.load(await cog.config.all_guilds())
             self.assertEqual(reloaded.active[channel.id]["text"], body)
             await reloaded.clear(channel)
-            channel.get_partial_message.assert_called_with(104)
+            channel.get_partial_message.assert_called_with(106)
             self.assertIsNone(await cog.config.guild(ctx.guild).get_raw("notices", str(channel.id), default=None))
+
+    async def test_first_message_deadline_survives_more_messages(self):
+        with loaded_nhmoderation() as module:
+            cog, _, channel, _ = world(module)
+            channel.send.side_effect = [SimpleNamespace(id=100), SimpleNamespace(id=105)]
+            channel.get_partial_message.return_value.delete = mock.AsyncMock()
+            await cog.notices.approve(channel, "notice")
+            first = asyncio.create_task(cog.notices.refresh(channel, 101))
+            with mock.patch("NHCogs.nhmoderation.notices.REFRESH_DELAY_SECONDS", 0):
+                await asyncio.sleep(0)
+                await cog.notices.refresh(channel, 102)
+                await first
+            self.assertEqual(channel.send.await_count, 2)
+            channel.get_partial_message.assert_called_once_with(100)
+            self.assertFalse(cog.notices.pending)
+
+    async def test_pending_refresh_cannot_repost_cleared_or_replaced_notice(self):
+        with loaded_nhmoderation() as module:
+            cog, _, channel, _ = world(module)
+            channel.send.side_effect = [SimpleNamespace(id=100), SimpleNamespace(id=110)]
+            channel.get_partial_message.return_value.delete = mock.AsyncMock()
+            await cog.notices.approve(channel, "first")
+            pending = asyncio.create_task(cog.notices.refresh(channel, 101))
+            await asyncio.sleep(0)
+            await cog.notices.approve(channel, "second")
+            await asyncio.wait_for(pending, 1)
+            pending = asyncio.create_task(cog.notices.refresh(channel, 111))
+            await asyncio.sleep(0)
+            await cog.notices.clear(channel)
+            await asyncio.wait_for(pending, 1)
+            self.assertEqual(channel.send.await_count, 2)
 
     async def test_reject_timeout_and_lost_permissions_keep_previous_notice(self):
         with loaded_nhmoderation() as module:

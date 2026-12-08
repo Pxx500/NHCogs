@@ -387,6 +387,10 @@ class ReactionPresetTests(unittest.IsolatedAsyncioTestCase):
             message.add_reaction.assert_not_awaited()
 
             message.author = SimpleNamespace(id=61, bot=True)
+            await subject.on_message(message)
+            message.add_reaction.assert_not_awaited()
+
+            message.author = SimpleNamespace(id=60, bot=False)
             message._system = True
             await subject.on_message(message)
             message.add_reaction.assert_not_awaited()

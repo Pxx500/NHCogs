@@ -167,6 +167,7 @@ class NHModeration(commands.Cog):
         )
 
     async def cog_unload(self) -> None:
+        self.notices.cancel_pending()
         tasks = [
             task
             for task in (
@@ -272,7 +273,7 @@ class NHModeration(commands.Cog):
         settings = self._reaction_presets.get(message.guild.id)
         if not settings or not settings.enabled or message.channel.id not in settings.channels or not settings.emojis:
             return
-        if message.is_system() or message.author.id == self.bot.user.id:
+        if message.is_system() or message.author.bot:
             return
         try:
             await add_preset_reactions(message, settings.emojis, self._reaction_permission_notices)
