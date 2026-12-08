@@ -1,5 +1,9 @@
 # NHCogs repository rules
 
+## Language
+
+Write all project-authored content in English, including code identifiers, comments, documentation, tests, examples and user-facing text. Preserve user-supplied content in its original language and formatting.
+
 ## Command structure
 
 - Group commands by feature. A bare group shows an overview. Put actions on explicit leaf commands. Use `invoke_without_command=True` for groups that provide an overview.
