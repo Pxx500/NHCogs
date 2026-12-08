@@ -14,6 +14,7 @@ from typing import Any
 
 from .storage import SQLiteConnectionManager, apply_migrations, finish_thread
 
+DEFAULT_ALERT_THRESHOLD = 11
 _GLOBAL_SCOPE = 0
 _MISSING = object()
 
@@ -34,6 +35,11 @@ class ReactionPresetSettings:
     emojis: tuple[str, ...] = ()
     alert_channel: int | None = None
     alert_emoji: str | None = None
+    alert_threshold: int = DEFAULT_ALERT_THRESHOLD
+
+    @property
+    def alert_people(self) -> str:
+        return "1 person" if self.alert_threshold == 1 else f"{self.alert_threshold} people"
 
 
 def _create_gallery(connection: sqlite3.Connection) -> None:
@@ -91,7 +97,14 @@ def _create_reaction_alerts(connection: sqlite3.Connection) -> None:
     )
 
 
-MIGRATIONS = (_create_gallery, _create_namespaces, _create_reaction_presets, _create_reaction_alerts)
+def _add_alert_threshold(connection: sqlite3.Connection) -> None:
+    connection.execute(
+        f"ALTER TABLE reaction_presets ADD COLUMN alert_threshold INTEGER NOT NULL DEFAULT {DEFAULT_ALERT_THRESHOLD} "
+        "CHECK (alert_threshold >= 1)"
+    )
+
+
+MIGRATIONS = (_create_gallery, _create_namespaces, _create_reaction_presets, _create_reaction_alerts, _add_alert_threshold)
 
 
 def _merge_defaults(defaults: Mapping[str, Any], stored: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -670,9 +683,10 @@ class SettingsStore:
                     _emoji_tuple(row["emojis"]),
                     row["alert_channel"],
                     row["alert_emoji"],
+                    row["alert_threshold"],
                 )
                 for row in connection.execute(
-                    "SELECT guild_id, enabled, channels, emojis, alert_channel, alert_emoji FROM reaction_presets"
+                    "SELECT guild_id, enabled, channels, emojis, alert_channel, alert_emoji, alert_threshold FROM reaction_presets"
                 )
             }
 
@@ -689,14 +703,15 @@ class SettingsStore:
                 )
                 return
             connection.execute(
-                """INSERT INTO reaction_presets (guild_id, enabled, channels, emojis, alert_channel, alert_emoji)
-                   VALUES (?, ?, ?, ?, ?, ?)
+                """INSERT INTO reaction_presets (guild_id, enabled, channels, emojis, alert_channel, alert_emoji, alert_threshold)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(guild_id) DO UPDATE SET
                        enabled = excluded.enabled,
                        channels = excluded.channels,
                        emojis = excluded.emojis,
                        alert_channel = excluded.alert_channel,
-                       alert_emoji = excluded.alert_emoji""",
+                       alert_emoji = excluded.alert_emoji,
+                       alert_threshold = excluded.alert_threshold""",
                 (
                     guild_id,
                     int(settings.enabled),
@@ -704,6 +719,7 @@ class SettingsStore:
                     json.dumps(list(settings.emojis), ensure_ascii=False),
                     settings.alert_channel,
                     settings.alert_emoji,
+                    settings.alert_threshold,
                 ),
             )
 

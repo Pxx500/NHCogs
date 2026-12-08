@@ -12,7 +12,6 @@ from redbot.core import commands
 
 log = logging.getLogger("red.NHModeration")
 MAX_PRESET_REACTIONS = 20
-ALERT_THRESHOLD = 11
 _UNKNOWN_EMOJI = 10014
 _CUSTOM_EMOJI = re.compile(r"<a?:[A-Za-z0-9_]+:([0-9]+)>")
 
@@ -93,10 +92,10 @@ async def _add_in_order(message: discord.Message, emojis: tuple[str, ...]) -> No
             log.debug("Discord rejected preset %s in channel %s: %s", token, channel_id, error)
 
 
-async def reached_alert_threshold(message: discord.Message, token: str) -> bool:
+async def reached_alert_threshold(message: discord.Message, token: str, threshold: int) -> bool:
     key = emoji_key(token)
     for reaction in message.reactions:
-        if emoji_key(str(reaction.emoji)) != key or reaction.count < ALERT_THRESHOLD:
+        if emoji_key(str(reaction.emoji)) != key or reaction.count < threshold:
             continue
         voters = set()
         for kind, count in ((discord.ReactionType.normal, reaction.normal_count),
@@ -105,6 +104,6 @@ async def reached_alert_threshold(message: discord.Message, token: str) -> bool:
                 async for user in reaction.users(type=kind, limit=None):
                     if not user.bot:
                         voters.add(user.id)
-                        if len(voters) == ALERT_THRESHOLD:
+                        if len(voters) == threshold:
                             return True
     return False

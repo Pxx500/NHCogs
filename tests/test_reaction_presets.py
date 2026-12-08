@@ -130,6 +130,51 @@ class ReactionPresetTests(unittest.IsolatedAsyncioTestCase):
                 await restarted._settings_store.clear_reaction_alerts(guild.id)
                 self.assertFalse(await restarted._settings_store.has_reaction_alert(guild.id, 30))
 
+    async def test_alert_threshold_command_and_delivery(self):
+        with loaded_nhmoderation() as module:
+            subject, ctx, guild, channel = self._world(module)
+            ctx.command = subject.nhmod_reactions_alert_threshold
+            threshold = ctx.command.callback
+            await threshold(subject, ctx)
+            self.assertIn("Alert threshold: 11 people", ctx.send.await_args.args[0])
+            self.assertIn("!nhmod reactions alert threshold [count]", ctx.send.await_args.args[0])
+            await threshold(subject, ctx, 5)
+            for invalid in (0, -1, 2 ** 63):
+                with self.assertRaises(module.commands.UserFeedbackCheckFailure):
+                    await threshold(subject, ctx, invalid)
+            self.assertEqual((await subject._settings_store.load_reaction_presets())[guild.id].alert_threshold, 5)
+
+            guild.default_role = object()
+            destination = SimpleNamespace(permissions_for=lambda _: SimpleNamespace(view_channel=False), send=mock.AsyncMock())
+            guild.get_channel = {20: channel, 21: destination}.get
+            subject.bot.get_guild = lambda _: guild
+            await subject._update_reactions(10, lambda current: module.replace(
+                current, enabled=True, channels=frozenset({20}), alert_channel=21, alert_emoji="🚩"
+            ))
+            payload = SimpleNamespace(guild_id=10, channel_id=20, message_id=30, emoji="🚩", member=None)
+            voters = [SimpleNamespace(id=n, bot=False) for n in range(4)]
+
+            async def users(**kwargs):
+                for person in voters:
+                    yield person
+
+            reaction = SimpleNamespace(emoji="🚩", count=4, normal_count=4, burst_count=0, users=users)
+            msg = SimpleNamespace(id=30, jump_url="link", reactions=[reaction])
+            channel.fetch_message = mock.AsyncMock(return_value=msg)
+            with mock.patch.object(module.discord, "ReactionType", SimpleNamespace(normal=0, burst=1), create=True):
+                await subject.on_raw_reaction_add(payload)
+                destination.send.assert_not_awaited()
+                voters.append(SimpleNamespace(id=5, bot=False))
+                reaction.count = reaction.normal_count = 5
+                await subject.on_raw_reaction_add(payload)
+                self.assertEqual(destination.send.await_args.args, ("🚩 5 people flagged a message link",))
+                await threshold(subject, ctx, 1)
+                msg.id = payload.message_id = 31
+                voters[:] = voters[:1]
+                reaction.count = reaction.normal_count = 1
+                await subject.on_raw_reaction_add(payload)
+                self.assertEqual(destination.send.await_args.args, ("🚩 1 person flagged a message link",))
+
     async def test_alert_destination_must_be_private_and_rejected_sends_can_retry(self):
         with loaded_nhmoderation() as module:
             subject, ctx, guild, channel = self._world(module)

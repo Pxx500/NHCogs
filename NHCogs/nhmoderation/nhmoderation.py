@@ -36,7 +36,6 @@ from .history import NHModerationHistory
 from .history_export import write_archive
 from .models import BanChartQuery, ModerationObservation
 from .reactions import (
-    ALERT_THRESHOLD,
     add_preset_reactions,
     can_seed_reactions,
     emoji_key,
@@ -52,6 +51,7 @@ from .synchronization import (
 )
 
 log = logging.getLogger("red.NHModeration")
+SQLITE_INTEGER_BITS = 63
 AUDIT_BATCH_SIZE = 100
 FILTER_CONFIG_EMBED_TITLE = "Message filter"
 MAX_FILTER_GROUP_NAME_LENGTH = 64
@@ -310,7 +310,7 @@ class NHModeration(commands.Cog):
         if channel is None or await self._settings_store.has_reaction_alert(guild.id, payload.message_id):
             return
         message = await channel.fetch_message(payload.message_id)
-        if not await reached_alert_threshold(message, settings.alert_emoji):
+        if not await reached_alert_threshold(message, settings.alert_emoji, settings.alert_threshold):
             return
         if self._reaction_presets.get(guild.id) != settings:
             return
@@ -321,7 +321,7 @@ class NHModeration(commands.Cog):
             return
         try:
             await destination.send(
-                f"{settings.alert_emoji} {ALERT_THRESHOLD} people flagged a message {message.jump_url}",
+                f"{settings.alert_emoji} {settings.alert_people} flagged a message {message.jump_url}",
                 allowed_mentions=discord.AllowedMentions.none(),
             )
         except discord.RateLimited:
@@ -989,14 +989,33 @@ class NHModeration(commands.Cog):
 
     @nhmod_reactions.group(name="alert", invoke_without_command=True)
     async def nhmod_reactions_alert(self, ctx: commands.Context) -> None:
-        """Notify moderators when 11 people flag a message"""
-        fields = [("Threshold", f"{ALERT_THRESHOLD} people")]
+        """Notify moderators when enough people flag a message"""
+        settings = self._reaction_presets.get(ctx.guild.id, ReactionPresetSettings())
+        fields = [("Threshold", settings.alert_people)]
         if channel_is_private(ctx.guild, ctx.channel):
-            settings = self._reaction_presets.get(ctx.guild.id, ReactionPresetSettings())
             destination = ctx.guild.get_channel(settings.alert_channel) if settings.alert_channel else None
             fields += [("Alert channel", f"#{destination.name}" if destination else "Not configured"),
                        ("Flag emoji", settings.alert_emoji or "Not configured")]
         await send_group_overview(ctx, extra_fields=fields)
+
+    @nhmod_reactions_alert.command(name="threshold", usage="[count]")
+    async def nhmod_reactions_alert_threshold(self, ctx: commands.Context, count: int | None = None) -> None:
+        """Show or set how many people must flag a message"""
+        if count is None:
+            current = self._reaction_presets.get(ctx.guild.id, ReactionPresetSettings())
+            await ctx.send(
+                f"Alert threshold: {current.alert_people}\n"
+                f"`{ctx.clean_prefix}{ctx.command.qualified_name} {public_usage(ctx.command)}`",
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+        if count < 1:
+            raise commands.UserFeedbackCheckFailure("Choose a threshold of at least 1")
+        if count.bit_length() > SQLITE_INTEGER_BITS:
+            raise commands.UserFeedbackCheckFailure("That threshold is too large")
+        await self._update_reactions(ctx.guild.id, lambda settings: replace(settings, alert_threshold=count))
+        current = self._reaction_presets.get(ctx.guild.id, ReactionPresetSettings())
+        await ctx.send(f"Alert threshold: {current.alert_people}", allowed_mentions=discord.AllowedMentions.none())
 
     @nhmod_reactions_alert.command(name="channel", usage="<channel|clear>")
     async def nhmod_reactions_alert_channel(

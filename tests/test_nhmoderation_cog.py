@@ -114,6 +114,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
                 "nhmod_reactions_toggle",
                 "nhmod_reactions_alert",
                 "nhmod_reactions_alert_channel",
+                "nhmod_reactions_alert_threshold",
                 "nhmod_reactions_alert_emoji",
                 "nhmod_reactions_channel",
                 "nhmod_reactions_channel_add",
