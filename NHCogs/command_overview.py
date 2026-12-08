@@ -61,6 +61,14 @@ def overview_commands(parent: commands.Group) -> typing.Iterator[typing.Any]:
         yield command
 
 
+def _leaf_commands(parent: commands.Group) -> typing.Iterator[typing.Any]:
+    for child in _visible_children(parent):
+        if _visible_children(child):
+            yield from _leaf_commands(child)
+        else:
+            yield child
+
+
 def overview_embeds(
     title: str,
     description: str,
@@ -103,6 +111,7 @@ async def send_group_overview(
     *,
     title: str | None = None,
     extra_fields: typing.Sequence[tuple[str, str]] = (),
+    include_descendants: bool = False,
     translate: Translate = lambda text: text,
 ) -> None:
     private = group_overview_is_private(ctx)
@@ -112,7 +121,7 @@ async def send_group_overview(
     command = ctx.command
     overview_title = title or command.name.replace("_", " ").title()
     description = getattr(command, "short_doc", "") or ""
-    children = list(overview_commands(command))
+    children = list(_leaf_commands(command) if include_descendants else overview_commands(command))
     if any(len(_visible_children(child)) > 1 for child in children):
         description = (
             f"{description}\n\n"

@@ -94,7 +94,7 @@ If Message Content access is lost, gallery deletions pause. When the bot sees no
 
 | Command | Description |
 |---|---|
-| `[p]nhmod reactions` | Show whether preset reactions are on, plus channel and emoji counts |
+| `[p]nhmod reactions` | Show all reaction commands, whether presets are on, and channel and emoji counts |
 | `[p]nhmod reactions toggle [on|off]` | Show, enable, or disable preset reactions |
 | `[p]nhmod reactions channel` | Show the configured channels and channel commands |
 | `[p]nhmod reactions channel add <channel or ID>` | Add a text channel that receives preset reactions |
@@ -109,9 +109,9 @@ These commands require Manage Messages and can run in public channels. The featu
 
 Deny Add Reactions for `@everyone` in each active channel, and allow Add Reactions for the bot. Members can still click the reactions the bot already added. Moderators can keep Add Reactions so they can add other emojis themselves. The bot does not remove those reactions, and it never warns, mutes, or otherwise punishes anyone for reacting.
 
-On each new non-system message in an active channel, except the bot's own messages, the bot adds the preset emojis in the saved order. Threads and forum posts are not included with their parent channel. The bot does not read message text, so this does not need the Message Content intent. If the bot is offline, messages simply have no preset reactions.
+The bot adds the preset emojis in order to new messages that pass the phrase and gallery filters. It skips its own messages and Discord system notices. Threads and forum posts are not included with their parent channel. The bot does not read message text, so this does not need the Message Content intent. If the bot is offline, messages simply have no preset reactions.
 
-Adding a channel requires the bot to have View Channel and Add Reactions there. A missing Add Reactions permission or a Discord rate limit is logged and that message's remaining presets are skipped. One rejected emoji, such as a custom emoji that was later deleted, is skipped and the rest are still added. Remove a deleted emoji from the list when it is no longer wanted.
+The bot needs View Channel, Read Message History and Add Reactions in each configured channel. A missing Add Reactions permission or a Discord rate limit is logged and that message's remaining presets are skipped. One rejected emoji, such as a custom emoji that was later deleted, is skipped and the rest are still added. Remove a deleted emoji from the list when it is no longer wanted.
 
 ## Message phrase filter
 

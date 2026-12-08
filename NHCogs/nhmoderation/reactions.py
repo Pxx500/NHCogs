@@ -1,216 +1,99 @@
-"""Add a configured set of reactions to new messages.
-
-The channel should deny Add Reactions for @everyone and allow it for the bot.
-Members can still click reactions that are already on a message. Moderators may
-keep Add Reactions so they can add other emojis themselves.
-
-This feature never removes reactions, reads message text, or punishes anyone.
-If the bot is offline, new messages simply have no preset reactions.
-"""
+"""Configure and apply a channel's ordered preset reactions."""
 
 from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Callable
+from dataclasses import replace
 from http import HTTPStatus
 
 import discord
+from emoji import is_emoji
+from redbot.core import commands
 
 from ..settings_store import ReactionPresetSettings
 
 log = logging.getLogger("red.NHModeration")
 MAX_PRESET_REACTIONS = 20
-_MAX_EMOJI_LENGTH = 32
-_IGNORED_EMOJI_CHARS = frozenset("\u200d\ufe0f\ufe0e\u20e3")
-_SKIN_TONE_START = 0x1F3FB
-_SKIN_TONE_STOP = 0x1F400
-_SKIN_TONES = frozenset(chr(code) for code in range(_SKIN_TONE_START, _SKIN_TONE_STOP))
-_KEYCAP_BASES = frozenset("0123456789#*")
-_CUSTOM_EMOJI = re.compile(
-    r"^<(?P<animated>a)?:(?P<name>[A-Za-z0-9_]{1,32}):(?P<id>[0-9]{1,20})>$"
-)
-_EMOJI_NAME = re.compile(r"[A-Za-z0-9_]{1,32}")
-CHOOSE_EMOJI = "Choose a unicode emoji or a custom emoji from this server"
+_UNKNOWN_EMOJI = 10014
+_CUSTOM_EMOJI = re.compile(r"<a?:[A-Za-z0-9_]+:([0-9]+)>")
 CHANNEL_PERMISSION_NOTE = (
-    "Deny Add Reactions for @everyone in these channels and allow it for the bot. "
-    "Moderators can keep Add Reactions so they can add other emojis. "
-    "Members can still click the preset reactions. "
-    "Preset reactions are never removed."
+    "Deny Add Reactions for @everyone so members can only click existing reactions. "
+    "Allow View Channel, Read Message History and Add Reactions for the bot."
 )
 
 
-class PresetEmojiRejected(Exception):
-    """The moderator's emoji cannot be stored as a preset."""
-
-
-def is_unicode_emoji(text: str) -> bool:
-    if not text or len(text) > _MAX_EMOJI_LENGTH:
-        return False
-    if any(char.isspace() or char in "<>:@" for char in text):
-        return False
-    meaningful = [
-        char
-        for char in text
-        if char not in _IGNORED_EMOJI_CHARS and char not in _SKIN_TONES
-    ]
-    if not meaningful:
-        return False
-    keycap = "\u20e3" in text
-    return all(
-        not char.isascii() or (keycap and char in _KEYCAP_BASES) for char in meaningful
-    )
-
-
-def emoji_key(token: str) -> str:
+def _emoji_key(token: str) -> int | str:
     match = _CUSTOM_EMOJI.fullmatch(token)
-    if match is not None:
-        return f"custom:{match.group('id')}"
-    return f"unicode:{token}"
+    return int(match[1]) if match else token
 
 
-def contains_emoji(emojis: tuple[str, ...], token: str) -> bool:
-    key = emoji_key(token)
-    return any(emoji_key(item) == key for item in emojis)
+def with_emoji(settings: ReactionPresetSettings, guild: discord.Guild, token: str) -> ReactionPresetSettings:
+    key = _emoji_key(token)
+    if isinstance(key, int):
+        emoji = guild.get_emoji(key)
+        if emoji is None:
+            raise commands.UserFeedbackCheckFailure("Choose a custom emoji from this server")
+        token = str(emoji)
+    elif not is_emoji(token):
+        raise commands.UserFeedbackCheckFailure("Choose a single Unicode emoji or a custom emoji from this server")
+    if any(_emoji_key(item) == key for item in settings.emojis):
+        raise commands.UserFeedbackCheckFailure("That emoji is already a preset")
+    if len(settings.emojis) >= MAX_PRESET_REACTIONS:
+        raise commands.UserFeedbackCheckFailure(f"A message can have at most {MAX_PRESET_REACTIONS} reactions")
+    return replace(settings, emojis=(*settings.emojis, token))
 
 
-def without_emoji(emojis: tuple[str, ...], token: str) -> tuple[str, ...]:
-    key = emoji_key(token)
-    return tuple(item for item in emojis if emoji_key(item) != key)
+def without_emoji(settings: ReactionPresetSettings, token: str) -> ReactionPresetSettings:
+    key = _emoji_key(token)
+    emojis = tuple(item for item in settings.emojis if _emoji_key(item) != key)
+    if emojis == settings.emojis:
+        raise commands.UserFeedbackCheckFailure("That emoji is not a preset")
+    return replace(settings, emojis=emojis)
 
 
-def _guild_emoji(guild: object, emoji_id: int) -> object | None:
-    getter = getattr(guild, "get_emoji", None)
-    if callable(getter):
-        found = getter(emoji_id)
-        if found is not None:
-            return found
-    for item in getattr(guild, "emojis", ()) or ():
-        if getattr(item, "id", None) == emoji_id:
-            return item
-    return None
-
-
-def _custom_token(name: object, emoji_id: int, *, animated: bool) -> str:
-    safe = name if isinstance(name, str) and _EMOJI_NAME.fullmatch(name) else "emoji"
-    marker = "a" if animated else ""
-    return f"<{marker}:{safe}:{emoji_id}>"
-
-
-def _custom_from_guild(guild: object, emoji_id: int) -> str:
-    found = _guild_emoji(guild, emoji_id)
-    if found is None:
-        raise PresetEmojiRejected(CHOOSE_EMOJI)
-    return _custom_token(
-        getattr(found, "name", None),
-        emoji_id,
-        animated=bool(getattr(found, "animated", False)),
-    )
-
-
-def preset_token(guild: object, emoji: object) -> str:
-    """Return the reaction string stored and later passed to add_reaction."""
-    if isinstance(emoji, str):
-        text = emoji.strip()
-        match = _CUSTOM_EMOJI.fullmatch(text)
-        if match is not None:
-            return _custom_from_guild(guild, int(match.group("id")))
-        if is_unicode_emoji(text):
-            return text
-        raise PresetEmojiRejected(CHOOSE_EMOJI)
-    emoji_id = getattr(emoji, "id", None)
-    if isinstance(emoji_id, int):
-        return _custom_from_guild(guild, emoji_id)
-    name = getattr(emoji, "name", None)
-    if isinstance(name, str):
-        return preset_token(guild, name)
-    raise PresetEmojiRejected(CHOOSE_EMOJI)
-
-
-def preset_emojis_for(
-    message: discord.Message,
-    settings: ReactionPresetSettings | None,
-    bot_id: int | None,
-) -> tuple[str, ...] | None:
-    """Emojis to add, or None when this message is outside the feature."""
-    if settings is None or not settings.enabled or not settings.emojis:
-        return None
-    channel_id = getattr(getattr(message, "channel", None), "id", None)
-    if channel_id not in settings.channels:
-        return None
-    is_system = getattr(message, "is_system", None)
-    if callable(is_system) and is_system():
-        return None
-    author_id = getattr(getattr(message, "author", None), "id", None)
-    if bot_id is not None and author_id == bot_id:
-        return None
-    return settings.emojis
-
-
-def _is_rate_limited(error: BaseException) -> bool:
-    return type(error).__name__ == "RateLimited" or getattr(error, "status", None) == HTTPStatus.TOO_MANY_REQUESTS
-
-
-def _cached_add_reactions(message: discord.Message) -> bool | None:
-    me = getattr(getattr(message, "guild", None), "me", None)
-    permissions_for = getattr(getattr(message, "channel", None), "permissions_for", None)
-    if me is None or not callable(permissions_for):
-        return None
-    permissions = permissions_for(me)
-    denied = (
-        getattr(permissions, "view_channel", None) is False
-        or getattr(permissions, "add_reactions", None) is False
-    )
-    return not denied
-
-
-def _stop_for_http_error(error: discord.HTTPException, channel_id: int) -> bool:
-    if _is_rate_limited(error):
-        log.warning("Preset reactions hit a rate limit in channel %s", channel_id)
-        return True
-    status = getattr(error, "status", None)
-    if status is not None and status < HTTPStatus.INTERNAL_SERVER_ERROR:
-        log.debug(
-            "Skipping one preset reaction in channel %s after Discord status %s",
-            channel_id,
-            status,
-        )
+def can_seed_reactions(channel: discord.abc.GuildChannel, member: discord.Member | None) -> bool:
+    if member is None:
         return False
-    log.warning("Preset reactions stopped after a Discord error in channel %s", channel_id)
-    return True
+    permissions = channel.permissions_for(member)
+    return permissions.view_channel and permissions.read_message_history and permissions.add_reactions
 
 
-async def add_preset_reactions(
-    message: discord.Message,
-    emojis: tuple[str, ...],
-    *,
-    note_missing_permission: Callable[[int], None],
-    clear_permission_notice: Callable[[int], None],
-) -> None:
-    """Add each preset. Missing permissions and rate limits stop the rest."""
+async def add_preset_reactions(message: discord.Message, emojis: tuple[str, ...], permission_notices: set[int]) -> None:
     channel_id = message.channel.id
-    if _cached_add_reactions(message) is False:
-        note_missing_permission(channel_id)
-        return
-    reached_discord = False
-    for emoji in emojis:
+    if can_seed_reactions(message.channel, message.guild.me):
         try:
-            await message.add_reaction(emoji)
-        except discord.NotFound:
-            return
+            await _add_in_order(message, emojis)
         except discord.Forbidden:
-            note_missing_permission(channel_id)
+            pass
+        else:
+            permission_notices.discard(channel_id)
+            return
+    if channel_id not in permission_notices:
+        permission_notices.add(channel_id)
+        log.warning("Missing permission to add preset reactions in channel %s", channel_id)
+
+
+async def _add_in_order(message: discord.Message, emojis: tuple[str, ...]) -> None:
+    channel_id = message.channel.id
+    for token in emojis:
+        try:
+            key = _emoji_key(token)
+            reaction = message.guild.get_emoji(key) if isinstance(key, int) else token
+            if reaction is None:
+                continue
+            await message.add_reaction(reaction)
+        except discord.NotFound as error:
+            if error.code == _UNKNOWN_EMOJI:
+                continue
+            return
+        except discord.RateLimited:
+            log.warning("Rate limited while adding preset reactions in channel %s", channel_id)
             return
         except discord.HTTPException as error:
-            if _stop_for_http_error(error, channel_id):
+            if error.status == HTTPStatus.TOO_MANY_REQUESTS:
+                log.warning("Rate limited while adding preset reactions in channel %s", channel_id)
                 return
-            reached_discord = True
-        except Exception as error:
-            if _is_rate_limited(error):
-                log.warning("Preset reactions hit a rate limit in channel %s", channel_id)
-                return
-            raise
-        else:
-            reached_discord = True
-    if reached_discord:
-        clear_permission_notice(channel_id)
+            if error.status != HTTPStatus.BAD_REQUEST:
+                raise
+            log.debug("Discord rejected preset %s in channel %s: %s", token, channel_id, error)

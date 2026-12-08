@@ -14,6 +14,7 @@
     "redbot"
   ],
   "requirements": [
+    "emoji>=2,<3",
     "matplotlib",
     "Pillow>=11.3.0",
     "pillow-avif-plugin>=1.6.0"

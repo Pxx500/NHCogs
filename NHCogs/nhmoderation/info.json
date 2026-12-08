@@ -13,6 +13,7 @@
     "redbot"
   ],
   "requirements": [
+    "emoji>=2,<3",
     "matplotlib"
   ],
   "min_bot_version": "3.5.23",
