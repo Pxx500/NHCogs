@@ -80,7 +80,7 @@ The `nhmod` root, all maintenance commands, and BanChart require Manage Messages
 
 Set and clear require Manage Messages in the target channel. The bot needs View Channel, Send Messages and Read Message History there. Enter the notice after the channel, or start it on the next line. Markdown, line breaks, indentation and custom emoji are sent exactly as entered. Mentions in the preview and notice do not ping anyone.
 
-Only the moderator who opened the preview can use its buttons. **Zatwierdź** publishes the notice. **Odrzuć** discards the preview. The preview expires after five minutes. Each channel keeps its own approved notice at the bottom as new messages arrive. The bot stores the approved text and its message ID until the notice is cleared, the channel is deleted or the bot leaves the server.
+Only the moderator who opened the preview can use its buttons. **Approve** publishes the notice. **Reject** discards the preview. The preview expires after five minutes. Each channel keeps its own approved notice at the bottom as new messages arrive. The bot stores the approved text and its message ID until the notice is cleared, the channel is deleted or the bot leaves the server.
 
 ## Gallery channels
 

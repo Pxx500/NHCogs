@@ -152,11 +152,11 @@ class NoticePreview(discord.ui.View):
         with suppress(discord.NotFound):
             await self.message.delete()
 
-    @discord.ui.button(label="Zatwierdź", style=discord.ButtonStyle.success)
+    @discord.ui.button(label="Approve", style=discord.ButtonStyle.success)
     async def approve(self, interaction, button):
         await self._finish(interaction, approve=True)
 
-    @discord.ui.button(label="Odrzuć", style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label="Reject", style=discord.ButtonStyle.secondary)
     async def reject(self, interaction, button):
         await self._finish(interaction, approve=False)
 
