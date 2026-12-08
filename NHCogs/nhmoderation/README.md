@@ -1,6 +1,6 @@
 # NHModeration
 
-NHModeration stores ban-related moderation evidence in SQLite, renders BanChart from local history, enforces message rules, and adds preset reactions in chosen channels. Chart rendering and message filtering do not fetch messages from Discord. Preset reactions do not read message text.
+NHModeration stores ban-related moderation evidence in SQLite, renders BanChart from local history, enforces message rules, and adds automatic reactions in chosen channels. Chart rendering and message filtering do not fetch messages from Discord.
 
 Version 1 does not replace ban, unban, mute, warn, or softban commands.
 
@@ -90,28 +90,33 @@ Members with Manage Messages in the gallery channel or the configured exempt rol
 
 If Message Content access is lost, gallery deletions pause. When the bot sees no text, embeds, components, poll, or attachments, it leaves the message alone: a sticker-only message and an upload whose attachment Discord has hidden can both look this way.
 
-## Preset reactions
+## Automatic reactions
+
+The bot adds the same ordered set of reactions to new posts in each text channel you choose. To set it up, run these commands with Manage Messages:
+
+```text
+[p]nhmod reactions channel add #memes
+[p]nhmod reactions emoji set 👍👎🔥
+[p]nhmod reactions toggle on
+```
+
+Paste up to 20 different emoji together or separated by spaces. You can mix Unicode emoji with custom emoji from this server. To move 🔥 to the front of the example above, run `[p]nhmod reactions emoji set 🔥👍👎`. Changes apply to new posts.
 
 | Command | Description |
 |---|---|
-| `[p]nhmod reactions` | Show whether preset reactions are on, plus channel and emoji counts |
-| `[p]nhmod reactions toggle [on|off]` | Show, enable, or disable preset reactions |
-| `[p]nhmod reactions channel` | Show the configured channels and channel commands |
-| `[p]nhmod reactions channel add <channel or ID>` | Add a text channel that receives preset reactions |
-| `[p]nhmod reactions channel remove <channel or ID>` | Remove a channel, including a deleted channel by its saved ID |
-| `[p]nhmod reactions emoji` | Show the preset emojis and emoji commands |
-| `[p]nhmod reactions emoji add <emoji>` | Add a unicode emoji or a custom emoji from this server |
-| `[p]nhmod reactions emoji remove <emoji>` | Remove one preset emoji |
-| `[p]nhmod reactions emoji list` | List preset emojis in the order they are added to new messages |
-| `[p]nhmod reactions emoji clear` | Remove every preset emoji |
+| `[p]nhmod reactions` | Show status, channel and emoji counts, and commands |
+| `[p]nhmod reactions toggle [on\|off]` | Show or change whether automatic reactions are on (default off) |
+| `[p]nhmod reactions channel` | List channels and channel commands |
+| `[p]nhmod reactions channel add <channel or ID>` | Add a text channel |
+| `[p]nhmod reactions channel remove <channel or ID>` | Remove a channel, including a deleted channel by ID |
+| `[p]nhmod reactions emoji` | Show the current reaction order and editing commands |
+| `[p]nhmod reactions emoji set <emoji...>` | Replace the list in the order entered |
+| `[p]nhmod reactions emoji list` | Show the current reaction order |
+| `[p]nhmod reactions emoji clear` | Clear the list |
 
-These commands require Manage Messages and can run in public channels. The feature stays off until a moderator turns it on. A channel and at least one emoji must be configured before anything is added. At most 20 emojis can be saved, which is Discord's reaction limit on one message.
+Give the bot View Channel, Read Message History and Add Reactions. To limit members to existing reactions, deny Add Reactions for `@everyone` and grant it to the bot.
 
-Deny Add Reactions for `@everyone` in each active channel, and allow Add Reactions for the bot. Members can still click the reactions the bot already added. Moderators can keep Add Reactions so they can add other emojis themselves. The bot does not remove those reactions, and it never warns, mutes, or otherwise punishes anyone for reacting.
-
-On each new non-system message in an active channel, except the bot's own messages, the bot adds the preset emojis in the saved order. Threads and forum posts are not included with their parent channel. The bot does not read message text, so this does not need the Message Content intent. If the bot is offline, messages simply have no preset reactions.
-
-Adding a channel requires the bot to have View Channel and Add Reactions there. A missing Add Reactions permission or a Discord rate limit is logged and that message's remaining presets are skipped. One rejected emoji, such as a custom emoji that was later deleted, is skipped and the rest are still added. Remove a deleted emoji from the list when it is no longer wanted.
+The bot reacts after phrase and gallery filtering. It skips its own messages, system notices and threads. Automatic reactions work without the Message Content intent.
 
 ## Message phrase filter
 
@@ -161,7 +166,7 @@ source keys, reasons, or database identifiers.
 
 Gallery channel IDs, the exempt role ID, and the deletion delay are stored per server in the `gallery` table of the shared `NHCogs/settings.sqlite` database. The gallery does not store messages or attachments.
 
-Preset reaction settings are stored per server in the `reaction_presets` table of the same database: the enabled flag, channel IDs, and emoji identifiers (unicode emoji or a custom emoji's id and name). The feature does not store messages, message text, or who reacted. Guild removal deletes that server's preset reaction settings. User-data deletion has nothing to remove from this table.
+Automatic reactions store the enabled setting, channel IDs and ordered emoji list in the server’s `reaction_presets` row. Leaving the server deletes that row.
 
 NHModeration stores immutable source observations and rebuildable canonical actions. Stored fields may include guild, target, technical executor, credited moderator, and channel IDs, action type, timestamps, reasons, expiry, source identity, migration identity, attribution, and synchronization cursors. Operational failure records are stored in the shared operational error database. Message filter groups, phrases, modes, and channel IDs are stored per guild in the shared `NHCogs/settings.sqlite` database.
 

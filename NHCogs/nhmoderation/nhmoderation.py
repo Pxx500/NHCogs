@@ -23,6 +23,7 @@ from ..command_overview import (
     MAX_FIELD_VALUE_LENGTH,
     channel_is_private,
     overview_embeds,
+    public_usage,
     send_group_overview,
 )
 from ..gateway_capabilities import available
@@ -34,14 +35,9 @@ from .history import NHModerationHistory
 from .history_export import write_archive
 from .models import BanChartQuery, ModerationObservation
 from .reactions import (
-    CHANNEL_PERMISSION_NOTE,
-    MAX_PRESET_REACTIONS,
-    PresetEmojiRejected,
     add_preset_reactions,
-    contains_emoji,
-    preset_emojis_for,
-    preset_token,
-    without_emoji,
+    can_seed_reactions,
+    parse_reaction_order,
 )
 from .synchronization import (
     ModerationSynchronizer,
@@ -89,7 +85,7 @@ def gallery_message_text(message: discord.Message, bot_user: discord.ClientUser 
 
 
 class NHModeration(commands.Cog):
-    """Store moderation history, render charts, enforce message rules, and add preset reactions."""
+    """Store moderation history, render charts, enforce message rules, and add automatic reactions"""
 
     CONFIG_IDENTIFIER = 205192943327321000143939875896557571751
 
@@ -205,22 +201,25 @@ class NHModeration(commands.Cog):
     async def on_message(self, message: discord.Message) -> None:
         if await self._filter_message(message):
             return
-        await self._add_preset_reactions(message)
+        if not await self._filter_gallery_message(message):
+            await self._add_preset_reactions(message)
+
+    async def _filter_gallery_message(self, message: discord.Message) -> bool:
         settings = self._galleries.get(message.guild.id) if message.guild else None
         if settings is None or message.channel.id not in settings.channels:
-            return
+            return False
         if (message.attachments or message.is_system() or not available(self.bot, "message_content")
                 or has_gallery_link(gallery_message_text(message, self.bot.user))):
-            return
+            return False
         # Discord also empties these fields when it withholds attachments
         if not (message.content or message.embeds or message.components or message.poll is not None):
-            return
+            return False
         role_id = settings.role_id
         if isinstance(message.author, discord.Member) and (
             message.channel.permissions_for(message.author).manage_messages
             or (role_id and message.author.get_role(role_id))
         ):
-            return
+            return False
         if delay := settings.delay:
             waiter = asyncio.create_task(asyncio.sleep(delay))
             self._gallery_waiters.add(waiter)
@@ -229,8 +228,9 @@ class NHModeration(commands.Cog):
             finally:
                 self._gallery_waiters.discard(waiter)
             if not self._can_delete_after_gallery_delay(message):
-                return
+                return False
         await self._delete_moderated_message(message, "delete message without gallery media")
+        return True
 
     def _can_delete_after_gallery_delay(self, message: discord.Message) -> bool:
         settings = self._galleries.get(message.guild.id)
@@ -242,48 +242,23 @@ class NHModeration(commands.Cog):
             return channel is not None and not channel.permissions_for(member).manage_messages
         return True
 
-    def _bot_user_id(self) -> int | None:
-        user_id = getattr(getattr(self.bot, "user", None), "id", None)
-        return user_id if isinstance(user_id, int) else None
-
-    def _note_reaction_permission(self, channel_id: int) -> None:
-        if channel_id in self._reaction_permission_notices:
-            return
-        self._reaction_permission_notices.add(channel_id)
-        log.warning(
-            "Cannot add preset reactions in channel %s. Allow Add Reactions for the bot there.",
-            channel_id,
-        )
-
     async def _add_preset_reactions(self, message: discord.Message) -> None:
+        if message.guild is None:
+            return
+        settings = self._reaction_presets.get(message.guild.id)
+        if not settings or not settings.enabled or message.channel.id not in settings.channels or not settings.emojis:
+            return
+        if message.is_system() or message.author.id == self.bot.user.id:
+            return
         try:
-            guild = getattr(message, "guild", None)
-            if guild is None:
-                return
-            emojis = preset_emojis_for(
-                message,
-                self._reaction_presets.get(guild.id),
-                self._bot_user_id(),
-            )
-            if not emojis:
-                return
-            await add_preset_reactions(
-                message,
-                emojis,
-                note_missing_permission=self._note_reaction_permission,
-                clear_permission_notice=self._reaction_permission_notices.discard,
-            )
+            await add_preset_reactions(message, settings.emojis, self._reaction_permission_notices)
         except Exception as error:
-            guild_id = getattr(getattr(message, "guild", None), "id", None)
-            if not isinstance(guild_id, int):
-                log.exception("Preset reactions failed")
-                return
             await self.report_operational_error(
-                guild_id=guild_id,
+                guild_id=message.guild.id,
                 action="add preset reactions",
                 error=error,
-                channel_id=getattr(getattr(message, "channel", None), "id", None),
-                message_id=getattr(message, "id", None),
+                channel_id=message.channel.id,
+                message_id=message.id,
             )
 
     @commands.Cog.listener()
@@ -864,44 +839,43 @@ class NHModeration(commands.Cog):
 
     @nhmod.group(name="reactions", invoke_without_command=True)
     async def nhmod_reactions(self, ctx: commands.Context) -> None:
-        """Add preset reactions to new messages in chosen channels"""
+        """Manage automatic reactions on new messages"""
         settings = self._reaction_presets.get(ctx.guild.id, ReactionPresetSettings())
         fields = [
             ("Status", "on" if settings.enabled else "off"),
-            ("Channels", str(len(settings.channels)) if settings.channels else "none"),
-            ("Emojis", str(len(settings.emojis)) if settings.emojis else "none"),
-            ("Channel permissions", CHANNEL_PERMISSION_NOTE),
+            ("Channels", str(len(settings.channels))),
+            ("Emojis", str(len(settings.emojis))),
         ]
-        await send_group_overview(ctx, extra_fields=fields)
+        await send_group_overview(ctx, extra_fields=fields, include_descendants=True)
 
     @nhmod_reactions.command(name="toggle", usage="[on|off]")
     async def nhmod_reactions_toggle(self, ctx: commands.Context, enabled: bool | None = None) -> None:
-        """Show, enable, or disable preset reactions"""
+        """Show or change whether automatic reactions are on"""
         if enabled is None:
             current = self._reaction_presets.get(ctx.guild.id, ReactionPresetSettings()).enabled
             state = "on" if current else "off"
             await ctx.send(
-                f"Preset reactions are {state}.\n"
-                f"`{ctx.clean_prefix}nhmod reactions toggle [on|off]`",
+                f"Automatic reactions are {state}\n"
+                f"`{ctx.clean_prefix}{ctx.command.qualified_name} {public_usage(ctx.command)}`",
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
         await self._update_reactions(ctx.guild.id, lambda settings: replace(settings, enabled=enabled))
         settings = self._reaction_presets.get(ctx.guild.id, ReactionPresetSettings())
         if not enabled:
-            await ctx.send("Preset reactions disabled.")
+            await ctx.send("Automatic reactions are off")
             return
         missing = []
         if not settings.channels:
             missing.append("a channel")
         if not settings.emojis:
             missing.append("an emoji")
-        suffix = f" Add {' and '.join(missing)} before messages receive reactions." if missing else ""
-        await ctx.send(f"Preset reactions enabled.{suffix}")
+        suffix = f", but add {' and '.join(missing)} before messages receive reactions" if missing else ""
+        await ctx.send(f"Automatic reactions are on{suffix}")
 
     @nhmod_reactions.group(name="channel", invoke_without_command=True)
     async def nhmod_reactions_channel(self, ctx: commands.Context) -> None:
-        """Show the channels that receive preset reactions"""
+        """List channels with automatic reactions"""
         listing = self._reaction_channel_listing(ctx.guild)
         fields = [
             ("Channels", page)
@@ -911,20 +885,14 @@ class NHModeration(commands.Cog):
 
     @nhmod_reactions_channel.command(name="add", usage="<channel or ID>")
     async def nhmod_reactions_channel_add(self, ctx: commands.Context, channel: discord.TextChannel) -> None:
-        """Add a text channel where new messages get the preset reactions"""
+        """Choose a channel for automatic reactions"""
         if channel.guild.id != ctx.guild.id:
             raise commands.UserFeedbackCheckFailure("Choose a text channel in this server")
-        me = getattr(ctx.guild, "me", None)
-        permissions = channel.permissions_for(me) if me is not None else None
-        if permissions is None or not permissions.view_channel or not permissions.add_reactions:
-            raise commands.UserFeedbackCheckFailure(
-                "I need View Channel and Add Reactions in that channel"
-            )
+        if not can_seed_reactions(channel, ctx.guild.me):
+            raise commands.UserFeedbackCheckFailure(f"I need View Channel, Read Message History and Add Reactions in {channel.mention}")
         await self._set_reaction_channel(ctx.guild, channel.id, enabled=True)
         await ctx.send(
-            f"Preset reactions will be added in {channel.mention}. "
-            "Deny Add Reactions for @everyone in that channel and allow it for me. "
-            "Moderators can keep Add Reactions.",
+            f"Added {channel.mention}",
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
@@ -932,10 +900,10 @@ class NHModeration(commands.Cog):
     async def nhmod_reactions_channel_remove(
         self, ctx: commands.Context, channel: discord.TextChannel | int
     ) -> None:
-        """Remove a channel, including a deleted channel by its saved ID"""
+        """Remove a channel from automatic reactions"""
         if isinstance(channel, int):
             if channel not in self._reaction_presets.get(ctx.guild.id, ReactionPresetSettings()).channels:
-                raise commands.UserFeedbackCheckFailure("That ID is not a preset-reaction channel in this server")
+                raise commands.UserFeedbackCheckFailure("That channel is not on the reaction list")
             channel_id, label = channel, str(channel)
         else:
             if channel.guild.id != ctx.guild.id:
@@ -943,52 +911,29 @@ class NHModeration(commands.Cog):
             channel_id, label = channel.id, channel.mention
         await self._set_reaction_channel(ctx.guild, channel_id, enabled=False)
         await ctx.send(
-            f"Preset reactions will no longer be added in {label}.",
+            f"Removed {label}",
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
     @nhmod_reactions.group(name="emoji", invoke_without_command=True)
     async def nhmod_reactions_emoji(self, ctx: commands.Context) -> None:
-        """Show the preset emojis added to new messages"""
+        """Show the reaction order and editing commands"""
         fields = [
             ("Emojis", page)
             for page in pagify(self._reaction_emoji_listing(ctx.guild.id), page_length=MAX_FIELD_VALUE_LENGTH)
         ]
         await send_group_overview(ctx, extra_fields=fields)
 
-    @nhmod_reactions_emoji.command(name="add", usage="<emoji>")
-    async def nhmod_reactions_emoji_add(self, ctx: commands.Context, emoji: discord.PartialEmoji) -> None:
-        """Add a unicode emoji or a custom emoji from this server"""
-        token = self._preset_token(ctx, emoji)
-        settings = self._reaction_presets.get(ctx.guild.id, ReactionPresetSettings())
-        if contains_emoji(settings.emojis, token):
-            raise commands.UserFeedbackCheckFailure("That emoji is already a preset")
-        if len(settings.emojis) >= MAX_PRESET_REACTIONS:
-            raise commands.UserFeedbackCheckFailure(
-                f"A message can have at most {MAX_PRESET_REACTIONS} reactions"
-            )
-        await self._update_reactions(
-            ctx.guild.id,
-            lambda current, added=token: replace(current, emojis=(*current.emojis, added)),
-        )
-        await ctx.send(f"Added {token} to the preset reactions.", allowed_mentions=discord.AllowedMentions.none())
-
-    @nhmod_reactions_emoji.command(name="remove", usage="<emoji>")
-    async def nhmod_reactions_emoji_remove(self, ctx: commands.Context, emoji: discord.PartialEmoji) -> None:
-        """Remove one preset emoji"""
-        token = self._preset_token(ctx, emoji)
-        settings = self._reaction_presets.get(ctx.guild.id, ReactionPresetSettings())
-        if not contains_emoji(settings.emojis, token):
-            raise commands.UserFeedbackCheckFailure("That emoji is not a preset")
-        await self._update_reactions(
-            ctx.guild.id,
-            lambda current, removed=token: replace(current, emojis=without_emoji(current.emojis, removed)),
-        )
-        await ctx.send(f"Removed {token} from the preset reactions.", allowed_mentions=discord.AllowedMentions.none())
+    @nhmod_reactions_emoji.command(name="set", usage="<emoji...>")
+    async def nhmod_reactions_emoji_set(self, ctx: commands.Context, *, emojis: str) -> None:
+        """Replace the reaction list in the order you enter it"""
+        order = parse_reaction_order(ctx.guild, emojis)
+        await self._update_reactions(ctx.guild.id, lambda settings: replace(settings, emojis=order))
+        await ctx.send(f"Reaction order: {' '.join(order)}", allowed_mentions=discord.AllowedMentions.none())
 
     @nhmod_reactions_emoji.command(name="list")
     async def nhmod_reactions_emoji_list(self, ctx: commands.Context) -> None:
-        """List the preset emojis in the order they are added"""
+        """Show the emoji in reaction order"""
         await ctx.send(
             self._reaction_emoji_listing(ctx.guild.id),
             allowed_mentions=discord.AllowedMentions.none(),
@@ -996,32 +941,21 @@ class NHModeration(commands.Cog):
 
     @nhmod_reactions_emoji.command(name="clear")
     async def nhmod_reactions_emoji_clear(self, ctx: commands.Context) -> None:
-        """Remove every preset emoji"""
+        """Clear the reaction list"""
         await self._update_reactions(ctx.guild.id, lambda settings: replace(settings, emojis=()))
-        await ctx.send("Preset emojis cleared.")
-
-    def _preset_token(self, ctx: commands.Context, emoji: object) -> str:
-        try:
-            return preset_token(ctx.guild, emoji)
-        except PresetEmojiRejected as error:
-            raise commands.UserFeedbackCheckFailure(str(error)) from error
+        await ctx.send("Reaction list cleared")
 
     def _reaction_channel_listing(self, guild: discord.Guild) -> str:
         channels = self._reaction_presets.get(guild.id, ReactionPresetSettings()).channels
-        if not channels:
-            return "No channels configured"
-        lines = []
-        getter = getattr(guild, "get_channel", None)
-        for channel_id in sorted(channels):
-            channel = getter(channel_id) if callable(getter) else None
-            mention = getattr(channel, "mention", None) if channel is not None else None
-            lines.append(mention or f"Unavailable channel: {channel_id}")
-        return "\n".join(lines)
+        return "\n".join(
+            f"#{channel.name}" if (channel := guild.get_channel(channel_id)) else "Unavailable channel"
+            for channel_id in sorted(channels)
+        ) or "Not configured"
 
     def _reaction_emoji_listing(self, guild_id: int) -> str:
         emojis = self._reaction_presets.get(guild_id, ReactionPresetSettings()).emojis
         if not emojis:
-            return "No preset emojis are configured"
+            return "No emoji configured"
         return " ".join(emojis)
 
     async def _clear_reaction_presets(self, guild_id: int) -> None:
