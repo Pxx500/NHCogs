@@ -111,7 +111,7 @@ Paste up to 20 different emoji together or separated by spaces. You can mix Unic
 | `[p]nhmod reactions channel remove <channel or ID>` | Remove a channel, including a deleted channel by ID |
 | `[p]nhmod reactions alert` | Show the threshold and alert commands. Private channels also show the destination and flag emoji |
 | `[p]nhmod reactions alert channel <channel\|clear>` | In a private channel, choose a private text channel for alerts or use `clear` to turn them off |
-| `[p]nhmod reactions alert threshold [count]` | Show or set the number of people needed for an alert (minimum 1, default 11) |
+| `[p]nhmod reactions alert threshold [count]` | Show or set the number of people needed for an alert (minimum 1, default 10) |
 | `[p]nhmod reactions alert emoji <emoji>` | Choose one Unicode or server emoji that flags a message |
 | `[p]nhmod reactions emoji` | Show the current reaction order and editing commands |
 | `[p]nhmod reactions emoji set <emoji...>` | Replace the list in the order entered |
@@ -122,7 +122,7 @@ Give the bot View Channel, Read Message History and Add Reactions. To limit memb
 
 The bot reacts after phrase and gallery filtering. It skips its own messages, system notices and threads. Automatic reactions work without the Message Content intent.
 
-To flag posts for review, choose an alert channel and a flag emoji. For example, run `[p]nhmod reactions alert channel #auto-mod` and `[p]nhmod reactions alert emoji 🚩`. When automatic reactions are on, the bot watches only the configured reaction channels. By default, 11 distinct people flagging the same message trigger one alert with its link. For example, `[p]nhmod reactions alert threshold 5` sends the alert on the fifth flag. Normal and super reactions from the same person count once. The bot needs the server reaction events intent and permission to send messages in the alert channel. Alerts mention no one.
+To flag posts for review, choose an alert channel and a flag emoji. For example, run `[p]nhmod reactions alert channel #auto-mod` and `[p]nhmod reactions alert emoji 🚩`. When automatic reactions are on, the bot watches only the configured reaction channels. By default, 10 distinct people flagging the same message trigger one alert with its link. For example, `[p]nhmod reactions alert threshold 5` sends the alert on the fifth flag. Normal and super reactions from the same person count once. The bot needs the server reaction events intent and permission to send messages in the alert channel. Alerts mention no one.
 
 ## Message phrase filter
 

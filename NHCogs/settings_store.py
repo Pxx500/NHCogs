@@ -14,7 +14,7 @@ from typing import Any
 
 from .storage import SQLiteConnectionManager, apply_migrations, finish_thread
 
-DEFAULT_ALERT_THRESHOLD = 11
+DEFAULT_ALERT_THRESHOLD = 10
 _GLOBAL_SCOPE = 0
 _MISSING = object()
 

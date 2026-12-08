@@ -95,14 +95,14 @@ class ReactionPresetTests(unittest.IsolatedAsyncioTestCase):
             await subject.nhmod_reactions_toggle.callback(subject, ctx, True)
             payload = SimpleNamespace(guild_id=10, channel_id=20, message_id=30, emoji="🚩",
                                       member=SimpleNamespace(bot=False))
-            normal = [SimpleNamespace(id=n, bot=n == 0) for n in range(11)]
+            normal = [SimpleNamespace(id=n, bot=n == 0) for n in range(10)]
             burst = [normal[1]]
 
             async def users(*, type, limit):
                 for person in (normal if type == "normal" else burst):
                     yield person
 
-            reaction = SimpleNamespace(emoji="🚩", count=12, normal_count=11, burst_count=1, users=users)
+            reaction = SimpleNamespace(emoji="🚩", count=11, normal_count=10, burst_count=1, users=users)
             url = "https://discord.com/channels/10/20/30"
             channel.fetch_message = mock.AsyncMock(return_value=SimpleNamespace(id=30, jump_url=url, reactions=[reaction]))
             with mock.patch.object(module.discord, "ReactionType", SimpleNamespace(normal="normal", burst="burst"), create=True):
@@ -111,12 +111,12 @@ class ReactionPresetTests(unittest.IsolatedAsyncioTestCase):
                 channel.fetch_message.assert_not_awaited()
                 await subject.on_raw_reaction_add(payload)
                 destination.send.assert_not_awaited()
-                burst.append(SimpleNamespace(id=11, bot=False))
+                burst.append(SimpleNamespace(id=10, bot=False))
                 reaction.burst_count += 1
                 reaction.count += 1
                 await asyncio.gather(subject.on_raw_reaction_add(payload), subject.on_raw_reaction_add(payload))
                 destination.send.assert_awaited_once()
-                self.assertEqual(destination.send.await_args.args, (f"🚩 11 people flagged a message {url}",))
+                self.assertEqual(destination.send.await_args.args, (f"🚩 10 people flagged a message {url}",))
                 mentions = destination.send.await_args.kwargs["allowed_mentions"]
                 self.assertFalse(mentions.everyone or mentions.roles or mentions.users)
                 restarted = module.NHModeration(subject.bot, _operational_support())
@@ -136,7 +136,7 @@ class ReactionPresetTests(unittest.IsolatedAsyncioTestCase):
             ctx.command = subject.nhmod_reactions_alert_threshold
             threshold = ctx.command.callback
             await threshold(subject, ctx)
-            self.assertIn("Alert threshold: 11 people", ctx.send.await_args.args[0])
+            self.assertIn("Alert threshold: 10 people", ctx.send.await_args.args[0])
             self.assertIn("!nhmod reactions alert threshold [count]", ctx.send.await_args.args[0])
             await threshold(subject, ctx, 5)
             for invalid in (0, -1, 2 ** 63):
