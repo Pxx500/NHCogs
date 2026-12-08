@@ -1,7 +1,8 @@
 from typing import TYPE_CHECKING
 
 import discord
-from redbot.core.i18n import Translator
+
+from NHCogs.messages import message as discord_text
 
 from .case_review import (
     CaseFeedbackItem,
@@ -14,7 +15,6 @@ if TYPE_CHECKING:
     from .honeypot import Honeypot
 
 
-_ = Translator("Honeypot", __file__)
 
 
 # Interaction response policy: use ephemeral messages only for useful information
@@ -47,9 +47,9 @@ class DetectionCaseView(discord.ui.View):
             return
         if self.message_sequence is None and not resolved:
             for label, action, style, emoji in (
-                ("Ban", "ban", discord.ButtonStyle.danger, "🔨"),
-                ("Kick", "kick", discord.ButtonStyle.secondary, "👢"),
-                ("Ignore", "ignore", discord.ButtonStyle.success, "✅"),
+                (discord_text("honeypot_case_review.controls.ban"), "ban", discord.ButtonStyle.danger, "🔨"),
+                (discord_text("honeypot_case_review.controls.kick"), "kick", discord.ButtonStyle.secondary, "👢"),
+                (discord_text("honeypot_case_review.controls.ignore"), "ignore", discord.ButtonStyle.success, "✅"),
             ):
                 if action not in moderation_actions:
                     continue
@@ -73,9 +73,9 @@ class DetectionCaseView(discord.ui.View):
             return
         available_actions = available_image_review_actions(feedback_items)
         labels = {
-            "tp": "All TP" if "fp" in available_actions else "Add all",
-            "fp": "All FP",
-            "ignore": "Ignore",
+            "tp": discord_text("honeypot_case_review.controls.all_tp") if "fp" in available_actions else discord_text("honeypot_case_review.controls.add_all"),
+            "fp": discord_text("honeypot_case_review.controls.all_fp"),
+            "ignore": discord_text("honeypot_case_review.controls.ignore"),
         }
         styles = {
             "tp": discord.ButtonStyle.success,
@@ -116,7 +116,7 @@ class DetectionCaseView(discord.ui.View):
         if not allow_individual:
             return
         individual = discord.ui.Button(
-            label="Individual",
+            label=discord_text("honeypot_case_review.controls.individual"),
             style=discord.ButtonStyle.primary,
             custom_id=case_custom_id(
                 case_id,
@@ -165,7 +165,7 @@ class DetectionBulkConfirmationView(discord.ui.View):
         if not callable(add_item):
             return
         label = confirm_label or (
-            "Confirm All TP" if action == "tp" else "Confirm All FP"
+            discord_text("honeypot_case_review.controls.confirm_all_tp") if action == "tp" else discord_text("honeypot_case_review.controls.confirm_all_fp")
         )
         style = (
             discord.ButtonStyle.success
@@ -216,7 +216,7 @@ class DetectionIndividualView(discord.ui.View):
         choices = feedback_items[:25]
         items = {str(index): item for index, item in enumerate(choices)}
         selector = discord.ui.Select(
-            placeholder="Choose an image",
+            placeholder=discord_text("honeypot_case_review.controls.choose_an_image"),
             min_values=1,
             max_values=1,
             options=[
@@ -243,9 +243,9 @@ class DetectionIndividualView(discord.ui.View):
             action_buttons.clear()
             available_actions = available_image_review_actions((item,))
             labels = {
-                "tp": "TP" if "fp" in available_actions else "Add",
-                "fp": "FP",
-                "ignore": "Ignore",
+                "tp": discord_text("honeypot_case_review.controls.tp") if "fp" in available_actions else discord_text("honeypot_case_review.controls.add"),
+                "fp": discord_text("honeypot_case_review.controls.fp"),
+                "ignore": discord_text("honeypot_case_review.controls.ignore"),
             }
             styles = {
                 "tp": discord.ButtonStyle.success,
@@ -282,7 +282,7 @@ class DetectionIndividualView(discord.ui.View):
                 option.default = option.value == selected_value
             replace_action_buttons(selected_item)
             await interaction.response.edit_message(
-                content=_("Choose the result for the selected image"), view=self
+                content=discord_text("honeypot_case_review.controls.choose_the_result_for_the_selected_image"), view=self
             )
 
         selector.callback = select_callback

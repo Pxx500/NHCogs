@@ -10,8 +10,9 @@ from discord.ext import tasks
 from redbot.core import Config, commands, modlog
 from redbot.core.bot import Red
 from redbot.core.data_manager import cog_data_path
-from redbot.core.i18n import Translator, cog_i18n
 
+from NHCogs.messages import message as discord_text
+from NHCogs.messages import message_doc
 from NHCogs.storage import close_sqlite_async
 
 from .. import command_overview
@@ -97,7 +98,6 @@ from .views import (
     DetectionIndividualView,  # noqa: F401 - public module re-export
 )
 
-_ = Translator("Honeypot", __file__)
 log = logging.getLogger("red.Honeypot")
 COG_AUTHOR = "Pxx500"
 COG_REPO_NAME = "NHCogs"
@@ -115,7 +115,7 @@ DoctorResult = diagnostics.DoctorResult
 DoctorCheck = diagnostics.DoctorCheck
 
 
-KICK_FAIL_WARNING_REASON = "Suspicious activity: target left before the kick could be applied"
+KICK_FAIL_WARNING_REASON = discord_text("honeypot.suspicious_activity_target_left_before_the_kick")
 
 
 
@@ -135,9 +135,8 @@ case_evidence_root = review_publication.case_evidence_root
 IMAGE_ATTACHMENT_EXTENSIONS = imagescan.IMAGE_ATTACHMENT_EXTENSIONS
 
 
-@cog_i18n(_)
 class Honeypot(commands.Cog):
-    """Detect and review suspicious activity with honeypot channels, image scanning, and join monitoring."""
+    __doc__ = discord_text("honeypot.help.detect_and_review_suspicious_activity_with_honeypot")
 
     __version__ = "1.0.0"
     CONFIG_IDENTIFIER = 205192943327321000143939875896557571750
@@ -147,11 +146,7 @@ class Honeypot(commands.Cog):
     def format_help_for_context(self, ctx: commands.Context) -> str:
         help_text = commands.Cog.format_help_for_context(self, ctx)
         return (
-            f"{help_text}\n\n"
-            f"Author: {COG_AUTHOR}\n"
-            f"Cog version: {self.__version__}\n"
-            f"Repo name: {COG_REPO_NAME}\n"
-            f"Repository: {COG_REPO_URL}"
+            discord_text("honeypot.author_cog_version_repo_name_repository", help_text=help_text, cog_author=COG_AUTHOR, version=self.__version__, cog_repo_name=COG_REPO_NAME, cog_repo_url=COG_REPO_URL)
         )
 
     def __init__(self, bot: Red, support) -> None:
@@ -726,8 +721,8 @@ class Honeypot(commands.Cog):
             await self._support.report_operational_error(
                 guild_id=guild.id, source="Honeypot", action="record kick-fail warning", error=error
             )
-            return (None, _("I couldn't create a warning case"))
-        return (_("Warning applied: suspicious kick avoidance"), None)
+            return (None, discord_text("honeypot.i_couldn_t_create_a_warning_case"))
+        return (discord_text("honeypot.warning_applied_suspicious_kick_avoidance"), None)
 
     def _format_options(self, options: tuple[str, ...]) -> str:
         return ", ".join(f"`{option}`" for option in options)
@@ -801,34 +796,34 @@ class Honeypot(commands.Cog):
     ) -> str | None:
         me = guild.me
         if me is None:
-            return _("I couldn't check my permissions in this channel")
+            return discord_text("honeypot.i_couldn_t_check_my_permissions_in")
         perms = channel.permissions_for(me)
         if not perms.view_channel:
-            return _("I need `View Channel` in {channel}").format(channel=channel.mention)
+            return discord_text("honeypot.i_need_view_channel_in", channel=channel.mention)
         if send_messages and not perms.send_messages:
-            return _("I need `Send Messages` in {channel}").format(channel=channel.mention)
+            return discord_text("honeypot.i_need_send_messages_in", channel=channel.mention)
         if read_history and not perms.read_message_history:
-            return _("I need `Read Message History` in {channel}").format(channel=channel.mention)
+            return discord_text("honeypot.i_need_read_message_history_in", channel=channel.mention)
         if manage_messages and not perms.manage_messages:
-            return _("I need `Manage Messages` in {channel}").format(channel=channel.mention)
+            return discord_text("honeypot.i_need_manage_messages_in", channel=channel.mention)
         if create_public_threads and not perms.create_public_threads:
-            return _("I need `Create Public Threads` in {channel}").format(
+            return discord_text("honeypot.i_need_create_public_threads_in",
                 channel=channel.mention
             )
         if send_in_threads and not perms.send_messages_in_threads:
-            return _("I need `Send Messages in Threads` in {channel}").format(
+            return discord_text("honeypot.i_need_send_messages_in_threads_in",
                 channel=channel.mention
             )
         if embed_links and not perms.embed_links:
-            return _("I need `Embed Links` in {channel}").format(
+            return discord_text("honeypot.i_need_embed_links_in",
                 channel=channel.mention
             )
         if attach_files and not perms.attach_files:
-            return _("I need `Attach Files` in {channel}").format(
+            return discord_text("honeypot.i_need_attach_files_in",
                 channel=channel.mention
             )
         if manage_threads and not perms.manage_threads:
-            return _("I need `Manage Threads` in {channel}").format(
+            return discord_text("honeypot.i_need_manage_threads_in",
                 channel=channel.mention
             )
         return None
@@ -838,19 +833,19 @@ class Honeypot(commands.Cog):
         if channel is not None:
             return f"#{channel.name}"
         return (
-            _("not set")
+            discord_text("honeypot.not_set")
             if channel_id is None
-            else _("missing channel ({id})").format(id=channel_id)
+            else discord_text("honeypot.missing_channel", id=channel_id)
         )
 
     def _format_role_setting(self, guild: discord.Guild, role_id: int | None) -> str:
         role = guild.get_role(role_id) if role_id else None
         if role is not None:
             return f"{role.mention} ({role.id})"
-        return _("not set") if role_id is None else _("missing ({id})").format(id=role_id)
+        return discord_text("honeypot.not_set") if role_id is None else discord_text("honeypot.missing", id=role_id)
 
     def _format_bool_setting(self, value: bool) -> str:
-        return _("enabled") if value else _("disabled")
+        return discord_text("honeypot.enabled") if value else discord_text("honeypot.disabled")
 
     @staticmethod
     def _group_overview_is_private(ctx: commands.Context) -> bool:
@@ -884,7 +879,6 @@ class Honeypot(commands.Cog):
             ctx,
             config_callback,
             title=title,
-            translate=_,
         )
 
     async def _is_protected_member(
@@ -906,7 +900,7 @@ class Honeypot(commands.Cog):
                     await self._record_operational_failure(
                         guild.id,
                         "member_resolution",
-                        f"Could not resolve guild member {member.id}: lookup unavailable",
+                        discord_text("honeypot.could_not_resolve_guild_member_lookup_unavailable", member_id=member.id),
                     )
                     return True
                 try:
@@ -917,7 +911,7 @@ class Honeypot(commands.Cog):
                     await self._record_operational_failure(
                         guild.id,
                         "member_resolution",
-                        f"Could not resolve guild member {member.id}: {error}",
+                        discord_text("honeypot.could_not_resolve_guild_member", member_id=member.id, error=error),
                     )
                     return True
             member = resolved_member
@@ -933,10 +927,10 @@ class Honeypot(commands.Cog):
 
     def _format_bytes(self, size: int) -> str:
         if size >= 1024 * 1024:
-            return f"{size / (1024 * 1024):.1f} MB"
+            return discord_text("honeypot.bytes.megabytes", size=size / (1024 * 1024))
         if size >= 1024:
-            return f"{size / 1024:.1f} KB"
-        return f"{size} B"
+            return discord_text("honeypot.bytes.kilobytes", size=size / 1024)
+        return discord_text("honeypot.bytes.bytes", size=size)
 
     async def _prune_unknown_guild_config(self) -> None:
         registered_keys = settings.DEFAULTS.keys()
@@ -1009,7 +1003,7 @@ class Honeypot(commands.Cog):
         await self._run_detection_reconciliation()
         await captcha_commands.restore_panels(self)
         self._joinwatch_restore_task = asyncio.create_task(self._restore_joinwatch())
-        self._joinwatch_restore_task.add_done_callback(lambda task: self._observe_background_task(task, "JoinWatch restoration"))
+        self._joinwatch_restore_task.add_done_callback(lambda task: self._observe_background_task(task, discord_text("honeypot.joinwatch_restoration")))
         self.joinwatch_auto_role_loop.start()
         self.joinwatch_wave_loop.start()
         self.joinwatch_raid_loop.start()
@@ -1019,38 +1013,38 @@ class Honeypot(commands.Cog):
         self.detection_reconciliation_loop.start()
         self._case_restore_task = asyncio.create_task(self._restore_detection_case_views())
         self._case_restore_task.add_done_callback(
-            lambda task: self._observe_background_task(task, "detection case view restoration")
+            lambda task: self._observe_background_task(task, discord_text("honeypot.detection_case_view_restoration"))
         )
         self._daily_stats_task = asyncio.create_task(daily_stats.publisher_loop(self))
         self._daily_stats_task.add_done_callback(
-            lambda task: self._observe_background_task(task, "daily statistics publisher")
+            lambda task: self._observe_background_task(task, discord_text("honeypot.daily_statistics_publisher"))
         )
         self._manual_punishment.register()
         self._intent_backlog_task = asyncio.create_task(intent_backlog.worker(self))
         self._intent_backlog_task.add_done_callback(
-            lambda task: self._observe_background_task(task, "deferred message processing")
+            lambda task: self._observe_background_task(task, discord_text("honeypot.deferred_message_processing"))
         )
 
     def runtime_health_issues(self) -> tuple[str, ...]:
         issues = []
         loops = (
-            (self.joinwatch_auto_role_loop, "joinwatch auto role loop"),
-            (self.joinwatch_wave_loop, "joinwatch wave loop"),
-            (self.joinwatch_raid_loop, "joinwatch raid loop"),
-            (self.joinwatch_raid_notice_loop, "joinwatch raid notice loop"),
-            (self.purge_cache_cleanup_loop, "purge cache cleanup loop"),
-            (self.detection_case_loop, "detection case loop"),
-            (self.detection_reconciliation_loop, "detection reconciliation loop"),
+            (self.joinwatch_auto_role_loop, discord_text("honeypot.joinwatch_auto_role_loop")),
+            (self.joinwatch_wave_loop, discord_text("honeypot.joinwatch_wave_loop")),
+            (self.joinwatch_raid_loop, discord_text("honeypot.joinwatch_raid_loop")),
+            (self.joinwatch_raid_notice_loop, discord_text("honeypot.joinwatch_raid_notice_loop")),
+            (self.purge_cache_cleanup_loop, discord_text("honeypot.purge_cache_cleanup_loop")),
+            (self.detection_case_loop, discord_text("honeypot.detection_case_loop")),
+            (self.detection_reconciliation_loop, discord_text("honeypot.detection_reconciliation_loop")),
         )
         for loop, label in loops:
             task = loop.get_task()
             if not loop.is_running() or loop.failed():
-                issues.append(f"{label} is not running")
+                issues.append(discord_text("honeypot.is_not_running", label=label))
             elif (issue := task_health_issue(task, label)) is not None:
                 issues.append(issue)
         daily_issue = task_health_issue(
             self._daily_stats_task,
-            "daily statistics publisher",
+            discord_text("honeypot.daily_statistics_publisher"),
         )
         if daily_issue is not None:
             issues.append(daily_issue)
@@ -1263,13 +1257,12 @@ class Honeypot(commands.Cog):
             if terminal:
                 state = "terminal"
             elif slow_retry_started:
-                state = "fast retries exhausted; slow retry scheduled"
+                state = discord_text("honeypot.fast_retries_exhausted_slow_retry_scheduled")
             else:
-                state = "will retry"
+                state = discord_text("honeypot.will_retry")
             await self._send_operational_alert(
                 guild_id,
-                f"⚠️ Honeypot operation failed ({source_value}, attempt {attempts}, {state}): "
-                f"{summary[:500]}",
+                discord_text("honeypot.honeypot_operation_failed_attempt", source_value=source_value, attempts=attempts, state=state, summary=summary[:500]),
             )
 
     async def _restore_detection_case_views(self) -> None:
@@ -1640,50 +1633,50 @@ class Honeypot(commands.Cog):
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
     @commands.group(invoke_without_command=True)
+    @message_doc("honeypot.help.honeypot")
     async def honeypot(self, ctx: commands.Context) -> None:
-        """Configure server safety and honeypot protections"""
         return await self._send_group_overview(
             ctx,
             detection.config_all,
         )
 
     @honeypot.group(name="evidence", invoke_without_command=True)
+    @message_doc("honeypot.help.manual_evidence_settings")
     async def manual_evidence_settings(self, ctx: commands.Context) -> None:
-        """Configure manual evidence collection and punishments"""
         return await self._send_group_overview(ctx)
 
     @manual_evidence_settings.command(name="channel", usage="[channel|clear]")
+    @message_doc("honeypot.help.manual_evidence_channel")
     async def manual_evidence_channel(
         self,
         ctx: commands.Context,
         target: discord.TextChannel | str | None = None,
     ) -> None:
-        """Show, set, or clear the private manual evidence channel"""
         return await channel_routing.configure_single(
             self, ctx, "manual_evidence", target
         )
 
     @manual_evidence_settings.command(name="status")
+    @message_doc("honeypot.help.manual_evidence_status")
     async def manual_evidence_status(self, ctx: commands.Context) -> None:
-        """Show manual evidence configuration"""
         return await manual_punishment.show_status(self, ctx)
 
     @honeypot.group(name="debug", invoke_without_command=True)
+    @message_doc("honeypot.help.debug")
     async def debug(self, ctx: commands.Context) -> None:
-        """Maintenance, debug, and export tools"""
         return await self._send_group_overview(ctx)
 
     @debug.group(name="imagescan", invoke_without_command=True)
+    @message_doc("honeypot.help.debug_imagescan")
     async def debug_imagescan(self, ctx: commands.Context) -> None:
-        """Maintenance tools for image scan training data"""
         return await self._send_group_overview(ctx)
 
     @debug_imagescan.command(name="cleanup_events")
+    @message_doc("honeypot.help.imagescan_cleanup_events")
     async def imagescan_cleanup_events(self, ctx: commands.Context, confirm: str = None) -> None:
-        """Clean old image scan event files after dumping them"""
         should_delete = (confirm or "").lower() == "confirm"
         if confirm is not None and not should_delete:
-            await ctx.send(_("Use `confirm` to delete event files, or omit it for a dry run"))
+            await ctx.send(discord_text("honeypot.use_confirm_to_delete_event_files_or"))
             return
         plan = await asyncio.to_thread(
             plan_imagescan_event_cache_cleanup,
@@ -1694,10 +1687,7 @@ class Honeypot(commands.Cog):
         size_mb = plan["bytes"] / 1024 / 1024
         if should_delete:
             await ctx.send(
-                _(
-                    "Image scan event cleanup finished: deleted {deleted}/{event_dirs} event folder(s), "
-                    "{files} file(s), {size:.2f} MB. Samples were not touched"
-                ).format(
+                discord_text("honeypot.image_scan_event_cleanup_finished_deleted_event",
                     deleted=plan["deleted_event_dirs"],
                     event_dirs=plan["event_dirs"],
                     files=plan["files"],
@@ -1706,11 +1696,7 @@ class Honeypot(commands.Cog):
             )
         else:
             await ctx.send(
-                _(
-                    "Image scan event cleanup dry run: {event_dirs} event folder(s), "
-                    "{files} file(s), {size:.2f} MB. Run with `confirm` to delete. "
-                    "Samples will not be touched"
-                ).format(
+                discord_text("honeypot.image_scan_event_cleanup_dry_run_event",
                     event_dirs=plan["event_dirs"],
                     files=plan["files"],
                     size=size_mb,
@@ -1720,573 +1706,573 @@ class Honeypot(commands.Cog):
     # ─── honeypot sub-group ───────────────────────────────────────────
 
     @honeypot.group(name="honeypot", invoke_without_command=True)
+    @message_doc("honeypot.help.honeypot_settings")
     async def honeypot_settings(self, ctx: commands.Context) -> None:
-        """Configure the main honeypot detection layer"""
         return await self._send_group_overview(ctx, detection.config_honeypot)
 
     @honeypot_settings.command(name="toggle")
+    @message_doc("honeypot.help.honeypot_toggle")
     async def honeypot_toggle(self, ctx: commands.Context, value: bool = None) -> None:
-        """Enable or disable the main honeypot layer"""
         return await detection.honeypot_toggle(self, ctx, value)
 
     @honeypot_settings.command()
+    @message_doc("honeypot.help.action")
     async def action(self, ctx: commands.Context, value: str = None) -> None:
-        """Set the default action for honeypot detections"""
         return await detection.action(self, ctx, value)
 
     @honeypot_settings.command(name="fallback_action")
+    @message_doc("honeypot.help.fallback_action")
     async def fallback_action(self, ctx: commands.Context, value: str = None) -> None:
-        """Set the action used when a detector falls back to honeypot handling"""
         return await detection.fallback_action(self, ctx, value)
 
     @honeypot_settings.command(name="dry_run")
+    @message_doc("honeypot.help.dry_run")
     async def dry_run(self, ctx: commands.Context, value: bool = None) -> None:
-        """Log what would happen without applying punishments"""
         return await detection.dry_run(self, ctx, value)
 
     @honeypot_settings.command(name="whitelist_mode")
+    @message_doc("honeypot.help.whitelist_mode")
     async def whitelist_mode(self, ctx: commands.Context, value: str = None) -> None:
-        """Set how whitelisted roles are handled by honeypot detections"""
         return await detection.whitelist_mode(self, ctx, value)
 
     @honeypot_settings.command(name="automated_kick_fail_warn")
+    @message_doc("honeypot.help.automated_kick_fail_warn")
     async def automated_kick_fail_warn(self, ctx: commands.Context, value: bool = None) -> None:
-        """Warn when an automated kick cannot run because the user already left"""
         return await detection.automated_kick_fail_warn(self, ctx, value)
 
     # ─── GIF detector sub-group ────────────────────────────────────────
 
     @honeypot.group(name="gifdetector", invoke_without_command=True)
     @commands.has_permissions(manage_messages=True)
+    @message_doc("honeypot.help.gif_detector")
     async def gif_detector(self, ctx: commands.Context) -> None:
-        """Configure channel-scoped GIF interception"""
         return await self._send_group_overview(
             ctx,
             gif_detector.config_gif_detector,
         )
 
     @gif_detector.command(name="toggle", usage="<true|false>")
+    @message_doc("honeypot.help.gif_detector_toggle")
     async def gif_detector_toggle(self, ctx: commands.Context, value: bool) -> None:
-        """Enable or disable GIF interception"""
         return await gif_detector.gif_detector_toggle(self, ctx, value)
 
     @gif_detector.command(name="animation", usage="<true|false>")
+    @message_doc("honeypot.help.gif_detector_animation")
     async def gif_detector_animation(self, ctx: commands.Context, value: bool) -> None:
-        """Enable or disable the animated ICBM warning"""
         return await gif_detector.gif_detector_animation(self, ctx, value)
 
     @gif_detector.command(name="retention", usage="[0-60]")
+    @message_doc("honeypot.help.gif_detector_retention")
     async def gif_detector_retention(
         self, ctx: commands.Context, seconds: int = None
     ) -> None:
-        """Show or set how long detected GIFs remain visible"""
         return await gif_detector.gif_detector_retention(self, ctx, seconds)
 
     @gif_detector.command(name="threshold", usage="[2-20]")
+    @message_doc("honeypot.help.gif_detector_threshold")
     async def gif_detector_threshold(
         self, ctx: commands.Context, value: int = None
     ) -> None:
-        """Show or set the GIF count required for a mute"""
         return await gif_detector.gif_detector_threshold(self, ctx, value)
 
     @gif_detector.command(name="window", usage="[5-3600]")
+    @message_doc("honeypot.help.gif_detector_window")
     async def gif_detector_window(
         self, ctx: commands.Context, seconds: int = None
     ) -> None:
-        """Show or set the rolling GIF window in seconds"""
         return await gif_detector.gif_detector_window(self, ctx, seconds)
 
     @gif_detector.command(name="muteduration", usage="[60-604800]")
+    @message_doc("honeypot.help.gif_detector_mute_duration")
     async def gif_detector_mute_duration(
         self, ctx: commands.Context, seconds: int = None
     ) -> None:
-        """Show or set the role mute duration in seconds"""
         return await gif_detector.gif_detector_mute_duration(self, ctx, seconds)
 
     @gif_detector.group(name="channel", invoke_without_command=True)
+    @message_doc("honeypot.help.gif_detector_channel")
     async def gif_detector_channel(self, ctx: commands.Context) -> None:
-        """Configure channels where GIF interception is active"""
         return await self._send_group_overview(ctx, gif_detector.config_gif_detector)
 
     @gif_detector_channel.command(name="add")
+    @message_doc("honeypot.help.gif_detector_channel_add")
     async def gif_detector_channel_add(
         self,
         ctx: commands.Context,
         channel: discord.TextChannel | discord.Thread = None,
     ) -> None:
-        """Add a channel or its parent thread scope"""
         return await channel_routing.add_multiple(
             self, ctx, "gif_detector_scope", channel
         )
 
     @gif_detector_channel.command(name="remove")
+    @message_doc("honeypot.help.gif_detector_channel_remove")
     async def gif_detector_channel_remove(
         self,
         ctx: commands.Context,
         channel: discord.TextChannel | discord.Thread = None,
     ) -> None:
-        """Remove a channel or its parent thread scope"""
         return await channel_routing.remove_multiple(
             self, ctx, "gif_detector_scope", channel
         )
 
     @gif_detector_channel.command(name="list")
+    @message_doc("honeypot.help.gif_detector_channel_list")
     async def gif_detector_channel_list(self, ctx: commands.Context) -> None:
-        """List channels where GIF interception is active"""
         return await channel_routing.list_multiple(self, ctx, "gif_detector_scope")
 
     @gif_detector.group(name="debug", invoke_without_command=True)
+    @message_doc("honeypot.help.gif_detector_debug")
     async def gif_detector_debug(self, ctx: commands.Context) -> None:
-        """Configure GIF interception diagnostics"""
         return await self._send_group_overview(ctx, gif_detector.config_gif_detector)
 
     @gif_detector_debug.command(name="toggle", usage="<true|false>")
+    @message_doc("honeypot.help.gif_detector_debug_toggle")
     async def gif_detector_debug_toggle(
         self, ctx: commands.Context, value: bool
     ) -> None:
-        """Enable or disable GIF interception diagnostics"""
         return await gif_detector.gif_detector_debug_toggle(self, ctx, value)
 
     @gif_detector_debug.command(name="channel", usage="[channel|clear]")
+    @message_doc("honeypot.help.gif_detector_debug_channel")
     async def gif_detector_debug_channel(
         self,
         ctx: commands.Context,
         target: discord.TextChannel | discord.Thread | str | None = None,
     ) -> None:
-        """Show, set, or clear the GIF diagnostics channel"""
         return await channel_routing.configure_single(self, ctx, "gif_debug", target)
 
     @gif_detector.group(name="message", invoke_without_command=True, usage="[text]")
+    @message_doc("honeypot.help.gif_detector_message")
     async def gif_detector_message(
         self,
         ctx: commands.Context,
         *,
         text: str | None = None,
     ) -> None:
-        """Show or set the static GIF warning"""
         if text is None:
             return await gif_detector.gif_detector_message_show(self, ctx)
         return await gif_detector.gif_detector_message_set(self, ctx, text=text)
 
     @gif_detector_message.command(name="set", hidden=True)
+    @message_doc("honeypot.help.gif_detector_message_set")
     async def gif_detector_message_set(
         self, ctx: commands.Context, *, text: str
     ) -> None:
-        """Set the static GIF warning text"""
         return await gif_detector.gif_detector_message_set(self, ctx, text=text)
 
     @gif_detector_message.command(name="reset")
+    @message_doc("honeypot.help.gif_detector_message_reset")
     async def gif_detector_message_reset(self, ctx: commands.Context) -> None:
-        """Reset the static GIF warning text to its default"""
         return await gif_detector.gif_detector_message_reset(self, ctx)
 
     # ─── channel sub-group ────────────────────────────────────────────
 
     @honeypot.group(name="channels", invoke_without_command=True)
+    @message_doc("honeypot.help.channels")
     async def channels(self, ctx: commands.Context) -> None:
-        """Configure every Honeypot channel category"""
         return await channel_routing.send_overview(self, ctx)
 
     @channels.group(name="honeypot", invoke_without_command=True)
+    @message_doc("honeypot.help.channels_honeypot")
     async def channels_honeypot(self, ctx: commands.Context) -> None:
-        """Configure channels used as honeypot detection sources"""
         return await self._send_group_overview(ctx)
 
     @commands.bot_has_guild_permissions(manage_channels=True)
     @channels_honeypot.command()
+    @message_doc("honeypot.help.create")
     async def create(self, ctx: commands.Context) -> None:
-        """Create and register a new honeypot channel"""
         return await detection.create(self, ctx)
 
     @channels_honeypot.command(name="add", usage="<channel>")
+    @message_doc("honeypot.help.channel_add")
     async def channel_add(self, ctx: commands.Context, target: discord.TextChannel | discord.Thread) -> None:
-        """Register an existing channel as a honeypot channel"""
         return await channel_routing.add_multiple(self, ctx, "honeypot_scope", target)
 
     @channels_honeypot.command(name="remove", usage="<channel>")
+    @message_doc("honeypot.help.channel_remove")
     async def channel_remove(self, ctx: commands.Context, target: discord.TextChannel | discord.Thread) -> None:
-        """Unregister a honeypot channel"""
         return await channel_routing.remove_multiple(self, ctx, "honeypot_scope", target)
 
     @channels_honeypot.command(name="list")
+    @message_doc("honeypot.help.channel_list")
     async def channel_list(self, ctx: commands.Context) -> None:
-        """List registered honeypot channels"""
         return await channel_routing.list_multiple(self, ctx, "honeypot_scope")
 
     @channels.group(name="gif-detector", invoke_without_command=True)
+    @message_doc("honeypot.help.channels_gif_detector")
     async def channels_gif_detector(self, ctx: commands.Context) -> None:
-        """Configure channels monitored for GIFs"""
         return await self._send_group_overview(ctx)
 
     @channels_gif_detector.command(name="add", usage="[channel]")
+    @message_doc("honeypot.help.channels_gif_detector_add")
     async def channels_gif_detector_add(
         self,
         ctx: commands.Context,
         target: discord.TextChannel | discord.Thread = None,
     ) -> None:
-        """Add a channel to the GIF detector scope"""
         return await channel_routing.add_multiple(
             self, ctx, "gif_detector_scope", target
         )
 
     @channels_gif_detector.command(name="remove", usage="[channel]")
+    @message_doc("honeypot.help.channels_gif_detector_remove")
     async def channels_gif_detector_remove(
         self,
         ctx: commands.Context,
         target: discord.TextChannel | discord.Thread = None,
     ) -> None:
-        """Remove a channel from the GIF detector scope"""
         return await channel_routing.remove_multiple(
             self, ctx, "gif_detector_scope", target
         )
 
     @channels_gif_detector.command(name="list")
+    @message_doc("honeypot.help.channels_gif_detector_list")
     async def channels_gif_detector_list(self, ctx: commands.Context) -> None:
-        """List channels in the GIF detector scope"""
         return await channel_routing.list_multiple(self, ctx, "gif_detector_scope")
 
     @channels.command(name="review", usage="[channel|clear]")
+    @message_doc("honeypot.help.channels_review")
     async def channels_review(
         self, ctx: commands.Context, target: discord.TextChannel | str | None = None
     ) -> None:
-        """Show, set, or clear the review destination"""
         return await channel_routing.configure_single(self, ctx, "review", target)
 
     @channels.command(name="daily-stats", usage="[channel|clear]")
+    @message_doc("honeypot.help.channels_daily_stats")
     async def channels_daily_stats(
         self,
         ctx: commands.Context,
         target: discord.TextChannel | discord.Thread | str | None = None,
     ) -> None:
-        """Show, set, or clear the daily statistics destination"""
         return await channel_routing.configure_single(self, ctx, "daily_stats", target)
 
     @channels.command(name="manual-evidence", usage="[channel|clear]")
+    @message_doc("honeypot.help.channels_manual_evidence")
     async def channels_manual_evidence(
         self, ctx: commands.Context, target: discord.TextChannel | str | None = None
     ) -> None:
-        """Show, set, or clear the private manual evidence destination"""
         return await channel_routing.configure_single(
             self, ctx, "manual_evidence", target
         )
 
     @channels.command(name="joinwatch", usage="[channel|clear]")
+    @message_doc("honeypot.help.channels_joinwatch")
     async def channels_joinwatch(
         self,
         ctx: commands.Context,
         target: discord.TextChannel | discord.Thread | str | None = None,
     ) -> None:
-        """Show, set, or clear the JoinWatch destination"""
         return await channel_routing.configure_single(self, ctx, "joinwatch", target)
 
     @channels.command(name="bait-role", usage="[channel|clear]")
+    @message_doc("honeypot.help.channels_bait_role")
     async def channels_bait_role(
         self,
         ctx: commands.Context,
         target: discord.TextChannel | discord.Thread | str | None = None,
     ) -> None:
-        """Show, set, or clear the bait-role destination"""
         return await channel_routing.configure_single(self, ctx, "bait_role", target)
 
     @channels.command(name="captcha", usage="[channel|clear]")
+    @message_doc("honeypot.help.channels_captcha")
     async def channels_captcha(self, ctx: commands.Context, target: discord.TextChannel | str | None = None) -> None:
-        """Show, set, or clear the CAPTCHA panel destination"""
         return await channel_routing.configure_single(self, ctx, "captcha", target)
 
     @channels.command(name="captcha-log", usage="[channel|clear]")
+    @message_doc("honeypot.help.channels_captcha_log")
     async def channels_captcha_log(self, ctx: commands.Context, target: discord.TextChannel | discord.Thread | str | None = None) -> None:
-        """Show, set, or clear the private CAPTCHA log destination"""
         return await channel_routing.configure_single(self, ctx, "captcha_log", target)
 
     @channels.command(name="gif-debug", usage="[channel|clear]")
+    @message_doc("honeypot.help.channels_gif_debug")
     async def channels_gif_debug(
         self,
         ctx: commands.Context,
         target: discord.TextChannel | discord.Thread | str | None = None,
     ) -> None:
-        """Show, set, or clear the GIF diagnostics destination"""
         return await channel_routing.configure_single(self, ctx, "gif_debug", target)
 
     # ─── punishment sub-group ─────────────────────────────────────────
 
     @honeypot.group(invoke_without_command=True)
+    @message_doc("honeypot.help.punishment")
     async def punishment(self, ctx: commands.Context) -> None:
-        """Configure roles used while a case is awaiting review"""
         return await self._send_group_overview(ctx, detection.config_punishment)
 
     @punishment.command(name="mute_role", usage="[role|clear]")
+    @message_doc("honeypot.help.punishment_mute_role")
     async def punishment_mute_role(
         self, ctx: commands.Context, role: discord.Role | str | None = None
     ) -> None:
-        """Show, set, or clear the temporary mute role for pending reviews"""
         return await detection.punishment_mute_role(self, ctx, role)
 
     @punishment.group(name="role-nt", invoke_without_command=True)
+    @message_doc("honeypot.help.punishment_role_nt")
     async def punishment_role_nt(self, ctx: commands.Context) -> None:
-        """Configure channel-scoped Role n’t punishments"""
         return await self._send_group_overview(ctx, manual_punishment.role_nt_list)
 
     @punishment_role_nt.command(name="add")
+    @message_doc("honeypot.help.punishment_role_nt_add")
     async def punishment_role_nt_add(
         self,
         ctx: commands.Context,
         role: discord.Role,
         channels: commands.Greedy[discord.TextChannel | discord.ForumChannel],
     ) -> None:
-        """Add source channels to a Role n’t punishment"""
         return await manual_punishment.role_nt_add(self, ctx, role, channels)
 
     @punishment_role_nt.command(name="remove-channel")
+    @message_doc("honeypot.help.punishment_role_nt_remove_channel")
     async def punishment_role_nt_remove_channel(
         self,
         ctx: commands.Context,
         role: discord.Role,
         channels: commands.Greedy[discord.TextChannel | discord.ForumChannel],
     ) -> None:
-        """Remove source channels from a Role n’t punishment"""
         return await manual_punishment.role_nt_remove_channels(
             self, ctx, role, channels
         )
 
     @punishment_role_nt.command(name="notification")
+    @message_doc("honeypot.help.punishment_role_nt_notification")
     async def punishment_role_nt_notification(
         self,
         ctx: commands.Context,
         role: discord.Role,
         channel: discord.TextChannel = None,
     ) -> None:
-        """Show or set the notification channel for a Role n’t"""
         return await manual_punishment.role_nt_notification(
             self, ctx, role, channel
         )
 
     @punishment_role_nt.command(name="notification-clear")
+    @message_doc("honeypot.help.punishment_role_nt_notification_clear")
     async def punishment_role_nt_notification_clear(
         self,
         ctx: commands.Context,
         role: discord.Role,
     ) -> None:
-        """Restore source-channel notifications for a Role n’t"""
         return await manual_punishment.role_nt_notification_clear(
             self, ctx, role
         )
 
     @punishment_role_nt.command(name="remove")
+    @message_doc("honeypot.help.punishment_role_nt_remove")
     async def punishment_role_nt_remove(
         self,
         ctx: commands.Context,
         role: discord.Role,
     ) -> None:
-        """Remove a Role n’t punishment"""
         return await manual_punishment.role_nt_remove(self, ctx, role)
 
     @punishment_role_nt.command(name="list")
+    @message_doc("honeypot.help.punishment_role_nt_list")
     async def punishment_role_nt_list(self, ctx: commands.Context) -> None:
-        """List configured Role n’t punishments"""
         return await manual_punishment.role_nt_list(self, ctx)
 
     # ─── purge sub-group ───────────────────────────────────────────────
 
     @honeypot.group(name="purge", invoke_without_command=True)
+    @message_doc("honeypot.help.purge")
     async def purge(self, ctx: commands.Context) -> None:
-        """Configure event-registry message purge windows"""
         return await self._send_group_overview(ctx, detection.config_purge)
 
     @purge.command(name="backward")
+    @message_doc("honeypot.help.purge_backward")
     async def purge_backward(self, ctx: commands.Context, seconds: int = None) -> None:
-        """Set how far back cached message purge can delete"""
         return await detection.purge_backward(self, ctx, seconds)
 
     @purge.command(name="forward")
+    @message_doc("honeypot.help.purge_forward")
     async def purge_forward(self, ctx: commands.Context, seconds: int = None) -> None:
-        """Set how long future messages are purged after a trigger"""
         return await detection.purge_forward(self, ctx, seconds)
 
     # ─── spam sub-group ────────────────────────────────────────────────
 
     @honeypot.group(invoke_without_command=True)
+    @message_doc("honeypot.help.spam")
     async def spam(self, ctx: commands.Context) -> None:
-        """Configure duplicate-message spam detection"""
         return await self._send_group_overview(ctx, detection.config_spam)
 
     @spam.command(name="toggle")
+    @message_doc("honeypot.help.spam_toggle")
     async def spam_toggle(self, ctx: commands.Context, value: bool = None) -> None:
-        """Enable or disable duplicate-message spam detection"""
         return await detection.spam_toggle(self, ctx, value)
 
     @spam.command(name="action")
+    @message_doc("honeypot.help.spam_action")
     async def spam_action(self, ctx: commands.Context, value: str = None) -> None:
-        """Set the action for duplicate-message spam detections"""
         return await detection.spam_action(self, ctx, value)
 
     @spam.command(name="window")
+    @message_doc("honeypot.help.spam_window")
     async def spam_window(self, ctx: commands.Context, seconds: int = None) -> None:
-        """Set the time window for duplicate-message detection"""
         return await detection.spam_window(self, ctx, seconds)
 
     @spam.command(name="channels")
+    @message_doc("honeypot.help.spam_channels")
     async def spam_channels(self, ctx: commands.Context, count: int = None) -> None:
-        """Set how many channels must contain the same message"""
         return await detection.spam_channels(self, ctx, count)
 
     # ─── imagescan sub-group ───────────────────────────────────────────
 
     @honeypot.group(name="imagescan", invoke_without_command=True)
+    @message_doc("honeypot.help.imagescan")
     async def imagescan(self, ctx: commands.Context) -> None:
-        """Configure adaptive scam-image detection"""
         return await self._send_group_overview(ctx, imagescan.config_imagescan)
 
     @imagescan.command(name="add")
+    @message_doc("honeypot.help.imagescan_add")
     async def imagescan_add(self, ctx: commands.Context) -> None:
-        """Add scam images from the message this command replies to"""
         return await imagescan.imagescan_add(self, ctx)
 
     @imagescan.command(name="dropfile")
+    @message_doc("honeypot.help.imagescan_dropfile")
     async def imagescan_dropfile(self, ctx: commands.Context, identifier: str) -> None:
-        """Remove a stored image file while keeping its hashes active"""
         return await imagescan.imagescan_dropfile(self, ctx, identifier)
 
     @imagescan.command(name="remove")
+    @message_doc("honeypot.help.imagescan_remove")
     async def imagescan_remove(self, ctx: commands.Context, identifier: str) -> None:
-        """Remove an image sample and its stored file from the active dataset"""
         return await imagescan.imagescan_remove(self, ctx, identifier)
 
     @imagescan.group(name="detector", invoke_without_command=True)
+    @message_doc("honeypot.help.imagescan_detector")
     async def imagescan_detector(self, ctx: commands.Context) -> None:
-        """Configure production image detector behavior"""
         return await self._send_group_overview(ctx, imagescan.config_imagescan)
 
     @imagescan_detector.command(name="toggle")
+    @message_doc("honeypot.help.imagescan_detector_toggle")
     async def imagescan_detector_toggle(self, ctx: commands.Context, value: bool = None) -> None:
-        """Enable or disable production image detection"""
         return await imagescan.imagescan_detector_toggle(self, ctx, value)
 
     @imagescan_detector.command(name="action")
+    @message_doc("honeypot.help.imagescan_detector_action")
     async def imagescan_detector_action(self, ctx: commands.Context, value: str = None) -> None:
-        """Set image detector action"""
         return await imagescan.imagescan_detector_action(self, ctx, value)
 
     @imagescan_detector.command(name="threshold")
+    @message_doc("honeypot.help.imagescan_detector_threshold")
     async def imagescan_detector_threshold(self, ctx: commands.Context, value: int = None) -> None:
-        """Set maximum image hash distance"""
         return await imagescan.imagescan_detector_threshold(self, ctx, value)
 
     @imagescan.command(name="rebuild")
+    @message_doc("honeypot.help.imagescan_model_rebuild")
     async def imagescan_model_rebuild(self, ctx: commands.Context) -> None:
-        """Recompute image detector threshold state"""
         return await imagescan.imagescan_model_rebuild(self, ctx)
 
     @imagescan.command(name="status")
+    @message_doc("honeypot.help.imagescan_status")
     async def imagescan_status(self, ctx: commands.Context) -> None:
-        """Show image detector settings, samples, and timing"""
         return await imagescan.imagescan_status(self, ctx)
 
     @debug_imagescan.command(name="dump")
+    @message_doc("honeypot.help.imagescan_dump")
     async def imagescan_dump(self, ctx: commands.Context) -> None:
-        """Export image shadow-review events and copied files"""
         return await imagescan.imagescan_dump(self, ctx)
 
     @debug_imagescan.command(name="importtpzip")
+    @message_doc("honeypot.help.imagescan_import_tp_zip")
     async def imagescan_import_tp_zip(self, ctx: commands.Context) -> None:
-        """Import true-positive scam images from attached zip files"""
         return await imagescan.imagescan_import_tp_zip(self, ctx)
 
     # ─── review sub-group ─────────────────────────────────────────────
 
     @honeypot.group(invoke_without_command=True)
+    @message_doc("honeypot.help.review")
     async def review(self, ctx: commands.Context) -> None:
-        """Configure moderator review for suspicious cases"""
         return await self._send_group_overview(ctx, detection.config_review)
 
     @review.command(name="toggle")
+    @message_doc("honeypot.help.review_toggle")
     async def review_toggle(self, ctx: commands.Context, value: bool = None) -> None:
-        """Enable or disable moderator review routing"""
         return await detection.review_toggle(self, ctx, value)
 
     @review.command(name="channel", usage="[channel|clear]")
+    @message_doc("honeypot.help.review_channel")
     async def review_channel(
         self, ctx: commands.Context, target: discord.TextChannel | str | None = None
     ) -> None:
-        """Show, set, or clear the channel for moderator review requests"""
         return await channel_routing.configure_single(self, ctx, "review", target)
 
     @review.command(name="kick_fail_warn")
+    @message_doc("honeypot.help.review_kick_fail_warn")
     async def review_kick_fail_warn(self, ctx: commands.Context, value: str = None) -> None:
-        """Set how review kicks report users who already left"""
         return await detection.review_kick_fail_warn(self, ctx, value)
 
     # ─── roles sub-group (was whitelistedroles) ───────────────────────
 
     @honeypot_settings.group(invoke_without_command=True)
+    @message_doc("honeypot.help.roles")
     async def roles(self, ctx: commands.Context) -> None:
-        """Manage roles trusted by the main honeypot layer"""
         return await self._send_group_overview(ctx, detection.config_roles)
 
     @roles.command(name="add")
+    @message_doc("honeypot.help.roles_add")
     async def roles_add(self, ctx: commands.Context, role: discord.Role) -> None:
-        """Add a role to the honeypot whitelist"""
         return await detection.roles_add(self, ctx, role)
 
     @roles.command(name="remove")
+    @message_doc("honeypot.help.roles_remove")
     async def roles_remove(self, ctx: commands.Context, role: discord.Role) -> None:
-        """Remove a role from the honeypot whitelist"""
         return await detection.roles_remove(self, ctx, role)
 
     @roles.command(name="list")
+    @message_doc("honeypot.help.roles_list")
     async def roles_list(self, ctx: commands.Context) -> None:
-        """List roles on the honeypot whitelist"""
         return await detection.roles_list(self, ctx)
 
     # ─── keywords sub-group (was scamkeywords) ────────────────────────
 
     @honeypot_settings.group(invoke_without_command=True)
+    @message_doc("honeypot.help.keywords")
     async def keywords(self, ctx: commands.Context) -> None:
-        """Manage text and attachment patterns used by honeypot detection"""
         return await self._send_group_overview(ctx, detection.config_keywords)
 
     @keywords.command(name="add")
+    @message_doc("honeypot.help.keywords_add")
     async def keywords_add(self, ctx: commands.Context, *, keyword: str) -> None:
-        """Add a honeypot keyword"""
         return await detection.keywords_add(self, ctx, keyword=keyword)
 
     @keywords.command(name="remove")
+    @message_doc("honeypot.help.keywords_remove")
     async def keywords_remove(self, ctx: commands.Context, *, keyword: str) -> None:
-        """Remove a honeypot keyword"""
         return await detection.keywords_remove(self, ctx, keyword=keyword)
 
     @keywords.command(name="list")
+    @message_doc("honeypot.help.keywords_list")
     async def keywords_list(self, ctx: commands.Context) -> None:
-        """List configured honeypot keywords"""
         return await detection.keywords_list(self, ctx)
 
     @keywords.command(name="reset")
+    @message_doc("honeypot.help.keywords_reset")
     async def keywords_reset(self, ctx: commands.Context) -> None:
-        """Reset honeypot keywords to defaults"""
         return await detection.keywords_reset(self, ctx)
 
     @keywords.group(name="attachments", invoke_without_command=True)
+    @message_doc("honeypot.help.keyword_attachments")
     async def keyword_attachments(self, ctx: commands.Context) -> None:
-        """Manage attachment filename patterns used by honeypot detection"""
         return await self._send_group_overview(ctx, detection.config_keywords)
 
     @keyword_attachments.command(name="add")
+    @message_doc("honeypot.help.keyword_attachments_add")
     async def keyword_attachments_add(self, ctx: commands.Context, *, pattern: str) -> None:
-        """Add an attachment filename pattern"""
         return await detection.keyword_attachments_add(self, ctx, pattern=pattern)
 
     @keyword_attachments.command(name="remove")
+    @message_doc("honeypot.help.keyword_attachments_remove")
     async def keyword_attachments_remove(self, ctx: commands.Context, *, pattern: str) -> None:
-        """Remove an attachment filename pattern"""
         return await detection.keyword_attachments_remove(self, ctx, pattern=pattern)
 
     @keyword_attachments.command(name="list")
+    @message_doc("honeypot.help.keyword_attachments_list")
     async def keyword_attachments_list(self, ctx: commands.Context) -> None:
-        """List configured attachment filename patterns"""
         return await detection.keyword_attachments_list(self, ctx)
 
     @keyword_attachments.command(name="reset")
+    @message_doc("honeypot.help.keyword_attachments_reset")
     async def keyword_attachments_reset(self, ctx: commands.Context) -> None:
-        """Reset attachment filename patterns to defaults"""
         return await detection.keyword_attachments_reset(self, ctx)
 
     # ─── joinwatch sub-group ──────────────────────────────────────────
@@ -2294,192 +2280,192 @@ class Honeypot(commands.Cog):
     @commands.command(name="captcha", usage="<user ID or mention> [more users...]", ignore_extra=False)
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
+    @message_doc("honeypot.help.captcha_member")
     async def captcha_member(self, ctx: commands.Context, member: commands.RawUserIdConverter, *others: commands.RawUserIdConverter) -> None:
-        """Require one or more members to pass verification before their ban deadlines"""
         return await captcha_commands.require(self, ctx, member, *others)
 
     @honeypot.group(name="captcha", invoke_without_command=True)
+    @message_doc("honeypot.help.captcha")
     async def captcha(self, ctx: commands.Context) -> None:
-        """Configure private account checks and controlled tests"""
         return await self._send_group_overview(ctx, captcha_commands.config_captcha)
 
     @captcha.command(name="channel", usage="[channel|clear]")
+    @message_doc("honeypot.help.captcha_channel")
     async def captcha_channel(self, ctx: commands.Context, target: discord.TextChannel | str | None = None) -> None:
-        """Show, set, or clear the CAPTCHA panel destination"""
         return await channel_routing.configure_single(self, ctx, "captcha", target)
 
     @captcha.command(name="logchannel", usage="[channel|clear]")
+    @message_doc("honeypot.help.captcha_logchannel")
     async def captcha_logchannel(self, ctx: commands.Context, target: discord.TextChannel | discord.Thread | str | None = None) -> None:
-        """Show, set, or clear the private CAPTCHA log destination"""
         return await channel_routing.configure_single(self, ctx, "captcha_log", target)
 
     @captcha.command(name="panel")
+    @message_doc("honeypot.help.captcha_panel")
     async def captcha_panel(self, ctx: commands.Context) -> None:
-        """Publish or refresh the persistent Verify panel"""
         return await captcha_commands.panel(self, ctx)
 
     @captcha.command(name="test", usage="<member>")
+    @message_doc("honeypot.help.captcha_test")
     async def captcha_test(self, ctx: commands.Context, member: discord.Member) -> None:
-        """Test restrictions, or offer CAPTCHA-only practice to protected members"""
         return await captcha_commands.test(self, ctx, member)
 
     @captcha.command(name="status", usage="<member>")
+    @message_doc("honeypot.help.captcha_status")
     async def captcha_status(self, ctx: commands.Context, member: discord.Member) -> None:
-        """Inspect one member's check in a private moderator channel"""
         return await captcha_commands.status(self, ctx, member)
 
     @captcha.command(name="resolve", usage="<member> <reason>")
+    @message_doc("honeypot.help.captcha_resolve")
     async def captcha_resolve(self, ctx: commands.Context, member: discord.Member, *, reason: str) -> None:
-        """Accept a member and settle only their JoinWatch restriction"""
         return await captcha_commands.resolve(self, ctx, member, reason)
 
     @honeypot.group(invoke_without_command=True)
+    @message_doc("honeypot.help.joinwatch")
     async def joinwatch(self, ctx: commands.Context) -> None:
-        """Configure young-account join monitoring"""
         return await self._send_group_overview(ctx, joinwatch_commands.config_joinwatch)
 
     @joinwatch.command(name="toggle")
+    @message_doc("honeypot.help.joinwatch_toggle")
     async def joinwatch_toggle(self, ctx: commands.Context, value: bool = None) -> None:
-        """Enable or disable young-account join monitoring"""
         return await joinwatch_commands.joinwatch_toggle(self, ctx, value)
 
     @joinwatch.command(name="captcha", usage="<true|false>")
+    @message_doc("honeypot.help.joinwatch_captcha")
     async def joinwatch_captcha(self, ctx: commands.Context, value: bool) -> None:
-        """Enable new age-case CAPTCHA admission without disabling auto-role protection"""
         return await joinwatch_commands.captcha_toggle(self, ctx, value)
 
     @joinwatch.command(name="raid", usage="[true|false]")
+    @message_doc("honeypot.help.joinwatch_raid")
     async def joinwatch_raid(self, ctx: commands.Context, enabled: bool | None = None) -> None:
-        """Show, arm or disarm automatic raid verification"""
         await joinwatch_commands.raid(self, ctx, enabled)
 
     @joinwatch.command(name="raidthreshold", usage="[accounts]")
+    @message_doc("honeypot.help.joinwatch_raid_threshold")
     async def joinwatch_raid_threshold(self, ctx: commands.Context, accounts: int | None = None) -> None:
-        """Show or set how many matching accounts start a server raid"""
         await joinwatch_commands.raid_threshold(self, ctx, accounts)
 
     @joinwatch.command(name="raidwindow", usage="[minutes]")
+    @message_doc("honeypot.help.joinwatch_raid_window")
     async def joinwatch_raid_window(self, ctx: commands.Context, minutes: int | None = None) -> None:
-        """Show or set the first-join window for detecting a raid"""
         await joinwatch_commands.raid_window(self, ctx, minutes)
 
     @joinwatch.group(name="groups", invoke_without_command=True)
+    @message_doc("honeypot.help.joinwatch_groups")
     async def joinwatch_groups(self, ctx: commands.Context) -> None:
-        """Configure detection of groups with nearby account-creation times"""
         return await self._send_group_overview(ctx, joinwatch_commands.config_groups)
 
     @joinwatch_groups.command(name="toggle", usage="<true|false>")
+    @message_doc("honeypot.help.joinwatch_groups_toggle")
     async def joinwatch_groups_toggle(self, ctx: commands.Context, value: bool) -> None:
-        """Enable or disable the group rule for new joins"""
         return await joinwatch_commands.groups_toggle(self, ctx, value)
 
     @joinwatch_groups.command(name="criteria", usage="<minimum_accounts> <join_window_minutes> <creation_distance_hours>")
+    @message_doc("honeypot.help.joinwatch_groups_criteria")
     async def joinwatch_groups_criteria(self, ctx: commands.Context, minimum_accounts: int, join_window_minutes: int, creation_distance_hours: int) -> None:
-        """Preview the impact and confirm criteria for future joins"""
         return await joinwatch_commands.groups_criteria(self, ctx, minimum_accounts, join_window_minutes, creation_distance_hours)
 
     @joinwatch.group(name="history", invoke_without_command=True)
+    @message_doc("honeypot.help.joinwatch_history")
     async def joinwatch_history(self, ctx: commands.Context) -> None:
-        """Manage the join history used by historical waves"""
         return await self._send_group_overview(ctx)
 
     @joinwatch_history.command(name="rebuild")
+    @message_doc("honeypot.help.joinwatch_history_rebuild")
     async def joinwatch_history_rebuild(self, ctx: commands.Context) -> None:
-        """Fill missing JoinWatch history from current server memberships"""
         return await joinwatch_commands.history_rebuild(self, ctx)
 
     @joinwatch_history.command(name="import")
+    @message_doc("honeypot.help.joinwatch_history_import")
     async def joinwatch_history_import(self, ctx: commands.Context) -> None:
-        """Import one normalized history JSON attached to this command"""
         return await joinwatch_commands.history_import(self, ctx)
 
     @joinwatch.command(name="wave", usage="<minimum_accounts> <join_window_minutes> <creation_distance_hours>")
+    @message_doc("honeypot.help.joinwatch_wave")
     async def joinwatch_wave(self, ctx: commands.Context, minimum_accounts: int, join_window_minutes: int, creation_distance_hours: int) -> None:
-        """Preview and explicitly confirm a historical wave"""
         return await joinwatch_commands.wave(self, ctx, minimum_accounts, join_window_minutes, creation_distance_hours)
 
     @joinwatch.command(usage="[channel|clear]")
+    @message_doc("honeypot.help.channel")
     async def channel(
         self,
         ctx: commands.Context,
         target: discord.TextChannel | discord.Thread | str | None = None,
     ) -> None:
-        """Show, set, or clear the channel for young-account join alerts"""
         return await channel_routing.configure_single(self, ctx, "joinwatch", target)
 
     @joinwatch.group(name="alert", invoke_without_command=True)
+    @message_doc("honeypot.help.joinwatch_alert")
     async def joinwatch_alert(self, ctx: commands.Context) -> None:
-        """Configure joinwatch alert delivery"""
         return await self._send_group_overview(ctx, joinwatch_commands.config_joinwatch)
 
     @joinwatch_alert.command(name="toggle")
+    @message_doc("honeypot.help.joinwatch_alert_toggle")
     async def joinwatch_alert_toggle(self, ctx: commands.Context, value: bool = None) -> None:
-        """Enable or disable joinwatch alert messages"""
         return await joinwatch_commands.joinwatch_alert_toggle(self, ctx, value)
 
     @joinwatch.command(name="max_age")
+    @message_doc("honeypot.help.max_age")
     async def max_age(self, ctx: commands.Context, hours: int = None) -> None:
-        """Set the maximum account age for joinwatch alerts"""
         return await joinwatch_commands.max_age(self, ctx, hours)
 
     @joinwatch.group(name="autorole", invoke_without_command=True)
+    @message_doc("honeypot.help.joinwatch_autorole")
     async def joinwatch_autorole(self, ctx: commands.Context) -> None:
-        """Configure temporary roles for young accounts"""
         return await self._send_group_overview(ctx, joinwatch_commands.config_joinwatch)
 
     @joinwatch_autorole.command(name="toggle")
+    @message_doc("honeypot.help.joinwatch_autorole_toggle")
     async def joinwatch_autorole_toggle(self, ctx: commands.Context, value: bool = None) -> None:
-        """Enable or disable joinwatch auto-role handling"""
         return await joinwatch_commands.joinwatch_autorole_toggle(self, ctx, value)
 
     @joinwatch_autorole.command(name="role", usage="[role|clear]")
+    @message_doc("honeypot.help.joinwatch_autorole_role")
     async def joinwatch_autorole_role(
         self, ctx: commands.Context, role: discord.Role | str | None = None
     ) -> None:
-        """Show, set, or clear the temporary role for young accounts"""
         return await joinwatch_commands.joinwatch_autorole_role(self, ctx, role)
 
     @joinwatch_autorole.command(name="timer")
+    @message_doc("honeypot.help.joinwatch_autorole_timer")
     async def joinwatch_autorole_timer(self, ctx: commands.Context, minutes: int = None) -> None:
-        """Set how long the temporary role may remain"""
         return await joinwatch_commands.joinwatch_autorole_timer(self, ctx, minutes)
 
     @joinwatch_autorole.command(name="action")
+    @message_doc("honeypot.help.joinwatch_autorole_action")
     async def joinwatch_autorole_action(self, ctx: commands.Context, value: str = None) -> None:
-        """Set the action when the temporary role is not removed in time"""
         return await joinwatch_commands.joinwatch_autorole_action(self, ctx, value)
 
     @joinwatch.command(name="bantimers")
+    @message_doc("honeypot.help.joinwatch_bantimers")
     async def joinwatch_bantimers(self, ctx: commands.Context) -> None:
-        """List shadowban timers and role holders without a timer in a private channel"""
         return await joinwatch_commands.joinwatch_bantimers(self, ctx)
 
     @joinwatch_autorole.group(name="randomize", invoke_without_command=True)
+    @message_doc("honeypot.help.joinwatch_autorole_randomize")
     async def joinwatch_autorole_randomize(self, ctx: commands.Context) -> None:
-        """Configure randomized auto-role delay"""
         return await self._send_group_overview(ctx, joinwatch_commands.config_joinwatch)
 
     @joinwatch_autorole_randomize.command(name="toggle")
+    @message_doc("honeypot.help.joinwatch_autorole_randomize_toggle")
     async def joinwatch_autorole_randomize_toggle(
         self, ctx: commands.Context, value: bool = None
     ) -> None:
-        """Enable or disable randomized auto-role delay"""
         return await joinwatch_commands.joinwatch_autorole_randomize_toggle(self, ctx, value)
 
     @joinwatch_autorole_randomize.command(name="min_time")
+    @message_doc("honeypot.help.joinwatch_autorole_randomize_min_time")
     async def joinwatch_autorole_randomize_min_time(
         self, ctx: commands.Context, minutes: int = None
     ) -> None:
-        """Set the minimum randomized auto-role delay"""
         return await joinwatch_commands.joinwatch_autorole_randomize_min_time(
             self, ctx, minutes
         )
 
     @joinwatch_autorole_randomize.command(name="max_time")
+    @message_doc("honeypot.help.joinwatch_autorole_randomize_max_time")
     async def joinwatch_autorole_randomize_max_time(
         self, ctx: commands.Context, minutes: int = None
     ) -> None:
-        """Set the maximum randomized auto-role delay"""
         return await joinwatch_commands.joinwatch_autorole_randomize_max_time(
             self, ctx, minutes
         )
@@ -2487,142 +2473,142 @@ class Honeypot(commands.Cog):
     # ─── bait role sub-group ──────────────────────────────────────────
 
     @honeypot.group(name="bait_role", invoke_without_command=True)
+    @message_doc("honeypot.help.bait_role")
     async def bait_role(self, ctx: commands.Context) -> None:
-        """Configure the bait role trap"""
         return await self._send_group_overview(ctx, detection.config_bait)
 
     @bait_role.command(name="toggle")
+    @message_doc("honeypot.help.bait_toggle")
     async def bait_toggle(self, ctx: commands.Context, value: bool = None) -> None:
-        """Enable or disable bait role enforcement"""
         return await detection.bait_toggle(self, ctx, value)
 
     @bait_role.command(usage="[role|clear]")
+    @message_doc("honeypot.help.role")
     async def role(self, ctx: commands.Context, role: discord.Role | str | None = None) -> None:
-        """Show, set, or clear the role that triggers bait role enforcement"""
         return await detection.role(self, ctx, role)
 
     @bait_role.command(name="action")
+    @message_doc("honeypot.help.bait_action")
     async def bait_action(self, ctx: commands.Context, value: str = None) -> None:
-        """Set the action for bait role enforcement"""
         return await detection.bait_action(self, ctx, value)
 
     @bait_role.command(name="channel", usage="[channel|clear]")
+    @message_doc("honeypot.help.bait_role_channel")
     async def bait_role_channel(
         self,
         ctx: commands.Context,
         target: discord.TextChannel | discord.Thread | str | None = None,
     ) -> None:
-        """Show, set, or clear the channel for bait role events"""
         return await channel_routing.configure_single(self, ctx, "bait_role", target)
 
     # ─── config dump ───────────────────────────────────────────────────
 
     @honeypot.group(name="config", invoke_without_command=True)
+    @message_doc("honeypot.help.config_dump")
     async def config_dump(self, ctx: commands.Context) -> None:
-        """Show current honeypot configuration by section"""
         return await diagnostics.config_dump(self, ctx, detection.config_all)
 
     @config_dump.command(name="honeypot")
+    @message_doc("honeypot.help.config_honeypot")
     async def config_honeypot(self, ctx: commands.Context) -> None:
-        """Show main honeypot detection settings"""
         return await detection.config_honeypot(self, ctx)
 
     @config_dump.command(name="channel")
+    @message_doc("honeypot.help.config_channel")
     async def config_channel(self, ctx: commands.Context) -> None:
-        """Show honeypot and log channel settings"""
         return await detection.config_channel(self, ctx)
 
     @config_dump.command(name="punishment")
+    @message_doc("honeypot.help.config_punishment")
     async def config_punishment(self, ctx: commands.Context) -> None:
-        """Show review punishment settings"""
         return await detection.config_punishment(self, ctx)
 
     @config_dump.command(name="purge")
+    @message_doc("honeypot.help.config_purge")
     async def config_purge(self, ctx: commands.Context) -> None:
-        """Show message purge behavior"""
         return await detection.config_purge(self, ctx)
 
     @config_dump.command(name="imagescan")
+    @message_doc("honeypot.help.config_imagescan")
     async def config_imagescan(self, ctx: commands.Context) -> None:
-        """Show image detector settings"""
         return await imagescan.config_imagescan(self, ctx)
 
     @config_dump.command(name="spam")
+    @message_doc("honeypot.help.config_spam")
     async def config_spam(self, ctx: commands.Context) -> None:
-        """Show duplicate-message spam settings"""
         return await detection.config_spam(self, ctx)
 
     @config_dump.command(name="review")
+    @message_doc("honeypot.help.config_review")
     async def config_review(self, ctx: commands.Context) -> None:
-        """Show moderator review settings"""
         return await detection.config_review(self, ctx)
 
     @config_dump.command(name="roles")
+    @message_doc("honeypot.help.config_roles")
     async def config_roles(self, ctx: commands.Context) -> None:
-        """Show honeypot whitelist role settings"""
         return await detection.config_roles(self, ctx)
 
     @config_dump.command(name="keywords")
+    @message_doc("honeypot.help.config_keywords")
     async def config_keywords(self, ctx: commands.Context) -> None:
-        """Show honeypot keyword and attachment pattern counts"""
         return await detection.config_keywords(self, ctx)
 
     @config_dump.command(name="joinwatch")
+    @message_doc("honeypot.help.config_joinwatch")
     async def config_joinwatch(self, ctx: commands.Context) -> None:
-        """Show joinwatch settings"""
         return await joinwatch_commands.config_joinwatch(self, ctx)
 
     @config_dump.command(name="bait_role")
+    @message_doc("honeypot.help.config_bait")
     async def config_bait(self, ctx: commands.Context) -> None:
-        """Show bait role trap settings"""
         return await detection.config_bait(self, ctx)
 
     @config_dump.command(name="stats")
+    @message_doc("honeypot.help.config_stats")
     async def config_stats(self, ctx: commands.Context) -> None:
-        """Show stored stat and pending timer counts"""
         return await detection.config_stats(self, ctx)
 
     @config_dump.command(name="all")
+    @message_doc("honeypot.help.config_all")
     async def config_all(self, ctx: commands.Context) -> None:
-        """Show a compact summary of all honeypot settings"""
         return await detection.config_all(self, ctx)
 
     # ─── stats ────────────────────────────────────────────────────────
 
     @honeypot.command(name="modstats")
+    @message_doc("honeypot.help.honeypot_mod_stats")
     async def honeypot_mod_stats(self, ctx: commands.Context) -> None:
-        """Show detailed moderation statistics"""
         return await diagnostics.honeypot_mod_stats(self, ctx)
 
     @honeypot.group(name="stats", invoke_without_command=True)
+    @message_doc("honeypot.help.honeypot_stats_group")
     async def honeypot_stats_group(self, ctx: commands.Context) -> None:
-        """Inspect public server safety statistics and publication settings"""
         return await self._send_group_overview(ctx)
 
     @honeypot_stats_group.command(name="show")
+    @message_doc("honeypot.help.honeypot_stats")
     async def honeypot_stats(self, ctx: commands.Context) -> None:
-        """Show public server safety statistics"""
         return await diagnostics.honeypot_stats(self, ctx)
 
     @honeypot_stats_group.command(name="channel", usage="[channel|clear]")
+    @message_doc("honeypot.help.honeypot_stats_channel")
     async def honeypot_stats_channel(
         self,
         ctx: commands.Context,
         target: discord.TextChannel | discord.Thread | str | None = None,
     ) -> None:
-        """Show, set, or clear the destination for daily public Honeypot statistics"""
         return await channel_routing.configure_single(self, ctx, "daily_stats", target)
 
     @honeypot_stats_group.command(name="preview")
     @commands.has_permissions(manage_messages=True)
+    @message_doc("honeypot.help.honeypot_stats_preview")
     async def honeypot_stats_preview(self, ctx: commands.Context) -> None:
-        """Preview today's UTC report with real counts, including zero fields"""
         await ctx.send(embed=await daily_stats.build_preview_embed(self, ctx.guild), allowed_mentions=discord.AllowedMentions.none())
 
     @debug.command(name="resetstats")
     @commands.has_permissions(manage_messages=True)
+    @message_doc("honeypot.help.honeypot_reset_stats")
     async def honeypot_reset_stats(self, ctx: commands.Context) -> None:
-        """Reset stored honeypot statistics"""
         return await diagnostics.honeypot_reset_stats(self, ctx)
 
     async def _doctor_channel_permission_checks(
@@ -2644,6 +2630,6 @@ class Honeypot(commands.Cog):
         )
 
     @honeypot.command(name="doctor")
+    @message_doc("honeypot.help.honeypot_doctor")
     async def honeypot_doctor(self, ctx: commands.Context) -> None:
-        """Check honeypot configuration and required permissions"""
         return await diagnostics.honeypot_doctor(self, ctx)

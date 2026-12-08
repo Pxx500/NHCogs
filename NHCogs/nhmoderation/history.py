@@ -5,6 +5,8 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 
+from NHCogs.messages import message as catalog_text
+
 from .models import (
     BanChartData,
     BanChartQuery,
@@ -154,9 +156,9 @@ class NHModerationHistory:
         other_count = sum(row.count for row in human[query.amount :])
         output = list(named)
         if query.include_automation and automation_count:
-            output.append(BanChartRow(None, "Automation", automation_count))
+            output.append(BanChartRow(None, catalog_text("nhmoderation.get_ban_chart.automation"), automation_count))
         if unknown_count:
-            output.append(BanChartRow(None, "Unknown", unknown_count))
+            output.append(BanChartRow(None, catalog_text("nhmoderation.get_ban_chart.unknown"), unknown_count))
         total = sum(row.count for row in output) + other_count
         return BanChartData(tuple(output), other_count, total)
 

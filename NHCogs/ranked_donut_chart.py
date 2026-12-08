@@ -5,6 +5,8 @@ from collections.abc import Sequence
 
 import discord
 
+from NHCogs.messages import message as discord_text
+
 SERIES_COLORS = (
     "#2a78d6",
     "#eb6834",
@@ -52,7 +54,7 @@ def _draw_ranking(axis, labels, values, colors, total_count: int) -> None:
         axis.text(
             value + largest_value * 0.025,
             position,
-            f"{value:,} | {percentage:.1f}%",
+            discord_text("shared.ranked_donut_chart.rank", value=value, percentage=percentage),
             va="center",
             fontsize=9,
         )
@@ -75,13 +77,15 @@ def _draw_donut(
         donut_colors.append(OTHER_COLOR)
     labels = [""] * len(donut_values)
     if other_count:
-        labels[-1] = "Other"
+        labels[-1] = discord_text("shared.ranked_donut_chart.other")
     _wedges, outside_labels, _percentages = axis.pie(
         donut_values,
         labels=labels,
         colors=donut_colors,
         autopct=lambda percent: (
-            f"{percent:.0f}%" if percent >= MIN_DONUT_PERCENTAGE else ""
+            discord_text("shared.ranked_donut_chart.percent", percent=percent)
+            if percent >= MIN_DONUT_PERCENTAGE
+            else ""
         ),
         pctdistance=0.79,
         labeldistance=1.08,
@@ -96,7 +100,9 @@ def _draw_donut(
     axis.text(
         0,
         0,
-        f"{total_count:,}\n{center_unit}",
+        discord_text(
+            "shared.ranked_donut_chart.total", total_count=total_count, center_unit=center_unit
+        ),
         ha="center",
         va="center",
         fontsize=11,

@@ -10,6 +10,8 @@ from weakref import WeakValueDictionary
 import discord
 from redbot.core import commands
 
+from NHCogs.messages import message as catalog_text
+
 MAX_NOTICE_LENGTH = 2000
 MAX_BUTTON_LABEL = 80
 DEFAULT_REFRESH_DELAY_SECONDS = 30
@@ -25,7 +27,7 @@ class PendingRefresh:
 
 def require_notice_permissions(guild: discord.Guild, channel: discord.TextChannel, member: discord.Member) -> None:
     if channel.guild.id != guild.id or not channel.permissions_for(member).manage_messages:
-        raise commands.UserFeedbackCheckFailure("You need Manage Messages in the notice channel")
+        raise commands.UserFeedbackCheckFailure(catalog_text("nhmoderation.require_notice_permissions.you_need_manage_messages_in_the_notice"))
 
 
 class ChannelNotices:
@@ -111,7 +113,7 @@ class ChannelNotices:
 
     async def set_refresh(self, channel: discord.TextChannel, seconds: int, messages: int) -> None:
         if seconds < 1 or messages < 1:
-            raise commands.UserFeedbackCheckFailure("Enter at least 1 second and 1 message")
+            raise commands.UserFeedbackCheckFailure(catalog_text("nhmoderation.set_refresh.enter_at_least_1_second_and_1"))
         await self.config.guild(channel.guild).set_raw(
             "notice_refresh", str(channel.id), value={"seconds": seconds, "messages": messages}
         )
@@ -175,12 +177,13 @@ class NoticePreview(discord.ui.View):
         self.text = text
         self.message = None
         self.decided = False
-        self.add_item(discord.ui.Button(label=f"#{channel.name}"[:MAX_BUTTON_LABEL], disabled=True))
+        label = catalog_text("nhmoderation.notice_preview.channel_label", channel_name=channel.name)
+        self.add_item(discord.ui.Button(label=label[:MAX_BUTTON_LABEL], disabled=True))
 
     async def interaction_check(self, interaction):
         if interaction.user.id == self.author_id:
             return True
-        await interaction.response.send_message("Only the moderator who opened this preview can use it", ephemeral=True)
+        await interaction.response.send_message(catalog_text("nhmoderation.interaction_check.only_the_moderator_who_opened_this_preview"), ephemeral=True)
         return False
 
     async def _finish(self, interaction, *, approve):
@@ -190,7 +193,7 @@ class NoticePreview(discord.ui.View):
         member = interaction.user
         channel = self.channel.guild.get_channel(self.channel.id)
         if approve and (channel is None or not channel.permissions_for(member).manage_messages):
-            await interaction.response.send_message("You need Manage Messages in the notice channel", ephemeral=True)
+            await interaction.response.send_message(catalog_text("nhmoderation.require_notice_permissions.you_need_manage_messages_in_the_notice"), ephemeral=True)
             return
         self.decided = True
         try:
@@ -203,17 +206,17 @@ class NoticePreview(discord.ui.View):
                 guild_id=self.channel.guild.id, action="publish channel notice",
                 error=error, channel_id=self.channel.id,
             )
-            await interaction.followup.send("Could not publish the notice", ephemeral=True)
+            await interaction.followup.send(catalog_text("nhmoderation.finish.could_not_publish_the_notice"), ephemeral=True)
             return
         self.stop()
         with suppress(discord.NotFound):
             await self.message.delete()
 
-    @discord.ui.button(label="Approve", style=discord.ButtonStyle.success)
+    @discord.ui.button(label=catalog_text("nhmoderation.approve.approve"), style=discord.ButtonStyle.success)
     async def approve(self, interaction, button):
         await self._finish(interaction, approve=True)
 
-    @discord.ui.button(label="Reject", style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label=catalog_text("nhmoderation.reject.reject"), style=discord.ButtonStyle.secondary)
     async def reject(self, interaction, button):
         await self._finish(interaction, approve=False)
 

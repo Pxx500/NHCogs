@@ -12,6 +12,7 @@ from pathlib import Path
 from types import MappingProxyType
 from uuid import uuid4
 
+from NHCogs.messages import message as msg
 from NHCogs.storage import SQLiteConnectionManager
 
 from .arguments import ArgumentSignatureError, argument_signature
@@ -44,7 +45,7 @@ def response_match_start(text: str, folded_query: str) -> int:
 
 def command_preview(content: str | None, match_start: int | None = None) -> str:
     if content is None:
-        return "[redacted]"
+        return msg("custom_commands.catalog.redacted")
     text = " ".join(content.split())
     start = max(0, (match_start or 0) - 15)
     for link in preview_links(text):
@@ -113,13 +114,19 @@ class AccessRules:
         for field_name in ("user_ids", "role_ids", "channel_ids"):
             values = getattr(self, field_name)
             if any(type(value) is not int or value <= 0 for value in values):
-                raise InvalidCommand("Access IDs must be positive whole numbers")
+                raise InvalidCommand(msg("custom_commands.catalog.invalid_access_id"))
             normalized = tuple(sorted(set(values)))
             if len(normalized) > MAX_ACCESS_IDS:
-                raise InvalidCommand(f"Access allows at most {MAX_ACCESS_IDS} {field_name}")
+                raise InvalidCommand(
+                    msg(
+                        "custom_commands.catalog.too_many_access_ids",
+                        max_access_ids=MAX_ACCESS_IDS,
+                        field_name=field_name,
+                    )
+                )
             object.__setattr__(self, field_name, normalized)
         if type(self.private_only) is not bool or type(self.hide_preview) is not bool:
-            raise InvalidCommand("Access switches must be true or false")
+            raise InvalidCommand(msg("custom_commands.catalog.invalid_access_switch"))
 
     @property
     def restricted(self) -> bool:
@@ -177,7 +184,7 @@ def _from_timestamp(value: str | None) -> datetime | None:
 def _required_timestamp(value: str | None, field: str) -> datetime:
     parsed = _from_timestamp(value)
     if parsed is None:
-        raise RuntimeError(f"Custom command {field} timestamp is missing")
+        raise RuntimeError(msg("custom_commands.catalog.missing_timestamp", field=field))
     return parsed
 
 
@@ -329,8 +336,7 @@ class CustomCommandCatalog:
             or COMMAND_NAME_PATTERN.fullmatch(normalized) is None
         ):
             raise InvalidCommand(
-                "Command names must be one word with no spaces and no more than "
-                f"{MAX_NAME_LENGTH} characters"
+                msg("custom_commands.catalog.invalid_name", max_name_length=MAX_NAME_LENGTH)
             )
         return normalized
 
@@ -342,9 +348,9 @@ class CustomCommandCatalog:
         for scope, seconds in (cooldowns or {}).items():
             normalized_scope = scope.casefold()
             if normalized_scope not in COOLDOWN_SCOPES:
-                raise InvalidCommand(f"Unknown cooldown scope: {scope}")
+                raise InvalidCommand(msg("custom_commands.catalog.unknown_cooldown", scope=scope))
             if type(seconds) is not int or seconds <= 0:
-                raise InvalidCommand("Cooldowns must be positive whole seconds")
+                raise InvalidCommand(msg("custom_commands.catalog.invalid_cooldown"))
             validated[normalized_scope] = seconds
         return validated
 
@@ -353,24 +359,24 @@ class CustomCommandCatalog:
         responses: Sequence[ResponseDraft],
     ) -> tuple[CustomResponse, ...]:
         if not responses:
-            raise InvalidCommand("At least one response is required")
+            raise InvalidCommand(msg("custom_commands.catalog.no_responses"))
         validated = []
         signatures = []
         response_ids: set[str] = set()
         for display_order, response in enumerate(responses):
             if not response.content.strip():
-                raise InvalidCommand("Responses cannot be empty")
+                raise InvalidCommand(msg("custom_commands.catalog.empty_response"))
             if len(response.content) > MAX_RESPONSE_LENGTH:
-                raise InvalidCommand("Responses cannot be longer than 2000 characters")
+                raise InvalidCommand(msg("custom_commands.catalog.response_too_long"))
             if type(response.weight) is not int or not MIN_WEIGHT <= response.weight <= MAX_WEIGHT:
-                raise InvalidCommand("Response weights must be whole numbers from 1 to 1000")
+                raise InvalidCommand(msg("custom_commands.catalog.invalid_weight"))
             try:
                 signatures.append(argument_signature(response.content))
             except ArgumentSignatureError as error:
                 raise InvalidCommand(str(error)) from error
             response_id = response.response_id or str(uuid4())
             if response_id in response_ids:
-                raise InvalidCommand("Response IDs must be unique")
+                raise InvalidCommand(msg("custom_commands.catalog.duplicate_response_id"))
             response_ids.add(response_id)
             validated.append(
                 CustomResponse(
@@ -381,7 +387,7 @@ class CustomCommandCatalog:
                 )
             )
         if any(signature != signatures[0] for signature in signatures[1:]):
-            raise InvalidCommand("Every response must use the same arguments")
+            raise InvalidCommand(msg("custom_commands.catalog.inconsistent_arguments"))
         return tuple(validated)
 
     async def create(
@@ -701,7 +707,14 @@ class CustomCommandCatalog:
                         extra_responses = 0
                         if not folded_query and first["content"] is not None:
                             extra_responses = sum(1 for _ in responses)
-                        preview = f"{1 + extra_responses} responses" if extra_responses else command_preview(first["content"])
+                        preview = (
+                            msg(
+                                "custom_commands.catalog.response_count",
+                                extra_responses=1 + extra_responses,
+                            )
+                            if extra_responses
+                            else command_preview(first["content"])
+                        )
                     elif search_text and first["content"] is not None:
                         for row in chain((first,), responses):
                             text = " ".join(row["content"].split())
@@ -944,7 +957,7 @@ class CustomCommandCatalog:
             name = self.normalize_name(command.name)
             key = (command.guild_id, name)
             if key in seen:
-                raise InvalidCommand(f"Duplicate imported command: {name}")
+                raise InvalidCommand(msg("custom_commands.catalog.duplicate_import", name=name))
             seen.add(key)
             responses = self._validated_responses(
                 tuple(
@@ -977,7 +990,7 @@ class CustomCommandCatalog:
         if expected_commands != tuple(
             sorted(commands, key=lambda command: (command.guild_id, command.name))
         ):
-            raise RuntimeError("Imported custom commands changed during validation")
+            raise RuntimeError(msg("custom_commands.catalog.changed_import"))
         with self._db.transaction() as connection:
             connection.execute("BEGIN IMMEDIATE")
             for command in validated:
@@ -1002,4 +1015,4 @@ class CustomCommandCatalog:
                 for command in validated
             )
             if stored != tuple(validated):
-                raise RuntimeError("Imported custom commands failed read-back verification")
+                raise RuntimeError(msg("custom_commands.catalog.invalid_import"))

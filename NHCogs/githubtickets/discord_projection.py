@@ -154,6 +154,7 @@ class DiscordTicketProjection:
         history = getattr(thread, "history", None)
         if not callable(history):
             raise ProjectionUnavailable("Discord thread history is unavailable")
+        # Recovery recognizes previous bot messages by the exact published text
         target_mention = f"<@{target_user_id}>"
         expected = (
             automatic_review_notification(target_mention)

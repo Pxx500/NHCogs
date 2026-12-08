@@ -15,7 +15,8 @@ from urllib.parse import parse_qsl, urlparse
 
 import discord
 from redbot.core import commands, modlog
-from redbot.core.i18n import Translator
+
+from NHCogs.messages import message as discord_text
 
 from . import settings
 from .channel_routing import channel_scope_id
@@ -53,7 +54,6 @@ _GIF_PROVIDER_HOSTS = frozenset(
         "www.tenor.com",
     )
 )
-_ = Translator("Honeypot", __file__)
 
 
 def _field(value: Any, name: str, default: Any = None) -> Any:
@@ -303,7 +303,7 @@ def render_icbm_frame(author_mention: str, *, rocket_position: int) -> str:
 
     travelled = "─" * rocket_position
     remaining = "─" * (10 - rocket_position)
-    return f"{travelled}🚀{remaining}🎯 {author_mention}'s GIF"
+    return discord_text("honeypot_media.gif.s_gif", travelled=travelled, remaining=remaining, author_mention=author_mention)
 
 
 async def _record_http_failure(cog: Any, message: Any, action: str, error: Exception) -> None:
@@ -339,10 +339,12 @@ class _ShotDiagnostic:
         source_delete: str,
         response_cleanup: str,
     ) -> None:
-        content = (
-            f"{self.admitted}\n"
-            f"state={state} source_delete={source_delete} "
-            f"response_cleanup={response_cleanup}"
+        content = discord_text(
+            "honeypot_media.gif.diagnostic_state",
+            admitted=self.admitted,
+            state=state,
+            source_delete=source_delete,
+            response_cleanup=response_cleanup,
         )
         try:
             await self.channel.send(
@@ -355,7 +357,7 @@ class _ShotDiagnostic:
                 await self.cog._record_operational_failure(
                     self.guild_id,
                     "gif_debug",
-                    f"Could not publish GIF diagnostic record: {type(error).__name__}: {error}",
+                    discord_text("honeypot_media.gif.could_not_publish_gif_diagnostic_record", name=type(error).__name__, error=error),
                     terminal=True,
                 )
             except Exception:
@@ -388,12 +390,7 @@ def _prepare_diagnostic(
     author_cached = bool(callable(get_member) and get_member(author.id) is not None)
     jump_url = getattr(message, "jump_url", None) or "unavailable"
     admitted = (
-        "GIF interception\n"
-        f"guild={guild.id} channel={message.channel.id} message={message.id} "
-        f"author={author.id}\n"
-        f"jump={jump_url} author_cached={str(author_cached).lower()}\n"
-        f"source={event_source} evidence={evidence_source} path={path} "
-        f"retention={configured.gif_detector_retention_seconds}s"
+        discord_text("honeypot_media.gif.gif_interception_guild_channel_message_author_jump", guild_id=guild.id, channel_id=message.channel.id, message_id=message.id, author_id=author.id, jump_url=jump_url, lower=str(author_cached).lower(), event_source=event_source, evidence_source=evidence_source, path=path, gif_detector_retention_seconds=configured.gif_detector_retention_seconds)
     )
     return _ShotDiagnostic(
         cog=cog,
@@ -426,9 +423,9 @@ async def _cleanup_cancelled_run(
     source_deleted: bool,
 ) -> None:
     if not source_deleted:
-        await _delete_message(cog, message, "Could not delete cancelled GIF message")
+        await _delete_message(cog, message, discord_text("honeypot_media.gif.could_not_delete_cancelled_gif_message"))
     if warning is not None:
-        await _delete_message(cog, warning, "Could not delete cancelled GIF warning")
+        await _delete_message(cog, warning, discord_text("honeypot_media.gif.could_not_delete_cancelled_gif_warning"))
 
 
 async def _run_secondary(
@@ -446,16 +443,16 @@ async def _run_secondary(
     try:
         try:
             warning = await message.channel.send(
-                f"{message.author.mention} {text}",
+                discord_text("honeypot_media.gif.gif_response", author_mention=message.author.mention, text=text),
                 allowed_mentions=_author_mentions(message),
             )
             response_outcome = "pending"
         except discord.HTTPException as error:
-            await _record_http_failure(cog, message, "Could not send GIF warning", error)
+            await _record_http_failure(cog, message, discord_text("honeypot_media.gif.could_not_send_gif_warning"), error)
         if retention_seconds:
             await asyncio.sleep(retention_seconds)
         source_outcome = await _delete_message(
-            cog, message, "Could not delete GIF message"
+            cog, message, discord_text("honeypot_media.gif.could_not_delete_gif_message")
         )
         source_deleted = source_outcome in {"deleted", "already_missing"}
         if warning is not None:
@@ -463,7 +460,7 @@ async def _run_secondary(
             if warning_remaining_seconds:
                 await asyncio.sleep(warning_remaining_seconds)
             response_outcome = await _delete_message(
-                cog, warning, "Could not delete GIF warning"
+                cog, warning, discord_text("honeypot_media.gif.could_not_delete_gif_warning")
             )
     except asyncio.CancelledError:
         final_state = "cancelled"
@@ -505,7 +502,7 @@ async def _show_impact(cog: Any, message: Any, warning: Any) -> Any | None:
         return None
     except discord.HTTPException as error:
         await _record_http_failure(
-            cog, message, "Could not edit animated GIF warning", error
+            cog, message, discord_text("honeypot_media.gif.could_not_edit_animated_gif_warning"), error
         )
     return warning
 
@@ -522,7 +519,7 @@ async def _impact_and_delete_source(
     warning: Any,
 ) -> tuple[Any | None, str]:
     delete_task = asyncio.create_task(
-        _delete_message(cog, message, "Could not delete GIF message")
+        _delete_message(cog, message, discord_text("honeypot_media.gif.could_not_delete_gif_message"))
     )
     impact_task = asyncio.create_task(_show_impact(cog, message, warning))
     delete_result, impact_result = await asyncio.gather(
@@ -566,7 +563,7 @@ async def _animate_warning(
             return None
         except discord.HTTPException as error:
             await _record_http_failure(
-                cog, message, "Could not edit animated GIF warning", error
+                cog, message, discord_text("honeypot_media.gif.could_not_edit_animated_gif_warning"), error
             )
     return warning
 
@@ -594,7 +591,7 @@ async def _run_animated(
             response_outcome = "pending"
         except discord.HTTPException as error:
             await _record_http_failure(
-                cog, message, "Could not send animated GIF warning", error
+                cog, message, discord_text("honeypot_media.gif.could_not_send_animated_gif_warning"), error
             )
 
         if warning is not None:
@@ -610,7 +607,7 @@ async def _run_animated(
         await _sleep_until(impact_deadline)
         if warning is None:
             source_outcome = await _delete_message(
-                cog, message, "Could not delete GIF message"
+                cog, message, discord_text("honeypot_media.gif.could_not_delete_gif_message")
             )
         else:
             warning, source_outcome = await _impact_and_delete_source(
@@ -620,7 +617,7 @@ async def _run_animated(
         if warning is not None:
             await asyncio.sleep(3)
             response_outcome = await _delete_message(
-                cog, warning, "Could not delete animated GIF warning"
+                cog, warning, discord_text("honeypot_media.gif.could_not_delete_animated_gif_warning")
             )
         elif response_outcome == "pending":
             response_outcome = "already_missing"
@@ -665,7 +662,7 @@ def _spawn(cog: Any, coroutine: Any) -> None:
 
     def settled(done: asyncio.Task) -> None:
         cog._gif_detector_tasks.discard(done)
-        cog._observe_background_task(done, "GIF detector task")
+        cog._observe_background_task(done, discord_text("honeypot_media.gif.gif_detector_task"))
 
     task.add_done_callback(settled)
 
@@ -704,27 +701,27 @@ async def _apply_gif_mute(
     try:
         mutes = cog.bot.get_cog("Mutes")
         if mutes is None:
-            await _record_mute_failure(cog, guild.id, "Core Mutes cog is unavailable")
+            await _record_mute_failure(cog, guild.id, discord_text("honeypot_media.gif.core_mutes_cog_is_unavailable"))
             return
 
         mute_config = getattr(mutes, "config", None)
         if mute_config is None:
-            await _record_mute_failure(cog, guild.id, "Core Mutes configuration is unavailable")
+            await _record_mute_failure(cog, guild.id, discord_text("honeypot_media.gif.core_mutes_configuration_is_unavailable"))
             return
         role_id = await mute_config.guild(guild).mute_role()
         role = guild.get_role(role_id) if role_id else None
         if role is None:
-            await _record_mute_failure(cog, guild.id, "Core Mutes role is not configured")
+            await _record_mute_failure(cog, guild.id, discord_text("honeypot_media.gif.core_mutes_role_is_not_configured"))
             return
 
         author = getattr(guild, "me", None)
         if author is None:
-            await _record_mute_failure(cog, guild.id, "Bot member is unavailable for GIF mute")
+            await _record_mute_failure(cog, guild.id, discord_text("honeypot_media.gif.bot_member_is_unavailable_for_gif_mute"))
             return
 
         member = await _resolve_mute_member(guild, message.author)
         until = datetime.now(timezone.utc) + timedelta(seconds=duration_seconds)
-        reason = "GIF defense system activated, ICBM launch privileges revoked"
+        reason = discord_text("honeypot_media.gif.gif_defense_system_activated_icbm_launch_privileges")
         response = await mutes.mute_user(
             guild,
             author,
@@ -734,7 +731,7 @@ async def _apply_gif_mute(
         )
         if not getattr(response, "success", False):
             rejection_reason = (
-                getattr(response, "reason", None) or "Core Mutes rejected GIF mute"
+                getattr(response, "reason", None) or discord_text("honeypot_media.gif.core_mutes_rejected_gif_mute")
             )
             await _record_mute_failure(cog, guild.id, str(rejection_reason))
             return
@@ -758,20 +755,19 @@ async def _apply_gif_mute(
             await _record_mute_failure(
                 cog,
                 guild.id,
-                "GIF mute was applied, but its modlog case could not be created: "
-                f"{type(error).__name__}: {error}",
+                discord_text("honeypot_media.gif.gif_mute_was_applied_but_its_modlog", name=type(error).__name__, error=error),
             )
     except discord.HTTPException as error:
         await _record_mute_failure(
             cog,
             guild.id,
-            f"Could not apply GIF mute: {type(error).__name__}: {error}",
+            discord_text("honeypot_media.gif.could_not_apply_gif_mute", name=type(error).__name__, error=error),
         )
     except Exception as error:
         await _record_mute_failure(
             cog,
             guild.id,
-            f"Core Mutes integration failed: {type(error).__name__}: {error}",
+            discord_text("honeypot_media.gif.core_mutes_integration_failed", name=type(error).__name__, error=error),
         )
     finally:
         async with cog._gif_detector_rate_lock:
@@ -954,7 +950,7 @@ async def schedule_remote_media_fallback(
                     return
                 except discord.HTTPException as error:
                     await _record_http_failure(
-                        cog, message, "Could not recheck remote image source", error
+                        cog, message, discord_text("honeypot_media.gif.could_not_recheck_remote_image_source"), error
                     )
                     return
                 if not any(
@@ -1033,7 +1029,7 @@ async def on_raw_message_edit(cog: Any, payload: Any) -> None:
             await cog._record_operational_failure(
                 guild_id,
                 "gif_detector",
-                f"Could not fetch edited GIF message: {type(error).__name__}: {error}",
+                discord_text("honeypot_media.gif.could_not_fetch_edited_gif_message", name=type(error).__name__, error=error),
             )
         return
     if local_evidence_source is not None:
@@ -1054,13 +1050,13 @@ async def on_raw_message_edit(cog: Any, payload: Any) -> None:
 
 def _format_channels(cog: Any, guild: Any, channel_ids: list[int]) -> str:
     if not channel_ids:
-        return _("Not configured")
+        return discord_text("honeypot_media.gif.not_configured")
     labels = []
     for channel_id in channel_ids[:20]:
         labels.append(cog._format_channel_setting(guild, channel_id))
     remaining = len(channel_ids) - len(labels)
     if remaining:
-        labels.append(_("… and {count} more").format(count=remaining))
+        labels.append(discord_text("honeypot_media.gif.and_more", count=remaining))
     return "\n".join(labels)
 
 
@@ -1068,44 +1064,44 @@ async def config_gif_detector(cog: Any, ctx: commands.Context) -> None:
     configured = GuildSettings.from_mapping(await cog.config.guild(ctx.guild).all())
     await cog._send_config_dump(
         ctx,
-        _("GIF detector config"),
+        discord_text("honeypot_media.gif.gif_detector_config"),
         [
-            (_("Enabled"), cog._format_bool_setting(configured.gif_detector_enabled)),
+            (discord_text("honeypot_media.gif.enabled"), cog._format_bool_setting(configured.gif_detector_enabled)),
             (
-                _("Debug logging"),
+                discord_text("honeypot_media.gif.debug_logging"),
                 cog._format_bool_setting(configured.gif_detector_debug_enabled),
             ),
             (
-                _("Debug channel"),
+                discord_text("honeypot_media.gif.debug_channel"),
                 cog._format_channel_setting(
                     ctx.guild, configured.gif_detector_debug_channel
                 ),
             ),
             (
-                _("Animation"),
+                discord_text("honeypot_media.gif.animation"),
                 cog._format_bool_setting(configured.gif_detector_animation_enabled),
             ),
             (
-                _("Channels"),
+                discord_text("honeypot_media.gif.channels"),
                 _format_channels(cog, ctx.guild, configured.gif_detector_channels),
             ),
-            (_("Secondary message"), configured.gif_detector_secondary_message),
+            (discord_text("honeypot_media.gif.secondary_message"), configured.gif_detector_secondary_message),
             (
-                _("GIF retention"),
-                _("{seconds} seconds").format(
+                discord_text("honeypot_media.gif.gif_retention"),
+                discord_text("honeypot_media.gif.seconds",
                     seconds=configured.gif_detector_retention_seconds
                 ),
             ),
-            (_("Mute threshold"), str(configured.gif_detector_threshold)),
+            (discord_text("honeypot_media.gif.mute_threshold"), str(configured.gif_detector_threshold)),
             (
-                _("Rolling window"),
-                _("{seconds} seconds").format(
+                discord_text("honeypot_media.gif.rolling_window"),
+                discord_text("honeypot_media.gif.seconds",
                     seconds=configured.gif_detector_window_seconds
                 ),
             ),
             (
-                _("Mute duration"),
-                _("{seconds} seconds").format(
+                discord_text("honeypot_media.gif.mute_duration"),
+                discord_text("honeypot_media.gif.seconds",
                     seconds=configured.gif_detector_mute_duration_seconds
                 ),
             ),
@@ -1115,7 +1111,7 @@ async def config_gif_detector(cog: Any, ctx: commands.Context) -> None:
 
 async def gif_detector_toggle(cog: Any, ctx: commands.Context, value: bool) -> None:
     await cog.config.guild(ctx.guild).gif_detector_enabled.set(value)
-    await ctx.send(_("✅ GIF detector enabled: {value}").format(value=str(value).lower()))
+    await ctx.send(discord_text("honeypot_media.gif.gif_detector_enabled", value=str(value).lower()))
 
 
 async def gif_detector_debug_toggle(
@@ -1123,7 +1119,7 @@ async def gif_detector_debug_toggle(
 ) -> None:
     await cog.config.guild(ctx.guild).gif_detector_debug_enabled.set(value)
     await ctx.send(
-        _("✅ GIF detector debug logging enabled: {value}").format(
+        discord_text("honeypot_media.gif.gif_detector_debug_logging_enabled",
             value=str(value).lower()
         )
     )
@@ -1131,7 +1127,7 @@ async def gif_detector_debug_toggle(
 
 async def gif_detector_animation(cog: Any, ctx: commands.Context, value: bool) -> None:
     await cog.config.guild(ctx.guild).gif_detector_animation_enabled.set(value)
-    await ctx.send(_("✅ GIF detector animation enabled: {value}").format(value=str(value).lower()))
+    await ctx.send(discord_text("honeypot_media.gif.gif_detector_animation_enabled", value=str(value).lower()))
 
 
 async def gif_detector_retention(
@@ -1144,7 +1140,7 @@ async def gif_detector_retention(
         value=seconds,
         minimum=GIF_RETENTION_MIN_SECONDS,
         maximum=GIF_RETENTION_MAX_SECONDS,
-        label=_("GIF retention in seconds"),
+        label=discord_text("honeypot_media.gif.gif_retention_in_seconds"),
     )
 
 
@@ -1161,17 +1157,17 @@ async def _configure_bounded_integer(
     setting = getattr(cog.config.guild(ctx.guild), key)
     if value is None:
         current = await setting()
-        await ctx.send(_("{label}: {value}").format(label=label, value=current))
+        await ctx.send(discord_text("honeypot_media.gif.overview_setting", label=label, value=current))
         return
     if not minimum <= value <= maximum:
         raise commands.UserFeedbackCheckFailure(
-            _("Value must be between {minimum} and {maximum}").format(
+            discord_text("honeypot_media.gif.value_must_be_between_and",
                 minimum=minimum,
                 maximum=maximum,
             )
         )
     await setting.set(value)
-    await ctx.send(_("✅ {label} set to {value}").format(label=label, value=value))
+    await ctx.send(discord_text("honeypot_media.gif.set_to", label=label, value=value))
 
 
 async def gif_detector_threshold(
@@ -1184,7 +1180,7 @@ async def gif_detector_threshold(
         value=value,
         minimum=GIF_THRESHOLD_MIN,
         maximum=GIF_THRESHOLD_MAX,
-        label=_("GIF mute threshold"),
+        label=discord_text("honeypot_media.gif.gif_mute_threshold"),
     )
 
 
@@ -1198,7 +1194,7 @@ async def gif_detector_window(
         value=seconds,
         minimum=GIF_WINDOW_MIN_SECONDS,
         maximum=GIF_WINDOW_MAX_SECONDS,
-        label=_("GIF rolling window in seconds"),
+        label=discord_text("honeypot_media.gif.gif_rolling_window_in_seconds"),
     )
 
 
@@ -1212,14 +1208,14 @@ async def gif_detector_mute_duration(
         value=seconds,
         minimum=GIF_MUTE_MIN_SECONDS,
         maximum=GIF_MUTE_MAX_SECONDS,
-        label=_("GIF mute duration in seconds"),
+        label=discord_text("honeypot_media.gif.gif_mute_duration_in_seconds"),
     )
 
 
 async def gif_detector_message_show(cog: Any, ctx: commands.Context) -> None:
     message = await cog.config.guild(ctx.guild).gif_detector_secondary_message()
     await ctx.send(
-        _("Secondary GIF warning: {message}").format(message=message),
+        discord_text("honeypot_media.gif.secondary_gif_warning", message=message),
         allowed_mentions=discord.AllowedMentions.none(),
     )
 
@@ -1230,15 +1226,15 @@ async def gif_detector_message_set(
     text = text.strip()
     if not text or len(text) > MAX_SECONDARY_MESSAGE_LENGTH:
         raise commands.UserFeedbackCheckFailure(
-            _("Message must contain between 1 and {limit} characters").format(
+            discord_text("honeypot_media.gif.message_must_contain_between_1_and_characters",
                 limit=MAX_SECONDARY_MESSAGE_LENGTH
             )
         )
     await cog.config.guild(ctx.guild).gif_detector_secondary_message.set(text)
-    await ctx.send(_("✅ Secondary GIF warning updated"))
+    await ctx.send(discord_text("honeypot_media.gif.secondary_gif_warning_updated"))
 
 
 async def gif_detector_message_reset(cog: Any, ctx: commands.Context) -> None:
     default = str(settings.DEFAULTS["gif_detector_secondary_message"])
     await cog.config.guild(ctx.guild).gif_detector_secondary_message.set(default)
-    await ctx.send(_("✅ Secondary GIF warning reset to `{message}`").format(message=default))
+    await ctx.send(discord_text("honeypot_media.gif.secondary_gif_warning_reset_to", message=default))

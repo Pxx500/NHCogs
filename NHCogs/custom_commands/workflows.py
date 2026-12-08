@@ -17,6 +17,7 @@ from NHCogs.editor_threads import (
     open_editor_thread,
     record_editor_save,
 )
+from NHCogs.messages import message as msg
 
 from .arguments import ArgumentSignatureError, argument_signature
 from .catalog import (
@@ -109,7 +110,7 @@ class WorkflowDraft:
     def set_weight(self, index: int, weight: int) -> None:
         index = self._existing_index(index)
         if type(weight) is not int or not 1 <= weight <= MAX_WEIGHT:
-            raise WorkflowInputError("Weight must be between 1 and 1000")
+            raise WorkflowInputError(msg("custom_commands.workflows.weight_range"))
         current = self.responses[index]
         self.responses[index] = ResponseDraft(
             content=current.content,
@@ -138,27 +139,27 @@ class WorkflowDraft:
         command = parts[0].casefold()
         if command == "weight":
             if len(parts) != WEIGHT_COMMAND_PARTS:
-                raise WorkflowInputError("Use: weight <response number> <1-1000>")
+                raise WorkflowInputError(msg("custom_commands.workflows.weight_usage"))
             index = self._response_index(parts[1])
             try:
                 weight = int(parts[2])
             except ValueError as error:
-                raise WorkflowInputError("Weight must be a whole number") from error
+                raise WorkflowInputError(msg("custom_commands.workflows.invalid_weight")) from error
             self.set_weight(index, weight)
             return "weight updated"
         if command == "remove":
             if len(parts) != INDEX_COMMAND_PARTS:
-                raise WorkflowInputError("Use: remove <response number>")
+                raise WorkflowInputError(msg("custom_commands.workflows.remove_usage"))
             self.remove_response(self._response_index(parts[1]))
             return "response removed"
         if command == "replace":
             if len(parts) != INDEX_COMMAND_PARTS:
-                raise WorkflowInputError("Use: replace <response number>")
+                raise WorkflowInputError(msg("custom_commands.workflows.replace_usage"))
             self.pending_replacement = self._response_index(parts[1])
             return "replacement requested"
         if command == "move":
             if len(parts) != MOVE_COMMAND_PARTS:
-                raise WorkflowInputError("Use: move <response number> <new position>")
+                raise WorkflowInputError(msg("custom_commands.workflows.move_usage"))
             source = self._response_index(parts[1])
             destination = self._response_index(parts[2])
             self.move_response(source, destination)
@@ -169,20 +170,20 @@ class WorkflowDraft:
     @staticmethod
     def _validate_content(content: str) -> None:
         if not content.strip():
-            raise WorkflowInputError("Responses cannot be empty")
+            raise WorkflowInputError(msg("custom_commands.workflows.empty_response"))
 
     def _existing_index(self, index: int) -> int:
         if type(index) is not int or not 0 <= index < len(self.responses):
-            raise WorkflowInputError("That response does not exist")
+            raise WorkflowInputError(msg("custom_commands.workflows.missing_response"))
         return index
 
     def _response_index(self, value: str) -> int:
         try:
             index = int(value) - 1
         except ValueError as error:
-            raise WorkflowInputError("Response number must be a whole number") from error
+            raise WorkflowInputError(msg("custom_commands.workflows.invalid_number")) from error
         if not 0 <= index < len(self.responses):
-            raise WorkflowInputError("That response does not exist")
+            raise WorkflowInputError(msg("custom_commands.workflows.missing_response"))
         return index
 
 
@@ -198,7 +199,9 @@ class WorkflowModal(discord.ui.Modal):
         if self._target is not None:
             index = self._session.selected_index
             if index is None or self._session.draft.responses[index] is not self._target:
-                await interaction.response.send_message("The selected response changed. Open the form again", ephemeral=True)
+                await interaction.response.send_message(
+                    msg("custom_commands.workflows.stale_response"), ephemeral=True
+                )
                 return False
         return True
 
@@ -208,25 +211,25 @@ class WorkflowModal(discord.ui.Modal):
 
 class AccessModal(WorkflowModal):
     def __init__(self, session: WorkflowSession):
-        super().__init__(session, title="Command access")
+        super().__init__(session, title=msg("custom_commands.workflows.access_title"))
         access = session.draft.access
 
         self.users = discord.ui.UserSelect(
-            placeholder="Select allowed users",
+            placeholder=msg("custom_commands.workflows.select_users"),
             min_values=0,
             max_values=MAX_ACCESS_IDS,
             required=False,
             default_values=[discord.Object(id=user_id) for user_id in access.user_ids],
         )
         self.roles = discord.ui.RoleSelect(
-            placeholder="Select allowed roles",
+            placeholder=msg("custom_commands.workflows.select_roles"),
             min_values=0,
             max_values=MAX_ACCESS_IDS,
             required=False,
             default_values=[discord.Object(id=role_id) for role_id in access.role_ids],
         )
         self.channels = discord.ui.ChannelSelect(
-            placeholder="Select allowed channels or threads",
+            placeholder=msg("custom_commands.workflows.select_channels"),
             min_values=0,
             max_values=MAX_ACCESS_IDS,
             required=False,
@@ -244,10 +247,14 @@ class AccessModal(WorkflowModal):
         self.private = discord.ui.RadioGroup(
             options=[
                 discord.RadioGroupOption(
-                    label="Off", value="off", default=not access.private_only,
+                    label=msg("custom_commands.workflows.off"),
+                    value="off",
+                    default=not access.private_only,
                 ),
                 discord.RadioGroupOption(
-                    label="On", value="on", default=access.private_only,
+                    label=msg("custom_commands.workflows.on"),
+                    value="on",
+                    default=access.private_only,
                 ),
             ],
             required=True,
@@ -255,20 +262,24 @@ class AccessModal(WorkflowModal):
         self.hide = discord.ui.RadioGroup(
             options=[
                 discord.RadioGroupOption(
-                    label="Off", value="off", default=not access.hide_preview,
+                    label=msg("custom_commands.workflows.off"),
+                    value="off",
+                    default=not access.hide_preview,
                 ),
                 discord.RadioGroupOption(
-                    label="On", value="on", default=access.hide_preview,
+                    label=msg("custom_commands.workflows.on"),
+                    value="on",
+                    default=access.hide_preview,
                 ),
             ],
             required=True,
         )
         for label, component in (
-            ("Allowed users", self.users),
-            ("Allowed roles", self.roles),
-            ("Allowed channels or threads", self.channels),
-            ("Private channels only", self.private),
-            ("Hide response preview", self.hide),
+            (msg("custom_commands.workflows.allowed_users"), self.users),
+            (msg("custom_commands.workflows.allowed_roles"), self.roles),
+            (msg("custom_commands.workflows.allowed_channels"), self.channels),
+            (msg("custom_commands.workflows.private_only"), self.private),
+            (msg("custom_commands.workflows.hide_preview"), self.hide),
         ):
             self.add_item(discord.ui.Label(text=label, component=component))
 
@@ -287,10 +298,16 @@ class AccessModal(WorkflowModal):
 class ResponseModal(WorkflowModal):
     def __init__(self, session: WorkflowSession, *, editing: bool):
         target = session.draft.responses[session._require_selection()] if editing else None
-        super().__init__(session, title="Edit response" if editing else "Add response", target=target)
+        super().__init__(
+            session,
+            title=msg("custom_commands.workflows.edit_response")
+            if editing
+            else msg("custom_commands.workflows.add_response"),
+            target=target,
+        )
         self._editing = editing
         self.content = discord.ui.TextInput(
-            label="Response",
+            label=msg("custom_commands.workflows.response"),
             style=discord.TextStyle.paragraph,
             default=target.content if target is not None else None,
             required=True,
@@ -316,15 +333,21 @@ class ResponseModal(WorkflowModal):
 class NumberModal(WorkflowModal):
     def __init__(self, session: WorkflowSession, *, action: str):
         if action not in {"weight", "move"}:
-            raise ValueError("Unknown workflow number action")
+            raise ValueError(msg("custom_commands.workflows.invalid_action"))
         selected = session._require_selection()
         current = session.draft.responses[selected]
         super().__init__(
-            session, title="Set response weight" if action == "weight" else "Move response", target=current,
+            session,
+            title=msg("custom_commands.workflows.set_weight")
+            if action == "weight"
+            else msg("custom_commands.workflows.move_response"),
+            target=current,
         )
         self._action = action
         self.value = discord.ui.TextInput(
-            label="Weight" if action == "weight" else "New position",
+            label=msg("custom_commands.workflows.weight")
+            if action == "weight"
+            else msg("custom_commands.workflows.new_position"),
             style=discord.TextStyle.short,
             default=str(current.weight if action == "weight" else selected + 1),
             required=True,
@@ -337,9 +360,9 @@ class NumberModal(WorkflowModal):
             number = int(self.value.value)
         except ValueError:
             message = (
-                "Weight must be a whole number"
+                msg("custom_commands.workflows.invalid_weight")
                 if self._action == "weight"
-                else "Response number must be a whole number"
+                else msg("custom_commands.workflows.invalid_number")
             )
             await interaction.response.send_message(message, ephemeral=True)
             return
@@ -368,10 +391,10 @@ class WorkflowView(discord.ui.View):
         visible = self._session.visible_response_indices
         if visible:
             select = discord.ui.Select(
-                placeholder="Select a response",
+                placeholder=msg("custom_commands.workflows.select_response"),
                 options=[
                     discord.SelectOption(
-                        label=f"#{index + 1}",
+                        label=msg("custom_commands.workflows.response_index", index=index + 1),
                         value=str(index),
                         default=index == self._session.selected_index,
                     )
@@ -385,51 +408,81 @@ class WorkflowView(discord.ui.View):
         has_selection = self._session.selected_index is not None
         controls = (
             (
-                "Previous",
+                msg("custom_commands.workflows.previous"),
                 discord.ButtonStyle.secondary,
                 1,
                 self._previous,
                 self._session.page == 0,
             ),
             (
-                "Next",
+                msg("custom_commands.workflows.next"),
                 discord.ButtonStyle.secondary,
                 1,
                 self._next,
                 self._session.page == self._session.page_count - 1,
             ),
-            ("Add", discord.ButtonStyle.primary, 1, self._add, False),
-            ("Edit", discord.ButtonStyle.secondary, 1, self._edit, not has_selection),
+            (
+                msg("custom_commands.workflows.add"),
+                discord.ButtonStyle.primary,
+                1,
+                self._add,
+                False,
+            ),
+            (
+                msg("custom_commands.workflows.edit"),
+                discord.ButtonStyle.secondary,
+                1,
+                self._edit,
+                not has_selection,
+            ),
             (
                 (
-                    "Confirm delete"
+                    msg("custom_commands.workflows.confirm_delete")
                     if self._session.delete_confirmation_index
                     == self._session.selected_index
                     and has_selection
-                    else "Delete"
+                    else msg("custom_commands.workflows.delete")
                 ),
                 discord.ButtonStyle.danger,
                 1,
                 self._delete,
                 not has_selection,
             ),
-            ("Weight", discord.ButtonStyle.secondary, 2, self._weight, not has_selection),
-            ("Move", discord.ButtonStyle.secondary, 2, self._move, not has_selection),
             (
-                "View exact",
+                msg("custom_commands.workflows.weight"),
+                discord.ButtonStyle.secondary,
+                2,
+                self._weight,
+                not has_selection,
+            ),
+            (
+                msg("custom_commands.workflows.move"),
+                discord.ButtonStyle.secondary,
+                2,
+                self._move,
+                not has_selection,
+            ),
+            (
+                msg("custom_commands.workflows.view_exact"),
                 discord.ButtonStyle.secondary,
                 2,
                 self._view_exact,
                 not has_selection,
             ),
             (
-                "Save",
+                msg("custom_commands.workflows.save"),
                 discord.ButtonStyle.green,
                 2,
                 self._save,
                 not self._session.draft.responses,
             ),
-            ("Cancel", discord.ButtonStyle.secondary, 2, self._cancel, False),
+            (
+                msg("custom_commands.workflows.cancel"),
+                discord.ButtonStyle.secondary,
+                2,
+                self._cancel,
+                False,
+            ),
         )
         for label, style, row, callback, disabled in controls:
             button = discord.ui.Button(label=label, style=style, row=row)
@@ -437,7 +490,9 @@ class WorkflowView(discord.ui.View):
             button.disabled = disabled
             self.add_item(button)
         access_button = discord.ui.Button(
-            label="Access", style=discord.ButtonStyle.secondary, row=3,
+            label=msg("custom_commands.workflows.access"),
+            style=discord.ButtonStyle.secondary,
+            row=3,
         )
         access_button.callback = self._access
         self.add_item(access_button)
@@ -528,7 +583,7 @@ class WorkflowSession:
         self.opener_name = str(opener)
         self.draft = draft
         self.dashboard: discord.Message | None = None
-        self.status = "Editing"
+        self.status = msg("custom_commands.workflows.editing")
         self.thread_activity = EditorThreadActivity()
         self.finished = False
         self.submitting = False
@@ -561,7 +616,7 @@ class WorkflowSession:
 
     def select_response(self, index: int) -> None:
         if index not in self.visible_response_indices:
-            raise WorkflowInputError("That response is not on this page")
+            raise WorkflowInputError(msg("custom_commands.workflows.response_off_page"))
         self.selected_index = index
 
     def add_response(self, content: str) -> int:
@@ -592,7 +647,7 @@ class WorkflowSession:
 
     def _require_selection(self) -> int:
         if self.selected_index is None:
-            raise WorkflowInputError("Select a response first")
+            raise WorkflowInputError(msg("custom_commands.workflows.selection_required"))
         return self.selected_index
 
     def _show_response(self, index: int) -> None:
@@ -606,7 +661,7 @@ class WorkflowSession:
         if presentation.description is not None:
             await interaction.response.send_message(
                 embed=discord.Embed(
-                    title=f"Response {index + 1}",
+                    title=msg("custom_commands.workflows.response_title", index=index + 1),
                     description=presentation.description,
                 ),
                 ephemeral=True,
@@ -631,9 +686,9 @@ class WorkflowSession:
 
     async def check_interaction(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.opener_id:
-            feedback = "Only the moderator who opened this editor can change it"
+            feedback = msg("custom_commands.workflows.not_owner")
         elif not interaction.permissions.manage_messages:
-            feedback = "Manage Messages is required"
+            feedback = msg("custom_commands.workflows.missing_permission")
         else:
             if not self.finished and not self.submitting and not await self._manager.available(interaction):
                 return False
@@ -641,7 +696,11 @@ class WorkflowSession:
                 self.touch()
                 self.thread_activity.touch(self.thread)
                 return True
-            feedback = "This editor has closed" if self.finished else "The editor is busy"
+            feedback = (
+                msg("custom_commands.workflows.closed")
+                if self.finished
+                else msg("custom_commands.workflows.busy")
+            )
         await interaction.response.send_message(feedback, ephemeral=True)
         return False
 
@@ -653,7 +712,7 @@ class WorkflowSession:
         if self.submitting:
             return
         try:
-            await self.finish("Timed out")
+            await self.finish(msg("custom_commands.workflows.timed_out"))
         except Exception as error:
             await self._manager._report_failure(
                 guild_id=self.thread.guild.id,
@@ -665,9 +724,9 @@ class WorkflowSession:
     def render_embed(self) -> discord.Embed:
         description = self.status
         if self.draft.pending_replacement is not None:
-            description = (
-                f"Send the replacement for response #{self.draft.pending_replacement + 1} in this public thread, "
-                "or use Edit on the selected response"
+            description = msg(
+                "custom_commands.workflows.replacement_prompt",
+                pending_replacement=self.draft.pending_replacement + 1,
             )
         embed = discord.Embed(title=self.draft.name, description=description)
         response_count = len(self.draft.responses)
@@ -683,33 +742,44 @@ class WorkflowSession:
                 f"{response.weight / total_weight:.1%}" if total_weight else "0%"
             )
             lines.append(
-                f"#{index + 1} · weight {response.weight} · {probability}\n{preview}"
+                msg(
+                    "custom_commands.workflows.weighted_preview",
+                    index=index + 1,
+                    weight=response.weight,
+                    probability=probability,
+                    preview=preview,
+                )
             )
         if response_count == 1:
-            response_field_name = "Response"
+            response_field_name = msg("custom_commands.workflows.response")
         elif visible:
-            response_field_name = (
-                f"Responses {visible[0] + 1}-{visible[-1] + 1} of {response_count}"
+            response_field_name = msg(
+                "custom_commands.workflows.response_range",
+                first=visible[0] + 1,
+                last=visible[-1] + 1,
+                response_count=response_count,
             )
         else:
-            response_field_name = "Responses"
+            response_field_name = msg("custom_commands.workflows.responses")
         embed.add_field(
             name=response_field_name,
-            value="\n\n".join(lines) or "No responses yet",
+            value="\n\n".join(lines) or msg("custom_commands.workflows.empty_draft"),
             inline=False,
         )
         if self.draft.cooldowns:
             embed.add_field(
-                name="Cooldowns",
+                name=msg("custom_commands.workflows.cooldowns"),
                 value=", ".join(
-                    f"{scope}: {seconds}s"
+                    msg("custom_commands.workflows.cooldown_interval", scope=scope, seconds=seconds)
                     for scope, seconds in sorted(self.draft.cooldowns.items())
                 ),
                 inline=True,
             )
         signature = self._signature_label()
         if signature != "None":
-            embed.add_field(name="Arguments", value=signature[:1024], inline=True)
+            embed.add_field(
+                name=msg("custom_commands.workflows.arguments"), value=signature[:1024], inline=True
+            )
         return embed
 
     def _signature_label(self) -> str:
@@ -723,11 +793,15 @@ class WorkflowSession:
         except ArgumentSignatureError as error:
             return str(error)
         if any(signature != signatures[0] for signature in signatures[1:]):
-            return "Responses use different argument signatures"
+            return msg("custom_commands.workflows.inconsistent_arguments")
         if not signatures[0]:
             return "None"
         return ", ".join(
-            f"argument {index + 1}: {converter or 'text'}"
+            msg(
+                "custom_commands.workflows.argument_label",
+                index=index + 1,
+                converter=converter or msg("custom_commands.workflows.text_argument"),
+            )
             for index, converter in enumerate(signatures[0])
         )
 
@@ -787,7 +861,7 @@ class WorkflowSession:
 
     async def _submit(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer(ephemeral=True)
-        subject = f"custom command `{self.draft.name}`"
+        subject = msg("custom_commands.workflows.subject", name=self.draft.name)
         try:
             async with record_editor_save(
                 self._manager.support, self.thread, self.opener_id, subject,
@@ -796,7 +870,8 @@ class WorkflowSession:
                 saved = await self._write_draft()
         except StaleRevision:
             await interaction.followup.send(
-                "This command changed after you opened this session, start a new edit session", ephemeral=True,
+                msg("custom_commands.workflows.stale_session"),
+                ephemeral=True,
             )
             await self.update_dashboard()
             return
@@ -804,7 +879,7 @@ class WorkflowSession:
             await interaction.followup.send(str(error), ephemeral=True)
             await self.update_dashboard()
             return
-        self._close("Saved")
+        self._close(msg("custom_commands.workflows.saved"))
         retained = await complete_editor_save(
             self.thread, receipt, subject, self.opener_id, saved.revision
         )
@@ -834,9 +909,11 @@ class WorkflowSession:
         self.submitting = True
         try:
             await interaction.response.defer()
-            self._close("Cancelled")
-            if not await delete_editor_thread(self.thread, "Custom command editor cancelled"):
-                await self._archive("Cancelled, but the editor thread could not be deleted")
+            self._close(msg("custom_commands.workflows.cancelled"))
+            if not await delete_editor_thread(
+                self.thread, msg("custom_commands.workflows.cancel_reason")
+            ):
+                await self._archive(msg("custom_commands.workflows.archive_error"))
         finally:
             self.submitting = False
             if not self.finished:
@@ -929,7 +1006,9 @@ class WorkflowManager:
             )
 
         async with open_editor_thread(
-            ctx, "Custom command editor", report_cleanup_error=report_cleanup_error
+            ctx,
+            msg("custom_commands.workflows.editor_title"),
+            report_cleanup_error=report_cleanup_error,
         ) as thread:
             session = WorkflowSession(self, thread=thread, opener=ctx.author, draft=draft)
             session.dashboard = await thread.send(
@@ -957,7 +1036,7 @@ class WorkflowManager:
     async def close_all(self) -> None:
         for session in tuple(self._sessions.values()):
             try:
-                await session.finish("Editor closed")
+                await session.finish(msg("custom_commands.workflows.editor_closed"))
             except Exception as error:
                 await self._report_failure(
                     guild_id=session.thread.guild.id,
@@ -996,12 +1075,12 @@ class WorkflowManager:
         try:
             if interaction.response.is_done():
                 await interaction.followup.send(
-                    "The workflow action failed and the error was logged",
+                    msg("custom_commands.workflows.action_failed"),
                     ephemeral=True,
                 )
             else:
                 await interaction.response.send_message(
-                    "The workflow action failed and the error was logged",
+                    msg("custom_commands.workflows.action_failed"),
                     ephemeral=True,
                 )
         except Exception:

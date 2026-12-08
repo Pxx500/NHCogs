@@ -10,6 +10,8 @@ from dataclasses import dataclass, field
 
 from PIL import Image, ImageDraw, ImageFont
 
+from NHCogs.messages import message as discord_text
+
 SHAPES = ("triangles", "circles", "squares")
 
 
@@ -69,7 +71,7 @@ def render_challenge(descriptor: dict) -> CaptchaQuestion:
                 draw.rectangle((x, y, x + 42, y + 42), fill="#334c81", outline="#172235", width=2)
     output = io.BytesIO()
     image.save(output, format="WEBP", lossless=True)
-    prompt = f"Which tile contains exactly {descriptor['count']} {descriptor['target']}?"
+    prompt = discord_text("honeypot_captcha.challenge.which_tile_contains_exactly", count=descriptor['count'], target=descriptor['target'])
     return CaptchaQuestion(prompt, output.getvalue())
 
 

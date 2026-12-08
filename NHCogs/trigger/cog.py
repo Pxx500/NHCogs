@@ -9,6 +9,9 @@ import discord
 from redbot.core import Config, commands
 from redbot.core.data_manager import cog_data_path
 
+from NHCogs.messages import message as msg
+from NHCogs.messages import message_doc
+
 from ..command_feedback import respond_to_command_error
 from ..command_overview import send_group_overview
 from ..editor_threads import open_editor_thread
@@ -18,24 +21,33 @@ from .editor import QUIET, Editor, channel_list, notice
 from .rules import COOLDOWN_ERROR, MAX_SECONDS, Catalog, Rule
 
 DISCORD_TEXT_LIMIT = 2000
-COOLDOWN_ARGUMENTS = "<any_reply> <same_trigger>"
-COOLDOWN_READ_HELP = "Show both cooldowns"
-COOLDOWN_WRITE_HELP = "Set both cooldowns in seconds"
+COOLDOWN_ARGUMENTS = msg("trigger.usage.cooldown")
+COOLDOWN_READ_HELP = msg("trigger.cog.cooldown_read_brief")
+COOLDOWN_WRITE_HELP = msg("trigger.cog.cooldown_write_brief")
 
 
 def filter_lines(guild, catalog, lists=("whitelist", "blacklist")):
     return [
-        f"Server {name}: {channel_list(guild, getattr(catalog, name))}" for name in lists
+        msg(
+            "trigger.cog.server_channels",
+            name=name,
+            channel_list=channel_list(guild, getattr(catalog, name)),
+        )
+        for name in lists
     ]
 
 
 def cooldown_lines(catalog):
     def interval(seconds):
-        return f"{seconds} s" if seconds else "0 s (off)"
+        return (
+            msg("trigger.cog.seconds", seconds=seconds)
+            if seconds
+            else msg("trigger.cog.cooldown_off")
+        )
 
     return [
-        f"Between any trigger replies in a channel: {interval(catalog.any_reply)}",
-        f"Between repeats of the same trigger in a channel: {interval(catalog.same_trigger)}",
+        msg("trigger.cog.any_cooldown", any_reply=interval(catalog.any_reply)),
+        msg("trigger.cog.same_cooldown", same_trigger=interval(catalog.same_trigger)),
     ]
 
 
@@ -59,7 +71,7 @@ class DeletePrompt(discord.ui.View):
     async def on_timeout(self):
         if self.message:
             try:
-                await self.message.edit(content="Deletion cancelled", view=None)
+                await self.message.edit(content=msg("trigger.cog.deletion_cancelled"), view=None)
             except discord.NotFound:
                 pass
             except discord.HTTPException as error:
@@ -72,11 +84,11 @@ class DeletePrompt(discord.ui.View):
 
     async def interaction_check(self, interaction):
         if interaction.user.id != self.owner:
-            await notice(interaction, "Only the moderator who requested deletion can confirm it")
+            await notice(interaction, msg("trigger.cog.not_requester"))
             return False
         return await self.cog.authorized(interaction)
 
-    @discord.ui.button(label="Delete", style=discord.ButtonStyle.danger)
+    @discord.ui.button(label=msg("trigger.cog.delete"), style=discord.ButtonStyle.danger)
     async def confirm(self, interaction, button):
         if self.is_finished():
             await interaction.response.defer()
@@ -84,18 +96,20 @@ class DeletePrompt(discord.ui.View):
         self.stop()
         try:
             await self.cog.change(interaction.guild, lambda catalog: catalog.delete(self.rule))
-            result = f"Deleted `{self.rule.name}`"
+            result = msg("trigger.cog.deleted", name=self.rule.name)
         except ValueError as error:
             result = str(error)
         await interaction.response.edit_message(content=result, view=None, allowed_mentions=QUIET)
 
-    @discord.ui.button(label="Cancel")
+    @discord.ui.button(label=msg("trigger.cog.cancel"))
     async def cancel(self, interaction, button):
         if self.is_finished():
             await interaction.response.defer()
             return
         self.stop()
-        await interaction.response.edit_message(content="Deletion cancelled", view=None)
+        await interaction.response.edit_message(
+            content=msg("trigger.cog.deletion_cancelled"), view=None
+        )
 
 
 class MessageTriggers(commands.Cog):
@@ -123,7 +137,7 @@ class MessageTriggers(commands.Cog):
 
     async def cog_unload(self):
         await asyncio.gather(
-            *(editor.finish("Editor closed") for editor in tuple(self.editors)),
+            *(editor.finish(msg("trigger.cog.editor_closed")) for editor in tuple(self.editors)),
             return_exceptions=True,
         )
 
@@ -133,9 +147,9 @@ class MessageTriggers(commands.Cog):
             or not isinstance(member, discord.Member)
             or not member.guild_permissions.manage_messages
         ):
-            return "Manage Messages is required at server level"
+            return msg("trigger.cog.missing_permission")
         if await self.bot.cog_disabled_in_guild(self, guild):
-            return "Message triggers are disabled on this server"
+            return msg("trigger.cog.disabled_here")
         return None
 
     async def authorized(self, interaction):
@@ -152,22 +166,35 @@ class MessageTriggers(commands.Cog):
 
     @commands.group(name="trigger", invoke_without_command=True)
     @commands.guild_only()
+    @message_doc("trigger.help.trigger")
     async def trigger(self, ctx: commands.Context):
-        """Manage automatic replies to server messages"""
         catalog = self.catalog(ctx.guild)
         enabled = sum(rule.enabled for rule in catalog.rules.values())
-        filter_summary = "off"
+        filter_summary = msg("trigger.cog.filter_off")
         for mode, channels in (("whitelist", catalog.whitelist), ("blacklist", catalog.blacklist)):
             if channels:
                 count = len(channels)
-                filter_summary = f"{mode} ({count} {'channel' if count == 1 else 'channels'})"
+                filter_summary = msg(
+                    "trigger.cog.filter_count",
+                    mode=mode,
+                    count=count,
+                    unit=msg("trigger.cog.channel") if count == 1 else msg("trigger.cog.channels"),
+                )
                 break
-        summary = "\n".join([
-            f"Triggers: {enabled} enabled, {len(catalog.rules) - enabled} disabled",
-            f"Server filter: {filter_summary}",
-            *cooldown_lines(catalog),
-        ])
-        await send_group_overview(ctx, extra_fields=[("Current settings", summary)])
+        summary = "\n".join(
+            [
+                msg(
+                    "trigger.cog.rule_counts",
+                    enabled=enabled,
+                    rules_count=len(catalog.rules) - enabled,
+                ),
+                msg("trigger.cog.server_filter", filter_summary=filter_summary),
+                *cooldown_lines(catalog),
+            ]
+        )
+        await send_group_overview(
+            ctx, extra_fields=[(msg("trigger.cog.current_settings"), summary)]
+        )
 
     def catalog(self, guild):
         if guild.id not in self.catalogs:
@@ -192,7 +219,7 @@ class MessageTriggers(commands.Cog):
                 not isinstance(guild.get_channel(item), discord.TextChannel)
                 for item in draft.channels
             ):
-                raise ValueError("One of the selected channels is unavailable. Reopen the editor")
+                raise ValueError(msg("trigger.cog.selected_channel_unavailable"))
             return catalog.save(draft)
 
         return await self.change(guild, apply)
@@ -200,7 +227,7 @@ class MessageTriggers(commands.Cog):
     async def resolve(self, ctx, reference):
         rule = self.catalog(ctx.guild).resolve(reference)
         if rule is None:
-            await ctx.send("Trigger not found", allowed_mentions=QUIET)
+            await ctx.send(msg("trigger.cog.not_found"), allowed_mentions=QUIET)
         return rule
 
     async def open_editor(self, ctx, draft):
@@ -214,7 +241,7 @@ class MessageTriggers(commands.Cog):
             )
 
         async with open_editor_thread(
-            ctx, "Trigger editor", report_cleanup_error=report_cleanup_error
+            ctx, msg("trigger.cog.editor_title"), report_cleanup_error=report_cleanup_error
         ) as thread:
             editor = Editor(self, ctx.author.id, thread, draft)
             editor.message = await thread.send(
@@ -223,104 +250,116 @@ class MessageTriggers(commands.Cog):
         self.editors.add(editor)
         editor.touch()
 
-    @trigger.command(name="create", help="Create a message trigger")
+    @trigger.command(name="create", help=msg("trigger.cog.create_help"))
     async def create(self, ctx: commands.Context):
         await self.open_editor(ctx, Rule())
 
-    @trigger.command(name="edit", help="Edit a trigger by name or ID (for example id:42)")
+    @trigger.command(name="edit", help=msg("trigger.cog.edit_help"))
     async def edit(self, ctx: commands.Context, reference: str):
         if rule := await self.resolve(ctx, reference):
             await self.open_editor(ctx, rule)
 
-    @trigger.command(name="show", help="Show a saved trigger by name or ID (for example id:42)")
+    @trigger.command(name="show", help=msg("trigger.cog.show_help"))
     async def show(self, ctx: commands.Context, reference: str):
         if rule := await self.resolve(ctx, reference):
             await listing(
                 ctx,
                 [
-                    f"{rule.name} (id:{rule.id})",
-                    f"State: {'Enabled' if rule.enabled else 'Disabled'}",
-                    f"Phrase: {rule.phrase}",
-                    f"Response: {rule.response}",
-                    f"Channel whitelist: {channel_list(ctx.guild, rule.channels)}",
+                    msg("trigger.cog.rule_identifier", name=rule.name, id=rule.id),
+                    msg(
+                        "trigger.cog.state",
+                        state=msg("trigger.cog.enabled")
+                        if rule.enabled
+                        else msg("trigger.cog.disabled"),
+                    ),
+                    msg("trigger.cog.phrase", phrase=rule.phrase),
+                    msg("trigger.cog.response", response=rule.response),
+                    msg(
+                        "trigger.cog.channel_whitelist",
+                        channel_list=channel_list(ctx.guild, rule.channels),
+                    ),
                 ],
             )
 
-    @trigger.command(
-        name="delete", help="Confirm removal of a trigger by name or ID (for example id:42)"
-    )
+    @trigger.command(name="delete", help=msg("trigger.cog.delete_help"))
     async def remove(self, ctx: commands.Context, reference: str):
         if rule := await self.resolve(ctx, reference):
             prompt = DeletePrompt(self, ctx.author.id, rule)
             prompt.message = await ctx.send(
-                f"Delete `{rule.name}` (id:{rule.id})?",
+                msg("trigger.cog.delete_prompt", name=rule.name, id=rule.id),
                 allowed_mentions=QUIET,
                 view=prompt,
             )
 
-    @trigger.command(name="list", help="List all triggers on this server")
+    @trigger.command(name="list", help=msg("trigger.cog.list_help"))
     async def list_rules(self, ctx: commands.Context):
         lines = []
         for rule in sorted(self.catalog(ctx.guild).rules.values(), key=lambda r: r.name):
-            scope = channel_list(ctx.guild, rule.channels) if rule.channels else "Server-wide"
-            state = "Enabled" if rule.enabled else "Disabled"
-            lines.append(f"`{rule.name}` (id:{rule.id}) · {scope} · {state}")
-        await listing(ctx, lines or ["No triggers configured"])
+            scope = (
+                channel_list(ctx.guild, rule.channels)
+                if rule.channels
+                else msg("trigger.cog.server_wide")
+            )
+            state = msg("trigger.cog.enabled") if rule.enabled else msg("trigger.cog.disabled")
+            lines.append(
+                msg("trigger.cog.list_entry", name=rule.name, id=rule.id, scope=scope, state=state)
+            )
+        await listing(ctx, lines or [msg("trigger.cog.empty_list")])
 
     @trigger.command(
         name="status",
-        help="Show server trigger settings and check bot access in this channel",
+        help=msg("trigger.cog.status_help"),
     )
     async def status(self, ctx: commands.Context):
         catalog = self.catalog(ctx.guild)
         permissions = ctx.channel.permissions_for(ctx.me)
         lines = [
-            f"Triggers: {len(catalog.rules)}",
+            msg("trigger.cog.rule_count", rules_count=len(catalog.rules)),
             *filter_lines(ctx.guild, catalog),
             *cooldown_lines(catalog),
         ]
         if not available(self.bot, "message_content"):
-            lines.append("Message Content is unavailable")
+            lines.append(msg("trigger.cog.message_content_unavailable"))
         if not permissions.view_channel or not permissions.send_messages:
-            lines.append("I need View Channel and Send Messages here")
+            lines.append(msg("trigger.cog.missing_channel_permissions"))
         await listing(ctx, lines)
 
     @trigger.group(name="global-filter", invoke_without_command=True, ignore_extra=False)
+    @message_doc("trigger.help.global_filter")
     async def global_filter(self, ctx: commands.Context):
-        """Show and manage the channel filter for all triggers on this server"""
         await listing(ctx, filter_lines(ctx.guild, self.catalog(ctx.guild)))
         await send_group_overview(ctx)
 
     @global_filter.group(name="whitelist", invoke_without_command=True, ignore_extra=False)
+    @message_doc("trigger.help.whitelist")
     async def whitelist(self, ctx: commands.Context):
-        """Show and manage channels where triggers can reply"""
         await listing(ctx, filter_lines(ctx.guild, self.catalog(ctx.guild), ("whitelist",)))
         await send_group_overview(ctx)
 
     @global_filter.group(name="blacklist", invoke_without_command=True, ignore_extra=False)
+    @message_doc("trigger.help.blacklist")
     async def blacklist(self, ctx: commands.Context):
-        """Show and manage channels where triggers cannot reply"""
         await listing(ctx, filter_lines(ctx.guild, self.catalog(ctx.guild), ("blacklist",)))
         await send_group_overview(ctx)
 
-    @whitelist.command(name="add", usage="<channel or ID>", ignore_extra=False)
+    @whitelist.command(name="add", usage=msg("trigger.usage.channel"), ignore_extra=False)
+    @message_doc("trigger.help.whitelist_add")
     async def whitelist_add(self, ctx: commands.Context, channel: discord.TextChannel):
-        """Allow triggers in a text channel"""
         await self.change_filter(ctx, "whitelist", channel, add=True)
 
-    @whitelist.command(name="remove", usage="<channel or ID>", ignore_extra=False)
+    @whitelist.command(name="remove", usage=msg("trigger.usage.channel"), ignore_extra=False)
+    @message_doc("trigger.help.whitelist_remove")
     async def whitelist_remove(self, ctx: commands.Context, channel: discord.TextChannel | int):
-        """Remove a channel from the whitelist by channel or saved ID"""
         await self.change_filter(ctx, "whitelist", channel, add=False)
 
-    @blacklist.command(name="add", usage="<channel or ID>", ignore_extra=False)
+    @blacklist.command(name="add", usage=msg("trigger.usage.channel"), ignore_extra=False)
+    @message_doc("trigger.help.blacklist_add")
     async def blacklist_add(self, ctx: commands.Context, channel: discord.TextChannel):
-        """Block triggers in a text channel"""
         await self.change_filter(ctx, "blacklist", channel, add=True)
 
-    @blacklist.command(name="remove", usage="<channel or ID>", ignore_extra=False)
+    @blacklist.command(name="remove", usage=msg("trigger.usage.channel"), ignore_extra=False)
+    @message_doc("trigger.help.blacklist_remove")
     async def blacklist_remove(self, ctx: commands.Context, channel: discord.TextChannel | int):
-        """Remove a channel from the blacklist by channel or saved ID"""
         await self.change_filter(ctx, "blacklist", channel, add=False)
 
     async def change_filter(self, ctx, mode, channel, *, add):
@@ -328,13 +367,13 @@ class MessageTriggers(commands.Cog):
             channel_id = channel
         else:
             if channel.guild.id != ctx.guild.id:
-                raise commands.UserFeedbackCheckFailure("Choose a text channel on this server")
+                raise commands.UserFeedbackCheckFailure(msg("trigger.cog.wrong_channel_type"))
             channel_id = channel.id
         try:
             await self.change(ctx.guild, lambda c: c.change_filter(mode, channel_id, add=add))
         except ValueError as error:
             raise commands.UserFeedbackCheckFailure(str(error)) from error
-        await ctx.send("Server channel filter saved", allowed_mentions=QUIET)
+        await ctx.send(msg("trigger.cog.filter_saved"), allowed_mentions=QUIET)
 
     @trigger.command(
         name="cooldown",
@@ -343,12 +382,12 @@ class MessageTriggers(commands.Cog):
         extras={"read_help": COOLDOWN_READ_HELP},
         ignore_extra=False,
         help=(
-            "Show or set reply cooldowns for all triggers on this server\n\n"
-            f"`[p]trigger cooldown` - {COOLDOWN_READ_HELP}\n"
-            f"`[p]trigger cooldown {COOLDOWN_ARGUMENTS}` - {COOLDOWN_WRITE_HELP}\n\n"
-            "any_reply: seconds between any trigger replies in the same channel\n"
-            "same_trigger: seconds before the same trigger can reply again in that channel\n"
-            "Use 0 to disable either cooldown or up to 86400 seconds"
+            msg(
+                "trigger.cog.cooldown_help",
+                cooldown_read_help=COOLDOWN_READ_HELP,
+                cooldown_arguments=COOLDOWN_ARGUMENTS,
+                cooldown_write_help=COOLDOWN_WRITE_HELP,
+            )
         ),
     )
     async def set_cooldowns(
@@ -362,16 +401,24 @@ class MessageTriggers(commands.Cog):
         ),
     ):
         if any_reply is None:
-            await listing(ctx, [
-                *cooldown_lines(self.catalog(ctx.guild)),
-                f"`{ctx.clean_prefix}{ctx.command.qualified_name} {ctx.command.usage}`",
-            ])
+            await listing(
+                ctx,
+                [
+                    *cooldown_lines(self.catalog(ctx.guild)),
+                    msg(
+                        "trigger.cog.invocation",
+                        clean_prefix=ctx.clean_prefix,
+                        qualified_name=ctx.command.qualified_name,
+                        usage=ctx.command.usage,
+                    ),
+                ],
+            )
             return
         if same_trigger is None:
             raise commands.MissingRequiredArgument(ctx.command.clean_params["same_trigger"])
         await self.change(ctx.guild, lambda c: c.set_cooldowns(any_reply, same_trigger))
         await ctx.send(
-            f"Cooldowns saved · Any reply: {any_reply} s · Same trigger: {same_trigger} s",
+            msg("trigger.cog.cooldown_saved", any_reply=any_reply, same_trigger=same_trigger),
             allowed_mentions=QUIET,
         )
 
@@ -389,7 +436,7 @@ class MessageTriggers(commands.Cog):
             self.blacklist_add,
             self.blacklist_remove,
         ):
-            error = commands.UserFeedbackCheckFailure("That channel does not exist")
+            error = commands.UserFeedbackCheckFailure(msg("trigger.cog.unknown_channel"))
 
         async def report(original):
             await self.support.report_operational_error(
@@ -421,7 +468,7 @@ class MessageTriggers(commands.Cog):
             await self.support.send_configured_log(
                 guild,
                 "moderation_log_channel",
-                f"Trigger `{rule.name}` (id:{rule.id}) was disabled because the last channel on its whitelist was deleted",
+                msg("trigger.cog.last_channel_removed", name=rule.name, id=rule.id),
                 require_private=True,
             )
 

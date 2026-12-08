@@ -18,6 +18,9 @@ from redbot.core.bot import Red
 from redbot.core.data_manager import cog_data_path
 from redbot.core.utils.chat_formatting import pagify
 
+from NHCogs.messages import message as catalog_text
+from NHCogs.messages import message_doc
+
 from ..account_snapshot import account_snapshot
 from ..command_feedback import respond_to_command_error
 from ..command_overview import (
@@ -54,7 +57,8 @@ from .synchronization import (
 log = logging.getLogger("red.NHModeration")
 SQLITE_INTEGER_BITS = 63
 AUDIT_BATCH_SIZE = 100
-FILTER_CONFIG_EMBED_TITLE = "Message filter"
+# The phrase filter uses this exact title to exempt the bot's configuration output
+FILTER_CONFIG_EMBED_TITLE = catalog_text("nhmoderation.nhmoderation.message_filter")
 MAX_FILTER_GROUP_NAME_LENGTH = 64
 MAX_GALLERY_DELAY_SECONDS = 3600
 GALLERY_URL = re.compile(r"https?://\S+", re.IGNORECASE)
@@ -90,7 +94,7 @@ def gallery_message_text(message: discord.Message, bot_user: discord.ClientUser 
 
 
 class NHModeration(commands.Cog):
-    """Store moderation history, render charts, enforce message rules, and add automatic reactions"""
+    __doc__ = catalog_text("nhmoderation.help.nhmoderation")
 
     CONFIG_IDENTIFIER = 205192943327321000143939875896557571751
 
@@ -335,7 +339,7 @@ class NHModeration(commands.Cog):
             return
         try:
             await destination.send(
-                f"{settings.alert_emoji} {settings.alert_people} flagged a message {message.jump_url}",
+                catalog_text("nhmoderation.check_reaction_alert.flagged_a_message", alert_emoji=settings.alert_emoji, alert_people=settings.alert_people, jump_url=message.jump_url),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
         except discord.RateLimited:
@@ -753,7 +757,7 @@ class NHModeration(commands.Cog):
     def _require_private_channel(self, ctx: commands.Context) -> None:
         if not channel_is_private(ctx.guild, ctx.channel):
             raise commands.UserFeedbackCheckFailure(
-                "Run this command in a channel hidden from `@everyone`"
+                catalog_text("nhmoderation.require_private_channel.run_this_command_in_a_channel_hidden")
             )
 
     @commands.command(
@@ -762,14 +766,14 @@ class NHModeration(commands.Cog):
     )
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
+    @message_doc("nhmoderation.help.banchart")
     async def banchart(self, ctx: commands.Context, *, arguments: str = "") -> None:
-        """Render bans by credited moderator from local history"""
         state = await self.history.status(ctx.guild.id)
         if state.migration_state != "complete":
             message = (
-                "Initial migration is running, try banchart again when it finishes"
+                catalog_text("nhmoderation.banchart.initial_migration_is_running_try_banchart_again")
                 if state.migration_state == "running"
-                else f"Run `{ctx.clean_prefix}nhmod migrate run` before using banchart"
+                else catalog_text("nhmoderation.banchart.run_nhmod_migrate_run_before_using_banchart", clean_prefix=ctx.clean_prefix)
             )
             await ctx.send(
                 message,
@@ -795,7 +799,7 @@ class NHModeration(commands.Cog):
         )
         if data.total_count == 0:
             await ctx.send(
-                "No retained bans match this chart",
+                catalog_text("nhmoderation.banchart.no_retained_bans_match_this_chart"),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             await self._mark_operational_recovered(ctx.guild, "banchart")
@@ -812,44 +816,44 @@ class NHModeration(commands.Cog):
                     else str(row.moderator_user_id)
                 )
             rows.append((label, row.count))
-        period = "all retained history" if parsed.days is None else f"last {parsed.days} days"
+        period = catalog_text("nhmoderation.banchart.all_retained_history") if parsed.days is None else catalog_text("nhmoderation.banchart.last_days", days=parsed.days)
         try:
             chart = await asyncio.to_thread(
                 render_ranked_donut_chart,
                 rows,
                 other_count=data.other_count,
-                title=f"Bans by moderator - {period}",
+                title=catalog_text("nhmoderation.banchart.bans_by_moderator", period=period),
                 context_label=ctx.guild.name,
-                center_unit="bans",
-                donut_title="Share by moderator",
+                center_unit=catalog_text("nhmoderation.banchart.bans"),
+                donut_title=catalog_text("nhmoderation.banchart.share_by_moderator"),
                 filename="banchart.png",
             )
         except ImportError as error:
             raise commands.UserFeedbackCheckFailure(
-                "Matplotlib is required for banchart but is not installed"
+                catalog_text("nhmoderation.banchart.matplotlib_is_required_for_banchart_but_is")
             ) from error
         await ctx.send(file=chart, allowed_mentions=discord.AllowedMentions.none())
         await self._mark_operational_recovered(ctx.guild, "banchart")
 
     @commands.group(name="nhmod", invoke_without_command=True)
     @commands.guild_only()
+    @message_doc("nhmoderation.help.nhmod")
     async def nhmod(self, ctx: commands.Context) -> None:
-        """Manage moderation history and message rules"""
         if not ctx.channel.permissions_for(ctx.author).manage_messages:
-            raise commands.UserFeedbackCheckFailure("You need Manage Messages in this channel")
+            raise commands.UserFeedbackCheckFailure(catalog_text("nhmoderation.nhmod.you_need_manage_messages_in_this_channel"))
         self._require_private_channel(ctx)
         await send_group_overview(ctx)
         await self._mark_operational_recovered(ctx.guild, "nhmod")
 
     @nhmod.group(name="notice", invoke_without_command=True)
+    @message_doc("nhmoderation.help.nhmod_notice")
     async def nhmod_notice(self, ctx: commands.Context) -> None:
-        """Keep a notice at the bottom of a text channel"""
         require_notice_permissions(ctx.guild, ctx.channel, ctx.author)
         await send_group_overview(ctx)
 
     @nhmod_notice.command(name="set", usage="<channel> <message>", rest_is_raw=True)
+    @message_doc("nhmoderation.help.nhmod_notice_set")
     async def nhmod_notice_set(self, ctx: commands.Context, channel: discord.TextChannel, *, message: str) -> None:
-        """Preview a notice before publishing it"""
         require_notice_permissions(ctx.guild, channel, ctx.author)
         # rest_is_raw includes the whitespace separating the channel from the body
         if message.startswith("\r\n"):
@@ -857,116 +861,119 @@ class NHModeration(commands.Cog):
         elif message[:1].isspace():
             message = message[1:]
         if not message.strip() or len(message.encode("utf-16-le")) // 2 > MAX_NOTICE_LENGTH:
-            raise commands.UserFeedbackCheckFailure("Enter a notice of 1 to 2000 characters")
+            raise commands.UserFeedbackCheckFailure(catalog_text("nhmoderation.notice_set.enter_a_notice_of_1_to_2000"))
         permissions = channel.permissions_for(ctx.guild.me)
         if not (permissions.view_channel and permissions.send_messages and permissions.read_message_history):
-            raise commands.UserFeedbackCheckFailure("I need View Channel, Send Messages and Read Message History there")
+            raise commands.UserFeedbackCheckFailure(catalog_text("nhmoderation.notice_set.i_need_view_channel_send_messages_and"))
         view = NoticePreview(self, channel, ctx.author.id, message)
         view.message = await ctx.message.reply(
             message, view=view, mention_author=False, allowed_mentions=discord.AllowedMentions.none(),
         )
 
     @nhmod_notice.command(name="refresh", usage="<channel> [seconds messages]")
+    @message_doc("nhmoderation.help.nhmod_notice_refresh")
     async def nhmod_notice_refresh(
         self, ctx: commands.Context, channel: discord.TextChannel, seconds: int = None, messages: int = None
     ) -> None:
-        """Show the refresh settings or set both limits for a channel"""
         require_notice_permissions(ctx.guild, channel, ctx.author)
-        syntax = f"`{ctx.clean_prefix}{ctx.command.qualified_name} <channel> <seconds> <messages>`"
+        syntax = catalog_text("nhmoderation.notice_refresh.channel_seconds_messages", clean_prefix=ctx.clean_prefix, qualified_name=ctx.command.qualified_name)
         if seconds is None and messages is None:
             seconds, messages = await self.notices.refresh_settings(channel)
             suffix = f"\n{syntax}"
         else:
             if seconds is None or messages is None:
-                raise commands.UserFeedbackCheckFailure(f"Enter both limits: {syntax}")
+                raise commands.UserFeedbackCheckFailure(catalog_text("nhmoderation.notice_refresh.enter_both_limits", syntax=syntax))
             await self.notices.set_refresh(channel, seconds, messages)
             suffix = ""
-        unit = "message" if messages == 1 else "messages"
+        unit = catalog_text("nhmoderation.notice_refresh.message") if messages == 1 else catalog_text("nhmoderation.notice_refresh.messages")
         await ctx.send(
-            f"{channel.mention}: {seconds} s or {messages} {unit}, whichever comes first{suffix}",
+            catalog_text("nhmoderation.notice_refresh.s_or_whichever_comes_first", mention=channel.mention, seconds=seconds, messages=messages, unit=unit, suffix=suffix),
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
     @nhmod_notice.command(name="clear", usage="<channel>")
+    @message_doc("nhmoderation.help.nhmod_notice_clear")
     async def nhmod_notice_clear(self, ctx: commands.Context, channel: discord.TextChannel) -> None:
-        """Remove the notice from a channel"""
         require_notice_permissions(ctx.guild, channel, ctx.author)
         await self.notices.clear(channel)
-        await ctx.send(f"Notice cleared in {channel.mention}", allowed_mentions=discord.AllowedMentions.none())
+        await ctx.send(catalog_text("nhmoderation.notice_clear.notice_cleared_in", mention=channel.mention), allowed_mentions=discord.AllowedMentions.none())
 
     @nhmod.group(name="gallery", invoke_without_command=True)
     @commands.has_permissions(manage_messages=True)
+    @message_doc("nhmoderation.help.nhmod_gallery")
     async def nhmod_gallery(self, ctx: commands.Context) -> None:
-        """Manage gallery channels, their exempt role, and deletion delay"""
         settings = self._galleries.get(ctx.guild.id, GallerySettings())
         listing = "\n".join(
-            channel.mention if (channel := ctx.guild.get_channel(channel_id)) else f"Unavailable channel: {channel_id}"
+            channel.mention if (channel := ctx.guild.get_channel(channel_id)) else catalog_text("nhmoderation.gallery.unavailable_channel", channel_id=channel_id)
             for channel_id in sorted(settings.channels)
         )
         role = settings.role_id
         fields = [
-            ("Gallery channels", page)
-            for page in pagify(listing or "No gallery channels configured", page_length=MAX_FIELD_VALUE_LENGTH)
+            (catalog_text("nhmoderation.gallery.gallery_channels"), page)
+            for page in pagify(listing or catalog_text("nhmoderation.gallery.no_gallery_channels_configured"), page_length=MAX_FIELD_VALUE_LENGTH)
         ]
         fields.extend(
-            [("Exempt role", f"<@&{role}>" if role else "none"), ("Deletion delay", f"{settings.delay}s")]
+            [(catalog_text("nhmoderation.gallery.exempt_role"), catalog_text("nhmoderation.gallery", role=role) if role else catalog_text("nhmoderation.gallery.none")), (catalog_text("nhmoderation.gallery.deletion_delay"), catalog_text("nhmoderation.gallery.s", delay=settings.delay))]
         )
         await send_group_overview(ctx, extra_fields=fields)
 
     @nhmod_gallery.command(name="role", usage="[role|clear]")
+    @message_doc("nhmoderation.help.nhmod_gallery_role")
     async def nhmod_gallery_role(
         self, ctx: commands.Context, *, role: Literal["clear"] | discord.Role = None
     ) -> None:
-        """Show, set, or clear the role exempt from every gallery"""
         if role is None:
             role_id = self._galleries.get(ctx.guild.id, GallerySettings()).role_id
-            current = f"<@&{role_id}>" if role_id else "none"
+            current = catalog_text("nhmoderation.gallery_role", role_id=role_id) if role_id else catalog_text("nhmoderation.gallery.none")
             await ctx.send(
-                f"Exempt gallery role: {current}\n"
-                f"`{ctx.clean_prefix}nhmod gallery role <role|clear>`",
+                catalog_text("nhmoderation.gallery_role.exempt_gallery_role_nhmod_gallery_role_role", current=current, clean_prefix=ctx.clean_prefix),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
         if role != "clear" and role.guild.id != ctx.guild.id:
-            raise commands.UserFeedbackCheckFailure("Choose a role in this server")
+            raise commands.UserFeedbackCheckFailure(catalog_text("nhmoderation.gallery_role.choose_a_role_in_this_server"))
         role_id = None if role == "clear" else role.id
         await self._update_gallery(ctx.guild.id, lambda s: replace(s, role_id=role_id))
-        await ctx.send(f"Exempt gallery role: {'none' if role == 'clear' else role.mention}", allowed_mentions=discord.AllowedMentions.none())
+        current = catalog_text("nhmoderation.gallery.none") if role == "clear" else role.mention
+        await ctx.send(
+            catalog_text("nhmoderation.gallery_role.exempt_gallery_role", role=current),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
 
     @nhmod_gallery.command(name="time")
+    @message_doc("nhmoderation.help.nhmod_gallery_time")
     async def nhmod_gallery_time(self, ctx: commands.Context, seconds: int) -> None:
-        """Set a delay of 0 to 3600 seconds (0 deletes immediately)"""
         if not 0 <= seconds <= MAX_GALLERY_DELAY_SECONDS:
-            raise commands.UserFeedbackCheckFailure(f"Use a delay between 0 and {MAX_GALLERY_DELAY_SECONDS} seconds")
+            raise commands.UserFeedbackCheckFailure(catalog_text("nhmoderation.gallery_time.use_a_delay_between_0_and_seconds", max_gallery_delay_seconds=MAX_GALLERY_DELAY_SECONDS))
         await self._update_gallery(ctx.guild.id, lambda s: replace(s, delay=seconds))
-        await ctx.send(f"Gallery deletion delay: {seconds}s")
+        await ctx.send(catalog_text("nhmoderation.gallery_time.gallery_deletion_delay_s", seconds=seconds))
 
     @nhmod_gallery.command(name="add", usage="<channel or ID>")
+    @message_doc("nhmoderation.help.nhmod_gallery_add")
     async def nhmod_gallery_add(self, ctx: commands.Context, channel: discord.TextChannel) -> None:
-        """Require an attachment or a single media link in a text channel"""
         if channel.guild.id != ctx.guild.id:
-            raise commands.UserFeedbackCheckFailure("Choose a text channel in this server")
+            raise commands.UserFeedbackCheckFailure(catalog_text("nhmoderation.gallery_add.choose_a_text_channel_in_this_server"))
         if not available(self.bot, "message_content"):
-            raise commands.UserFeedbackCheckFailure("I need access to Message Content to check attachments")
+            raise commands.UserFeedbackCheckFailure(catalog_text("nhmoderation.gallery_add.i_need_access_to_message_content_to"))
         permissions = channel.permissions_for(ctx.guild.me)
         if not permissions.view_channel or not permissions.manage_messages:
-            raise commands.UserFeedbackCheckFailure("I need View Channel and Manage Messages in that channel")
+            raise commands.UserFeedbackCheckFailure(catalog_text("nhmoderation.gallery_add.i_need_view_channel_and_manage_messages"))
         await self._set_gallery_channel(ctx.guild, channel.id, enabled=True)
-        await ctx.send(f"Gallery enabled in {channel.mention}", allowed_mentions=discord.AllowedMentions.none())
+        await ctx.send(catalog_text("nhmoderation.gallery_add.gallery_enabled_in", mention=channel.mention), allowed_mentions=discord.AllowedMentions.none())
 
     @nhmod_gallery.command(name="remove", usage="<channel or ID>")
+    @message_doc("nhmoderation.help.nhmod_gallery_remove")
     async def nhmod_gallery_remove(self, ctx: commands.Context, channel: discord.TextChannel | int) -> None:
-        """Remove a gallery by channel or by its saved ID"""
         if isinstance(channel, int):
             if channel not in self._galleries.get(ctx.guild.id, GallerySettings()).channels:
-                raise commands.UserFeedbackCheckFailure("That ID is not a gallery in this server")
+                raise commands.UserFeedbackCheckFailure(catalog_text("nhmoderation.gallery_remove.that_id_is_not_a_gallery_in"))
             channel_id, label = channel, str(channel)
         else:
             if channel.guild.id != ctx.guild.id:
-                raise commands.UserFeedbackCheckFailure("Choose a text channel in this server")
+                raise commands.UserFeedbackCheckFailure(catalog_text("nhmoderation.gallery_add.choose_a_text_channel_in_this_server"))
             channel_id, label = channel.id, channel.mention
         await self._set_gallery_channel(ctx.guild, channel_id, enabled=False)
-        await ctx.send(f"Gallery disabled in {label}", allowed_mentions=discord.AllowedMentions.none())
+        await ctx.send(catalog_text("nhmoderation.gallery_remove.gallery_disabled_in", label=label), allowed_mentions=discord.AllowedMentions.none())
 
     async def _set_gallery_channel(self, guild: discord.Guild, channel_id: int, *, enabled: bool) -> None:
         await self._update_gallery(
@@ -988,181 +995,179 @@ class NHModeration(commands.Cog):
 
     @nhmod.group(name="reactions", invoke_without_command=True)
     @commands.has_permissions(manage_messages=True)
+    @message_doc("nhmoderation.help.nhmod_reactions")
     async def nhmod_reactions(self, ctx: commands.Context) -> None:
-        """Manage automatic reactions on new messages"""
         settings = self._reaction_presets.get(ctx.guild.id, ReactionPresetSettings())
         fields = [
-            ("Status", "on" if settings.enabled else "off"),
-            ("Channels", str(len(settings.channels))),
-            ("Emojis", str(len(settings.emojis))),
+            (catalog_text("nhmoderation.reactions.status"), catalog_text("nhmoderation.reactions.on") if settings.enabled else catalog_text("nhmoderation.reactions.off")),
+            (catalog_text("nhmoderation.reactions.channels"), str(len(settings.channels))),
+            (catalog_text("nhmoderation.reactions.emojis"), str(len(settings.emojis))),
         ]
         await send_group_overview(ctx, extra_fields=fields, include_descendants=True)
 
     @nhmod_reactions.command(name="toggle", usage="[on|off]")
+    @message_doc("nhmoderation.help.nhmod_reactions_toggle")
     async def nhmod_reactions_toggle(self, ctx: commands.Context, enabled: bool | None = None) -> None:
-        """Show or change whether automatic reactions are on"""
         if enabled is None:
             current = self._reaction_presets.get(ctx.guild.id, ReactionPresetSettings()).enabled
-            state = "on" if current else "off"
+            state = catalog_text("nhmoderation.reactions.on") if current else catalog_text("nhmoderation.reactions.off")
             await ctx.send(
-                f"Automatic reactions are {state}\n"
-                f"`{ctx.clean_prefix}{ctx.command.qualified_name} {public_usage(ctx.command)}`",
+                catalog_text("nhmoderation.reactions_toggle.automatic_reactions_are", state=state, clean_prefix=ctx.clean_prefix, qualified_name=ctx.command.qualified_name, usage=public_usage(ctx.command)),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
         await self._update_reactions(ctx.guild.id, lambda settings: replace(settings, enabled=enabled))
         settings = self._reaction_presets.get(ctx.guild.id, ReactionPresetSettings())
         if not enabled:
-            await ctx.send("Automatic reactions are off")
+            await ctx.send(catalog_text("nhmoderation.reactions_toggle.automatic_reactions_are_off"))
             return
         missing = []
         if not settings.channels:
-            missing.append("a channel")
+            missing.append(catalog_text("nhmoderation.reactions_toggle.a_channel"))
         if not settings.emojis:
-            missing.append("an emoji")
-        suffix = f", but add {' and '.join(missing)} before messages receive reactions" if missing else ""
-        await ctx.send(f"Automatic reactions are on{suffix}")
+            missing.append(catalog_text("nhmoderation.reactions_toggle.an_emoji"))
+        suffix = catalog_text("nhmoderation.reactions_toggle.but_add_before_messages_receive_reactions", missing=' and '.join(missing)) if missing else ""
+        await ctx.send(catalog_text("nhmoderation.reactions_toggle.automatic_reactions_are_on", suffix=suffix))
 
     @nhmod_reactions.group(name="channel", invoke_without_command=True)
+    @message_doc("nhmoderation.help.nhmod_reactions_channel")
     async def nhmod_reactions_channel(self, ctx: commands.Context) -> None:
-        """List channels with automatic reactions"""
         listing = self._reaction_channel_listing(ctx.guild)
         fields = [
-            ("Channels", page)
+            (catalog_text("nhmoderation.reactions.channels"), page)
             for page in pagify(listing, page_length=MAX_FIELD_VALUE_LENGTH)
         ]
         await send_group_overview(ctx, extra_fields=fields)
 
     @nhmod_reactions_channel.command(name="add", usage="<channel or ID>")
+    @message_doc("nhmoderation.help.nhmod_reactions_channel_add")
     async def nhmod_reactions_channel_add(self, ctx: commands.Context, channel: discord.TextChannel) -> None:
-        """Choose a channel for automatic reactions"""
         if channel.guild.id != ctx.guild.id:
-            raise commands.UserFeedbackCheckFailure("Choose a text channel in this server")
+            raise commands.UserFeedbackCheckFailure(catalog_text("nhmoderation.gallery_add.choose_a_text_channel_in_this_server"))
         if not can_seed_reactions(channel, ctx.guild.me):
-            raise commands.UserFeedbackCheckFailure(f"I need View Channel, Read Message History and Add Reactions in {channel.mention}")
+            raise commands.UserFeedbackCheckFailure(catalog_text("nhmoderation.reactions_channel_add.i_need_view_channel_read_message_history", mention=channel.mention))
         await self._set_reaction_channel(ctx.guild, channel.id, enabled=True)
         await ctx.send(
-            f"Added {channel.mention}",
+            catalog_text("nhmoderation.reactions_channel_add.added", mention=channel.mention),
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
     @nhmod_reactions_channel.command(name="remove", usage="<channel or ID>")
+    @message_doc("nhmoderation.help.nhmod_reactions_channel_remove")
     async def nhmod_reactions_channel_remove(
         self, ctx: commands.Context, channel: discord.TextChannel | int
     ) -> None:
-        """Remove a channel from automatic reactions"""
         if isinstance(channel, int):
             if channel not in self._reaction_presets.get(ctx.guild.id, ReactionPresetSettings()).channels:
-                raise commands.UserFeedbackCheckFailure("That channel is not on the reaction list")
+                raise commands.UserFeedbackCheckFailure(catalog_text("nhmoderation.reactions_channel_remove.that_channel_is_not_on_the_reaction"))
             channel_id, label = channel, str(channel)
         else:
             if channel.guild.id != ctx.guild.id:
-                raise commands.UserFeedbackCheckFailure("Choose a text channel in this server")
+                raise commands.UserFeedbackCheckFailure(catalog_text("nhmoderation.gallery_add.choose_a_text_channel_in_this_server"))
             channel_id, label = channel.id, channel.mention
         await self._set_reaction_channel(ctx.guild, channel_id, enabled=False)
         await ctx.send(
-            f"Removed {label}",
+            catalog_text("nhmoderation.reactions_channel_remove.removed", label=label),
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
     @nhmod_reactions.group(name="alert", invoke_without_command=True)
+    @message_doc("nhmoderation.help.nhmod_reactions_alert")
     async def nhmod_reactions_alert(self, ctx: commands.Context) -> None:
-        """Notify moderators when enough people flag a message"""
         settings = self._reaction_presets.get(ctx.guild.id, ReactionPresetSettings())
-        fields = [("Threshold", settings.alert_people)]
+        fields = [(catalog_text("nhmoderation.reactions_alert.threshold"), settings.alert_people)]
         if channel_is_private(ctx.guild, ctx.channel):
             destination = ctx.guild.get_channel(settings.alert_channel) if settings.alert_channel else None
-            fields += [("Alert channel", f"#{destination.name}" if destination else "Not configured"),
-                       ("Flag emoji", settings.alert_emoji or "Not configured")]
+            fields += [(catalog_text("nhmoderation.reactions_alert.alert_channel"), catalog_text("nhmoderation.reactions_alert", name=destination.name) if destination else catalog_text("nhmoderation.reactions_alert.not_configured")),
+                       (catalog_text("nhmoderation.reactions_alert.flag_emoji"), settings.alert_emoji or catalog_text("nhmoderation.reactions_alert.not_configured"))]
         await send_group_overview(ctx, extra_fields=fields)
 
     @nhmod_reactions_alert.command(name="threshold", usage="[count]")
+    @message_doc("nhmoderation.help.nhmod_reactions_alert_threshold")
     async def nhmod_reactions_alert_threshold(self, ctx: commands.Context, count: int | None = None) -> None:
-        """Show or set how many people must flag a message"""
         if count is None:
             current = self._reaction_presets.get(ctx.guild.id, ReactionPresetSettings())
             await ctx.send(
-                f"Alert threshold: {current.alert_people}\n"
-                f"`{ctx.clean_prefix}{ctx.command.qualified_name} {public_usage(ctx.command)}`",
+                catalog_text("nhmoderation.reactions_alert_threshold.alert_threshold", alert_people=current.alert_people, clean_prefix=ctx.clean_prefix, qualified_name=ctx.command.qualified_name, usage=public_usage(ctx.command)),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
         if count < 1:
-            raise commands.UserFeedbackCheckFailure("Choose a threshold of at least 1")
+            raise commands.UserFeedbackCheckFailure(catalog_text("nhmoderation.reactions_alert_threshold.choose_a_threshold_of_at_least_1"))
         if count.bit_length() > SQLITE_INTEGER_BITS:
-            raise commands.UserFeedbackCheckFailure("That threshold is too large")
+            raise commands.UserFeedbackCheckFailure(catalog_text("nhmoderation.reactions_alert_threshold.that_threshold_is_too_large"))
         await self._update_reactions(ctx.guild.id, lambda settings: replace(settings, alert_threshold=count))
         current = self._reaction_presets.get(ctx.guild.id, ReactionPresetSettings())
-        await ctx.send(f"Alert threshold: {current.alert_people}", allowed_mentions=discord.AllowedMentions.none())
+        await ctx.send(catalog_text("nhmoderation.reactions_alert_threshold.alert_threshold_alert_threshold_alert_people", alert_people=current.alert_people), allowed_mentions=discord.AllowedMentions.none())
 
     @nhmod_reactions_alert.command(name="channel", usage="<channel|clear>")
+    @message_doc("nhmoderation.help.nhmod_reactions_alert_channel")
     async def nhmod_reactions_alert_channel(
         self, ctx: commands.Context, channel: Literal["clear"] | discord.TextChannel
     ) -> None:
-        """Choose the private channel for alerts or clear it to turn alerts off"""
         self._require_private_channel(ctx)
         if channel == "clear":
             await self._update_reactions(ctx.guild.id, lambda settings: replace(settings, alert_channel=None))
-            await ctx.send("Reaction alerts are off", allowed_mentions=discord.AllowedMentions.none())
+            await ctx.send(catalog_text("nhmoderation.reactions_alert_channel.reaction_alerts_are_off"), allowed_mentions=discord.AllowedMentions.none())
             return
         if channel.guild.id != ctx.guild.id or not channel_is_private(ctx.guild, channel):
-            raise commands.UserFeedbackCheckFailure("Choose a private text channel in this server")
+            raise commands.UserFeedbackCheckFailure(catalog_text("nhmoderation.reactions_alert_channel.choose_a_private_text_channel_in_this"))
         permissions = channel.permissions_for(ctx.guild.me)
         if not (permissions.view_channel and permissions.send_messages):
-            raise commands.UserFeedbackCheckFailure("I need View Channel and Send Messages there")
+            raise commands.UserFeedbackCheckFailure(catalog_text("nhmoderation.reactions_alert_channel.i_need_view_channel_and_send_messages"))
         await self._update_reactions(ctx.guild.id, lambda settings: replace(settings, alert_channel=channel.id))
-        await ctx.send(f"Alert channel: {channel.mention}", allowed_mentions=discord.AllowedMentions.none())
+        await ctx.send(catalog_text("nhmoderation.reactions_alert_channel.alert_channel", mention=channel.mention), allowed_mentions=discord.AllowedMentions.none())
 
     @nhmod_reactions_alert.command(name="emoji", usage="<emoji>")
+    @message_doc("nhmoderation.help.nhmod_reactions_alert_emoji")
     async def nhmod_reactions_alert_emoji(self, ctx: commands.Context, emoji: str) -> None:
-        """Choose the reaction that flags a message"""
         order = parse_reaction_order(ctx.guild, emoji)
         if len(order) != 1:
-            raise commands.UserFeedbackCheckFailure("Choose one flag emoji")
+            raise commands.UserFeedbackCheckFailure(catalog_text("nhmoderation.reactions_alert_emoji.choose_one_flag_emoji"))
         await self._update_reactions(ctx.guild.id, lambda settings: replace(settings, alert_emoji=order[0]))
-        await ctx.send(f"Flag emoji: {order[0]}", allowed_mentions=discord.AllowedMentions.none())
+        await ctx.send(catalog_text("nhmoderation.reactions_alert_emoji.flag_emoji", emoji=order[0]), allowed_mentions=discord.AllowedMentions.none())
 
     @nhmod_reactions.group(name="emoji", invoke_without_command=True)
+    @message_doc("nhmoderation.help.nhmod_reactions_emoji")
     async def nhmod_reactions_emoji(self, ctx: commands.Context) -> None:
-        """Show the reaction order and editing commands"""
         fields = [
-            ("Emojis", page)
+            (catalog_text("nhmoderation.reactions.emojis"), page)
             for page in pagify(self._reaction_emoji_listing(ctx.guild.id), page_length=MAX_FIELD_VALUE_LENGTH)
         ]
         await send_group_overview(ctx, extra_fields=fields)
 
     @nhmod_reactions_emoji.command(name="set", usage="<emoji...>")
+    @message_doc("nhmoderation.help.nhmod_reactions_emoji_set")
     async def nhmod_reactions_emoji_set(self, ctx: commands.Context, *, emojis: str) -> None:
-        """Replace the reaction list in the order you enter it"""
         order = parse_reaction_order(ctx.guild, emojis)
         await self._update_reactions(ctx.guild.id, lambda settings: replace(settings, emojis=order))
-        await ctx.send(f"Reaction order: {' '.join(order)}", allowed_mentions=discord.AllowedMentions.none())
+        await ctx.send(catalog_text("nhmoderation.reactions_emoji_set.reaction_order", emojis=' '.join(order)), allowed_mentions=discord.AllowedMentions.none())
 
     @nhmod_reactions_emoji.command(name="list")
+    @message_doc("nhmoderation.help.nhmod_reactions_emoji_list")
     async def nhmod_reactions_emoji_list(self, ctx: commands.Context) -> None:
-        """Show the emoji in reaction order"""
         await ctx.send(
             self._reaction_emoji_listing(ctx.guild.id),
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
     @nhmod_reactions_emoji.command(name="clear")
+    @message_doc("nhmoderation.help.nhmod_reactions_emoji_clear")
     async def nhmod_reactions_emoji_clear(self, ctx: commands.Context) -> None:
-        """Clear the reaction list"""
         await self._update_reactions(ctx.guild.id, lambda settings: replace(settings, emojis=()))
-        await ctx.send("Reaction list cleared")
+        await ctx.send(catalog_text("nhmoderation.reactions_emoji_clear.reaction_list_cleared"))
 
     def _reaction_channel_listing(self, guild: discord.Guild) -> str:
         channels = self._reaction_presets.get(guild.id, ReactionPresetSettings()).channels
         return "\n".join(
-            f"#{channel.name}" if (channel := guild.get_channel(channel_id)) else "Unavailable channel"
+            catalog_text("nhmoderation.reactions_alert", name=channel.name) if (channel := guild.get_channel(channel_id)) else catalog_text("nhmoderation.reaction_channel_listing.unavailable_channel")
             for channel_id in sorted(channels)
-        ) or "Not configured"
+        ) or catalog_text("nhmoderation.reactions_alert.not_configured")
 
     def _reaction_emoji_listing(self, guild_id: int) -> str:
         emojis = self._reaction_presets.get(guild_id, ReactionPresetSettings()).emojis
         if not emojis:
-            return "No emoji configured"
+            return catalog_text("nhmoderation.reaction_emoji_listing.no_emoji_configured")
         return " ".join(emojis)
 
     async def _clear_reaction_presets(self, guild_id: int) -> None:
@@ -1200,22 +1205,22 @@ class NHModeration(commands.Cog):
 
     @nhmod.group(name="history", invoke_without_command=True)
     @commands.has_permissions(manage_messages=True)
+    @message_doc("nhmoderation.help.nhmod_history")
     async def nhmod_history(self, ctx: commands.Context) -> None:
-        """Export stored moderation and account verification history"""
         self._require_private_channel(ctx)
         await send_group_overview(ctx)
 
     @nhmod_history.command(name="export")
+    @message_doc("nhmoderation.help.nhmod_history_export")
     async def nhmod_history_export(self, ctx: commands.Context) -> None:
-        """Export private ban, detection, JoinWatch and retained join records"""
         self._require_private_channel(ctx)
         if not ctx.channel.permissions_for(ctx.guild.me).attach_files:
-            raise commands.UserFeedbackCheckFailure("I need Attach Files in this channel")
+            raise commands.UserFeedbackCheckFailure(catalog_text("nhmoderation.history_export.i_need_attach_files_in_this_channel"))
         honeypot = self.bot.get_cog("Honeypot")
         if honeypot is None:
-            raise commands.UserFeedbackCheckFailure("Load Honeypot to export the combined moderation and verification history")
+            raise commands.UserFeedbackCheckFailure(catalog_text("nhmoderation.history_export.load_honeypot_to_export_the_combined_moderation"))
         if self._history_export_lock.locked():
-            raise commands.UserFeedbackCheckFailure("A history export is already running. Try again after it finishes")
+            raise commands.UserFeedbackCheckFailure(catalog_text("nhmoderation.history_export.a_history_export_is_already_running_try"))
         async with self._history_export_lock:
             started_at = datetime.now(timezone.utc).isoformat()
             moderation = await self.history.export_history(ctx.guild.id)
@@ -1240,9 +1245,9 @@ class NHModeration(commands.Cog):
                     "first_joins": joins_read_at,
                     "detection_cases": detections_read_at,
                 },
-                "consistency": "Independent owner snapshots, not an atomic cross-database snapshot",
-                "labels": "CAPTCHA success is not a verified-human label. A ban is not a confirmed-scam label",
-                "privacy": "Downloaded or published exports aren't erased by later database privacy deletion",
+                "consistency": catalog_text("nhmoderation.history_export.independent_owner_snapshots_not_an_atomic_cross"),
+                "labels": catalog_text("nhmoderation.history_export.captcha_success_is_not_a_verified_human"),
+                "privacy": catalog_text("nhmoderation.history_export.downloaded_or_published_exports_aren_t_erased"),
             }
             datasets = {
                 "moderation_observations": moderation["observations"],
@@ -1268,42 +1273,42 @@ class NHModeration(commands.Cog):
 
     @nhmod.command(name="status")
     @commands.has_permissions(manage_messages=True)
+    @message_doc("nhmoderation.help.nhmod_status")
     async def nhmod_status(self, ctx: commands.Context) -> None:
-        """Show migration and synchronization health"""
         self._require_private_channel(ctx)
         state = await self.history.status(ctx.guild.id)
         next_run = next_weekly_reconciliation(datetime.now(timezone.utc))
         running = ctx.guild.id in self._sync_tasks
-        embed = discord.Embed(title="NHModeration status")
-        embed.add_field(name="Migration", value=state.migration_state, inline=False)
+        embed = discord.Embed(title=catalog_text("nhmoderation.status.nhmoderation_status"))
+        embed.add_field(name=catalog_text("nhmoderation.status.migration"), value=state.migration_state, inline=False)
         embed.add_field(
-            name="Historical coverage gap",
-            value="possible" if state.historical_gap else "none detected",
+            name=catalog_text("nhmoderation.status.historical_coverage_gap"),
+            value=catalog_text("nhmoderation.status.possible") if state.historical_gap else catalog_text("nhmoderation.status.none_detected"),
             inline=False,
         )
-        embed.add_field(name="Sync running", value="yes" if running else "no", inline=False)
+        embed.add_field(name=catalog_text("nhmoderation.status.sync_running"), value=catalog_text("nhmoderation.status.yes") if running else catalog_text("nhmoderation.status.no"), inline=False)
         embed.add_field(
-            name="Last sync",
-            value=state.last_sync_at.isoformat() if state.last_sync_at else "never",
+            name=catalog_text("nhmoderation.status.last_sync"),
+            value=state.last_sync_at.isoformat() if state.last_sync_at else catalog_text("nhmoderation.status.never"),
             inline=False,
         )
         embed.add_field(
-            name="Last weekly reconciliation",
+            name=catalog_text("nhmoderation.status.last_weekly_reconciliation"),
             value=(
                 state.last_reconciliation_at.isoformat()
                 if state.last_reconciliation_at
-                else "never"
+                else catalog_text("nhmoderation.status.never")
             ),
             inline=False,
         )
-        embed.add_field(name="Next weekly reconciliation", value=next_run.isoformat(), inline=False)
+        embed.add_field(name=catalog_text("nhmoderation.status.next_weekly_reconciliation"), value=next_run.isoformat(), inline=False)
         await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
         await self._mark_operational_recovered(ctx.guild, "nhmod status")
 
     @nhmod.group(name="filter", invoke_without_command=True)
     @commands.has_permissions(manage_messages=True)
+    @message_doc("nhmoderation.help.nhmod_filter")
     async def nhmod_filter(self, ctx: commands.Context) -> None:
-        """Manage filter groups, their phrases, and channel rules"""
         self._require_private_channel(ctx)
         await send_group_overview(
             ctx,
@@ -1312,50 +1317,50 @@ class NHModeration(commands.Cog):
         await self._mark_operational_recovered(ctx.guild, "nhmod filter")
 
     @nhmod_filter.command(name="add")
+    @message_doc("nhmoderation.help.nhmod_filter_add")
     async def nhmod_filter_add(self, ctx: commands.Context, group: str, *, phrase: str) -> None:
-        """Add a case-insensitive substring to a filter group"""
         self._require_private_channel(ctx)
         normalized = phrase.strip().casefold()
         if not normalized:
-            raise commands.UserFeedbackCheckFailure("Phrase cannot be empty")
+            raise commands.UserFeedbackCheckFailure(catalog_text("nhmoderation.filter_add.phrase_cannot_be_empty"))
         async with self._message_filter_lock:
             groups, name, settings = self._filter_group(ctx.guild.id, group)
             phrases = settings["phrases"]
             if normalized in phrases:
-                raise commands.UserFeedbackCheckFailure("That phrase is already configured")
+                raise commands.UserFeedbackCheckFailure(catalog_text("nhmoderation.filter_add.that_phrase_is_already_configured"))
             phrases.append(normalized)
             await self._save_filter_groups(ctx.guild, groups)
         await self._send_filter_output(
             ctx,
-            f"Phrase added to {name}: `{normalized}`",
+            catalog_text("nhmoderation.filter_add.phrase_added_to", name=name, normalized=normalized),
             [],
         )
         await self._mark_operational_recovered(ctx.guild, "nhmod filter add")
 
     @nhmod_filter.command(name="remove")
+    @message_doc("nhmoderation.help.nhmod_filter_remove")
     async def nhmod_filter_remove(self, ctx: commands.Context, group: str, *, phrase: str) -> None:
-        """Remove a phrase from a filter group"""
         self._require_private_channel(ctx)
         normalized = phrase.strip().casefold()
         if not normalized:
-            raise commands.UserFeedbackCheckFailure("Phrase cannot be empty")
+            raise commands.UserFeedbackCheckFailure(catalog_text("nhmoderation.filter_add.phrase_cannot_be_empty"))
         async with self._message_filter_lock:
             groups, name, settings = self._filter_group(ctx.guild.id, group)
             phrases = settings["phrases"]
             if normalized not in phrases:
-                raise commands.UserFeedbackCheckFailure("Phrase is not configured")
+                raise commands.UserFeedbackCheckFailure(catalog_text("nhmoderation.filter_remove.phrase_is_not_configured"))
             phrases.remove(normalized)
             await self._save_filter_groups(ctx.guild, groups)
         await self._send_filter_output(
             ctx,
-            f"Phrase removed from {name}: `{normalized}`",
+            catalog_text("nhmoderation.filter_remove.phrase_removed_from", name=name, normalized=normalized),
             [],
         )
         await self._mark_operational_recovered(ctx.guild, "nhmod filter remove")
 
     @nhmod_filter.command(name="list")
+    @message_doc("nhmoderation.help.nhmod_filter_list")
     async def nhmod_filter_list(self, ctx: commands.Context) -> None:
-        """List filter groups, modes, and phrase counts"""
         self._require_private_channel(ctx)
         await self._send_filter_groups(ctx)
         await self._mark_operational_recovered(ctx.guild, "nhmod filter list")
@@ -1363,17 +1368,17 @@ class NHModeration(commands.Cog):
     async def _send_filter_groups(self, ctx: commands.Context) -> None:
         groups = self._message_filter_groups.get(ctx.guild.id, {})
         if not groups:
-            description = "No message filter groups are configured"
+            description = catalog_text("nhmoderation.send_filter_groups.no_message_filter_groups_are_configured")
             fields = []
         else:
-            description = "Each group controls its phrases and channels. Use show to inspect a group"
+            description = catalog_text("nhmoderation.send_filter_groups.each_group_controls_its_phrases_and_channels")
             content = "\n".join(
-                f"{name}: {settings['mode']}, {len(settings['phrases'])} phrases"
+                catalog_text("nhmoderation.send_filter_groups.phrases", name=name, mode=settings['mode'], phrase_count=len(settings['phrases']))
                 for name, settings in groups.items()
             )
             fields = [
                 (
-                    "Configured groups" if index == 0 else "Configured groups continued",
+                    catalog_text("nhmoderation.send_filter_groups.configured_groups") if index == 0 else catalog_text("nhmoderation.send_filter_groups.configured_groups_continued"),
                     page,
                 )
                 for index, page in enumerate(
@@ -1391,7 +1396,7 @@ class NHModeration(commands.Cog):
         name = group.strip().casefold()
         if not name or len(name) > MAX_FILTER_GROUP_NAME_LENGTH or not all(c.isalnum() or c in "_-" for c in name):
             raise commands.UserFeedbackCheckFailure(
-                "Group names must contain 1-64 letters, numbers, underscores, or hyphens"
+                catalog_text("nhmoderation.filter_group_name.group_names_must_contain_1_64_letters")
             )
         return name
 
@@ -1399,7 +1404,7 @@ class NHModeration(commands.Cog):
         name = self._filter_group_name(group)
         groups = deepcopy(self._message_filter_groups.get(guild_id, {}))
         if name not in groups:
-            raise commands.UserFeedbackCheckFailure("Filter group does not exist")
+            raise commands.UserFeedbackCheckFailure(catalog_text("nhmoderation.filter_group.filter_group_does_not_exist"))
         return groups, name, groups[name]
 
     async def _save_filter_groups(self, guild, groups) -> None:
@@ -1407,103 +1412,101 @@ class NHModeration(commands.Cog):
         self._message_filter_groups[guild.id] = groups
 
     @nhmod_filter.command(name="create")
+    @message_doc("nhmoderation.help.nhmod_filter_create")
     async def nhmod_filter_create(self, ctx: commands.Context, group: str) -> None:
-        """Create an empty filter group that applies to all channels"""
         self._require_private_channel(ctx)
         name = self._filter_group_name(group)
         async with self._message_filter_lock:
             groups = deepcopy(self._message_filter_groups.get(ctx.guild.id, {}))
             if name in groups:
-                raise commands.UserFeedbackCheckFailure("Filter group already exists")
+                raise commands.UserFeedbackCheckFailure(catalog_text("nhmoderation.filter_create.filter_group_already_exists"))
             groups[name] = {"phrases": [], "mode": "all", "channels": []}
             await self._save_filter_groups(ctx.guild, groups)
-        await self._send_filter_output(ctx, f"Group created: {name}. Mode: all", [])
+        await self._send_filter_output(ctx, catalog_text("nhmoderation.filter_create.group_created_mode_all", name=name), [])
         await self._mark_operational_recovered(ctx.guild, "nhmod filter create")
 
     @nhmod_filter.command(name="delete")
+    @message_doc("nhmoderation.help.nhmod_filter_delete")
     async def nhmod_filter_delete(self, ctx: commands.Context, group: str) -> None:
-        """Delete a group with all its phrases and channel settings"""
         self._require_private_channel(ctx)
         async with self._message_filter_lock:
             groups, name, _ = self._filter_group(ctx.guild.id, group)
             del groups[name]
             await self._save_filter_groups(ctx.guild, groups)
-        await self._send_filter_output(ctx, f"Group deleted: {name}", [])
+        await self._send_filter_output(ctx, catalog_text("nhmoderation.filter_delete.group_deleted", name=name), [])
         await self._mark_operational_recovered(ctx.guild, "nhmod filter delete")
 
     @nhmod_filter.command(name="mode", usage="<group> <all|whitelist|blacklist>")
+    @message_doc("nhmoderation.help.nhmod_filter_mode")
     async def nhmod_filter_mode(self, ctx: commands.Context, group: str, mode: str) -> None:
-        """Apply a group everywhere, only on listed channels, or except listed channels"""
         self._require_private_channel(ctx)
         mode = mode.casefold()
         if mode not in {"all", "whitelist", "blacklist"}:
-            raise commands.UserFeedbackCheckFailure("Mode must be all, whitelist, or blacklist")
+            raise commands.UserFeedbackCheckFailure(catalog_text("nhmoderation.filter_mode.mode_must_be_all_whitelist_or_blacklist"))
         async with self._message_filter_lock:
             groups, name, settings = self._filter_group(ctx.guild.id, group)
             settings["mode"] = mode
             await self._save_filter_groups(ctx.guild, groups)
-        await self._send_filter_output(ctx, f"Group {name} mode: {mode}", [])
+        await self._send_filter_output(ctx, catalog_text("nhmoderation.filter_mode.group_mode", name=name, mode=mode), [])
         await self._mark_operational_recovered(ctx.guild, "nhmod filter mode")
 
     @nhmod_filter.command(name="show")
+    @message_doc("nhmoderation.help.nhmod_filter_show")
     async def nhmod_filter_show(self, ctx: commands.Context, group: str) -> None:
-        """Show a group's phrases, mode, and channels, including thread inheritance"""
         self._require_private_channel(ctx)
         _, name, settings = self._filter_group(ctx.guild.id, group)
         channels = []
         for channel_id in settings["channels"]:
             channel = ctx.guild.get_channel_or_thread(channel_id)
-            channels.append(f"#{channel.name}" if channel else "Unavailable channel")
+            channels.append(catalog_text("nhmoderation.reactions_alert", name=channel.name) if channel else catalog_text("nhmoderation.reaction_channel_listing.unavailable_channel"))
         fields = []
         for title, content in (
-            ("Phrases", "\n".join(settings["phrases"]) or "Not configured"),
-            ("Channels", "\n".join(channels) or "Not configured"),
+            (catalog_text("nhmoderation.filter_show.phrases"), "\n".join(settings["phrases"]) or catalog_text("nhmoderation.reactions_alert.not_configured")),
+            (catalog_text("nhmoderation.reactions.channels"), "\n".join(channels) or catalog_text("nhmoderation.reactions_alert.not_configured")),
         ):
             fields.extend((title, page) for page in pagify(content, page_length=MAX_FIELD_VALUE_LENGTH))
         await self._send_filter_output(
             ctx,
-            f"Group: {name}. Mode: {settings['mode']}\n"
-            "Channel rules include threads and forum posts. An empty whitelist matches no channels. "
-            "An empty blacklist matches all channels. The all mode ignores the channel list",
+            catalog_text("nhmoderation.filter_show.group_mode_channel_rules_include_threads_and", name=name, mode=settings['mode']),
             fields,
         )
 
         await self._mark_operational_recovered(ctx.guild, "nhmod filter show")
 
     @nhmod_filter.group(name="channels", invoke_without_command=True)
+    @message_doc("nhmoderation.help.nhmod_filter_channels")
     async def nhmod_filter_channels(self, ctx: commands.Context) -> None:
-        """Manage group channel lists. Parent channels include their threads and forum posts"""
         self._require_private_channel(ctx)
         await send_group_overview(ctx, lambda: self._send_filter_groups(ctx))
         await self._mark_operational_recovered(ctx.guild, "nhmod filter channels")
 
     @nhmod_filter_channels.command(name="add", usage="<group> <channels...>")
+    @message_doc("nhmoderation.help.nhmod_filter_channels_add")
     async def nhmod_filter_channels_add(
         self, ctx: commands.Context, group: str, *channels: discord.abc.GuildChannel | discord.Thread
     ) -> None:
-        """Add channels to a group's whitelist or blacklist without changing its mode"""
         await self._change_filter_channels(ctx, group, channels, add=True)
 
     @nhmod_filter_channels.command(name="remove", usage="<group> <channels...>")
+    @message_doc("nhmoderation.help.nhmod_filter_channels_remove")
     async def nhmod_filter_channels_remove(
         self, ctx: commands.Context, group: str, *channels: discord.abc.GuildChannel | discord.Thread
     ) -> None:
-        """Remove channels from a group's whitelist or blacklist"""
         await self._change_filter_channels(ctx, group, channels, add=False)
 
     async def _change_filter_channels(self, ctx, group, channels, *, add: bool) -> None:
         self._require_private_channel(ctx)
         if not channels:
-            raise commands.UserFeedbackCheckFailure("Provide at least one channel")
+            raise commands.UserFeedbackCheckFailure(catalog_text("nhmoderation.change_filter_channels.provide_at_least_one_channel"))
         if any(channel.guild.id != ctx.guild.id or isinstance(channel, discord.CategoryChannel) for channel in channels):
-            raise commands.UserFeedbackCheckFailure("Choose server channels or threads, not categories")
+            raise commands.UserFeedbackCheckFailure(catalog_text("nhmoderation.change_filter_channels.choose_server_channels_or_threads_not_categories"))
         async with self._message_filter_lock:
             groups, name, settings = self._filter_group(ctx.guild.id, group)
             ids = {channel.id for channel in channels}
             current = set(settings["channels"])
             settings["channels"] = sorted(current | ids if add else current - ids)
             await self._save_filter_groups(ctx.guild, groups)
-        await self._send_filter_output(ctx, f"Channel list updated for {name}. Mode: {settings['mode']}", [])
+        await self._send_filter_output(ctx, catalog_text("nhmoderation.change_filter_channels.channel_list_updated_for_mode", name=name, mode=settings['mode']), [])
         action = "add" if add else "remove"
         await self._mark_operational_recovered(ctx.guild, f"nhmod filter channels {action}")
 
@@ -1521,64 +1524,64 @@ class NHModeration(commands.Cog):
 
     @nhmod.group(name="migrate", invoke_without_command=True)
     @commands.has_permissions(manage_messages=True)
+    @message_doc("nhmoderation.help.nhmod_migrate")
     async def nhmod_migrate(self, ctx: commands.Context) -> None:
-        """Plan or run the initial moderation history import"""
         self._require_private_channel(ctx)
         await send_group_overview(ctx)
         await self._mark_operational_recovered(ctx.guild, "nhmod migrate")
 
     @nhmod_migrate.command(name="plan")
+    @message_doc("nhmoderation.help.nhmod_migrate_plan")
     async def nhmod_migrate_plan(self, ctx: commands.Context) -> None:
-        """Check readiness without importing Discord history"""
         self._require_private_channel(ctx)
         permissions = ctx.guild.me.guild_permissions
         state = await self.history.status(ctx.guild.id)
         command = self.bot.get_command("banchart")
         owner = getattr(command, "cog", None)
         if command is None:
-            command_status = "not registered"
+            command_status = catalog_text("nhmoderation.migrate_plan.not_registered")
         elif owner is self:
-            command_status = "ready"
+            command_status = catalog_text("nhmoderation.migrate_plan.ready")
         else:
             owner_name = getattr(owner, "qualified_name", None) or type(owner).__name__
-            command_status = f"conflict with {owner_name}"
+            command_status = catalog_text("nhmoderation.migrate_plan.conflict_with", owner_name=owner_name)
         lines = [
-            f"Migration: {state.migration_state}",
-            "Database: ready",
+            catalog_text("nhmoderation.migrate_plan.migration", migration_state=state.migration_state),
+            catalog_text("nhmoderation.migrate_plan.database_ready"),
             (
-                "Discord audit history: ready"
+                catalog_text("nhmoderation.migrate_plan.discord_audit_history_ready")
                 if permissions.view_audit_log
-                else "Discord audit history: missing View Audit Log"
+                else catalog_text("nhmoderation.migrate_plan.discord_audit_history_missing_view_audit_log")
             ),
             (
-                "Active ban snapshot: ready"
+                catalog_text("nhmoderation.migrate_plan.active_ban_snapshot_ready")
                 if permissions.ban_members
-                else "Active ban snapshot: missing Ban Members"
+                else catalog_text("nhmoderation.migrate_plan.active_ban_snapshot_missing_ban_members")
             ),
             (
-                "Red ModLog: ready"
+                catalog_text("nhmoderation.migrate_plan.red_modlog_ready")
                 if callable(getattr(modlog, "get_all_cases", None))
-                else "Red ModLog: unavailable"
+                else catalog_text("nhmoderation.migrate_plan.red_modlog_unavailable")
             ),
-            f"BanChart command: {command_status}",
+            catalog_text("nhmoderation.migrate_plan.banchart_command", command_status=command_status),
         ]
         await ctx.send("\n".join(lines), allowed_mentions=discord.AllowedMentions.none())
         await self._mark_operational_recovered(ctx.guild, "nhmod migrate plan")
 
     @nhmod_migrate.command(name="run")
+    @message_doc("nhmoderation.help.nhmod_migrate_run")
     async def nhmod_migrate_run(self, ctx: commands.Context) -> None:
-        """Start or resume the initial moderation history import"""
         self._require_private_channel(ctx)
         state = await self.history.status(ctx.guild.id)
         if state.migration_state == "complete":
             await ctx.send(
-                "Initial migration is already complete",
+                catalog_text("nhmoderation.migrate_run.initial_migration_is_already_complete"),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             await self._mark_operational_recovered(ctx.guild, "nhmod migrate run")
             return
         await ctx.send(
-            "Migration started, I'll post the result here when it's done",
+            catalog_text("nhmoderation.migrate_run.migration_started_i_ll_post_the_result"),
             allowed_mentions=discord.AllowedMentions.none(),
         )
         log.info("NHModeration initial migration started for guild %s", ctx.guild.id)
@@ -1589,37 +1592,37 @@ class NHModeration(commands.Cog):
             report.inserted_observations,
         )
         await ctx.send(
-            f"Migration complete, imported {report.inserted_observations} new observations",
+            catalog_text("nhmoderation.migrate_run.migration_complete_imported_new_observations", inserted_observations=report.inserted_observations),
             allowed_mentions=discord.AllowedMentions.none(),
         )
         await self._mark_operational_recovered(ctx.guild, "nhmod migrate run")
 
     @nhmod.command(name="sync")
     @commands.has_permissions(manage_messages=True)
+    @message_doc("nhmoderation.help.nhmod_sync")
     async def nhmod_sync(self, ctx: commands.Context) -> None:
-        """Run a low-cost incremental synchronization"""
         self._require_private_channel(ctx)
         report = await self._run_sync(ctx.guild, SyncMode.INCREMENTAL)
         await ctx.send(
-            f"Synchronization complete, imported {report.inserted_observations} new observations",
+            catalog_text("nhmoderation.sync.synchronization_complete_imported_new_observations", inserted_observations=report.inserted_observations),
             allowed_mentions=discord.AllowedMentions.none(),
         )
         await self._mark_operational_recovered(ctx.guild, "nhmod sync")
 
     @nhmod.command(name="repair", usage="[confirm]")
     @commands.has_permissions(manage_messages=True)
+    @message_doc("nhmoderation.help.nhmod_repair")
     async def nhmod_repair(
         self, ctx: commands.Context, confirmation: str | None = None
     ) -> None:
-        """Re-import available sources and rebuild local history"""
         self._require_private_channel(ctx)
         if confirmation != "confirm":
             raise commands.UserFeedbackCheckFailure(
-                f"Repair reads all available sources and the active ban list. Run `{ctx.clean_prefix}nhmod repair confirm` to continue"
+                catalog_text("nhmoderation.repair.repair_reads_all_available_sources_and_the", clean_prefix=ctx.clean_prefix)
             )
         report = await self._run_sync(ctx.guild, SyncMode.REPAIR)
         await ctx.send(
-            f"Repair complete, imported {report.inserted_observations} new observations",
+            catalog_text("nhmoderation.repair.repair_complete_imported_new_observations", inserted_observations=report.inserted_observations),
             allowed_mentions=discord.AllowedMentions.none(),
         )
         await self._mark_operational_recovered(ctx.guild, "nhmod repair")

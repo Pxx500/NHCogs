@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 
+from NHCogs.messages import message as discord_text
 from NHCogs.storage import SQLiteConnectionManager, apply_migrations
 
 
@@ -485,7 +486,7 @@ class RoleAnalyticsStore:
             (guild_id,),
         ).fetchone()
         if row is None or not row["enabled"] or row["active_generation"] is None:
-            raise AnalyticsUnavailableError("Role analytics are not ready")
+            raise AnalyticsUnavailableError(discord_text('nhmisc_role_analytics.role_analytics_store.role_analytics_are_not_ready'))
         return int(row["active_generation"])
 
     def _count_matching_sync(

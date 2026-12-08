@@ -8,6 +8,8 @@ from typing import TYPE_CHECKING, cast
 
 import discord
 
+from NHCogs.messages import message as discord_text
+
 from .. import joinwatch_state
 from ..detection_cases import (
     MODERATION_SUPERSEDING_RESULTS,
@@ -85,7 +87,7 @@ async def _add_case_role(
     )
     if not started:
         raise RuntimeError("detection operation lease was lost")
-    await member.add_roles(role, reason="Detection case pending moderator review")
+    await member.add_roles(role, reason=discord_text("honeypot_case_review.role_assignment.detection_case_pending_moderator_review"))
     result = None
     try:
         ownership_result = await asyncio.to_thread(

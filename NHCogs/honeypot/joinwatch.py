@@ -9,10 +9,10 @@ from datetime import datetime, timedelta, timezone
 
 import discord
 from redbot.core import modlog
-from redbot.core.i18n import Translator
 from redbot.core.utils.chat_formatting import box
 
 from NHCogs.account_snapshot import account_snapshot
+from NHCogs.messages import message as discord_text
 
 from . import joinwatch_publication, joinwatch_state
 from .effects import EffectStatus, ModerationOrigin
@@ -24,7 +24,6 @@ from .settings import (
     read_guild_settings,
 )
 
-_ = Translator("Honeypot", __file__)
 log = logging.getLogger("red.Honeypot")
 
 JOINWATCH_RETRY_DELAY_MINUTES = joinwatch_state.JOINWATCH_RETRY_DELAY_MINUTES
@@ -63,7 +62,7 @@ async def _reschedule_joinwatch_assignment_retry(
             cog,
             guild,
             data,
-            _("Failed: {reason}\nNo more automatic retries").format(reason=failure),
+            discord_text("honeypot_joinwatch.activity.failed_no_more_automatic_retries", reason=failure),
         )
         return False
     retry_at = typing.cast(datetime, transition.retry_at)
@@ -71,7 +70,7 @@ async def _reschedule_joinwatch_assignment_retry(
         cog,
         guild,
         data,
-        _("Failed: {reason}\nRetrying {time} ({count}/{max})").format(
+        discord_text("honeypot_joinwatch.activity.failed_retrying",
             reason=failure,
             time=discord.utils.format_dt(retry_at, style="R"),
             count=transition.attempts,
@@ -109,7 +108,7 @@ async def _reschedule_joinwatch_role_retry(
             cog,
             guild,
             data,
-            _("Failed: {reason}\nNo more automatic retries").format(reason=failure),
+            discord_text("honeypot_joinwatch.activity.failed_no_more_automatic_retries", reason=failure),
         )
         return False
     retry_at = typing.cast(datetime, transition.retry_at)
@@ -117,7 +116,7 @@ async def _reschedule_joinwatch_role_retry(
         cog,
         guild,
         data,
-        _("Failed: {reason}\nRetrying {time} ({count}/{max})").format(
+        discord_text("honeypot_joinwatch.activity.failed_retrying",
             reason=failure,
             time=discord.utils.format_dt(retry_at, style="R"),
             count=transition.attempts,
@@ -125,12 +124,6 @@ async def _reschedule_joinwatch_role_retry(
         ),
     )
     return True
-
-
-def _joinwatch_kick_status_value(action_label: str | None, default: str) -> str:
-    if action_label and action_label != _("The member has been kicked"):
-        return action_label
-    return default
 
 
 def _expiry_action(settings: GuildSettings, incident: dict | None) -> JoinwatchAutoRoleActionOption:
@@ -152,7 +145,7 @@ async def _execute_joinwatch_action(
 ) -> tuple[str | None, str | None]:
     action = _expiry_action(settings, incident).value
     if incident and incident.get("source") in ("manual", "raid"):
-        reason = "CAPTCHA verification deadline expired"
+        reason = discord_text("honeypot_joinwatch.activity.captcha_verification_deadline_expired")
     owner = getattr(cog, "_joinwatch_verification", None)
     async def finish(outcome, *, retain_pending=False):
         if owner is not None and incident is not None:
@@ -160,13 +153,13 @@ async def _execute_joinwatch_action(
 
     if action not in ("kick", "ban"):
         await finish("no_action")
-        return (_("No joinwatch punishment configured"), None)
+        return (discord_text("honeypot_joinwatch.activity.no_joinwatch_punishment_configured"), None)
     if not await cog._punitive_effect_allowed(guild):
         await finish("dry_run")
         return (cog._dry_run_label(action), None)
     if incident is not None and incident.get("punishment_started_at"):
         await finish(incident.get("history_terminal", "action_uncertain"))
-        return (_("Action outcome needs moderator review"), None)
+        return (discord_text("honeypot_joinwatch.activity.action_outcome_needs_moderator_review"), None)
     missing_permission = cog._missing_action_permission(guild, action)
     if missing_permission is not None:
         await cog._increment_stat(guild, "failed_actions")
@@ -186,7 +179,7 @@ async def _execute_joinwatch_action(
                 await finish("member_absent")
                 if cog._automated_kick_fail_warning_enabled(settings.automated_kick_fail_warning):
                     return await cog._create_kick_fail_warning(guild, member_id)
-                return (_("The member is no longer in the server"), None)
+                return (discord_text("honeypot_joinwatch.activity.the_member_is_no_longer_in_the"), None)
             try:
                 await member.kick(reason=reason)
             except discord.NotFound:
@@ -215,7 +208,7 @@ async def _execute_joinwatch_action(
             owner.event(incident, "action_failed")
             await owner.persist_history(guild, member_id, incident, store_name=store_name)
         await cog._increment_stat(guild, "failed_actions")
-        return (None, _("**Action failed:**\n") + box(str(exc), lang="py"))
+        return (None, discord_text("honeypot_joinwatch.activity.action_failed") + box(str(exc), lang="py"))
     user = member if member is not None else await cog._get_user_or_object(member_id)
     try:
         case = await modlog.create_case(
@@ -235,7 +228,7 @@ async def _execute_joinwatch_action(
             guild_id=guild.id, source="Honeypot", action="create joinwatch log case", error=error
         )
     await finish("timer_kicked" if action == "kick" else "timer_banned")
-    label = _("The member has been kicked") if action == "kick" else _("The member has been banned")
+    label = discord_text("honeypot_joinwatch.activity.kicked") if action == "kick" else discord_text("honeypot_joinwatch.activity.the_member_has_been_banned")
     return (label, None)
 
 
@@ -317,7 +310,7 @@ async def _apply_joinwatch_assignment_actions_locked(
                 None,
                 member_id,
                 guild_settings,
-                reason="Suspicious Account",
+                reason=discord_text("honeypot_joinwatch.activity.suspicious_account"),
                 incident=data,
                 store_name="joinwatch_pending_role_assignments",
             )
@@ -332,14 +325,11 @@ async def _apply_joinwatch_assignment_actions_locked(
                 )
                 continue
             if _expiry_action(guild_settings, data) is JoinwatchAutoRoleActionOption.BAN:
-                status = _("Banned")
+                status = discord_text("honeypot_joinwatch.activity.banned")
             elif _expiry_action(guild_settings, data) is JoinwatchAutoRoleActionOption.KICK:
-                status = _joinwatch_kick_status_value(
-                    action_label,
-                    _("Left server"),
-                )
+                status = action_label or discord_text("honeypot_joinwatch.activity.left_server")
             else:
-                status = _("Auto-role timer expired")
+                status = discord_text("honeypot_joinwatch.activity.auto_role_timer_expired")
             await joinwatch_state.delete_pending_assignment(cog, guild, member_id)
             await joinwatch_publication.publish_joinwatch_incident(
                 cog,
@@ -353,10 +343,8 @@ async def _apply_joinwatch_assignment_actions_locked(
                     guild,
                     joinwatch_channel,
                     member_id=member_id,
-                    title=_("Joinwatch auto-role timer expired"),
-                    description=_(
-                        "{mention} ({id}) left before the scheduled role could be applied"
-                    ).format(
+                    title=discord_text("honeypot_joinwatch.activity.joinwatch_auto_role_timer_expired"),
+                    description=discord_text("honeypot_joinwatch.activity.left_before_the_scheduled_role_could_be",
                         mention=f"<@{member_id}>",
                         id=member_id,
                     ),
@@ -378,7 +366,7 @@ async def _apply_joinwatch_assignment_actions_locked(
                     and active.get("incident_id") == data.get("incident_id")):
                 await cog._record_operational_failure(
                     guild.id, "joinwatch_preexisting_role",
-                    "Scheduled JoinWatch role work was cancelled because the member already holds the role without the same active incident",
+                    discord_text("honeypot_joinwatch.activity.scheduled_joinwatch_role_work_was_cancelled_because"),
                     terminal=True,
                 )
             continue
@@ -389,7 +377,7 @@ async def _apply_joinwatch_assignment_actions_locked(
                     cog,
                     guild,
                     data,
-                    _("{role} planned (dry run)").format(role=role.mention),
+                    discord_text("honeypot_joinwatch.activity.planned_dry_run", role=role.mention),
                 )
                 continue
             role_permission_error = cog._missing_role_assignment_permission(guild, role)
@@ -405,7 +393,7 @@ async def _apply_joinwatch_assignment_actions_locked(
                 )
                 continue
             try:
-                await member.add_roles(role, reason="Automated account status update")
+                await member.add_roles(role, reason=discord_text("honeypot_joinwatch.activity.automated_account_status_update"))
                 if not data.get("test") and not data.get("restore_incident"):
                     await cog._record_daily_stat(guild, datetime.now(timezone.utc), "shadowbans")
                     await cog._increment_stat(guild, "joinwatch_auto_roles")
@@ -417,7 +405,7 @@ async def _apply_joinwatch_assignment_actions_locked(
                     member_id_str,
                     data,
                     now,
-                    failure=_("I couldn't apply the configured joinwatch auto-role"),
+                    failure=discord_text("honeypot_joinwatch.activity.i_couldn_t_apply_the_configured_joinwatch"),
                 )
                 continue
         try:
@@ -443,7 +431,7 @@ async def _apply_joinwatch_assignment_actions_locked(
             cog,
             guild,
             data,
-            _("{role} applied until {time}").format(
+            discord_text("honeypot_joinwatch.activity.applied_until",
                 role=role.mention,
                 time=discord.utils.format_dt(expires_at, style="R"),
             ),
@@ -514,7 +502,7 @@ async def _apply_joinwatch_role_actions_locked(
             except discord.HTTPException as error:
                 if getattr(error, "code", None) != UNKNOWN_MEMBER:
                     await _reschedule_joinwatch_role_retry(cog, guild, member_id_str, data, now,
-                                                          failure="Could not confirm membership at the raid verification deadline")
+                                                          failure=discord_text("honeypot_joinwatch.activity.could_not_confirm_membership_at_the_raid"))
                     continue
                 member = None
         else:
@@ -527,7 +515,7 @@ async def _apply_joinwatch_role_actions_locked(
                 None,
                 member_id,
                 guild_settings,
-                reason="Suspicious Account",
+                reason=discord_text("honeypot_joinwatch.activity.suspicious_account"),
                 incident=data,
             )
             if failed:
@@ -541,16 +529,13 @@ async def _apply_joinwatch_role_actions_locked(
                 )
             else:
                 if _expiry_action(guild_settings, data) is JoinwatchAutoRoleActionOption.BAN:
-                    status = _("Banned")
+                    status = discord_text("honeypot_joinwatch.activity.banned")
                 elif (
                     _expiry_action(guild_settings, data) is JoinwatchAutoRoleActionOption.KICK
                 ):
-                    status = _joinwatch_kick_status_value(
-                        action_label,
-                        _("Left server"),
-                    )
+                    status = action_label or discord_text("honeypot_joinwatch.activity.left_server")
                 else:
-                    status = _("Auto-role timer expired")
+                    status = discord_text("honeypot_joinwatch.activity.auto_role_timer_expired")
                 await joinwatch_state.delete_pending_role(cog, guild, member_id)
                 await joinwatch_publication.publish_joinwatch_incident(
                     cog,
@@ -564,10 +549,8 @@ async def _apply_joinwatch_role_actions_locked(
                     guild,
                     joinwatch_channel,
                     member_id=member_id,
-                    title=_("Joinwatch auto-role timer expired"),
-                    description=_(
-                        "{mention} ({id}) left before the auto-role timer expired"
-                    ).format(
+                    title=discord_text("honeypot_joinwatch.activity.joinwatch_auto_role_timer_expired"),
+                    description=discord_text("honeypot_joinwatch.activity.left_before_the_auto_role_timer_expired",
                         mention=f"<@{member_id}>",
                         id=member_id,
                     ),
@@ -585,7 +568,7 @@ async def _apply_joinwatch_role_actions_locked(
                 cog,
                 guild,
                 data,
-                _("Role manually removed"),
+                discord_text("honeypot_joinwatch.activity.role_manually_removed"),
             )
             await cog._increment_stat(guild, "joinwatch_auto_roles_cleared")
             continue
@@ -598,7 +581,7 @@ async def _apply_joinwatch_role_actions_locked(
             member,
             member_id,
             guild_settings,
-            reason="Suspicious Account",
+            reason=discord_text("honeypot_joinwatch.activity.suspicious_account"),
             incident=data,
         )
         if failed:
@@ -612,14 +595,11 @@ async def _apply_joinwatch_role_actions_locked(
             )
         else:
             if _expiry_action(guild_settings, data) is JoinwatchAutoRoleActionOption.BAN:
-                status = _("Banned")
+                status = discord_text("honeypot_joinwatch.activity.banned")
             elif _expiry_action(guild_settings, data) is JoinwatchAutoRoleActionOption.KICK:
-                status = _joinwatch_kick_status_value(
-                    action_label,
-                    _("Kicked"),
-                )
+                status = action_label or discord_text("honeypot_joinwatch.activity.kicked")
             else:
-                status = _("Auto-role timer expired")
+                status = discord_text("honeypot_joinwatch.activity.auto_role_timer_expired")
             await joinwatch_state.delete_pending_role(cog, guild, member_id)
             await joinwatch_publication.publish_joinwatch_incident(
                 cog,
@@ -633,11 +613,11 @@ async def _apply_joinwatch_role_actions_locked(
                 guild,
                 joinwatch_channel,
                 member_id=member.id,
-                title=_("Joinwatch auto-role timer expired"),
-                description=_("{mention} ({id}) still had {role} when the timer expired").format(
+                title=discord_text("honeypot_joinwatch.activity.joinwatch_auto_role_timer_expired"),
+                description=discord_text("honeypot_joinwatch.activity.still_had_when_the_timer_expired",
                     mention=member.mention,
                     id=member.id,
-                    role=role.mention if role is not None else _("the auto-role"),
+                    role=role.mention if role is not None else discord_text("honeypot_joinwatch.activity.the_auto_role"),
                 ),
                 action=failed if failed else action_label,
                 failed=bool(failed),
@@ -682,7 +662,7 @@ async def _apply_joinwatch_selected_work(
             await cog._record_operational_failure(
                 guild.id,
                 "joinwatch_timer_processing",
-                f"Could not process joinwatch timers: {exc}",
+                discord_text("honeypot_joinwatch.activity.could_not_process_joinwatch_timers", exc=exc),
             )
 
 
@@ -713,7 +693,7 @@ async def joinwatch_auto_role_loop(cog) -> None:
             await cog._record_operational_failure(
                 guild.id,
                 "joinwatch_timer_processing",
-                f"Could not process joinwatch timers: {exc}",
+                discord_text("honeypot_joinwatch.activity.could_not_process_joinwatch_timers", exc=exc),
             )
             continue
         await _apply_joinwatch_selected_work(
@@ -739,7 +719,7 @@ async def on_member_join(cog, member: discord.Member) -> None:
             await cog._record_operational_failure(
                 member.guild.id,
                 "joinwatch_group_observation",
-                f"Could not observe a JoinWatch cohort: {error}",
+                discord_text("honeypot_joinwatch.activity.could_not_observe_a_joinwatch_cohort", error=error),
             )
     async with joinwatch_state.member_lock(cog, member.guild.id, member.id):
         await _on_member_join_locked(cog, member, raid_join=raid_join)
@@ -771,7 +751,7 @@ async def _on_member_join_locked(cog, member: discord.Member, *, raid_join=False
     if active_incident is None and existing_incident is not None and existing_incident.get("source") in ("wave", "test", "manual", "raid"):
         await cog._record_operational_failure(
             member.guild.id, "joinwatch_enrollment_reconciliation",
-            "Interrupted CAPTCHA role work needs moderator reconciliation before another enrollment",
+            discord_text("honeypot_joinwatch.activity.interrupted_captcha_role_work_needs_moderator_reconciliation"),
         )
         return
     if existing_incident is None and await joinwatch_state.is_verified(cog, member.guild, member.id):
@@ -861,12 +841,12 @@ async def _on_member_join_locked(cog, member: discord.Member, *, raid_join=False
                         expires_at=expires_at,
                         incident=incident,
                     )
-                    status = _("{role} scheduled for {time}").format(
+                    status = discord_text("honeypot_joinwatch.activity.scheduled_for",
                         role=role.mention,
                         time=discord.utils.format_dt(apply_at, style="R"),
                     )
                 elif not await cog._punitive_effect_allowed(member.guild):
-                    status = _("{role} planned (dry run)").format(
+                    status = discord_text("honeypot_joinwatch.activity.planned_dry_run",
                         role=role.mention,
                     )
                 elif owner is not None and incident.get("captcha_enabled"):
@@ -898,12 +878,12 @@ async def _on_member_join_locked(cog, member: discord.Member, *, raid_join=False
                         now,
                         joinwatch_channel=channel,
                     )
-                    status = _("{role} applied until {time}").format(
+                    status = discord_text("honeypot_joinwatch.activity.applied_until",
                         role=role.mention, time=discord.utils.format_dt(expires_at, style="R")
                     )
                 else:
                     try:
-                        await member.add_roles(role, reason="Automated account status update")
+                        await member.add_roles(role, reason=discord_text("honeypot_joinwatch.activity.automated_account_status_update"))
                         if not incident.get("test") and not incident.get("restore_incident"):
                             await cog._record_daily_stat(member.guild, datetime.now(timezone.utc), "shadowbans")
                             await cog._increment_stat(member.guild, "joinwatch_auto_roles")
@@ -915,7 +895,7 @@ async def _on_member_join_locked(cog, member: discord.Member, *, raid_join=False
                             applied_at=now,
                             incident=incident,
                         )
-                        status = _("{role} applied until {time}").format(
+                        status = discord_text("honeypot_joinwatch.activity.applied_until",
                             role=role.mention,
                             time=discord.utils.format_dt(expires_at, style="R"),
                         )
@@ -924,10 +904,10 @@ async def _on_member_join_locked(cog, member: discord.Member, *, raid_join=False
                         await cog._record_operational_failure(
                             member.guild.id,
                             "joinwatch_role_assignment",
-                            f"Could not apply auto-role to user {member.id}: {exc}",
+                            discord_text("honeypot_joinwatch.activity.could_not_apply_auto_role_to_user", member_id=member.id, exc=exc),
                             terminal=True,
                         )
-                        status = _("I couldn't apply the configured joinwatch auto-role")
+                        status = discord_text("honeypot_joinwatch.activity.i_couldn_t_apply_the_configured_joinwatch")
         destination = (
             channel
             if existing_incident is None and guild_settings.joinwatch_alert_enabled
@@ -972,7 +952,7 @@ async def _on_member_update_locked(cog, before: discord.Member, after: discord.M
                     cog,
                     after.guild,
                     pending_role,
-                    _("Role manually removed"),
+                    discord_text("honeypot_joinwatch.activity.role_manually_removed"),
                 )
                 await cog._increment_stat(after.guild, "joinwatch_auto_roles_cleared")
     if await group.get_raw("baitrole_enabled", default=False) is False:
@@ -987,7 +967,7 @@ async def _on_member_update_locked(cog, before: discord.Member, after: discord.M
         if await cog._is_protected_member(after):
             return
         action = guild_settings.baitrole_action.value
-        reason = "Took the bait role - potential DM bot/scammer"
+        reason = discord_text("honeypot_joinwatch.activity.took_the_bait_role_potential_dm_bot")
         effect = await cog._execute_action(
             after.guild,
             after,
@@ -999,50 +979,44 @@ async def _on_member_update_locked(cog, before: discord.Member, after: discord.M
             moderator=after.guild.me,
         )
         if effect.status is EffectStatus.PLANNED:
-            description = _(
-                "{mention} ({id}) took the bait role and would be {action} (dry run)"
-            ).format(mention=after.mention, id=after.id, action=action)
+            description = discord_text("honeypot_joinwatch.activity.took_the_bait_role_and_would_be", mention=after.mention, id=after.id, action=action)
         elif effect.status is EffectStatus.FAILED:
             await cog._record_operational_failure(
                 after.guild.id,
                 "bait_role_action",
-                f"Could not {action} bait-role target {after.id}: {effect.failed_message or 'unknown error'}",
+                discord_text("honeypot_joinwatch.activity.could_not_bait_role_target", action=action, after_id=after.id, value=effect.failed_message or discord_text("honeypot_joinwatch.activity.unknown_error")),
                 terminal=True,
             )
-            description = _(
-                "{mention} ({id}) took the bait role, but the configured action failed"
-            ).format(mention=after.mention, id=after.id)
+            description = discord_text("honeypot_joinwatch.activity.took_the_bait_role_but_the_configured", mention=after.mention, id=after.id)
         elif effect.status is EffectStatus.SUCCEEDED and effect.modlog_failed:
             await cog._record_operational_failure(
                 after.guild.id,
                 "bait_role_modlog",
-                f"Could not create the modlog case after the {action} action for bait-role target {after.id}",
+                discord_text("honeypot_joinwatch.activity.could_not_create_the_modlog_case_after", action=action, after_id=after.id),
                 terminal=True,
             )
-            action_past = _("banned") if action == "ban" else _("kicked")
-            description = _(
-                "{mention} ({id}) took the bait role and was {action}, but the modlog case failed"
-            ).format(
+            action_past = discord_text("honeypot_joinwatch.activity.banned_2") if action == "ban" else discord_text("honeypot_joinwatch.activity.kicked_2")
+            description = discord_text("honeypot_joinwatch.activity.took_the_bait_role_and_was_but",
                 mention=after.mention,
                 id=after.id,
                 action=action_past,
             )
         elif effect.status is EffectStatus.SUCCEEDED:
-            action_past = _("banned") if action == "ban" else _("kicked")
-            description = _("{mention} ({id}) took the bait role and was {action}").format(
+            action_past = discord_text("honeypot_joinwatch.activity.banned_2") if action == "ban" else discord_text("honeypot_joinwatch.activity.kicked_2")
+            description = discord_text("honeypot_joinwatch.activity.took_the_bait_role_and_was",
                 mention=after.mention,
                 id=after.id,
                 action=action_past,
             )
         else:
-            description = _("{mention} ({id}) took the bait role").format(
+            description = discord_text("honeypot_joinwatch.activity.took_the_bait_role",
                 mention=after.mention,
                 id=after.id,
             )
         bait_channel = cog._get_text_channel_or_thread(after.guild, guild_settings.baitrole_channel)
         if bait_channel is not None:
             embed = discord.Embed(
-                title=_("Bait role triggered"),
+                title=discord_text("honeypot_joinwatch.activity.bait_role_triggered"),
                 description=description,
                 color=discord.Color.dark_red(),
                 timestamp=datetime.now(timezone.utc),
@@ -1060,6 +1034,6 @@ async def _on_member_update_locked(cog, before: discord.Member, after: discord.M
                 await cog._record_operational_failure(
                     after.guild.id,
                     "bait_role_alert",
-                    f"Could not publish bait-role alert for user {after.id}: {exc}",
+                    discord_text("honeypot_joinwatch.activity.could_not_publish_bait_role_alert_for", after_id=after.id, exc=exc),
                     terminal=True,
                 )

@@ -7,11 +7,11 @@ import typing
 from datetime import datetime, timezone
 
 import discord
-from redbot.core.i18n import Translator
+
+from NHCogs.messages import message as discord_text
 
 from . import joinwatch_state
 
-_ = Translator("Honeypot", __file__)
 log = logging.getLogger("red.Honeypot")
 
 
@@ -45,11 +45,8 @@ def _incident_embed(
             member.joined_at if member is not None else None
         ) or datetime.now(timezone.utc)
     embed = discord.Embed(
-        title=_("CAPTCHA test") if incident.get("test") else _("Account verification") if incident.get("source") in ("wave", "manual", "raid") else _("New account joined"),
-        description=_(
-            "**{member}**\nMention: {mention}\nID: `{id}`\n"
-            "Account is ~{hours} hours old"
-        ).format(
+        title=discord_text("honeypot_joinwatch.incident.captcha_test") if incident.get("test") else discord_text("honeypot_joinwatch.incident.account_verification") if incident.get("source") in ("wave", "manual", "raid") else discord_text("honeypot_joinwatch.incident.new_account_joined"),
+        description=discord_text("honeypot_joinwatch.incident.mention_id_account_is_hours_old",
             member=incident.get("member_label") or member_display_name,
             mention=member_mention,
             id=member_id,
@@ -59,7 +56,7 @@ def _incident_embed(
         timestamp=timestamp,
     )
     embed.set_author(
-        name=f"{incident.get('member_display_name') or member_display_name} ({member_id})",
+        name=discord_text("honeypot_joinwatch.incident.incident_member_name", value=incident.get('member_display_name') or member_display_name, member_id=member_id),
         icon_url=incident.get("member_avatar_url") or member_avatar,
     )
     embed.set_thumbnail(
@@ -78,20 +75,17 @@ def _incident_embed(
                 style="R",
             )
         except (TypeError, ValueError):
-            latest_join = _("unknown")
+            latest_join = discord_text("honeypot_joinwatch.incident.unknown")
         try:
             deadline = discord.utils.format_dt(
                 datetime.fromisoformat(typing.cast(str, deadline)),
                 style="R",
             )
         except (TypeError, ValueError):
-            deadline = _("unknown")
+            deadline = discord_text("honeypot_joinwatch.incident.unknown")
         embed.add_field(
-            name=_("Join activity:"),
-            value=_(
-                "Joins: {joins} ({rejoins} rejoins)\n"
-                "Latest join: {latest}\nOriginal deadline: {deadline}"
-            ).format(
+            name=discord_text("honeypot_joinwatch.incident.join_activity"),
+            value=discord_text("honeypot_joinwatch.incident.joins_rejoins_latest_join_original_deadline",
                 joins=join_count,
                 rejoins=join_count - 1,
                 latest=latest_join,
@@ -101,17 +95,17 @@ def _incident_embed(
         )
     if status is not None:
         embed.add_field(
-            name=_("Auto-role:"),
+            name=discord_text("honeypot_joinwatch.incident.auto_role"),
             value=status,
             inline=False,
         )
     if incident.get("captcha_status"):
-        embed.add_field(name=_("CAPTCHA:"), value=incident["captcha_status"], inline=False)
-        for key, label in (("enrollment_moderator", "Started by"), ("completion_moderator", "Resolved by")):
+        embed.add_field(name=discord_text("honeypot_joinwatch.incident.captcha"), value=incident["captcha_status"], inline=False)
+        for key, label in (("enrollment_moderator", discord_text("honeypot_joinwatch.incident.started_by")), ("completion_moderator", discord_text("honeypot_joinwatch.incident.resolved_by"))):
             if incident.get(key) is not None:
-                embed.add_field(name=_(label), value=f"<@{incident[key]}>", inline=True)
+                embed.add_field(name=label, value=f"<@{incident[key]}>", inline=True)
         if incident.get("completion_reason"):
-            embed.add_field(name=_("Reason"), value=str(incident["completion_reason"])[:1024], inline=False)
+            embed.add_field(name=discord_text("honeypot_joinwatch.incident.reason"), value=str(incident["completion_reason"])[:1024], inline=False)
     return embed
 
 
@@ -124,7 +118,7 @@ async def _record_update_failure(
     await cog._record_operational_failure(
         guild.id,
         "joinwatch_alert_update",
-        f"Could not update joinwatch alert {message_id}: {error}",
+        discord_text("honeypot_joinwatch.incident.could_not_update_joinwatch_alert", message_id=message_id, error=error),
     )
 
 
@@ -154,7 +148,7 @@ async def _update_current_incident(
             cog,
             guild,
             message_id,
-            LookupError(f"Alert channel {channel_id} is unavailable"),
+            LookupError(discord_text("honeypot_joinwatch.incident.alert_channel_is_unavailable", channel_id=channel_id)),
         )
         return
     try:
@@ -202,8 +196,8 @@ async def _update_legacy_incident(
     if not message.embeds:
         return
     embed = discord.Embed.from_dict(message.embeds[0].to_dict())
-    field_name = _("Auto-role:")
-    old_field_name = _("Auto role:")
+    field_name = discord_text("honeypot_joinwatch.incident.auto_role")
+    old_field_name = discord_text("honeypot_joinwatch.incident.auto_role_2")
     for index, field in enumerate(embed.fields):
         if field.name in (field_name, old_field_name):
             embed.set_field_at(
@@ -248,7 +242,7 @@ async def publish_joinwatch_incident(
             enrolled = rows.get(kind)
             if (enrolled is not None and enrolled.get("captcha_enabled")
                     and enrolled.get("incident_id") == incident.get("incident_id")):
-                embed.add_field(name=_("CAPTCHA:"), value=_("Awaiting verification"), inline=False)
+                embed.add_field(name=discord_text("honeypot_joinwatch.incident.captcha"), value=discord_text("honeypot_joinwatch.incident.awaiting_verification"), inline=False)
                 break
     if incident.get("alert_message_id") is not None:
         await _update_current_incident(cog, guild, incident, embed)
@@ -275,7 +269,7 @@ async def publish_joinwatch_incident(
         await cog._record_operational_failure(
             guild.id,
             "joinwatch_alert_publish",
-            f"Could not publish joinwatch alert for user {member_id}: {exc}",
+            discord_text("honeypot_joinwatch.incident.could_not_publish_joinwatch_alert_for_user", member_id=member_id, exc=exc),
             terminal=True,
         )
 
@@ -302,7 +296,7 @@ async def publish_legacy_timer_result(
         timestamp=occurred_at,
     )
     embed.add_field(
-        name=_("Action:"),
+        name=discord_text("honeypot_joinwatch.incident.action"),
         value=action,
         inline=False,
     )
@@ -317,5 +311,5 @@ async def publish_legacy_timer_result(
         await cog._record_operational_failure(
             guild.id,
             "joinwatch_timer_alert",
-            f"Could not publish timer result for user {member_id}: {exc}",
+            discord_text("honeypot_joinwatch.incident.could_not_publish_timer_result_for_user", member_id=member_id, exc=exc),
         )

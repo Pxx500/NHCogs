@@ -12,6 +12,7 @@ from typing import Any
 
 import discord
 
+from NHCogs.messages import message as discord_text
 from NHCogs.storage import SQLiteConnectionManager, apply_migrations
 
 MAX_SUMMARY_LENGTH = 1_000
@@ -241,19 +242,25 @@ class OperationalErrorReporter:
         return failure
 
     async def _publish_alert(self, failure: OperationalFailure, trace: str) -> None:
-        lines = [
-            f"**{failure.source} operational error**",
-            f"Action: {failure.action}",
-            f"Error: {failure.exception_type}: {failure.summary}",
-            f"Occurrences: {failure.occurrences}",
-        ]
+        content = discord_text(
+            "shared.operational_errors.report",
+            source=failure.source,
+            action=failure.action,
+            exception_type=failure.exception_type,
+            summary=failure.summary,
+            count=failure.occurrences,
+        )
         context = self._format_context(failure)
         if context is not None:
-            lines.append(f"Context: {context}")
-        payload = trace or f"{failure.exception_type}: {failure.summary}\n"
+            content += "\n" + discord_text("shared.operational_errors.context", context=context)
+        payload = trace or discord_text(
+            "shared.operational_errors.trace",
+            exception_type=failure.exception_type,
+            summary=failure.summary,
+        )
         await self.send_alert(
             failure.guild_id,
-            "\n".join(lines),
+            content,
             file=discord.File(
                 io.BytesIO(payload.encode("utf-8")),
                 filename=f"nh-error-{failure.fingerprint[:12]}.txt",

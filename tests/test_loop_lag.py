@@ -35,8 +35,12 @@ import asyncio
 import importlib.util
 import sys
 from pathlib import Path
+from types import ModuleType
 
 path = Path(sys.argv[1])
+suite = ModuleType("NHCogs")
+suite.__path__ = [str(path.parent)]
+sys.modules["NHCogs"] = suite
 spec = importlib.util.spec_from_file_location("NHCogs.loop_lag", path)
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)

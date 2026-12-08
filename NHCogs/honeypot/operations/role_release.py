@@ -8,6 +8,8 @@ from typing import TYPE_CHECKING, cast
 
 import discord
 
+from NHCogs.messages import message as discord_text
+
 from .. import joinwatch_state
 from ..detection_cases import OPERATION_RESULT_OWNERSHIP_TRANSFERRED
 from .context import OperationContext, OperationOutcome
@@ -69,7 +71,7 @@ async def _role_release_locked(cog: Honeypot, context: OperationContext) -> Oper
         removed = await cog._remove_review_mute_role(
             member,
             role,
-            "Detection case resolved; removing pending mute",
+            discord_text("honeypot_case_review.role_release.detection_case_resolved_removing_pending_mute"),
         )
         if not removed:
             raise RuntimeError("failed to release detection case role")

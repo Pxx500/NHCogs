@@ -9,6 +9,8 @@ from enum import Enum
 from importlib import import_module
 from typing import Any
 
+from NHCogs.messages import message as discord_text
+
 MAX_PROXY_CONTENT_LENGTH = 2000
 log = logging.getLogger(__name__)
 
@@ -46,18 +48,21 @@ class BotProxyDraft:
     def validation_errors(self) -> tuple[str, ...]:
         errors: list[str] = []
         if self.destination is None:
-            errors.append("Destination is not set")
+            errors.append(discord_text('nhmisc_bot_proxy.bot_proxy.destination_is_not_set'))
         if self.content is None or not self.content.strip():
-            errors.append("Content is not set")
+            errors.append(discord_text('nhmisc_bot_proxy.bot_proxy.content_is_not_set'))
         elif len(self.content) > MAX_PROXY_CONTENT_LENGTH:
             errors.append(
-                f"Content cannot exceed {MAX_PROXY_CONTENT_LENGTH} characters"
+                discord_text(
+                    'nhmisc_bot_proxy.bot_proxy.content_cannot_exceed_characters',
+                    MAX_PROXY_CONTENT_LENGTH=MAX_PROXY_CONTENT_LENGTH,
+                )
             )
         if self.identity.kind is IdentityType.CHARACTER:
             if not self.identity.display_name:
-                errors.append("Character display name is not set")
+                errors.append(discord_text('nhmisc_bot_proxy.bot_proxy.character_display_name_is_not_set'))
             if self.destination is not None and self.destination.message_id is not None:
-                errors.append("Characters cannot reply to an existing message")
+                errors.append(discord_text('nhmisc_bot_proxy.bot_proxy.characters_cannot_reply_to_an_existing_message'))
         return tuple(errors)
 
 
@@ -75,6 +80,14 @@ class SessionStatus(str, Enum):
     DISABLED = "Disabled"
     TIMED_OUT = "Timed out"
     RELOADED = "Reloaded"
+
+
+_SESSION_STATUS_LABELS = {
+    SessionStatus.CANCELLED: discord_text("nhmisc_bot_proxy.bot_proxy.session_cancelled"),
+    SessionStatus.DISABLED: discord_text("nhmisc_bot_proxy.bot_proxy.session_disabled"),
+    SessionStatus.TIMED_OUT: discord_text("nhmisc_bot_proxy.bot_proxy.session_timed_out"),
+    SessionStatus.RELOADED: discord_text("nhmisc_bot_proxy.bot_proxy.session_reloaded"),
+}
 
 
 class SessionRegistry:
@@ -147,7 +160,7 @@ class BotProxyPublisher:
         if destination is None or draft.content is None:
             raise RuntimeError("validated Bot Proxy draft is incomplete")
         if channel.guild.id != destination.guild_id or channel.id != destination.channel_id:
-            raise ValueError("Resolved destination does not match the Bot Proxy draft")
+            raise ValueError(discord_text('nhmisc_bot_proxy.bot_proxy.resolved_destination_does_not_match_the_bot'))
 
         if draft.identity.kind is IdentityType.CHARACTER:
             return await self._publish_character(
@@ -277,7 +290,7 @@ class BotProxyPublisher:
                     return webhook
             await self._store.forget_webhook(guild_id, parent_channel.id)
 
-        webhook = await parent_channel.create_webhook(name="Bot Proxy")
+        webhook = await parent_channel.create_webhook(name=discord_text("nhmisc_bot_proxy.bot_proxy.webhook_name"))
         await self._store.remember_webhook(guild_id, parent_channel.id, webhook.id)
         return webhook
 
@@ -355,7 +368,7 @@ class BotProxySession:
         failure: Exception | None = None
         try:
             await self._dashboard.edit(
-                content=f"Bot Proxy session: {status.value}",
+                content=discord_text('nhmisc_bot_proxy.bot_proxy.bot_proxy_session', status_value=_SESSION_STATUS_LABELS[status]),
                 view=None,
             )
         except Exception as error:  # noqa: BLE001

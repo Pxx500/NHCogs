@@ -9,6 +9,8 @@ from typing import Any
 
 from PIL import Image
 
+from NHCogs.messages import message as discord_text
+
 
 @dataclass(frozen=True)
 class ImageSample:
@@ -159,7 +161,7 @@ def rebuild_model_state(samples: list[ImageSample], configured_threshold: int) -
     state["gap"] = min_fp_to_tp_score - max_tp_nearest_score
     if max_tp_nearest_score >= min_fp_to_tp_score:
         state["valid"] = False
-        state["reason"] = "TP/FP overlap"
+        state["reason"] = discord_text("honeypot_media.image.tp_fp_overlap")
         return state
 
     state["effective_threshold"] = min(configured_threshold, min_fp_to_tp_score - 1)

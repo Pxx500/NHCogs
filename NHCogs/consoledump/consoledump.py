@@ -7,27 +7,17 @@ from datetime import datetime, timezone
 import discord
 from redbot.core import commands
 from redbot.core.bot import Red
-from redbot.core.i18n import Translator
+
+from NHCogs.messages import message as msg
+from NHCogs.messages import message_doc
 
 from .log_buffer import MAX_DUMP_HOURS, ReadOnlyLogBuffer, build_log_dump
 
-_ = Translator("ConsoleDump", __file__)
-
-CONSOLE_DUMP_USAGE = (
-    "Usage: `consoledump <bot|honeypot> <hours 1-24> "
-    "[debug|info|warning|error|critical]`\n"
-    "Scope: `bot` includes all captured Python logs. `honeypot` includes Honeypot "
-    "logs and related tracebacks.\n"
-    "Hours: a whole number from 1 to 24.\n"
-    "Level (optional): the minimum log level to include. Omit it to include all "
-    "levels.\n"
-    "Examples: `consoledump bot 2`, `consoledump honeypot 1`, "
-    "`consoledump bot 6 error`"
-)
+CONSOLE_DUMP_USAGE = msg("consoledump.consoledump.usage")
 
 
 class ConsoleDump(commands.Cog):
-    """Capture sanitized Python logs for private moderator exports."""
+    __doc__ = msg("consoledump.consoledump.description")
 
     def __init__(self, bot: Red, support) -> None:
         self.bot = bot
@@ -49,6 +39,7 @@ class ConsoleDump(commands.Cog):
 
     @commands.command(name="consoledump")
     @commands.guild_only()
+    @message_doc("consoledump.help.console_dump")
     async def console_dump(
         self,
         ctx: commands.Context,
@@ -56,16 +47,15 @@ class ConsoleDump(commands.Cog):
         hours: str | None = None,
         level: str | None = None,
     ) -> None:
-        """Export recent sanitized Python logs to a private text channel"""
         channel = ctx.channel
         if not isinstance(channel, discord.TextChannel):
-            await ctx.send(_("Console dumps require a private text channel"))
+            await ctx.send(msg("consoledump.consoledump.private_channel_required"))
             return
         if not channel.permissions_for(ctx.author).manage_messages:
-            await ctx.send(_("You need Manage Messages to use this command"))
+            await ctx.send(msg("consoledump.consoledump.missing_permission"))
             return
         if channel.permissions_for(ctx.guild.default_role).view_channel:
-            await ctx.send(_("Console dumps cannot be sent to a channel visible to `@everyone`"))
+            await ctx.send(msg("consoledump.consoledump.public_channel"))
             return
 
         missing_permissions = self._missing_channel_permissions(ctx.guild, channel)
@@ -115,12 +105,12 @@ class ConsoleDump(commands.Cog):
     ) -> str | None:
         me = guild.me
         if me is None:
-            return _("I couldn't check my permissions in this channel")
+            return msg("consoledump.consoledump.cannot_check_permissions")
         permissions = channel.permissions_for(me)
         if not permissions.view_channel:
-            return _("I need `View Channel` in {channel}").format(channel=channel.mention)
+            return msg("consoledump.consoledump.needs_view", channel=channel.mention)
         if not permissions.send_messages:
-            return _("I need `Send Messages` in {channel}").format(channel=channel.mention)
+            return msg("consoledump.consoledump.needs_send", channel=channel.mention)
         if not permissions.attach_files:
-            return _("I need `Attach Files` in {channel}").format(channel=channel.mention)
+            return msg("consoledump.consoledump.needs_attach", channel=channel.mention)
         return None

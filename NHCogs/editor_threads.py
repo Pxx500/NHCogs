@@ -12,6 +12,8 @@ import aiohttp
 import discord
 from redbot.core import commands
 
+from NHCogs.messages import message as discord_text
+
 EDITOR_TIMEOUT_SECONDS = 30 * 60
 INITIAL_ARCHIVE_MINUTES = 60
 # Leave room for multipart headers and message content in Discord's 25 MiB request
@@ -61,7 +63,7 @@ async def _send_record_part(destination, content, filename, chunk):
             )
     except DELIVERY_ERRORS as error:
         raise commands.UserFeedbackCheckFailure(
-            "Could not deliver the edit record to the private moderation log. Your draft is still open"
+            discord_text("shared.editor_threads.delivery_failed")
         ) from error
 
 
@@ -78,16 +80,22 @@ async def _remove_recovery_copy(message, thread_id):
 async def record_editor_save(support, thread, actor_id, subject, *, before, after):
     """Deliver the evidence before admitting the write, including its original revision."""
     channel = await support.require_private_log_channel(
-        thread.guild, "moderation_log_channel", "moderation log"
+        thread.guild, "moderation_log_channel", discord_text("shared.editor_threads.moderation_log")
     )
     if channel.guild.id != thread.guild.id:
-        raise commands.UserFeedbackCheckFailure("Configure a moderation log in this server")
+        raise commands.UserFeedbackCheckFailure(discord_text("shared.editor_threads.configure_log"))
     evidence = json.dumps(
         {"moderator_id": actor_id, "thread_id": thread.id, "before": before, "after": after},
         ensure_ascii=False, indent=2,
     ).encode("utf-8")
-    action = "edit" if before is not None else "create"
-    summary = f"{subject} · {action} by <@{actor_id}>"
+    action = (
+        discord_text("shared.editor_threads.edit")
+        if before is not None
+        else discord_text("shared.editor_threads.create")
+    )
+    summary = discord_text(
+        "shared.editor_threads.edit_summary", subject=subject, action=action, actor_id=actor_id
+    )
     limit = min(thread.guild.filesize_limit, MAX_RECORD_PART_BYTES)
     count = (len(evidence) + limit - 1) // limit
     prefix = f"editor-change-{uuid4().hex}" if count > 1 else "editor-change"
@@ -99,17 +107,28 @@ async def record_editor_save(support, thread, actor_id, subject, *, before, afte
             label = summary
             if count > 1:
                 filename += f".part{index:04d}"
-                label += f" · part {index}/{count}"
+                label = discord_text(
+                    "shared.editor_threads.part", summary=summary, index=index, count=count
+                )
             chunk = evidence[offset:offset + limit]
-            receipt = await _send_record_part(channel, f"Pending · {label}", filename, chunk)
+            receipt = await _send_record_part(
+                channel, discord_text("shared.editor_threads.pending", label=label), filename, chunk
+            )
             receipts.append(receipt)
-            recovery.append(await _send_record_part(channel, f"Recovery copy · {label}", filename, chunk))
+            recovery.append(
+                await _send_record_part(
+                    channel,
+                    discord_text("shared.editor_threads.recovery", label=label),
+                    filename,
+                    chunk,
+                )
+            )
         yield receipts, recovery
     except Exception:
         for index, receipt in enumerate(receipts):
             try:
                 await receipt.edit(
-                    content=f"Save not confirmed · {summary}",
+                    content=discord_text("shared.editor_threads.unconfirmed", summary=summary),
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
             except DELIVERY_ERRORS:
@@ -126,17 +145,22 @@ async def complete_editor_save(thread, record, subject, actor_id, revision):
     try:
         for receipt in receipts:
             await receipt.edit(
-                content=f"Saved {subject} · revision {revision} · moderator <@{actor_id}>",
+                content=discord_text(
+                    "shared.editor_threads.saved",
+                    subject=subject,
+                    revision=revision,
+                    actor_id=actor_id,
+                ),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
     except DELIVERY_ERRORS:
         log.exception("Could not confirm the edit record for thread %s", thread.id)
-        return "Saved, but the moderation log could not be confirmed"
-    deleted = await delete_editor_thread(thread, "Editor changes saved and recorded in the moderation log")
+        return discord_text("shared.editor_threads.log_unconfirmed")
+    deleted = await delete_editor_thread(thread, discord_text("shared.editor_threads.recorded_reason"))
     for copy in recovery:
         await _remove_recovery_copy(copy, thread.id)
     if not deleted:
-        return "Saved and logged, but the editor thread could not be deleted"
+        return discord_text("shared.editor_threads.delete_failed")
     return None
 
 
@@ -154,7 +178,9 @@ async def delete_editor_thread(thread, reason):
 @asynccontextmanager
 async def open_editor_thread(ctx, name, *, report_cleanup_error):
     if ctx.channel.type != discord.ChannelType.text:
-        raise commands.UserFeedbackCheckFailure("Open the editor in a server text channel")
+        raise commands.UserFeedbackCheckFailure(
+            discord_text("shared.editor_threads.text_channel_required")
+        )
 
     thread = None
     try:
@@ -171,6 +197,6 @@ async def open_editor_thread(ctx, name, *, report_cleanup_error):
                 await report_cleanup_error(thread, cleanup_error)
         if isinstance(error, discord.HTTPException):
             raise commands.UserFeedbackCheckFailure(
-                "Could not open the editor. Check my thread permissions"
+                discord_text("shared.editor_threads.open_failed")
             ) from error
         raise

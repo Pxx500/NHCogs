@@ -11,6 +11,8 @@ from redbot.core.bot import Red
 from redbot.core.data_manager import cog_data_path
 
 from NHCogs.gateway_capabilities import GatewayCapabilityUnavailable, require
+from NHCogs.messages import message as catalog_text
+from NHCogs.messages import message_doc
 
 from .. import command_overview
 from ..settings_store import resolve_settings_store
@@ -54,7 +56,7 @@ def profile_user_id(value: str) -> int | None:
 
 
 class GitHubTickets(commands.Cog):
-    """Configure GitHub Tickets"""
+    __doc__ = catalog_text("githubtickets.help.githubtickets")
 
     CONFIG_IDENTIFIER = 228724500916148494760637198509440112622
 
@@ -774,8 +776,8 @@ class GitHubTickets(commands.Cog):
     @commands.group(name="githubtickets", invoke_without_command=True)
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
+    @message_doc("githubtickets.help.githubtickets")
     async def githubtickets(self, ctx: commands.Context) -> None:
-        """Configure GitHub Tickets"""
         await self._send_group_overview(ctx)
 
     async def _send_group_overview(
@@ -783,8 +785,8 @@ class GitHubTickets(commands.Cog):
         ctx: commands.Context,
     ) -> None:
         titles = {
-            "githubtickets": "GitHub Tickets",
-            "logchannel": "Log channel",
+            "githubtickets": catalog_text("githubtickets.send_group_overview.github_tickets"),
+            "logchannel": catalog_text("githubtickets.send_group_overview.log_channel"),
         }
         await command_overview.send_group_overview(
             ctx,
@@ -832,28 +834,28 @@ class GitHubTickets(commands.Cog):
         invoke_without_command=True,
         usage="[channel|clear]",
     )
+    @message_doc("githubtickets.help.githubtickets_channel")
     async def githubtickets_channel(
         self,
         ctx: commands.Context,
         channel: discord.abc.GuildChannel | str | None = None,
     ) -> None:
-        """Show, set, or clear the ticket channel"""
         await self._configure_text_channel(
             ctx,
             channel,
             raw_key="ticket_channel_id",
-            label="Ticket channel",
-            missing="Ticket channel is not configured",
+            label=catalog_text("githubtickets.channel.ticket_channel"),
+            missing=catalog_text("githubtickets.channel.ticket_channel_is_not_configured"),
             require_text=True,
         )
 
     @githubtickets_channel.command(name="set", hidden=True)
+    @message_doc("githubtickets.help.githubtickets_channel_set")
     async def githubtickets_channel_set(
         self,
         ctx: commands.Context,
         channel: discord.abc.GuildChannel,
     ) -> None:
-        """Set the ticket channel"""
         if not isinstance(channel, discord.TextChannel):
             await ctx.send(presentation.TICKET_CHANNEL_MUST_BE_TEXT)
             return
@@ -861,7 +863,7 @@ class GitHubTickets(commands.Cog):
             ctx,
             channel,
             raw_key="ticket_channel_id",
-            label="Ticket channel",
+            label=catalog_text("githubtickets.channel.ticket_channel"),
         )
 
     @githubtickets.group(
@@ -869,33 +871,33 @@ class GitHubTickets(commands.Cog):
         invoke_without_command=True,
         usage="[channel|clear]",
     )
+    @message_doc("githubtickets.help.githubtickets_logchannel")
     async def githubtickets_logchannel(
         self,
         ctx: commands.Context,
         channel: discord.TextChannel | str | None = None,
     ) -> None:
-        """Show, set, or clear the log channel"""
         await self._configure_text_channel(
             ctx,
             channel,
             raw_key="log_channel_id",
-            label="Log channel",
-            missing="Log channel is not configured",
+            label=catalog_text("githubtickets.send_group_overview.log_channel"),
+            missing=catalog_text("githubtickets.logchannel.log_channel_is_not_configured"),
             require_text=False,
         )
 
     @githubtickets_logchannel.command(name="set", hidden=True)
+    @message_doc("githubtickets.help.githubtickets_logchannel_set")
     async def githubtickets_logchannel_set(
         self,
         ctx: commands.Context,
         channel: discord.TextChannel,
     ) -> None:
-        """Set the log channel"""
         await self._store_text_channel(
             ctx,
             channel,
             raw_key="log_channel_id",
-            label="Log channel",
+            label=catalog_text("githubtickets.send_group_overview.log_channel"),
         )
 
     async def _configure_text_channel(
@@ -918,7 +920,7 @@ class GitHubTickets(commands.Cog):
             return
         if isinstance(channel, str):
             if channel.casefold() != "clear":
-                raise commands.UserFeedbackCheckFailure("Provide a channel or use clear")
+                raise commands.UserFeedbackCheckFailure(catalog_text("githubtickets.configure_text_channel.provide_a_channel_or_use_clear"))
             await self.config.guild(ctx.guild).clear_raw(raw_key)
             cleared = (
                 presentation.TICKET_CHANNEL_CLEARED
@@ -942,7 +944,7 @@ class GitHubTickets(commands.Cog):
     ) -> None:
         if not command_overview.group_overview_is_private(ctx):
             await ctx.send(
-                "Run this command in a private moderator channel",
+                catalog_text("githubtickets.show_text_channel.run_this_command_in_a_private_moderator"),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
@@ -950,7 +952,7 @@ class GitHubTickets(commands.Cog):
             await self.config.guild(ctx.guild).all()
         )
         channel_id = getattr(guild_settings, raw_key)
-        text = missing if channel_id is None else f"{label}: <#{channel_id}>"
+        text = missing if channel_id is None else catalog_text("githubtickets.show_text_channel", label=label, channel_id=channel_id)
         await ctx.send(
             text,
             allowed_mentions=discord.AllowedMentions.none(),
@@ -967,7 +969,7 @@ class GitHubTickets(commands.Cog):
         await self.config.guild(ctx.guild).set_raw(raw_key, value=channel.id)
         confirmation = (
             presentation.ticket_channel_set(channel.mention)
-            if label == "Ticket channel"
+            if raw_key == "ticket_channel_id"
             else presentation.log_channel_set(channel.mention)
         )
         await ctx.send(
@@ -976,17 +978,17 @@ class GitHubTickets(commands.Cog):
         )
 
     @githubtickets.group(name="role", invoke_without_command=True)
+    @message_doc("githubtickets.help.githubtickets_role")
     async def githubtickets_role(self, ctx: commands.Context) -> None:
-        """Configure participant roles"""
         await self._send_group_overview(ctx)
 
     @githubtickets_role.command(name="add")
+    @message_doc("githubtickets.help.githubtickets_role_add")
     async def githubtickets_role_add(
         self,
         ctx: commands.Context,
         role: discord.Role,
     ) -> None:
-        """Add a participant role"""
         guild_config = self.config.guild(ctx.guild)
         role_ids = list(await guild_config.get_raw("participant_role_ids", default=[]))
         if role.id in role_ids:
@@ -1001,12 +1003,12 @@ class GitHubTickets(commands.Cog):
         )
 
     @githubtickets_role.command(name="remove")
+    @message_doc("githubtickets.help.githubtickets_role_remove")
     async def githubtickets_role_remove(
         self,
         ctx: commands.Context,
         role: discord.Role,
     ) -> None:
-        """Remove a participant role"""
         guild_config = self.config.guild(ctx.guild)
         role_ids = list(await guild_config.get_raw("participant_role_ids", default=[]))
         if role.id not in role_ids:
@@ -1021,18 +1023,18 @@ class GitHubTickets(commands.Cog):
         )
 
     @githubtickets.group(name="category", invoke_without_command=True)
+    @message_doc("githubtickets.help.githubtickets_category")
     async def githubtickets_category(self, ctx: commands.Context) -> None:
-        """Configure categories"""
         await self._send_group_overview(ctx)
 
     @githubtickets_category.command(name="add")
+    @message_doc("githubtickets.help.githubtickets_category_add")
     async def githubtickets_category_add(
         self,
         ctx: commands.Context,
         *,
         name: str,
     ) -> None:
-        """Add a category"""
         normalized = name.strip().lower()
         if not normalized:
             await ctx.send(presentation.CATEGORY_NAME_EMPTY)
@@ -1058,6 +1060,7 @@ class GitHubTickets(commands.Cog):
         await ctx.send(presentation.category_added(category.name))
 
     @githubtickets_category.command(name="rename")
+    @message_doc("githubtickets.help.githubtickets_category_rename")
     async def githubtickets_category_rename(
         self,
         ctx: commands.Context,
@@ -1065,7 +1068,6 @@ class GitHubTickets(commands.Cog):
         *,
         new_name: str,
     ) -> None:
-        """Rename a category"""
         normalized_old_name = old_name.strip().lower()
         normalized_new_name = new_name.strip().lower()
         if not normalized_new_name:
@@ -1094,13 +1096,13 @@ class GitHubTickets(commands.Cog):
         )
 
     @githubtickets_category.command(name="remove")
+    @message_doc("githubtickets.help.githubtickets_category_remove")
     async def githubtickets_category_remove(
         self,
         ctx: commands.Context,
         *,
         name: str,
     ) -> None:
-        """Remove a category"""
         normalized = name.strip().lower()
         category = next(
             (
@@ -1117,12 +1119,12 @@ class GitHubTickets(commands.Cog):
         await ctx.send(presentation.category_removed(category.name))
 
     @githubtickets.command(name="maxpings")
+    @message_doc("githubtickets.help.githubtickets_maxpings")
     async def githubtickets_maxpings(
         self,
         ctx: commands.Context,
         count: int,
     ) -> None:
-        """Set the maximum pings per ticket"""
         if count < 0:
             await ctx.send(presentation.MAXIMUM_PINGS_NEGATIVE)
             return
@@ -1130,73 +1132,73 @@ class GitHubTickets(commands.Cog):
         await ctx.send(presentation.maximum_pings_set(count))
 
     @githubtickets.group(name="timing", invoke_without_command=True)
+    @message_doc("githubtickets.help.githubtickets_timing")
     async def githubtickets_timing(self, ctx: commands.Context) -> None:
-        """Configure ticket timing"""
         await self._send_group_overview(ctx)
 
     @githubtickets_timing.command(name="protection")
+    @message_doc("githubtickets.help.githubtickets_timing_protection")
     async def githubtickets_timing_protection(
         self, ctx: commands.Context, duration: str
     ) -> None:
-        """Set the protection period"""
-        await self._set_timing(ctx, "protection_seconds", "Protection period", duration)
+        await self._set_timing(ctx, "protection_seconds", catalog_text("githubtickets.timing_protection.protection_period"), duration)
 
     @githubtickets_timing.command(name="volunteer")
+    @message_doc("githubtickets.help.githubtickets_timing_volunteer")
     async def githubtickets_timing_volunteer(
         self, ctx: commands.Context, duration: str
     ) -> None:
-        """Set the initial volunteer window"""
         await self._set_timing(
             ctx,
             "volunteer_seconds",
-            "Initial volunteer window",
+            catalog_text("githubtickets.timing_volunteer.initial_volunteer_window"),
             duration,
         )
 
     @githubtickets_timing.command(name="online")
+    @message_doc("githubtickets.help.githubtickets_timing_online")
     async def githubtickets_timing_online(
         self, ctx: commands.Context, duration: str
     ) -> None:
-        """Set the Online response time"""
-        await self._set_timing(ctx, "online_response_seconds", "Online response time", duration)
+        await self._set_timing(ctx, "online_response_seconds", catalog_text("githubtickets.timing_online.online_response_time"), duration)
 
     @githubtickets_timing.command(name="idle")
+    @message_doc("githubtickets.help.githubtickets_timing_idle")
     async def githubtickets_timing_idle(
         self, ctx: commands.Context, duration: str
     ) -> None:
-        """Set the Idle response time"""
-        await self._set_timing(ctx, "idle_response_seconds", "Idle response time", duration)
+        await self._set_timing(ctx, "idle_response_seconds", catalog_text("githubtickets.timing_idle.idle_response_time"), duration)
 
     @githubtickets_timing.command(name="donotdisturb")
+    @message_doc("githubtickets.help.githubtickets_timing_donotdisturb")
     async def githubtickets_timing_donotdisturb(
         self, ctx: commands.Context, duration: str
     ) -> None:
-        """Set the Do Not Disturb response time"""
         await self._set_timing(
             ctx,
             "dnd_response_seconds",
-            "Do Not Disturb response time",
+            catalog_text("githubtickets.timing_donotdisturb.do_not_disturb_response_time"),
             duration,
         )
 
     @githubtickets_timing.command(name="offline")
+    @message_doc("githubtickets.help.githubtickets_timing_offline")
     async def githubtickets_timing_offline(
         self, ctx: commands.Context, duration: str
     ) -> None:
-        """Set the Offline response time"""
         await self._set_timing(
             ctx,
             "offline_response_seconds",
-            "Offline response time",
+            catalog_text("githubtickets.timing_offline.offline_response_time"),
             duration,
         )
 
     @githubtickets_timing.command(name="direct")
+    @message_doc("githubtickets.help.githubtickets_timing_direct")
     async def githubtickets_timing_direct(
         self, ctx: commands.Context, duration: str
     ) -> None:
-        """Set the direct response time"""
-        await self._set_timing(ctx, "direct_response_seconds", "Direct response time", duration)
+        await self._set_timing(ctx, "direct_response_seconds", catalog_text("githubtickets.timing_direct.direct_response_time"), duration)
 
     async def _set_timing(
         self,
@@ -1217,17 +1219,17 @@ class GitHubTickets(commands.Cog):
         await ctx.send(presentation.timing_set(label, seconds))
 
     @githubtickets.group(name="profile", invoke_without_command=True)
+    @message_doc("githubtickets.help.githubtickets_profile")
     async def githubtickets_profile(self, ctx: commands.Context) -> None:
-        """Manage developer profiles"""
         await self._send_group_overview(ctx)
 
     @githubtickets_profile.command(name="clear")
+    @message_doc("githubtickets.help.githubtickets_profile_clear")
     async def githubtickets_profile_clear(
         self,
         ctx: commands.Context,
         user_id: str,
     ) -> None:
-        """Clear a developer profile"""
         parsed_user_id = profile_user_id(user_id)
         if parsed_user_id is None:
             await ctx.send(presentation.INVALID_USER_ID)
@@ -1243,23 +1245,23 @@ class GitHubTickets(commands.Cog):
         await ctx.send(presentation.profile_cleared(parsed_user_id))
 
     @githubtickets_profile.group(name="pings", invoke_without_command=True)
+    @message_doc("githubtickets.help.githubtickets_profile_pings")
     async def githubtickets_profile_pings(self, ctx: commands.Context) -> None:
-        """Inspect developer automatic ping preferences"""
         await self._send_group_overview(ctx)
 
     @githubtickets_profile_pings.command(name="summary")
+    @message_doc("githubtickets.help.githubtickets_profile_pings_summary")
     async def githubtickets_profile_pings_summary(self, ctx: commands.Context) -> None:
-        """Show counts and percentages for automatic ping preferences"""
         await self._send_ping_report(ctx)
 
     @githubtickets_profile_pings.command(name="enabled")
+    @message_doc("githubtickets.help.githubtickets_profile_pings_enabled")
     async def githubtickets_profile_pings_enabled(self, ctx: commands.Context) -> None:
-        """List developer profiles with automatic pings enabled"""
         await self._send_ping_report(ctx, automatic_pings=True)
 
     @githubtickets_profile_pings.command(name="disabled")
+    @message_doc("githubtickets.help.githubtickets_profile_pings_disabled")
     async def githubtickets_profile_pings_disabled(self, ctx: commands.Context) -> None:
-        """List developer profiles with automatic pings disabled"""
         await self._send_ping_report(ctx, automatic_pings=False)
 
     async def _send_ping_report(
@@ -1267,7 +1269,7 @@ class GitHubTickets(commands.Cog):
     ) -> None:
         if not command_overview.channel_is_private(ctx.guild, ctx.channel):
             raise commands.UserFeedbackCheckFailure(
-                "Run this command in a channel hidden from `@everyone`"
+                catalog_text("githubtickets.send_ping_report.run_this_command_in_a_channel_hidden")
             )
         profiles = await self.store.list_profiles(ctx.guild.id)
         pages: tuple[str, ...]
@@ -1284,7 +1286,7 @@ class GitHubTickets(commands.Cog):
                 if profile.automatic_pings != automatic_pings:
                     continue
                 member = ctx.guild.get_member(profile.user_id)
-                name = member.name if member is not None else "Discord username unavailable"
+                name = member.name if member is not None else catalog_text("githubtickets.send_ping_report.discord_username_unavailable")
                 labels = [f"<@{profile.user_id}>", name]
                 if profile.github_username:
                     labels.append(profile.github_username)

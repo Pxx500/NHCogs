@@ -12,6 +12,7 @@ from pathlib import Path
 from types import MappingProxyType
 from uuid import uuid4
 
+from NHCogs.messages import message as discord_text
 from NHCogs.storage import (
     SQLiteConnectionManager,
     apply_migrations,
@@ -29,6 +30,16 @@ JOINWATCH_HISTORY_SOURCE_LIMIT = 100
 _LIVE_KINDS = ("verified", "pending_role", "pending_assignment")
 _OPEN_KINDS = ("pending_role", "pending_assignment")
 _HISTORY_SOURCE_FIELDS = ("source", "generated_at", "range_start", "range_end", "complete")
+# These values identify queued notices in SQLite.
+RAID_NOTICE_DETECTED = "JoinWatch raid detected"
+RAID_NOTICE_ENDED = "JoinWatch raid ended"
+# These persisted reasons represent signals that the case review renders specially.
+HONEYPOT_CHANNEL_SIGNAL = "Message posted in a configured honeypot channel"
+HONEYPOT_IMAGE_SIGNAL = "Known suspicious image match"
+
+# This marker classifies persisted attachment publication errors.
+REVIEW_UPLOAD_LIMIT_ERROR = "review destination upload limit"
+
 _CAPABILITY_WAIT_ERRORS = (
     "Waiting for Gateway message_content data",
     "Waiting for Gateway members data",
@@ -1137,9 +1148,9 @@ class DetectionCaseStore:
     def _settle_offline_raids(self, now):
         with self._transaction() as connection:
             # A queued start for a raid that ended offline would announce an inactive raid
-            connection.execute("""DELETE FROM joinwatch_raid_notices WHERE message='JoinWatch raid detected'
+            connection.execute("""DELETE FROM joinwatch_raid_notices WHERE message=?
                 AND id IN (SELECT MAX(n.id) FROM joinwatch_raid_notices n JOIN joinwatch_raids r USING (guild_id)
-                           WHERE r.active_until BETWEEN 1 AND ? GROUP BY n.guild_id)""", (now,))
+                           WHERE r.active_until BETWEEN 1 AND ? GROUP BY n.guild_id)""", (RAID_NOTICE_DETECTED, now))
             connection.execute("UPDATE joinwatch_raids SET active_until=0 WHERE active_until BETWEEN 1 AND ?", (now,))
 
     def save_verification_history(self, incident: Mapping, events: Iterable[Mapping]) -> None:
@@ -1365,7 +1376,7 @@ class DetectionCaseStore:
                 (guild_id,),
             ).fetchone()[0]
             if count >= JOINWATCH_HISTORY_ACCOUNT_LIMIT:
-                raise ValueError("History account limit reached. No observations were discarded")
+                raise ValueError(discord_text("honeypot_detection.case_storage.history_account_limit_reached_no_observations_were"))
             connection.execute(
                 """INSERT INTO joinwatch_observations (
                        guild_id, user_id, first_joined_at, imported
@@ -1393,7 +1404,7 @@ class DetectionCaseStore:
                 db.execute("DELETE FROM joinwatch_raids WHERE guild_id=?", (guild_id,))
                 db.execute("DELETE FROM joinwatch_raid_members WHERE guild_id=?", (guild_id,))
                 if until and until[0]:
-                    _raid_notice(db, guild_id, "JoinWatch raid ended")
+                    _raid_notice(db, guild_id, RAID_NOTICE_ENDED)
 
     def expired_raids(self, now):
         with self._connection() as db:
@@ -1408,7 +1419,7 @@ class DetectionCaseStore:
                 (guild_id, now),
             ).rowcount
             if ended:
-                _raid_notice(db, guild_id, "JoinWatch raid ended")
+                _raid_notice(db, guild_id, RAID_NOTICE_ENDED)
             return bool(ended)
 
     def pending_raid_notices(self):
@@ -1441,8 +1452,8 @@ class DetectionCaseStore:
                            (extend_until, guild_id))
                 if backfill_from is not None and observed >= until:
                     if until:
-                        _raid_notice(db, guild_id, "JoinWatch raid ended")
-                    _raid_notice(db, guild_id, "JoinWatch raid detected")
+                        _raid_notice(db, guild_id, RAID_NOTICE_ENDED)
+                    _raid_notice(db, guild_id, RAID_NOTICE_DETECTED)
                     db.execute("""INSERT OR IGNORE INTO joinwatch_raid_members (guild_id, user_id, joined)
                         SELECT guild_id, user_id, CAST(strftime('%s', first_joined_at) AS INTEGER)
                         FROM joinwatch_observations WHERE guild_id=? AND imported=0 AND first_joined_at BETWEEN ? AND ?""",
@@ -1551,7 +1562,7 @@ class DetectionCaseStore:
                     continue
                 if len(sources) >= JOINWATCH_HISTORY_SOURCE_LIMIT:
                     raise ValueError(
-                        "History source limit reached. Review retained history before another import"
+                        discord_text("honeypot_detection.case_storage.history_source_limit_reached_review_retained_history")
                     )
                 connection.execute(
                     """INSERT INTO joinwatch_history_sources (
@@ -1577,7 +1588,7 @@ class DetectionCaseStore:
                 if current is None:
                     if count >= JOINWATCH_HISTORY_ACCOUNT_LIMIT:
                         raise ValueError(
-                            "History account limit reached. No observations were discarded"
+                            discord_text("honeypot_detection.case_storage.history_account_limit_reached_no_observations_were")
                         )
                     connection.execute(
                         """INSERT INTO joinwatch_observations (
@@ -2680,7 +2691,7 @@ class DetectionCaseStore:
             too_large_error = None
             if reserved_bytes > max_attachment_bytes:
                 limit_mib = max_attachment_bytes // (1024 * 1024)
-                too_large_error = f"attachment exceeds the {limit_mib} MiB evidence limit"
+                too_large_error = discord_text("honeypot_detection.evidence.attachment_exceeds_evidence_limit", limit_mib=limit_mib)
             else:
                 active_bytes = connection.execute(
                     """SELECT COALESCE(SUM(CASE
@@ -2694,7 +2705,7 @@ class DetectionCaseStore:
                 if active_bytes + reserved_bytes > max_case_bytes:
                     limit_mib = max_case_bytes // (1024 * 1024)
                     too_large_error = (
-                        f"attachment exceeds the remaining {limit_mib} MiB case evidence budget"
+                        discord_text("honeypot_detection.evidence.attachment_exceeds_remaining_budget", limit_mib=limit_mib)
                     )
 
             if too_large_error is not None:
@@ -3062,7 +3073,7 @@ class DetectionCaseStore:
                 resolution_matches = resolution is None or case_row["resolution"] == resolution
                 if exact_noop and resolution_matches:
                     return False
-                raise ValueError("detection case is already resolved")
+                raise ValueError(discord_text("honeypot_detection.case_storage.detection_case_is_already_resolved"))
 
             metadata = json.dumps(
                 {"moderator_id": moderator_id, "reviewed_at": now.astimezone(timezone.utc).isoformat()},
@@ -3070,7 +3081,7 @@ class DetectionCaseStore:
             )
             for key, decision in decisions.items():
                 if current_decisions[key] not in (None, decision):
-                    raise ValueError("attachment already has a different decision")
+                    raise ValueError(discord_text("honeypot_detection.case_storage.attachment_already_has_a_different_decision"))
                 connection.execute(
                     """UPDATE detection_attachments
                        SET learning_decision = ?, learning_metadata = ?
@@ -3919,7 +3930,7 @@ class DetectionCaseStore:
                     if existing is None:
                         raise KeyError(key)
                     if existing["learning_decision"] != decision:
-                        raise ValueError("attachment already has a different decision")
+                        raise ValueError(discord_text("honeypot_detection.case_storage.attachment_already_has_a_different_decision"))
             now_value = _to_timestamp(now)
             for operation_type, idempotency_key in final_operations:
                 connection.execute(

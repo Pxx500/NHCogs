@@ -10,6 +10,8 @@ import discord
 from emoji import emoji_list
 from redbot.core import commands
 
+from NHCogs.messages import message as catalog_text
+
 log = logging.getLogger("red.NHModeration")
 MAX_PRESET_REACTIONS = 20
 _UNKNOWN_EMOJI = 10014
@@ -26,22 +28,24 @@ def parse_reaction_order(guild: discord.Guild, text: str) -> tuple[str, ...]:
     for match in _CUSTOM_EMOJI.finditer(text):
         emoji = guild.get_emoji(int(match[1]))
         if emoji is None:
-            raise commands.UserFeedbackCheckFailure("Choose custom emoji from this server")
+            raise commands.UserFeedbackCheckFailure(
+                catalog_text("nhmoderation.parse_reaction_order.choose_custom_emoji_from_this_server")
+            )
         spans.append((match.start(), match.end(), str(emoji)))
 
     order = []
     end = 0
     for start, stop, token in sorted(spans):
         if text[end:start].strip():
-            raise commands.UserFeedbackCheckFailure("Enter only emoji, together or separated by spaces")
+            raise commands.UserFeedbackCheckFailure(catalog_text("nhmoderation.parse_reaction_order.enter_only_emoji_together_or_separated_by"))
         order.append(token)
         end = stop
     if not order or text[end:].strip():
-        raise commands.UserFeedbackCheckFailure("Enter only emoji, together or separated by spaces")
+        raise commands.UserFeedbackCheckFailure(catalog_text("nhmoderation.parse_reaction_order.enter_only_emoji_together_or_separated_by"))
     if len(order) > MAX_PRESET_REACTIONS:
-        raise commands.UserFeedbackCheckFailure(f"Choose up to {MAX_PRESET_REACTIONS} emoji")
+        raise commands.UserFeedbackCheckFailure(catalog_text("nhmoderation.parse_reaction_order.choose_up_to_emoji", max_preset_reactions=MAX_PRESET_REACTIONS))
     if len({emoji_key(token) for token in order}) != len(order):
-        raise commands.UserFeedbackCheckFailure("Use each emoji once")
+        raise commands.UserFeedbackCheckFailure(catalog_text("nhmoderation.parse_reaction_order.use_each_emoji_once"))
     return tuple(order)
 
 

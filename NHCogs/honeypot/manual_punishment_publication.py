@@ -8,6 +8,8 @@ from typing import Any
 
 import discord
 
+from NHCogs.messages import message as discord_text
+
 DISCORD_MESSAGE_LIMIT = 2_000
 MAX_REASON_LENGTH = 500
 
@@ -53,7 +55,7 @@ class PunishmentOutcome:
         return cls(
             "role",
             "succeeded",
-            f"Role n’t {role_name}: Applied",
+            discord_text("honeypot_manual_punishment.publication.role_n_t_applied", role_name=role_name),
             role_id=role_id,
             role_name=role_name,
             notification_channel_id=notification_channel_id,
@@ -63,7 +65,7 @@ class PunishmentOutcome:
         return cls(
             "mute",
             "succeeded",
-            f"Mute: Applied for {duration_label}",
+            discord_text("honeypot_manual_punishment.publication.mute_applied_for", duration_label=duration_label),
             duration_label=duration_label,
         )
 
@@ -107,7 +109,7 @@ class PunishmentOutcome:
         return cls(
             "role",
             "already_applied",
-            f"Role n’t {role_name}: Already applied",
+            discord_text("honeypot_manual_punishment.publication.role_n_t_already_applied", role_name=role_name),
             role_id=role_id,
             role_name=role_name,
             notification_channel_id=notification_channel_id,
@@ -130,7 +132,7 @@ def _content_chunks(content: str) -> tuple[str, ...]:
 
 
 def _selection_labels(selection: Any, role_names: tuple[str, ...]) -> list[str]:
-    labels = [f"Role n’t {name}" for name in role_names]
+    labels = [discord_text("honeypot_manual_punishment.publication.role_n_t_2", name=name) for name in role_names]
     action = selection.member_action.value
     if action != "none":
         labels.append(action.title())
@@ -157,44 +159,43 @@ def _render_private_audit(
     notification_result: PublicNotificationResult | None = None,
 ) -> str:
     labels = _selection_labels(selection, role_names)
-    selected = ", ".join(labels) if labels else "None"
+    selected = ", ".join(labels) if labels else discord_text("honeypot_manual_punishment.publication.none")
     timestamp = int(source_message.created_at.timestamp())
-    evidence_status = "Saved" if selection.capture_evidence else "Not saved"
+    evidence_status = discord_text("honeypot_manual_punishment.publication.saved") if selection.capture_evidence else discord_text("honeypot_manual_punishment.publication.not_saved")
     lines = [
-        "**Manual punishment**",
-        f"Author: {source_message.author.display_name} ({source_message.author.id})",
-        f"Moderator: {moderator.display_name} ({moderator.id})",
-        f"Source: {source_message.channel.mention} ({source_message.channel.id})",
-        f"Created: <t:{timestamp}:F>",
-        f"Source message ID: {source_message.id}",
-        f"Evidence: {evidence_status}",
-        f"Selected punishments: {selected}",
+        discord_text("honeypot_manual_punishment.publication.manual_punishment"),
+        discord_text("honeypot_manual_punishment.publication.author", author_display_name=source_message.author.display_name, author_id=source_message.author.id),
+        discord_text("honeypot_manual_punishment.publication.moderator", moderator_display_name=moderator.display_name, moderator_id=moderator.id),
+        discord_text("honeypot_manual_punishment.publication.source", channel_mention=source_message.channel.mention, channel_id=source_message.channel.id),
+        discord_text("honeypot_manual_punishment.publication.created_t_f", timestamp=timestamp),
+        discord_text("honeypot_manual_punishment.publication.source_message_id", source_message_id=source_message.id),
+        discord_text("honeypot_manual_punishment.publication.evidence", evidence_status=evidence_status),
+        discord_text("honeypot_manual_punishment.publication.selected_punishments", selected=selected),
     ]
     if reason is not None:
-        lines.append(f"Reason: {reason}")
+        lines.append(discord_text("honeypot_manual_punishment.publication.reason_2", reason=reason))
     if mute_duration_label is not None:
-        lines.append(f"Mute duration: {mute_duration_label}")
-    lines.append(f"Source deletion: {source_deletion}")
+        lines.append(discord_text("honeypot_manual_punishment.publication.mute_duration", mute_duration_label=mute_duration_label))
+    lines.append(discord_text("honeypot_manual_punishment.publication.source_deletion", source_deletion=source_deletion))
     if attachment_failures:
         lines.append(
-            "Attachment capture failures: " + ", ".join(attachment_failures)
+            discord_text("honeypot_manual_punishment.publication.attachment_capture_failures") + ", ".join(attachment_failures)
         )
     if outcomes:
-        lines.extend(("", "**Action results**"))
+        lines.extend(("", discord_text("honeypot_manual_punishment.publication.action_results")))
         lines.extend(outcome.detail for outcome in outcomes)
     if notification_result is not None:
         lines.append(
-            "Public notification: "
-            f"{notification_result.status}"
+            discord_text("honeypot_manual_punishment.publication.public_notification", status=notification_result.status)
             + (
-                f" in channel {notification_result.channel_id}"
+                discord_text("honeypot_manual_punishment.publication.in_channel", channel_id=notification_result.channel_id)
                 if notification_result.channel_id is not None
                 else ""
             )
         )
     if selection.capture_evidence:
-        content = content_override or source_message.content or "[No text content]"
-        lines.extend(("", "**Content**", content))
+        content = content_override or source_message.content or discord_text("honeypot_manual_punishment.publication.no_text_content")
+        lines.extend(("", discord_text("honeypot_manual_punishment.publication.content"), content))
     return "\n".join(lines)
 
 
@@ -215,7 +216,7 @@ async def create_private_audit(
         reason=reason,
         mute_duration_label=mute_duration_label,
         role_names=role_names,
-        source_deletion="Pending",
+        source_deletion=discord_text("honeypot_manual_punishment.publication.pending"),
     )
     content_external = (
         selection.capture_evidence
@@ -237,8 +238,8 @@ async def create_private_audit(
             reason=reason,
             mute_duration_label=mute_duration_label,
             role_names=role_names,
-            source_deletion="Pending",
-            content_override="[Stored in message.txt]",
+            source_deletion=discord_text("honeypot_manual_punishment.publication.pending"),
+            content_override=discord_text("honeypot_manual_punishment.publication.stored_in_message_txt"),
         )
     published = []
     text_parts = []
@@ -264,11 +265,11 @@ async def create_private_audit(
                     files.append(await attachment.to_file(use_cached=True))
                 except (discord.HTTPException, OSError):
                     attachment_failures.append(
-                        getattr(attachment, "filename", "unknown attachment")
+                        getattr(attachment, "filename", discord_text("honeypot_manual_punishment.publication.unknown_attachment"))
                     )
         for start in range(0, len(files), 10):
             part = await evidence_channel.send(
-                content=f"Evidence files for source message {source_message.id}",
+                content=discord_text("honeypot_manual_punishment.publication.evidence_files_for_source_message", source_message_id=source_message.id),
                 files=files[start : start + 10],
                 allowed_mentions=discord.AllowedMentions.none(),
             )
@@ -312,7 +313,7 @@ async def finalize_private_audit(
             mute_duration_label=mute_duration_label,
             role_names=role_names,
             source_deletion=source_deletion,
-            content_override="[Stored in message.txt]" if audit.content_external else None,
+            content_override=discord_text("honeypot_manual_punishment.publication.stored_in_message_txt") if audit.content_external else None,
             attachment_failures=audit.attachment_failures,
             outcomes=outcomes,
             notification_result=notification_result,
@@ -327,7 +328,7 @@ async def finalize_private_audit(
             )
             continue
         if audit.channel is None:
-            raise RuntimeError("Private audit channel is unavailable")
+            raise RuntimeError(discord_text("honeypot_manual_punishment.publication.private_audit_channel_is_unavailable"))
         message = await audit.channel.send(
             content=chunk,
             allowed_mentions=discord.AllowedMentions.none(),
@@ -343,8 +344,8 @@ def _safe_role_name(name: str) -> str:
 
 
 def _joined_role_names(outcomes: list[PunishmentOutcome]) -> str:
-    return " and ".join(
-        _safe_role_name(outcome.role_name or "Role n’t") for outcome in outcomes
+    return discord_text("honeypot_manual_punishment.publication.role_name_separator").join(
+        _safe_role_name(outcome.role_name or discord_text("honeypot_manual_punishment.publication.role_n_t_3")) for outcome in outcomes
     )
 
 
@@ -363,32 +364,34 @@ def _public_content(
     ban = next((outcome for outcome in successful if outcome.kind == "ban"), None)
     def render(role_label: str | None) -> str | None:
         if ban is not None:
-            sentence = f"<@{target.id}> was banned by <@{moderator.id}>"
+            sentence = discord_text("honeypot_manual_punishment.publication.was_banned_by", target_id=target.id, moderator_id=moderator.id)
         elif kick is not None:
-            sentence = f"<@{target.id}> was kicked by <@{moderator.id}>"
+            sentence = discord_text("honeypot_manual_punishment.publication.was_kicked_by", target_id=target.id, moderator_id=moderator.id)
         elif role_label is not None and mute is not None:
             sentence = (
-                f"<@{target.id}> received {role_label} and was muted "
-                f"by <@{moderator.id}> for {mute.duration_label}"
+                discord_text("honeypot_manual_punishment.publication.received_and_was_muted_by_for", target_id=target.id, role_label=role_label, moderator_id=moderator.id, duration_label=mute.duration_label)
             )
         elif role_label is not None:
             sentence = (
-                f"<@{target.id}> received {role_label} from <@{moderator.id}>"
+                discord_text("honeypot_manual_punishment.publication.received_role_from", target_id=target.id, role_label=role_label, moderator_id=moderator.id)
             )
         elif mute is not None:
             sentence = (
-                f"<@{target.id}> was muted by <@{moderator.id}> for "
-                f"{mute.duration_label}"
+                discord_text("honeypot_manual_punishment.publication.was_muted_by_for", target_id=target.id, moderator_id=moderator.id, duration_label=mute.duration_label)
             )
         else:
             return None
-        return f"{sentence}\nReason: {reason}"
+        return discord_text("honeypot_manual_punishment.publication.reason", sentence=sentence, reason=reason)
 
     content = render(_joined_role_names(roles) if roles else None)
     if content is None or len(content) <= DISCORD_MESSAGE_LIMIT:
         return content
     role_count = len(roles)
-    compact_roles = f"{role_count} Role n’t {'role' if role_count == 1 else 'roles'}"
+    compact_roles = (
+        discord_text("honeypot_manual_punishment.publication.one_role", role_count=role_count)
+        if role_count == 1
+        else discord_text("honeypot_manual_punishment.publication.role_count", role_count=role_count)
+    )
     return render(compact_roles)
 
 
@@ -431,7 +434,7 @@ async def publish_public_result(
     if destination is None:
         return PublicNotificationResult(
             destination_id,
-            "failed because the configured channel is unavailable",
+            discord_text("honeypot_manual_punishment.publication.failed_because_the_configured_channel_is_unavailable"),
         )
     try:
         await destination.send(

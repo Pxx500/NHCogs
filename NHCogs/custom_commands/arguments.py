@@ -6,6 +6,8 @@ from dataclasses import dataclass
 import discord
 from redbot.core import commands
 
+from NHCogs.messages import message as msg
+
 PLACEHOLDER_PATTERN = re.compile(r"{([^{}]+)}")
 NUMERIC_PREFIX_PATTERN = re.compile(r"^(\d+)(.*)$")
 BUILTIN_CONVERTERS = {
@@ -88,12 +90,12 @@ def argument_signature(response: str) -> tuple[str | None, ...]:
     relative_indices = {item.index - first_index for item in placeholders}
     final_index = max(relative_indices)
     if final_index > MAX_ARGUMENT_INDEX:
-        raise ArgumentSignatureError("Too many arguments")
+        raise ArgumentSignatureError(msg("custom_commands.arguments.too_many"))
     expected_indices = set(range(final_index + 1))
     missing = expected_indices - relative_indices
     if missing:
         rendered = ", ".join(str(index + first_index) for index in sorted(missing))
-        raise ArgumentSignatureError(f"Arguments must be sequential. Missing: {rendered}")
+        raise ArgumentSignatureError(msg("custom_commands.arguments.missing", rendered=rendered))
 
     signature: list[str | None] = [None] * (final_index + 1)
     for placeholder in placeholders:
@@ -102,8 +104,12 @@ def argument_signature(response: str) -> tuple[str | None, ...]:
         existing = signature[position]
         if existing is not None and converter is not None and existing != converter:
             raise ArgumentSignatureError(
-                f"Conflicting converters for argument {placeholder.index}: "
-                f"{existing} and {converter}"
+                msg(
+                    "custom_commands.arguments.conflicting_converters",
+                    index=placeholder.index,
+                    existing=existing,
+                    converter=converter,
+                )
             )
         if converter is not None:
             signature[position] = converter

@@ -9,6 +9,9 @@ import discord
 from redbot.core import Config, commands
 from redbot.core.data_manager import cog_data_path
 
+from NHCogs.messages import message as discord_text
+from NHCogs.messages import message_doc
+
 from . import loop_lag
 from .command_feedback import respond_to_command_error
 from .command_overview import channel_is_private, send_group_overview
@@ -23,7 +26,7 @@ from .settings_store import SettingsStore
 log = logging.getLogger("red.NHCogs.NHMisc")
 NHMISC_CONFIG_IDENTIFIER = 8597423150612235807
 ERROR_CONFIG_IDENTIFIER = 8597423150612235808
-USER_MENTION_OR_ID = "Provide a user mention or user ID"
+USER_MENTION_OR_ID = discord_text("shared.operational_support.invalid_user")
 GATEWAY_GRANT_REFRESH_SECONDS = 30
 
 
@@ -40,7 +43,7 @@ def stored_user_id(value: str) -> int:
 
 
 class OperationalSupport(commands.Cog):
-    """Own shared log delivery and technical error configuration."""
+    __doc__ = discord_text("shared.operational_support.description")
 
     def __init__(self, bot):
         self.bot = bot
@@ -230,13 +233,13 @@ class OperationalSupport(commands.Cog):
     @commands.group(name="nhcogs", invoke_without_command=True)
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
+    @message_doc("shared.operational_support.help.nhcogs")
     async def nhcogs(self, ctx: commands.Context) -> None:
-        """Configure shared NHCogs settings"""
-        await send_group_overview(ctx, title="NHCogs")
+        await send_group_overview(ctx, title=discord_text("shared.operational_support.title"))
 
-    @nhcogs.command(name="lag", usage="[on|off]")
+    @nhcogs.command(name="lag", usage=discord_text("shared.operational_support.usage.lag"))
+    @message_doc("shared.operational_support.help.lag")
     async def lag(self, ctx: commands.Context, state: str | None = None) -> None:
-        """Measure event-loop lag. See NHCogs/README.md."""
         self._require_private_configuration(ctx)
         if state is None:
             await ctx.send(loop_lag.summary_text())
@@ -245,30 +248,36 @@ class OperationalSupport(commands.Cog):
         if word == "on":
             deadline = await loop_lag.enable(self.bot, self.config)
             await ctx.send(
-                f"Loop lag measurement is on until {loop_lag.format_deadline(deadline)}"
+                discord_text("shared.loop_lag.enabled", deadline=loop_lag.format_deadline(deadline))
             )
             return
         if word == "off":
             await loop_lag.disable(self.config)
             await ctx.send(loop_lag.summary_text())
             return
-        raise commands.UserFeedbackCheckFailure("Use on or off")
+        raise commands.UserFeedbackCheckFailure(discord_text("shared.operational_support.lag_usage"))
 
     @nhcogs.group(name="errors", invoke_without_command=True)
+    @message_doc("shared.operational_support.help.errors")
     async def errors(self, ctx: commands.Context) -> None:
-        """Configure technical error reports and the maintainer notification"""
         await send_group_overview(
-            ctx, lambda: self._show_error_configuration(ctx), title="Technical errors"
+            ctx,
+            lambda: self._show_error_configuration(ctx),
+            title=discord_text("shared.operational_support.errors"),
         )
 
     async def _show_error_configuration(self, ctx: commands.Context, *, field: str | None = None) -> None:
         settings = self.config.guild(ctx.guild)
-        embed = discord.Embed(title="Technical error reporting")
+        embed = discord.Embed(title=discord_text("shared.operational_support.reporting"))
         if field in (None, "channel"):
             channel_id = await settings.error_channel()
             channel = ctx.guild.get_channel(channel_id) if channel_id is not None else None
             embed.add_field(
-                name="Channel", value=f"#{channel.name}" if channel else "Not configured", inline=False
+                name=discord_text("shared.operational_support.channel"),
+                value=f"#{channel.name}"
+                if channel
+                else discord_text("shared.operational_support.unset"),
+                inline=False,
             )
         if field in (None, "maintainer"):
             maintainer_id = await settings.error_maintainer_id()
@@ -278,24 +287,32 @@ class OperationalSupport(commands.Cog):
             elif maintainer_id is not None:
                 maintainer_value = f"<@{maintainer_id}>"
             else:
-                maintainer_value = "Not configured"
-            embed.add_field(name="Maintainer", value=maintainer_value, inline=False)
+                maintainer_value = discord_text("shared.operational_support.unset")
+            embed.add_field(
+                name=discord_text("shared.operational_support.maintainer"),
+                value=maintainer_value,
+                inline=False,
+            )
         await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
 
     @staticmethod
     def _require_private_configuration(ctx: commands.Context) -> None:
         if not channel_is_private(ctx.guild, ctx.channel):
             raise commands.UserFeedbackCheckFailure(
-                "Run this command in a private moderator channel"
+                discord_text("shared.operational_support.private_only")
             )
 
-    @errors.group(name="channel", invoke_without_command=True, usage="[channel|clear]")
+    @errors.group(
+        name="channel",
+        invoke_without_command=True,
+        usage=discord_text("shared.operational_support.usage.channel"),
+    )
+    @message_doc("shared.operational_support.help.error_channel")
     async def error_channel(
         self,
         ctx: commands.Context,
         channel: discord.TextChannel | str | None = None,
     ) -> None:
-        """Show, set, or clear the shared private error channel"""
         if channel is None:
             await self._show_nullable_setting(ctx, field="channel")
             return
@@ -306,33 +323,37 @@ class OperationalSupport(commands.Cog):
         await self._set_error_channel(ctx, channel)
 
     @error_channel.command(name="set", hidden=True)
+    @message_doc("shared.operational_support.help.error_channel_set")
     async def error_channel_set(
         self, ctx: commands.Context, channel: discord.TextChannel
     ) -> None:
-        """Set the shared private error channel"""
         await self._set_error_channel(ctx, channel)
 
-    @errors.group(name="maintainer", invoke_without_command=True, usage="[member|clear]")
+    @errors.group(
+        name="maintainer",
+        invoke_without_command=True,
+        usage=discord_text("shared.operational_support.usage.maintainer"),
+    )
+    @message_doc("shared.operational_support.help.error_maintainer")
     async def error_maintainer(
         self,
         ctx: commands.Context,
         member: str | None = None,
     ) -> None:
-        """Show, set, or clear the error maintainer"""
         if member is None:
             await self._show_nullable_setting(ctx, field="maintainer")
             return
         await self._store_or_clear_maintainer(ctx, member)
 
     @error_maintainer.command(name="set", hidden=True)
+    @message_doc("shared.operational_support.help.error_maintainer_set")
     async def error_maintainer_set(self, ctx: commands.Context, member: str) -> None:
-        """Set the maintainer notified by technical failure alerts"""
         await self._store_or_clear_maintainer(ctx, member)
 
     async def _show_nullable_setting(self, ctx: commands.Context, *, field: str) -> None:
         if not channel_is_private(ctx.guild, ctx.channel):
             await ctx.send(
-                "Run this command in a private moderator channel",
+                discord_text("shared.operational_support.private_only"),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
@@ -341,22 +362,32 @@ class OperationalSupport(commands.Cog):
     @staticmethod
     def _require_clear_word(value: str, *, noun: str) -> None:
         if value.casefold() != "clear":
-            raise commands.UserFeedbackCheckFailure(f"Provide a {noun} or use clear")
+            raise commands.UserFeedbackCheckFailure(
+                discord_text("shared.operational_support.clear_usage", noun=noun)
+            )
 
     async def _set_error_channel(self, ctx: commands.Context, channel: discord.TextChannel) -> None:
         self._require_private_configuration(ctx)
         if not channel_is_private(ctx.guild, channel):
-            raise commands.UserFeedbackCheckFailure("The error channel must be hidden from `@everyone`")
+            raise commands.UserFeedbackCheckFailure(
+                discord_text("shared.operational_support.private_channel_required")
+            )
         missing = self.missing_log_permissions(ctx.guild, channel, require_attach_files=True)
         if missing is not None:
             raise commands.UserFeedbackCheckFailure(missing)
         await self.config.guild(ctx.guild).error_channel.set(channel.id)
-        await ctx.send("Error channel updated", allowed_mentions=discord.AllowedMentions.none())
+        await ctx.send(
+            discord_text("shared.operational_support.channel_updated"),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
 
     async def _clear_error_channel(self, ctx: commands.Context) -> None:
         self._require_private_configuration(ctx)
         await self.config.guild(ctx.guild).error_channel.clear()
-        await ctx.send("Error channel cleared", allowed_mentions=discord.AllowedMentions.none())
+        await ctx.send(
+            discord_text("shared.operational_support.channel_cleared"),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
 
     async def _store_or_clear_maintainer(self, ctx: commands.Context, member: str) -> None:
         if member.strip().casefold() == "clear":
@@ -367,12 +398,18 @@ class OperationalSupport(commands.Cog):
     async def _set_error_maintainer(self, ctx: commands.Context, user_id: int) -> None:
         self._require_private_configuration(ctx)
         await self.config.guild(ctx.guild).error_maintainer_id.set(user_id)
-        await ctx.send("Error maintainer updated", allowed_mentions=discord.AllowedMentions.none())
+        await ctx.send(
+            discord_text("shared.operational_support.maintainer_updated"),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
 
     async def _clear_error_maintainer(self, ctx: commands.Context) -> None:
         self._require_private_configuration(ctx)
         await self.config.guild(ctx.guild).error_maintainer_id.clear()
-        await ctx.send("Error maintainer cleared", allowed_mentions=discord.AllowedMentions.none())
+        await ctx.send(
+            discord_text("shared.operational_support.maintainer_cleared"),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
 
     async def red_delete_data_for_user(self, *, requester, user_id: int) -> None:
         for guild_id, guild_data in (await self.config.all_guilds()).items():
@@ -431,11 +468,11 @@ class OperationalSupport(commands.Cog):
         me = guild.me
         permissions = channel.permissions_for(me)
         if not permissions.view_channel:
-            return f"I need permission to view {channel.mention}"
+            return discord_text("shared.operational_support.view_permission", channel=channel.mention)
         if not permissions.send_messages:
-            return f"I need permission to send messages in {channel.mention}"
+            return discord_text("shared.operational_support.send_permission", channel=channel.mention)
         if require_attach_files and not permissions.attach_files:
-            return f"I need permission to attach files in {channel.mention}"
+            return discord_text("shared.operational_support.attach_permission", channel=channel.mention)
         return None
 
     async def require_private_log_channel(
@@ -454,15 +491,15 @@ class OperationalSupport(commands.Cog):
         )
         if channel is None:
             raise commands.UserFeedbackCheckFailure(
-                f"The private {label} channel is not configured"
+                discord_text("shared.operational_support.missing_channel", label=label)
             )
         if channel.permissions_for(guild.default_role).view_channel:
             raise commands.UserFeedbackCheckFailure(
-                f"The {label} channel must be hidden from `@everyone`"
+                discord_text("shared.operational_support.visible_channel", label=label)
             )
         if self.missing_log_permissions(guild, channel) is not None:
             raise commands.UserFeedbackCheckFailure(
-                f"I cannot send messages in the {label} channel"
+                discord_text("shared.operational_support.cannot_send", label=label)
             )
         return channel
 
@@ -472,7 +509,9 @@ class OperationalSupport(commands.Cog):
     ) -> discord.TextChannel:
         """Return the configured private operational error channel."""
         return self._require_private_channel(
-            guild, await self.config.guild(guild).error_channel(), "operational error"
+            guild,
+            await self.config.guild(guild).error_channel(),
+            discord_text("shared.operational_support.error_channel_label"),
         )
 
     async def send_configured_log(

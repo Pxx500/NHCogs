@@ -4,6 +4,8 @@ from typing import TYPE_CHECKING, Any
 
 import discord
 
+from NHCogs.messages import message as discord_text
+
 if TYPE_CHECKING:
     from .nhmisc import NHMisc
 
@@ -83,8 +85,12 @@ class GateIncrementReviewView(discord.ui.View):
             candidate.target_role_id is not None for candidate in self.candidates
         )
         lines = [
-            f"Source: [Open message]({self.source_message.jump_url})",
-            f"Selected: {len(self.selected_user_ids)} of {selectable_count} users",
+            discord_text('nhmisc_achievements.gate_increment_views.source_open_message', jump_url=self.source_message.jump_url),
+            discord_text(
+                'nhmisc_achievements.gate_increment_views.selected_of_users',
+                selected_user_ids_count=len(self.selected_user_ids),
+                selectable_count=selectable_count,
+            ),
             "",
         ]
         for candidate in self.candidates:
@@ -98,21 +104,23 @@ class GateIncrementReviewView(discord.ui.View):
                 if candidate.user_id in self.selected_user_ids
             )
             if selected.has_solo_gater:
-                lines.extend(("", "Solo Gater: already assigned"))
+                lines.extend(("", discord_text('nhmisc_achievements.gate_increment_views.solo_gater_already_assigned')))
             elif self.solo_gater_enabled:
-                lines.extend(("", "Solo Gater: will be assigned"))
+                lines.extend(("", discord_text('nhmisc_achievements.gate_increment_views.solo_gater_will_be_assigned')))
         if self.selected_custom_achievement_keys:
             lines.extend(
                 (
                     "",
-                    "Achievements: "
-                    f"{len(self.selected_custom_achievement_keys)} selected",
+                    discord_text(
+                        'nhmisc_achievements.gate_increment_views.achievements_selected',
+                        selected_custom_achievement_keys_count=len(self.selected_custom_achievement_keys),
+                    ),
                 )
             )
         if notice:
             lines.extend(("", notice))
         embed = discord.Embed(
-            title="Gate increment review",
+            title=discord_text('nhmisc_achievements.gate_increment_views.gate_increment_review'),
             description="\n".join(lines),
             color=discord.Color.blue(),
         )
@@ -125,29 +133,35 @@ class GateIncrementReviewView(discord.ui.View):
             if candidate.target_role_id is not None:
                 continue
             if candidate.previous_state == "completed":
-                label = "Already received a Gate from this message"
+                label = discord_text('nhmisc_achievements.gate_increment_views.already_received_a_gate_from_this_message')
             elif candidate.previous_state is not None:
-                label = "Unfinished grants from this message"
+                label = discord_text('nhmisc_achievements.gate_increment_views.unfinished_grants_from_this_message')
             else:
-                label = "Maximum Gate tier"
+                label = discord_text('nhmisc_achievements.gate_increment_views.maximum_gate_tier')
             warnings.setdefault(label, []).append(candidate.user_id)
         for label, user_ids in warnings.items():
             value = ", ".join(f"<@{user_id}>" for user_id in user_ids[:WARNING_USER_LIMIT])
             if len(user_ids) > WARNING_USER_LIMIT:
-                value += f" and {len(user_ids) - WARNING_USER_LIMIT} more"
+                value += discord_text(
+                    'nhmisc_achievements.gate_increment_views.and_more',
+                    user_ids_count=len(user_ids) - WARNING_USER_LIMIT,
+                )
             embed.add_field(name=label, value=value, inline=False)
 
     @staticmethod
     def _candidate_lines(candidate: Any) -> list[str]:
         current = (
             f"<@&{candidate.current_gate_role_ids[-1]}>"
-            if candidate.current_gate_role_ids else "No Gate"
+            if candidate.current_gate_role_ids else discord_text('nhmisc_achievements.gate_increment_views.no_gate')
         )
         lines = [f"<@{candidate.user_id}> {current} → <@&{candidate.target_role_id}>"]
         if candidate.target_ordinal is not None and candidate.target_ordinal != candidate.highest_ordinal + 1:
             lines.append(
-                "⚠️ will fill missing Stargate "
-                f"{candidate.target_ordinal} instead of adding Stargate {candidate.highest_ordinal + 1}"
+                discord_text(
+                    'nhmisc_achievements.gate_increment_views.will_fill_missing_stargate_instead_of_adding',
+                    target_ordinal=candidate.target_ordinal,
+                    highest_ordinal=candidate.highest_ordinal + 1,
+                )
             )
         return lines
 
@@ -155,7 +169,7 @@ class GateIncrementReviewView(discord.ui.View):
         if interaction.user.id == self.opener_id:
             return True
         await interaction.response.send_message(
-            "Only the moderator who opened this review can control it",
+            discord_text('nhmisc_achievements.gate_increment_views.only_the_moderator_who_opened_this_review'),
             ephemeral=True,
         )
         return False
@@ -176,7 +190,7 @@ class GateIncrementReviewView(discord.ui.View):
             pass
 
     @discord.ui.select(
-        placeholder="Choose users to increment",
+        placeholder=discord_text('nhmisc_achievements.gate_increment_views.choose_users_to_increment'),
         min_values=0,
         max_values=1,
         row=0,
@@ -199,7 +213,7 @@ class GateIncrementReviewView(discord.ui.View):
         )
 
     @discord.ui.select(
-        placeholder="Choose additional achievements",
+        placeholder=discord_text('nhmisc_achievements.gate_increment_views.choose_additional_achievements'),
         min_values=0,
         max_values=1,
         row=1,
@@ -217,7 +231,7 @@ class GateIncrementReviewView(discord.ui.View):
         )
 
     @discord.ui.button(
-        label="Confirm increment",
+        label=discord_text('nhmisc_achievements.gate_increment_views.confirm_increment'),
         style=discord.ButtonStyle.green,
         row=2,
     )
@@ -229,7 +243,7 @@ class GateIncrementReviewView(discord.ui.View):
         await self.cog._confirm_gate_increment_review(interaction, self)
 
     @discord.ui.button(
-        label="Refresh",
+        label=discord_text('nhmisc_achievements.gate_increment_views.refresh'),
         style=discord.ButtonStyle.secondary,
         row=2,
     )
@@ -241,7 +255,7 @@ class GateIncrementReviewView(discord.ui.View):
         await self.cog._refresh_gate_increment_review(interaction, self)
 
     @discord.ui.button(
-        label="Retry unfinished users",
+        label=discord_text('nhmisc_achievements.gate_increment_views.retry_unfinished_users'),
         style=discord.ButtonStyle.primary,
         row=2,
     )
@@ -253,7 +267,7 @@ class GateIncrementReviewView(discord.ui.View):
         await self.cog._resume_gate_increment_review(interaction, self)
 
     @discord.ui.button(
-        label="☐ Solo Gater",
+        label=discord_text('nhmisc_achievements.gate_increment_views.solo_gater'),
         style=discord.ButtonStyle.secondary,
         row=3,
     )
@@ -271,7 +285,7 @@ class GateIncrementReviewView(discord.ui.View):
         )
 
     @discord.ui.button(
-        label="Cancel",
+        label=discord_text('nhmisc_achievements.gate_increment_views.cancel'),
         style=discord.ButtonStyle.danger,
         row=2,
     )
@@ -283,7 +297,7 @@ class GateIncrementReviewView(discord.ui.View):
         self.stop()
         if self.ephemeral:
             await interaction.response.edit_message(
-                content="Gate increment cancelled",
+                content=discord_text('nhmisc_achievements.gate_increment_views.gate_increment_cancelled'),
                 embed=None,
                 view=None,
             )
@@ -301,11 +315,14 @@ class GateIncrementReviewView(discord.ui.View):
             if candidate.target_role_id is None:
                 continue
             current = (
-                f"Gate {candidate.current_tier}"
+                discord_text('nhmisc_achievements.gate_increment_views.gate', current_tier=candidate.current_tier)
                 if candidate.current_tier is not None
-                else "No Gate"
+                else discord_text('nhmisc_achievements.gate_increment_views.no_gate')
             )
-            target = f"Gate {candidate.current_tier + 1 if candidate.current_tier else 1}"
+            target = discord_text(
+                'nhmisc_achievements.gate_increment_views.gate',
+                current_tier=candidate.current_tier + 1 if candidate.current_tier else 1,
+            )
             options.append(
                 discord.SelectOption(
                     label=candidate.display_name[:100],
@@ -321,7 +338,7 @@ class GateIncrementReviewView(discord.ui.View):
         else:
             self.candidate_select.options = [
                 discord.SelectOption(
-                    label="No incrementable users",
+                    label=discord_text('nhmisc_achievements.gate_increment_views.no_incrementable_users'),
                     value="none",
                 )
             ]
@@ -344,12 +361,12 @@ class GateIncrementReviewView(discord.ui.View):
             self.add_item(self.solo_gater)
         if selected.has_solo_gater:
             self.solo_gater_enabled = False
-            self.solo_gater.label = "☑ Solo Gater (already assigned)"
+            self.solo_gater.label = discord_text('nhmisc_achievements.gate_increment_views.solo_gater_already_assigned_2')
             self.solo_gater.disabled = True
             self.solo_gater.style = discord.ButtonStyle.secondary
             return
         self.solo_gater.label = (
-            "☑ Solo Gater" if self.solo_gater_enabled else "☐ Solo Gater"
+            discord_text('nhmisc_achievements.gate_increment_views.solo_gater_2') if self.solo_gater_enabled else discord_text('nhmisc_achievements.gate_increment_views.solo_gater')
         )
         self.solo_gater.disabled = False
         self.solo_gater.style = (
@@ -374,7 +391,7 @@ class GateIncrementReviewView(discord.ui.View):
             return
         self.achievement_select.options = [
             discord.SelectOption(
-                label="No additional achievements available",
+                label=discord_text('nhmisc_achievements.gate_increment_views.no_additional_achievements_available'),
                 value="none",
             )
         ]

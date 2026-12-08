@@ -7,6 +7,8 @@ from datetime import datetime, timezone
 
 import discord
 
+from NHCogs.messages import message as catalog_text
+
 from . import presentation
 from .coordinator import SELF_REVIEW_DENIED, TicketActor, TicketRequest, TicketResult
 from .models import Category, Profile, RoutingMode
@@ -130,8 +132,8 @@ def _profile_line(profile: Profile, member: discord.Member) -> str:
         discord.utils.escape_markdown(member.name)
     )
     return (
-        f"<@{profile.user_id}> | {discord_name}"
-        + (f" | {profile.github_username}" if profile.github_username else "")
+        catalog_text("githubtickets.profile_line", user_id=profile.user_id, discord_name=discord_name)
+        + (catalog_text("githubtickets.profile_line_github_username", github_username=profile.github_username) if profile.github_username else "")
     )
 
 
@@ -815,7 +817,7 @@ class CategoryBrowser(_DashboardView):
 
     async def _back(self, interaction: discord.Interaction) -> None:
         await interaction.response.edit_message(
-            content=presentation.DEVELOPER_PROFILE_COMMAND,
+            content=catalog_text("githubtickets.ui.developer_profile"),
             view=self._back_view,
             allowed_mentions=discord.AllowedMentions.none(),
         )
@@ -940,7 +942,7 @@ class GitHubTicketsDashboard(_DashboardView):
 
     async def send(self, interaction: discord.Interaction) -> None:
         await interaction.response.send_message(
-            presentation.DEVELOPER_PROFILE_COMMAND,
+            catalog_text("githubtickets.ui.developer_profile"),
             view=self,
             ephemeral=True,
             allowed_mentions=discord.AllowedMentions.none(),

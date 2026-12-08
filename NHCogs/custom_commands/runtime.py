@@ -12,6 +12,8 @@ from redbot.core import commands
 from redbot.core.commands import Parameter
 from redbot.core.utils.chat_formatting import humanize_list
 
+from NHCogs.messages import message as msg
+
 from ..slash_response import slash_response_header
 from .arguments import (
     MAX_ARGUMENT_INDEX,
@@ -36,7 +38,7 @@ class InvalidStoredResponse(ValueError):
 class CustomCommandOnCooldown(Exception):
     def __init__(self, retry_after: float):
         self.retry_after = retry_after
-        super().__init__(f"Custom command is on cooldown for {retry_after:.1f} seconds")
+        super().__init__(msg("custom_commands.runtime.cooldown", retry_after=retry_after))
 
 
 class CustomCommandRuntime:
@@ -62,18 +64,18 @@ class CustomCommandRuntime:
     def select_response(command: CustomCommand, boundary: int) -> CustomResponse:
         total = sum(response.weight for response in command.responses)
         if not 0 <= boundary < total:
-            raise ValueError("Weighted response boundary is outside the total weight")
+            raise ValueError(msg("custom_commands.runtime.invalid_weight_boundary"))
         upper_bound = 0
         for response in command.responses:
             upper_bound += response.weight
             if boundary < upper_bound:
                 return response
-        raise RuntimeError("Weighted response selection did not resolve a response")
+        raise RuntimeError(msg("custom_commands.runtime.selection_failed"))
 
     def choose_response(self, command: CustomCommand) -> CustomResponse:
         total = sum(response.weight for response in command.responses)
         if total <= 0:
-            raise InvalidStoredResponse("Custom command has no positive response weight")
+            raise InvalidStoredResponse(msg("custom_commands.runtime.no_positive_weights"))
         return self.select_response(command, self._random_index(total))
 
     @staticmethod
@@ -98,14 +100,14 @@ class CustomCommandRuntime:
         positions = {item.index - first_index for item in placeholders}
         final_position = max(positions)
         if final_position > MAX_ARGUMENT_INDEX:
-            raise RuntimeArgumentError("Too many arguments")
+            raise RuntimeArgumentError(msg("custom_commands.runtime.too_many_arguments"))
         missing = set(range(final_position + 1)) - positions
         if missing:
             rendered = ", ".join(
                 str(position + first_index) for position in sorted(missing)
             )
             raise RuntimeArgumentError(
-                f"Arguments must be sequential. Missing arguments: {rendered}"
+                msg("custom_commands.runtime.missing_arguments", rendered=rendered)
             )
 
         annotations: list[Any] = [Parameter.empty] * (final_position + 1)
@@ -132,7 +134,7 @@ class CustomCommandRuntime:
                 and annotation != current
             ):
                 raise RuntimeArgumentError(
-                    f"Conflicting converters for argument {placeholder.index}"
+                    msg("custom_commands.runtime.conflicting_converters", index=placeholder.index)
                 )
             if annotation is not Parameter.empty:
                 annotations[position] = annotation
@@ -265,11 +267,13 @@ class CustomCommandRuntime:
             return
         if (command is not None and self.can_use(command, ctx.guild, ctx.author, ctx.channel)
                 and await self._bot.message_eligible_as_command(message)):
-            await ctx.send("Use /cc")
+            await ctx.send(msg("custom_commands.runtime.use_slash"))
 
     async def execute(self, ctx, command: CustomCommand, *, ping: discord.Member | None = None) -> bool:
         if not self.can_use(command, ctx.guild, ctx.author, ctx.channel):
-            await self.send_private_feedback(ctx.interaction, "No matching custom command")
+            await self.send_private_feedback(
+                ctx.interaction, msg("custom_commands.runtime.no_match")
+            )
             return False
         response = self.choose_response(command)
         if not await self._parse_invocation(ctx, self.prepare_args(response.content)):
@@ -278,7 +282,7 @@ class CustomCommandRuntime:
         channel_key = self._invocation_channel_key(command, ctx)
         if self._cooldown_deadlines.get(channel_key, 0.0) > now:
             await self.send_private_feedback(
-                ctx.interaction, "This command was just used here, try again in a few seconds"
+                ctx.interaction, msg("custom_commands.runtime.recent_use")
             )
             return False
         try:
@@ -300,11 +304,19 @@ class CustomCommandRuntime:
             await fake_command.invoke(ctx)
         except commands.UserInputError as error:
             await self.send_private_feedback(
-                ctx.interaction, f"{error}\nUsage: /cc {ctx.invoked_with} {fake_command.signature}"
+                ctx.interaction,
+                msg(
+                    "custom_commands.runtime.usage",
+                    error=error,
+                    invoked_with=ctx.invoked_with,
+                    signature=fake_command.signature,
+                ),
             )
             return False
         except commands.CheckFailure:
-            await self.send_private_feedback(ctx.interaction, "You cannot use this command here")
+            await self.send_private_feedback(
+                ctx.interaction, msg("custom_commands.runtime.forbidden")
+            )
             return False
         return not ctx.command_failed
 
@@ -312,7 +324,7 @@ class CustomCommandRuntime:
         arguments = (*ctx.args[1:], *ctx.kwargs.values())
         rendered = self.render_response(ctx.message, response.content, arguments)
         if not rendered:
-            raise InvalidStoredResponse("Custom command rendered an empty response")
+            raise InvalidStoredResponse(msg("custom_commands.runtime.empty_response"))
         await self._send_slash_response(ctx, command.name, rendered, ping)
         try:
             await self._catalog.record_usage(ctx.guild.id, ctx.channel.id, command.name)
@@ -365,14 +377,22 @@ class CustomCommandRuntime:
         if not interaction.is_expired():
             if interaction.type == discord.InteractionType.application_command:
                 # A first follow-up can inherit the public deferral until its original response is edited
-                await interaction.edit_original_response(content="Running custom command…")
-            await interaction.followup.send(content, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+                await interaction.edit_original_response(
+                    content=msg("custom_commands.runtime.running")
+                )
+            await interaction.followup.send(
+                content, ephemeral=True, allowed_mentions=discord.AllowedMentions.none()
+            )
 
     async def _send_cooldown_feedback(self, ctx: Any, retry_after: float) -> None:
         seconds = max(1, int(retry_after + 0.999))
-        unit = "second" if seconds == 1 else "seconds"
+        unit = (
+            msg("custom_commands.runtime.second")
+            if seconds == 1
+            else msg("custom_commands.runtime.seconds")
+        )
         try:
-            content = f"Try again in {seconds} {unit}"
+            content = msg("custom_commands.runtime.retry", seconds=seconds, unit=unit)
             await self.send_private_feedback(ctx.interaction, content)
         except Exception as error:
             await self._report(ctx, "send custom command cooldown", error)

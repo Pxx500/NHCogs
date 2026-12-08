@@ -9,9 +9,11 @@ from datetime import datetime, timedelta, timezone
 
 import discord
 
+from NHCogs.messages import message as discord_text
+
 from .message_registry import MESSAGE_REGISTRY_RETENTION_DAYS, MessageRecord
 
-DELETE_REASON = "NHCogs managed cleanup"
+DELETE_REASON = discord_text("honeypot.cleanup.nhcogs_managed_cleanup")
 BULK_DELETE_LIMIT = 100
 HTTP_BAD_REQUEST = 400
 MIN_CLEANUP_COUNT = 1
@@ -37,8 +39,7 @@ def _result(
     failed: int,
 ) -> CleanupResult:
     message = (
-        f"Cleanup complete: requested {requested}, selected {selected}, "
-        f"deleted {deleted}, already missing {missing}, failed {failed}"
+        discord_text("honeypot.cleanup.cleanup_complete_requested_selected_deleted_already_missing", requested=requested, selected=selected, deleted=deleted, missing=missing, failed=failed)
     )
     return CleanupResult(requested, selected, deleted, missing, failed, message)
 
@@ -130,7 +131,7 @@ async def _delete_invocation(cog, message) -> None:
 
 def _validate_count(count: int) -> None:
     if not MIN_CLEANUP_COUNT <= count <= MAX_CLEANUP_COUNT:
-        raise ValueError("count must be between 1 and 1000")
+        raise ValueError(discord_text("honeypot.cleanup.count_must_be_between_1_and_1000"))
 
 
 def _retention_cutoff() -> datetime:
@@ -139,7 +140,7 @@ def _retention_cutoff() -> datetime:
 
 async def _require_channel_boundary(cog, ctx, message_id: int) -> MessageRecord:
     if message_id >= ctx.message.id:
-        raise ValueError("boundary must be older than the cleanup command")
+        raise ValueError(discord_text("honeypot.cleanup.boundary_must_be_older_than_the_cleanup"))
     record = await cog._message_registry.get_in_channel(
         ctx.guild.id,
         ctx.channel.id,
@@ -147,13 +148,13 @@ async def _require_channel_boundary(cog, ctx, message_id: int) -> MessageRecord:
         since_utc=_retention_cutoff(),
     )
     if record is None:
-        raise ValueError("boundary is not retained in this channel")
+        raise ValueError(discord_text("honeypot.cleanup.boundary_is_not_retained_in_this_channel"))
     return record
 
 
 def _reject_oversized_range(records: tuple[MessageRecord, ...]) -> None:
     if len(records) > MAX_CLEANUP_COUNT:
-        raise ValueError("cleanup range contains more than 1000 messages")
+        raise ValueError(discord_text("honeypot.cleanup.cleanup_range_contains_more_than_1000_messages"))
 
 
 async def _finish_channel_cleanup(
@@ -261,7 +262,7 @@ async def cleanup_between(
     delete_pinned: bool = False,
 ) -> CleanupResult:
     if older_id >= newer_id:
-        raise ValueError("older boundary must precede newer boundary")
+        raise ValueError(discord_text("honeypot.cleanup.older_boundary_must_precede_newer_boundary"))
     await _require_channel_boundary(cog, ctx, older_id)
     await _require_channel_boundary(cog, ctx, newer_id)
     records = await cog._message_registry.recent_in_channel(

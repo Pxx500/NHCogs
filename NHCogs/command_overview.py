@@ -5,7 +5,8 @@ import typing
 import discord
 from redbot.core import commands
 
-Translate = typing.Callable[[str], str]
+from NHCogs.messages import message as discord_text
+
 ConfigurationSender = typing.Callable[[], typing.Awaitable[None]]
 MAX_FIELD_VALUE_LENGTH = 1024
 
@@ -112,7 +113,6 @@ async def send_group_overview(
     title: str | None = None,
     extra_fields: typing.Sequence[tuple[str, str]] = (),
     include_descendants: bool = False,
-    translate: Translate = lambda text: text,
 ) -> None:
     private = group_overview_is_private(ctx)
     if private and config_sender is not None:
@@ -123,19 +123,13 @@ async def send_group_overview(
     description = getattr(command, "short_doc", "") or ""
     children = list(_leaf_commands(command) if include_descendants else overview_commands(command))
     if any(len(_visible_children(child)) > 1 for child in children):
-        description = (
-            f"{description}\n\n"
-            + translate("Run a category below to see its commands")
-        )
+        description = discord_text("shared.command_overview.open_category", description=description)
     fields: list[tuple[str, str]] = []
     if not private and config_sender is not None:
         fields.append(
             (
-                translate("Current configuration"),
-                translate(
-                    "Current values are hidden in channels visible to regular members\n"
-                    "Run this command in a private moderator channel to view them"
-                ),
+                discord_text("shared.command_overview.current_configuration"),
+                discord_text("shared.command_overview.private_configuration"),
             )
         )
 
@@ -147,10 +141,16 @@ async def send_group_overview(
         usage = f"{ctx.clean_prefix}{child.qualified_name}"
         read_help = getattr(child, "extras", {}).get("read_help")
         if read_help:
-            command_lines.append(f"`{usage}` - {read_help}")
+            command_lines.append(
+                discord_text(
+                    "shared.command_overview.invocation", usage=usage, description=read_help
+                )
+            )
         if isinstance(signature, str) and signature.strip():
             usage = f"{usage} {signature.strip()}"
-        command_lines.append(f"`{usage}` - {short_doc}")
+        command_lines.append(
+            discord_text("shared.command_overview.invocation", usage=usage, description=short_doc)
+        )
 
     chunks: list[str] = []
     current: list[str] = []
@@ -167,9 +167,9 @@ async def send_group_overview(
     for index, chunk in enumerate(chunks):
         fields.append(
             (
-                translate("Commands")
+                discord_text("shared.command_overview.commands")
                 if index == 0
-                else translate("Commands (continued)"),
+                else discord_text("shared.command_overview.commands_continued"),
                 chunk,
             )
         )
