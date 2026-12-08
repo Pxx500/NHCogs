@@ -8,7 +8,7 @@ from dataclasses import replace
 from http import HTTPStatus
 
 import discord
-from emoji import is_emoji
+from emoji import emoji_list
 from redbot.core import commands
 
 from ..settings_store import ReactionPresetSettings
@@ -28,28 +28,38 @@ def _emoji_key(token: str) -> int | str:
     return int(match[1]) if match else token
 
 
-def with_emoji(settings: ReactionPresetSettings, guild: discord.Guild, token: str) -> ReactionPresetSettings:
-    key = _emoji_key(token)
-    if isinstance(key, int):
-        emoji = guild.get_emoji(key)
+def parse_reaction_order(guild: discord.Guild, text: str) -> tuple[str, ...]:
+    spans = [(item["match_start"], item["match_end"], item["emoji"]) for item in emoji_list(text)]
+    for match in _CUSTOM_EMOJI.finditer(text):
+        emoji = guild.get_emoji(int(match[1]))
         if emoji is None:
-            raise commands.UserFeedbackCheckFailure("Choose a custom emoji from this server")
-        token = str(emoji)
-    elif not is_emoji(token):
-        raise commands.UserFeedbackCheckFailure("Choose a single Unicode emoji or a custom emoji from this server")
-    if any(_emoji_key(item) == key for item in settings.emojis):
-        raise commands.UserFeedbackCheckFailure("That emoji is already a preset")
-    if len(settings.emojis) >= MAX_PRESET_REACTIONS:
-        raise commands.UserFeedbackCheckFailure(f"A message can have at most {MAX_PRESET_REACTIONS} reactions")
-    return replace(settings, emojis=(*settings.emojis, token))
+            raise commands.UserFeedbackCheckFailure("Choose custom emoji from this server.")
+        spans.append((match.start(), match.end(), str(emoji)))
+
+    order = []
+    end = 0
+    for start, stop, token in sorted(spans):
+        if text[end:start].strip():
+            raise commands.UserFeedbackCheckFailure("Enter only emoji, together or separated by spaces.")
+        order.append(token)
+        end = stop
+    if not order or text[end:].strip():
+        raise commands.UserFeedbackCheckFailure("Enter only emoji, together or separated by spaces.")
+    if len(order) > MAX_PRESET_REACTIONS:
+        raise commands.UserFeedbackCheckFailure(f"Choose up to {MAX_PRESET_REACTIONS} emoji.")
+    if len({_emoji_key(token.replace("\ufe0f", "")) for token in order}) != len(order):
+        raise commands.UserFeedbackCheckFailure("Use each emoji once.")
+    return tuple(order)
 
 
-def without_emoji(settings: ReactionPresetSettings, token: str) -> ReactionPresetSettings:
-    key = _emoji_key(token)
-    emojis = tuple(item for item in settings.emojis if _emoji_key(item) != key)
-    if emojis == settings.emojis:
-        raise commands.UserFeedbackCheckFailure("That emoji is not a preset")
-    return replace(settings, emojis=emojis)
+def move_reaction(settings: ReactionPresetSettings, source: int, destination: int) -> ReactionPresetSettings:
+    order = list(settings.emojis)
+    if not order:
+        raise commands.UserFeedbackCheckFailure("Set the reaction list first.")
+    if not (1 <= source <= len(order) and 1 <= destination <= len(order)):
+        raise commands.UserFeedbackCheckFailure(f"Choose positions from 1 to {len(order)}.")
+    order.insert(destination - 1, order.pop(source - 1))
+    return replace(settings, emojis=tuple(order))
 
 
 def can_seed_reactions(channel: discord.abc.GuildChannel, member: discord.Member | None) -> bool:

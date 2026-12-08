@@ -1,7 +1,5 @@
-import asyncio
 import unittest
 from types import SimpleNamespace
-from typing import get_type_hints
 from unittest import mock
 
 from tests.harness import _operational_support
@@ -81,15 +79,36 @@ class ReactionPresetTests(unittest.IsolatedAsyncioTestCase):
         )
         return subject, ctx, guild, channel
 
-    async def test_one_unicode_emoji_per_preset(self):
+    async def test_replace_and_move_reactions(self):
         with loaded_nhmoderation() as module:
-            subject, ctx, _, _ = self._world(module)
-            add = subject.nhmod_reactions_emoji_add.callback
-            for token in ("😂", "❤️", "🇺🇸", "👍🏻", "1️⃣", "👩‍💻"):
-                await add(subject, ctx, token)
-            for token in ("猫", "żółć", "😂👍", "1", ":pepe:"):
-                with self.subTest(token=token), self.assertRaises(module.commands.UserFeedbackCheckFailure):
-                    await add(subject, ctx, token)
+            subject, ctx, guild, channel = self._world(module)
+            custom = _GuildEmoji(id=99, name="wave")
+            guild.get_emoji = lambda key: custom if key == 99 else None
+            set_order = subject.nhmod_reactions_emoji_set.callback
+            move = subject.nhmod_reactions_emoji_move.callback
+            await set_order(subject, ctx, emojis="😂👍")
+            await set_order(subject, ctx, emojis="❤️<:wave:99>🇺🇸 👍🏻1️⃣👩‍💻")
+            order = ("❤️", str(custom), "🇺🇸", "👍🏻", "1️⃣", "👩‍💻")
+            for invalid in ("", "word", "👍 word 🔥", "🔥 x", "🔥🔥", "❤❤️", "👍<:other:5>"):
+                with self.subTest(invalid=invalid), self.assertRaises(module.commands.UserFeedbackCheckFailure):
+                    await set_order(subject, ctx, emojis=invalid)
+            for source, destination in ((0, 1), (2, 7)):
+                with self.assertRaises(module.commands.UserFeedbackCheckFailure):
+                    await move(subject, ctx, source, destination)
+            saved = await subject._settings_store.load_reaction_presets()
+            self.assertEqual(saved[guild.id].emojis, order)
+            await move(subject, ctx, 6, 2)
+            await subject.nhmod_reactions_emoji_list.callback(subject, ctx)
+            self.assertEqual(ctx.send.await_args.args[0].splitlines()[1], "2. 👩‍💻")
+            await subject._set_reaction_channel(guild, channel.id, enabled=True)
+            await subject.nhmod_reactions_toggle.callback(subject, ctx, True)
+            message = _Message(guild, channel)
+            await subject.on_message(message)
+            self.assertEqual(message.add_reaction.await_args_list, [
+                mock.call(item) for item in ("❤️", "👩‍💻", custom, "🇺🇸", "👍🏻", "1️⃣")
+            ])
+            await move(subject, ctx, 2, 6)
+            self.assertEqual((await subject._settings_store.load_reaction_presets())[guild.id].emojis, order)
 
     async def test_deleted_custom_emoji_does_not_block_the_next_reaction(self):
         with loaded_nhmoderation() as module:
@@ -102,54 +121,13 @@ class ReactionPresetTests(unittest.IsolatedAsyncioTestCase):
             message = _Message(guild, channel)
             await subject.on_message(message)
             self.assertEqual(message.add_reaction.await_args_list, [mock.call(custom), mock.call("👍")])
-            for command in (subject.nhmod_reactions_emoji_add, subject.nhmod_reactions_emoji_remove):
-                self.assertIs(get_type_hints(command.callback)["emoji"], str)
-
-    async def test_concurrent_adds_check_the_saved_settings(self):
-        with loaded_nhmoderation() as module:
-            subject, ctx, _, _ = self._world(module)
-            add = subject.nhmod_reactions_emoji_add.callback
-            results = await asyncio.gather(add(subject, ctx, "😂"), add(subject, ctx, "😂"), return_exceptions=True)
-            self.assertEqual(sum(isinstance(item, module.commands.UserFeedbackCheckFailure) for item in results), 1)
-            saved = await subject._settings_store.load_reaction_presets()
-            self.assertEqual(saved[ctx.guild.id].emojis, ("😂",))
-
-    async def test_commands_configure_persist_and_list_emojis(self):
-        with loaded_nhmoderation() as module:
-            subject, ctx, guild, channel = self._world(module)
-            custom = _GuildEmoji(id=99, name="pepe", animated=True)
-            guild.get_emoji = lambda emoji_id: custom if emoji_id == 99 else None
-            ctx.command = module.NHModeration.nhmod_reactions_toggle
-            await subject.nhmod_reactions_toggle.callback(subject, ctx)
-            self.assertIn("Preset reactions are off.", ctx.send.await_args.args[0])
-            self.assertIn("!nhmod reactions toggle [on|off]", ctx.send.await_args.args[0])
-
-            await subject.nhmod_reactions_emoji_add.callback(subject, ctx, "😂")
-            await subject.nhmod_reactions_emoji_add.callback(subject, ctx, str(custom))
-            with self.assertRaises(module.commands.UserFeedbackCheckFailure):
-                await subject.nhmod_reactions_emoji_add.callback(subject, ctx, "hello")
-            with self.assertRaises(module.commands.UserFeedbackCheckFailure):
-                await subject.nhmod_reactions_emoji_add.callback(subject, ctx, "<:nope:5>")
-            with self.assertRaises(module.commands.UserFeedbackCheckFailure):
-                await subject.nhmod_reactions_emoji_add.callback(subject, ctx, "😂")
-            ctx.send.reset_mock()
-            await subject.nhmod_reactions_emoji_list.callback(subject, ctx)
-            self.assertEqual(ctx.send.await_args.args[0], "😂 <a:pepe:99>")
-            self.assertFalse(ctx.send.await_args.kwargs["allowed_mentions"].everyone)
-
-            guild.get_emoji = lambda emoji_id: None
-            await subject.nhmod_reactions_emoji_remove.callback(subject, ctx, "<:old_name:99>")
-            await subject.nhmod_reactions_emoji_list.callback(subject, ctx)
-            self.assertEqual(ctx.send.await_args.args[0], "😂")
-            with self.assertRaises(module.commands.UserFeedbackCheckFailure):
-                await subject.nhmod_reactions_emoji_remove.callback(subject, ctx, "👍")
 
     async def test_channel_commands_limit_and_empty_settings_are_removed(self):
         with loaded_nhmoderation() as module:
             subject, ctx, guild, channel = self._world(module)
-            await subject.nhmod_reactions_emoji_add.callback(subject, ctx, "😂")
+            await subject.nhmod_reactions_emoji_set.callback(subject, ctx, emojis="😂")
             await subject.nhmod_reactions_channel_add.callback(subject, ctx, channel)
-            self.assertIn("Deny Add Reactions for @everyone", ctx.send.await_args.args[0])
+            self.assertIn(channel.mention, ctx.send.await_args.args[0])
             self.assertFalse(ctx.send.await_args.kwargs["allowed_mentions"].everyone)
             channel.permissions_for = lambda member: _permissions(add_reactions=False)
             with self.assertRaises(module.commands.UserFeedbackCheckFailure):
@@ -166,24 +144,23 @@ class ReactionPresetTests(unittest.IsolatedAsyncioTestCase):
             guild.me = SimpleNamespace(id=50)
 
             await subject.nhmod_reactions_toggle.callback(subject, ctx, True)
-            self.assertIn("Preset reactions enabled.", ctx.send.await_args.args[0])
+            self.assertIn("Automatic reactions are on.", ctx.send.await_args.args[0])
             stored = await subject._settings_store.load_reaction_presets()
             self.assertEqual(stored[10].channels, frozenset({20}))
             self.assertEqual(stored[10].emojis, ("😂",))
             self.assertTrue(stored[10].enabled)
 
             await subject.nhmod_reactions_emoji_clear.callback(subject, ctx)
-            self.assertEqual(ctx.send.await_args.args[0], "Preset emojis cleared.")
+            self.assertEqual(ctx.send.await_args.args[0], "Reaction list cleared.")
             cleared = (await subject._settings_store.load_reaction_presets())[10]
             self.assertEqual(cleared.emojis, ())
             self.assertEqual(cleared.channels, frozenset({20}))
             self.assertTrue(cleared.enabled)
 
-            await subject.nhmod_reactions_emoji_add.callback(subject, ctx, "😂")
-            for emoji in ("👍", "🔥", "⭐", "🎉", "😭", "🤔", "👀", "💀", "🫡", "😎", "🥳", "😡", "🤯", "😴", "🤝", "👏", "💯", "✨", "🚀"):
-                await subject.nhmod_reactions_emoji_add.callback(subject, ctx, emoji)
+            full_list = "😂👍🔥⭐🎉😭🤔👀💀🫡😎🥳😡🤯😴🤝👏💯✨🚀"
+            await subject.nhmod_reactions_emoji_set.callback(subject, ctx, emojis=full_list)
             with self.assertRaises(module.commands.UserFeedbackCheckFailure):
-                await subject.nhmod_reactions_emoji_add.callback(subject, ctx, "😺")
+                await subject.nhmod_reactions_emoji_set.callback(subject, ctx, emojis=full_list + "😺")
             self.assertEqual(len(subject._reaction_presets[10].emojis), 20)
 
             with self.assertRaises(module.commands.UserFeedbackCheckFailure):
@@ -201,7 +178,7 @@ class ReactionPresetTests(unittest.IsolatedAsyncioTestCase):
         with loaded_nhmoderation() as module:
             subject, ctx, guild, channel = self._world(module)
             await subject.nhmod_reactions_channel_add.callback(subject, ctx, channel)
-            await subject.nhmod_reactions_emoji_add.callback(subject, ctx, "😂")
+            await subject.nhmod_reactions_emoji_set.callback(subject, ctx, emojis="😂")
             overview_discord = module.send_group_overview.__globals__["discord"]
             ctx.command = module.NHModeration.nhmod_reactions
             with mock.patch.object(overview_discord, "Embed", _OverviewEmbed):
@@ -214,7 +191,7 @@ class ReactionPresetTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("!nhmod reactions toggle [on|off]", fields["Commands"])
             self.assertIn("!nhmod reactions channel", fields["Commands"])
             self.assertIn("!nhmod reactions emoji", fields["Commands"])
-            for leaf in ("channel add", "channel remove", "emoji add", "emoji remove", "emoji list", "emoji clear"):
+            for leaf in ("channel add", "channel remove", "emoji set", "emoji move", "emoji list", "emoji clear"):
                 self.assertEqual(fields["Commands"].count(f"!nhmod reactions {leaf}"), 1)
             self.assertFalse(ctx.send.await_args.kwargs["allowed_mentions"].everyone)
 
@@ -241,7 +218,7 @@ class ReactionPresetTests(unittest.IsolatedAsyncioTestCase):
             subject, ctx, guild, channel = self._world(module)
             other = SimpleNamespace(id=11)
             await subject.nhmod_reactions_channel_add.callback(subject, ctx, channel)
-            await subject.nhmod_reactions_emoji_add.callback(subject, ctx, "😂")
+            await subject.nhmod_reactions_emoji_set.callback(subject, ctx, emojis="😂")
             await subject.nhmod_reactions_toggle.callback(subject, ctx, True)
             await subject._set_reaction_channel(other, 21, enabled=True)
 
@@ -270,8 +247,7 @@ class ReactionPresetTests(unittest.IsolatedAsyncioTestCase):
         with loaded_nhmoderation() as module:
             subject, ctx, guild, channel = self._world(module, content_intent=False)
             await subject._set_reaction_channel(guild, channel.id, enabled=True)
-            await subject.nhmod_reactions_emoji_add.callback(subject, ctx, "😂")
-            await subject.nhmod_reactions_emoji_add.callback(subject, ctx, "👍")
+            await subject.nhmod_reactions_emoji_set.callback(subject, ctx, emojis="😂👍")
             message = _Message(guild, channel, content=None)
             await subject.on_message(message)
             message.add_reaction.assert_not_awaited()
@@ -304,8 +280,7 @@ class ReactionPresetTests(unittest.IsolatedAsyncioTestCase):
             subject, ctx, guild, channel = self._world(module, add_reactions=False)
             subject.report_operational_error = mock.AsyncMock()
             await subject._set_reaction_channel(guild, channel.id, enabled=True)
-            await subject.nhmod_reactions_emoji_add.callback(subject, ctx, "😂")
-            await subject.nhmod_reactions_emoji_add.callback(subject, ctx, "👍")
+            await subject.nhmod_reactions_emoji_set.callback(subject, ctx, emojis="😂👍")
             await subject.nhmod_reactions_toggle.callback(subject, ctx, True)
             message = _Message(guild, channel, content=None)
             await subject.on_message(message)
@@ -383,7 +358,7 @@ class ReactionPresetTests(unittest.IsolatedAsyncioTestCase):
             await subject._settings_store.initialize()
             await subject._set_gallery_channel(guild, channel.id, enabled=True)
             await subject._set_reaction_channel(guild, channel.id, enabled=True)
-            await subject.nhmod_reactions_emoji_add.callback(subject, ctx, "😂")
+            await subject.nhmod_reactions_emoji_set.callback(subject, ctx, emojis="😂")
             await subject.nhmod_reactions_toggle.callback(subject, ctx, True)
             subject._message_filter_groups = {
                 10: {"default": {"phrases": ["blocked"], "mode": "all", "channels": []}}
