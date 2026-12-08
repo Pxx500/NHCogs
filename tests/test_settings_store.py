@@ -94,7 +94,7 @@ class SettingsStoreTests(unittest.IsolatedAsyncioTestCase):
         )
         with closing(sqlite3.connect(db_path)) as conn:
             version = conn.execute("PRAGMA user_version").fetchone()[0]
-        self.assertEqual(version, 3)
+        self.assertEqual(version, 4)
         with closing(sqlite3.connect(db_path)) as conn:
             tables = {
                 row[0]
@@ -153,7 +153,7 @@ class SettingsStoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await demo.guild_from_id(7).enabled())
         with closing(sqlite3.connect(db_path)) as conn:
             version = conn.execute("PRAGMA user_version").fetchone()[0]
-        self.assertEqual(version, 3)
+        self.assertEqual(version, 4)
 
     async def test_crud_defaults_nested_keys_context_editing_and_persistence(self) -> None:
         store = SettingsStore(self.path)

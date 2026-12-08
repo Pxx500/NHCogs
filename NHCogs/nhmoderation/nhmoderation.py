@@ -8,6 +8,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from http import HTTPStatus
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
@@ -35,9 +36,12 @@ from .history import NHModerationHistory
 from .history_export import write_archive
 from .models import BanChartQuery, ModerationObservation
 from .reactions import (
+    ALERT_THRESHOLD,
     add_preset_reactions,
     can_seed_reactions,
+    emoji_key,
     parse_reaction_order,
+    reached_alert_threshold,
 )
 from .synchronization import (
     ModerationSynchronizer,
@@ -123,6 +127,7 @@ class NHModeration(commands.Cog):
         self._reaction_presets: dict[int, ReactionPresetSettings] = {}
         self._reaction_lock = asyncio.Lock()
         self._reaction_permission_notices: set[int] = set()
+        self._pending_reaction_checks: dict[int, bool] = {}
         self._message_filter_groups: dict[int, dict[str, dict]] = {}
         self._message_filter_lock = asyncio.Lock()
         self._history_export_lock = asyncio.Lock()
@@ -188,6 +193,7 @@ class NHModeration(commands.Cog):
         await self._operational_errors.delete_guild(guild.id, source="NHModeration")
         await self._update_gallery(guild.id, lambda _: GallerySettings())
         await self._clear_reaction_presets(guild.id)
+        await self._settings_store.clear_reaction_alerts(guild.id)
         async with self._message_filter_lock:
             self._message_filter_groups.pop(guild.id, None)
             await self.config.guild(guild).clear()
@@ -195,7 +201,12 @@ class NHModeration(commands.Cog):
     @commands.Cog.listener()
     async def on_guild_channel_delete(self, channel: discord.abc.GuildChannel) -> None:
         await self._set_gallery_channel(channel.guild, channel.id, enabled=False)
-        await self._set_reaction_channel(channel.guild, channel.id, enabled=False)
+        await self._update_reactions(channel.guild.id, lambda settings: replace(
+            settings,
+            channels=settings.channels - {channel.id},
+            alert_channel=None if settings.alert_channel == channel.id else settings.alert_channel,
+        ))
+        self._reaction_permission_notices.discard(channel.id)
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message) -> None:
@@ -260,6 +271,67 @@ class NHModeration(commands.Cog):
                 channel_id=message.channel.id,
                 message_id=message.id,
             )
+
+    @commands.Cog.listener()
+    async def on_raw_reaction_add(self, payload: discord.RawReactionActionEvent) -> None:
+        settings = self._reaction_presets.get(payload.guild_id)
+        if (not settings or not settings.enabled or payload.channel_id not in settings.channels
+                or not settings.alert_channel or not settings.alert_emoji
+                or emoji_key(str(payload.emoji)) != emoji_key(settings.alert_emoji)
+                or (payload.member and payload.member.bot)):
+            return
+        guild = self.bot.get_guild(payload.guild_id)
+        if guild is None:
+            return
+        # Reactions arriving during a fetch need one fresh count for this message
+        if payload.message_id in self._pending_reaction_checks:
+            self._pending_reaction_checks[payload.message_id] = True
+            return
+        try:
+            while self._reaction_presets.get(guild.id) == settings:
+                self._pending_reaction_checks[payload.message_id] = False
+                await self._check_reaction_alert(guild, payload, settings)
+                if not self._pending_reaction_checks[payload.message_id]:
+                    break
+        except discord.NotFound:
+            pass
+        except Exception as error:
+            await self.report_operational_error(
+                guild_id=guild.id, action="send reaction alert", error=error,
+                channel_id=payload.channel_id, message_id=payload.message_id,
+            )
+        finally:
+            self._pending_reaction_checks.pop(payload.message_id, None)
+
+    async def _check_reaction_alert(
+        self, guild: discord.Guild, payload: discord.RawReactionActionEvent, settings: ReactionPresetSettings
+    ) -> None:
+        channel = guild.get_channel(payload.channel_id)
+        if channel is None or await self._settings_store.has_reaction_alert(guild.id, payload.message_id):
+            return
+        message = await channel.fetch_message(payload.message_id)
+        if not await reached_alert_threshold(message, settings.alert_emoji):
+            return
+        if self._reaction_presets.get(guild.id) != settings:
+            return
+        destination = guild.get_channel(settings.alert_channel)
+        if destination is None or not channel_is_private(guild, destination):
+            return
+        if not await self._settings_store.claim_reaction_alert(guild.id, message.id):
+            return
+        try:
+            await destination.send(
+                f"{settings.alert_emoji} {ALERT_THRESHOLD} people flagged a message {message.jump_url}",
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        except discord.RateLimited:
+            await self._settings_store.clear_reaction_alerts(guild.id, message.id)
+            raise
+        except discord.HTTPException as error:
+            # A rejected request can be retried. An ambiguous delivery must not produce two alerts
+            if HTTPStatus.BAD_REQUEST <= error.status < HTTPStatus.INTERNAL_SERVER_ERROR:
+                await self._settings_store.clear_reaction_alerts(guild.id, message.id)
+            raise
 
     @commands.Cog.listener()
     async def on_message_edit(
@@ -914,6 +986,44 @@ class NHModeration(commands.Cog):
             f"Removed {label}",
             allowed_mentions=discord.AllowedMentions.none(),
         )
+
+    @nhmod_reactions.group(name="alert", invoke_without_command=True)
+    async def nhmod_reactions_alert(self, ctx: commands.Context) -> None:
+        """Notify moderators when 11 people flag a message"""
+        fields = [("Threshold", f"{ALERT_THRESHOLD} people")]
+        if channel_is_private(ctx.guild, ctx.channel):
+            settings = self._reaction_presets.get(ctx.guild.id, ReactionPresetSettings())
+            destination = ctx.guild.get_channel(settings.alert_channel) if settings.alert_channel else None
+            fields += [("Alert channel", f"#{destination.name}" if destination else "Not configured"),
+                       ("Flag emoji", settings.alert_emoji or "Not configured")]
+        await send_group_overview(ctx, extra_fields=fields)
+
+    @nhmod_reactions_alert.command(name="channel", usage="<channel|clear>")
+    async def nhmod_reactions_alert_channel(
+        self, ctx: commands.Context, channel: Literal["clear"] | discord.TextChannel
+    ) -> None:
+        """Choose the private channel for alerts or clear it to turn alerts off"""
+        self._require_private_channel(ctx)
+        if channel == "clear":
+            await self._update_reactions(ctx.guild.id, lambda settings: replace(settings, alert_channel=None))
+            await ctx.send("Reaction alerts are off", allowed_mentions=discord.AllowedMentions.none())
+            return
+        if channel.guild.id != ctx.guild.id or not channel_is_private(ctx.guild, channel):
+            raise commands.UserFeedbackCheckFailure("Choose a private text channel in this server")
+        permissions = channel.permissions_for(ctx.guild.me)
+        if not (permissions.view_channel and permissions.send_messages):
+            raise commands.UserFeedbackCheckFailure("I need View Channel and Send Messages there")
+        await self._update_reactions(ctx.guild.id, lambda settings: replace(settings, alert_channel=channel.id))
+        await ctx.send(f"Alert channel: {channel.mention}", allowed_mentions=discord.AllowedMentions.none())
+
+    @nhmod_reactions_alert.command(name="emoji", usage="<emoji>")
+    async def nhmod_reactions_alert_emoji(self, ctx: commands.Context, emoji: str) -> None:
+        """Choose the reaction that flags a message"""
+        order = parse_reaction_order(ctx.guild, emoji)
+        if len(order) != 1:
+            raise commands.UserFeedbackCheckFailure("Choose one flag emoji")
+        await self._update_reactions(ctx.guild.id, lambda settings: replace(settings, alert_emoji=order[0]))
+        await ctx.send(f"Flag emoji: {order[0]}", allowed_mentions=discord.AllowedMentions.none())
 
     @nhmod_reactions.group(name="emoji", invoke_without_command=True)
     async def nhmod_reactions_emoji(self, ctx: commands.Context) -> None:

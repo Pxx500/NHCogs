@@ -27,11 +27,13 @@ class GallerySettings:
 
 @dataclass(frozen=True)
 class ReactionPresetSettings:
-    """Preset reactions added to new messages. No message or user data is stored."""
+    """Server settings for automatic reactions and moderator alerts."""
 
     enabled: bool = False
     channels: frozenset[int] = frozenset()
     emojis: tuple[str, ...] = ()
+    alert_channel: int | None = None
+    alert_emoji: str | None = None
 
 
 def _create_gallery(connection: sqlite3.Connection) -> None:
@@ -80,7 +82,16 @@ def _emoji_tuple(raw: str) -> tuple[str, ...]:
     return tuple(item for item in parsed if isinstance(item, str) and item)
 
 
-MIGRATIONS = (_create_gallery, _create_namespaces, _create_reaction_presets)
+def _create_reaction_alerts(connection: sqlite3.Connection) -> None:
+    connection.execute("ALTER TABLE reaction_presets ADD COLUMN alert_channel INTEGER")
+    connection.execute("ALTER TABLE reaction_presets ADD COLUMN alert_emoji TEXT")
+    connection.execute(
+        "CREATE TABLE reaction_alerts (guild_id INTEGER NOT NULL, message_id INTEGER NOT NULL, "
+        "PRIMARY KEY (guild_id, message_id))"
+    )
+
+
+MIGRATIONS = (_create_gallery, _create_namespaces, _create_reaction_presets, _create_reaction_alerts)
 
 
 def _merge_defaults(defaults: Mapping[str, Any], stored: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -657,9 +668,11 @@ class SettingsStore:
                     bool(row["enabled"]),
                     frozenset(json.loads(row["channels"])),
                     _emoji_tuple(row["emojis"]),
+                    row["alert_channel"],
+                    row["alert_emoji"],
                 )
                 for row in connection.execute(
-                    "SELECT guild_id, enabled, channels, emojis FROM reaction_presets"
+                    "SELECT guild_id, enabled, channels, emojis, alert_channel, alert_emoji FROM reaction_presets"
                 )
             }
 
@@ -676,19 +689,51 @@ class SettingsStore:
                 )
                 return
             connection.execute(
-                """INSERT INTO reaction_presets (guild_id, enabled, channels, emojis)
-                   VALUES (?, ?, ?, ?)
+                """INSERT INTO reaction_presets (guild_id, enabled, channels, emojis, alert_channel, alert_emoji)
+                   VALUES (?, ?, ?, ?, ?, ?)
                    ON CONFLICT(guild_id) DO UPDATE SET
                        enabled = excluded.enabled,
                        channels = excluded.channels,
-                       emojis = excluded.emojis""",
+                       emojis = excluded.emojis,
+                       alert_channel = excluded.alert_channel,
+                       alert_emoji = excluded.alert_emoji""",
                 (
                     guild_id,
                     int(settings.enabled),
                     json.dumps(sorted(settings.channels)),
                     json.dumps(list(settings.emojis), ensure_ascii=False),
+                    settings.alert_channel,
+                    settings.alert_emoji,
                 ),
             )
+
+    async def has_reaction_alert(self, guild_id: int, message_id: int) -> bool:
+        return await asyncio.to_thread(self._has_reaction_alert, guild_id, message_id)
+
+    def _has_reaction_alert(self, guild_id: int, message_id: int) -> bool:
+        with self._db.connection() as conn:
+            return conn.execute(
+                "SELECT 1 FROM reaction_alerts WHERE guild_id = ? AND message_id = ?", (guild_id, message_id)
+            ).fetchone() is not None
+
+    async def claim_reaction_alert(self, guild_id: int, message_id: int) -> bool:
+        return await finish_thread(self._claim_reaction_alert, guild_id, message_id)
+
+    def _claim_reaction_alert(self, guild_id: int, message_id: int) -> bool:
+        with self._db.transaction() as conn:
+            return conn.execute(
+                "INSERT OR IGNORE INTO reaction_alerts VALUES (?, ?)", (guild_id, message_id)
+            ).rowcount == 1
+
+    async def clear_reaction_alerts(self, guild_id: int, message_id: int | None = None) -> None:
+        await finish_thread(self._clear_reaction_alerts, guild_id, message_id)
+
+    def _clear_reaction_alerts(self, guild_id: int, message_id: int | None) -> None:
+        with self._db.transaction() as conn:
+            if message_id is None:
+                conn.execute("DELETE FROM reaction_alerts WHERE guild_id = ?", (guild_id,))
+            else:
+                conn.execute("DELETE FROM reaction_alerts WHERE guild_id = ? AND message_id = ?", (guild_id, message_id))
 
 
 def resolve_settings_store(support: Any, suite_directory: Path) -> SettingsStore:
