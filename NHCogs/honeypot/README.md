@@ -30,7 +30,7 @@ Enable the privileged Server Members and Message Content intents. Configure tech
 ## Command reference
 
 - `[p]` means your bot's prefix. All Honeypot text commands and the `Punish` message menu require Manage Messages and a server context
-- `<argument>` is required, `[argument]` is optional. In `[true|false]`, choose one value or omit it. See the [argument notation](../../docs/command-trees.md#argument-notation). Most optional configuration arguments show the current value when omitted
+- `<argument>` is required, `[argument]` is optional. In `[true|false]`, choose one value or omit it. Most optional configuration arguments show the current value when omitted
 - `[confirm]` means the optional literal word `confirm`, not a boolean. For example, `[p]honeypot debug imagescan cleanup_events confirm` deletes event files. Omitting `confirm` only previews the cleanup
 - Use `clear` to unset a channel or role destination where supported
 - Bare `[p]honeypot` shows direct categories. Nested groups show descendant commands and full syntax, with current configuration only when `@everyone` cannot view the channel. The `gifdetector message` group instead shows or sets its warning text

@@ -42,7 +42,7 @@ def _visible_children(command: typing.Any) -> list[typing.Any]:
 
 
 def public_usage(command: typing.Any) -> str:
-    """Return the usage string shown to moderators. See docs/command-trees.md."""
+    """Return the usage string shown to moderators."""
     usage = getattr(command, "usage", None)
     if isinstance(usage, str) and usage.strip():
         return usage.strip()

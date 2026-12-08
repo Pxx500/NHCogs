@@ -10,5 +10,4 @@ venv/
 
 # Local documentation and working notes
 /docs/*
-!/docs/command-trees.md
 !/AGENTS.md

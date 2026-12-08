@@ -1,9 +1,42 @@
-## Redbot prefix command conventions
+# NHCogs repository rules
 
-- Before adding or changing a command, read `docs/command-trees.md` and use the established rules and conventions
+## Language
+
+Write all project-authored content in English, including code identifiers, comments, documentation, tests, examples and user-facing text. Preserve user-supplied content in its original language and formatting.
+
+## Command structure
+
+- Group commands by feature. A bare group shows an overview. Put actions on explicit leaf commands. Use `invoke_without_command=True` for groups that provide an overview.
+- In an overview, follow each visible command path until it reaches a leaf or a group with multiple visible children. Show the full invocation for a leaf and the path to open a branching group. Ignore hidden commands when determining branches. Show each supported form once.
+- Build overviews from the registered command tree with the shared overview renderer. Use the active prefix, qualified command name, public usage and short description. Read current values from the configuration that owns them.
+- Show relevant configuration before the command list. Show collection counts in the parent and entries in the group that manages them. Label numeric values with units, explain special values and use `Not configured` for unset configuration.
+- Render overviews as embeds unless the command has an established alternative. Paginate within Discord's limits without dropping commands. Display resolved channels and roles by name. Suppress mentions in overviews and configuration replies.
+
+## Arguments and help
+
+- Use `<argument>` for required input, `[argument]` for optional input and `|` for alternatives. Keep argument names, order and notation consistent across Discord help, command replies and the cog README. Use the active prefix in Discord and `[p]` in documentation.
+- When required input is missing, show every supported invocation with its full syntax and a short description of what it does. This applies even when argument parsing fails before the callback runs.
+- Document read and write forms separately when they take different arguments. Include the arguments required by each form. If several values must be supplied together, show them all as required in the write form. Reuse the same invocation metadata in overviews, help and argument errors.
+- When omitting a value reads a setting, show the current value followed by the syntax for changing it. For a nullable setting, use the same command to read, set or clear the value. Show `clear` in its syntax. Reserve `reset` for restoring a default.
+- Keep toggles on their own leaf. Group collection operations under the collection they manage. Use `add` and `remove` for individual entries and `rename` when names can change. If an operation replaces the whole collection, make that explicit in its help.
+- A scalar that can only be assigned takes a required argument. Show its current value in the parent overview.
+- Commands that store a user accept a mention or a digits-only ID. Reject malformed IDs.
+
+## Permissions and privacy
+
+- Preserve each command's caller permissions. Apply checks at the narrowest boundary that protects the action and keeps public sibling commands accessible. Check the bot's permissions separately for the operation that needs them.
+- Require a private channel when the invocation or its required output would disclose protected information. A channel is private when `@everyone` cannot view it.
+- Apply the same visibility rules to a summary as to the values it summarizes. Public help may show command syntax without reading protected values or counts. If only optional details are private, acknowledge the action in the current channel and keep those details private.
+- Keep internal identifiers, diagnostics, raw errors, private evidence and moderator notes out of public replies.
 
 ## Discord copy
 
-- Omit the final period in bot messages, embed fields, moderation reasons and short notices in exports. Keep question marks when asking a question
-- When closely related thoughts read naturally as one sentence, connect them with a comma or a conjunction such as `but`, `so` or `while`. Keep the wording conversational and the meaning clear
-- For example, write `Repair complete, imported 12 new observations` and `No matching log records are available`
+- Omit the final period in bot messages, embed fields, moderation reasons and short notices in exports. Keep question marks for questions.
+- Write conversationally. Join closely related thoughts when they read naturally as one sentence.
+- Review the text as it appears in Discord, including button labels, inserted values, errors and empty states.
+
+## Documentation and verification
+
+- Each cog README covers its purpose, setup, permissions, configuration and every user-invocable text command, application command and context menu. Document complete invocation forms, relevant aliases and what each bare group displays. Update the README in the same change as the command.
+- Verify changed commands through the entry points users invoke. For a missing-argument case, exercise the parser or the command-error handler and check the rendered reply. A test that supplies the missing argument directly to the callback does not cover that path.
+- Check the affected behavior: syntax and prefix, current configuration, permissions, privacy, pagination and mentions.

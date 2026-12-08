@@ -93,8 +93,7 @@ categories in an ephemeral response. It does not show presence or automatic ping
 `[p]githubtickets`
 
 The bare root group shows current configuration and its direct command categories. It does
-not dump deeper commands into the root overview. Shared prefix-group rules are in
-[Command trees](../../docs/command-trees.md).
+not dump deeper commands into the root overview.
 
 In a channel visible to `@everyone`, configuration values are not read. The overview shows
 only safe command syntax and explains that current values are available in a private
