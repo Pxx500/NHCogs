@@ -14,10 +14,6 @@ log = logging.getLogger("red.NHModeration")
 MAX_PRESET_REACTIONS = 20
 _UNKNOWN_EMOJI = 10014
 _CUSTOM_EMOJI = re.compile(r"<a?:[A-Za-z0-9_]+:([0-9]+)>")
-CHANNEL_PERMISSION_NOTE = (
-    "Deny Add Reactions for @everyone so members can only click existing reactions. "
-    "Allow View Channel, Read Message History and Add Reactions for the bot."
-)
 
 
 def _emoji_key(token: str) -> int | str:

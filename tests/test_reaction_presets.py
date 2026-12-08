@@ -181,7 +181,7 @@ class ReactionPresetTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(fields["Status"], "off")
             self.assertEqual(fields["Channels"], "1")
             self.assertEqual(fields["Emojis"], "1")
-            self.assertIn("Deny Add Reactions for @everyone", fields["Channel permissions"])
+            self.assertNotIn("Channel permissions", fields)
             self.assertIn("!nhmod reactions toggle [on|off]", fields["Commands"])
             self.assertIn("!nhmod reactions channel", fields["Commands"])
             self.assertIn("!nhmod reactions emoji", fields["Commands"])

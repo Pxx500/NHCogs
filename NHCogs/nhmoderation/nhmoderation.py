@@ -35,7 +35,6 @@ from .history import NHModerationHistory
 from .history_export import write_archive
 from .models import BanChartQuery, ModerationObservation
 from .reactions import (
-    CHANNEL_PERMISSION_NOTE,
     add_preset_reactions,
     can_seed_reactions,
     parse_reaction_order,
@@ -846,7 +845,6 @@ class NHModeration(commands.Cog):
             ("Status", "on" if settings.enabled else "off"),
             ("Channels", str(len(settings.channels))),
             ("Emojis", str(len(settings.emojis))),
-            ("Channel permissions", CHANNEL_PERMISSION_NOTE),
         ]
         await send_group_overview(ctx, extra_fields=fields, include_descendants=True)
 
@@ -887,14 +885,14 @@ class NHModeration(commands.Cog):
 
     @nhmod_reactions_channel.command(name="add", usage="<channel or ID>")
     async def nhmod_reactions_channel_add(self, ctx: commands.Context, channel: discord.TextChannel) -> None:
-        """Add a text channel to the reaction list"""
+        """Choose a channel for automatic reactions"""
         if channel.guild.id != ctx.guild.id:
             raise commands.UserFeedbackCheckFailure("Choose a text channel in this server")
         if not can_seed_reactions(channel, ctx.guild.me):
-            raise commands.UserFeedbackCheckFailure("I need View Channel, Read Message History and Add Reactions there")
+            raise commands.UserFeedbackCheckFailure(f"I need View Channel, Read Message History and Add Reactions in {channel.mention}.")
         await self._set_reaction_channel(ctx.guild, channel.id, enabled=True)
         await ctx.send(
-            f"Added {channel.mention} to the reaction channels.",
+            f"Added {channel.mention}.",
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
@@ -902,7 +900,7 @@ class NHModeration(commands.Cog):
     async def nhmod_reactions_channel_remove(
         self, ctx: commands.Context, channel: discord.TextChannel | int
     ) -> None:
-        """Remove a channel from the reaction list"""
+        """Remove a channel from automatic reactions"""
         if isinstance(channel, int):
             if channel not in self._reaction_presets.get(ctx.guild.id, ReactionPresetSettings()).channels:
                 raise commands.UserFeedbackCheckFailure("That channel is not on the reaction list.")
@@ -913,7 +911,7 @@ class NHModeration(commands.Cog):
             channel_id, label = channel.id, channel.mention
         await self._set_reaction_channel(ctx.guild, channel_id, enabled=False)
         await ctx.send(
-            f"Removed {label} from the reaction channels.",
+            f"Removed {label}.",
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
