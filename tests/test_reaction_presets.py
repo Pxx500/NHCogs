@@ -79,27 +79,23 @@ class ReactionPresetTests(unittest.IsolatedAsyncioTestCase):
         )
         return subject, ctx, guild, channel
 
-    async def test_replace_and_move_reactions(self):
+    async def test_set_replaces_the_order_atomically(self):
         with loaded_nhmoderation() as module:
             subject, ctx, guild, channel = self._world(module)
             custom = _GuildEmoji(id=99, name="wave")
             guild.get_emoji = lambda key: custom if key == 99 else None
             set_order = subject.nhmod_reactions_emoji_set.callback
-            move = subject.nhmod_reactions_emoji_move.callback
             await set_order(subject, ctx, emojis="😂👍")
             await set_order(subject, ctx, emojis="❤️<:wave:99>🇺🇸 👍🏻1️⃣👩‍💻")
             order = ("❤️", str(custom), "🇺🇸", "👍🏻", "1️⃣", "👩‍💻")
             for invalid in ("", "word", "👍 word 🔥", "🔥 x", "🔥🔥", "❤❤️", "👍<:other:5>"):
                 with self.subTest(invalid=invalid), self.assertRaises(module.commands.UserFeedbackCheckFailure):
                     await set_order(subject, ctx, emojis=invalid)
-            for source, destination in ((0, 1), (2, 7)):
-                with self.assertRaises(module.commands.UserFeedbackCheckFailure):
-                    await move(subject, ctx, source, destination)
             saved = await subject._settings_store.load_reaction_presets()
             self.assertEqual(saved[guild.id].emojis, order)
-            await move(subject, ctx, 6, 2)
+            await set_order(subject, ctx, emojis="❤️👩‍💻<:wave:99>🇺🇸👍🏻1️⃣")
             await subject.nhmod_reactions_emoji_list.callback(subject, ctx)
-            self.assertEqual(ctx.send.await_args.args[0].splitlines()[1], "2. 👩‍💻")
+            self.assertEqual(ctx.send.await_args.args[0], f"❤️ 👩‍💻 {custom} 🇺🇸 👍🏻 1️⃣")
             await subject._set_reaction_channel(guild, channel.id, enabled=True)
             await subject.nhmod_reactions_toggle.callback(subject, ctx, True)
             message = _Message(guild, channel)
@@ -107,8 +103,6 @@ class ReactionPresetTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(message.add_reaction.await_args_list, [
                 mock.call(item) for item in ("❤️", "👩‍💻", custom, "🇺🇸", "👍🏻", "1️⃣")
             ])
-            await move(subject, ctx, 2, 6)
-            self.assertEqual((await subject._settings_store.load_reaction_presets())[guild.id].emojis, order)
 
     async def test_deleted_custom_emoji_does_not_block_the_next_reaction(self):
         with loaded_nhmoderation() as module:
@@ -191,7 +185,7 @@ class ReactionPresetTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("!nhmod reactions toggle [on|off]", fields["Commands"])
             self.assertIn("!nhmod reactions channel", fields["Commands"])
             self.assertIn("!nhmod reactions emoji", fields["Commands"])
-            for leaf in ("channel add", "channel remove", "emoji set", "emoji move", "emoji list", "emoji clear"):
+            for leaf in ("channel add", "channel remove", "emoji set", "emoji list", "emoji clear"):
                 self.assertEqual(fields["Commands"].count(f"!nhmod reactions {leaf}"), 1)
             self.assertFalse(ctx.send.await_args.kwargs["allowed_mentions"].everyone)
 

@@ -100,7 +100,7 @@ The bot adds the same ordered set of reactions to new posts in each text channel
 [p]nhmod reactions toggle on
 ```
 
-Paste up to 20 different emoji together or separated by spaces. You can mix Unicode emoji with custom emoji from this server. To move 🔥 to the front of the example above, run `[p]nhmod reactions emoji move 3 1`. Changes apply to new posts.
+Paste up to 20 different emoji together or separated by spaces. You can mix Unicode emoji with custom emoji from this server. To move 🔥 to the front of the example above, run `[p]nhmod reactions emoji set 🔥👍👎`. Changes apply to new posts.
 
 | Command | Description |
 |---|---|
@@ -109,10 +109,9 @@ Paste up to 20 different emoji together or separated by spaces. You can mix Unic
 | `[p]nhmod reactions channel` | List channels and channel commands |
 | `[p]nhmod reactions channel add <channel or ID>` | Add a text channel |
 | `[p]nhmod reactions channel remove <channel or ID>` | Remove a channel, including a deleted channel by ID |
-| `[p]nhmod reactions emoji` | Show the numbered reaction list and editing commands |
+| `[p]nhmod reactions emoji` | Show the current reaction order and editing commands |
 | `[p]nhmod reactions emoji set <emoji...>` | Replace the list in the order entered |
-| `[p]nhmod reactions emoji move <from> <to>` | Move one emoji between numbered positions, starting at 1 |
-| `[p]nhmod reactions emoji list` | Show the numbered reaction list |
+| `[p]nhmod reactions emoji list` | Show the current reaction order |
 | `[p]nhmod reactions emoji clear` | Clear the list |
 
 Give the bot View Channel, Read Message History and Add Reactions. To limit members to existing reactions, deny Add Reactions for `@everyone` and grant it to the bot.

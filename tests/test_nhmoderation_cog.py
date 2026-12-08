@@ -117,7 +117,6 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
                 "nhmod_reactions_channel_remove",
                 "nhmod_reactions_emoji",
                 "nhmod_reactions_emoji_set",
-                "nhmod_reactions_emoji_move",
                 "nhmod_reactions_emoji_list",
                 "nhmod_reactions_emoji_clear",
                 "nhmod_filter_add",

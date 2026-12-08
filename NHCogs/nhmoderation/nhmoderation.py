@@ -38,7 +38,6 @@ from .reactions import (
     CHANNEL_PERMISSION_NOTE,
     add_preset_reactions,
     can_seed_reactions,
-    move_reaction,
     parse_reaction_order,
 )
 from .synchronization import (
@@ -934,15 +933,9 @@ class NHModeration(commands.Cog):
         await self._update_reactions(ctx.guild.id, lambda settings: replace(settings, emojis=order))
         await ctx.send(f"Reaction order: {' '.join(order)}", allowed_mentions=discord.AllowedMentions.none())
 
-    @nhmod_reactions_emoji.command(name="move", usage="<from> <to>")
-    async def nhmod_reactions_emoji_move(self, ctx: commands.Context, source: int, destination: int) -> None:
-        """Move one emoji to a new position in the list"""
-        await self._update_reactions(ctx.guild.id, lambda settings: move_reaction(settings, source, destination))
-        await ctx.send(self._reaction_emoji_listing(ctx.guild.id), allowed_mentions=discord.AllowedMentions.none())
-
     @nhmod_reactions_emoji.command(name="list")
     async def nhmod_reactions_emoji_list(self, ctx: commands.Context) -> None:
-        """Show each emoji and its position"""
+        """Show the emoji in reaction order"""
         await ctx.send(
             self._reaction_emoji_listing(ctx.guild.id),
             allowed_mentions=discord.AllowedMentions.none(),
@@ -965,7 +958,7 @@ class NHModeration(commands.Cog):
         emojis = self._reaction_presets.get(guild_id, ReactionPresetSettings()).emojis
         if not emojis:
             return "No emoji configured."
-        return "\n".join(f"{index}. {emoji}" for index, emoji in enumerate(emojis, 1))
+        return " ".join(emojis)
 
     async def _clear_reaction_presets(self, guild_id: int) -> None:
         settings = self._reaction_presets.get(guild_id, ReactionPresetSettings())

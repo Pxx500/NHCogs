@@ -4,14 +4,11 @@ from __future__ import annotations
 
 import logging
 import re
-from dataclasses import replace
 from http import HTTPStatus
 
 import discord
 from emoji import emoji_list
 from redbot.core import commands
-
-from ..settings_store import ReactionPresetSettings
 
 log = logging.getLogger("red.NHModeration")
 MAX_PRESET_REACTIONS = 20
@@ -50,16 +47,6 @@ def parse_reaction_order(guild: discord.Guild, text: str) -> tuple[str, ...]:
     if len({_emoji_key(token.replace("\ufe0f", "")) for token in order}) != len(order):
         raise commands.UserFeedbackCheckFailure("Use each emoji once.")
     return tuple(order)
-
-
-def move_reaction(settings: ReactionPresetSettings, source: int, destination: int) -> ReactionPresetSettings:
-    order = list(settings.emojis)
-    if not order:
-        raise commands.UserFeedbackCheckFailure("Set the reaction list first.")
-    if not (1 <= source <= len(order) and 1 <= destination <= len(order)):
-        raise commands.UserFeedbackCheckFailure(f"Choose positions from 1 to {len(order)}.")
-    order.insert(destination - 1, order.pop(source - 1))
-    return replace(settings, emojis=tuple(order))
 
 
 def can_seed_reactions(channel: discord.abc.GuildChannel, member: discord.Member | None) -> bool:
