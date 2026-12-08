@@ -25,6 +25,15 @@ class GallerySettings:
     delay: int = 0
 
 
+@dataclass(frozen=True)
+class ReactionPresetSettings:
+    """Preset reactions added to new messages. No message or user data is stored."""
+
+    enabled: bool = False
+    channels: frozenset[int] = frozenset()
+    emojis: tuple[str, ...] = ()
+
+
 def _create_gallery(connection: sqlite3.Connection) -> None:
     connection.execute(
         """CREATE TABLE gallery (
@@ -53,7 +62,25 @@ def _create_namespaces(connection: sqlite3.Connection) -> None:
     )
 
 
-MIGRATIONS = (_create_gallery, _create_namespaces)
+def _create_reaction_presets(connection: sqlite3.Connection) -> None:
+    connection.execute(
+        """CREATE TABLE reaction_presets (
+               guild_id INTEGER PRIMARY KEY,
+               enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+               channels TEXT NOT NULL,
+               emojis TEXT NOT NULL
+           )"""
+    )
+
+
+def _emoji_tuple(raw: str) -> tuple[str, ...]:
+    parsed = json.loads(raw)
+    if not isinstance(parsed, list):
+        return ()
+    return tuple(item for item in parsed if isinstance(item, str) and item)
+
+
+MIGRATIONS = (_create_gallery, _create_namespaces, _create_reaction_presets)
 
 
 def _merge_defaults(defaults: Mapping[str, Any], stored: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -617,6 +644,50 @@ class SettingsStore:
                    ON CONFLICT(guild_id) DO UPDATE SET
                        channels = excluded.channels, role_id = excluded.role_id, delay = excluded.delay""",
                 (guild_id, json.dumps(sorted(settings.channels)), settings.role_id, settings.delay),
+            )
+
+    async def load_reaction_presets(self) -> dict[int, ReactionPresetSettings]:
+        await self.ensure_initialized()
+        return await asyncio.to_thread(self._load_reaction_presets)
+
+    def _load_reaction_presets(self) -> dict[int, ReactionPresetSettings]:
+        with self._db.connection() as connection:
+            return {
+                row["guild_id"]: ReactionPresetSettings(
+                    bool(row["enabled"]),
+                    frozenset(json.loads(row["channels"])),
+                    _emoji_tuple(row["emojis"]),
+                )
+                for row in connection.execute(
+                    "SELECT guild_id, enabled, channels, emojis FROM reaction_presets"
+                )
+            }
+
+    async def save_reaction_presets(self, guild_id: int, settings: ReactionPresetSettings) -> None:
+        await self.ensure_initialized()
+        await asyncio.to_thread(self._save_reaction_presets, guild_id, settings)
+
+    def _save_reaction_presets(self, guild_id: int, settings: ReactionPresetSettings) -> None:
+        with self._db.transaction() as connection:
+            if settings == ReactionPresetSettings():
+                connection.execute(
+                    "DELETE FROM reaction_presets WHERE guild_id = ?",
+                    (guild_id,),
+                )
+                return
+            connection.execute(
+                """INSERT INTO reaction_presets (guild_id, enabled, channels, emojis)
+                   VALUES (?, ?, ?, ?)
+                   ON CONFLICT(guild_id) DO UPDATE SET
+                       enabled = excluded.enabled,
+                       channels = excluded.channels,
+                       emojis = excluded.emojis""",
+                (
+                    guild_id,
+                    int(settings.enabled),
+                    json.dumps(sorted(settings.channels)),
+                    json.dumps(list(settings.emojis), ensure_ascii=False),
+                ),
             )
 
 

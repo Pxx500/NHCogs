@@ -94,11 +94,66 @@ class SettingsStoreTests(unittest.IsolatedAsyncioTestCase):
         )
         with closing(sqlite3.connect(db_path)) as conn:
             version = conn.execute("PRAGMA user_version").fetchone()[0]
-        self.assertEqual(version, 2)
+        self.assertEqual(version, 3)
+        with closing(sqlite3.connect(db_path)) as conn:
+            tables = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                )
+            }
+        self.assertIn("reaction_presets", tables)
 
         ns = store.namespace("Demo", guild_defaults={"enabled": False})
         await ns.guild_from_id(100).enabled.set(True)
         self.assertTrue(await ns.guild_from_id(100).enabled())
+
+    async def test_upgrades_schema_v2_without_losing_gallery_or_namespace_rows(self) -> None:
+        db_path = self.path / "settings.sqlite"
+        with closing(sqlite3.connect(db_path)) as conn:
+            conn.executescript(
+                """
+                CREATE TABLE gallery (
+                    guild_id INTEGER PRIMARY KEY,
+                    channels TEXT NOT NULL,
+                    role_id INTEGER,
+                    delay INTEGER NOT NULL CHECK (delay BETWEEN 0 AND 3600)
+                );
+                CREATE TABLE settings_namespaces (
+                    namespace TEXT NOT NULL,
+                    scope_id INTEGER NOT NULL,
+                    payload TEXT NOT NULL,
+                    PRIMARY KEY (namespace, scope_id)
+                );
+                CREATE TABLE settings_migrations (
+                    namespace TEXT PRIMARY KEY,
+                    migrated_at TEXT NOT NULL
+                );
+                """
+            )
+            conn.execute(
+                "INSERT INTO gallery (guild_id, channels, role_id, delay) VALUES (?, ?, ?, ?)",
+                (7, "[4]", None, 0),
+            )
+            conn.execute(
+                "INSERT INTO settings_namespaces (namespace, scope_id, payload) VALUES (?, ?, ?)",
+                ("Demo", 7, '{"enabled": true}'),
+            )
+            conn.execute("PRAGMA user_version = 2")
+            conn.commit()
+
+        store = SettingsStore(self.path)
+        await store.initialize()
+        self.assertEqual(
+            await store.load_galleries(),
+            {7: GallerySettings(channels=frozenset({4}))},
+        )
+        self.assertEqual(await store.load_reaction_presets(), {})
+        demo = store.namespace("Demo", guild_defaults={"enabled": False})
+        self.assertTrue(await demo.guild_from_id(7).enabled())
+        with closing(sqlite3.connect(db_path)) as conn:
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+        self.assertEqual(version, 3)
 
     async def test_crud_defaults_nested_keys_context_editing_and_persistence(self) -> None:
         store = SettingsStore(self.path)
@@ -365,6 +420,7 @@ class Stage3ACogMigrationTests(unittest.IsolatedAsyncioTestCase):
         with _isolated_honeypot_modules(self.path):
             discord_mod = sys.modules["discord"]
             redbot_core = sys.modules["redbot.core"]
+            discord_mod.DiscordException = type("DiscordException", (Exception,), {})
             discord_mod.ui.select = lambda *args, **kwargs: (lambda fn: fn)
             discord_mod.ui.ChannelSelect = object
             discord_mod.ChannelType = SimpleNamespace(text="text", news="news")
