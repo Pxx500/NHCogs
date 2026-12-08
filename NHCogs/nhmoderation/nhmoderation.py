@@ -167,6 +167,7 @@ class NHModeration(commands.Cog):
         )
 
     async def cog_unload(self) -> None:
+        self.notices.cancel_pending()
         tasks = [
             task
             for task in (
@@ -272,7 +273,7 @@ class NHModeration(commands.Cog):
         settings = self._reaction_presets.get(message.guild.id)
         if not settings or not settings.enabled or message.channel.id not in settings.channels or not settings.emojis:
             return
-        if message.is_system() or message.author.id == self.bot.user.id:
+        if message.is_system() or message.author.bot:
             return
         try:
             await add_preset_reactions(message, settings.emojis, self._reaction_permission_notices)
@@ -863,6 +864,27 @@ class NHModeration(commands.Cog):
         view = NoticePreview(self, channel, ctx.author.id, message)
         view.message = await ctx.message.reply(
             message, view=view, mention_author=False, allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    @nhmod_notice.command(name="refresh", usage="<channel> [seconds messages]")
+    async def nhmod_notice_refresh(
+        self, ctx: commands.Context, channel: discord.TextChannel, seconds: int = None, messages: int = None
+    ) -> None:
+        """Show the refresh settings or set both limits for a channel"""
+        require_notice_permissions(ctx.guild, channel, ctx.author)
+        syntax = f"`{ctx.clean_prefix}{ctx.command.qualified_name} <channel> <seconds> <messages>`"
+        if seconds is None and messages is None:
+            seconds, messages = await self.notices.refresh_settings(channel)
+            suffix = f"\n{syntax}"
+        else:
+            if seconds is None or messages is None:
+                raise commands.UserFeedbackCheckFailure(f"Enter both limits: {syntax}")
+            await self.notices.set_refresh(channel, seconds, messages)
+            suffix = ""
+        unit = "message" if messages == 1 else "messages"
+        await ctx.send(
+            f"{channel.mention}: {seconds} s or {messages} {unit}, whichever comes first{suffix}",
+            allowed_mentions=discord.AllowedMentions.none(),
         )
 
     @nhmod_notice.command(name="clear", usage="<channel>")

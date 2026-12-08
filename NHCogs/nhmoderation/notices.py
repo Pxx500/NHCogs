@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import suppress
+from dataclasses import dataclass, field
 from weakref import WeakValueDictionary
 
 import discord
@@ -11,6 +12,15 @@ from redbot.core import commands
 
 MAX_NOTICE_LENGTH = 2000
 MAX_BUTTON_LABEL = 80
+DEFAULT_REFRESH_DELAY_SECONDS = 30
+DEFAULT_REFRESH_MESSAGE_COUNT = 5
+
+
+@dataclass
+class PendingRefresh:
+    message_limit: int
+    message_ids: set[int] = field(default_factory=set)
+    ready: asyncio.Event = field(default_factory=asyncio.Event)
 
 
 def require_notice_permissions(guild: discord.Guild, channel: discord.TextChannel, member: discord.Member) -> None:
@@ -23,6 +33,7 @@ class ChannelNotices:
         self.config = config
         self.active = {}
         self.locks = WeakValueDictionary()
+        self.pending: dict[int, PendingRefresh] = {}
 
     def load(self, guild_configs):
         self.active = {
@@ -33,7 +44,16 @@ class ChannelNotices:
 
     def forget_guild(self, guild_id):
         for channel_id in [key for key, notice in self.active.items() if notice["guild"] == guild_id]:
+            self._cancel_refresh(channel_id)
             del self.active[channel_id]
+
+    def _cancel_refresh(self, channel_id: int) -> None:
+        if batch := self.pending.pop(channel_id, None):
+            batch.ready.set()
+
+    def cancel_pending(self) -> None:
+        for channel_id in tuple(self.pending):
+            self._cancel_refresh(channel_id)
 
     def lock(self, channel_id: int) -> asyncio.Lock:
         return self.locks.setdefault(channel_id, asyncio.Lock())
@@ -68,6 +88,7 @@ class ChannelNotices:
             with suppress(discord.NotFound):
                 await sent.delete()
             raise
+        self._cancel_refresh(channel.id)
         await self._remove_previous(channel, notice)
 
     async def approve(self, channel: discord.TextChannel, text: str) -> None:
@@ -83,13 +104,46 @@ class ChannelNotices:
             notice = self.active.get(channel_id)
             return notice is not None and message.id == notice["message"]
 
+    async def refresh_settings(self, channel: discord.TextChannel) -> tuple[int, int]:
+        settings = await self.config.guild(channel.guild).get_raw("notice_refresh", str(channel.id), default={})
+        return (settings.get("seconds", DEFAULT_REFRESH_DELAY_SECONDS),
+                settings.get("messages", DEFAULT_REFRESH_MESSAGE_COUNT))
+
+    async def set_refresh(self, channel: discord.TextChannel, seconds: int, messages: int) -> None:
+        if seconds < 1 or messages < 1:
+            raise commands.UserFeedbackCheckFailure("Enter at least 1 second and 1 message")
+        await self.config.guild(channel.guild).set_raw(
+            "notice_refresh", str(channel.id), value={"seconds": seconds, "messages": messages}
+        )
+
     async def refresh(self, channel: discord.TextChannel, message_id: int) -> None:
-        if channel.id not in self.active:
-            return
         async with self.lock(channel.id):
             notice = self.active.get(channel.id)
-            if notice and message_id > notice["message"]:
+            if not notice or message_id <= notice["message"]:
+                return
+            if batch := self.pending.get(channel.id):
+                if not batch.ready.is_set():
+                    batch.message_ids.add(message_id)
+                    if len(batch.message_ids) >= batch.message_limit:
+                        batch.ready.set()
+                return
+            seconds, message_limit = await self.refresh_settings(channel)
+            if message_limit == 1:
                 await self._publish(channel, notice["text"])
+                return
+            batch = PendingRefresh(message_limit, {message_id})
+            self.pending[channel.id] = batch
+
+        # The first listener waits. Later messages can wake it but never restart its timer
+        try:
+            with suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(batch.ready.wait(), seconds)
+            async with self.lock(channel.id):
+                if self.pending.get(channel.id) is batch:
+                    await self._publish(channel, notice["text"])
+        finally:
+            if self.pending.get(channel.id) is batch:
+                del self.pending[channel.id]
 
     async def reconcile(self, channel: discord.TextChannel) -> None:
         async with self.lock(channel.id):
@@ -101,12 +155,15 @@ class ChannelNotices:
 
     async def clear(self, channel, *, deleted=False):
         async with self.lock(channel.id):
+            if deleted:
+                await self.config.guild(channel.guild).clear_raw("notice_refresh", str(channel.id))
             if notice := self.active.get(channel.id):
                 if not deleted:
                     await self._remove_previous(channel, notice)
                     with suppress(discord.NotFound):
                         await channel.get_partial_message(notice["message"]).delete()
                 await self._save(channel, None)
+                self._cancel_refresh(channel.id)
 
 
 class NoticePreview(discord.ui.View):
@@ -152,11 +209,11 @@ class NoticePreview(discord.ui.View):
         with suppress(discord.NotFound):
             await self.message.delete()
 
-    @discord.ui.button(label="Zatwierdź", style=discord.ButtonStyle.success)
+    @discord.ui.button(label="Approve", style=discord.ButtonStyle.success)
     async def approve(self, interaction, button):
         await self._finish(interaction, approve=True)
 
-    @discord.ui.button(label="Odrzuć", style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label="Reject", style=discord.ButtonStyle.secondary)
     async def reject(self, interaction, button):
         await self._finish(interaction, approve=False)
 

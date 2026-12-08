@@ -76,11 +76,14 @@ The `nhmod` root, all maintenance commands, and BanChart require Manage Messages
 |---|---|
 | `[p]nhmod notice` | Show the notice commands |
 | `[p]nhmod notice set <channel> <message>` | Preview a notice as a reply to your command |
+| `[p]nhmod notice refresh <channel> [seconds messages]` | Show the channel’s limits, or set both to positive whole numbers |
 | `[p]nhmod notice clear <channel>` | Stop reposting and remove the current notice |
 
 Set and clear require Manage Messages in the target channel. The bot needs View Channel, Send Messages and Read Message History there. Enter the notice after the channel, or start it on the next line. Markdown, line breaks, indentation and custom emoji are sent exactly as entered. Mentions in the preview and notice do not ping anyone.
 
-Only the moderator who opened the preview can use its buttons. **Zatwierdź** publishes the notice. **Odrzuć** discards the preview. The preview expires after five minutes. Each channel keeps its own approved notice at the bottom as new messages arrive. The bot stores the approved text and its message ID until the notice is cleared, the channel is deleted or the bot leaves the server.
+Only the moderator who opened the preview can use its buttons. **Approve** publishes the notice. **Reject** discards the preview. The preview expires after five minutes. Each channel keeps its own approved notice at the bottom as new messages arrive. The bot stores the approved text and its message ID until the notice is cleared, the channel is deleted or the bot leaves the server.
+
+By default the bot refreshes 30 seconds after the first new message or on the fifth new message, whichever comes first. For example, `[p]nhmod notice refresh #memes 60 10` sets those limits to 60 seconds and 10 messages for that channel. New limits apply from the next batch. Approving a notice publishes it immediately.
 
 ## Gallery channels
 
@@ -132,7 +135,7 @@ Paste up to 20 different emoji together or separated by spaces. You can mix Unic
 
 Give the bot View Channel, Read Message History and Add Reactions. To limit members to existing reactions, deny Add Reactions for `@everyone` and grant it to the bot.
 
-The bot reacts after phrase and gallery filtering. It skips its own messages, system notices and threads. Automatic reactions work without the Message Content intent.
+The bot reacts after phrase and gallery filtering. It skips messages from all bots, system notices and threads. Automatic reactions work without the Message Content intent.
 
 To flag posts for review, choose an alert channel and a flag emoji. For example, run `[p]nhmod reactions alert channel #auto-mod` and `[p]nhmod reactions alert emoji 🚩`. When automatic reactions are on, the bot watches only the configured reaction channels. By default, 10 distinct people flagging the same message trigger one alert with its link. For example, `[p]nhmod reactions alert threshold 5` sends the alert on the fifth flag. Normal and super reactions from the same person count once. The bot needs the server reaction events intent and permission to send messages in the alert channel. Alerts mention no one.
 
