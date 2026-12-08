@@ -15,11 +15,14 @@ from redbot.core.data_manager import cog_data_path
 from redbot.core.utils import menus
 from redbot.core.utils.chat_formatting import pagify
 
+from NHCogs.messages import message as msg
+from NHCogs.messages import message_doc
 from NHCogs.storage import close_sqlite_async
 
 from ..command_overview import send_group_overview
 from ..ranked_donut_chart import render_ranked_donut_chart
 from .catalog import (
+    DELETED_USER_ID,
     MAX_NAME_LENGTH,
     CatalogError,
     CustomCommand,
@@ -38,7 +41,7 @@ COMMANDS_PER_PAGE = 15
 EMBED_PAGE_LENGTH = 3_800
 FUZZY_MATCH_THRESHOLD = 60
 INTERACTIVE_VIEW_TIMEOUT_SECONDS = 30
-COMMAND_NOT_FOUND_MESSAGE = "That custom command doesn't exist"
+COMMAND_NOT_FOUND_MESSAGE = msg("custom_commands.cog.not_found")
 DISCORD_SNOWFLAKE_MIN_DIGITS = 15
 UNKNOWN_INTERACTION_CODE = 10062
 
@@ -101,15 +104,15 @@ class CommandListView(discord.ui.View):
         self._next_turn = 0
         self.message: discord.Message | None = None
         self._previous_button = discord.ui.Button(
-            label="Previous",
+            label=msg("custom_commands.cog.previous"),
             style=discord.ButtonStyle.secondary,
         )
         self._close_button = discord.ui.Button(
-            label="X",
+            label=msg("custom_commands.cog.close"),
             style=discord.ButtonStyle.danger,
         )
         self._next_button = discord.ui.Button(
-            label="Next",
+            label=msg("custom_commands.cog.next"),
             style=discord.ButtonStyle.secondary,
         )
         self._previous_button.callback = self._previous
@@ -124,7 +127,7 @@ class CommandListView(discord.ui.View):
         if interaction.user.id == self._requester_id:
             return True
         await interaction.response.send_message(
-            "Only the person who ran this command can use these controls",
+            msg("custom_commands.cog.not_requester"),
             ephemeral=True,
         )
         return False
@@ -181,12 +184,12 @@ class CommandListView(discord.ui.View):
         try:
             if interaction.response.is_done():
                 await interaction.followup.send(
-                    "Could not update the command list. The error was reported",
+                    msg("custom_commands.cog.list_update_failed"),
                     ephemeral=True,
                 )
             else:
                 await interaction.response.send_message(
-                    "Could not update the command list. The error was reported",
+                    msg("custom_commands.cog.list_update_failed"),
                     ephemeral=True,
                 )
         except Exception:
@@ -212,11 +215,11 @@ class RawResponseView(discord.ui.View):
         self._next_turn = 0
         self.message: discord.Message | None = None
         self._previous_button = discord.ui.Button(
-            label="Previous",
+            label=msg("custom_commands.cog.previous"),
             style=discord.ButtonStyle.secondary,
         )
         self._next_button = discord.ui.Button(
-            label="Next",
+            label=msg("custom_commands.cog.next"),
             style=discord.ButtonStyle.secondary,
         )
         self._previous_button.callback = self._previous
@@ -229,7 +232,7 @@ class RawResponseView(discord.ui.View):
         if interaction.user.id == self._requester_id:
             return True
         await interaction.response.send_message(
-            "Only the person who ran this command can use these controls",
+            msg("custom_commands.cog.not_requester"),
             ephemeral=True,
         )
         return False
@@ -277,12 +280,12 @@ class RawResponseView(discord.ui.View):
         try:
             if interaction.response.is_done():
                 await interaction.followup.send(
-                    "Could not change the page. The error was reported",
+                    msg("custom_commands.cog.page_change_failed"),
                     ephemeral=True,
                 )
             else:
                 await interaction.response.send_message(
-                    "Could not change the page. The error was reported",
+                    msg("custom_commands.cog.page_change_failed"),
                     ephemeral=True,
                 )
         except Exception:
@@ -302,8 +305,12 @@ class DeleteConfirmationView(discord.ui.View):
         self._command = command
         self._opener_id = opener_id
         self.message: discord.Message | None = None
-        confirm = discord.ui.Button(label="Delete", style=discord.ButtonStyle.danger)
-        cancel = discord.ui.Button(label="Cancel", style=discord.ButtonStyle.secondary)
+        confirm = discord.ui.Button(
+            label=msg("custom_commands.cog.delete"), style=discord.ButtonStyle.danger
+        )
+        cancel = discord.ui.Button(
+            label=msg("custom_commands.cog.cancel"), style=discord.ButtonStyle.secondary
+        )
         confirm.callback = self._confirm
         cancel.callback = self._cancel
         self.add_item(confirm)
@@ -313,7 +320,7 @@ class DeleteConfirmationView(discord.ui.View):
         if interaction.user.id == self._opener_id:
             return True
         await interaction.response.send_message(
-            "Only the moderator who opened this prompt can use it",
+            msg("custom_commands.cog.not_prompt_owner"),
             ephemeral=True,
         )
         return False
@@ -328,32 +335,32 @@ class DeleteConfirmationView(discord.ui.View):
             )
         except StaleRevision:
             await interaction.followup.send(
-                "This command changed after the prompt opened, start again",
+                msg("custom_commands.cog.stale_prompt"),
                 ephemeral=True,
             )
             return
         await self._cog._log_moderation_action(
             interaction.guild,
-            f"{interaction.user} deleted custom command `{self._command.name}`",
+            msg("custom_commands.cog.deletion_log", user=interaction.user, name=self._command.name),
         )
-        await self._finish("Deleted")
+        await self._finish(msg("custom_commands.cog.deleted"))
 
     async def _cancel(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
-        await self._finish("Cancelled")
+        await self._finish(msg("custom_commands.cog.cancelled"))
 
     async def _finish(self, status: str) -> None:
         if self.message is not None:
             embed = discord.Embed(
                 title=status,
-                description=f"`{self._command.name}`",
+                description=msg("custom_commands.cog.quoted_name", name=self._command.name),
             )
             await self.message.edit(embed=embed, view=None)
         self.stop()
 
     async def on_timeout(self) -> None:
         try:
-            await self._finish("Timed out")
+            await self._finish(msg("custom_commands.cog.timed_out"))
         except Exception as error:
             if self.message is not None:
                 await self._cog._report_view_timeout_error(
@@ -368,7 +375,7 @@ class DeleteConfirmationView(discord.ui.View):
         error: Exception,
         _item: discord.ui.Item[DeleteConfirmationView],
     ) -> None:
-        message = "Delete failed"
+        message = msg("custom_commands.cog.delete_failed")
         if interaction.guild is not None:
             failure = await self._cog.support.report_operational_error(
                 guild_id=interaction.guild.id,
@@ -379,7 +386,7 @@ class DeleteConfirmationView(discord.ui.View):
                 message_id=getattr(interaction.message, "id", None),
             )
             if failure is not None:
-                message = "Delete failed and the error was logged"
+                message = msg("custom_commands.cog.delete_error_reported")
         try:
             if interaction.response.is_done():
                 await interaction.followup.send(message, ephemeral=True)
@@ -390,7 +397,7 @@ class DeleteConfirmationView(discord.ui.View):
 
 
 class CustomCommands(commands.Cog):
-    """Create and run server-owned text commands."""
+    __doc__ = msg("custom_commands.cog.description")
 
     def __init__(
         self,
@@ -432,7 +439,7 @@ class CustomCommands(commands.Cog):
             return True
         if interaction.type != discord.InteractionType.autocomplete:
             send = interaction.followup.send if interaction.response.is_done() else interaction.response.send_message
-            await send("Custom commands are unavailable here", ephemeral=True)
+            await send(msg("custom_commands.cog.unavailable"), ephemeral=True)
         return False
 
     async def cc_names(self, interaction, query):
@@ -447,11 +454,17 @@ class CustomCommands(commands.Cog):
             **self.runtime.access_facts(interaction.guild, interaction.user, interaction.channel),
         )
 
-    @discord.app_commands.command(name="cc", description="Run a custom command, search by name, or type list to browse")
+    @discord.app_commands.command(
+        name="cc", description=msg("custom_commands.cog.slash_description")
+    )
     @discord.app_commands.guild_only()
-    @discord.app_commands.describe(name="Enter all or part of the command name, followed by any arguments",
-                                   ping="Member to mention in the public response")
-    async def slash_cc(self, interaction: discord.Interaction, name: str, ping: discord.Member | None = None):
+    @discord.app_commands.describe(
+        name=msg("custom_commands.cog.slash_name_description"),
+        ping=msg("custom_commands.cog.slash_ping_description"),
+    )
+    async def slash_cc(
+        self, interaction: discord.Interaction, name: str, ping: discord.Member | None = None
+    ):
         try:
             if not await self.cc_available(interaction):
                 return
@@ -459,11 +472,15 @@ class CustomCommands(commands.Cog):
             query = words[0].casefold() if words else ""
             arguments = words[1] if len(words) > 1 else ""
             if not query or len(query) > MAX_NAME_LENGTH:
-                await interaction.response.send_message("No matching custom commands", ephemeral=True)
+                await interaction.response.send_message(
+                    msg("custom_commands.cog.no_matches"), ephemeral=True
+                )
                 return
             if query == "list":
                 if arguments:
-                    await interaction.response.send_message("Use list on its own to browse custom commands", ephemeral=True)
+                    await interaction.response.send_message(
+                        msg("custom_commands.cog.list_usage"), ephemeral=True
+                    )
                     return
                 query = ""
             else:
@@ -487,7 +504,9 @@ class CustomCommands(commands.Cog):
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
             else:
-                await interaction.edit_original_response(content="No matching custom commands")
+                await interaction.edit_original_response(
+                    content=msg("custom_commands.cog.no_matches")
+                )
         except Exception as error:
             await self.cc_error(interaction, error)
 
@@ -500,7 +519,12 @@ class CustomCommands(commands.Cog):
         choices = [discord.app_commands.Choice(name=name, value=name) for name in names[:25]]
         if "list".startswith(query):
             index = 1 if names and query == names[0] else 0
-            choices.insert(index, discord.app_commands.Choice(name="list · Browse commands", value="list"))
+            choices.insert(
+                index,
+                discord.app_commands.Choice(
+                    name=msg("custom_commands.cog.browse_choice"), value="list"
+                ),
+            )
         return choices[:25]
 
     async def cc_lookup(self, interaction, name):
@@ -541,16 +565,24 @@ class CustomCommands(commands.Cog):
     async def cc_error(self, interaction, error, *, public_defer=False):
         try:
             if not interaction.response.is_done():
-                await interaction.response.send_message("Couldn't run this custom command", ephemeral=True)
+                await interaction.response.send_message(
+                    msg("custom_commands.cog.execution_failed"), ephemeral=True
+                )
             elif public_defer:
                 try:
-                    await self.runtime.send_private_feedback(interaction, "Couldn't run this custom command")
+                    await self.runtime.send_private_feedback(
+                        interaction, msg("custom_commands.cog.execution_failed")
+                    )
                 finally:
                     await self.remove_cc_message(interaction)
             elif interaction.type == discord.InteractionType.application_command:
-                await interaction.edit_original_response(content="Couldn't run this custom command")
+                await interaction.edit_original_response(
+                    content=msg("custom_commands.cog.execution_failed")
+                )
             else:
-                await interaction.followup.send("Couldn't run this custom command", ephemeral=True)
+                await interaction.followup.send(
+                    msg("custom_commands.cog.execution_failed"), ephemeral=True
+                )
         except discord.HTTPException:
             log.debug("Unable to deliver slash command error feedback", exc_info=True)
         finally:
@@ -616,36 +648,29 @@ class CustomCommands(commands.Cog):
 
     @commands.group(name="customcom", aliases=["cc"], invoke_without_command=True)
     @commands.guild_only()
+    @message_doc("custom_commands.help.customcom")
     async def customcom(self, ctx: commands.Context) -> None:
-        """Create weighted text commands and inspect existing commands"""
-        await send_group_overview(
-            ctx, title="Custom Commands"
-        )
+        await send_group_overview(ctx, title=msg("custom_commands.cog.overview"))
 
     @commands.command(name="commands")
     @commands.guild_only()
+    @message_doc("custom_commands.help.public_commands")
     async def public_commands(self, ctx: commands.Context) -> None:
-        """List all available custom commands"""
         await self._show_all_commands(ctx)
 
     @commands.command(
         name="comchart",
-        usage="[channel_or_thread|server] <days>",
+        usage=msg("custom_commands.usage.comchart"),
     )
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
+    @message_doc("custom_commands.help.comchart")
     async def comchart(
         self,
         ctx: commands.Context,
         target_or_days: str | None = None,
         days: int | None = None,
     ) -> None:
-        """Chart successful custom command uses for a channel or the server
-
-        Days include today and the preceding UTC calendar days. The default target
-        is this channel. Channels accept mentions or IDs. Server reports require
-        a private moderator channel. Shows the top 10 commands plus Other.
-        """
         if target_or_days is None:
             await ctx.send_help(ctx.command)
             return
@@ -660,20 +685,28 @@ class CustomCommands(commands.Cog):
         )
         if not rows:
             await ctx.send(
-                "No recorded custom command uses in this period",
+                msg("custom_commands.cog.empty_chart"),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
-        scope = f"#{target.name}" if target is not None else "Server"
-        period = "Last day" if days == 1 else f"Last {days} days"
+        scope = (
+            msg("custom_commands.cog.channel_name", name=target.name)
+            if target is not None
+            else msg("custom_commands.cog.server")
+        )
+        period = (
+            msg("custom_commands.cog.last_day")
+            if days == 1
+            else msg("custom_commands.cog.last_days", days=days)
+        )
         chart = await asyncio.to_thread(
             render_ranked_donut_chart,
             rows[:10],
             other_count=sum(count for _, count in rows[10:]),
-            title=f"{scope} command usage - {period}",
+            title=msg("custom_commands.cog.chart_title", scope=scope, period=period),
             context_label=ctx.guild.name,
-            center_unit="uses",
-            donut_title="Command usage",
+            center_unit=msg("custom_commands.cog.chart_unit"),
+            donut_title=msg("custom_commands.cog.donut_title"),
             filename="comchart.png",
         )
         await ctx.send(file=chart, allowed_mentions=discord.AllowedMentions.none())
@@ -691,19 +724,17 @@ class CustomCommands(commands.Cog):
             target = ctx.guild.get_channel_or_thread(int(raw_id)) if raw_id.isdecimal() else None
             if target is None or not hasattr(target, "send"):
                 raise commands.UserFeedbackCheckFailure(
-                    "Choose a text channel or thread in this server"
+                    msg("custom_commands.cog.invalid_chart_channel")
                 )
         else:
             if days is not None or not token.isdecimal():
                 raise commands.UserFeedbackCheckFailure(
-                    "Use a number of days, or a channel or server followed by days"
+                    msg("custom_commands.cog.invalid_chart_arguments")
                 )
             days = int(token)
         today = datetime.now(timezone.utc).date()
         if days is None or not 1 <= days <= today.toordinal():
-            raise commands.UserFeedbackCheckFailure(
-                "Provide a positive number of days within the calendar range"
-            )
+            raise commands.UserFeedbackCheckFailure(msg("custom_commands.cog.invalid_days"))
         return target, days
 
     @staticmethod
@@ -711,27 +742,31 @@ class CustomCommands(commands.Cog):
         output_public = ctx.channel.permissions_for(ctx.guild.default_role).view_channel
         if target is None:
             if output_public:
-                raise commands.UserFeedbackCheckFailure("Run server reports in a private moderator channel")
+                raise commands.UserFeedbackCheckFailure(
+                    msg("custom_commands.cog.private_server_report")
+                )
             return
         permissions = target.permissions_for(ctx.author)
         if not permissions.view_channel:
-            raise commands.UserFeedbackCheckFailure("You can't view that channel")
+            raise commands.UserFeedbackCheckFailure(msg("custom_commands.cog.inaccessible_channel"))
         private_thread = isinstance(target, discord.Thread) and target.is_private()
         if output_public and (
             private_thread or not target.permissions_for(ctx.guild.default_role).view_channel
         ):
             raise commands.UserFeedbackCheckFailure(
-                "Run private-channel reports in a private moderator channel"
+                msg("custom_commands.cog.private_channel_report")
             )
         if private_thread and not permissions.manage_threads:
             try:
                 await target.fetch_member(ctx.author.id)
             except discord.NotFound as error:
-                raise commands.UserFeedbackCheckFailure("You can't view that thread") from error
+                raise commands.UserFeedbackCheckFailure(
+                    msg("custom_commands.cog.inaccessible_thread")
+                ) from error
 
     @customcom.command(name="raw")
+    @message_doc("custom_commands.help.cc_raw")
     async def cc_raw(self, ctx: commands.Context, command: str) -> None:
-        """Show exact stored responses without triggering mentions"""
         stored = await self.catalog.get(ctx.guild.id, command)
         if stored is None or not CustomCommandRuntime.can_use(
             stored, ctx.guild, ctx.author, ctx.channel,
@@ -755,7 +790,11 @@ class CustomCommands(commands.Cog):
             return
         pages = tuple(
             discord.Embed(
-                title=f"Response {index}/{len(stored.responses)}",
+                title=msg(
+                    "custom_commands.cog.response_page",
+                    index=index,
+                    responses_count=len(stored.responses),
+                ),
                 description=presentation.description,
             )
             for index, presentation in enumerate(presentations, start=1)
@@ -772,8 +811,8 @@ class CustomCommands(commands.Cog):
         )
 
     @customcom.command(name="search")
+    @message_doc("custom_commands.help.cc_search")
     async def cc_search(self, ctx: commands.Context, *, query: str) -> None:
-        """Search custom command names with fuzzy matching"""
         stored = self._listed_commands(ctx, await self.catalog.list_commands(ctx.guild.id))
         by_name = {command.name: command for command in stored}
         matches = rapidfuzz.process.extract(
@@ -787,28 +826,27 @@ class CustomCommands(commands.Cog):
             if score > FUZZY_MATCH_THRESHOLD
         ]
         if not accepted:
-            await ctx.send("No close matches were found")
+            await ctx.send(msg("custom_commands.cog.no_close_matches"))
             return
-        await self._send_command_list(ctx, accepted, title="Search results")
+        await self._send_command_list(
+            ctx, accepted, title=msg("custom_commands.cog.search_results")
+        )
 
     @customcom.command(name="list")
+    @message_doc("custom_commands.help.cc_list")
     async def cc_list(self, ctx: commands.Context) -> None:
-        """List all available custom commands"""
         await self._show_all_commands(ctx)
 
     async def _show_all_commands(self, ctx: commands.Context) -> None:
         stored = await self.catalog.list_commands(ctx.guild.id)
         if not stored:
-            await ctx.send(
-                f"There are no custom commands. Use "
-                f"`{ctx.clean_prefix}customcom create <name>` to add one"
-            )
+            await ctx.send(msg("custom_commands.cog.empty_catalog", clean_prefix=ctx.clean_prefix))
             return
         visible = self._listed_commands(ctx, stored)
         if not visible:
-            await ctx.send("No custom commands are available here")
+            await ctx.send(msg("custom_commands.cog.empty_list"))
             return
-        await self._send_command_list(ctx, visible, title="Custom Command List")
+        await self._send_command_list(ctx, visible, title=msg("custom_commands.cog.list_title"))
 
     @staticmethod
     def _listed_commands(ctx, stored):
@@ -829,16 +867,16 @@ class CustomCommands(commands.Cog):
         lines = []
         for command in stored:
             if command.access.hide_preview:
-                preview = "[redacted]"
+                preview = msg("custom_commands.cog.redacted")
             else:
                 preview = " ".join(command.responses[0].content.split())
                 if len(preview) > PREVIEW_LENGTH:
                     preview = preview[: PREVIEW_LENGTH - 3] + "..."
                 preview = discord.utils.escape_markdown(preview)
             name = discord.utils.escape_markdown(f"/cc {command.name}")
-            line = f"**{name}**"
+            line = msg("custom_commands.cog.list_name", name=name)
             if preview:
-                line = f"{line} - {preview}"
+                line = msg("custom_commands.cog.list_preview", line=line, preview=preview)
             lines.append(line)
         page_lines: list[tuple[str, ...]] = []
         current_page: list[str] = []
@@ -860,7 +898,9 @@ class CustomCommands(commands.Cog):
         embeds = []
         for index, page in enumerate(page_lines, start=1):
             embed = discord.Embed(title=title, description="\n".join(page))
-            embed.set_footer(text=f"Page {index}/{len(page_lines)}")
+            embed.set_footer(
+                text=msg("custom_commands.cog.page", index=index, page_lines_count=len(page_lines))
+            )
             embeds.append(embed)
         pages = tuple(embeds)
         view = CommandListView(
@@ -875,8 +915,8 @@ class CustomCommands(commands.Cog):
         )
 
     @customcom.command(name="show")
+    @message_doc("custom_commands.help.cc_show")
     async def cc_show(self, ctx: commands.Context, command_name: str) -> None:
-        """Show responses, weights, cooldowns, and metadata"""
         command = await self.catalog.get(ctx.guild.id, command_name)
         if command is None or not CustomCommandRuntime.can_use(
             command, ctx.guild, ctx.author, ctx.channel,
@@ -884,20 +924,32 @@ class CustomCommands(commands.Cog):
             await ctx.send(COMMAND_NOT_FOUND_MESSAGE)
             return
         member = ctx.guild.get_member(command.author_id)
-        author = str(member) if member is not None else command.author_name
+        if member is not None:
+            author = str(member)
+        elif command.author_id == DELETED_USER_ID:
+            author = msg("custom_commands.cog.deleted_user")
+        else:
+            author = command.author_name
         total_weight = sum(response.weight for response in command.responses)
         response_lines = []
         for index, response in enumerate(command.responses, start=1):
             probability = response.weight / total_weight
             response_lines.append(
-                f"{index}. weight {response.weight} ({probability:.1%})\n{response.content}"
+                msg(
+                    "custom_commands.cog.response_weight",
+                    index=index,
+                    weight=response.weight,
+                    probability=probability,
+                    content=response.content,
+                )
             )
-        header = (
-            f"Author: {author}\n"
-            f"Created: {discord.utils.format_dt(command.created_at)}\n"
-            f"Edited: {self._edited_time_label(command)}\n"
-            f"Revision: {command.revision}\n"
-            f"Cooldowns: {self._cooldown_label(command)}\n\n"
+        header = msg(
+            "custom_commands.cog.details",
+            author=author,
+            created_at=discord.utils.format_dt(command.created_at),
+            edited_time_label=self._edited_time_label(command),
+            revision=command.revision,
+            cooldown_label=self._cooldown_label(command),
         )
         pages = tuple(
             pagify(
@@ -907,7 +959,7 @@ class CustomCommands(commands.Cog):
         )
         embeds = [
             discord.Embed(
-                title=f"Custom command: {command.name}",
+                title=msg("custom_commands.cog.command_title", name=command.name),
                 description=page,
             )
             for page in pages
@@ -916,27 +968,25 @@ class CustomCommands(commands.Cog):
 
     @staticmethod
     def _cooldown_label(command: CustomCommand) -> str:
-        return (
-            ", ".join(
-                f"{scope}: {seconds}s"
-                for scope, seconds in sorted(command.cooldowns.items())
-            )
-            or "none"
-        )
+        return ", ".join(
+            msg("custom_commands.cog.cooldown_interval", scope=scope, seconds=seconds)
+            for scope, seconds in sorted(command.cooldowns.items())
+        ) or msg("custom_commands.cog.none")
 
     @staticmethod
     def _edited_time_label(command: CustomCommand) -> str:
         if command.edited_at is None:
-            return "never"
+            return msg("custom_commands.cog.never")
         return discord.utils.format_dt(command.edited_at)
 
     @customcom.group(
         name="create",
         aliases=["add"],
         invoke_without_command=True,
-        usage="[name] [text]",
+        usage=msg("custom_commands.usage.cc_create"),
     )
     @commands.has_permissions(manage_messages=True)
+    @message_doc("custom_commands.help.cc_create")
     async def cc_create(
         self,
         ctx: commands.Context,
@@ -944,14 +994,14 @@ class CustomCommands(commands.Cog):
         *,
         text: str | None = None,
     ) -> None:
-        """List simple and random creation, or pass a name to open a simple command"""
         if command is None:
-            await send_group_overview(ctx, title="Create a custom command")
+            await send_group_overview(ctx, title=msg("custom_commands.cog.create_title"))
             return
         await self._open_create_workflow(ctx, command, text)
 
-    @cc_create.command(name="simple", usage="<name> [text]")
+    @cc_create.command(name="simple", usage=msg("custom_commands.usage.cc_create_simple"))
     @commands.has_permissions(manage_messages=True)
+    @message_doc("custom_commands.help.cc_create_simple")
     async def cc_create_simple(
         self,
         ctx: commands.Context,
@@ -959,17 +1009,16 @@ class CustomCommands(commands.Cog):
         *,
         text: str | None = None,
     ) -> None:
-        """Open a creation thread, optionally seeded with one response"""
         await self._open_create_workflow(ctx, command, text)
 
-    @cc_create.command(name="random", usage="<name>")
+    @cc_create.command(name="random", usage=msg("custom_commands.usage.cc_create_random"))
     @commands.has_permissions(manage_messages=True)
+    @message_doc("custom_commands.help.cc_create_random")
     async def cc_create_random(
         self,
         ctx: commands.Context,
         command: str,
     ) -> None:
-        """Open a creation thread for multiple weighted responses"""
         await self._open_create_workflow(ctx, command, None)
 
     async def _open_create_workflow(
@@ -983,12 +1032,15 @@ class CustomCommands(commands.Cog):
         except CatalogError as error:
             raise commands.UserFeedbackCheckFailure(str(error)) from error
         if normalized in (*self.bot.all_commands, *commands.RESERVED_COMMAND_NAMES):
-            await ctx.send("A bot command already uses that name")
+            await ctx.send(msg("custom_commands.cog.name_reserved"))
             return
         if await self.catalog.get(ctx.guild.id, normalized) is not None:
             await ctx.send(
-                f"This command already exists. Use "
-                f"`{ctx.clean_prefix}customcom edit {normalized}`"
+                msg(
+                    "custom_commands.cog.name_exists",
+                    clean_prefix=ctx.clean_prefix,
+                    normalized=normalized,
+                )
             )
             return
         draft = WorkflowDraft(name=normalized)
@@ -998,6 +1050,7 @@ class CustomCommands(commands.Cog):
 
     @customcom.command(name="edit")
     @commands.has_permissions(manage_messages=True)
+    @message_doc("custom_commands.help.cc_edit")
     async def cc_edit(
         self,
         ctx: commands.Context,
@@ -1005,7 +1058,6 @@ class CustomCommands(commands.Cog):
         *,
         text: str | None = None,
     ) -> None:
-        """Open a thread to edit an existing custom command"""
         stored = await self.catalog.get(ctx.guild.id, command)
         if stored is None:
             await ctx.send(COMMAND_NOT_FOUND_MESSAGE)
@@ -1018,6 +1070,7 @@ class CustomCommands(commands.Cog):
 
     @customcom.command(name="cooldown")
     @commands.has_permissions(manage_messages=True)
+    @message_doc("custom_commands.help.cc_cooldown")
     async def cc_cooldown(
         self,
         ctx: commands.Context,
@@ -1026,13 +1079,14 @@ class CustomCommands(commands.Cog):
         *,
         per: str = "member",
     ) -> None:
-        """Show, set, or remove a member, channel, or guild cooldown"""
         stored = await self.catalog.get(ctx.guild.id, command)
         if stored is None:
             await ctx.send(COMMAND_NOT_FOUND_MESSAGE)
             return
         if cooldown is None:
-            await ctx.send(f"Cooldowns: {self._cooldown_label(stored)}")
+            await ctx.send(
+                msg("custom_commands.cog.cooldowns", cooldown_label=self._cooldown_label(stored))
+            )
             return
         normalized_scope = per.casefold()
         scope = {"server": "guild", "user": "member"}.get(
@@ -1040,7 +1094,7 @@ class CustomCommands(commands.Cog):
             normalized_scope,
         )
         if scope not in {"member", "channel", "guild"}:
-            await ctx.send("Cooldown scope must be member, channel, or guild")
+            await ctx.send(msg("custom_commands.cog.invalid_cooldown_scope"))
             return
         cooldowns = dict(stored.cooldowns)
         if cooldown <= 0:
@@ -1058,26 +1112,29 @@ class CustomCommands(commands.Cog):
             )
         except StaleRevision as error:
             raise commands.UserFeedbackCheckFailure(
-                "This command changed while you were editing the cooldown, try again"
+                msg("custom_commands.cog.stale_cooldown")
             ) from error
         await self._log_moderation_action(
             ctx.guild,
-            f"{ctx.author} updated cooldowns for custom command `{updated.name}`",
+            msg("custom_commands.cog.cooldown_log", author=ctx.author, name=updated.name),
         )
 
     @customcom.command(name="delete", aliases=["del", "remove"])
     @commands.has_permissions(manage_messages=True)
+    @message_doc("custom_commands.help.cc_delete")
     async def cc_delete(self, ctx: commands.Context, command: str) -> None:
-        """Review and delete a custom command"""
         stored = await self.catalog.get(ctx.guild.id, command)
         if stored is None:
             await ctx.send(COMMAND_NOT_FOUND_MESSAGE)
             return
         embed = discord.Embed(
-            title="Delete custom command?",
+            title=msg("custom_commands.cog.delete_title"),
             description=(
-                f"Command: `{stored.name}`\nResponses: {len(stored.responses)}\n"
-                "This cannot be undone"
+                msg(
+                    "custom_commands.cog.delete_confirmation",
+                    name=stored.name,
+                    responses_count=len(stored.responses),
+                )
             ),
         )
         view = DeleteConfirmationView(

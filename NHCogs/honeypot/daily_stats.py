@@ -8,6 +8,8 @@ from datetime import date, datetime, time, timedelta, timezone
 
 import discord
 
+from NHCogs.messages import message as discord_text
+
 from .detection_cases import DailyStatsSnapshot
 from .settings import GuildSettings
 
@@ -58,26 +60,24 @@ def build_embed(
 ) -> discord.Embed:
     embed = discord.Embed(
         title=(
-            f"Daily summary preview - {report_date.isoformat()} UTC"
+            discord_text("honeypot.daily_stats.daily_summary_preview_utc", isoformat=report_date.isoformat())
             if preview
-            else f"Honeypot daily summary - {report_date.isoformat()} UTC"
+            else discord_text("honeypot.daily_stats.honeypot_daily_summary_utc", isoformat=report_date.isoformat())
         ),
         color=discord.Color.blue(),
     )
     embed.add_field(
-        name="Honeypot",
+        name=discord_text("honeypot.daily_stats.honeypot"),
         value=(
-            f"Detections: {stats.detections}\n"
-            f"Automated bans: {stats.automated_bans}\n"
-            f"Manual bans: {stats.manual_bans}"
+            discord_text("honeypot.daily_stats.detections_automated_bans_manual_bans", detections=stats.detections, automated_bans=stats.automated_bans, manual_bans=stats.manual_bans)
         ),
         inline=False,
     )
-    joinwatch_summary = f"Shadowbans: {stats.shadowbans}\nBans: {stats.joinwatch_bans}"
+    joinwatch_summary = discord_text("honeypot.daily_stats.shadowbans_bans", shadowbans=stats.shadowbans, joinwatch_bans=stats.joinwatch_bans)
     if preview or stats.wave_guests > 0:
-        joinwatch_summary += f"\nExtra party guests {_wave_guest_emoji(bot)}: {stats.wave_guests}"
+        joinwatch_summary += discord_text("honeypot.daily_stats.extra_party_guests", wave_guest_emoji=_wave_guest_emoji(bot), wave_guests=stats.wave_guests)
     embed.add_field(
-        name="JoinWatch",
+        name=discord_text("honeypot.daily_stats.joinwatch"),
         value=joinwatch_summary,
         inline=False,
     )
@@ -103,7 +103,7 @@ async def _publish_guild(
         return
     channel = cog._get_text_channel_or_thread(guild, settings.daily_stats_channel)
     if channel is None:
-        raise RuntimeError("configured daily statistics channel is unavailable")
+        raise RuntimeError(discord_text("honeypot.daily_stats.configured_daily_statistics_channel_is_unavailable"))
     stats = await asyncio.to_thread(
         cog._case_store.get_daily_stats,
         guild.id,
@@ -144,7 +144,7 @@ async def publish_completed_day(cog, now: datetime) -> None:
                 await cog._record_operational_failure(
                     guild.id,
                     "daily_stats_publish",
-                    f"Could not publish daily statistics for {report_date.isoformat()}: {error}",
+                    discord_text("honeypot.daily_stats.could_not_publish_daily_statistics_for", isoformat=report_date.isoformat(), error=error),
                 )
             except Exception:
                 log.exception(

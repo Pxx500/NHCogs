@@ -25,6 +25,8 @@ from NHCogs.gateway_capabilities import (
     describe_incomplete_member_cache,
     require,
 )
+from NHCogs.messages import message as discord_text
+from NHCogs.messages import message_doc
 
 from ..command_overview import send_group_overview
 from ..operational_errors import OperationalFailure
@@ -44,6 +46,7 @@ from .achievement_store import (
     StargateProofAssignment,
 )
 from .achievement_sync import (
+    ACHIEVEMENT_SYNC_CONFIRMATION,
     DiscordRoleSnapshot,
     build_discord_priority_plan,
     build_discord_role_backup,
@@ -155,22 +158,30 @@ STARGATE_EMOJI_NAME = "stargate"
 STARGATE_EMOJI_ID = 769315278953381928
 MAX_GATE_INCREMENT_CANDIDATES = 25
 MAX_ACHIEVEMENT_RECIPIENTS = 25
+ROLE_ANALYTICS_STATUS_LABELS = {
+    SyncStatus.DISABLED.value: discord_text("nhmisc_role_analytics.analytics_status_disabled"),
+    SyncStatus.NEEDS_RECONCILIATION.value: discord_text("nhmisc_role_analytics.analytics_status_needs_reconciliation"),
+    SyncStatus.SYNCING.value: discord_text("nhmisc_role_analytics.analytics_status_syncing"),
+    SyncStatus.READY.value: discord_text("nhmisc_role_analytics.analytics_status_ready"),
+    SyncStatus.RETRYING.value: discord_text("nhmisc_role_analytics.analytics_status_retrying"),
+    SyncStatus.FAILED.value: discord_text("nhmisc_role_analytics.analytics_status_failed"),
+}
 TIER_DISTRIBUTION_ROLES = (
-    ("Stone", "stoneTier", 757571320945967205, 757645112267243541),
-    ("Steam", "steamTier", 757571510880829540, 757643319265460224),
-    ("LV", "lvTier", 757571726790885378, 630848584539045926),
-    ("MV", "mvTier", 757571761159012383, 631180331839389738),
-    ("HV", "hvTier", 757571801961201714, 631180321727184896),
-    ("EV", "evTier", 757571842209873991, 631180312906563594),
-    ("IV", "ivTier", 757571883268046908, 631180295252738099),
-    ("LuV", "luvTier", 757571961114066994, 631180266982866986),
-    ("ZPM", "zpmTier", 757571992500305962, 631180246837624852),
-    ("UV", "uvTier", 757572023269720078, 631180223928336414),
-    ("UHV", "uhvTier", 757572062058643467, 631180193960296478),
-    ("UEV", "uevTier", 888133083931476009, 631180158262575174),
-    ("UIV", "uivTier", 888133292547772467, 631180143385247754),
-    ("UMV", "umvTier", 888133377620852776, 631180120782012426),
-    ("UXV", "uxvTier", 888133463461494864, 631180089782042625),
+    (discord_text("nhmisc_role_analytics.tier_name_stone"), "stoneTier", 757571320945967205, 757645112267243541),
+    (discord_text("nhmisc_role_analytics.tier_name_steam"), "steamTier", 757571510880829540, 757643319265460224),
+    (discord_text("nhmisc_role_analytics.tier_name_lv"), "lvTier", 757571726790885378, 630848584539045926),
+    (discord_text("nhmisc_role_analytics.tier_name_mv"), "mvTier", 757571761159012383, 631180331839389738),
+    (discord_text("nhmisc_role_analytics.tier_name_hv"), "hvTier", 757571801961201714, 631180321727184896),
+    (discord_text("nhmisc_role_analytics.tier_name_ev"), "evTier", 757571842209873991, 631180312906563594),
+    (discord_text("nhmisc_role_analytics.tier_name_iv"), "ivTier", 757571883268046908, 631180295252738099),
+    (discord_text("nhmisc_role_analytics.tier_name_luv"), "luvTier", 757571961114066994, 631180266982866986),
+    (discord_text("nhmisc_role_analytics.tier_name_zpm"), "zpmTier", 757571992500305962, 631180246837624852),
+    (discord_text("nhmisc_role_analytics.tier_name_uv"), "uvTier", 757572023269720078, 631180223928336414),
+    (discord_text("nhmisc_role_analytics.tier_name_uhv"), "uhvTier", 757572062058643467, 631180193960296478),
+    (discord_text("nhmisc_role_analytics.tier_name_uev"), "uevTier", 888133083931476009, 631180158262575174),
+    (discord_text("nhmisc_role_analytics.tier_name_uiv"), "uivTier", 888133292547772467, 631180143385247754),
+    (discord_text("nhmisc_role_analytics.tier_name_umv"), "umvTier", 888133377620852776, 631180120782012426),
+    (discord_text("nhmisc_role_analytics.tier_name_uxv"), "uxvTier", 888133463461494864, 631180089782042625),
 )
 
 
@@ -184,8 +195,12 @@ def _require_guild_role(
     role = guild.get_role(role_id)
     if role is None:
         raise commands.UserFeedbackCheckFailure(
-            f"{report_name} is misconfigured: {role_label} role "
-            f"({role_id}) was not found in this server"
+            discord_text(
+                'nhmisc.is_misconfigured_role_was_not_found_in',
+                report_name=report_name,
+                role_label=role_label,
+                role_id=role_id,
+            )
         )
     return role
 
@@ -237,20 +252,20 @@ def _format_reconciliation_report(
     status_line: str,
 ) -> str:
     """Build a reconciliation notice, keeping skip lines inside Discord's limit."""
-    skipped = "unknown" if skips is None else str(len(skips))
-    corrected_text = "unknown" if corrected is None else str(corrected)
+    skipped = discord_text('nhmisc_achievements.unknown') if skips is None else str(len(skips))
+    corrected_text = discord_text('nhmisc_achievements.unknown') if corrected is None else str(corrected)
     lines = [
-        f"Achievement role reconciliation {'failed' if aborted else 'complete'}",
-        f"Members corrected: {corrected_text}",
-        f"Members skipped: {skipped}",
+        discord_text('nhmisc_achievements.achievement_role_reconciliation', aborted=discord_text("nhmisc_achievements.reconciliation_failed") if aborted else discord_text("nhmisc_achievements.reconciliation_complete")),
+        discord_text('nhmisc_achievements.members_corrected', corrected_text=corrected_text),
+        discord_text('nhmisc_achievements.members_skipped', skipped=skipped),
     ]
     if skips:
-        lines.append("Skipped:")
+        lines.append(discord_text('nhmisc_achievements.skipped'))
         for shown, skip in enumerate(skips):
-            line = f"{skip.user_id} {skip.subject}: {skip.error}"
+            line = discord_text("nhmisc_achievements.reconciliation_skip_line", user_id=skip.user_id, subject=skip.subject, error=skip.error)
             used = sum(len(item) + 1 for item in lines)
             if shown >= 20 or used + len(line) > 1700:
-                lines.append(f"and {len(skips) - shown} more")
+                lines.append(discord_text('nhmisc_achievements.and_more', skips_count=len(skips) - shown))
                 break
             lines.append(line)
     if status_line:
@@ -299,15 +314,13 @@ def _parse_gate_proof_targets(targets: str, *, line_number: int) -> tuple[int, .
         match = _GATE_PROOF_BATCH_TARGET.match(targets, position)
         if match is None:
             raise ValueError(
-                f"Gate proof batch line {line_number} must use: "
-                "number space link optional user mentions or IDs"
+                discord_text('nhmisc_achievements.gate_proof_batch_line_must_use_number', line_number=line_number)
             )
         user_ids.append(int(match.group(1) or match.group(2)))
         position = match.end()
     if not user_ids:
         raise ValueError(
-            f"Gate proof batch line {line_number} must use: "
-            "number space link optional user mentions or IDs"
+            discord_text('nhmisc_achievements.gate_proof_batch_line_must_use_number', line_number=line_number)
         )
     return tuple(user_ids)
 
@@ -327,13 +340,12 @@ def _parse_gate_proof_batch(
         match = _GATE_PROOF_BATCH_LINE.fullmatch(line)
         if match is None:
             raise ValueError(
-                f"Gate proof batch line {line_number} must use: "
-                "number space link optional user mentions or IDs"
+                discord_text('nhmisc_achievements.gate_proof_batch_line_must_use_number', line_number=line_number)
             )
         ordinal = int(match.group(1))
         source_guild_id = int(match.group(3))
         if source_guild_id != expected_guild_id:
-            raise ValueError("Gate proof links must point to the current server")
+            raise ValueError(discord_text('nhmisc_achievements.gate_proof_links_must_point_to_the'))
         target_text = match.group(6)
         user_ids: tuple[int | None, ...] = (
             _parse_gate_proof_targets(target_text, line_number=line_number)
@@ -343,9 +355,9 @@ def _parse_gate_proof_batch(
         for user_id in user_ids:
             assignment = (user_id, ordinal)
             if assignment in assignments:
-                target = f"<@{user_id}>" if user_id is not None else "the author"
+                target = discord_text('nhmisc_achievements.text', user_id=user_id) if user_id is not None else discord_text('nhmisc_achievements.the_author')
                 raise ValueError(
-                    f"Gate {ordinal} appears more than once for {target}"
+                    discord_text('nhmisc_achievements.gate_appears_more_than_once_for', ordinal=ordinal, target=target)
                 )
             assignments.add(assignment)
             entries.append(
@@ -456,7 +468,7 @@ def _gate_increment_custom_achievement_definitions(
     )
     if len(eligible) > 25:
         raise commands.UserFeedbackCheckFailure(
-            "Gate increment supports at most 25 custom achievements"
+            discord_text('nhmisc_achievements.gate_increment_supports_at_most_25_custom')
         )
     return eligible
 
@@ -502,14 +514,14 @@ def _validate_gate_increment_output_limits(
             log_awards = []
             if member.solo_awarded:
                 awards.append(f"<@&{SINGLEPLAYER_GATE_COMPLETED_ROLE_ID}>")
-                log_awards.append("Solo Gater")
+                log_awards.append(discord_text('nhmisc_achievements.solo_gater'))
             labels = _gate_increment_custom_award_labels(snapshot, member)
             awards.extend(labels)
             log_awards.extend(labels)
             public_lines.append(f"<@{member.user_id}> " + " ".join(awards))
             if not member.moderation_logged:
                 gate_number = GATE_TIER_ROLE_IDS.index(member.target_role_id) + 1
-                log_line = f"<@{member.user_id}> Gate {gate_number}"
+                log_line = discord_text('nhmisc_achievements.gate', user_id=member.user_id, gate_number=gate_number)
                 if log_awards:
                     log_line += " + " + " + ".join(log_awards)
                 log_lines.append(log_line)
@@ -525,30 +537,31 @@ def _validate_gate_increment_output_limits(
         log_awards = []
         if plan.grant_solo:
             awards.append(f"<@&{SINGLEPLAYER_GATE_COMPLETED_ROLE_ID}>")
-            log_awards.append("Solo Gater")
+            log_awards.append(discord_text('nhmisc_achievements.solo_gater'))
         awards.extend(achievement_labels)
         log_awards.extend(achievement_labels)
         public_lines.append(f"<@{plan.user_id}> " + " ".join(awards))
         gate_number = GATE_TIER_ROLE_IDS.index(plan.target_role_id) + 1
-        log_line = f"<@{plan.user_id}> Gate {gate_number}"
+        log_line = discord_text('nhmisc_achievements.gate', user_id=plan.user_id, gate_number=gate_number)
         if log_awards:
             log_line += " + " + " + ".join(log_awards)
         log_lines.append(log_line)
-    public_content = "🎉 **Congratulations!**\n" + "\n".join(public_lines)
+    public_content = discord_text('nhmisc_achievements.congratulations') + "\n".join(public_lines)
     source_url = (
         "https://discord.com/channels/"
         f"{source_message.guild.id}/{source_message.channel.id}/{source_message.id}"
     )
     log_content = (
-        "Gate incremented\n"
-        f"Moderator: <@{moderator_id}>\n"
-        f"Members: {', '.join(log_lines)}\n"
-        f"Source: {source_url}"
+        discord_text(
+            'nhmisc_achievements.gate_incremented_moderator_members_source',
+            moderator_id=moderator_id,
+            log_lines=', '.join(log_lines),
+            source_url=source_url,
+        )
     )
     if max(len(public_content), len(log_content)) > DISCORD_MESSAGE_CONTENT_LIMIT:
         raise commands.UserFeedbackCheckFailure(
-            "The combined Gate increment is too large for one Discord message. "
-            "Select fewer users or achievements, or use a new source message"
+            discord_text('nhmisc_achievements.the_combined_gate_increment_is_too_large')
         )
 
 
@@ -556,7 +569,7 @@ def _validate_gate_increment_configuration(guild) -> tuple:
     bot_member = guild.me
     permissions = getattr(bot_member, "guild_permissions", None)
     if bot_member is None or not permissions or not permissions.manage_roles:
-        raise commands.UserFeedbackCheckFailure("I need Manage Roles permission")
+        raise commands.UserFeedbackCheckFailure(discord_text('nhmisc_achievements.i_need_manage_roles_permission'))
 
     roles = []
     for role_id in GATE_TIER_ROLE_IDS:
@@ -567,7 +580,7 @@ def _validate_gate_increment_configuration(guild) -> tuple:
             or role.position >= bot_member.top_role.position
         ):
             raise commands.UserFeedbackCheckFailure(
-                "Gate roles are configured incorrectly"
+                discord_text('nhmisc_achievements.gate_roles_are_configured_incorrectly')
             )
         roles.append(role)
     return tuple(roles)
@@ -575,7 +588,7 @@ def _validate_gate_increment_configuration(guild) -> tuple:
 
 def _plan_gate_revoke_roles(guild, member, current_count: int) -> tuple:
     if not 1 <= current_count <= len(GATE_TIER_ROLE_IDS):
-        raise commands.UserFeedbackCheckFailure("Stored Gate progress is invalid")
+        raise commands.UserFeedbackCheckFailure(discord_text('nhmisc_achievements.stored_gate_progress_is_invalid'))
     _validate_gate_increment_configuration(guild)
     current_role_ids = tuple(role.id for role in member.roles)
     current_gate_role_ids = {
@@ -583,7 +596,7 @@ def _plan_gate_revoke_roles(guild, member, current_count: int) -> tuple:
     }
     if current_gate_role_ids != {GATE_TIER_ROLE_IDS[current_count - 1]}:
         raise commands.UserFeedbackCheckFailure(
-            "This user's Gate role is out of sync"
+            discord_text('nhmisc_achievements.this_user_s_gate_role_is_out')
         )
     original_roles = tuple(
         role for role in member.roles if role.id != guild.default_role.id
@@ -600,13 +613,13 @@ def _plan_gate_revoke_roles(guild, member, current_count: int) -> tuple:
     desired_roles = tuple(guild.get_role(role_id) for role_id in desired_role_ids)
     if any(role is None for role in desired_roles):
         raise commands.UserFeedbackCheckFailure(
-            "Gate roles are configured incorrectly"
+            discord_text('nhmisc_achievements.gate_roles_are_configured_incorrectly')
         )
     return target_count, original_roles, desired_roles
 
 
 class NHMisc(commands.Cog):
-    """Miscellaneous small utilities for Red-DiscordBot."""
+    __doc__ = discord_text('nhmisc.help.NHMisc')
 
     CONFIG_IDENTIFIER = NHMISC_CONFIG_IDENTIFIER
     QUIESCENT_UNLOAD_VERSION = 1
@@ -671,7 +684,7 @@ class NHMisc(commands.Cog):
     def _init_gate_commands(self) -> None:
         self._gate_revoke_slash_command = discord.app_commands.Command(
             name="gaterevoke",
-            description="Revoke one of a member's Gates",
+            description=discord_text('nhmisc_achievements.revoke_one_of_a_member_s_gates'),
             callback=self._gate_revoke_slash,
         )
         self._gate_revoke_slash_command.default_permissions = discord.Permissions(
@@ -688,7 +701,7 @@ class NHMisc(commands.Cog):
         self._gate_revoke_user_context_menu.guild_only = True
         self._achievements_slash_command = discord.app_commands.Command(
             name="achievements",
-            description="Show a member's achievements",
+            description=discord_text('nhmisc_achievements.show_a_member_s_achievements'),
             callback=self._achievements_slash,
         )
         self._achievements_slash_command.guild_only = True
@@ -828,7 +841,7 @@ class NHMisc(commands.Cog):
         try:
             dashboard = await thread.fetch_message(record.dashboard_message_id)
             await dashboard.edit(
-                content="Bot Proxy session: Interrupted",
+                content=discord_text('nhmisc_bot_proxy.bot_proxy_session_interrupted'),
                 view=None,
             )
         finally:
@@ -859,8 +872,8 @@ class NHMisc(commands.Cog):
 
     def runtime_health_issues(self) -> tuple[str, ...]:
         required_tasks = (
-            (self._activity_task, "activity midnight task"),
-            (self._role_analytics_daily_task, "role analytics daily task"),
+            (self._activity_task, discord_text('nhmisc.activity_midnight_task')),
+            (self._role_analytics_daily_task, discord_text('nhmisc.role_analytics_daily_task')),
         )
         return tuple(
             issue
@@ -896,7 +909,7 @@ class NHMisc(commands.Cog):
                 await asyncio.gather(*tasks, return_exceptions=True)
             for state in self._achievement_reconciliations.values():
                 if state.task is not None and state.message is not None:
-                    content = state.message.content.rsplit("\n", 1)[0] + "\nRetry cancelled"
+                    content = state.message.content.rsplit("\n", 1)[0] + discord_text('nhmisc.retry_cancelled')
                     await self._publish_achievement_reconciliation(state.message.guild, state, content)
             self._achievement_reconciliations.clear()
             await analytics_shutdown
@@ -960,7 +973,7 @@ class NHMisc(commands.Cog):
     async def _resolve_guild_members(
         guild: discord.Guild,
         *,
-        timeout_message: str = "Fetching the member list timed out. Try again later",
+        timeout_message: str = discord_text('nhmisc.fetching_the_member_list_timed_out_try'),
     ) -> tuple[tuple[discord.Member, ...] | None, str | None]:
         chunked_members = None
         if (
@@ -989,7 +1002,7 @@ class NHMisc(commands.Cog):
         if members is None or reported_member_count is None:
             detail = member_issue or describe_incomplete_member_cache(guild)
             raise commands.UserFeedbackCheckFailure(
-                f"Discord member cache is incomplete ({detail}), run `[p]rolesync` first"
+                discord_text('nhmisc_achievements.discord_member_cache_is_incomplete_run_p', detail=detail)
             )
         cached_member_count = len(members)
 
@@ -1008,7 +1021,7 @@ class NHMisc(commands.Cog):
             return None
         if analytics_member_count != len(cached_non_bot_members):
             raise commands.UserFeedbackCheckFailure(
-                "Role analytics member count does not match Discord. Run `[p]rolesync` first"
+                discord_text('nhmisc_achievements.role_analytics_member_count_does_not_match')
             )
         if await self._achievement_store.is_bootstrapped(guild_id):
             definitions = await self._achievement_store.list_definitions(guild_id)
@@ -1022,7 +1035,7 @@ class NHMisc(commands.Cog):
             *(definition.role_id for definition in bound_definitions),
         )
         if any(guild.get_role(role_id) is None for role_id in role_ids):
-            raise commands.UserFeedbackCheckFailure("Achievement roles are configured incorrectly")
+            raise commands.UserFeedbackCheckFailure(discord_text('nhmisc_achievements.achievement_roles_are_configured_incorrectly'))
         users_by_role = await self._role_analytics_users_with_roles(
             guild_id,
             role_ids,
@@ -1044,7 +1057,7 @@ class NHMisc(commands.Cog):
         )
         if users_by_role != cached_users_by_role:
             raise commands.UserFeedbackCheckFailure(
-                "Role analytics role holders do not match Discord. Run `[p]rolesync` first"
+                discord_text('nhmisc_achievements.role_analytics_role_holders_do_not_match')
             )
         gate_role_count = len(GATE_TIER_ROLE_IDS)
         return build_discord_role_snapshot(
@@ -1131,9 +1144,9 @@ class NHMisc(commands.Cog):
                 state.retry_at = int(time.time()) + (30 if capability_wait else ACHIEVEMENT_RETRY_SECONDS)
                 state.task = asyncio.create_task(self._retry_achievement_roles(guild, state))
             if retry or (pending and not unsuccessful):
-                status_line = "Retry failed" if unsuccessful else "Retry completed"
+                status_line = discord_text('nhmisc_achievements.retry_failed') if unsuccessful else discord_text('nhmisc_achievements.retry_completed')
             elif unsuccessful:
-                status_line = f"Retrying <t:{state.retry_at}:R>"
+                status_line = discord_text('nhmisc_achievements.retrying_t_r', retry_at=state.retry_at)
             else:
                 status_line = ""
             content = _format_reconciliation_report(
@@ -1144,8 +1157,7 @@ class NHMisc(commands.Cog):
             )
             if capability_wait:
                 content = (
-                    "Achievement role reconciliation paused: member data is unavailable\n\n"
-                    "Pending work is preserved and will be retried"
+                    discord_text('nhmisc_achievements.achievement_role_reconciliation_paused_member_data_is')
                 )
             # A crash already pings through the operational error report.
             # Skip-only retries ping with a new message; edits never ping.
@@ -1190,7 +1202,7 @@ class NHMisc(commands.Cog):
                     state.message = message
                 return
             if state.message.channel.permissions_for(guild.default_role).view_channel:
-                raise commands.UserFeedbackCheckFailure("The error channel is now public")
+                raise commands.UserFeedbackCheckFailure(discord_text('nhmisc_achievements.the_error_channel_is_now_public'))
             state.message = await state.message.edit(
                 content=content, allowed_mentions=discord.AllowedMentions.none(),
             )
@@ -1231,7 +1243,7 @@ class NHMisc(commands.Cog):
             ),
         )
         if users_by_role is None:
-            raise AnalyticsUnavailableError("Role analytics are unavailable")
+            raise AnalyticsUnavailableError(discord_text('nhmisc_achievements.role_analytics_are_unavailable'))
         gate_role_count = len(GATE_TIER_ROLE_IDS)
         actual_gate_roles: dict[int, set[int]] = {}
         for role_id, user_ids in zip(
@@ -1259,7 +1271,7 @@ class NHMisc(commands.Cog):
                     guild,
                     member,
                     completed_count,
-                    reason="Achievement database reconciliation",
+                    reason=discord_text('nhmisc_achievements.achievement_database_reconciliation'),
                 ):
                     corrected += 1
             except discord.NotFound:
@@ -1277,7 +1289,7 @@ class NHMisc(commands.Cog):
                 skips.append(
                     ReconciliationSkip(
                         user_id=user_id,
-                        subject="Gate",
+                        subject=discord_text("nhmisc_achievements.gate_reconciliation_subject"),
                         error=_exception_label(error),
                     )
                 )
@@ -1303,7 +1315,7 @@ class NHMisc(commands.Cog):
                         member,
                         add_role_ids=(definition.role_id,) if should_have_role else (),
                         remove_role_ids=() if should_have_role else (definition.role_id,),
-                        reason="Achievement database reconciliation",
+                        reason=discord_text('nhmisc_achievements.achievement_database_reconciliation'),
                     )
                     corrected += 1
                 except discord.NotFound:
@@ -1320,7 +1332,7 @@ class NHMisc(commands.Cog):
                         user_id,
                     )
                     subject = (
-                        "Solo Gater"
+                        discord_text('nhmisc_achievements.solo_gater')
                         if definition.key == SOLO_GATER_KEY
                         else definition.display_name
                     )
@@ -1342,7 +1354,7 @@ class NHMisc(commands.Cog):
         reason: str,
     ) -> bool:
         if not 0 <= completed_count <= len(GATE_TIER_ROLE_IDS):
-            raise commands.UserFeedbackCheckFailure("Gate projection exceeds configured tiers")
+            raise commands.UserFeedbackCheckFailure(discord_text('nhmisc_achievements.gate_projection_exceeds_configured_tiers'))
         _validate_gate_increment_configuration(guild)
         current_role_ids = tuple(role.id for role in member.roles)
         non_gate_role_ids = tuple(
@@ -1367,7 +1379,7 @@ class NHMisc(commands.Cog):
         desired_roles = [guild.get_role(role_id) for role_id in desired_role_ids]
         if any(role is None for role in desired_roles):
             raise commands.UserFeedbackCheckFailure(
-                "Gate roles are configured incorrectly"
+                discord_text('nhmisc_achievements.gate_roles_are_configured_incorrectly')
             )
         await member.edit(roles=desired_roles, reason=reason)
         return True
@@ -1380,10 +1392,7 @@ class NHMisc(commands.Cog):
                 if not await self._achievement_store.is_bootstrapped(guild.id):
                     await self._send_error_notice(
                         guild,
-                        "Achievement initialization is required\n\n"
-                        "The achievement database has not been initialized from the "
-                        "current Discord roles.\n"
-                        "Run `[p]rolesync discord`",
+                        discord_text('nhmisc.achievement_initialization_is_required_the_achievement_database'),
                         ping=False,
                     )
                     continue
@@ -1391,7 +1400,7 @@ class NHMisc(commands.Cog):
         except Exception as error:
             log.exception("Failed to reconcile role analytics on startup")
             await self._report_operational_error_for_guilds(
-                "startup role reconciliation",
+                discord_text('nhmisc.startup_role_reconciliation'),
                 error,
             )
 
@@ -1409,7 +1418,7 @@ class NHMisc(commands.Cog):
             except Exception as error:
                 log.exception("Failed to run daily role analytics reconciliation")
                 await self._report_operational_error_for_guilds(
-                    "daily role reconciliation",
+                    discord_text('nhmisc.daily_role_reconciliation'),
                     error,
                 )
 
@@ -1435,7 +1444,7 @@ class NHMisc(commands.Cog):
                 except Exception as error:
                     log.exception("Failed to reconcile achievement roles after resume")
                     await self._report_operational_error_for_guilds(
-                        "resume role reconciliation",
+                        discord_text('nhmisc.resume_role_reconciliation'),
                         error,
                     )
                 if not getattr(self, "_resume_reconcile_pending", False):
@@ -1509,9 +1518,9 @@ class NHMisc(commands.Cog):
         public_defer: bool,
     ) -> None:
         if isinstance(error, asyncio.TimeoutError):
-            message = "Achievement data is busy. Try again in a moment"
+            message = discord_text('nhmisc_achievements.achievement_data_is_busy_try_again_in')
         else:
-            message = "Achievement data could not be loaded. Try again later"
+            message = discord_text('nhmisc_achievements.achievement_data_could_not_be_loaded_try')
         try:
             await self._send_achievement_interaction_error(
                 interaction,
@@ -1568,7 +1577,7 @@ class NHMisc(commands.Cog):
         action = "achievements slash"
         if interaction.guild is None:
             await interaction.response.send_message(
-                "This command can only be used in a server",
+                discord_text('nhmisc_achievements.this_command_can_only_be_used_in'),
                 ephemeral=True,
             )
             return
@@ -1607,7 +1616,7 @@ class NHMisc(commands.Cog):
         action = "view achievements context action"
         if interaction.guild is None:
             await interaction.response.send_message(
-                "This action can only be used in a server",
+                discord_text('nhmisc_achievements.this_action_can_only_be_used_in'),
                 ephemeral=True,
             )
             return
@@ -1643,7 +1652,7 @@ class NHMisc(commands.Cog):
         if not is_bootstrapped:
             await self._send_achievement_interaction_error(
                 interaction,
-                "Achievement data is still initializing",
+                discord_text('nhmisc_achievements.achievement_data_is_still_initializing'),
                 public_defer=False,
             )
             return
@@ -1681,14 +1690,18 @@ class NHMisc(commands.Cog):
         profile: AchievementProfile,
         definitions,
     ) -> discord.Embed:
-        embed = discord.Embed(title=f"Achievements — {user.display_name}")
-        stargate_lines = [f"Stargates: {profile.stargate_count}"]
+        embed = discord.Embed(title=discord_text('nhmisc_achievements.achievements', user_display_name=user.display_name))
+        stargate_lines = [discord_text('nhmisc_achievements.stargates', stargate_count=profile.stargate_count)]
         if profile.stargate_proofs:
             proof_links = [
                 (
-                    f"[Stargate {proof.ordinal}](https://discord.com/channels/"
-                    f"{guild_id}/"
-                    f"{proof.source_channel_id}/{proof.source_message_id})"
+                    discord_text(
+                        'nhmisc_achievements.stargate_https_discord_com_channels',
+                        ordinal=proof.ordinal,
+                        guild_id=guild_id,
+                        source_channel_id=proof.source_channel_id,
+                        source_message_id=proof.source_message_id,
+                    )
                 )
                 for proof in profile.stargate_proofs
             ]
@@ -1703,12 +1716,12 @@ class NHMisc(commands.Cog):
         ]
         if boolean_lines:
             embed.add_field(
-                name="Achievements",
+                name=discord_text('nhmisc_achievements.achievements_2'),
                 value="\n".join(boolean_lines),
                 inline=False,
             )
         if profile.stargate_count == 0 and not boolean_lines:
-            embed.description = "No achievements recorded"
+            embed.description = discord_text('nhmisc_achievements.no_achievements_recorded')
         return embed
 
     @staticmethod
@@ -1721,39 +1734,42 @@ class NHMisc(commands.Cog):
         notice: str | None = None,
     ) -> discord.Embed:
         lines = [
-            f"Target: <@{member.id}>",
-            f"Gate role: {len(awards)} → {len(awards) - 1}",
+            discord_text('nhmisc_achievements.target', member_id=member.id),
+            discord_text('nhmisc_achievements.gate_role', awards_count=len(awards), awards_count_2=len(awards) - 1),
             "",
         ]
         for award in awards:
-            proof = "No proof stored"
+            proof = discord_text('nhmisc_achievements.no_proof_stored')
             if (
                 award.source_channel_id is not None
                 and award.source_message_id is not None
             ):
                 proof = (
-                    "[Open proof](https://discord.com/channels/"
-                    f"{guild_id}/{award.source_channel_id}/{award.source_message_id})"
+                    discord_text(
+                        'nhmisc_achievements.open_proof_https_discord_com_channels',
+                        guild_id=guild_id,
+                        source_channel_id=award.source_channel_id,
+                        source_message_id=award.source_message_id,
+                    )
                 )
             marker = "▶ " if award is selected_award else ""
-            lines.append(f"{marker}Stargate {award.ordinal}: {proof}")
+            lines.append(discord_text('nhmisc_achievements.stargate', marker=marker, ordinal=award.ordinal, proof=proof))
         if selected_award is None:
-            lines.extend(("", "Choose a Stargate to revoke"))
+            lines.extend(("", discord_text('nhmisc_achievements.choose_a_stargate_to_revoke')))
         elif selected_award is awards[-1]:
-            lines.extend(("", f"Stargate {selected_award.ordinal} will be removed"))
+            lines.extend(("", discord_text('nhmisc_achievements.stargate_will_be_removed', ordinal=selected_award.ordinal)))
         else:
             lines.extend(
                 (
                     "",
-                    f"Selected: Stargate {selected_award.ordinal}",
-                    "Choose whether to compact the remaining Stargate numbers "
-                    "or leave the gap",
+                    discord_text('nhmisc_achievements.selected_stargate', ordinal=selected_award.ordinal),
+                    discord_text('nhmisc_achievements.choose_whether_to_compact_the_remaining_stargate'),
                 )
             )
         if notice:
             lines.extend(("", notice))
         return discord.Embed(
-            title="Revoke Gate",
+            title=discord_text('nhmisc_achievements.revoke_gate'),
             description="\n".join(lines),
             color=discord.Color.blue(),
         )
@@ -1785,7 +1801,7 @@ class NHMisc(commands.Cog):
             or not permissions.manage_messages
         ):
             await interaction.response.send_message(
-                "You need Manage Messages permission",
+                discord_text('nhmisc_achievements.you_need_manage_messages_permission'),
                 ephemeral=True,
             )
             return
@@ -1801,7 +1817,7 @@ class NHMisc(commands.Cog):
             )
             if not is_bootstrapped:
                 await interaction.edit_original_response(
-                    content="Achievement data is still initializing. Run rolesync first"
+                    content=discord_text('nhmisc_achievements.achievement_data_is_still_initializing_run_rolesync')
                 )
                 return
             awards = await self._await_achievement_interaction_data(
@@ -1809,7 +1825,7 @@ class NHMisc(commands.Cog):
             )
             if not awards:
                 await interaction.edit_original_response(
-                    content="This user has no Gate to revoke"
+                    content=discord_text('nhmisc_achievements.this_user_has_no_gate_to_revoke')
                 )
                 return
             _plan_gate_revoke_roles(guild, member, len(awards))
@@ -1847,7 +1863,7 @@ class NHMisc(commands.Cog):
         reviewed_award = view.selected_award
         if reviewed_award is None:
             await interaction.edit_original_response(
-                embed=view.render_embed(notice="Choose a Stargate to revoke"),
+                embed=view.render_embed(notice=discord_text('nhmisc_achievements.choose_a_stargate_to_revoke')),
                 view=view,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
@@ -1862,7 +1878,7 @@ class NHMisc(commands.Cog):
             if live_awards != reviewed_awards:
                 await interaction.edit_original_response(
                     embed=view.render_embed(
-                        notice="Gate progress changed. Start the action again"
+                        notice=discord_text('nhmisc_achievements.gate_progress_changed_start_the_action_again')
                     ),
                     view=view,
                     allowed_mentions=discord.AllowedMentions.none(),
@@ -1894,14 +1910,17 @@ class NHMisc(commands.Cog):
                     await member.edit(
                         roles=desired_roles,
                         reason=(
-                            f"Revoke Stargate {reviewed_award.ordinal} through NHMisc "
-                            f"by moderator {interaction.user.id}"
+                            discord_text(
+                                'nhmisc_achievements.revoke_stargate_through_nhmisc_by_moderator',
+                                ordinal=reviewed_award.ordinal,
+                                id=interaction.user.id,
+                            )
                         ),
                     )
                 except Exception:
                     await interaction.edit_original_response(
                         embed=view.render_embed(
-                            notice="The Gate role could not be changed"
+                            notice=discord_text('nhmisc_achievements.the_gate_role_could_not_be_changed')
                         ),
                         view=view,
                         allowed_mentions=discord.AllowedMentions.none(),
@@ -1920,18 +1939,17 @@ class NHMisc(commands.Cog):
                     try:
                         await member.edit(
                             roles=original_roles,
-                            reason="Restore Gate role after stale revoke",
+                            reason=discord_text('nhmisc_achievements.restore_gate_role_after_stale_revoke'),
                         )
                     except Exception:
                         role_restored = False
                     await interaction.edit_original_response(
                         embed=view.render_embed(
                             notice=(
-                                "Gate progress changed. The revoke was cancelled"
+                                discord_text('nhmisc_achievements.gate_progress_changed_the_revoke_was_cancelled')
                                 if role_restored
                                 else (
-                                    "Gate progress changed and the original Gate role "
-                                    "could not be restored"
+                                    discord_text('nhmisc_achievements.gate_progress_changed_and_the_original_gate')
                                 )
                             )
                         ),
@@ -1965,7 +1983,7 @@ class NHMisc(commands.Cog):
     ) -> None:
         view.stop()
         guild = interaction.guild
-        proof = "No proof stored"
+        proof = discord_text('nhmisc_achievements.no_proof_stored')
         if (
             reviewed_award.source_channel_id is not None
             and reviewed_award.source_message_id is not None
@@ -1975,22 +1993,25 @@ class NHMisc(commands.Cog):
                 f"{guild.id}/{reviewed_award.source_channel_id}/"
                 f"{reviewed_award.source_message_id}"
             )
-        mode = "shift to fill gap" if compact else "leave gap"
+        mode = discord_text('nhmisc_achievements.shift_to_fill_gap') if compact else discord_text('nhmisc_achievements.leave_gap')
         ordinal_changes = ", ".join(
-            f"Stargate {old} → Stargate {new}"
+            discord_text('nhmisc_achievements.stargate_stargate', old=old, new=new)
             for _award_id, old, new in result.ordinal_changes
-        ) or "none"
+        ) or discord_text('nhmisc.none')
         try:
             delivered = await self._send_moderation_log(
                 guild,
-                "Gate revoked\n"
-                f"Moderator: <@{interaction.user.id}>\n"
-                f"Member: <@{member.id}>\n"
-                f"Gate role: {len(reviewed_awards)} → {len(result.remaining)}\n"
-                f"Removed: Stargate {reviewed_award.ordinal}\n"
-                f"Proof: {proof}\n"
-                f"Mode: {mode}\n"
-                f"Ordinal changes: {ordinal_changes}",
+                discord_text(
+                    'nhmisc_achievements.gate_revoked_moderator_member_gate_role_removed',
+                    id=interaction.user.id,
+                    member_id=member.id,
+                    reviewed_awards_count=len(reviewed_awards),
+                    remaining_count=len(result.remaining),
+                    ordinal=reviewed_award.ordinal,
+                    proof=proof,
+                    mode=mode,
+                    ordinal_changes=ordinal_changes,
+                ),
                 log_failure=False,
             )
         except Exception:
@@ -1998,7 +2019,7 @@ class NHMisc(commands.Cog):
         if not delivered:
             try:
                 await interaction.edit_original_response(
-                    content="The Gate was revoked, but the moderation log could not be sent",
+                    content=discord_text('nhmisc_achievements.the_gate_was_revoked_but_the_moderation'),
                     embed=None,
                     view=None,
                     allowed_mentions=discord.AllowedMentions.none(),
@@ -2033,7 +2054,7 @@ class NHMisc(commands.Cog):
             or not permissions.manage_messages
         ):
             await interaction.response.send_message(
-                "You need Manage Messages permission",
+                discord_text('nhmisc_achievements.you_need_manage_messages_permission'),
                 ephemeral=True,
             )
             return
@@ -2049,21 +2070,23 @@ class NHMisc(commands.Cog):
             if not is_bootstrapped:
                 await interaction.edit_original_response(
                     content=(
-                        "Achievement data is still initializing. Run rolesync first"
+                        discord_text('nhmisc_achievements.achievement_data_is_still_initializing_run_rolesync')
                     )
                 )
                 return
             candidates = _build_achievement_candidates(source_message)
             if not candidates:
                 await interaction.edit_original_response(
-                    content="This message has no eligible recipients"
+                    content=discord_text('nhmisc_achievements.this_message_has_no_eligible_recipients')
                 )
                 return
             if len(candidates) > MAX_ACHIEVEMENT_RECIPIENTS:
                 await interaction.edit_original_response(
                     content=(
-                        "This action supports at most "
-                        f"{MAX_ACHIEVEMENT_RECIPIENTS} users"
+                        discord_text(
+                            'nhmisc_achievements.this_action_supports_at_most_users',
+                            MAX_ACHIEVEMENT_RECIPIENTS=MAX_ACHIEVEMENT_RECIPIENTS,
+                        )
                     )
                 )
                 return
@@ -2077,7 +2100,7 @@ class NHMisc(commands.Cog):
             )
             if not definitions:
                 await interaction.edit_original_response(
-                    content="No achievements are available for manual grants"
+                    content=discord_text('nhmisc_achievements.no_achievements_are_available_for_manual_grants')
                 )
                 return
             from .achievement_views import AchievementGrantView
@@ -2107,12 +2130,12 @@ class NHMisc(commands.Cog):
         self, interaction: discord.Interaction, source_message: discord.Message
     ) -> None:
         if interaction.guild is None or not interaction.permissions.manage_messages:
-            await interaction.response.send_message("You need Manage Messages permission", ephemeral=True)
+            await interaction.response.send_message(discord_text('nhmisc_achievements.you_need_manage_messages_permission'), ephemeral=True)
             return
         from .achievement_views import StargateActionsView
 
         await interaction.response.send_message(
-            "Choose a Stargate action for this message",
+            discord_text('nhmisc_achievements.choose_a_stargate_action_for_this_message'),
             view=StargateActionsView(self, interaction.user.id, source_message),
             ephemeral=True,
         )
@@ -2121,7 +2144,7 @@ class NHMisc(commands.Cog):
         self, interaction: discord.Interaction, source_message: discord.Message
     ) -> None:
         if not interaction.guild or not interaction.permissions.manage_messages:
-            await interaction.response.send_message("You need Manage Messages permission", ephemeral=True)
+            await interaction.response.send_message(discord_text('nhmisc_achievements.you_need_manage_messages_permission'), ephemeral=True)
             return
         if not await self._defer_achievement_interaction(interaction, ephemeral=True):
             return
@@ -2129,11 +2152,11 @@ class NHMisc(commands.Cog):
         try:
             await self._require_private_moderation_log_channel(guild)
             if not await self._achievement_store.is_bootstrapped(guild.id):
-                raise ValueError("Achievement data is still initializing. Run rolesync first")
+                raise ValueError(discord_text('nhmisc_achievements.achievement_data_is_still_initializing_run_rolesync'))
             _validate_gate_increment_configuration(guild)
             entries = _parse_gate_proof_batch(source_message.content, expected_guild_id=guild.id)
             if not entries or any(entry.user_id is None for entry in entries):
-                raise ValueError("Use one line per Gate: Gate number, Discord message link, and explicit user IDs")
+                raise ValueError(discord_text('nhmisc_achievements.use_one_line_per_gate_gate_number'))
             grouped = {}
             for entry in entries:
                 grouped.setdefault(entry.user_id, []).append(
@@ -2146,21 +2169,27 @@ class NHMisc(commands.Cog):
                 try:
                     member = guild.get_member(user_id) or await guild.fetch_member(user_id)
                     if member.bot:
-                        raise ValueError("Bot account")
+                        raise ValueError(discord_text('nhmisc_achievements.bot_account'))
                     plan = await self._achievement_store.review_gate_restore(
                         guild.id, user_id, tuple(proofs), len(GATE_TIER_ROLE_IDS)
                     )
                     if (plan_gate_transition(tuple(r.id for r in member.roles)).current_tier or 0) > plan.after:
-                        raise ValueError("Current Discord Gate role is higher than the historical target")
+                        raise ValueError(discord_text('nhmisc_achievements.current_discord_gate_role_is_higher_than'))
                 except (ValueError, GateProofConflict, discord.NotFound) as error:
-                    skipped.append(f"{user_id}: skipped ({error})")
+                    skipped.append(discord_text('nhmisc_achievements.skipped_2', user_id=user_id, error=error))
                     continue
                 reviews[user_id] = plan
-                lines.append(f"{user_id}: Gate {plan.before} → {plan.after}, {len(plan.missing_proofs)} proofs to attach")
+                lines.append(discord_text(
+                    'nhmisc_achievements.gate_proofs_to_attach',
+                    user_id=user_id,
+                    before=plan.before,
+                    after=plan.after,
+                    missing_proofs_count=len(plan.missing_proofs),
+                ))
             from .achievement_views import HistoricalGateRestoreView
 
             view = HistoricalGateRestoreView(self, interaction.user.id, source_message, reviews, skipped) if reviews else None
-            await self._show_gate_restore_report(interaction, "Review historical Gates", lines + skipped, view)
+            await self._show_gate_restore_report(interaction, discord_text('nhmisc_achievements.review_historical_gates'), lines + skipped, view)
         except (ValueError, commands.UserFeedbackCheckFailure) as error:
             await interaction.edit_original_response(content=str(error))
         except Exception as error:
@@ -2184,7 +2213,7 @@ class NHMisc(commands.Cog):
         try:
             message = await self._fetch_gate_increment_source(self._gate_increment_key(view.source_message))
             if message.content != view.reviewed_content:
-                raise ValueError("The batch message changed. Open a fresh review")
+                raise ValueError(discord_text('nhmisc_achievements.the_batch_message_changed_open_a_fresh'))
             await self._require_private_moderation_log_channel(guild)
             _validate_gate_increment_configuration(guild)
             results = list(view.skipped)
@@ -2195,15 +2224,19 @@ class NHMisc(commands.Cog):
                     async with lock:
                         member = await guild.fetch_member(user_id)
                         if member.bot or (plan_gate_transition(tuple(r.id for r in member.roles)).current_tier or 0) > plan.after:
-                            raise GateProofConflict("Member or Gate role changed")
+                            raise GateProofConflict(discord_text('nhmisc_achievements.member_or_gate_role_changed'))
                         await self._achievement_store.apply_gate_restore(guild.id, user_id, plan, len(GATE_TIER_ROLE_IDS))
                         saved = True
-                        await self._restore_gate_projection(guild, member, plan.after, reason="Historical Gate restoration")
-                    results.append(f"{user_id}: Gate {plan.after} confirmed")
+                        await self._restore_gate_projection(guild, member, plan.after, reason=discord_text('nhmisc_achievements.historical_gate_restoration'))
+                    results.append(discord_text('nhmisc_achievements.gate_confirmed', user_id=user_id, after=plan.after))
                 except (GateProofConflict, discord.HTTPException, commands.UserFeedbackCheckFailure) as error:
-                    status = "history saved; reopen to retry role" if saved else "skipped"
+                    status = discord_text('nhmisc_achievements.history_saved_reopen_to_retry_role') if saved else discord_text('nhmisc_achievements.skipped_3')
                     results.append(f"{user_id}: {status} ({error})")
-            header = f"Historical Gate restoration by <@{interaction.user.id}>\n{message.jump_url}"
+            header = discord_text(
+                'nhmisc_achievements.historical_gate_restoration_by',
+                id=interaction.user.id,
+                jump_url=message.jump_url,
+            )
             logged = True
             page = header
             for result in results:
@@ -2212,7 +2245,7 @@ class NHMisc(commands.Cog):
                     page = header
                 page += "\n" + result[:1500]
             logged = await self._send_moderation_log(guild, page, log_failure=False) and logged
-            title = "Historical Gate restoration results" if logged else "Restoration results (moderation log unavailable)"
+            title = discord_text('nhmisc_achievements.historical_gate_restoration_results') if logged else discord_text('nhmisc_achievements.restoration_results_moderation_log_unavailable')
             await self._show_gate_restore_report(interaction, title, results, None)
         except (ValueError, commands.UserFeedbackCheckFailure) as error:
             await interaction.edit_original_response(content=str(error), attachments=[], view=None)
@@ -2232,7 +2265,7 @@ class NHMisc(commands.Cog):
             or not permissions.manage_messages
         ):
             await interaction.response.send_message(
-                "You need Manage Messages permission",
+                discord_text('nhmisc_achievements.you_need_manage_messages_permission'),
                 ephemeral=True,
             )
             return
@@ -2248,7 +2281,7 @@ class NHMisc(commands.Cog):
             if not is_bootstrapped:
                 await interaction.edit_original_response(
                     content=(
-                        "Achievement data is still initializing. Run rolesync first"
+                        discord_text('nhmisc_achievements.achievement_data_is_still_initializing_run_rolesync')
                     )
                 )
                 return
@@ -2288,7 +2321,7 @@ class NHMisc(commands.Cog):
     ):
         members = _build_achievement_candidates(source_message)
         if not members:
-            raise ValueError("This message has no eligible recipients")
+            raise ValueError(discord_text('nhmisc_achievements.this_message_has_no_eligible_recipients'))
         missing_by_user = await self._await_achievement_interaction_data(
             self._achievement_store.missing_stargate_proofs(
                 guild.id,
@@ -2359,7 +2392,7 @@ class NHMisc(commands.Cog):
             error_message,
         )
         await interaction.edit_original_response(
-            content=f"Gate proof batch failed\n{error_message}",
+            content=discord_text('nhmisc_achievements.gate_proof_batch_failed', error_message=error_message),
             embed=None,
             view=view,
             allowed_mentions=discord.AllowedMentions.none(),
@@ -2425,7 +2458,11 @@ class NHMisc(commands.Cog):
             profile = profiles[entry.user_id]
             if entry.ordinal > profile.stargate_count:
                 raise ValueError(
-                    f"Gate {entry.ordinal} does not exist for <@{entry.user_id}>"
+                    discord_text(
+                        'nhmisc_achievements.gate_does_not_exist_for',
+                        ordinal=entry.ordinal,
+                        user_id=entry.user_id,
+                    )
                 )
 
         from .achievement_views import GateProofBatchView
@@ -2472,7 +2509,7 @@ class NHMisc(commands.Cog):
             entry.user_id is None for entry in entries
         ):
             raise ValueError(
-                "A Gate proof batch without user targets must be posted by a server member"
+                discord_text('nhmisc_achievements.a_gate_proof_batch_without_user_targets')
             )
 
         members = {}
@@ -2489,7 +2526,7 @@ class NHMisc(commands.Cog):
                     member = None
             if member is None or member.bot:
                 raise ValueError(
-                    f"<@{user_id}> is not an eligible current server member"
+                    discord_text('nhmisc_achievements.is_not_an_eligible_current_server_member', user_id=user_id)
                 )
             members[user_id] = member
         return normalized, members
@@ -2499,7 +2536,7 @@ class NHMisc(commands.Cog):
         assignments = dict(view.selected_assignments)
         if not assignments:
             await interaction.edit_original_response(
-                embed=view.render_embed(notice="Select at least one Gate proof"),
+                embed=view.render_embed(notice=discord_text('nhmisc_achievements.select_at_least_one_gate_proof')),
                 view=view,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
@@ -2532,7 +2569,7 @@ class NHMisc(commands.Cog):
         if current_candidate_ids != view.candidate_ids:
             view.stop()
             await interaction.edit_original_response(
-                content="The source message changed. Start again",
+                content=discord_text('nhmisc_achievements.the_source_message_changed_start_again'),
                 embed=None,
                 view=None,
                 allowed_mentions=discord.AllowedMentions.none(),
@@ -2548,14 +2585,14 @@ class NHMisc(commands.Cog):
         except GateProofConflict:
             view.stop()
             await interaction.edit_original_response(
-                content="Gate proof data changed. Start again",
+                content=discord_text('nhmisc_achievements.gate_proof_data_changed_start_again'),
                 embed=None,
                 view=None,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
         assignment_lines = "\n".join(
-            f"<@{user_id}>: Gate {ordinal}"
+            discord_text('nhmisc_achievements.gate_2', user_id=user_id, ordinal=ordinal)
             for user_id, ordinal in assignments.items()
         )
         source_url = (
@@ -2565,16 +2602,18 @@ class NHMisc(commands.Cog):
         )
         log_delivered = await self._send_moderation_log(
             source_message.guild,
-            "Gate proofs attached\n"
-            f"Moderator: <@{interaction.user.id}>\n"
-            f"{assignment_lines}\n"
-            f"Source: {source_url}",
+            discord_text(
+                'nhmisc_achievements.gate_proofs_attached_moderator_source',
+                id=interaction.user.id,
+                assignment_lines=assignment_lines,
+                source_url=source_url,
+            ),
             log_failure=False,
         )
         await self._finish_action_interaction(
             interaction,
             view,
-            "Gate proofs were attached, but the moderation log could not be sent"
+            discord_text('nhmisc_achievements.gate_proofs_were_attached_but_the_moderation')
             if not log_delivered
             else "",
         )
@@ -2639,7 +2678,7 @@ class NHMisc(commands.Cog):
         ):
             view.stop()
             await interaction.edit_original_response(
-                content="The source message changed. Start again",
+                content=discord_text('nhmisc_achievements.the_source_message_changed_start_again'),
                 embed=None,
                 view=None,
                 allowed_mentions=discord.AllowedMentions.none(),
@@ -2679,33 +2718,41 @@ class NHMisc(commands.Cog):
         except GateProofConflict:
             view.stop()
             await interaction.edit_original_response(
-                content="Gate proof data changed. Start again",
+                content=discord_text('nhmisc_achievements.gate_proof_data_changed_start_again'),
                 embed=None,
                 view=None,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
         proof_lines = "\n".join(
-            f"<@{entry.user_id}>: Gate {entry.ordinal}: {entry.jump_url}"
+            discord_text(
+                'nhmisc_achievements.gate_3',
+                user_id=entry.user_id,
+                ordinal=entry.ordinal,
+                jump_url=entry.jump_url,
+            )
             for entry in selected_entries
         )
         log_action = (
-            "Batch Gate proofs updated"
+            discord_text('nhmisc_achievements.batch_gate_proofs_updated')
             if replace_existing
-            else "Batch Gate proofs attached"
+            else discord_text('nhmisc_achievements.batch_gate_proofs_attached')
         )
         log_delivered = await self._send_moderation_log(
             source_message.guild,
-            f"{log_action}\n"
-            f"Moderator: <@{interaction.user.id}>\n"
-            f"{proof_lines}\n"
-            f"Request: {source_message.jump_url}",
+            discord_text(
+                'nhmisc_achievements.moderator_request',
+                log_action=log_action,
+                id=interaction.user.id,
+                proof_lines=proof_lines,
+                jump_url=source_message.jump_url,
+            ),
             log_failure=False,
         )
         await self._finish_action_interaction(
             interaction,
             view,
-            "Gate proofs were updated, but the moderation log could not be sent"
+            discord_text('nhmisc_achievements.gate_proofs_were_updated_but_the_moderation')
             if not log_delivered
             else "",
         )
@@ -2715,7 +2762,7 @@ class NHMisc(commands.Cog):
         if not view.selected_user_ids or not view.selected_keys:
             await interaction.edit_original_response(
                 embed=view.render_embed(
-                    notice="Select at least one recipient and achievement"
+                    notice=discord_text('nhmisc_achievements.select_at_least_one_recipient_and_achievement')
                 ),
                 view=view,
                 allowed_mentions=discord.AllowedMentions.none(),
@@ -2746,7 +2793,7 @@ class NHMisc(commands.Cog):
             view.replace_candidates(candidates)
             await interaction.edit_original_response(
                 embed=view.render_embed(
-                    notice="The source message changed. Review the recipients again"
+                    notice=discord_text('nhmisc_achievements.the_source_message_changed_review_the_recipients')
                 ),
                 view=view,
                 allowed_mentions=discord.AllowedMentions.none(),
@@ -2772,7 +2819,7 @@ class NHMisc(commands.Cog):
         ):
             await interaction.edit_original_response(
                 embed=view.render_embed(
-                    notice="Achievement configuration changed. Start again"
+                    notice=discord_text('nhmisc_achievements.achievement_configuration_changed_start_again')
                 ),
                 view=view,
                 allowed_mentions=discord.AllowedMentions.none(),
@@ -2822,12 +2869,14 @@ class NHMisc(commands.Cog):
             )
             moderation_log_delivered = await self._send_moderation_log(
                 source_message.guild,
-                "Achievements granted\n"
-                f"Moderator: <@{interaction.user.id}>\n"
-                f"Recipients: {recipients}\n"
-                f"Achievements: {achievements}\n"
-                f"Awards created: {created_count}\n"
-                f"Source: {source_url}",
+                discord_text(
+                    'nhmisc_achievements.achievements_granted_moderator_recipients_achievements_awards_created',
+                    id=interaction.user.id,
+                    recipients=recipients,
+                    achievements=achievements,
+                    created_count=created_count,
+                    source_url=source_url,
+                ),
                 log_failure=False,
             )
         congratulations_published = await self._publish_achievement_grant_result(
@@ -2838,19 +2887,21 @@ class NHMisc(commands.Cog):
         if failed_members:
             await self._send_error_notice(
                 source_message.guild,
-                "Achievement grant partially failed\n"
-                f"Moderator: <@{interaction.user.id}>\n"
-                f"Members skipped: {failed_members}",
+                discord_text(
+                    'nhmisc_achievements.achievement_grant_partially_failed_moderator_members_skipped',
+                    id=interaction.user.id,
+                    failed_members=failed_members,
+                ),
                 ping=False,
             )
         await self._finish_action_interaction(
             interaction,
             view,
-            f"{failed_members} users could not be updated" if failed_members else "",
-            "the moderation log could not be sent"
+            discord_text('nhmisc_achievements.users_could_not_be_updated', failed_members=failed_members) if failed_members else "",
+            discord_text('nhmisc_achievements.the_moderation_log_could_not_be_sent')
             if not moderation_log_delivered
             else "",
-            "the congratulations message could not be sent"
+            discord_text('nhmisc_achievements.the_congratulations_message_could_not_be_sent')
             if not congratulations_published
             else "",
         )
@@ -2858,21 +2909,19 @@ class NHMisc(commands.Cog):
     @commands.group(name="achievement", invoke_without_command=True)
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
+    @message_doc('nhmisc_achievements.help.achievement')
     async def achievement(self, ctx: commands.Context) -> None:
-        """Manage member achievements"""
         embed = discord.Embed(
-            title="Achievements",
+            title=discord_text('nhmisc_achievements.achievements_2'),
             description=(
-                "View profiles with `/achievements` or Apps → View achievements\n"
-                "Grant achievements with Apps → Grant achievements\n"
-                "Increment Gates with Apps → Stargate → Increment Gate roles\n"
-                "Revoke Gates with `/gaterevoke` or Apps → Revoke Gate\n"
-                "Attach proofs with Apps → Stargate → Add Gate Proof or "
-                f"`{ctx.clean_prefix}achievement proof <message_link>`"
+                discord_text(
+                    'nhmisc_achievements.view_profiles_with_achievements_or_apps_view',
+                    clean_prefix=ctx.clean_prefix,
+                )
             ),
         )
         embed.add_field(
-            name="Commands",
+            name=discord_text('nhmisc.commands'),
             value=self._format_direct_commands(ctx),
             inline=False,
         )
@@ -2884,17 +2933,19 @@ class NHMisc(commands.Cog):
     @achievement.command(name="proof")
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
+    @message_doc('nhmisc_achievements.help.achievement_proof')
     async def achievement_proof(
         self,
         ctx: commands.Context,
         message_link: str,
     ) -> None:
-        """Open a review for attaching the linked message as a Gate proof"""
         self._require_private_achievement_channel(ctx)
         if not await self._achievement_store.is_bootstrapped(ctx.guild.id):
             raise commands.UserFeedbackCheckFailure(
-                "Achievement data is still initializing. Run "
-                f"`{ctx.clean_prefix}rolesync discord` first"
+                discord_text(
+                    'nhmisc_achievements.achievement_data_is_still_initializing_run_rolesync_2',
+                    clean_prefix=ctx.clean_prefix,
+                )
             )
         source_message = await self._resolve_gate_proof_message_link(
             ctx,
@@ -2917,7 +2968,7 @@ class NHMisc(commands.Cog):
                 str(error),
             )
             view.message = await ctx.send(
-                content=f"Gate proof batch failed\n{error}",
+                content=discord_text('nhmisc_achievements.gate_proof_batch_failed_2', error=error),
                 view=view,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
@@ -2946,7 +2997,7 @@ class NHMisc(commands.Cog):
         match = MESSAGE_LINK_PATTERN.fullmatch(value)
         if match is None or int(match.group(1)) != ctx.guild.id:
             raise commands.UserFeedbackCheckFailure(
-                "The proof message link must be from the current server"
+                discord_text('nhmisc_achievements.the_proof_message_link_must_be_from')
             )
         channel_id = int(match.group(2))
         message_id = int(match.group(3))
@@ -2956,30 +3007,30 @@ class NHMisc(commands.Cog):
                 channel = await ctx.guild.fetch_channel(channel_id)
             except (discord.NotFound, discord.Forbidden) as error:
                 raise commands.UserFeedbackCheckFailure(
-                    "The proof message channel is unavailable"
+                    discord_text('nhmisc_achievements.the_proof_message_channel_is_unavailable')
                 ) from error
         fetch_message = getattr(channel, "fetch_message", None)
         if not callable(fetch_message):
             raise commands.UserFeedbackCheckFailure(
-                "The proof message channel is unavailable"
+                discord_text('nhmisc_achievements.the_proof_message_channel_is_unavailable')
             )
         try:
             return await fetch_message(message_id)
         except (discord.NotFound, discord.Forbidden) as error:
             raise commands.UserFeedbackCheckFailure(
-                "The proof message is unavailable"
+                discord_text('nhmisc_achievements.the_proof_message_is_unavailable')
             ) from error
 
     @achievement.command(name="create")
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
+    @message_doc('nhmisc_achievements.help.achievement_create')
     async def achievement_create(
         self, ctx: commands.Context, *, display_name: str
     ) -> None:
-        """Create a boolean achievement without a Discord role"""
         if not await self._achievement_store.is_bootstrapped(ctx.guild.id):
             raise commands.UserFeedbackCheckFailure(
-                "Achievement data is still initializing. Run `[p]rolesync discord` first"
+                discord_text('nhmisc_achievements.achievement_data_is_still_initializing_run_p')
             )
         try:
             definition = await self._achievement_store.create_boolean_definition(
@@ -2988,45 +3039,47 @@ class NHMisc(commands.Cog):
             )
         except ValueError as error:
             raise commands.UserFeedbackCheckFailure(str(error)) from error
-        await ctx.send(f"Created achievement: {definition.display_name}")
+        await ctx.send(discord_text('nhmisc_achievements.created_achievement', definition_display_name=definition.display_name))
         await self._send_moderation_log(
             ctx.guild,
-            "Achievement created\n"
-            f"Moderator: <@{ctx.author.id}>\n"
-            f"Achievement: {definition.display_name}\n"
-            f"Key: `{definition.key}`",
+            discord_text(
+                'nhmisc_achievements.achievement_created_moderator_achievement_key',
+                id=ctx.author.id,
+                definition_display_name=definition.display_name,
+                key=definition.key,
+            ),
         )
 
     def _require_private_achievement_channel(self, ctx: commands.Context) -> None:
         if self._channel_is_public(ctx):
             raise commands.UserFeedbackCheckFailure(
-                "Achievement administration is unavailable in this channel"
+                discord_text('nhmisc_achievements.achievement_administration_is_unavailable_in_this_channel')
             )
 
     @achievement.command(name="list")
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
+    @message_doc('nhmisc_achievements.help.achievement_list')
     async def achievement_list(self, ctx: commands.Context) -> None:
-        """List achievement names, stable keys, and optional role bindings"""
         self._require_private_achievement_channel(ctx)
         if not await self._achievement_store.is_bootstrapped(ctx.guild.id):
             raise commands.UserFeedbackCheckFailure(
-                "Achievement data is still initializing. Run `[p]rolesync discord` first"
+                discord_text('nhmisc_achievements.achievement_data_is_still_initializing_run_p')
             )
         definitions = await self._achievement_store.list_definitions(ctx.guild.id)
         if not definitions:
-            await ctx.send("No achievements are configured")
+            await ctx.send(discord_text('nhmisc_achievements.no_achievements_are_configured'))
             return
-        embed = discord.Embed(title="Achievements")
+        embed = discord.Embed(title=discord_text('nhmisc_achievements.achievements_2'))
         for definition in definitions:
             role = (
                 f"<@&{definition.role_id}>"
                 if definition.role_id is not None
-                else "No Discord role"
+                else discord_text('nhmisc_achievements.no_discord_role')
             )
             embed.add_field(
                 name=definition.display_name,
-                value=f"Key: `{definition.key}`\nRole: {role}",
+                value=discord_text('nhmisc_achievements.key_role', key=definition.key, role=role),
                 inline=False,
             )
         await ctx.send(
@@ -3037,23 +3090,23 @@ class NHMisc(commands.Cog):
     @achievement.command(name="missingproofs")
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
+    @message_doc('nhmisc_achievements.help.achievement_missingproofs')
     async def achievement_missingproofs(self, ctx: commands.Context) -> None:
-        """Export current Gate holders whose recorded Gates lack proof links"""
         self._require_private_achievement_export_channel(ctx)
         if not await self._achievement_store.is_bootstrapped(ctx.guild.id):
             raise commands.UserFeedbackCheckFailure(
-                "Achievement data is still initializing. Run `[p]rolesync discord` first"
+                discord_text('nhmisc_achievements.achievement_data_is_still_initializing_run_p')
             )
         try:
             require(self.bot, "members")
         except GatewayCapabilityUnavailable as error:
             raise commands.UserFeedbackCheckFailure(
-                "Missing proofs export requires the Server Members intent"
+                discord_text('nhmisc_achievements.missing_proofs_export_requires_the_server_members')
             ) from error
         members, member_issue = await self._resolve_guild_members(ctx.guild)
         if members is None:
             raise commands.UserFeedbackCheckFailure(
-                f"The member cache is incomplete ({member_issue}), run `[p]rolesync` first"
+                discord_text('nhmisc_achievements.the_member_cache_is_incomplete_run_p', member_issue=member_issue)
             )
 
         missing_by_user = (
@@ -3072,7 +3125,7 @@ class NHMisc(commands.Cog):
             )
         )
         if not affected:
-            await ctx.send("All current Gate holders have proofs for every Gate")
+            await ctx.send(discord_text('nhmisc_achievements.all_current_gate_holders_have_proofs_for'))
             return
 
         try:
@@ -3091,26 +3144,29 @@ class NHMisc(commands.Cog):
                 "missing-stargate-proofs",
             )
         except ExportTooLarge:
-            await ctx.send("Export is too large to upload")
+            await ctx.send(discord_text('nhmisc.export_is_too_large_to_upload'))
             return
 
         preview = affected[:20]
         embed = discord.Embed(
-            title="Missing Stargate proofs",
+            title=discord_text('nhmisc_achievements.missing_stargate_proofs'),
             description="\n".join(
-                f"<@{member.id}> — Gates {', '.join(map(str, missing_gates))}"
+                discord_text('nhmisc_achievements.gates', member_id=member.id, map=', '.join(map(str, missing_gates)))
                 for member, missing_gates in preview
             ),
         )
         embed.add_field(
-            name="Summary",
+            name=discord_text('nhmisc_achievements.summary'),
             value=(
-                f"Affected members: {len(affected)}\n"
-                f"Missing proofs: {sum(len(gates) for _, gates in affected)}"
+                discord_text(
+                    'nhmisc_achievements.affected_members_missing_proofs',
+                    affected_count=len(affected),
+                    sum=sum((len(gates) for _, gates in affected)),
+                )
             ),
             inline=False,
         )
-        embed.set_footer(text="Complete report attached")
+        embed.set_footer(text=discord_text('nhmisc_achievements.complete_report_attached'))
         await ctx.send(
             embed=embed,
             file=discord.File(io.BytesIO(payload.data), filename=payload.filename),
@@ -3120,6 +3176,7 @@ class NHMisc(commands.Cog):
     @achievement.command(name="rename")
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
+    @message_doc('nhmisc_achievements.help.achievement_rename')
     async def achievement_rename(
         self,
         ctx: commands.Context,
@@ -3127,11 +3184,10 @@ class NHMisc(commands.Cog):
         *,
         display_name: str,
     ) -> None:
-        """Change an achievement's display name without changing its key"""
         self._require_private_achievement_channel(ctx)
         if not await self._achievement_store.is_bootstrapped(ctx.guild.id):
             raise commands.UserFeedbackCheckFailure(
-                "Achievement data is still initializing. Run `[p]rolesync discord` first"
+                discord_text('nhmisc_achievements.achievement_data_is_still_initializing_run_p')
             )
         try:
             definition = await self._achievement_store.rename_definition(
@@ -3142,29 +3198,35 @@ class NHMisc(commands.Cog):
         except (LookupError, ValueError) as error:
             raise commands.UserFeedbackCheckFailure(str(error)) from error
         await ctx.send(
-            f"Renamed achievement `{definition.key}` to {definition.display_name}"
+            discord_text(
+                'nhmisc_achievements.renamed_achievement_to',
+                key=definition.key,
+                definition_display_name=definition.display_name,
+            )
         )
         await self._send_moderation_log(
             ctx.guild,
-            "Achievement renamed\n"
-            f"Moderator: <@{ctx.author.id}>\n"
-            f"Key: `{definition.key}`\n"
-            f"New name: {definition.display_name}",
+            discord_text(
+                'nhmisc_achievements.achievement_renamed_moderator_key_new_name',
+                id=ctx.author.id,
+                key=definition.key,
+                definition_display_name=definition.display_name,
+            ),
         )
 
     @achievement.command(name="delete", aliases=("del",))
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
+    @message_doc('nhmisc_achievements.help.achievement_delete')
     async def achievement_delete(
         self,
         ctx: commands.Context,
         achievement_key: str,
     ) -> None:
-        """Permanently delete an unbound achievement and all of its awards"""
         self._require_private_achievement_channel(ctx)
         if not await self._achievement_store.is_bootstrapped(ctx.guild.id):
             raise commands.UserFeedbackCheckFailure(
-                "Achievement data is still initializing. Run `[p]rolesync discord` first"
+                discord_text('nhmisc_achievements.achievement_data_is_still_initializing_run_p')
             )
         try:
             preview = await self._achievement_store.prepare_definition_deletion(
@@ -3203,17 +3265,19 @@ class NHMisc(commands.Cog):
             return
         log_delivered = await self._send_moderation_log(
             interaction.guild,
-            "Achievement deleted\n"
-            f"Moderator: <@{interaction.user.id}>\n"
-            f"Achievement: {deleted.definition.display_name}\n"
-            f"Key: `{deleted.definition.key}`\n"
-            f"Awards deleted: {deleted.award_count}",
+            discord_text(
+                'nhmisc_achievements.achievement_deleted_moderator_achievement_key_awards_deleted',
+                id=interaction.user.id,
+                display_name=deleted.definition.display_name,
+                key=deleted.definition.key,
+                award_count=deleted.award_count,
+            ),
             log_failure=False,
         )
         await self._finish_action_interaction(
             interaction,
             view,
-            "The achievement was deleted, but the moderation log could not be sent"
+            discord_text('nhmisc_achievements.the_achievement_was_deleted_but_the_moderation')
             if not log_delivered
             else "",
         )
@@ -3221,14 +3285,14 @@ class NHMisc(commands.Cog):
     @achievement.group(name="role", invoke_without_command=True)
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
+    @message_doc('nhmisc_achievements.help.achievement_role')
     async def achievement_role(self, ctx: commands.Context) -> None:
-        """Manage optional Discord role bindings for achievements"""
         embed = discord.Embed(
-            title="Achievement roles",
-            description="Manage optional Discord role bindings for achievements",
+            title=discord_text('nhmisc_achievements.achievement_roles'),
+            description=discord_text('nhmisc_achievements.manage_optional_discord_role_bindings_for_achievements'),
         )
         embed.add_field(
-            name="Commands",
+            name=discord_text('nhmisc.commands'),
             value=self._format_direct_commands(
                 ctx,
                 preferred_order=("bind", "unbind", "replace", "list"),
@@ -3243,33 +3307,33 @@ class NHMisc(commands.Cog):
     @achievement_role.command(name="bind")
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
+    @message_doc('nhmisc_achievements.help.achievement_role_bind')
     async def achievement_role_bind(
         self, ctx: commands.Context, role: discord.Role
     ) -> None:
-        """Choose an achievement and bind it to an existing Discord role"""
         if not await self._achievement_store.is_bootstrapped(ctx.guild.id):
             raise commands.UserFeedbackCheckFailure(
-                "Achievement data is still initializing. Run `[p]rolesync discord` first"
+                discord_text('nhmisc_achievements.achievement_data_is_still_initializing_run_p')
             )
         if role.id in GATE_TIER_ROLE_IDS:
             raise commands.UserFeedbackCheckFailure(
-                "Gate progression roles cannot be bound as boolean achievements"
+                discord_text('nhmisc_achievements.gate_progression_roles_cannot_be_bound_as')
             )
         definitions = await self._achievement_store.list_definitions(ctx.guild.id)
         if any(definition.role_id == role.id for definition in definitions):
             raise commands.UserFeedbackCheckFailure(
-                "This role is already bound to an achievement"
+                discord_text('nhmisc_achievements.this_role_is_already_bound_to_an')
             )
         unbound = tuple(
             definition for definition in definitions if definition.role_id is None
         )
         if not unbound:
             raise commands.UserFeedbackCheckFailure(
-                "There are no unbound achievements"
+                discord_text('nhmisc_achievements.there_are_no_unbound_achievements')
             )
         if len(unbound) > 25:
             raise commands.UserFeedbackCheckFailure(
-                "There are too many unbound achievements for one selection menu"
+                discord_text('nhmisc_achievements.there_are_too_many_unbound_achievements_for')
             )
         users_by_role = await self._role_analytics_users_with_roles(
             ctx.guild.id,
@@ -3277,7 +3341,7 @@ class NHMisc(commands.Cog):
         )
         if users_by_role is None:
             raise commands.UserFeedbackCheckFailure(
-                "Role analytics is not ready. Run `[p]rolesync` first"
+                discord_text('nhmisc_achievements.role_analytics_is_not_ready_run_p')
             )
         from .achievement_views import AchievementRoleBindView
 
@@ -3322,7 +3386,7 @@ class NHMisc(commands.Cog):
                 source_message.guild,
                 member,
                 add_role_ids=tuple(role.id for role in projected_roles),
-                reason=f"Achievement grant from message {source_message.id}",
+                reason=discord_text('nhmisc_achievements.achievement_grant_from_message', source_message_id=source_message.id),
             )
         except (discord.Forbidden, discord.HTTPException):
             await self._achievement_store.revoke_booleans(
@@ -3354,7 +3418,7 @@ class NHMisc(commands.Cog):
             return True
         try:
             await source_message.reply(
-                "🎉 **Congratulations!**\n" + "\n".join(lines),
+                discord_text('nhmisc_achievements.congratulations') + "\n".join(lines),
                 allowed_mentions=discord.AllowedMentions(
                     users=True,
                     roles=False,
@@ -3390,7 +3454,7 @@ class NHMisc(commands.Cog):
         if selected is None or role_is_bound:
             await interaction.edit_original_response(
                 embed=view.render_embed(
-                    notice="Achievement configuration changed. Start again"
+                    notice=discord_text('nhmisc_achievements.achievement_configuration_changed_start_again')
                 ),
                 view=view,
                 allowed_mentions=discord.AllowedMentions.none(),
@@ -3402,7 +3466,7 @@ class NHMisc(commands.Cog):
         )
         if users_by_role is None:
             await interaction.edit_original_response(
-                embed=view.render_embed(notice="Role analytics is not ready"),
+                embed=view.render_embed(notice=discord_text('nhmisc_achievements.role_analytics_is_not_ready')),
                 view=view,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
@@ -3411,7 +3475,7 @@ class NHMisc(commands.Cog):
             view.holder_ids = users_by_role[0]
             await interaction.edit_original_response(
                 embed=view.render_embed(
-                    notice="Role holders changed. Review the plan again"
+                    notice=discord_text('nhmisc_achievements.role_holders_changed_review_the_plan_again')
                 ),
                 view=view,
                 allowed_mentions=discord.AllowedMentions.none(),
@@ -3425,18 +3489,20 @@ class NHMisc(commands.Cog):
         )
         log_delivered = await self._send_moderation_log(
             interaction.guild,
-            "Achievement role bound\n"
-            f"Moderator: <@{interaction.user.id}>\n"
-            f"Achievement: {result.definition.display_name} "
-            f"(`{result.definition.key}`)\n"
-            f"Role: {view.role.mention}\n"
-            f"Imported awards: {result.imported_count}",
+            discord_text(
+                'nhmisc_achievements.achievement_role_bound_moderator_achievement_role_imported',
+                id=interaction.user.id,
+                display_name=result.definition.display_name,
+                key=result.definition.key,
+                mention=view.role.mention,
+                imported_count=result.imported_count,
+            ),
             log_failure=False,
         )
         await self._finish_action_interaction(
             interaction,
             view,
-            "The role was bound, but the moderation log could not be sent"
+            discord_text('nhmisc_achievements.the_role_was_bound_but_the_moderation')
             if not log_delivered
             else "",
         )
@@ -3445,13 +3511,13 @@ class NHMisc(commands.Cog):
     @achievement_role.command(name="unbind")
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
+    @message_doc('nhmisc_achievements.help.achievement_role_unbind')
     async def achievement_role_unbind(
         self, ctx: commands.Context, role: discord.Role
     ) -> None:
-        """Stop tracking a Discord role without deleting achievement history"""
         if not await self._achievement_store.is_bootstrapped(ctx.guild.id):
             raise commands.UserFeedbackCheckFailure(
-                "Achievement data is still initializing. Run `[p]rolesync discord` first"
+                discord_text('nhmisc_achievements.achievement_data_is_still_initializing_run_p')
             )
         try:
             definition = await self._achievement_store.unbind_role(
@@ -3460,39 +3526,46 @@ class NHMisc(commands.Cog):
             )
         except LookupError as error:
             raise commands.UserFeedbackCheckFailure(
-                "This role is not bound to an achievement"
+                discord_text('nhmisc_achievements.this_role_is_not_bound_to_an')
             ) from error
         await ctx.send(
-            f"Stopped tracking {role.mention} for {definition.display_name}",
+            discord_text(
+                'nhmisc_achievements.stopped_tracking_for',
+                role_mention=role.mention,
+                definition_display_name=definition.display_name,
+            ),
             allowed_mentions=discord.AllowedMentions.none(),
         )
         await self._send_moderation_log(
             ctx.guild,
-            "Achievement role unbound\n"
-            f"Moderator: <@{ctx.author.id}>\n"
-            f"Achievement: {definition.display_name} (`{definition.key}`)\n"
-            f"Role: {role.mention}",
+            discord_text(
+                'nhmisc_achievements.achievement_role_unbound_moderator_achievement_role',
+                id=ctx.author.id,
+                definition_display_name=definition.display_name,
+                key=definition.key,
+                role_mention=role.mention,
+            ),
         )
 
     @achievement_role.command(name="replace")
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
+    @message_doc('nhmisc_achievements.help.achievement_role_replace')
     async def achievement_role_replace(
         self,
         ctx: commands.Context,
         old_role: discord.Role,
         new_role: discord.Role,
     ) -> None:
-        """Move an achievement binding to another Discord role"""
         if not await self._achievement_store.is_bootstrapped(ctx.guild.id):
             raise commands.UserFeedbackCheckFailure(
-                "Achievement data is still initializing. Run `[p]rolesync discord` first"
+                discord_text('nhmisc_achievements.achievement_data_is_still_initializing_run_p')
             )
         if old_role.id == new_role.id:
-            raise commands.UserFeedbackCheckFailure("Choose two different roles")
+            raise commands.UserFeedbackCheckFailure(discord_text('nhmisc_achievements.choose_two_different_roles'))
         if new_role.id in GATE_TIER_ROLE_IDS:
             raise commands.UserFeedbackCheckFailure(
-                "Gate progression roles cannot be bound as boolean achievements"
+                discord_text('nhmisc_achievements.gate_progression_roles_cannot_be_bound_as')
             )
         definitions = await self._achievement_store.list_definitions(ctx.guild.id)
         definition = next(
@@ -3503,11 +3576,11 @@ class NHMisc(commands.Cog):
         )
         if definition is None:
             raise commands.UserFeedbackCheckFailure(
-                "The old role is not bound to an achievement"
+                discord_text('nhmisc_achievements.the_old_role_is_not_bound_to')
             )
         if any(item.role_id == new_role.id for item in definitions):
             raise commands.UserFeedbackCheckFailure(
-                "The new role is already bound to an achievement"
+                discord_text('nhmisc_achievements.the_new_role_is_already_bound_to')
             )
         users_by_role = await self._role_analytics_users_with_roles(
             ctx.guild.id,
@@ -3515,7 +3588,7 @@ class NHMisc(commands.Cog):
         )
         if users_by_role is None:
             raise commands.UserFeedbackCheckFailure(
-                "Role analytics is not ready. Run `[p]rolesync` first"
+                discord_text('nhmisc_achievements.role_analytics_is_not_ready_run_p')
             )
         stored_holder_ids = tuple(
             await self._achievement_store.projected_users_for_boolean(
@@ -3566,7 +3639,7 @@ class NHMisc(commands.Cog):
         if current_definition != view.definition or new_role_is_bound:
             await interaction.edit_original_response(
                 embed=view.render_embed(
-                    notice="Achievement configuration changed. Start again"
+                    notice=discord_text('nhmisc_achievements.achievement_configuration_changed_start_again')
                 ),
                 view=view,
                 allowed_mentions=discord.AllowedMentions.none(),
@@ -3579,7 +3652,7 @@ class NHMisc(commands.Cog):
         )
         if users_by_role is None:
             await interaction.edit_original_response(
-                embed=view.render_embed(notice="Role analytics is not ready"),
+                embed=view.render_embed(notice=discord_text('nhmisc_achievements.role_analytics_is_not_ready')),
                 view=view,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
@@ -3588,7 +3661,7 @@ class NHMisc(commands.Cog):
             view.old_holder_ids, view.new_holder_ids = users_by_role
             await interaction.edit_original_response(
                 embed=view.render_embed(
-                    notice="Role holders changed. Review the plan again"
+                    notice=discord_text('nhmisc_achievements.role_holders_changed_review_the_plan_again')
                 ),
                 view=view,
                 allowed_mentions=discord.AllowedMentions.none(),
@@ -3601,7 +3674,7 @@ class NHMisc(commands.Cog):
         ):
             await interaction.edit_original_response(
                 embed=view.render_embed(
-                    notice="A reviewed role no longer exists. Start again"
+                    notice=discord_text('nhmisc_achievements.a_reviewed_role_no_longer_exists_start')
                 ),
                 view=view,
                 allowed_mentions=discord.AllowedMentions.none(),
@@ -3622,7 +3695,7 @@ class NHMisc(commands.Cog):
         except (LookupError, ValueError):
             await interaction.edit_original_response(
                 embed=view.render_embed(
-                    notice="Achievement configuration changed. Start again"
+                    notice=discord_text('nhmisc_achievements.achievement_configuration_changed_start_again')
                 ),
                 view=view,
                 allowed_mentions=discord.AllowedMentions.none(),
@@ -3663,7 +3736,7 @@ class NHMisc(commands.Cog):
                     member,
                     add_role_ids=add_role_ids,
                     remove_role_ids=remove_role_ids,
-                    reason=f"Replace achievement role by {interaction.user.id}",
+                    reason=discord_text('nhmisc_achievements.replace_achievement_role_by', id=interaction.user.id),
                 )
                 changed_members += 1
             except commands.UserFeedbackCheckFailure:
@@ -3671,36 +3744,40 @@ class NHMisc(commands.Cog):
             except (discord.NotFound, discord.Forbidden, discord.HTTPException):
                 skipped_members += 1
 
-        mode = "move members" if remove_old else "keep old role"
+        mode = discord_text('nhmisc_achievements.move_members') if remove_old else discord_text('nhmisc_achievements.keep_old_role')
         moderation_log_delivered = await self._send_moderation_log(
             interaction.guild,
-            "Achievement role replaced\n"
-            f"Moderator: <@{interaction.user.id}>\n"
-            f"Achievement: {result.definition.display_name} "
-            f"(`{result.definition.key}`)\n"
-            f"Old role: {view.old_role.mention}\n"
-            f"New role: {view.new_role.mention}\n"
-            f"Mode: {mode}\n"
-            f"Imported awards: {result.imported_count}\n"
-            f"Members changed: {changed_members}\n"
-            f"Members skipped: {skipped_members}",
+            discord_text(
+                'nhmisc_achievements.achievement_role_replaced_moderator_achievement_old_role',
+                id=interaction.user.id,
+                display_name=result.definition.display_name,
+                key=result.definition.key,
+                mention=view.old_role.mention,
+                mention_2=view.new_role.mention,
+                mode=mode,
+                imported_count=result.imported_count,
+                changed_members=changed_members,
+                skipped_members=skipped_members,
+            ),
             log_failure=False,
         )
         if skipped_members:
             await self._send_error_notice(
                 interaction.guild,
-                "Achievement role replacement partially failed\n"
-                f"Achievement: `{result.definition.key}`\n"
-                f"Members skipped: {skipped_members}",
+                discord_text(
+                    'nhmisc_achievements.achievement_role_replacement_partially_failed_achievement_members',
+                    key=result.definition.key,
+                    skipped_members=skipped_members,
+                ),
                 ping=False,
             )
         await self._finish_action_interaction(
             interaction,
             view,
-            f"{skipped_members} members could not be updated"
+            discord_text('nhmisc_achievements.members_could_not_be_updated', skipped_members=skipped_members)
             if skipped_members
             else "",
-            "the moderation log could not be sent"
+            discord_text('nhmisc_achievements.the_moderation_log_could_not_be_sent')
             if not moderation_log_delivered
             else "",
         )
@@ -3708,11 +3785,11 @@ class NHMisc(commands.Cog):
     @achievement_role.command(name="list")
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
+    @message_doc('nhmisc_achievements.help.achievement_role_list')
     async def achievement_role_list(self, ctx: commands.Context) -> None:
-        """List all active achievement role bindings"""
         if not await self._achievement_store.is_bootstrapped(ctx.guild.id):
             raise commands.UserFeedbackCheckFailure(
-                "Achievement data is still initializing. Run `[p]rolesync discord` first"
+                discord_text('nhmisc_achievements.achievement_data_is_still_initializing_run_p')
             )
         definitions = await self._achievement_store.list_definitions(ctx.guild.id)
         lines = [
@@ -3721,29 +3798,32 @@ class NHMisc(commands.Cog):
             if definition.role_id is not None
         ]
         await ctx.send(
-            "\n".join(lines) if lines else "No achievement roles are configured",
+            "\n".join(lines) if lines else discord_text('nhmisc_achievements.no_achievement_roles_are_configured'),
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
     @achievement.command(name="revoke")
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
+    @message_doc('nhmisc_achievements.help.achievement_revoke')
     async def achievement_revoke(
         self,
         ctx: commands.Context,
         *members: discord.Member,
     ) -> None:
-        """Review and revoke achievements shared by all selected members"""
         unique_members = tuple({member.id: member for member in members}.values())
         if not unique_members:
-            raise commands.UserFeedbackCheckFailure("Mention at least one user")
+            raise commands.UserFeedbackCheckFailure(discord_text('nhmisc_achievements.mention_at_least_one_user'))
         if len(unique_members) > MAX_ACHIEVEMENT_RECIPIENTS:
             raise commands.UserFeedbackCheckFailure(
-                f"Select at most {MAX_ACHIEVEMENT_RECIPIENTS} users"
+                discord_text(
+                    'nhmisc_achievements.select_at_most_users',
+                    MAX_ACHIEVEMENT_RECIPIENTS=MAX_ACHIEVEMENT_RECIPIENTS,
+                )
             )
         if not await self._achievement_store.is_bootstrapped(ctx.guild.id):
             raise commands.UserFeedbackCheckFailure(
-                "Achievement data is still initializing. Run rolesync first"
+                discord_text('nhmisc_achievements.achievement_data_is_still_initializing_run_rolesync')
             )
         shared_keys = set(
             await self._achievement_store.shared_boolean_keys(
@@ -3759,7 +3839,7 @@ class NHMisc(commands.Cog):
         )
         if not definitions:
             raise commands.UserFeedbackCheckFailure(
-                "The selected users have no shared revocable achievements"
+                discord_text('nhmisc_achievements.the_selected_users_have_no_shared_revocable')
             )
         from .achievement_views import AchievementRevokeView
 
@@ -3786,7 +3866,7 @@ class NHMisc(commands.Cog):
         if not view.selected_keys or not view.selected_keys <= shared_keys:
             await interaction.edit_original_response(
                 embed=view.render_embed(
-                    notice="Achievement ownership changed. Start the command again"
+                    notice=discord_text('nhmisc_achievements.achievement_ownership_changed_start_the_command_again')
                 ),
                 view=view,
                 allowed_mentions=discord.AllowedMentions.none(),
@@ -3809,7 +3889,7 @@ class NHMisc(commands.Cog):
         ):
             await interaction.edit_original_response(
                 embed=view.render_embed(
-                    notice="Achievement configuration changed. Start again"
+                    notice=discord_text('nhmisc_achievements.achievement_configuration_changed_start_again')
                 ),
                 view=view,
                 allowed_mentions=discord.AllowedMentions.none(),
@@ -3845,7 +3925,7 @@ class NHMisc(commands.Cog):
                         interaction.guild,
                         member,
                         remove_role_ids=role_ids,
-                        reason=f"Achievement revocation by {interaction.user.id}",
+                        reason=discord_text('nhmisc_achievements.achievement_revocation_by', id=interaction.user.id),
                     )
             except (discord.Forbidden, discord.HTTPException):
                 failed_members += 1
@@ -3859,26 +3939,30 @@ class NHMisc(commands.Cog):
             members = ", ".join(f"<@{member.id}>" for member in view.members)
             moderation_log_delivered = await self._send_moderation_log(
                 interaction.guild,
-                "Achievements revoked\n"
-                f"Moderator: <@{interaction.user.id}>\n"
-                f"Members: {members}\n"
-                f"Achievements: {achievements}\n"
-                f"Awards revoked: {revoked_count}",
+                discord_text(
+                    'nhmisc_achievements.achievements_revoked_moderator_members_achievements_awards_revoked',
+                    id=interaction.user.id,
+                    members=members,
+                    achievements=achievements,
+                    revoked_count=revoked_count,
+                ),
                 log_failure=False,
             )
         if failed_members:
             await self._send_error_notice(
                 interaction.guild,
-                "Achievement revoke partially failed\n"
-                f"Moderator: <@{interaction.user.id}>\n"
-                f"Members with roles not updated: {failed_members}",
+                discord_text(
+                    'nhmisc_achievements.achievement_revoke_partially_failed_moderator_members_with',
+                    id=interaction.user.id,
+                    failed_members=failed_members,
+                ),
                 ping=False,
             )
         await self._finish_action_interaction(
             interaction,
             view,
-            f"{failed_members} users could not be updated" if failed_members else "",
-            "the moderation log could not be sent"
+            discord_text('nhmisc_achievements.users_could_not_be_updated', failed_members=failed_members) if failed_members else "",
+            discord_text('nhmisc_achievements.the_moderation_log_could_not_be_sent')
             if not moderation_log_delivered
             else "",
         )
@@ -3898,7 +3982,7 @@ class NHMisc(commands.Cog):
         bot_member = guild.me
         permissions = getattr(bot_member, "guild_permissions", None)
         if bot_member is None or not permissions or not permissions.manage_roles:
-            raise commands.UserFeedbackCheckFailure("I need Manage Roles permission")
+            raise commands.UserFeedbackCheckFailure(discord_text('nhmisc_achievements.i_need_manage_roles_permission'))
         roles = tuple(guild.get_role(role_id) for role_id in role_ids)
         if any(
             role is None
@@ -3907,7 +3991,7 @@ class NHMisc(commands.Cog):
             for role in roles
         ):
             raise commands.UserFeedbackCheckFailure(
-                "Achievement roles are configured incorrectly"
+                discord_text('nhmisc_achievements.achievement_roles_are_configured_incorrectly')
             )
         return roles
 
@@ -3934,7 +4018,7 @@ class NHMisc(commands.Cog):
         ]
         if any(role is None for role in desired_roles):
             raise commands.UserFeedbackCheckFailure(
-                "Achievement roles are configured incorrectly"
+                discord_text('nhmisc_achievements.achievement_roles_are_configured_incorrectly')
             )
         if desired_ids == current_ids:
             return
@@ -3960,7 +4044,7 @@ class NHMisc(commands.Cog):
             progress = self._format_active_rolesync(guild_id)
             if not progress:
                 continue
-            rendered = f"Role synchronization in progress: {progress}"
+            rendered = discord_text('nhmisc_role_analytics.role_synchronization_in_progress', progress=progress)
             if rendered == last_rendered:
                 continue
             try:
@@ -3972,15 +4056,15 @@ class NHMisc(commands.Cog):
     @commands.group(name="rolesync", invoke_without_command=True)
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
+    @message_doc('nhmisc_role_analytics.help.rolesync')
     async def rolesync(self, ctx: commands.Context) -> None:
-        """Initialize or reconcile the role analytics database"""
         if self._role_analytics.is_syncing(ctx.guild.id):
             progress = self._format_active_rolesync(ctx.guild.id)
             detail = f": {progress}" if progress else ""
             raise commands.UserFeedbackCheckFailure(
-                f"Role synchronization is already running{detail}"
+                discord_text('nhmisc_role_analytics.role_synchronization_is_already_running', detail=detail)
             )
-        status_message = await ctx.send("Role synchronization started")
+        status_message = await ctx.send(discord_text('nhmisc_role_analytics.role_synchronization_started'))
         progress_task = asyncio.create_task(
             self._watch_rolesync_progress(ctx.guild.id, status_message)
         )
@@ -3990,23 +4074,26 @@ class NHMisc(commands.Cog):
             progress = self._format_active_rolesync(ctx.guild.id)
             detail = f": {progress}" if progress else ""
             raise commands.UserFeedbackCheckFailure(
-                f"Role synchronization is already running{detail}"
+                discord_text('nhmisc_role_analytics.role_synchronization_is_already_running', detail=detail)
             ) from error
         except MemberIntentRequiredError as error:
             log.warning("Role synchronization unavailable for guild %s: %s", ctx.guild.id, error)
             raise commands.UserFeedbackCheckFailure(
-                f"Role synchronization cannot run because {error}"
+                discord_text('nhmisc_role_analytics.role_synchronization_cannot_run_because', error=error)
             ) from error
         except MemberCacheUnavailableError as error:
             log.warning("Role synchronization unavailable for guild %s: %s", ctx.guild.id, error)
             raise commands.UserFeedbackCheckFailure(
-                f"Role synchronization failed: {error}"
+                discord_text('nhmisc_role_analytics.role_synchronization_failed', error=error)
             ) from error
         except FullMemberRequestCooldownError as error:
             log.warning("Role synchronization unavailable for guild %s: %s", ctx.guild.id, error)
             retry_seconds = max(1, math.ceil(error.retry_after))
             raise commands.UserFeedbackCheckFailure(
-                f"Role synchronization is on cooldown, try again in {retry_seconds}s"
+                discord_text(
+                    'nhmisc_role_analytics.role_synchronization_is_on_cooldown_try_again',
+                    retry_seconds=retry_seconds,
+                )
             ) from error
         except Exception as error:
             log.exception("Role synchronization failed for guild %s", ctx.guild.id)
@@ -4019,7 +4106,7 @@ class NHMisc(commands.Cog):
                 message_id=ctx.message.id,
             )
             raise commands.UserFeedbackCheckFailure(
-                "Role synchronization failed"
+                discord_text('nhmisc_role_analytics.role_synchronization_failed_2')
             ) from error
         finally:
             progress_task.cancel()
@@ -4029,8 +4116,12 @@ class NHMisc(commands.Cog):
             await self._reconcile_achievement_roles_for_guild(ctx.guild)
 
         await ctx.send(
-            f"Role synchronization complete: {result.member_count} members, "
-            f"{result.membership_count} role memberships in {result.elapsed_seconds:.1f}s"
+            discord_text(
+                'nhmisc_role_analytics.role_synchronization_complete_members_role_memberships_in',
+                member_count=result.member_count,
+                membership_count=result.membership_count,
+                elapsed_seconds=result.elapsed_seconds,
+            )
         )
 
     async def _upload_achievement_sync_backup(
@@ -4046,7 +4137,7 @@ class NHMisc(commands.Cog):
         members_by_id = {member.id: member for member in guild.members}
         if not holder_ids.issubset(members_by_id):
             raise commands.UserFeedbackCheckFailure(
-                "Discord member cache changed. Run `[p]rolesync discord` again"
+                discord_text('nhmisc_role_analytics.discord_member_cache_changed_run_p_rolesync')
             )
         discord_roles_bytes = build_discord_role_backup(
             guild_id=guild.id,
@@ -4068,7 +4159,7 @@ class NHMisc(commands.Cog):
         )
         if any(len(data) > guild.filesize_limit for _name, data in artifacts):
             raise commands.UserFeedbackCheckFailure(
-                "Achievement synchronization backup is too large to upload"
+                discord_text('nhmisc_role_analytics.achievement_synchronization_backup_is_too_large_to')
             )
 
         backup_id = uuid4().hex
@@ -4083,9 +4174,11 @@ class NHMisc(commands.Cog):
         ]
         try:
             await alert_channel.send(
-                "Achievement synchronization backup\n"
-                f"Database SHA-256: {database_hash}\n"
-                f"Discord roles SHA-256: {discord_roles_hash}",
+                discord_text(
+                    'nhmisc_role_analytics.achievement_synchronization_backup_database_sha_256_discord',
+                    database_hash=database_hash,
+                    discord_roles_hash=discord_roles_hash,
+                ),
                 files=files,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
@@ -4095,7 +4188,7 @@ class NHMisc(commands.Cog):
                 guild.id,
             )
             raise commands.UserFeedbackCheckFailure(
-                "Could not upload the achievement synchronization backup"
+                discord_text('nhmisc_role_analytics.could_not_upload_the_achievement_synchronization_backup')
             ) from error
 
     async def _achievement_discord_sync_summary(
@@ -4136,7 +4229,7 @@ class NHMisc(commands.Cog):
                 and message.guild.id == guild_id
                 and message.channel.id == channel.id
                 and message.author.id == moderator_id
-                and message.content.strip().lower() == "confirm"
+                and message.content.strip().lower() == ACHIEVEMENT_SYNC_CONFIRMATION
             )
 
         try:
@@ -4148,7 +4241,7 @@ class NHMisc(commands.Cog):
         except TimeoutError:
             await self._support.send_log_message(
                 channel,
-                "Achievement synchronization confirmation expired",
+                discord_text('nhmisc_achievements.achievement_synchronization_confirmation_expired'),
             )
             return False
         return True
@@ -4167,11 +4260,13 @@ class NHMisc(commands.Cog):
                 boolean_users=snapshot.boolean_users,
             )
             return (
-                "Achievement synchronization complete\n"
-                f"Users changed: {result.changed_users}\n"
-                f"Gate users changed: {result.gate_users_changed}\n"
-                f"Achievements created: {result.boolean_grants}\n"
-                f"Achievements revoked: {result.boolean_revocations}"
+                discord_text(
+                    'nhmisc_achievements.achievement_synchronization_complete_users_changed_gate_users',
+                    changed_users=result.changed_users,
+                    gate_users_changed=result.gate_users_changed,
+                    boolean_grants=result.boolean_grants,
+                    boolean_revocations=result.boolean_revocations,
+                )
             )
 
         created = await self._achievement_store.bootstrap_guild(
@@ -4183,21 +4278,22 @@ class NHMisc(commands.Cog):
         if not created:
             return None
         return (
-            "Achievement initialization complete\n"
-            f"Gate holders: {len(snapshot.gate_tiers)}\n"
-            "Solo Gater holders: "
-            f"{len(snapshot.boolean_users.get(SOLO_GATER_KEY, ()))}"
+            discord_text(
+                'nhmisc_achievements.achievement_initialization_complete_gate_holders_solo_gater',
+                gate_tiers_count=len(snapshot.gate_tiers),
+                get_count=len(snapshot.boolean_users.get(SOLO_GATER_KEY, ())),
+            )
         )
 
     @rolesync.command(name="discord")
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
+    @message_doc('nhmisc_achievements.help.rolesync_discord')
     async def rolesync_discord(self, ctx: commands.Context) -> None:
-        """Replace achievement state from Discord roles in the operational error channel"""
         guild_id = ctx.guild.id
         if guild_id in self._achievement_syncing_guilds:
             raise commands.UserFeedbackCheckFailure(
-                "Achievement synchronization is already awaiting confirmation"
+                discord_text('nhmisc_achievements.achievement_synchronization_is_already_awaiting_confirmation')
             )
         error_channel = await self._require_rolesync_error_channel(ctx)
         self._achievement_syncing_guilds.add(guild_id)
@@ -4205,8 +4301,7 @@ class NHMisc(commands.Cog):
             snapshot = await self._achievement_discord_snapshot(ctx.guild)
             if snapshot is None:
                 await ctx.send(
-                    "Role analytics is not ready. Run `[p]rolesync` first, then run "
-                    "`[p]rolesync discord` again"
+                    discord_text('nhmisc_achievements.role_analytics_is_not_ready_run_p_2')
                 )
                 return
 
@@ -4225,7 +4320,7 @@ class NHMisc(commands.Cog):
             plan_message = await self._support.send_log_message(error_channel, summary)
             if plan_message is None:
                 raise commands.UserFeedbackCheckFailure(
-                    "Could not publish the synchronization plan"
+                    discord_text('nhmisc_achievements.could_not_publish_the_synchronization_plan')
                 )
 
             confirmed = await self._wait_for_achievement_sync_confirmation(
@@ -4240,7 +4335,7 @@ class NHMisc(commands.Cog):
             if fresh_snapshot != snapshot:
                 await self._support.send_log_message(
                     error_channel,
-                    "Role analytics changed, run `[p]rolesync discord` again",
+                    discord_text('nhmisc_achievements.role_analytics_changed_run_p_rolesync_discord'),
                 )
                 return
 
@@ -4253,7 +4348,7 @@ class NHMisc(commands.Cog):
             if fresh_bootstrapped != bootstrapped or fresh_summary != summary:
                 await self._support.send_log_message(
                     error_channel,
-                    "Achievement data changed, run `[p]rolesync discord` again",
+                    discord_text('nhmisc_achievements.achievement_data_changed_run_p_rolesync_discord'),
                 )
                 return
 
@@ -4265,7 +4360,7 @@ class NHMisc(commands.Cog):
             if completion is None:
                 await self._support.send_log_message(
                     error_channel,
-                    "Achievement initialization was already completed",
+                    discord_text('nhmisc_achievements.achievement_initialization_was_already_completed'),
                 )
                 return
             await self._support.send_log_message(error_channel, completion)
@@ -4275,14 +4370,14 @@ class NHMisc(commands.Cog):
     def _error_channel_label(self, guild: discord.Guild, channel_id: int) -> str:
         channel = self._support.get_log_channel(guild, channel_id)
         if channel is None:
-            return f"the configured error channel (`{channel_id}`)"
+            return discord_text('nhmisc_achievements.the_configured_error_channel', channel_id=channel_id)
         mention = getattr(channel, "mention", None)
         if mention:
             return str(mention)
         name = getattr(channel, "name", None)
         if name:
             return f"#{name}"
-        return f"the configured error channel (`{channel_id}`)"
+        return discord_text('nhmisc_achievements.the_configured_error_channel', channel_id=channel_id)
 
     async def _require_rolesync_error_channel(self, ctx: commands.Context) -> discord.TextChannel:
         """Accept rolesync discord only in the shared operational error channel."""
@@ -4290,16 +4385,18 @@ class NHMisc(commands.Cog):
         channel = ctx.channel
         if channel_id is None:
             raise commands.UserFeedbackCheckFailure(
-                "Configure the shared error channel before running this command"
+                discord_text('nhmisc_role_analytics.configure_the_shared_error_channel_before_running')
             )
         if getattr(channel, "id", None) != channel_id:
             raise commands.UserFeedbackCheckFailure(
-                "Run this command in "
-                f"{self._error_channel_label(ctx.guild, channel_id)}"
+                discord_text(
+                    'nhmisc_role_analytics.run_this_command_in',
+                    error_channel_label=self._error_channel_label(ctx.guild, channel_id),
+                )
             )
         if self._channel_allows_everyone(channel, ctx.guild):
             raise commands.UserFeedbackCheckFailure(
-                "The operational error channel must be hidden from `@everyone`"
+                discord_text('nhmisc_role_analytics.the_operational_error_channel_must_be_hidden')
             )
         missing_permissions = self._support.missing_log_permissions(
             ctx.guild,
@@ -4314,8 +4411,8 @@ class NHMisc(commands.Cog):
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
     @commands.cooldown(1, 5, commands.BucketType.user)
+    @message_doc('nhmisc_role_analytics.help.rolestats')
     async def rolestats(self, ctx: commands.Context, *, expression: str) -> None:
-        """Count members matching a boolean role expression"""
         parsed, predicate_sql, parameters = self._prepare_role_expression(
             ctx.guild, expression
         )
@@ -4329,7 +4426,11 @@ class NHMisc(commands.Cog):
             ) from error
 
         await ctx.send(
-            f"{count} users match: {render_role_expression(parsed)}",
+            discord_text(
+                'nhmisc_role_analytics.users_match',
+                count=count,
+                render_role_expression=render_role_expression(parsed),
+            ),
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
@@ -4337,8 +4438,8 @@ class NHMisc(commands.Cog):
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
     @commands.cooldown(1, 10, commands.BucketType.guild)
+    @message_doc('nhmisc_role_analytics.help.roleusers')
     async def roleusers(self, ctx: commands.Context, *, expression: str) -> None:
-        """Export members matching a boolean role expression"""
         self._require_private_role_export_channel(ctx)
         parsed, predicate_sql, parameters = self._prepare_role_expression(
             ctx.guild, expression
@@ -4347,14 +4448,14 @@ class NHMisc(commands.Cog):
             progress = self._format_active_rolesync(ctx.guild.id)
             detail = f": {progress}" if progress else ""
             raise commands.UserFeedbackCheckFailure(
-                f"Cannot export role users while role synchronization is running{detail}"
+                discord_text('nhmisc_role_analytics.cannot_export_role_users_while_role_synchronization', detail=detail)
             )
         if not self._role_analytics.has_verified_member_cache(ctx.guild):
             issue = describe_incomplete_member_cache(ctx.guild)
             log.warning("Role export refused for guild %s: %s", ctx.guild.id, issue)
             await self._repair_role_analytics_cache(ctx.guild)
             raise commands.UserFeedbackCheckFailure(
-                f"Cannot export role users: {issue}, background sync scheduled or run `[p]rolesync`"
+                discord_text('nhmisc_role_analytics.cannot_export_role_users_background_sync_scheduled', issue=issue)
             )
 
         try:
@@ -4366,7 +4467,7 @@ class NHMisc(commands.Cog):
                 await self._role_analytics_unavailable_message(ctx.guild.id)
             ) from error
         if not user_ids:
-            await ctx.send("No users match this expression")
+            await ctx.send(discord_text('nhmisc_role_analytics.no_users_match_this_expression'))
             return
 
         members = [ctx.guild.get_member(user_id) for user_id in user_ids]
@@ -4382,8 +4483,12 @@ class NHMisc(commands.Cog):
             )
             await self._repair_role_analytics_cache(ctx.guild)
             raise commands.UserFeedbackCheckFailure(
-                f"Cannot export role users: {missing_count} of {len(user_ids)} matching users are missing "
-                f"from the member cache ({cache_summary}), background sync scheduled or run `[p]rolesync`"
+                discord_text(
+                    'nhmisc_role_analytics.cannot_export_role_users_of_matching_users',
+                    missing_count=missing_count,
+                    user_ids_count=len(user_ids),
+                    cache_summary=cache_summary,
+                )
             )
 
         export_members = tuple(
@@ -4395,11 +4500,15 @@ class NHMisc(commands.Cog):
                 build_role_export, export_members, ctx.guild.filesize_limit
             )
         except ExportTooLarge:
-            await ctx.send("Export is too large to upload")
+            await ctx.send(discord_text('nhmisc.export_is_too_large_to_upload'))
             return
 
         await ctx.send(
-            f"{len(user_ids)} users match: {render_role_expression(parsed)}",
+            discord_text(
+                'nhmisc_role_analytics.users_match_2',
+                user_ids_count=len(user_ids),
+                render_role_expression=render_role_expression(parsed),
+            ),
             file=discord.File(io.BytesIO(payload.data), filename=payload.filename),
             allowed_mentions=discord.AllowedMentions.none(),
         )
@@ -4416,7 +4525,7 @@ class NHMisc(commands.Cog):
                 return
             embed = discord.Embed(title=title)
             embed.add_field(
-                name="Current configuration",
+                name=discord_text('nhmisc.current_configuration'),
                 value="\n".join(current),
                 inline=False,
             )
@@ -4485,32 +4594,32 @@ class NHMisc(commands.Cog):
             if description:
                 line = f"{line} - {description}"
             lines.append(line)
-        return "\n".join(lines) or "No subcommands available"
+        return "\n".join(lines) or discord_text('nhmisc.no_subcommands_available')
 
     @staticmethod
     def _configured_channel_label(
         guild: discord.Guild, channel_id: int | None
     ) -> str:
         if channel_id is None:
-            return "Not configured"
+            return discord_text('nhmisc.not_configured')
         channel = guild.get_channel(channel_id)
         if channel is None:
-            return "Configured channel is missing"
+            return discord_text('nhmisc.configured_channel_is_missing')
         return channel.mention
 
     @commands.group(name="botproxy", invoke_without_command=True)
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
+    @message_doc('nhmisc_bot_proxy.help.botproxy')
     async def botproxy(self, ctx: commands.Context) -> None:
-        """Create and configure private Bot Proxy sessions"""
         from .bot_proxy_workflow import BOT_PROXY_WORKFLOW_BUTTONS
 
         embed = discord.Embed(
-            title="Bot Proxy",
-            description="Private moderator workflows for messages sent by the bot",
+            title=discord_text('nhmisc_bot_proxy.bot_proxy'),
+            description=discord_text('nhmisc_bot_proxy.private_moderator_workflows_for_messages_sent_by'),
         )
         embed.add_field(
-            name="Commands",
+            name=discord_text('nhmisc.commands'),
             value=self._format_direct_commands(
                 ctx,
                 preferred_order=("toggle", "create", "channel", "deleteclosed"),
@@ -4518,7 +4627,7 @@ class NHMisc(commands.Cog):
             inline=False,
         )
         embed.add_field(
-            name="Workflow buttons",
+            name=discord_text('nhmisc_bot_proxy.workflow_buttons'),
             value=BOT_PROXY_WORKFLOW_BUTTONS,
             inline=False,
         )
@@ -4528,32 +4637,32 @@ class NHMisc(commands.Cog):
         name="toggle",
         usage="[true|false]",
     )
+    @message_doc('nhmisc_bot_proxy.help.botproxy_toggle')
     async def botproxy_toggle(
         self,
         ctx: commands.Context,
         enabled: bool | None = None,
     ) -> None:
-        """Show or set whether Bot Proxy is enabled for this server"""
         if self._channel_allows_everyone(ctx.channel, ctx.guild):
             raise commands.UserFeedbackCheckFailure(
-                "Run this command in a private moderator channel"
+                discord_text('nhmisc_bot_proxy.run_this_command_in_a_private_moderator')
             )
         manager = self._ensure_bot_proxy()
         if enabled is None:
             current = await manager.enabled(ctx.guild)
             await ctx.send(
-                f"Bot Proxy: {'enabled' if current else 'disabled'}",
+                discord_text('nhmisc_bot_proxy.bot_proxy_2', current=discord_text("nhmisc_bot_proxy.option_enabled") if current else discord_text("nhmisc_bot_proxy.option_disabled")),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
         await manager.set_enabled(ctx.guild, enabled)
 
     @botproxy.command(name="create")
+    @message_doc('nhmisc_bot_proxy.help.botproxy_create')
     async def botproxy_create(self, ctx: commands.Context) -> None:
-        """Create an additional empty Bot Proxy session"""
         if self._channel_allows_everyone(ctx.channel, ctx.guild):
             raise commands.UserFeedbackCheckFailure(
-                "Run this command in a private moderator channel"
+                discord_text('nhmisc_bot_proxy.run_this_command_in_a_private_moderator')
             )
         manager = self._ensure_bot_proxy()
         try:
@@ -4566,7 +4675,7 @@ class NHMisc(commands.Cog):
             return
         if ctx.channel.id != workspace.id:
             await ctx.send(
-                "Run this command in the configured private Bot Proxy channel",
+                discord_text('nhmisc_bot_proxy.run_this_command_in_the_configured_private'),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
@@ -4595,7 +4704,7 @@ class NHMisc(commands.Cog):
                 channel_id=ctx.channel.id,
             )
             await ctx.send(
-                "Bot Proxy failed",
+                discord_text('nhmisc_bot_proxy.bot_proxy_failed'),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
@@ -4615,146 +4724,158 @@ class NHMisc(commands.Cog):
         name="channel",
         usage="[channel|clear]",
     )
+    @message_doc('nhmisc_bot_proxy.help.botproxy_channel')
     async def botproxy_channel(
         self,
         ctx: commands.Context,
         channel: discord.TextChannel | str | None = None,
     ) -> None:
-        """Show, set, or clear the private Bot Proxy session channel"""
         if self._channel_allows_everyone(ctx.channel, ctx.guild):
             raise commands.UserFeedbackCheckFailure(
-                "Run this command in a private moderator channel"
+                discord_text('nhmisc_bot_proxy.run_this_command_in_a_private_moderator')
             )
         if isinstance(channel, str):
             if channel.casefold() != "clear":
                 raise commands.UserFeedbackCheckFailure(
-                    "Provide a channel or use clear"
+                    discord_text('nhmisc.provide_a_channel_or_use_clear')
                 )
             await self.config.guild(ctx.guild).bot_proxy_channel.clear()
-            await ctx.send("Bot Proxy channel cleared")
+            await ctx.send(discord_text('nhmisc_bot_proxy.bot_proxy_channel_cleared'))
             return
         if channel is None:
             channel_id = await self.config.guild(ctx.guild).bot_proxy_channel()
             await ctx.send(
-                f"Bot Proxy channel: "
-                f"{self._configured_channel_label(ctx.guild, channel_id)}",
+                discord_text(
+                    'nhmisc_bot_proxy.bot_proxy_channel',
+                    configured_channel_label=self._configured_channel_label(ctx.guild, channel_id),
+                ),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
         if self._channel_allows_everyone(channel, ctx.guild):
             raise commands.UserFeedbackCheckFailure(
-                "Configure a channel that is private from `@everyone`"
+                discord_text('nhmisc.configure_a_channel_that_is_private_from')
             )
         permissions = channel.permissions_for(ctx.guild.me)
         required = (
-            ("view_channel", "View Channel"),
-            ("send_messages", "Send Messages"),
-            ("create_public_threads", "Create Public Threads"),
-            ("send_messages_in_threads", "Send Messages in Threads"),
-            ("manage_threads", "Manage Threads"),
-            ("manage_messages", "Manage Messages"),
-            ("manage_webhooks", "Manage Webhooks"),
+            ("view_channel", discord_text('nhmisc_bot_proxy.view_channel')),
+            ("send_messages", discord_text('nhmisc_bot_proxy.send_messages')),
+            ("create_public_threads", discord_text('nhmisc_bot_proxy.create_public_threads')),
+            ("send_messages_in_threads", discord_text('nhmisc_bot_proxy.send_messages_in_threads')),
+            ("manage_threads", discord_text('nhmisc_bot_proxy.manage_threads')),
+            ("manage_messages", discord_text('nhmisc_bot_proxy.manage_messages')),
+            ("manage_webhooks", discord_text('nhmisc_bot_proxy.manage_webhooks')),
         )
         missing = [label for attr, label in required if not getattr(permissions, attr)]
         if missing:
             raise commands.UserFeedbackCheckFailure(
-                f"Bot is missing {', '.join(missing)} in {channel.mention}"
+                discord_text(
+                    'nhmisc_bot_proxy.bot_is_missing_in',
+                    missing=', '.join(missing),
+                    channel_mention=channel.mention,
+                )
             )
         await self.config.guild(ctx.guild).bot_proxy_channel.set(channel.id)
-        await ctx.send(f"Bot Proxy channel set to {channel.mention}")
+        await ctx.send(discord_text('nhmisc_bot_proxy.bot_proxy_channel_set_to', channel_mention=channel.mention))
 
     @botproxy.command(
         name="deleteclosed",
         usage="[true|false]",
     )
+    @message_doc('nhmisc_bot_proxy.help.botproxy_deleteclosed')
     async def botproxy_deleteclosed(
         self,
         ctx: commands.Context,
         enabled: bool | None = None,
     ) -> None:
-        """Show or set whether closing a Bot Proxy session deletes its thread"""
         if self._channel_allows_everyone(ctx.channel, ctx.guild):
             raise commands.UserFeedbackCheckFailure(
-                "Run this command in a private moderator channel"
+                discord_text('nhmisc_bot_proxy.run_this_command_in_a_private_moderator')
             )
         setting = self.config.guild(ctx.guild).bot_proxy_delete_closed_sessions
         if enabled is None:
             current = await setting()
             await ctx.send(
-                f"Delete closed Bot Proxy sessions: {'enabled' if current else 'disabled'}",
+                discord_text(
+                    'nhmisc_bot_proxy.delete_closed_bot_proxy_sessions',
+                    current=discord_text("nhmisc_bot_proxy.option_enabled") if current else discord_text("nhmisc_bot_proxy.option_disabled"),
+                ),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
         await setting.set(enabled)
         await ctx.send(
-            f"Delete closed Bot Proxy sessions {'enabled' if enabled else 'disabled'}",
+            discord_text(
+                'nhmisc_bot_proxy.delete_closed_bot_proxy_sessions_2',
+                enabled=discord_text("nhmisc_bot_proxy.option_enabled") if enabled else discord_text("nhmisc_bot_proxy.option_disabled"),
+            ),
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
     @commands.group(name="nhmisc", invoke_without_command=True)
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
+    @message_doc('nhmisc.help.nhmisc')
     async def nhmisc(self, ctx: commands.Context) -> None:
-        """Configuration, activity, and moderation tools"""
-        await send_group_overview(ctx, title="NHMisc")
+        await send_group_overview(ctx, title=discord_text('nhmisc.nhmisc'))
 
     @nhmisc.group(name="roleanalytics", invoke_without_command=True)
     @commands.has_permissions(manage_messages=True)
+    @message_doc('nhmisc_role_analytics.help.nhmisc_roleanalytics')
     async def nhmisc_roleanalytics(self, ctx: commands.Context) -> None:
-        """Configure role analytics"""
         state = await self._role_analytics_store.get_state(ctx.guild.id)
         member_count = (
             f"{state.source_member_count:,}"
             if state.source_member_count is not None
-            else "Not available"
+            else discord_text('nhmisc_role_analytics.not_available')
         )
         current = [
-            f"Enabled: {'Yes' if state.enabled else 'No'}",
-            f"Status: {state.status.value.replace('_', ' ').title()}",
-            f"Members in snapshot: {member_count}",
+            discord_text('nhmisc_role_analytics.enabled', enabled=discord_text("nhmisc.yes") if state.enabled else discord_text("nhmisc.no")),
+            discord_text('nhmisc_role_analytics.status', title=ROLE_ANALYTICS_STATUS_LABELS[state.status.value]),
+            discord_text('nhmisc_role_analytics.members_in_snapshot', member_count=member_count),
         ]
         last_error = getattr(state, "last_error_code", None)
         if last_error:
-            current.append(f"Last error: `{last_error}`")
+            current.append(discord_text('nhmisc_role_analytics.last_error', last_error=last_error))
         active_sync = self._format_active_rolesync(ctx.guild.id)
         if active_sync:
-            current.append(f"Active sync: {active_sync}")
+            current.append(discord_text('nhmisc_role_analytics.active_sync', active_sync=active_sync))
         guild_members = getattr(ctx.guild, "members", None)
         if guild_members is not None:
             reported = getattr(ctx.guild, "member_count", None)
-            chunked = "Yes" if bool(getattr(ctx.guild, "chunked", False)) else "No"
+            chunked = discord_text('nhmisc.yes') if bool(getattr(ctx.guild, "chunked", False)) else discord_text('nhmisc.no')
             ratio = (
                 f"{len(guild_members):,}/{reported:,}"
                 if reported is not None
                 else f"{len(guild_members):,}"
             )
-            current.append(f"Member cache: {ratio} (chunked: {chunked})")
+            current.append(discord_text('nhmisc_role_analytics.member_cache_chunked', ratio=ratio, chunked=chunked))
         await self._send_nhmisc_overview(
             ctx,
-            title="Role analytics",
+            title=discord_text('nhmisc_role_analytics.role_analytics'),
             current=tuple(current),
         )
 
     @nhmisc_roleanalytics.command(name="disable")
+    @message_doc('nhmisc_role_analytics.help.nhmisc_roleanalytics_disable')
     async def nhmisc_roleanalytics_disable(self, ctx: commands.Context) -> None:
-        """Disable role analytics and delete this guild's analytics database"""
         await self._role_analytics.disable_guild(ctx.guild.id)
-        await ctx.send("Role analytics disabled")
+        await ctx.send(discord_text('nhmisc_role_analytics.role_analytics_disabled'))
 
     @nhmisc.group(name="log", invoke_without_command=True)
     @commands.has_permissions(manage_messages=True)
+    @message_doc('nhmisc.help.nhmisc_log')
     async def nhmisc_log(self, ctx: commands.Context) -> None:
-        """Configure NHMisc logging destinations"""
         config = await self.config.guild(ctx.guild).all()
         await self._send_nhmisc_overview(
             ctx,
-            title="Logging",
+            title=discord_text('nhmisc.logging'),
             current=(
-                "Voice: "
+                discord_text('nhmisc.voice')
                 + self._configured_channel_label(ctx.guild, config["voice_log_channel"]),
-                "Alert: "
+                discord_text('nhmisc.alert')
                 + self._configured_channel_label(ctx.guild, config["alert_channel"]),
-                "Moderation: "
+                discord_text('nhmisc.moderation')
                 + self._configured_channel_label(
                     ctx.guild, config["moderation_log_channel"]
                 ),
@@ -4771,12 +4892,14 @@ class NHMisc(commands.Cog):
         channel_id = await getattr(self.config.guild(ctx.guild), config_key)()
         embed = discord.Embed(title=title)
         current = (
-            "Run this command in a channel hidden from `@everyone` "
-            "to view the current configuration"
+            discord_text('nhmisc.run_this_command_in_a_channel_hidden')
             if self._channel_is_public(ctx)
-            else f"Channel: {self._configured_channel_label(ctx.guild, channel_id)}"
+            else discord_text(
+                'nhmisc.channel',
+                configured_channel_label=self._configured_channel_label(ctx.guild, channel_id),
+            )
         )
-        embed.add_field(name="Current configuration", value=current, inline=False)
+        embed.add_field(name=discord_text('nhmisc.current_configuration'), value=current, inline=False)
         await ctx.send(embed=embed)
 
     async def _handle_log_channel_word_or_show(
@@ -4790,70 +4913,70 @@ class NHMisc(commands.Cog):
     ) -> None:
         if isinstance(channel, str):
             if channel.casefold() != "clear":
-                raise commands.UserFeedbackCheckFailure("Provide a channel or use clear")
+                raise commands.UserFeedbackCheckFailure(discord_text('nhmisc.provide_a_channel_or_use_clear'))
             await getattr(self.config.guild(ctx.guild), config_key).set(None)
             await ctx.send(cleared, allowed_mentions=discord.AllowedMentions.none())
             return
         await self._show_log_destination(ctx, title=title, config_key=config_key)
 
     @nhmisc_log.command(name="voice", usage="[channel|clear]")
+    @message_doc('nhmisc.help.nhmisc_log_voice')
     async def nhmisc_log_voice(
         self,
         ctx: commands.Context,
         channel: discord.TextChannel | str | None = None,
     ) -> None:
-        """Show, set, or clear the text channel used for voice event logs"""
         if channel is None or isinstance(channel, str):
             await self._handle_log_channel_word_or_show(
                 ctx,
                 channel,
-                title="Voice logging",
+                title=discord_text('nhmisc.voice_logging'),
                 config_key="voice_log_channel",
-                cleared="Voice log channel cleared",
+                cleared=discord_text('nhmisc.voice_log_channel_cleared'),
             )
             return
         missing_permissions = self._support.missing_log_permissions(ctx.guild, channel)
         if missing_permissions is not None:
             raise commands.UserFeedbackCheckFailure(missing_permissions)
         await self.config.guild(ctx.guild).voice_log_channel.set(channel.id)
-        await ctx.send(f"Voice log channel set to {channel.mention}")
+        await ctx.send(discord_text('nhmisc.voice_log_channel_set_to', channel_mention=channel.mention))
 
     @nhmisc_log.command(name="alert", usage="[channel|clear]")
+    @message_doc('nhmisc.help.nhmisc_log_alert')
     async def nhmisc_log_alert(
         self,
         ctx: commands.Context,
         channel: discord.TextChannel | str | None = None,
     ) -> None:
-        """Show, set, or clear the text channel used for alert logs"""
         if channel is None or isinstance(channel, str):
             await self._handle_log_channel_word_or_show(
                 ctx,
                 channel,
-                title="Alert logging",
+                title=discord_text('nhmisc.alert_logging'),
                 config_key="alert_channel",
-                cleared="Alert channel cleared",
+                cleared=discord_text('nhmisc.alert_channel_cleared'),
             )
             return
         missing_permissions = self._support.missing_log_permissions(ctx.guild, channel)
         if missing_permissions is not None:
             raise commands.UserFeedbackCheckFailure(missing_permissions)
         await self.config.guild(ctx.guild).alert_channel.set(channel.id)
-        await ctx.send(f"Alert channel set to {channel.mention}")
+        await ctx.send(discord_text('nhmisc.alert_channel_set_to', channel_mention=channel.mention))
 
     @nhmisc_log.command(name="moderation", usage="[channel|clear]")
+    @message_doc('nhmisc.help.nhmisc_log_moderation')
     async def nhmisc_log_moderation(
         self,
         ctx: commands.Context,
         channel: discord.TextChannel | str | None = None,
     ) -> None:
-        """Show, set, or clear the private channel used for moderator action logs"""
         if channel is None or isinstance(channel, str):
             await self._handle_log_channel_word_or_show(
                 ctx,
                 channel,
-                title="Moderator action logging",
+                title=discord_text('nhmisc.moderator_action_logging'),
                 config_key="moderation_log_channel",
-                cleared="Moderator action channel cleared",
+                cleared=discord_text('nhmisc.moderator_action_channel_cleared'),
             )
             return
         missing_permissions = self._support.missing_log_permissions(ctx.guild, channel)
@@ -4861,131 +4984,134 @@ class NHMisc(commands.Cog):
             raise commands.UserFeedbackCheckFailure(missing_permissions)
         if self._channel_allows_everyone(channel, ctx.guild):
             raise commands.UserFeedbackCheckFailure(
-                "Configure a channel that is private from `@everyone`"
+                discord_text('nhmisc.configure_a_channel_that_is_private_from')
             )
 
         await self.config.guild(ctx.guild).moderation_log_channel.set(channel.id)
-        await ctx.send(f"Moderator action channel set to {channel.mention}")
+        await ctx.send(discord_text('nhmisc.moderator_action_channel_set_to', channel_mention=channel.mention))
 
     @nhmisc.group(name="vcjumping", invoke_without_command=True)
     @commands.has_permissions(manage_messages=True)
+    @message_doc('nhmisc.help.nhmisc_vcjumping')
     async def nhmisc_vcjumping(self, ctx: commands.Context) -> None:
-        """Configure voice channel jumping detection"""
         config = await self.config.guild(ctx.guild).all()
         await self._send_nhmisc_overview(
             ctx,
-            title="VC jumping detection",
+            title=discord_text('nhmisc.vc_jumping_detection'),
             current=(
-                f"Channel entries: {config['vcjumping_visit_count']}",
-                f"Time window: {config['vcjumping_window_seconds']} seconds",
+                discord_text('nhmisc.channel_entries', vcjumping_visit_count=config['vcjumping_visit_count']),
+                discord_text(
+                    'nhmisc.time_window_seconds',
+                    vcjumping_window_seconds=config['vcjumping_window_seconds'],
+                ),
             ),
         )
 
     @nhmisc_vcjumping.command(name="visits")
+    @message_doc('nhmisc.help.nhmisc_vcjumping_visits')
     async def nhmisc_vcjumping_visits(self, ctx: commands.Context, count: int) -> None:
-        """Set how many voice channel entries trigger VC jumping alerts"""
         if count < 2:
-            raise commands.UserFeedbackCheckFailure("VC jumping visit count must be at least 2")
+            raise commands.UserFeedbackCheckFailure(discord_text('nhmisc.vc_jumping_visit_count_must_be_at'))
 
         await self.config.guild(ctx.guild).vcjumping_visit_count.set(count)
-        await ctx.send(f"VC jumping alerts will trigger after {count} channel entries")
+        await ctx.send(discord_text('nhmisc.vc_jumping_alerts_will_trigger_after_channel', count=count))
 
     @nhmisc_vcjumping.command(name="seconds")
+    @message_doc('nhmisc.help.nhmisc_vcjumping_seconds')
     async def nhmisc_vcjumping_seconds(self, ctx: commands.Context, seconds: int) -> None:
-        """Set the VC jumping detection time window in seconds"""
         if seconds < 1:
-            raise commands.UserFeedbackCheckFailure("VC jumping window must be at least 1 second")
+            raise commands.UserFeedbackCheckFailure(discord_text('nhmisc.vc_jumping_window_must_be_at_least'))
 
         await self.config.guild(ctx.guild).vcjumping_window_seconds.set(seconds)
-        await ctx.send(f"VC jumping window set to {seconds} seconds")
+        await ctx.send(discord_text('nhmisc.vc_jumping_window_set_to_seconds', seconds=seconds))
 
     @nhmisc.group(name="forumautopin", invoke_without_command=True)
     @commands.has_permissions(manage_messages=True)
+    @message_doc('nhmisc_forum_autopin.help.nhmisc_forumautopin')
     async def nhmisc_forumautopin(self, ctx: commands.Context) -> None:
-        """Configure automatic pinning for new forum post starter messages"""
         configured = await self._forum_autopin.get_forum_ids(ctx.guild)
-        forum_lines = [f"Configured forums: {len(configured)}"]
+        forum_lines = [discord_text('nhmisc_forum_autopin.configured_forums', configured_count=len(configured))]
         for channel_id in configured[:10]:
             channel = ctx.guild.get_channel(channel_id)
             forum_lines.append(
-                channel.mention if channel is not None else "Configured forum is missing"
+                channel.mention if channel is not None else discord_text('nhmisc_forum_autopin.configured_forum_is_missing')
             )
         if len(configured) > 10:
-            forum_lines.append(f"...and {len(configured) - 10} more")
+            forum_lines.append(discord_text('nhmisc_forum_autopin.and_more_2', configured_count=len(configured) - 10))
 
         await self._send_nhmisc_overview(
             ctx,
-            title="Forum autopin",
+            title=discord_text('nhmisc_forum_autopin.forum_autopin'),
             current=tuple(forum_lines),
         )
 
     @nhmisc_forumautopin.command(name="add")
+    @message_doc('nhmisc_forum_autopin.help.nhmisc_forumautopin_add')
     async def nhmisc_forumautopin_add(
         self,
         ctx: commands.Context,
         channel: ForumChannelConverter,
     ) -> None:
-        """Enable starter-message autopinning in a forum"""
         missing_permission = self._forum_autopin.missing_permissions(ctx.guild, channel)
         if missing_permission is not None:
             raise commands.UserFeedbackCheckFailure(missing_permission)
 
         enabled = await self._forum_autopin.enable(ctx.guild, channel.id)
-        state = "is now enabled" if enabled else "is already enabled"
+        state = discord_text('nhmisc_forum_autopin.is_now_enabled') if enabled else discord_text('nhmisc_forum_autopin.is_already_enabled')
         await ctx.send(
-            f"Forum autopin {state} for {channel.mention}",
+            discord_text('nhmisc_forum_autopin.forum_autopin_for', state=state, channel_mention=channel.mention),
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
     @nhmisc_forumautopin.command(name="remove")
+    @message_doc('nhmisc_forum_autopin.help.nhmisc_forumautopin_remove')
     async def nhmisc_forumautopin_remove(
         self,
         ctx: commands.Context,
         channel: ForumChannelConverter,
     ) -> None:
-        """Disable starter-message autopinning in a forum"""
         disabled = await self._forum_autopin.disable(ctx.guild, channel.id)
-        state = "is disabled" if disabled else "is not enabled"
+        state = discord_text('nhmisc_forum_autopin.is_disabled') if disabled else discord_text('nhmisc_forum_autopin.is_not_enabled')
         await ctx.send(
-            f"Forum autopin {state} for {channel.mention}",
+            discord_text('nhmisc_forum_autopin.forum_autopin_for', state=state, channel_mention=channel.mention),
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
     @nhmisc_forumautopin.command(name="list")
+    @message_doc('nhmisc_forum_autopin.help.nhmisc_forumautopin_list')
     async def nhmisc_forumautopin_list(self, ctx: commands.Context) -> None:
-        """List forums configured for starter-message autopinning"""
         configured = await self._forum_autopin.get_forum_ids(ctx.guild)
         if not configured:
             await ctx.send(
-                "No forums are configured for automatic starter-message pinning"
+                discord_text('nhmisc_forum_autopin.no_forums_are_configured_for_automatic_starter')
             )
             return
 
-        lines = ["Forums with starter-message autopinning:"]
+        lines = [discord_text('nhmisc_forum_autopin.forums_with_starter_message_autopinning')]
         for channel_id in configured:
             channel = ctx.guild.get_channel(channel_id) or self.bot.get_channel(channel_id)
             if is_forum_channel(channel):
                 lines.append(f"- {channel.mention} (`{channel_id}`)")
             else:
-                lines.append(f"- Missing forum (`{channel_id}`)")
+                lines.append(discord_text('nhmisc_forum_autopin.missing_forum', channel_id=channel_id))
         await self._send_paginated_text(ctx, "\n".join(lines))
 
     @commands.command(name="gatecount")
     @commands.guild_only()
+    @message_doc('nhmisc_achievements.help.gatecount')
     async def gatecount(self, ctx: commands.Context) -> None:
-        """Show member counts for the current Gate roles"""
         _require_guild_role(
             ctx.guild,
             SINGLEPLAYER_GATE_COMPLETED_ROLE_ID,
-            report_name="Gatecount",
-            role_label="Singleplayer completed",
+            report_name=discord_text('nhmisc.gatecount'),
+            role_label=discord_text('nhmisc.singleplayer_completed'),
         )
         for tier, role_id in enumerate(GATE_TIER_ROLE_IDS, start=1):
             _require_guild_role(
                 ctx.guild,
                 role_id,
-                report_name="Gatecount",
-                role_label=f"Tier {tier}",
+                report_name=discord_text('nhmisc.gatecount'),
+                role_label=discord_text('nhmisc.tier', tier=tier),
             )
         singleplayer_count = await self._count_role_expression(
             ctx.guild, str(SINGLEPLAYER_GATE_COMPLETED_ROLE_ID)
@@ -4998,8 +5124,8 @@ class NHMisc(commands.Cog):
         )
 
         def format_role_count(role_id: int, count: int) -> str:
-            player_label = "player" if count == 1 else "players"
-            return f"<@&{role_id}> — **{count} {player_label}**"
+            player_label = discord_text('nhmisc_achievements.player') if count == 1 else discord_text('nhmisc_achievements.players')
+            return discord_text("nhmisc_achievements.gate_count_line", role_id=role_id, count=count, player_label=player_label)
 
         lines = [
             format_role_count(
@@ -5010,9 +5136,9 @@ class NHMisc(commands.Cog):
             format_role_count(role_id, count)
             for role_id, count in zip(GATE_TIER_ROLE_IDS, tier_counts, strict=True)
         )
-        lines.extend(("", f"**Total Gates: {total_gates}**"))
+        lines.extend(("", discord_text('nhmisc.total_gates', total_gates=total_gates)))
         embed = discord.Embed(
-            title="Current Gatecount:",
+            title=discord_text('nhmisc.current_gatecount'),
             description="\n".join(lines),
             color=discord.Color.blue(),
         )
@@ -5034,7 +5160,7 @@ class NHMisc(commands.Cog):
             or not permissions.manage_messages
         ):
             await interaction.response.send_message(
-                "You need Manage Messages permission",
+                discord_text('nhmisc_achievements.you_need_manage_messages_permission'),
                 ephemeral=True,
             )
             return
@@ -5050,7 +5176,7 @@ class NHMisc(commands.Cog):
             if not is_bootstrapped:
                 await interaction.edit_original_response(
                     content=(
-                        "Achievement data is still initializing. Run rolesync first"
+                        discord_text('nhmisc_achievements.achievement_data_is_still_initializing_run_rolesync')
                     )
                 )
                 return
@@ -5137,19 +5263,21 @@ class NHMisc(commands.Cog):
         operation = snapshot.operation
         if operation.state is OperationState.APPLYING:
             return (
-                "⏳ **GATE INCREMENT IN PROGRESS**\n"
-                "This message is already being processed"
+                discord_text('nhmisc_achievements.gate_increment_in_progress_this_message_is')
             )
         if operation.state is OperationState.COMPLETED:
             return (
-                "**Gate increment recorded**\n"
-                f"{operation.completed_count} users already received a Gate from this message"
+                discord_text(
+                    'nhmisc_achievements.gate_increment_recorded_users_already_received_a',
+                    completed_count=operation.completed_count,
+                )
             )
         return (
-            "⚠️ **GATE INCREMENT PARTIALLY COMPLETED**\n"
-            f"{operation.completed_count} users were updated and "
-            f"{operation.failed_count + operation.conflict_count} changes require "
-            "attention\nThis message cannot start another increment"
+            discord_text(
+                'nhmisc_achievements.gate_increment_partially_completed_users_were_updated',
+                completed_count=operation.completed_count,
+                failed_count=operation.failed_count + operation.conflict_count,
+            )
         )
 
     async def _retry_gate_increment_publication(
@@ -5335,7 +5463,7 @@ class NHMisc(commands.Cog):
             await interaction.edit_original_response(
                 content=None,
                 embed=view.render_embed(
-                    notice="Achievement data is still initializing. Run rolesync first"
+                    notice=discord_text('nhmisc_achievements.achievement_data_is_still_initializing_run_rolesync')
                 ),
                 view=view,
                 allowed_mentions=discord.AllowedMentions.none(),
@@ -5343,7 +5471,7 @@ class NHMisc(commands.Cog):
             return None
         if not view.selected_user_ids:
             await interaction.edit_original_response(
-                embed=view.render_embed(notice="Select at least one user"),
+                embed=view.render_embed(notice=discord_text('nhmisc_achievements.select_at_least_one_user')),
                 view=view,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
@@ -5370,8 +5498,7 @@ class NHMisc(commands.Cog):
                 content=None,
                 embed=view.render_embed(
                     notice=(
-                        "The source message or member roles changed. Review the "
-                        "updated increment plan before confirming"
+                        discord_text('nhmisc_achievements.the_source_message_or_member_roles_changed')
                     )
                 ),
                 view=view,
@@ -5438,8 +5565,7 @@ class NHMisc(commands.Cog):
                 content=None,
                 embed=view.render_embed(
                     notice=(
-                        "A selected user's Gate progress changed. Refresh and "
-                        "review the plan again"
+                        discord_text('nhmisc_achievements.a_selected_user_s_gate_progress_changed')
                     )
                 ),
                 view=view,
@@ -5451,8 +5577,7 @@ class NHMisc(commands.Cog):
                 content=None,
                 embed=view.render_embed(
                     notice=(
-                        "A selected achievement changed. Refresh and review "
-                        "the plan again"
+                        discord_text('nhmisc_achievements.a_selected_achievement_changed_refresh_and_review')
                     )
                 ),
                 view=view,
@@ -5462,7 +5587,7 @@ class NHMisc(commands.Cog):
         except GateIncrementBusy:
             await interaction.edit_original_response(
                 content=None,
-                embed=view.render_embed(notice="This message is being processed. Try again when it finishes"),
+                embed=view.render_embed(notice=discord_text('nhmisc_achievements.this_message_is_being_processed_try_again')),
                 view=view,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
@@ -5498,9 +5623,11 @@ class NHMisc(commands.Cog):
         if skipped_members:
             await self._send_error_notice(
                 source_message.guild,
-                "Gate increment partially failed\n"
-                f"Moderator: <@{interaction.user.id}>\n"
-                f"Members skipped: {skipped_members}",
+                discord_text(
+                    'nhmisc_achievements.gate_increment_partially_failed_moderator_members_skipped',
+                    id=interaction.user.id,
+                    skipped_members=skipped_members,
+                ),
                 ping=False,
             )
         published = await self._publish_gate_increment_result(
@@ -5509,7 +5636,7 @@ class NHMisc(commands.Cog):
         )
         status = self._format_gate_increment_completion(snapshot, published)
         if not moderation_log_delivered:
-            status += "\nRoles changed, but the moderation log could not be sent"
+            status += discord_text('nhmisc_achievements.roles_changed_but_the_moderation_log_could')
         await self._finish_gate_increment_review(
             interaction,
             view,
@@ -5541,11 +5668,14 @@ class NHMisc(commands.Cog):
                 continue
             awards = []
             if member_plan.solo_awarded:
-                awards.append("Solo Gater")
+                awards.append(discord_text('nhmisc_achievements.solo_gater'))
             awards.extend(_gate_increment_custom_award_labels(snapshot, member_plan))
             increment = (
-                f"<@{member_plan.user_id}> Gate "
-                f"{GATE_TIER_ROLE_IDS.index(member_plan.target_role_id) + 1}"
+                discord_text(
+                    'nhmisc_achievements.gate_4',
+                    user_id=member_plan.user_id,
+                    index=GATE_TIER_ROLE_IDS.index(member_plan.target_role_id) + 1,
+                )
             )
             if awards:
                 increment += " + " + " + ".join(awards)
@@ -5558,10 +5688,12 @@ class NHMisc(commands.Cog):
         try:
             delivered = await self._send_moderation_log(
                 source_message.guild,
-                "Gate incremented\n"
-                f"Moderator: <@{moderator_id}>\n"
-                f"Members: {', '.join(increment_lines)}\n"
-                f"Source: {source_url}",
+                discord_text(
+                    'nhmisc_achievements.gate_incremented_moderator_members_source_2',
+                    moderator_id=moderator_id,
+                    increment_lines=', '.join(increment_lines),
+                    source_url=source_url,
+                ),
                 log_failure=False,
             )
         except Exception:
@@ -5599,7 +5731,7 @@ class NHMisc(commands.Cog):
                 continue
             except discord.HTTPException as error:
                 raise commands.UserFeedbackCheckFailure(
-                    "Could not refresh the users in this message"
+                    discord_text('nhmisc_achievements.could_not_refresh_the_users_in_this')
                 ) from error
             if member.bot:
                 continue
@@ -5625,7 +5757,7 @@ class NHMisc(commands.Cog):
             )
             if transition.current_role_ids != expected_gate_role_ids:
                 raise commands.UserFeedbackCheckFailure(
-                    f"<@{member.id}>'s Gate role is out of sync with achievement data"
+                    discord_text('nhmisc_achievements.s_gate_role_is_out_of_sync', member_id=member.id)
                 )
             used_ordinals = {
                 award.ordinal for award in awards if award.ordinal is not None
@@ -5662,13 +5794,15 @@ class NHMisc(commands.Cog):
     ) -> None:
         if not candidates:
             raise commands.UserFeedbackCheckFailure(
-                "This message has no eligible users to increment"
+                discord_text('nhmisc_achievements.this_message_has_no_eligible_users_to')
             )
         if sum(candidate.target_role_id is not None for candidate in candidates) > MAX_GATE_INCREMENT_CANDIDATES:
             raise commands.UserFeedbackCheckFailure(
-                f"This message contains more than {MAX_GATE_INCREMENT_CANDIDATES} "
-                "users. Gate increment supports at most "
-                f"{MAX_GATE_INCREMENT_CANDIDATES} at a time"
+                discord_text(
+                    'nhmisc_achievements.this_message_contains_more_than_users_gate',
+                    MAX_GATE_INCREMENT_CANDIDATES=MAX_GATE_INCREMENT_CANDIDATES,
+                    MAX_GATE_INCREMENT_CANDIDATES_2=MAX_GATE_INCREMENT_CANDIDATES,
+                )
             )
 
     @staticmethod
@@ -5858,8 +5992,11 @@ class NHMisc(commands.Cog):
         await member.edit(
             roles=desired_roles,
             reason=(
-                f"Gate increment for message {key.message_id}; "
-                f"moderator {moderator_id}"
+                discord_text(
+                    'nhmisc_achievements.gate_increment_for_message_moderator',
+                    message_id=key.message_id,
+                    moderator_id=moderator_id,
+                )
             ),
         )
         return None
@@ -5911,7 +6048,7 @@ class NHMisc(commands.Cog):
                 publication_token,
             )
             return True
-        content = "🎉 **Congratulations!**\n" + "\n".join(lines)
+        content = discord_text('nhmisc_achievements.congratulations') + "\n".join(lines)
         if len(content) > DISCORD_MESSAGE_CONTENT_LIMIT:
             await self._gate_increment_store.release_publication_lease(
                 snapshot.operation.key,
@@ -6003,15 +6140,17 @@ class NHMisc(commands.Cog):
     ) -> str:
         operation = snapshot.operation
         if operation.state is OperationState.COMPLETED:
-            status = f"Updated {operation.completed_count} users"
+            status = discord_text('nhmisc_achievements.updated_users', completed_count=operation.completed_count)
         else:
             status = (
-                f"Updated {operation.completed_count} users; "
-                f"{operation.failed_count + operation.conflict_count} changes "
-                "require attention"
+                discord_text(
+                    'nhmisc_achievements.updated_users_changes_require_attention',
+                    completed_count=operation.completed_count,
+                    failed_count=operation.failed_count + operation.conflict_count,
+                )
             )
         if operation.completed_count and not published:
-            status += "\nRoles changed, but congratulations could not be sent"
+            status += discord_text('nhmisc_achievements.roles_changed_but_congratulations_could_not_be')
         return status
 
     async def _finish_gate_increment_review(
@@ -6051,20 +6190,20 @@ class NHMisc(commands.Cog):
         guild = self.bot.get_guild(key.guild_id)
         if guild is None:
             raise commands.UserFeedbackCheckFailure(
-                "The source server is unavailable"
+                discord_text('nhmisc_achievements.the_source_server_is_unavailable')
             )
         channel = guild.get_channel(key.channel_id) or self.bot.get_channel(
             key.channel_id
         )
         if channel is None:
             raise commands.UserFeedbackCheckFailure(
-                "The source channel is unavailable"
+                discord_text('nhmisc_achievements.the_source_channel_is_unavailable')
             )
         try:
             return await channel.fetch_message(key.message_id)
         except (discord.NotFound, discord.Forbidden) as error:
             raise commands.UserFeedbackCheckFailure(
-                "The source message is unavailable"
+                discord_text('nhmisc_achievements.the_source_message_is_unavailable')
             ) from error
 
     async def _recover_interrupted_gate_increments(self) -> None:
@@ -6115,14 +6254,14 @@ class NHMisc(commands.Cog):
 
     @commands.command(name="tierdistribution")
     @commands.guild_only()
+    @message_doc('nhmisc_achievements.help.tierdistribution')
     async def tierdistribution(self, ctx: commands.Context) -> None:
-        """Show the current distribution of progression and Gate player roles"""
         resolved_tiers = []
         for label, emoji_name, emoji_id, role_id in TIER_DISTRIBUTION_ROLES:
             role = _require_guild_role(
                 ctx.guild,
                 role_id,
-                report_name="Tier distribution",
+                report_name=discord_text('nhmisc_achievements.tier_distribution'),
                 role_label=label,
             )
             resolved_tiers.append((emoji_name, emoji_id, role))
@@ -6131,8 +6270,8 @@ class NHMisc(commands.Cog):
             _require_guild_role(
                 ctx.guild,
                 role_id,
-                report_name="Tier distribution",
-                role_label=f"Gate Tier {tier}",
+                report_name=discord_text('nhmisc_achievements.tier_distribution'),
+                role_label=discord_text('nhmisc_achievements.gate_tier', tier=tier),
             )
             for tier, role_id in enumerate(GATE_TIER_ROLE_IDS, start=1)
         ]
@@ -6154,9 +6293,9 @@ class NHMisc(commands.Cog):
         total_count = sum(count for _, _, count in tier_counts) + gate_count
 
         def format_count(count: int) -> str:
-            player_label = "Player" if count == 1 else "Players"
+            player_label = discord_text('nhmisc.player_2') if count == 1 else discord_text('nhmisc.players_2')
             percentage = count / total_count * 100 if total_count else 0.0
-            return f"**{count} {player_label}** ({percentage:.1f}%)"
+            return discord_text("nhmisc.tier_count", count=count, player_label=player_label, percentage=percentage)
 
         lines = [
             f"<:{emoji_name}:{emoji_id}> — {format_count(count)}"
@@ -6168,60 +6307,60 @@ class NHMisc(commands.Cog):
         )
 
         embed = discord.Embed(
-            title="Current Tier Distribution:",
+            title=discord_text('nhmisc_achievements.current_tier_distribution'),
             description="\n".join(lines),
             color=discord.Color.blue(),
         )
         await ctx.send(embed=embed)
 
     @nhmisc.group(name="stickyroles", invoke_without_command=True)
+    @message_doc('nhmisc.help.nhmisc_stickyroles')
     async def nhmisc_stickyroles(self, ctx: commands.Context) -> None:
-        """Configure sticky role persistence"""
         await self._require_manage_guild(ctx)
         role_ids = sorted(await self._sticky_roles.get_sticky_roles(ctx.guild.id))
-        role_lines = [f"Configured roles: {len(role_ids)}"]
+        role_lines = [discord_text('nhmisc.configured_roles', role_ids_count=len(role_ids))]
         for role_id in role_ids[:10]:
             role = ctx.guild.get_role(role_id)
             role_lines.append(
-                role.mention if role is not None else "Configured role is missing"
+                role.mention if role is not None else discord_text('nhmisc.configured_role_is_missing')
             )
         if len(role_ids) > 10:
-            role_lines.append(f"...and {len(role_ids) - 10} more")
+            role_lines.append(discord_text('nhmisc.and_more_3', role_ids_count=len(role_ids) - 10))
 
         await self._send_nhmisc_overview(
             ctx,
-            title="Sticky roles",
+            title=discord_text('nhmisc.sticky_roles'),
             current=tuple(role_lines),
         )
 
     @nhmisc_stickyroles.command(name="add")
+    @message_doc('nhmisc.help.nhmisc_stickyroles_add')
     async def nhmisc_stickyroles_add(self, ctx: commands.Context, role: str) -> None:
-        """Mark a role as sticky by role mention or raw role ID"""
         await self._require_manage_guild(ctx)
         role_id = self._parse_role_id(role)
         discord_role = ctx.guild.get_role(role_id)
         if discord_role is None:
-            raise commands.UserFeedbackCheckFailure("That role does not exist on this server")
+            raise commands.UserFeedbackCheckFailure(discord_text('nhmisc.that_role_does_not_exist_on_this'))
         if not self._can_restore_role(ctx.guild, discord_role):
             raise commands.UserFeedbackCheckFailure(
-                "I cannot restore that role. Check Manage Roles and role hierarchy"
+                discord_text('nhmisc.i_cannot_restore_that_role_check_manage')
             )
 
         added = await self._sticky_roles.add_sticky_role(ctx.guild.id, role_id)
         if added:
             await ctx.send(
-                f"{discord_role.mention} is now sticky",
+                discord_text('nhmisc.is_now_sticky', discord_role_mention=discord_role.mention),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
         else:
             await ctx.send(
-                f"{discord_role.mention} is already sticky",
+                discord_text('nhmisc.is_already_sticky', discord_role_mention=discord_role.mention),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
 
     @nhmisc_stickyroles.command(name="remove")
+    @message_doc('nhmisc.help.nhmisc_stickyroles_remove')
     async def nhmisc_stickyroles_remove(self, ctx: commands.Context, role: str) -> None:
-        """Remove a sticky role by role mention or raw role ID"""
         await self._require_manage_guild(ctx)
         role_id = self._parse_role_id(role)
         config_exists, saved_rows = await self._sticky_roles.get_role_state(
@@ -6229,7 +6368,10 @@ class NHMisc(commands.Cog):
         )
         if not config_exists and saved_rows == 0:
             await ctx.send(
-                f"{self._format_role_reference(ctx.guild, role_id)} is not present in the sticky role DB",
+                discord_text(
+                    'nhmisc.is_not_present_in_the_sticky_role',
+                    format_role_reference=self._format_role_reference(ctx.guild, role_id),
+                ),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
@@ -6241,39 +6383,41 @@ class NHMisc(commands.Cog):
             role_name=self._role_name_for_prompt(ctx.guild, role_id),
             config_exists=config_exists,
             saved_rows=saved_rows,
-            reason="manual remove command",
+            reason=discord_text('nhmisc.manual_remove_command'),
             requester=ctx.author,
         )
 
     @nhmisc_stickyroles.command(name="list")
+    @message_doc('nhmisc.help.nhmisc_stickyroles_list')
     async def nhmisc_stickyroles_list(self, ctx: commands.Context) -> None:
-        """List sticky roles configured for this server"""
         await self._require_manage_guild(ctx)
         role_ids = await self._sticky_roles.get_sticky_roles(ctx.guild.id)
         if not role_ids:
-            await ctx.send("No sticky roles are configured on this server")
+            await ctx.send(discord_text('nhmisc.no_sticky_roles_are_configured_on_this'))
             return
 
-        lines = ["Sticky roles:"]
+        lines = [discord_text('nhmisc.sticky_roles_2')]
         for role_id in sorted(role_ids):
             lines.append(f"- {self._format_role_reference(ctx.guild, role_id)}")
         await self._send_paginated_text(ctx, "\n".join(lines))
 
     @nhmisc_stickyroles.command(name="scan")
+    @message_doc('nhmisc.help.nhmisc_stickyroles_scan')
     async def nhmisc_stickyroles_scan(self, ctx: commands.Context) -> None:
-        """Scan sticky role DB for role IDs missing from Discord"""
         await self._require_manage_guild(ctx)
         existing_role_ids = {role.id for role in ctx.guild.roles}
         orphaned_roles = await self._sticky_roles.get_orphaned_roles(
             ctx.guild.id, existing_role_ids
         )
         if not orphaned_roles:
-            await ctx.send("No sticky role DB entries need review")
+            await ctx.send(discord_text('nhmisc.no_sticky_role_db_entries_need_review'))
             return
 
         await ctx.send(
-            f"Found {len(orphaned_roles)} sticky role DB entries that need review. "
-            "I will ask about them one by one"
+            discord_text(
+                'nhmisc.found_sticky_role_db_entries_that_need',
+                orphaned_roles_count=len(orphaned_roles),
+            )
         )
         for role_id, config_exists, saved_rows in orphaned_roles:
             await self._prompt_sticky_role_db_action(
@@ -6283,77 +6427,82 @@ class NHMisc(commands.Cog):
                 role_name=None,
                 config_exists=config_exists,
                 saved_rows=saved_rows,
-                reason="manual orphan scan",
+                reason=discord_text('nhmisc.manual_orphan_scan'),
                 requester=ctx.author,
             )
 
     @nhmisc_stickyroles.group(name="debuglogging", invoke_without_command=True)
+    @message_doc('nhmisc.help.nhmisc_stickyroles_debuglogging')
     async def nhmisc_stickyroles_debuglogging(self, ctx: commands.Context) -> None:
-        """Configure sticky role debug logging"""
         await self._require_manage_guild(ctx)
         config = await self.config.guild(ctx.guild).all()
         await self._send_nhmisc_overview(
             ctx,
-            title="Sticky role debug logging",
+            title=discord_text('nhmisc.sticky_role_debug_logging'),
             current=(
-                "Enabled: "
-                + ("Yes" if config["sticky_debug_logging_enabled"] else "No"),
-                "Destination: Process log",
+                discord_text('nhmisc.enabled_2')
+                + (discord_text('nhmisc.yes') if config["sticky_debug_logging_enabled"] else discord_text('nhmisc.no')),
+                discord_text('nhmisc.destination_process_log'),
             ),
         )
 
     @nhmisc_stickyroles_debuglogging.command(name="toggle")
+    @message_doc('nhmisc.help.nhmisc_stickyroles_debuglogging_toggle')
     async def nhmisc_stickyroles_debuglogging_toggle(
         self, ctx: commands.Context, enabled: bool
     ) -> None:
-        """Enable or disable sticky role debug logging"""
         await self._require_manage_guild(ctx)
         await self.config.guild(ctx.guild).sticky_debug_logging_enabled.set(enabled)
-        state = "enabled" if enabled else "disabled"
-        await ctx.send(f"Sticky role debug logging {state}")
+        state = discord_text('nhmisc.enabled_3') if enabled else discord_text('nhmisc.disabled')
+        await ctx.send(discord_text('nhmisc.sticky_role_debug_logging_2', state=state))
 
     @nhmisc.group(name="activity", invoke_without_command=True)
+    @message_doc('nhmisc_activity.help.nhmisc_activity')
     async def nhmisc_activity(self, ctx: commands.Context) -> None:
-        """Configure and inspect passive message activity summaries"""
         await self._require_activity_staff(ctx)
         config = await self.config.guild(ctx.guild).all()
         history_days = config["activity_history_retention_days"]
         if history_days < 0:
-            history_label = "Unlimited"
+            history_label = discord_text('nhmisc.unlimited')
         elif history_days == 0:
-            history_label = "Disabled"
+            history_label = discord_text('nhmisc.disabled_2')
         else:
-            history_label = f"{history_days} days"
+            history_label = discord_text('nhmisc.days', history_days=history_days)
 
         await self._send_nhmisc_overview(
             ctx,
-            title="Activity tracking",
+            title=discord_text('nhmisc.activity_tracking'),
             current=(
-                "Summary channel: "
-                f"{self._configured_channel_label(ctx.guild, config['activity_channel'])}",
-                f"Detail retention: {config['activity_detail_retention_days']} days",
-                f"History retention: {history_label}",
+                discord_text(
+                    'nhmisc.summary_channel',
+                    configured_channel_label=self._configured_channel_label(ctx.guild, config['activity_channel']),
+                ),
+                discord_text(
+                    'nhmisc.detail_retention_days',
+                    activity_detail_retention_days=config['activity_detail_retention_days'],
+                ),
+                discord_text('nhmisc.history_retention', history_label=history_label),
             ),
         )
 
     @nhmisc_activity.command(name="channel", usage="[channel|clear]")
+    @message_doc('nhmisc_activity.help.nhmisc_activity_channel')
     async def nhmisc_activity_channel(
         self,
         ctx: commands.Context,
         channel: discord.TextChannel | str | None = None,
     ) -> None:
-        """Show, set, or clear the channel used for automatic daily activity summaries"""
         if isinstance(channel, str):
             await self._require_manage_guild(ctx)
             if channel.casefold() != "clear":
-                raise commands.UserFeedbackCheckFailure("Provide a channel or use clear")
+                raise commands.UserFeedbackCheckFailure(discord_text('nhmisc.provide_a_channel_or_use_clear'))
             await self.config.guild(ctx.guild).activity_channel.set(None)
-            await ctx.send("Activity summary channel cleared")
+            await ctx.send(discord_text('nhmisc_activity.activity_summary_channel_cleared'))
             return
         if channel is None:
             await self._require_activity_staff(ctx)
             await self._show_log_destination(
-                ctx, title="Activity summary", config_key="activity_channel"
+                ctx, title=discord_text('nhmisc_activity.activity_summary'), config_key="activity_channel"
             )
             return
         await self._require_manage_guild(ctx)
@@ -6362,11 +6511,11 @@ class NHMisc(commands.Cog):
             raise commands.UserFeedbackCheckFailure(missing_permissions)
 
         await self.config.guild(ctx.guild).activity_channel.set(channel.id)
-        await ctx.send(f"Activity summary channel set to {channel.mention}")
+        await ctx.send(discord_text('nhmisc_activity.activity_summary_channel_set_to', channel_mention=channel.mention))
 
     @nhmisc_activity.command(name="current")
+    @message_doc('nhmisc_activity.help.nhmisc_activity_current')
     async def nhmisc_activity_current(self, ctx: commands.Context) -> None:
-        """Preview the current UTC day's activity without closing it"""
         await self._require_activity_staff(ctx)
         await self._close_stale_activity_days_for_guild(ctx.guild, send_reports=True)
         today = self._utc_today()
@@ -6374,35 +6523,35 @@ class NHMisc(commands.Cog):
             ctx.guild.id, today, ctx.guild.member_count or 0
         )
         if summary is None:
-            await ctx.send("No activity data has been collected for the current UTC day")
+            await ctx.send(discord_text('nhmisc_activity.no_activity_data_has_been_collected_for'))
             return
 
-        await ctx.send(embed=self._build_daily_summary_embed(summary, title_prefix="Current day"))
+        await ctx.send(embed=self._build_daily_summary_embed(summary, title_prefix=discord_text('nhmisc_activity.current_day')))
 
     @nhmisc_activity.command(name="latest")
+    @message_doc('nhmisc_activity.help.nhmisc_activity_latest')
     async def nhmisc_activity_latest(self, ctx: commands.Context) -> None:
-        """Repost the latest retained closed daily activity summary"""
         await self._require_activity_staff(ctx)
         await self._close_stale_activity_days_for_guild(ctx.guild, send_reports=True)
         summary = await self._activity_store.get_latest_summary(ctx.guild.id)
         if summary is None:
-            await ctx.send("No retained daily activity summary is available")
+            await ctx.send(discord_text('nhmisc_activity.no_retained_daily_activity_summary_is_available'))
             return
 
-        await ctx.send(embed=self._build_daily_summary_embed(summary, title_prefix="Latest day"))
+        await ctx.send(embed=self._build_daily_summary_embed(summary, title_prefix=discord_text('nhmisc_activity.latest_day')))
 
     @nhmisc_activity.command(name="timeline")
+    @message_doc('nhmisc_activity.help.nhmisc_activity_timeline')
     async def nhmisc_activity_timeline(self, ctx: commands.Context, days: int) -> None:
-        """Show a compact timeline for retained closed daily summaries"""
         await self._require_activity_staff(ctx)
         await self._close_stale_activity_days_for_guild(ctx.guild, send_reports=True)
         if days < 1:
-            raise commands.UserFeedbackCheckFailure("Days must be at least 1")
+            raise commands.UserFeedbackCheckFailure(discord_text('nhmisc.days_must_be_at_least_1'))
 
         config = await self.config.guild(ctx.guild).all()
         history_retention = int(config["activity_history_retention_days"])
         if history_retention == 0:
-            await ctx.send("Historical activity summaries are not retained on this server")
+            await ctx.send(discord_text('nhmisc_activity.historical_activity_summaries_are_not_retained_on'))
             return
         if history_retention > 0 and days > history_retention:
             days = history_retention
@@ -6415,14 +6564,14 @@ class NHMisc(commands.Cog):
         await ctx.send(embed=self._build_timeline_embed(timeline, top_channels, days))
 
     @nhmisc_activity.command(name="channelstats")
+    @message_doc('nhmisc_activity.help.nhmisc_activity_channelstats')
     async def nhmisc_activity_channelstats(
         self, ctx: commands.Context, channel: discord.TextChannel, days: int
     ) -> None:
-        """Show message activity for a channel day by day"""
         await self._require_activity_staff(ctx)
         await self._close_stale_activity_days_for_guild(ctx.guild, send_reports=True)
         if days < 1:
-            raise commands.UserFeedbackCheckFailure("Days must be at least 1")
+            raise commands.UserFeedbackCheckFailure(discord_text('nhmisc.days_must_be_at_least_1'))
 
         config = await self.config.guild(ctx.guild).all()
         history_retention = int(config["activity_history_retention_days"])
@@ -6442,26 +6591,26 @@ class NHMisc(commands.Cog):
         await ctx.send(embed=self._build_channel_timeline_embed(channel, timeline, days))
 
     @nhmisc_activity.command(name="verify")
+    @message_doc('nhmisc_activity.help.nhmisc_activity_verify')
     async def nhmisc_activity_verify(self, ctx: commands.Context) -> None:
-        """Verify today's aggregate activity cache consistency"""
         await self._require_activity_staff(ctx)
         today = self._utc_today()
         report = await self._activity_store.verify_open_day_consistency(ctx.guild.id, today)
         await ctx.send(embed=self._build_activity_consistency_embed(report, today))
 
     @nhmisc_activity.command(name="dbsize")
+    @message_doc('nhmisc_activity.help.nhmisc_activity_dbsize')
     async def nhmisc_activity_dbsize(self, ctx: commands.Context) -> None:
-        """Show activity SQLite database size and row counts"""
         await self._require_activity_staff(ctx)
         stats = await self._activity_store.get_database_stats()
         await ctx.send(embed=self._build_activity_database_stats_embed(stats))
 
     @nhmisc_activity.command(name="retention")
+    @message_doc('nhmisc_activity.help.nhmisc_activity_retention')
     async def nhmisc_activity_retention(self, ctx: commands.Context, days: int) -> None:
-        """Set how many days of per-user/channel detail rows are retained"""
         await self._require_manage_guild(ctx)
         if days < 1:
-            raise commands.UserFeedbackCheckFailure("Detail retention must be at least 1 day")
+            raise commands.UserFeedbackCheckFailure(discord_text('nhmisc_activity.detail_retention_must_be_at_least_1'))
 
         cutoff = self._utc_today() - timedelta(days=days - 1)
         rows_to_delete = await self._activity_store.count_detail_rows_older_than(
@@ -6471,26 +6620,30 @@ class NHMisc(commands.Cog):
             confirmed = await self._confirm_retention_delete(
                 ctx,
                 (
-                    f"Changing detail retention to {days} days will permanently delete "
-                    f"{rows_to_delete} user/channel detail rows older than {cutoff.isoformat()}.\n"
-                    f"Reply with `{RETENTION_CONFIRMATION}` to continue"
+                    discord_text(
+                        'nhmisc_activity.changing_detail_retention_to_days_will_permanently',
+                        days=days,
+                        rows_to_delete=rows_to_delete,
+                        isoformat=cutoff.isoformat(),
+                        RETENTION_CONFIRMATION=RETENTION_CONFIRMATION,
+                    )
                 ),
             )
             if not confirmed:
                 return
             deleted = await self._activity_store.prune_detail_rows_older_than(ctx.guild.id, cutoff)
-            await ctx.send(f"Deleted {deleted} detail rows")
+            await ctx.send(discord_text('nhmisc_activity.deleted_detail_rows', deleted=deleted))
 
         await self.config.guild(ctx.guild).activity_detail_retention_days.set(days)
-        await ctx.send(f"Activity detail retention set to {days} days")
+        await ctx.send(discord_text('nhmisc_activity.activity_detail_retention_set_to_days', days=days))
 
     @nhmisc_activity.command(name="historyretention")
+    @message_doc('nhmisc_activity.help.nhmisc_activity_history_retention')
     async def nhmisc_activity_history_retention(self, ctx: commands.Context, days: int) -> None:
-        """Set how many closed daily aggregate summaries are retained"""
         await self._require_manage_guild(ctx)
         if days < -1:
             raise commands.UserFeedbackCheckFailure(
-                "History retention must be -1, 0, or a positive number of days"
+                discord_text('nhmisc_activity.history_retention_must_be_1_0_or')
             )
 
         cutoff = self._history_retention_cutoff(days)
@@ -6505,11 +6658,15 @@ class NHMisc(commands.Cog):
             confirmed = await self._confirm_retention_delete(
                 ctx,
                 (
-                    f"Changing history retention to {days} will permanently delete "
-                    f"{summary_rows} daily summary rows, {top_rows} top-channel rows, "
-                    f"and {channel_rows} channel summary rows "
-                    f"older than {cutoff.isoformat()}.\n"
-                    f"Reply with `{RETENTION_CONFIRMATION}` to continue"
+                    discord_text(
+                        'nhmisc_activity.changing_history_retention_to_will_permanently_delete',
+                        days=days,
+                        summary_rows=summary_rows,
+                        top_rows=top_rows,
+                        channel_rows=channel_rows,
+                        isoformat=cutoff.isoformat(),
+                        RETENTION_CONFIRMATION=RETENTION_CONFIRMATION,
+                    )
                 ),
             )
             if not confirmed:
@@ -6520,40 +6677,44 @@ class NHMisc(commands.Cog):
                 deleted_channel,
             ) = await self._activity_store.prune_history_rows_older_than(ctx.guild.id, cutoff)
             await ctx.send(
-                f"Deleted {deleted_summary} daily summary rows, {deleted_top} top-channel rows, "
-                f"and {deleted_channel} channel summary rows"
+                discord_text(
+                    'nhmisc_activity.deleted_daily_summary_rows_top_channel_rows',
+                    deleted_summary=deleted_summary,
+                    deleted_top=deleted_top,
+                    deleted_channel=deleted_channel,
+                )
             )
 
         await self.config.guild(ctx.guild).activity_history_retention_days.set(days)
-        await ctx.send(f"Activity history retention set to {days}")
+        await ctx.send(discord_text('nhmisc_activity.activity_history_retention_set_to', days=days))
 
     @nhmisc.group(
         name="usermodstats",
         invoke_without_command=True,
         usage="<target> <range>",
-        brief="Show activity for a user and range",
-        extras={"read_help": "List user activity reports"},
+        brief=discord_text('nhmisc_activity.show_activity_for_a_user_and_range'),
+        extras={"read_help": discord_text('nhmisc_activity.list_user_activity_reports')},
     )
+    @message_doc('nhmisc_activity.help.nhmisc_usermodstats')
     async def nhmisc_usermodstats(
         self,
         ctx: commands.Context,
         target: str | None = None,
         range_text: str | None = None,
     ) -> None:
-        """List reports with no arguments, or pass both a user and a range to see their activity"""
         await self._require_activity_staff(ctx)
         if target is None and range_text is None:
-            await self._send_nhmisc_overview(ctx, title="User activity reports")
+            await self._send_nhmisc_overview(ctx, title=discord_text('nhmisc_activity.user_activity_reports'))
             return
         if target is None or range_text is None:
-            raise commands.UserFeedbackCheckFailure("Pass a user and a range")
+            raise commands.UserFeedbackCheckFailure(discord_text('nhmisc_activity.pass_a_user_and_a_range'))
         await self._report_user_modstats(ctx, target, range_text)
 
     @nhmisc_usermodstats.command(name="user", usage="<target> <range>")
+    @message_doc('nhmisc_activity.help.nhmisc_usermodstats_user')
     async def nhmisc_usermodstats_user(
         self, ctx: commands.Context, target: str, range_text: str
     ) -> None:
-        """Show moderator-only message activity stats for a user"""
         await self._report_user_modstats(ctx, target, range_text)
 
     async def _report_user_modstats(
@@ -6567,10 +6728,14 @@ class NHMisc(commands.Cog):
         end_date = self._utc_today()
         stats = await self._activity_store.get_user_stats(ctx.guild.id, user_id, end_date, days)
 
-        title = f"User activity: {self._format_user_reference(ctx.guild, user_id)}"
+        title = discord_text(
+            'nhmisc_activity.user_activity',
+            format_user_reference=self._format_user_reference(ctx.guild, user_id),
+        )
         await ctx.send(embed=self._build_user_stats_embed(title, stats, days))
 
     @nhmisc_usermodstats.command(name="channel")
+    @message_doc('nhmisc_activity.help.nhmisc_usermodstats_channel')
     async def nhmisc_usermodstats_channel(
         self,
         ctx: commands.Context,
@@ -6578,7 +6743,6 @@ class NHMisc(commands.Cog):
         channel_text: str,
         range_text: str,
     ) -> None:
-        """Show moderator-only message activity stats for a user in one channel"""
         await self._require_activity_staff(ctx)
         await self._close_stale_activity_days_for_guild(ctx.guild, send_reports=True)
         user_id = self._parse_user_id(target)
@@ -6599,16 +6763,19 @@ class NHMisc(commands.Cog):
         )
 
         title = (
-            f"User channel activity: {self._format_user_reference(ctx.guild, user_id)} - "
-            f"{self._format_activity_location(ctx.guild, parent_channel_id, thread_id)}"
+            discord_text(
+                'nhmisc_activity.user_channel_activity',
+                format_user_reference=self._format_user_reference(ctx.guild, user_id),
+                format_activity_location=self._format_activity_location(ctx.guild, parent_channel_id, thread_id),
+            )
         )
         await ctx.send(embed=self._build_user_channel_stats_embed(title, stats, days))
 
     @nhmisc_usermodstats.command(name="channels")
+    @message_doc('nhmisc_activity.help.nhmisc_usermodstats_channels')
     async def nhmisc_usermodstats_channels(
         self, ctx: commands.Context, target: str, range_text: str
     ) -> None:
-        """Show how a user's activity is distributed across channels"""
         await self._require_activity_staff(ctx)
         await self._close_stale_activity_days_for_guild(ctx.guild, send_reports=True)
         user_id = self._parse_user_id(target)
@@ -6619,7 +6786,10 @@ class NHMisc(commands.Cog):
             ctx.guild.id, user_id, end_date, days
         )
 
-        title = f"User channel distribution: {self._format_user_reference(ctx.guild, user_id)}"
+        title = discord_text(
+            'nhmisc_activity.user_channel_distribution',
+            format_user_reference=self._format_user_reference(ctx.guild, user_id),
+        )
         await ctx.send(
             embed=self._build_user_channel_distribution_embed(ctx.guild, title, distribution, days)
         )
@@ -6627,21 +6797,21 @@ class NHMisc(commands.Cog):
     @commands.command(name="emojireport", ignore_extra=False)
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
+    @message_doc('nhmisc_activity.help.nhmisc_emojireport')
     async def nhmisc_emojireport(self, ctx: commands.Context) -> None:
-        """Export lifetime usage and daily averages for every current server emoji"""
         self._require_emoji_intents("all")
         catalog = [
             (EmojiInfo(emoji.id, emoji.name, emoji.animated), emoji.created_at.date())
             for emoji in ctx.guild.emojis
         ]
         if not catalog:
-            await ctx.send("This server has no custom emoji")
+            await ctx.send(discord_text('nhmisc_activity.this_server_has_no_custom_emoji'))
             return
         rows = await self._activity_store.get_emoji_report(ctx.guild.id, self._utc_today(), catalog)
         try:
             export = build_csv_export(
-                ["Emoji", "Emoji ID", "Animated", "Messages", "Reaction balance", "Total uses",
-                 "Tracking since (UTC)", "Tracking days", "Uses per day"],
+                [discord_text("nhmisc_activity.emoji_export_emoji"), discord_text('nhmisc_activity.emoji_id'), discord_text("nhmisc_activity.emoji_export_animated"), discord_text("nhmisc_activity.emoji_export_messages"), discord_text('nhmisc_activity.reaction_balance'), discord_text('nhmisc_activity.total_uses'),
+                 discord_text('nhmisc_activity.tracking_since_utc'), discord_text('nhmisc_activity.tracking_days'), discord_text('nhmisc_activity.uses_per_day')],
                 ((row.usage.emoji.name, str(row.usage.emoji_id), row.usage.emoji.animated,
                   row.usage.message_uses, row.usage.reaction_uses, row.usage.total,
                   row.tracked_since.isoformat(), row.tracked_days, f"{row.uses_per_day:.4f}")
@@ -6651,29 +6821,32 @@ class NHMisc(commands.Cog):
             )
         except ExportTooLarge as error:
             raise commands.UserFeedbackCheckFailure(
-                "The emoji report exceeds this server's attachment limit"
+                discord_text('nhmisc_activity.the_emoji_report_exceeds_this_server_s')
             ) from error
         unused = [row for row in rows if row.usage.total == 0]
         used = [row for row in rows if row.usage.total > 0]
         embed = discord.Embed(
-            title=f"Emoji usage report - {ctx.guild.name}",
+            title=discord_text('nhmisc_activity.emoji_usage_report', name=ctx.guild.name),
             description=(
-                f"Current server emoji: {len(rows):,}\nZero recorded uses: {len(unused):,}\n"
-                "CSV sorted by least used first"
+                discord_text(
+                    'nhmisc_activity.current_server_emoji_zero_recorded_uses_csv',
+                    rows_count=len(rows),
+                    unused_count=len(unused),
+                )
             ),
             color=discord.Color.blue(),
         )
         embed.add_field(
-            name="Zero-use examples",
-            value=" ".join(row.usage.emoji.mention for row in unused[:10]) or "None",
+            name=discord_text('nhmisc_activity.zero_use_examples'),
+            value=" ".join(row.usage.emoji.mention for row in unused[:10]) or discord_text('nhmisc_activity.none_2'),
             inline=False,
         )
         embed.add_field(
-            name="Lowest nonzero use rates",
+            name=discord_text('nhmisc_activity.lowest_nonzero_use_rates'),
             value="\n".join(
-                f"{row.usage.emoji.mention} {row.uses_per_day:.4f}/day"
+                discord_text('nhmisc_activity.day', mention=row.usage.emoji.mention, uses_per_day=row.uses_per_day)
                 for row in used[:10]
-            ) or "No recorded usage",
+            ) or discord_text('nhmisc_activity.no_recorded_usage'),
             inline=False,
         )
         await ctx.send(
@@ -6687,19 +6860,8 @@ class NHMisc(commands.Cog):
     )
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
+    @message_doc('nhmisc_activity.help.nhmisc_emojichart')
     async def nhmisc_emojichart(self, ctx: commands.Context, *, arguments: str = "") -> None:
-        """Chart emoji usage for the server or a selected channel or thread
-
-        With no arguments this command shows help. Enter `all` for the server chart.
-        Shortcuts: a channel or thread on its own shows its all-time chart. You can also use
-        `messages` or `reactions` on its own or after a channel for an all-time chart.
-
-        Period: all for the full history, or 1-30 days. The keyword `summary` also selects the full history.
-        Amount: number of emoji to show, from 1 to 20 (default 10).
-        Mode: messages for emoji used in messages, reactions for emoji used as reactions, or all for both (default).
-
-        For example, `all 5 reactions` shows the five most-used reactions since tracking began.
-        """
         tokens = arguments.split()
         if not tokens:
             await ctx.send_help(ctx.command)
@@ -6711,7 +6873,7 @@ class NHMisc(commands.Cog):
         ):
             target = self._resolve_text_channel_or_thread(ctx.guild, tokens.pop(0))
             if not target.permissions_for(ctx.author).view_channel:
-                raise commands.UserFeedbackCheckFailure("You cannot view that channel or thread")
+                raise commands.UserFeedbackCheckFailure(discord_text('nhmisc_activity.you_cannot_view_that_channel_or_thread'))
         mode = "all"
         if tokens and tokens[-1].lower() in {"all", "messages", "reactions"}:
             mode = tokens.pop().lower()
@@ -6721,15 +6883,15 @@ class NHMisc(commands.Cog):
         elif period.isdecimal() and 1 <= int(period) <= 30:
             days = int(period)
         else:
-            raise commands.UserFeedbackCheckFailure("Use all for the full history or a day count from 1 through 30")
+            raise commands.UserFeedbackCheckFailure(discord_text('nhmisc_activity.use_all_for_the_full_history_or'))
         amount = DEFAULT_CHATCHART_USER_COUNT
         if tokens:
             amount_text = tokens.pop(0)
             if not amount_text.isdecimal() or not 1 <= int(amount_text) <= MAX_CHATCHART_USER_COUNT:
-                raise commands.UserFeedbackCheckFailure("Use an amount from 1 through 20 or a mode: all, messages, reactions")
+                raise commands.UserFeedbackCheckFailure(discord_text('nhmisc_activity.use_an_amount_from_1_through_20'))
             amount = int(amount_text)
         if tokens:
-            raise commands.UserFeedbackCheckFailure("Use all, messages, or reactions as the final argument")
+            raise commands.UserFeedbackCheckFailure(discord_text('nhmisc_activity.use_all_messages_or_reactions_as_the'))
         self._require_emoji_intents(mode)
         await self._close_stale_activity_days_for_guild(ctx.guild, send_reports=True)
         counts = await self._activity_store.get_emoji_counts(
@@ -6738,10 +6900,10 @@ class NHMisc(commands.Cog):
         counts = sorted(counts, key=lambda row: (-self._emoji_chart_value(row, mode), row.emoji_id))
         counts = [row for row in counts if self._emoji_chart_value(row, mode) > 0]
         if not counts:
-            scope = f"in #{target.name}" if target is not None else "on this server"
-            await ctx.send(f"No emoji usage recorded {scope} for this period", allowed_mentions=discord.AllowedMentions.none())
+            scope = discord_text('nhmisc_activity.in', target_name=target.name) if target is not None else discord_text('nhmisc_activity.on_this_server')
+            await ctx.send(discord_text('nhmisc_activity.no_emoji_usage_recorded_for_this_period', scope=scope), allowed_mentions=discord.AllowedMentions.none())
             return
-        period_label = "All time" if days is None else f"Last {days} days (UTC)"
+        period_label = discord_text('nhmisc_activity.all_time') if days is None else discord_text('nhmisc_activity.last_days_utc', days=days)
         location = f"#{target.name}" if target is not None else ctx.guild.name
         selected = counts[:amount]
         row_icons = await self._load_emoji_chart_icons(selected)
@@ -6749,21 +6911,31 @@ class NHMisc(commands.Cog):
             render_ranked_donut_chart,
             [(f":{row.emoji.name}:", self._emoji_chart_value(row, mode)) for row in selected],
             other_count=sum(self._emoji_chart_value(row, mode) for row in counts[amount:]),
-            title=f"{location if target is not None else 'Server'} emoji usage - {period_label}",
+            title=discord_text(
+                'nhmisc_activity.emoji_usage',
+                target=location if target is not None else discord_text("nhmisc_activity.emoji_chart_server"),
+                period_label=period_label,
+            ),
             context_label=ctx.guild.name,
-            center_unit="uses",
-            donut_title=f"Emoji share ({mode})",
+            center_unit=discord_text('nhmisc_activity.uses'),
+            donut_title=discord_text('nhmisc_activity.emoji_share', mode=mode),
             filename="emojichart.png",
             row_icons=row_icons,
         )
         ranking = "\n".join(
-            f"**{index}.** {row.emoji.mention} Messages: {row.message_uses:,} | "
-            f"Reactions: {row.reaction_uses:,} | Total: {row.total:,}"
+            discord_text(
+                'nhmisc_activity.messages_reactions_total',
+                index=index,
+                mention=row.emoji.mention,
+                message_uses=row.message_uses,
+                reaction_uses=row.reaction_uses,
+                total=row.total,
+            )
             for index, row in enumerate(selected, start=1)
         )
         embed = discord.Embed(
-            title=f"Emoji usage - {location}",
-            description=f"{period_label}\n\n{ranking}",
+            title=discord_text('nhmisc_activity.emoji_usage_2', location=location),
+            description=discord_text("nhmisc_activity.emoji_chart_description", period_label=period_label, ranking=ranking),
             color=discord.Color.blue(),
         )
         await ctx.send(embed=embed, file=file, allowed_mentions=discord.AllowedMentions.none())
@@ -6805,15 +6977,15 @@ class NHMisc(commands.Cog):
         intents = self.bot.intents
         if not intents.emojis_and_stickers:
             raise commands.UserFeedbackCheckFailure(
-                "Guild Expressions intent is required to keep the server emoji list up to date"
+                discord_text('nhmisc_activity.guild_expressions_intent_is_required_to_keep')
             )
         if mode in {"all", "messages"} and not (intents.guild_messages and intents.message_content):
             raise commands.UserFeedbackCheckFailure(
-                "Guild Messages and Message Content intents are required to collect message emoji"
+                discord_text('nhmisc_activity.guild_messages_and_message_content_intents_are')
             )
         if mode in {"all", "reactions"} and not intents.guild_reactions:
             raise commands.UserFeedbackCheckFailure(
-                "Guild Message Reactions intent is required to collect emoji reactions"
+                discord_text('nhmisc_activity.guild_message_reactions_intent_is_required_to')
             )
 
     @commands.command(
@@ -6822,6 +6994,7 @@ class NHMisc(commands.Cog):
     )
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
+    @message_doc('nhmisc_activity.help.nhmisc_chatchart')
     async def nhmisc_chatchart(
         self,
         ctx: commands.Context,
@@ -6829,7 +7002,6 @@ class NHMisc(commands.Cog):
         days_or_amount: int | None = None,
         amount: int | None = None,
     ) -> None:
-        """Render a chart of user activity in the selected or current channel"""
         if target_or_days is None:
             await ctx.send_help(ctx.command)
             return
@@ -6842,14 +7014,17 @@ class NHMisc(commands.Cog):
         )
         if target is not ctx.channel and not target.permissions_for(ctx.author).view_channel:
             raise commands.UserFeedbackCheckFailure(
-                "You cannot view that channel or thread"
+                discord_text('nhmisc_activity.you_cannot_view_that_channel_or_thread')
             )
         await self._close_stale_activity_days_for_guild(ctx.guild, send_reports=True)
         if days < 1:
-            raise commands.UserFeedbackCheckFailure("Days must be at least 1")
+            raise commands.UserFeedbackCheckFailure(discord_text('nhmisc.days_must_be_at_least_1'))
         if not 1 <= amount <= MAX_CHATCHART_USER_COUNT:
             raise commands.UserFeedbackCheckFailure(
-                f"Amount must be between 1 and {MAX_CHATCHART_USER_COUNT}"
+                discord_text(
+                    'nhmisc_activity.amount_must_be_between_1_and',
+                    MAX_CHATCHART_USER_COUNT=MAX_CHATCHART_USER_COUNT,
+                )
             )
 
         days = await self._cap_detail_days(ctx.guild, days)
@@ -6862,7 +7037,7 @@ class NHMisc(commands.Cog):
             days,
         )
         if not counts:
-            await ctx.send(f"No retained activity data for this channel in the last {days} days")
+            await ctx.send(discord_text('nhmisc_activity.no_retained_activity_data_for_this_channel', days=days))
             return
 
         file = await self._build_chatchart_file(
@@ -6872,7 +7047,7 @@ class NHMisc(commands.Cog):
             self._chatchart_location_label(target),
             amount,
         )
-        content = "One is a bit low, no? 🤨" if amount == 1 else None
+        content = discord_text('nhmisc_activity.one_is_a_bit_low_no') if amount == 1 else None
         await ctx.send(
             content,
             file=file,
@@ -6880,16 +7055,16 @@ class NHMisc(commands.Cog):
         )
 
     @nhmisc.command(name="topyapper")
+    @message_doc('nhmisc_activity.help.nhmisc_topyapper')
     async def nhmisc_topyapper(
         self, ctx: commands.Context, days: int, amount: int
     ) -> None:
-        """Show the most active users across this server"""
         await self._send_yapper_ranking(ctx, days, amount)
 
     @commands.command(name="selfchart")
     @commands.guild_only()
+    @message_doc('nhmisc_activity.help.selfchart')
     async def selfchart(self, ctx: commands.Context) -> None:
-        """Show your own simplified activity stats for the last 7 retained days"""
         days = await self._cap_detail_days(ctx.guild, 7)
         stats = await self._activity_store.get_user_stats(
             ctx.guild.id, ctx.author.id, self._utc_today(), days
@@ -6915,9 +7090,11 @@ class NHMisc(commands.Cog):
             await self._send_sticky_debug_log(
                 member.guild,
                 (
-                    "Sticky role snapshot write skipped\n"
-                    f"User: {member.mention} (`{member.id}`)\n"
-                    "Reason: no sticky roles are configured on this server"
+                    discord_text(
+                        'nhmisc.sticky_role_snapshot_write_skipped_user_reason',
+                        member_mention=member.mention,
+                        member_id=member.id,
+                    )
                 ),
             )
             return
@@ -6932,9 +7109,12 @@ class NHMisc(commands.Cog):
         await self._send_sticky_debug_log(
             member.guild,
             (
-                "Sticky role snapshot written\n"
-                f"User: {member.mention} (`{member.id}`)\n"
-                f"Saved roles: {self._format_role_id_set(member.guild, saved_role_ids)}"
+                discord_text(
+                    'nhmisc.sticky_role_snapshot_written_user_saved_roles',
+                    member_mention=member.mention,
+                    member_id=member.id,
+                    format_role_id_set=self._format_role_id_set(member.guild, saved_role_ids),
+                )
             ),
         )
 
@@ -6946,10 +7126,11 @@ class NHMisc(commands.Cog):
             await self._send_sticky_debug_log(
                 member.guild,
                 (
-                    "Sticky role snapshot read\n"
-                    f"User: {member.mention} (`{member.id}`)\n"
-                    "Saved roles: none\n"
-                    "Result: nothing to restore"
+                    discord_text(
+                        'nhmisc.sticky_role_snapshot_read_user_saved_roles',
+                        member_mention=member.mention,
+                        member_id=member.id,
+                    )
                 ),
             )
             return
@@ -6967,28 +7148,29 @@ class NHMisc(commands.Cog):
             await self._send_sticky_debug_log(
                 member.guild,
                 (
-                    "Sticky role snapshot read\n"
-                    f"User: {member.mention} (`{member.id}`)\n"
-                    f"Saved roles: {self._format_role_id_set(member.guild, saved_role_ids)}\n"
-                    "Restorable roles: none\n"
-                    f"Skipped roles: {self._format_role_id_set(member.guild, skipped_role_ids)}\n"
-                    "Result: nothing restorable"
+                    discord_text(
+                        'nhmisc.sticky_role_snapshot_read_user_saved_roles_2',
+                        member_mention=member.mention,
+                        member_id=member.id,
+                        format_role_id_set=self._format_role_id_set(member.guild, saved_role_ids),
+                        format_role_id_set_2=self._format_role_id_set(member.guild, skipped_role_ids),
+                    )
                 ),
             )
             return
 
         result = "restored"
         try:
-            await member.add_roles(*roles, reason="Restoring sticky roles")
+            await member.add_roles(*roles, reason=discord_text('nhmisc.restoring_sticky_roles'))
         except discord.Forbidden:
-            result = "failed: missing permissions"
+            result = discord_text('nhmisc.failed_missing_permissions')
             log.warning(
                 "Missing permissions to restore sticky roles for member %s in guild %s",
                 member.id,
                 member.guild.id,
             )
         except discord.HTTPException:
-            result = "failed: Discord API error"
+            result = discord_text('nhmisc.failed_discord_api_error')
             log.exception(
                 "Failed to restore sticky roles for member %s in guild %s",
                 member.id,
@@ -6997,12 +7179,15 @@ class NHMisc(commands.Cog):
         await self._send_sticky_debug_log(
             member.guild,
             (
-                "Sticky role snapshot read\n"
-                f"User: {member.mention} (`{member.id}`)\n"
-                f"Saved roles: {self._format_role_id_set(member.guild, saved_role_ids)}\n"
-                f"Restorable roles: {self._format_role_id_set(member.guild, restorable_role_ids)}\n"
-                f"Skipped roles: {self._format_role_id_set(member.guild, skipped_role_ids)}\n"
-                f"Result: {result}"
+                discord_text(
+                    'nhmisc.sticky_role_snapshot_read_user_saved_roles_3',
+                    member_mention=member.mention,
+                    member_id=member.id,
+                    format_role_id_set=self._format_role_id_set(member.guild, saved_role_ids),
+                    format_role_id_set_2=self._format_role_id_set(member.guild, restorable_role_ids),
+                    format_role_id_set_3=self._format_role_id_set(member.guild, skipped_role_ids),
+                    result=result,
+                )
             ),
         )
 
@@ -7023,8 +7208,11 @@ class NHMisc(commands.Cog):
             await self._achievement_store.unbind_role(role.guild.id, role.id)
             await self._send_error_notice(
                 role.guild,
-                f"Stopped tracking deleted role {role.name} for "
-                f"{definition.display_name}",
+                discord_text(
+                    'nhmisc.stopped_tracking_deleted_role_for',
+                    role_name=role.name,
+                    definition_display_name=definition.display_name,
+                ),
                 ping=True,
                 failure_action="publish deleted achievement role notice",
             )
@@ -7057,7 +7245,7 @@ class NHMisc(commands.Cog):
             role_name=role.name,
             config_exists=config_exists,
             saved_rows=saved_rows,
-            reason="Discord role deletion event",
+            reason=discord_text('nhmisc.discord_role_deletion_event'),
             requester=None,
             ping=True,
         )
@@ -7137,7 +7325,7 @@ class NHMisc(commands.Cog):
                         after.guild,
                         after,
                         completed_count,
-                        reason="Revert unauthorized Gate role change",
+                        reason=discord_text('nhmisc.revert_unauthorized_gate_role_change'),
                     )
                 except (
                     commands.UserFeedbackCheckFailure,
@@ -7151,7 +7339,7 @@ class NHMisc(commands.Cog):
                     )
                     await self._send_guild_alert(
                         after.guild,
-                        f"Failed to restore Gate roles for <@{after.id}>",
+                        discord_text('nhmisc.failed_to_restore_gate_roles_for', after_id=after.id),
                     )
                     return
                 if restored_gate:
@@ -7175,7 +7363,7 @@ class NHMisc(commands.Cog):
                     after,
                     add_role_ids=(role_id,) if should_have_role else (),
                     remove_role_ids=() if should_have_role else (role_id,),
-                    reason="Revert unauthorized achievement role change",
+                    reason=discord_text('nhmisc.revert_unauthorized_achievement_role_change'),
                 )
             except (
                 commands.UserFeedbackCheckFailure,
@@ -7190,7 +7378,7 @@ class NHMisc(commands.Cog):
                 )
                 await self._send_guild_alert(
                     after.guild,
-                    f"Failed to restore <@&{role_id}> for <@{after.id}>",
+                    discord_text('nhmisc.failed_to_restore_for', role_id=role_id, after_id=after.id),
                 )
                 return
             corrected_roles.append(role_id)
@@ -7201,7 +7389,11 @@ class NHMisc(commands.Cog):
             )
             await self._send_guild_alert(
                 after.guild,
-                f"Restored achievement roles for <@{after.id}>: {rendered_roles}",
+                discord_text(
+                    'nhmisc.restored_achievement_roles_for',
+                    after_id=after.id,
+                    rendered_roles=rendered_roles,
+                ),
             )
         if restored_gate:
             task = asyncio.create_task(
@@ -7240,8 +7432,7 @@ class NHMisc(commands.Cog):
                     continue
                 delivered = await self._send_guild_alert(
                     guild,
-                    f"<@{actor.id}> Gate roles must be changed through the bot. "
-                    "Your manual role change was automatically reverted",
+                    discord_text('nhmisc_achievements.gate_roles_must_be_changed_through_the', actor_id=actor.id),
                     ping_user=actor,
                 )
                 if not delivered:
@@ -7414,23 +7605,38 @@ class NHMisc(commands.Cog):
                 await self._support.send_log_message(
                     log_channel,
                     (
-                        f"{member.mention} ({member.id}) has joined a channel "
-                        f"{after.channel.mention} at <t:{event_timestamp}:F>"
+                        discord_text(
+                            'nhmisc.has_joined_a_channel_at_t_f',
+                            member_mention=member.mention,
+                            member_id=member.id,
+                            mention=after.channel.mention,
+                            event_timestamp=event_timestamp,
+                        )
                     ),
                 )
             elif before.channel is not None and after.channel is None:
                 await self._support.send_log_message(
                     log_channel,
                     (
-                        f"{member.mention} ({member.id}) has left a channel "
-                        f"{before.channel.mention} at <t:{event_timestamp}:F>"
+                        discord_text(
+                            'nhmisc.has_left_a_channel_at_t_f',
+                            member_mention=member.mention,
+                            member_id=member.id,
+                            mention=before.channel.mention,
+                            event_timestamp=event_timestamp,
+                        )
                     ),
                 )
             elif before.channel is not None and after.channel is not None:
                 move_log_content = (
-                    f"{member.mention} ({member.id}) has moved from "
-                    f"{before.channel.mention} to {after.channel.mention} "
-                    f"at <t:{event_timestamp}:F>"
+                    discord_text(
+                        'nhmisc.has_moved_from_to_at_t_f',
+                        member_mention=member.mention,
+                        member_id=member.id,
+                        mention=before.channel.mention,
+                        mention_2=after.channel.mention,
+                        event_timestamp=event_timestamp,
+                    )
                 )
                 move_log_message = await self._support.send_log_message(
                     log_channel,
@@ -7464,9 +7670,12 @@ class NHMisc(commands.Cog):
             await self._support.send_log_message(
                 alert_channel,
                 (
-                    f"{member.mention} is VC jumping "
-                    f"({config['vcjumping_visit_count']} channel entries in "
-                    f"{config['vcjumping_window_seconds']} seconds)"
+                    discord_text(
+                        'nhmisc.is_vc_jumping_channel_entries_in_seconds',
+                        member_mention=member.mention,
+                        vcjumping_visit_count=config['vcjumping_visit_count'],
+                        vcjumping_window_seconds=config['vcjumping_window_seconds'],
+                    )
                 ),
             )
 
@@ -7487,7 +7696,7 @@ class NHMisc(commands.Cog):
         return await self._support.require_private_log_channel(
             guild,
             "moderation_log_channel",
-            "moderator action",
+            discord_text('nhmisc.moderator_action'),
         )
 
 
@@ -7540,7 +7749,7 @@ class NHMisc(commands.Cog):
     ) -> None:
         await self._send_error_notice(
             guild,
-            f"Role analytics Gateway chunking failed\n{detail}",
+            discord_text('nhmisc_role_analytics.role_analytics_gateway_chunking_failed', detail=detail),
             ping=True,
             failure_action="report role analytics chunk failure",
         )
@@ -7607,10 +7816,14 @@ class NHMisc(commands.Cog):
                 continue
 
             try:
-                timestamp_suffix = f" at <t:{event_timestamp}:F>"
+                timestamp_suffix = discord_text('nhmisc.at_t_f', event_timestamp=event_timestamp)
                 edited_content = base_content.replace(
                     timestamp_suffix,
-                    f" moved by {self._format_user_label(moved_by)}{timestamp_suffix}",
+                    discord_text(
+                        'nhmisc.moved_by',
+                        format_user_label=self._format_user_label(moved_by),
+                        timestamp_suffix=timestamp_suffix,
+                    ),
                     1,
                 )
                 await message.edit(
@@ -7690,7 +7903,7 @@ class NHMisc(commands.Cog):
             except Exception as error:
                 log.exception("Failed to close stale activity days")
                 await self._report_operational_error_for_guilds(
-                    "close stale activity days",
+                    discord_text('nhmisc.close_stale_activity_days'),
                     error,
                 )
             try:
@@ -7739,7 +7952,7 @@ class NHMisc(commands.Cog):
     ) -> None:
         try:
             await channel.send(
-                embed=self._build_daily_summary_embed(summary, title_prefix="Daily"),
+                embed=self._build_daily_summary_embed(summary, title_prefix=discord_text('nhmisc_activity.daily')),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
         except discord.HTTPException:
@@ -7800,7 +8013,7 @@ class NHMisc(commands.Cog):
         has_permission = bool(permissions and permissions.manage_guild)
         if has_permission or await self.bot.is_admin(ctx.author):
             return
-        raise commands.UserFeedbackCheckFailure("You need Manage Server permission")
+        raise commands.UserFeedbackCheckFailure(discord_text('nhmisc_activity.you_need_manage_server_permission'))
 
     async def _require_activity_staff(self, ctx: commands.Context) -> None:
         permissions = getattr(ctx.author, "guild_permissions", None)
@@ -7810,7 +8023,7 @@ class NHMisc(commands.Cog):
         if has_permission or await self.bot.is_admin(ctx.author):
             return
         raise commands.UserFeedbackCheckFailure(
-            "You need Manage Messages or Manage Server permission"
+            discord_text('nhmisc_activity.you_need_manage_messages_or_manage_server')
         )
 
     def _prepare_role_expression(
@@ -7820,18 +8033,18 @@ class NHMisc(commands.Cog):
             parsed = parse_role_expression(expression)
         except RoleExpressionSyntaxError as error:
             raise commands.UserFeedbackCheckFailure(
-                "Invalid role expression"
+                discord_text('nhmisc_activity.invalid_role_expression')
             ) from error
 
         for role_id in role_ids(parsed):
             role = guild.get_role(role_id)
             if role is None:
                 raise commands.UserFeedbackCheckFailure(
-                    "Role expression contains an unknown role"
+                    discord_text('nhmisc_activity.role_expression_contains_an_unknown_role')
                 )
             if role_id == guild.default_role.id or role.is_default():
                 raise commands.UserFeedbackCheckFailure(
-                    "The `@everyone` role cannot be used in role expressions"
+                    discord_text('nhmisc_activity.the_everyone_role_cannot_be_used_in')
                 )
 
         predicate_sql, parameters = compile_role_expression(parsed)
@@ -7841,8 +8054,8 @@ class NHMisc(commands.Cog):
         state = await self._role_analytics_store.get_state(guild_id)
         status = getattr(state, "status", None)
         if status is SyncStatus.SYNCING:
-            return "Role data is still syncing, try again in a moment"
-        return "Role data is unavailable. Run `[p]rolesync` and try again"
+            return discord_text('nhmisc_role_analytics.role_data_is_still_syncing_try_again')
+        return discord_text('nhmisc_role_analytics.role_data_is_unavailable_run_p_rolesync')
 
     async def _count_role_expression(
         self, guild: discord.Guild, expression: str
@@ -7870,15 +8083,15 @@ class NHMisc(commands.Cog):
                 higher_roles = " OR ".join(
                     str(higher_role_id) for higher_role_id in higher_role_ids
                 )
-                expression = f"{expression} AND NOT ({higher_roles})"
+                expression = discord_text('nhmisc_role_analytics.and_not', expression=expression, higher_roles=higher_roles)
             counts.append(await self._count_role_expression(guild, expression))
         return counts
 
     def _require_private_role_export_channel(self, ctx: commands.Context) -> None:
         self._require_private_export_channel(
             ctx,
-            export_name="Role export",
-            feedback="Role export is unavailable in this channel",
+            export_name=discord_text('nhmisc_role_analytics.role_export'),
+            feedback=discord_text('nhmisc_role_analytics.role_export_is_unavailable_in_this_channel'),
         )
 
     def _require_private_achievement_export_channel(
@@ -7886,8 +8099,8 @@ class NHMisc(commands.Cog):
     ) -> None:
         self._require_private_export_channel(
             ctx,
-            export_name="Achievement proof export",
-            feedback="Achievement proof export is unavailable in this channel",
+            export_name=discord_text('nhmisc_achievements.achievement_proof_export'),
+            feedback=discord_text('nhmisc_achievements.achievement_proof_export_is_unavailable_in_this'),
         )
 
     def _require_private_export_channel(
@@ -7943,7 +8156,7 @@ class NHMisc(commands.Cog):
         if stripped.startswith("<@&") and stripped.endswith(">"):
             stripped = stripped[3:-1]
         if not stripped.isdigit():
-            raise commands.UserFeedbackCheckFailure("Pass a role mention or raw Discord role ID")
+            raise commands.UserFeedbackCheckFailure(discord_text('nhmisc.pass_a_role_mention_or_raw_discord'))
         return int(stripped)
 
     def _can_restore_role(self, guild: discord.Guild, role: discord.Role) -> bool:
@@ -7959,12 +8172,12 @@ class NHMisc(commands.Cog):
     def _format_role_reference(self, guild: discord.Guild, role_id: int) -> str:
         role = guild.get_role(role_id)
         if role is None:
-            return f"`{role_id}` (missing)"
+            return discord_text('nhmisc.missing', role_id=role_id)
         return f"{role.mention} (`{role_id}`)"
 
     def _format_role_id_set(self, guild: discord.Guild, role_ids: set[int]) -> str:
         if not role_ids:
-            return "none"
+            return discord_text('nhmisc.none')
         return ", ".join(
             self._format_role_reference(guild, role_id) for role_id in sorted(role_ids)
         )
@@ -7990,15 +8203,16 @@ class NHMisc(commands.Cog):
     ) -> None:
         role_label = f"{role_name} (`{role_id}`)" if role_name else f"`{role_id}`"
         prompt = (
-            "Sticky role DB entry needs a decision.\n"
-            f"Role: {role_label}\n"
-            f"Trigger: {reason}\n"
-            f"Configured as sticky: {'yes' if config_exists else 'no'}\n"
-            f"Saved user-role rows: {saved_rows}\n"
-            "Reply with one of:\n"
-            f"`remove {role_id}` - delete this role from sticky DB and saved users\n"
-            f"`keep {role_id}` - stop configuring this role as sticky, but keep saved user rows\n"
-            f"`change {role_id} <role mention or ID>` - move config and saved users to another role"
+            discord_text(
+                'nhmisc.sticky_role_db_entry_needs_a_decision',
+                role_label=role_label,
+                reason=reason,
+                config_exists=discord_text("nhmisc.sticky_role_yes") if config_exists else discord_text("nhmisc.sticky_role_no"),
+                saved_rows=saved_rows,
+                role_id=role_id,
+                role_id_2=role_id,
+                role_id_3=role_id,
+            )
         )
         if ping:
             delivered = await self._send_error_notice(
@@ -8022,7 +8236,7 @@ class NHMisc(commands.Cog):
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                await channel.send("Sticky role DB decision timed out, no changes made")
+                await channel.send(discord_text('nhmisc.sticky_role_db_decision_timed_out_no'))
                 return
 
             def check(message: discord.Message) -> bool:
@@ -8036,7 +8250,7 @@ class NHMisc(commands.Cog):
             try:
                 message = await self.bot.wait_for("message", check=check, timeout=remaining)
             except asyncio.TimeoutError:
-                await channel.send("Sticky role DB decision timed out, no changes made")
+                await channel.send(discord_text('nhmisc.sticky_role_db_decision_timed_out_no'))
                 return
 
             if not await self._can_answer_sticky_db_prompt(message, guild, requester):
@@ -8048,9 +8262,11 @@ class NHMisc(commands.Cog):
                     guild.id, role_id
                 )
                 await channel.send(
-                    "Sticky role DB entry removed.\n"
-                    f"Config row removed: {'yes' if config_removed else 'no'}\n"
-                    f"Saved user-role rows removed: {rows_removed}"
+                    discord_text(
+                        'nhmisc.sticky_role_db_entry_removed_config_row',
+                        config_removed=discord_text("nhmisc.sticky_role_yes") if config_removed else discord_text("nhmisc.sticky_role_no"),
+                        rows_removed=rows_removed,
+                    )
                 )
                 return
             if command == "keep" and not argument:
@@ -8058,9 +8274,11 @@ class NHMisc(commands.Cog):
                     guild.id, role_id
                 )
                 await channel.send(
-                    "Sticky role config removed, saved user-role rows kept.\n"
-                    f"Config row removed: {'yes' if config_removed else 'no'}\n"
-                    f"Saved user-role rows kept: {saved_rows}"
+                    discord_text(
+                        'nhmisc.sticky_role_config_removed_saved_user_role',
+                        config_removed=discord_text("nhmisc.sticky_role_yes") if config_removed else discord_text("nhmisc.sticky_role_no"),
+                        saved_rows=saved_rows,
+                    )
                 )
                 return
             if command == "change" and argument:
@@ -8070,8 +8288,12 @@ class NHMisc(commands.Cog):
                 return
 
             await channel.send(
-                f"Invalid response. Use `remove {role_id}`, `keep {role_id}`, or "
-                f"`change {role_id} <role mention or ID>`"
+                discord_text(
+                    'nhmisc.invalid_response_use_remove_keep_or_change',
+                    role_id=role_id,
+                    role_id_2=role_id,
+                    role_id_3=role_id,
+                )
             )
 
     async def _can_answer_sticky_db_prompt(
@@ -8099,27 +8321,26 @@ class NHMisc(commands.Cog):
         role_argument: str,
     ) -> None:
         if not role_argument:
-            await channel.send("Missing replacement role, no changes made")
+            await channel.send(discord_text('nhmisc.missing_replacement_role_no_changes_made'))
             return
 
         try:
             new_role_id = self._parse_role_id(role_argument)
         except commands.UserFeedbackCheckFailure as exc:
-            await channel.send(f"{exc} No changes were made")
+            await channel.send(discord_text('nhmisc.no_changes_were_made', exc=exc))
             return
 
         if new_role_id == old_role_id:
-            await channel.send("Replacement role has the same ID, no changes made")
+            await channel.send(discord_text('nhmisc.replacement_role_has_the_same_id_no'))
             return
 
         new_role = guild.get_role(new_role_id)
         if new_role is None:
-            await channel.send("Replacement role does not exist on this server, no changes made")
+            await channel.send(discord_text('nhmisc.replacement_role_does_not_exist_on_this'))
             return
         if not self._can_restore_role(guild, new_role):
             await channel.send(
-                "I cannot restore the replacement role. Check Manage Roles and role hierarchy. "
-                "No changes were made"
+                discord_text('nhmisc.i_cannot_restore_the_replacement_role_check')
             )
             return
 
@@ -8127,11 +8348,14 @@ class NHMisc(commands.Cog):
             guild.id, old_role_id, new_role_id
         )
         await channel.send(
-            "Sticky role DB entry changed.\n"
-            f"Replacement role: {new_role.mention} (`{new_role.id}`)\n"
-            f"Config moved: {'yes' if config_moved else 'no'}\n"
-            f"Old saved user-role rows removed: {old_rows_removed}\n"
-            f"New saved user-role rows inserted: {new_rows_inserted}",
+            discord_text(
+                'nhmisc.sticky_role_db_entry_changed_replacement_role',
+                new_role_mention=new_role.mention,
+                new_role_id=new_role.id,
+                config_moved=discord_text("nhmisc.sticky_role_yes") if config_moved else discord_text("nhmisc.sticky_role_no"),
+                old_rows_removed=old_rows_removed,
+                new_rows_inserted=new_rows_inserted,
+            ),
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
@@ -8161,10 +8385,10 @@ class NHMisc(commands.Cog):
     ) -> None:
         await self._require_activity_staff(ctx)
         if days < 1:
-            raise commands.UserFeedbackCheckFailure("Days must be at least 1")
+            raise commands.UserFeedbackCheckFailure(discord_text('nhmisc.days_must_be_at_least_1'))
         if not 1 <= amount <= 20:
             raise commands.UserFeedbackCheckFailure(
-                "Amount must be between 1 and 20"
+                discord_text('nhmisc.amount_must_be_between_1_and_20')
             )
 
         await self._close_stale_activity_days_for_guild(ctx.guild, send_reports=True)
@@ -8176,16 +8400,16 @@ class NHMisc(commands.Cog):
             days,
             amount,
         )
-        scope = "server"
+        scope = discord_text('nhmisc.server')
 
         if not counts:
             await ctx.send(
-                f"No retained activity data for this {scope} in the last {days} days",
+                discord_text('nhmisc.no_retained_activity_data_for_this_in', scope=scope, days=days),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
 
-        lines = [f"Top {len(counts)} yappers in this {scope} - last {days} days:"]
+        lines = [discord_text('nhmisc.top_yappers_in_this_last_days', counts_count=len(counts), scope=scope, days=days)]
         for rank, count in enumerate(counts, start=1):
             member = ctx.guild.get_member(count.user_id)
             user = (
@@ -8193,7 +8417,7 @@ class NHMisc(commands.Cog):
                 if member is not None
                 else str(count.user_id)
             )
-            lines.append(f"{rank}. {user} — {count.message_count:,} messages")
+            lines.append(discord_text('nhmisc.messages', rank=rank, user=user, message_count=count.message_count))
         await self._send_paginated_text(ctx, "\n".join(lines))
 
     async def _confirm_retention_delete(self, ctx: commands.Context, warning: str) -> bool:
@@ -8209,7 +8433,7 @@ class NHMisc(commands.Cog):
         try:
             await self.bot.wait_for("message", check=check, timeout=60)
         except asyncio.TimeoutError:
-            await ctx.send("Retention change cancelled")
+            await ctx.send(discord_text('nhmisc_activity.retention_change_cancelled'))
             return False
         return True
 
@@ -8231,10 +8455,10 @@ class NHMisc(commands.Cog):
     def _parse_range_days(self, value: str) -> int:
         normalized = value.strip().lower()
         if not normalized.isdigit():
-            raise commands.UserFeedbackCheckFailure("Range must be a positive number of days")
+            raise commands.UserFeedbackCheckFailure(discord_text('nhmisc_activity.range_must_be_a_positive_number_of'))
         days = int(normalized)
         if days < 1:
-            raise commands.UserFeedbackCheckFailure("Range must be at least 1 day")
+            raise commands.UserFeedbackCheckFailure(discord_text('nhmisc_activity.range_must_be_at_least_1_day'))
         return days
 
     def _parse_user_id(self, value: str) -> int:
@@ -8244,7 +8468,7 @@ class NHMisc(commands.Cog):
             if stripped.startswith("!"):
                 stripped = stripped[1:]
         if not stripped.isdigit():
-            raise commands.UserFeedbackCheckFailure("Pass a user mention or raw Discord user ID")
+            raise commands.UserFeedbackCheckFailure(discord_text('nhmisc_activity.pass_a_user_mention_or_raw_discord'))
         return int(stripped)
 
     def _resolve_text_channel_or_thread(
@@ -8254,13 +8478,13 @@ class NHMisc(commands.Cog):
         if stripped.startswith("<#") and stripped.endswith(">"):
             stripped = stripped[2:-1]
         if not stripped.isdigit():
-            raise commands.UserFeedbackCheckFailure("Pass a channel/thread mention or raw channel ID")
+            raise commands.UserFeedbackCheckFailure(discord_text('nhmisc_activity.pass_a_channel_thread_mention_or_raw'))
 
         channel_id = int(stripped)
         channel = guild.get_channel_or_thread(channel_id)
         if isinstance(channel, (discord.TextChannel, discord.Thread)):
             return channel
-        raise commands.UserFeedbackCheckFailure("Channel or thread was not found in this server")
+        raise commands.UserFeedbackCheckFailure(discord_text('nhmisc_activity.channel_or_thread_was_not_found_in'))
 
     def _resolve_chatchart_request(
         self,
@@ -8283,7 +8507,7 @@ class NHMisc(commands.Cog):
             target = self._resolve_text_channel_or_thread(ctx.guild, token)
             if days_or_amount is None:
                 raise commands.UserFeedbackCheckFailure(
-                    "Days must follow the channel or thread"
+                    discord_text('nhmisc_activity.days_must_follow_the_channel_or_thread')
                 )
             return (
                 target,
@@ -8293,11 +8517,11 @@ class NHMisc(commands.Cog):
 
         if not token.isdigit():
             raise commands.UserFeedbackCheckFailure(
-                "Pass a channel/thread mention, raw channel ID, or number of days"
+                discord_text('nhmisc_activity.pass_a_channel_thread_mention_raw_channel')
             )
         if amount is not None:
             raise commands.UserFeedbackCheckFailure(
-                "Too many arguments for current-channel chatchart"
+                discord_text('nhmisc_activity.too_many_arguments_for_current_channel_chatchart')
             )
         return (
             ctx.channel,
@@ -8345,8 +8569,12 @@ class NHMisc(commands.Cog):
             return "n/d"
         return "\n".join(
             (
-                f"{top.rank}. {self._format_channel(top.channel_id)} - "
-                f"{self._format_int(top.message_count)} messages"
+                discord_text(
+                    'nhmisc_activity.messages_2',
+                    rank=top.rank,
+                    format_channel=self._format_channel(top.channel_id),
+                    format_int=self._format_int(top.message_count),
+                )
             )
             for top in top_channels
         )
@@ -8373,57 +8601,70 @@ class NHMisc(commands.Cog):
         other_count = total_messages - listed_total
         if other_count > 0:
             percent = (other_count / total_messages) * 100.0 if total_messages else 0.0
-            lines.append(f"Other - {self._format_int(other_count)} ({percent:.1f}%)")
+            lines.append(discord_text('nhmisc_activity.other', format_int=self._format_int(other_count), percent=percent))
         return "\n".join(lines)
 
     def _build_daily_summary_embed(
         self, summary: DailySummary, title_prefix: str
     ) -> discord.Embed:
         embed = discord.Embed(
-            title=f"{title_prefix} activity summary - {summary.date_utc.isoformat()} UTC",
+            title=discord_text(
+                'nhmisc_activity.activity_summary_utc',
+                title_prefix=title_prefix,
+                isoformat=summary.date_utc.isoformat(),
+            ),
             color=discord.Color.blue(),
         )
         embed.add_field(
-            name="Messages",
+            name=discord_text('nhmisc_activity.messages_3'),
             value=self._format_int(summary.total_messages),
             inline=True,
         )
         embed.add_field(
-            name="Active users",
+            name=discord_text('nhmisc_activity.active_users'),
             value=(
-                f"{self._format_int(summary.active_users)} "
-                f"({self._format_percent_of_server(summary.active_users, summary.member_count_at_close)})"
+                discord_text(
+                    "nhmisc_activity.active_users_share",
+                    users=self._format_int(summary.active_users),
+                    share=self._format_percent_of_server(summary.active_users, summary.member_count_at_close),
+                )
             ),
             inline=True,
         )
         embed.add_field(
-            name="Thresholds",
+            name=discord_text('nhmisc_activity.thresholds'),
             value=(
-                f"10+: {self._format_int(summary.users_10_plus)}\n"
-                f"50+: {self._format_int(summary.users_50_plus)}\n"
-                f"100+: {self._format_int(summary.users_100_plus)}"
+                discord_text(
+                    "nhmisc_activity.activity_threshold_counts",
+                    users_10_plus=self._format_int(summary.users_10_plus),
+                    users_50_plus=self._format_int(summary.users_50_plus),
+                    users_100_plus=self._format_int(summary.users_100_plus),
+                )
             ),
             inline=True,
         )
         peak_hour = self._format_peak_hour(summary)
         embed.add_field(
-            name="Channels",
+            name=discord_text('nhmisc_activity.channels'),
             value=(
-                f"Active: {self._format_int(summary.channels_with_activity)}\n"
-                f"Peak hour: {peak_hour}\n"
-                f"Avg/user: {summary.messages_per_active_user:.1f}"
+                discord_text(
+                    'nhmisc_activity.active_peak_hour_avg_user',
+                    format_int=self._format_int(summary.channels_with_activity),
+                    peak_hour=peak_hour,
+                    messages_per_active_user=summary.messages_per_active_user,
+                )
             ),
             inline=False,
         )
         embed.add_field(
-            name="Top channels",
+            name=discord_text('nhmisc_activity.top_channels'),
             value=self._format_top_channels(summary.top_channels),
             inline=False,
         )
         embed.add_field(
-            name="Emoji of the Day",
+            name=discord_text('nhmisc_activity.emoji_of_the_day'),
             value=(summary.emoji_of_day.mention if summary.emoji_of_day is not None
-                   else "No recorded usage"),
+                   else discord_text('nhmisc_activity.no_recorded_usage')),
             inline=False,
         )
         return embed
@@ -8438,22 +8679,22 @@ class NHMisc(commands.Cog):
             summary.peak_hour_utc,
             tzinfo=timezone.utc,
         )
-        return f"<t:{int(peak_time.timestamp())}:t>"
+        return discord_text('nhmisc_activity.t_t', int=int(peak_time.timestamp()))
 
     def _build_timeline_embed(
         self, timeline: list[TimelineDay], top_channels: list[TopChannel], days: int
     ) -> discord.Embed:
         include_percent = days <= 7
-        header = "Date       Msgs  Users  %Srv  10+ 50+ 100+" if include_percent else "Date       Msgs  Users  10+ 50+ 100+"
+        header = discord_text('nhmisc_activity.date_msgs_users_srv_10_50_100') if include_percent else discord_text('nhmisc_activity.date_msgs_users_10_50_100')
         lines = [header]
         summaries: list[DailySummary] = []
         for day in timeline:
             summary = day.summary
             if summary is None:
                 if include_percent:
-                    lines.append(f"{day.date_utc.isoformat()} n/d   n/d    n/d   n/d n/d n/d")
+                    lines.append(discord_text('nhmisc_activity.n_d_n_d_n_d_n', isoformat=day.date_utc.isoformat()))
                 else:
-                    lines.append(f"{day.date_utc.isoformat()} n/d   n/d    n/d n/d n/d")
+                    lines.append(discord_text('nhmisc_activity.n_d_n_d_n_d_n_2', isoformat=day.date_utc.isoformat()))
                 continue
             summaries.append(summary)
             if include_percent:
@@ -8477,28 +8718,31 @@ class NHMisc(commands.Cog):
             table = "\n".join(visible_lines)
 
         embed = discord.Embed(
-            title=f"Activity timeline - last {days} closed days",
+            title=discord_text('nhmisc_activity.activity_timeline_last_closed_days', days=days),
             color=discord.Color.blue(),
-            description=f"```text\n{table}\n```",
+            description=discord_text('nhmisc_activity.text_2', table=table),
         )
         if summaries:
             avg_messages = sum(summary.total_messages for summary in summaries) / len(summaries)
             avg_users = sum(summary.active_users for summary in summaries) / len(summaries)
             best = max(summaries, key=lambda summary: summary.total_messages)
             embed.add_field(
-                name="Range",
+                name=discord_text('nhmisc_activity.range'),
                 value=(
-                    f"Avg/day: {avg_messages:.0f} msgs\n"
-                    f"Avg active users: {avg_users:.0f}\n"
-                    f"Best day: {best.date_utc.isoformat()} "
-                    f"({self._format_int(best.total_messages)} msgs)"
+                    discord_text(
+                        'nhmisc_activity.avg_day_msgs_avg_active_users_best',
+                        avg_messages=avg_messages,
+                        avg_users=avg_users,
+                        isoformat=best.date_utc.isoformat(),
+                        format_int=self._format_int(best.total_messages),
+                    )
                 ),
                 inline=False,
             )
         else:
-            embed.add_field(name="Range", value="n/d", inline=False)
+            embed.add_field(name=discord_text('nhmisc_activity.range'), value=discord_text('nhmisc_activity.n_d'), inline=False)
         embed.add_field(
-            name="Top channels in range",
+            name=discord_text('nhmisc_activity.top_channels_in_range'),
             value=self._format_top_channels(top_channels),
             inline=False,
         )
@@ -8507,7 +8751,7 @@ class NHMisc(commands.Cog):
     def _build_channel_timeline_embed(
         self, channel: discord.TextChannel, timeline: list[ChannelTimelineDay], days: int
     ) -> discord.Embed:
-        lines = ["Date       Msgs"]
+        lines = [discord_text('nhmisc_activity.date_msgs')]
         numeric_counts: list[int] = []
         for day in timeline:
             if day.message_count is None:
@@ -8524,22 +8768,22 @@ class NHMisc(commands.Cog):
             table = "\n".join(visible_lines)
 
         embed = discord.Embed(
-            title=f"Channel activity - {channel.name} - last {days} days",
+            title=discord_text('nhmisc_activity.channel_activity_last_days', channel_name=channel.name, days=days),
             color=discord.Color.blue(),
-            description=f"```text\n{table}\n```",
+            description=discord_text('nhmisc_activity.text_2', table=table),
         )
         if numeric_counts:
             total = sum(numeric_counts)
             active_days = sum(1 for value in numeric_counts if value > 0)
-            embed.add_field(name="Total messages", value=self._format_int(total), inline=True)
-            embed.add_field(name="Active days", value=self._format_int(active_days), inline=True)
+            embed.add_field(name=discord_text('nhmisc_activity.total_messages'), value=self._format_int(total), inline=True)
+            embed.add_field(name=discord_text('nhmisc_activity.active_days'), value=self._format_int(active_days), inline=True)
             embed.add_field(
-                name="Average per active day",
+                name=discord_text('nhmisc_activity.average_per_active_day'),
                 value=f"{(total / active_days) if active_days else 0.0:.1f}",
                 inline=True,
             )
         else:
-            embed.add_field(name="Total messages", value="n/d", inline=True)
+            embed.add_field(name=discord_text('nhmisc_activity.total_messages'), value=discord_text('nhmisc_activity.n_d'), inline=True)
         return embed
 
     def _build_activity_consistency_embed(
@@ -8547,30 +8791,30 @@ class NHMisc(commands.Cog):
     ) -> discord.Embed:
         ok = report.user_day_mismatches == 0 and report.channel_day_mismatches == 0
         embed = discord.Embed(
-            title=f"Activity consistency - {day.isoformat()} UTC",
+            title=discord_text('nhmisc_activity.activity_consistency_utc', isoformat=day.isoformat()),
             color=discord.Color.green() if ok else discord.Color.red(),
         )
         embed.add_field(
-            name="Canonical rows",
+            name=discord_text('nhmisc_activity.canonical_rows'),
             value=self._format_int(report.canonical_rows),
             inline=True,
         )
         embed.add_field(
-            name="Canonical messages",
+            name=discord_text('nhmisc_activity.canonical_messages'),
             value=self._format_int(report.canonical_messages),
             inline=True,
         )
         embed.add_field(
-            name="User cache mismatches",
+            name=discord_text('nhmisc_activity.user_cache_mismatches'),
             value=self._format_int(report.user_day_mismatches),
             inline=True,
         )
         embed.add_field(
-            name="Channel cache mismatches",
+            name=discord_text('nhmisc_activity.channel_cache_mismatches'),
             value=self._format_int(report.channel_day_mismatches),
             inline=True,
         )
-        embed.add_field(name="Status", value="OK" if ok else "Mismatch detected", inline=False)
+        embed.add_field(name=discord_text('nhmisc_activity.status_2'), value=discord_text('nhmisc_activity.ok') if ok else discord_text('nhmisc_activity.mismatch_detected'), inline=False)
         return embed
 
     def _build_activity_database_stats_embed(
@@ -8583,42 +8827,50 @@ class NHMisc(commands.Cog):
         if len(table) > 1000:
             table = "\n".join(lines[:18] + ["..."])
 
-        embed = discord.Embed(title="Activity database size", color=discord.Color.blue())
+        embed = discord.Embed(title=discord_text('nhmisc_activity.activity_database_size'), color=discord.Color.blue())
         embed.add_field(
-            name="File size",
-            value=f"{self._format_int(stats.file_size_bytes)} bytes ({file_mib:.2f} MiB)",
-            inline=False,
-        )
-        embed.add_field(
-            name="SQLite pages",
-            value=(
-                f"{self._format_int(stats.page_count)} pages x "
-                f"{self._format_int(stats.page_size)} bytes = {sqlite_mib:.2f} MiB"
+            name=discord_text('nhmisc_activity.file_size'),
+            value=discord_text(
+                'nhmisc_activity.bytes_mib',
+                format_int=self._format_int(stats.file_size_bytes),
+                file_mib=file_mib,
             ),
             inline=False,
         )
-        embed.add_field(name="Rows", value=f"```text\n{table}\n```", inline=False)
+        embed.add_field(
+            name=discord_text('nhmisc_activity.sqlite_pages'),
+            value=(
+                discord_text(
+                    'nhmisc_activity.pages_x_bytes_mib',
+                    format_int=self._format_int(stats.page_count),
+                    format_int_2=self._format_int(stats.page_size),
+                    sqlite_mib=sqlite_mib,
+                )
+            ),
+            inline=False,
+        )
+        embed.add_field(name=discord_text('nhmisc_activity.rows'), value=discord_text('nhmisc_activity.text_2', table=table), inline=False)
         embed.set_footer(text=stats.path)
         return embed
 
     def _build_user_stats_embed(self, title: str, stats: UserStats, days: int) -> discord.Embed:
         embed = discord.Embed(title=title, color=discord.Color.blue())
-        embed.add_field(name="Range", value=f"last {days} days", inline=True)
-        embed.add_field(name="Total messages", value=self._format_int(stats.total_messages), inline=True)
-        embed.add_field(name="Active days", value=self._format_int(stats.active_days), inline=True)
+        embed.add_field(name=discord_text('nhmisc_activity.range'), value=discord_text('nhmisc_activity.last_days', days=days), inline=True)
+        embed.add_field(name=discord_text('nhmisc_activity.total_messages'), value=self._format_int(stats.total_messages), inline=True)
+        embed.add_field(name=discord_text('nhmisc_activity.active_days'), value=self._format_int(stats.active_days), inline=True)
         embed.add_field(
-            name="Average per active day",
+            name=discord_text('nhmisc_activity.average_per_active_day'),
             value=f"{stats.average_per_active_day:.1f}",
             inline=True,
         )
         embed.add_field(
-            name="Top channels",
+            name=discord_text('nhmisc_activity.top_channels'),
             value=self._format_top_channels(stats.top_channels),
             inline=False,
         )
         embed.add_field(
-            name="Daily breakdown",
-            value=f"```text\n{self._format_daily_rows(stats.date_rows)}\n```",
+            name=discord_text('nhmisc_activity.daily_breakdown'),
+            value=discord_text('nhmisc_activity.text_3', format_daily_rows=self._format_daily_rows(stats.date_rows)),
             inline=False,
         )
         return embed
@@ -8627,17 +8879,17 @@ class NHMisc(commands.Cog):
         self, title: str, stats: UserStats, days: int
     ) -> discord.Embed:
         embed = discord.Embed(title=title, color=discord.Color.blue())
-        embed.add_field(name="Range", value=f"last {days} days", inline=True)
-        embed.add_field(name="Total messages", value=self._format_int(stats.total_messages), inline=True)
-        embed.add_field(name="Active days", value=self._format_int(stats.active_days), inline=True)
+        embed.add_field(name=discord_text('nhmisc_activity.range'), value=discord_text('nhmisc_activity.last_days', days=days), inline=True)
+        embed.add_field(name=discord_text('nhmisc_activity.total_messages'), value=self._format_int(stats.total_messages), inline=True)
+        embed.add_field(name=discord_text('nhmisc_activity.active_days'), value=self._format_int(stats.active_days), inline=True)
         embed.add_field(
-            name="Average per active day",
+            name=discord_text('nhmisc_activity.average_per_active_day'),
             value=f"{stats.average_per_active_day:.1f}",
             inline=True,
         )
         embed.add_field(
-            name="Daily breakdown",
-            value=f"```text\n{self._format_daily_rows(stats.date_rows)}\n```",
+            name=discord_text('nhmisc_activity.daily_breakdown'),
+            value=discord_text('nhmisc_activity.text_3', format_daily_rows=self._format_daily_rows(stats.date_rows)),
             inline=False,
         )
         return embed
@@ -8650,41 +8902,41 @@ class NHMisc(commands.Cog):
         days: int,
     ) -> discord.Embed:
         embed = discord.Embed(title=title, color=discord.Color.blue())
-        embed.add_field(name="Range", value=f"last {days} days", inline=True)
+        embed.add_field(name=discord_text('nhmisc_activity.range'), value=discord_text('nhmisc_activity.last_days', days=days), inline=True)
         embed.add_field(
-            name="Total messages",
+            name=discord_text('nhmisc_activity.total_messages'),
             value=self._format_int(distribution.total_messages),
             inline=True,
         )
         embed.add_field(
-            name="Active days",
+            name=discord_text('nhmisc_activity.active_days'),
             value=self._format_int(distribution.active_days),
             inline=True,
         )
         embed.add_field(
-            name="Locations used",
+            name=discord_text('nhmisc_activity.locations_used'),
             value=self._format_int(distribution.locations_used),
             inline=True,
         )
         top_location = distribution.top_locations[0] if distribution.top_locations else None
         embed.add_field(
-            name="Top location",
+            name=discord_text('nhmisc_activity.top_location'),
             value=(
                 self._format_activity_location(guild, top_location.channel_id, top_location.thread_id)
                 if top_location
-                else "n/d"
+                else discord_text('nhmisc_activity.n_d')
             ),
             inline=True,
         )
         embed.add_field(
-            name="Top locations in range",
+            name=discord_text('nhmisc_activity.top_locations_in_range'),
             value=self._format_activity_locations(
                 guild, distribution.top_locations, distribution.total_messages
             ),
             inline=False,
         )
         embed.add_field(
-            name="Daily dominant location",
+            name=discord_text('nhmisc_activity.daily_dominant_location'),
             value=self._format_daily_dominant_location_rows(guild, distribution.date_rows),
             inline=False,
         )
@@ -8694,32 +8946,35 @@ class NHMisc(commands.Cog):
         self, member: discord.Member | discord.User, stats: UserStats, days: int
     ) -> discord.Embed:
         embed = discord.Embed(
-            title=f"Your activity - last {days} days",
+            title=discord_text('nhmisc_activity.your_activity_last_days', days=days),
             color=discord.Color.blue(),
         )
-        embed.add_field(name="Total messages", value=self._format_int(stats.total_messages), inline=True)
+        embed.add_field(name=discord_text('nhmisc_activity.total_messages'), value=self._format_int(stats.total_messages), inline=True)
         top_channel = stats.top_channels[0] if stats.top_channels else None
         embed.add_field(
-            name="Top channel",
+            name=discord_text('nhmisc_activity.top_channel'),
             value=(
-                f"{self._format_channel(top_channel.channel_id)} - "
-                f"{self._format_int(top_channel.message_count)} messages"
+                discord_text(
+                    'nhmisc_activity.messages_4',
+                    format_channel=self._format_channel(top_channel.channel_id),
+                    format_int=self._format_int(top_channel.message_count),
+                )
                 if top_channel
-                else "n/d"
+                else discord_text('nhmisc_activity.n_d')
             ),
             inline=True,
         )
         embed.add_field(
-            name="Daily messages",
-            value=f"```text\n{self._format_daily_rows(stats.date_rows)}\n```",
+            name=discord_text('nhmisc_activity.daily_messages'),
+            value=discord_text('nhmisc_activity.text_3', format_daily_rows=self._format_daily_rows(stats.date_rows)),
             inline=False,
         )
         return embed
 
     def _format_daily_rows(self, rows: list[tuple[date, int | None]]) -> str:
-        lines = ["Date       Msgs"]
+        lines = [discord_text('nhmisc_activity.date_msgs')]
         for day, count in rows:
-            value = "n/d" if count is None else str(count)
+            value = discord_text("nhmisc_activity.missing_daily_data") if count is None else str(count)
             lines.append(f"{day.isoformat()} {value}")
         return "\n".join(lines)
 
@@ -8729,19 +8984,27 @@ class NHMisc(commands.Cog):
         lines: list[str] = []
         for row in rows:
             if row.total_messages is None:
-                lines.append(f"{row.date_utc.isoformat()}: n/d")
+                lines.append(discord_text('nhmisc_activity.n_d_2', isoformat=row.date_utc.isoformat()))
             elif row.total_messages == 0:
                 lines.append(f"{row.date_utc.isoformat()}: 0")
             elif row.channel_id is not None and row.location_messages is not None:
                 percent = (row.location_messages / row.total_messages) * 100.0
                 lines.append(
-                    f"{row.date_utc.isoformat()}: "
-                    f"{self._format_int(row.total_messages)} msgs, "
-                    f"{self._format_activity_location(guild, row.channel_id, row.thread_id)} "
-                    f"{self._format_int(row.location_messages)} ({percent:.1f}%)"
+                    discord_text(
+                        'nhmisc_activity.msgs',
+                        isoformat=row.date_utc.isoformat(),
+                        format_int=self._format_int(row.total_messages),
+                        format_activity_location=self._format_activity_location(guild, row.channel_id, row.thread_id),
+                        format_int_2=self._format_int(row.location_messages),
+                        percent=percent,
+                    )
                 )
             else:
-                lines.append(f"{row.date_utc.isoformat()}: {self._format_int(row.total_messages)} msgs")
+                lines.append(discord_text(
+                    'nhmisc_activity.msgs_2',
+                    isoformat=row.date_utc.isoformat(),
+                    format_int=self._format_int(row.total_messages),
+                ))
         return self._join_limited_lines(lines)
 
     def _join_limited_lines(self, lines: list[str], limit: int = 1000) -> str:
@@ -8754,11 +9017,11 @@ class NHMisc(commands.Cog):
                 break
             output.append(line)
             current_length += extra_length
-        return "\n".join(output) if output else "n/d"
+        return "\n".join(output) if output else discord_text("nhmisc_activity.missing_daily_data")
 
     def _chatchart_location_label(self, channel: object) -> str:
         """Name the charted channel or thread for display inside the image."""
-        name = getattr(channel, "name", None) or "unknown-channel"
+        name = getattr(channel, "name", None) or discord_text('nhmisc_activity.unknown_channel')
         if self._activity_thread_id(channel) is None:
             return f"#{name}"
         parent_name = getattr(getattr(channel, "parent", None), "name", None)
@@ -8784,13 +9047,13 @@ class NHMisc(commands.Cog):
                 render_ranked_donut_chart,
                 rows,
                 other_count=other_count,
-                title=f"Messages by user - last {days} days",
+                title=discord_text('nhmisc_activity.messages_by_user_last_days', days=days),
                 context_label=location_label,
-                center_unit="messages",
-                donut_title="Share by user",
+                center_unit=discord_text('nhmisc_activity.messages_5'),
+                donut_title=discord_text('nhmisc_activity.share_by_user'),
                 filename="chatchart.png",
             )
         except ImportError as exc:
             raise commands.UserFeedbackCheckFailure(
-                "Matplotlib is required for chatchart but is not installed"
+                discord_text('nhmisc_activity.matplotlib_is_required_for_chatchart_but_is')
             ) from exc

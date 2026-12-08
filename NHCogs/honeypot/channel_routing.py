@@ -15,11 +15,10 @@ from typing import Any, Literal
 
 import discord
 from redbot.core import commands
-from redbot.core.i18n import Translator
+
+from NHCogs.messages import message as discord_text
 
 from .settings import GuildSettings
-
-_ = Translator("Honeypot", __file__)
 
 
 def channel_scope_id(channel: Any) -> int:
@@ -48,7 +47,7 @@ CHANNEL_CATEGORIES = (
     ChannelCategory(
         "review",
         "review_channel",
-        "Review",
+        discord_text("honeypot.channels.review"),
         "destination",
         allow_threads=False,
         required_permissions=(
@@ -66,7 +65,7 @@ CHANNEL_CATEGORIES = (
     ChannelCategory(
         "daily_stats",
         "daily_stats_channel",
-        "Daily stats",
+        discord_text("honeypot.channels.daily_stats"),
         "destination",
         required_permissions=("send_messages", "embed_links"),
         central_command="daily-stats",
@@ -75,7 +74,7 @@ CHANNEL_CATEGORIES = (
     ChannelCategory(
         "manual_evidence",
         "manual_evidence_channel",
-        "Manual evidence",
+        discord_text("honeypot.channels.manual_evidence"),
         "destination",
         allow_threads=False,
         private=True,
@@ -91,7 +90,7 @@ CHANNEL_CATEGORIES = (
     ChannelCategory(
         "joinwatch",
         "joinwatch_channel",
-        "JoinWatch",
+        discord_text("honeypot.channels.joinwatch"),
         "destination",
         central_command="joinwatch",
         module_command="joinwatch channel",
@@ -99,7 +98,7 @@ CHANNEL_CATEGORIES = (
     ChannelCategory(
         "bait_role",
         "baitrole_channel",
-        "Bait role",
+        discord_text("honeypot.channels.bait_role"),
         "destination",
         required_permissions=("send_messages", "embed_links"),
         central_command="bait-role",
@@ -108,7 +107,7 @@ CHANNEL_CATEGORIES = (
     ChannelCategory(
         "captcha",
         "captcha_channel",
-        "CAPTCHA",
+        discord_text("honeypot.channels.captcha"),
         "destination",
         allow_threads=False,
         required_permissions=("send_messages", "read_history", "attach_files"),
@@ -118,7 +117,7 @@ CHANNEL_CATEGORIES = (
     ChannelCategory(
         "captcha_log",
         "captcha_log_channel",
-        "CAPTCHA log",
+        discord_text("honeypot.channels.captcha_log"),
         "destination",
         private=True,
         required_permissions=("send_messages", "embed_links"),
@@ -128,7 +127,7 @@ CHANNEL_CATEGORIES = (
     ChannelCategory(
         "gif_debug",
         "gif_detector_debug_channel",
-        "GIF debug",
+        discord_text("honeypot.channels.gif_debug"),
         "destination",
         central_command="gif-debug",
         module_command="gifdetector debug channel",
@@ -136,7 +135,7 @@ CHANNEL_CATEGORIES = (
     ChannelCategory(
         "honeypot_scope",
         "honeypot_channels",
-        "Honeypot scope",
+        discord_text("honeypot.channels.honeypot_scope"),
         "scope",
         cardinality="multiple",
         required_permissions=("read_history", "manage_messages"),
@@ -145,7 +144,7 @@ CHANNEL_CATEGORIES = (
     ChannelCategory(
         "gif_detector_scope",
         "gif_detector_channels",
-        "GIF detector scope",
+        discord_text("honeypot.channels.gif_detector_scope"),
         "scope",
         cardinality="multiple",
         thread_scope="parent",
@@ -203,15 +202,15 @@ def _validate_target(
 ) -> None:
     if not spec.allow_threads and not isinstance(target, discord.TextChannel):
         raise commands.UserFeedbackCheckFailure(
-            _("{label} must be a normal text channel").format(label=spec.label)
+            discord_text("honeypot.channels.must_be_a_normal_text_channel", label=spec.label)
         )
     if not isinstance(target, (discord.TextChannel, discord.Thread)):
         raise commands.UserFeedbackCheckFailure(
-            _("{label} must be a text channel or thread").format(label=spec.label)
+            discord_text("honeypot.channels.must_be_a_text_channel_or_thread", label=spec.label)
         )
     if spec.private and not cog._channel_is_private(ctx.guild, target):
         raise commands.UserFeedbackCheckFailure(
-            _("{label} must be private").format(label=spec.label)
+            discord_text("honeypot.channels.must_be_private", label=spec.label)
         )
     missing = cog._missing_channel_permissions(
         ctx.guild,
@@ -222,14 +221,11 @@ def _validate_target(
         raise commands.UserFeedbackCheckFailure(missing)
 
 
-def _consume_clear_word(value: object, *, noun: str) -> bool:
-    if not isinstance(value, str):
-        return False
-    if value.casefold() == "clear":
-        return True
-    raise commands.UserFeedbackCheckFailure(
-        _("Provide a {noun} or use clear").format(noun=noun)
-    )
+def _require_clear_channel(value: str) -> None:
+    if value.casefold() != "clear":
+        raise commands.UserFeedbackCheckFailure(
+            discord_text("honeypot.channels.provide_a_or_use_clear", noun="channel")
+        )
 
 
 async def configure_single(
@@ -243,20 +239,21 @@ async def configure_single(
         raise ValueError(f"Channel category {key} is not single-valued")
     config = cog.config.guild(ctx.guild)
     accessor = getattr(config, spec.config_field)
-    if _consume_clear_word(target, noun="channel"):
+    if isinstance(target, str):
+        _require_clear_channel(target)
         await accessor.set(None)
         await ctx.send(
-            _("{label} channel cleared").format(label=spec.label),
+            discord_text("honeypot.channels.channel_cleared", label=spec.label),
             allowed_mentions=discord.AllowedMentions.none(),
         )
         return
     if target is None:
         if not cog._channel_is_private(ctx.guild, ctx.channel):
-            await ctx.send(_("Run this command in a private moderator channel"))
+            await ctx.send(discord_text("honeypot.channels.run_this_command_in_a_private_moderator"))
             return
         channel_id = await accessor()
         await ctx.send(
-            _("{label}: {channel}").format(
+            discord_text("honeypot.channels.overview_single_channel",
                 label=spec.label,
                 channel=cog._format_channel_setting(ctx.guild, channel_id),
             ),
@@ -266,9 +263,9 @@ async def configure_single(
     _validate_target(cog, ctx, spec, target)
     await accessor.set(target.id)
     await ctx.send(
-        _("✅ {label} channel set to {channel.mention}").format(
+        discord_text("honeypot.channels.channel_set_to",
             label=spec.label,
-            channel=target,
+            channel_mention=target.mention,
         ),
         allowed_mentions=discord.AllowedMentions.none(),
     )
@@ -284,8 +281,8 @@ async def list_multiple(cog: Any, ctx: commands.Context, key: str) -> None:
     rendered = ", ".join(
         cog._format_channel_setting(ctx.guild, channel_id)
         for channel_id in channel_ids
-    ) or _("Not configured")
-    await ctx.send(_("{label}: {channels}").format(label=spec.label, channels=rendered))
+    ) or discord_text("honeypot.channels.not_configured")
+    await ctx.send(discord_text("honeypot.channels.overview_channel_list", label=spec.label, channels=rendered))
 
 
 async def add_multiple(
@@ -304,13 +301,13 @@ async def add_multiple(
     async with accessor() as channel_ids:
         if channel_id in channel_ids:
             raise commands.UserFeedbackCheckFailure(
-                _("{label} already includes that channel").format(label=spec.label)
+                discord_text("honeypot.channels.already_includes_that_channel", label=spec.label)
             )
         channel_ids.append(channel_id)
     await ctx.send(
-        _("✅ {label} channel added: {channel.mention}").format(
+        discord_text("honeypot.channels.channel_added",
             label=spec.label,
-            channel=scope_channel,
+            channel_mention=scope_channel.mention,
         )
     )
 
@@ -330,13 +327,13 @@ async def remove_multiple(
     async with accessor() as channel_ids:
         if channel_id not in channel_ids:
             raise commands.UserFeedbackCheckFailure(
-                _("{label} does not include that channel").format(label=spec.label)
+                discord_text("honeypot.channels.does_not_include_that_channel", label=spec.label)
             )
         channel_ids.remove(channel_id)
     await ctx.send(
-        _("✅ {label} channel removed: {channel.mention}").format(
+        discord_text("honeypot.channels.channel_removed",
             label=spec.label,
-            channel=scope_channel,
+            channel_mention=scope_channel.mention,
         )
     )
 
@@ -358,8 +355,8 @@ async def _send_channel_configuration(cog: Any, ctx: commands.Context) -> None:
     configured = GuildSettings.from_mapping(await cog.config.guild(ctx.guild).all())
     entries = []
     for section, heading in (
-        ("destination", _("Destinations")),
-        ("scope", _("Sources and scopes")),
+        ("destination", discord_text("honeypot.channels.destinations")),
+        ("scope", discord_text("honeypot.channels.sources_and_scopes")),
     ):
         rows = []
         for spec in CHANNEL_CATEGORIES:
@@ -372,21 +369,21 @@ async def _send_channel_configuration(cog: Any, ctx: commands.Context) -> None:
                 rendered = ", ".join(
                     cog._format_channel_setting(ctx.guild, channel_id)
                     for channel_id in value
-                ) or _("Not configured")
+                ) or discord_text("honeypot.channels.not_configured")
             rows.append(f"{spec.label}: {rendered}")
         if section == "destination":
             rows.append(
-                _("GIF debug logging: {value}").format(
+                discord_text("honeypot.channels.gif_debug_logging",
                     value=str(configured.gif_detector_debug_enabled).lower()
                 )
             )
         entries.append((heading, "\n".join(rows)))
-    await cog._send_config_dump(ctx, _("Honeypot channels"), entries)
+    await cog._send_config_dump(ctx, discord_text("honeypot.channels.honeypot_channels"), entries)
 
 
 async def send_overview(cog: Any, ctx: commands.Context) -> None:
     await cog._send_group_overview(
         ctx,
         _send_channel_configuration,
-        title=_("Honeypot channels"),
+        title=discord_text("honeypot.channels.honeypot_channels"),
     )

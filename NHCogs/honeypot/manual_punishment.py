@@ -14,6 +14,8 @@ import discord
 from redbot.core import commands, modlog
 from redbot.core.utils.chat_formatting import pagify
 
+from NHCogs.messages import message as discord_text
+
 from . import joinwatch_state
 from . import manual_punishment_publication as publication
 from .channel_routing import channel_scope_id
@@ -77,7 +79,7 @@ class PreparedPunishment:
 def parse_mute_duration(value: str) -> int:
     match = re.fullmatch(r"([1-9][0-9]*)([mhdw])", value.strip().lower())
     if match is None:
-        raise ValueError("Use a duration such as 30m, 2h, 3d, or 1w")
+        raise ValueError(discord_text("honeypot_manual_punishment.commands_and_controls.use_a_duration_such_as_30m_2h"))
     amount = int(match.group(1))
     multiplier = {
         "m": 60,
@@ -87,7 +89,7 @@ def parse_mute_duration(value: str) -> int:
     }[match.group(2)]
     duration = amount * multiplier
     if duration > MAX_MUTE_SECONDS:
-        raise ValueError("Mute duration must not exceed 28 days")
+        raise ValueError(discord_text("honeypot_manual_punishment.commands_and_controls.mute_duration_must_not_exceed_28_days"))
     return duration
 
 
@@ -98,12 +100,12 @@ class PunishmentDetailsModal(discord.ui.Modal):
         source_message: Any,
         selection: PunishmentSelection,
     ) -> None:
-        super().__init__(title="Punishment details", timeout=300)
+        super().__init__(title=discord_text("honeypot_manual_punishment.commands_and_controls.punishment_details"), timeout=300)
         self.controller = controller
         self.source_message = source_message
         self.selection = selection
         self.reason = discord.ui.TextInput(
-            label="Reason",
+            label=discord_text("honeypot_manual_punishment.commands_and_controls.reason"),
             style=discord.TextStyle.paragraph,
             required=True,
             max_length=MAX_REASON_LENGTH,
@@ -112,8 +114,8 @@ class PunishmentDetailsModal(discord.ui.Modal):
         self.mute_duration: discord.ui.TextInput | None = None
         if selection.mute:
             self.mute_duration = discord.ui.TextInput(
-                label="Mute duration",
-                placeholder="30m, 2h, 3d, or 1w",
+                label=discord_text("honeypot_manual_punishment.commands_and_controls.mute_duration"),
+                placeholder=discord_text("honeypot_manual_punishment.commands_and_controls.duration_examples"),
                 required=True,
                 max_length=8,
             )
@@ -157,7 +159,7 @@ class PunishmentActionView(discord.ui.View):
         self.roles = roles
 
         self.evidence_button = discord.ui.Button(
-            label="Add evidence: On",
+            label=discord_text("honeypot_manual_punishment.commands_and_controls.add_evidence_on"),
             style=discord.ButtonStyle.success,
             row=0,
         )
@@ -165,7 +167,7 @@ class PunishmentActionView(discord.ui.View):
         self.add_item(self.evidence_button)
 
         self.member_action = discord.ui.Select(
-            placeholder="Member action: None",
+            placeholder=discord_text("honeypot_manual_punishment.commands_and_controls.member_action_none"),
             options=self._member_action_options(),
             row=1,
         )
@@ -175,7 +177,7 @@ class PunishmentActionView(discord.ui.View):
         self.role_select: discord.ui.Select | None = None
         if roles:
             self.role_select = discord.ui.Select(
-                placeholder="Role n’t: None",
+                placeholder=discord_text("honeypot_manual_punishment.commands_and_controls.role_n_t_none"),
                 options=[
                     discord.SelectOption(
                         label=role.name,
@@ -192,7 +194,7 @@ class PunishmentActionView(discord.ui.View):
             self.add_item(self.role_select)
 
         self.confirm_button = discord.ui.Button(
-            label="Confirm",
+            label=discord_text("honeypot_manual_punishment.commands_and_controls.confirm"),
             style=discord.ButtonStyle.danger,
             row=3,
         )
@@ -200,7 +202,7 @@ class PunishmentActionView(discord.ui.View):
         self.add_item(self.confirm_button)
 
         self.cancel_button = discord.ui.Button(
-            label="Cancel",
+            label=discord_text("honeypot_manual_punishment.commands_and_controls.cancel"),
             style=discord.ButtonStyle.secondary,
             row=3,
         )
@@ -216,8 +218,7 @@ class PunishmentActionView(discord.ui.View):
         ):
             return True
         await interaction.response.send_message(
-            "Only the moderator who opened this panel can use it while they "
-            "have Manage Messages permission",
+            discord_text("honeypot_manual_punishment.commands_and_controls.only_the_moderator_who_opened_this_panel"),
             ephemeral=True,
         )
         return False
@@ -231,16 +232,16 @@ class PunishmentActionView(discord.ui.View):
                 default=selected is action,
             )
             for label, action in (
-                ("None", MemberAction.NONE),
-                ("Mute", MemberAction.MUTE),
-                ("Kick", MemberAction.KICK),
-                ("Ban", MemberAction.BAN),
+                (discord_text("honeypot_manual_punishment.commands_and_controls.none"), MemberAction.NONE),
+                (discord_text("honeypot_manual_punishment.commands_and_controls.mute"), MemberAction.MUTE),
+                (discord_text("honeypot_manual_punishment.commands_and_controls.kick"), MemberAction.KICK),
+                (discord_text("honeypot_manual_punishment.commands_and_controls.ban"), MemberAction.BAN),
             )
         ]
 
     def _refresh(self) -> None:
         self.evidence_button.label = (
-            "Add evidence: On" if self.selection.capture_evidence else "Add evidence: Off"
+            discord_text("honeypot_manual_punishment.commands_and_controls.add_evidence_on") if self.selection.capture_evidence else discord_text("honeypot_manual_punishment.commands_and_controls.add_evidence_off")
         )
         self.evidence_button.style = (
             discord.ButtonStyle.success
@@ -248,7 +249,7 @@ class PunishmentActionView(discord.ui.View):
             else discord.ButtonStyle.secondary
         )
         self.member_action.placeholder = (
-            f"Member action: {self.selection.member_action.value.title()}"
+            discord_text("honeypot_manual_punishment.commands_and_controls.member_action", title=self.selection.member_action.value.title())
         )
         self.member_action.options = self._member_action_options()
         if self.role_select is not None:
@@ -256,7 +257,7 @@ class PunishmentActionView(discord.ui.View):
             for option in self.role_select.options:
                 option.default = int(option.value) in selected
             self.role_select.placeholder = (
-                f"Role n’t: {len(selected)} selected" if selected else "Role n’t: None"
+                discord_text("honeypot_manual_punishment.commands_and_controls.role_n_t_selected", selected_count=len(selected)) if selected else discord_text("honeypot_manual_punishment.commands_and_controls.role_n_t_none")
             )
 
     async def _toggle_evidence(self, interaction: discord.Interaction) -> None:
@@ -281,7 +282,7 @@ class PunishmentActionView(discord.ui.View):
     async def _cancel(self, interaction: discord.Interaction) -> None:
         self.stop()
         await interaction.response.edit_message(
-            content="Manual punishment cancelled",
+            content=discord_text("honeypot_manual_punishment.commands_and_controls.manual_punishment_cancelled"),
             embed=None,
             view=None,
         )
@@ -339,7 +340,7 @@ class ManualPunishmentController:
         )
         if not selection.capture_evidence and not selection.has_punishment:
             await interaction.response.send_message(
-                "Select a punishment or enable Add evidence",
+                discord_text("honeypot_manual_punishment.commands_and_controls.select_a_punishment_or_enable_add_evidence"),
                 ephemeral=True,
             )
             return
@@ -368,7 +369,7 @@ class ManualPunishmentController:
         permissions = interaction.permissions
         if guild is None or permissions is None or not permissions.manage_messages:
             await interaction.response.send_message(
-                "You need Manage Messages permission",
+                discord_text("honeypot_manual_punishment.commands_and_controls.you_need_manage_messages_permission"),
                 ephemeral=True,
             )
             return
@@ -387,17 +388,17 @@ class ManualPunishmentController:
         )
         if evidence_channel is None:
             await interaction.edit_original_response(
-                content="The manual evidence channel is not configured",
+                content=discord_text("honeypot_manual_punishment.commands_and_controls.the_manual_evidence_channel_is_not_configured_2"),
             )
             return
         if evidence_channel.id == source_message.channel.id:
             await interaction.edit_original_response(
-                content="Messages in the manual evidence channel cannot be punished here",
+                content=discord_text("honeypot_manual_punishment.commands_and_controls.messages_in_the_manual_evidence_channel_cannot_2"),
             )
             return
         if not self.cog._channel_is_private(guild, evidence_channel):
             await interaction.edit_original_response(
-                content="The manual evidence channel must be private",
+                content=discord_text("honeypot_manual_punishment.commands_and_controls.the_manual_evidence_channel_must_be_private_2"),
             )
             return
         missing = self.cog._missing_channel_permissions(
@@ -419,7 +420,7 @@ class ManualPunishmentController:
             return
 
         roles = self._applicable_roles(guild, source_message.channel, settings)
-        preview = source_message.content or "[No text content]"
+        preview = source_message.content or discord_text("honeypot_manual_punishment.commands_and_controls.no_text_content")
         if len(preview) > PREVIEW_LENGTH:
             preview = f"{preview[: PREVIEW_LENGTH - 3]}..."
         view = PunishmentActionView(
@@ -430,11 +431,7 @@ class ManualPunishmentController:
         )
         await interaction.edit_original_response(
             content=(
-                "Punish this message?\n\n"
-                f"Author: {source_message.author.display_name} "
-                f"({source_message.author.id})\n"
-                f"Channel: {source_message.channel.mention}\n\n"
-                f"{preview}"
+                discord_text("honeypot_manual_punishment.commands_and_controls.punish_this_message_author_channel", author_display_name=source_message.author.display_name, author_id=source_message.author.id, channel_mention=source_message.channel.mention, preview=preview)
             ),
             view=view,
             allowed_mentions=discord.AllowedMentions.none(),
@@ -477,21 +474,19 @@ class ManualPunishmentController:
         )
         if evidence_channel is None:
             await interaction.followup.send(
-                "The manual evidence channel is not configured, so the source message "
-                "was not deleted",
+                discord_text("honeypot_manual_punishment.commands_and_controls.the_manual_evidence_channel_is_not_configured"),
                 ephemeral=True,
             )
             return None
         if evidence_channel.id == source_message.channel.id:
             await interaction.followup.send(
-                "Messages in the manual evidence channel cannot be punished here, "
-                "so the source message was not deleted",
+                discord_text("honeypot_manual_punishment.commands_and_controls.messages_in_the_manual_evidence_channel_cannot"),
                 ephemeral=True,
             )
             return None
         if not self.cog._channel_is_private(guild, evidence_channel):
             await interaction.followup.send(
-                "The manual evidence channel must be private, so the source message was not deleted",
+                discord_text("honeypot_manual_punishment.commands_and_controls.the_manual_evidence_channel_must_be_private"),
                 ephemeral=True,
             )
             return None
@@ -518,16 +513,14 @@ class ManualPunishmentController:
             member = await _resolve_source_member(guild, source_message.author)
             if member is None:
                 await interaction.followup.send(
-                    "The source author is no longer available as a server member, "
-                    "so the source message was not deleted",
+                    discord_text("honeypot_manual_punishment.commands_and_controls.the_source_author_is_no_longer_available"),
                     ephemeral=True,
                 )
                 return None
             protected_check = getattr(self.cog, "_is_protected_member", None)
             if callable(protected_check) and await protected_check(member, guild):
                 await interaction.followup.send(
-                    "The source author is protected from moderation actions, "
-                    "so the source message was not deleted",
+                    discord_text("honeypot_manual_punishment.commands_and_controls.the_source_author_is_protected_from_moderation"),
                     ephemeral=True,
                 )
                 return None
@@ -539,15 +532,14 @@ class ManualPunishmentController:
             selected = applicable.get(role_id)
             if selected is None:
                 await interaction.followup.send(
-                    "A selected Role n’t is no longer available for this channel, "
-                    "so the source message was not deleted",
+                    discord_text("honeypot_manual_punishment.commands_and_controls.a_selected_role_n_t_is_no"),
                     ephemeral=True,
                 )
                 return None
             role_error = _role_nt_role_error(self.cog, guild, selected[0])
             if role_error is not None:
                 await interaction.followup.send(
-                    f"{role_error}\nThe source message was not deleted",
+                    discord_text("honeypot_manual_punishment.commands_and_controls.the_source_message_was_not_deleted", role_error=role_error),
                     ephemeral=True,
                 )
                 return None
@@ -574,7 +566,7 @@ class ManualPunishmentController:
         permissions = getattr(interaction, "permissions", None)
         if permissions is None or not permissions.manage_messages:
             await interaction.followup.send(
-                "You need Manage Messages permission, so the source message was not deleted",
+                discord_text("honeypot_manual_punishment.commands_and_controls.you_need_manage_messages_permission_so_the"),
                 ephemeral=True,
             )
             return
@@ -594,8 +586,7 @@ class ManualPunishmentController:
             )
         except (discord.HTTPException, OSError):
             await interaction.followup.send(
-                "The private audit could not be created, so the source message was "
-                "not deleted and no punishment was applied",
+                discord_text("honeypot_manual_punishment.commands_and_controls.the_private_audit_could_not_be_created"),
                 ephemeral=True,
             )
             return
@@ -611,13 +602,12 @@ class ManualPunishmentController:
                 reason=reason,
                 mute_duration_label=mute_duration_label,
                 role_names=role_names,
-                source_deletion="Failed",
+                source_deletion=discord_text("honeypot_manual_punishment.commands_and_controls.failed_2"),
                 outcomes=(),
                 notification_result=None,
             )
             await interaction.followup.send(
-                "The private audit was created, but the source message could not "
-                f"be deleted. No punishment was applied.\n{audit.primary.jump_url}",
+                discord_text("honeypot_manual_punishment.commands_and_controls.the_private_audit_was_created_but_the", primary_jump_url=audit.primary.jump_url),
                 ephemeral=True,
             )
             return
@@ -639,7 +629,7 @@ class ManualPunishmentController:
             reason=reason,
             mute_duration_label=mute_duration_label,
             role_names=role_names,
-            source_deletion="Completed",
+            source_deletion=discord_text("honeypot_manual_punishment.commands_and_controls.completed"),
             outcomes=outcomes,
             notification_result=None,
         )
@@ -658,7 +648,7 @@ class ManualPunishmentController:
                 await self._record_failure(
                     source_message.guild.id,
                     "manual_punishment_publication",
-                    f"Public notification {notification_result.status}",
+                    discord_text("honeypot_manual_punishment.commands_and_controls.public_notification", status=notification_result.status),
                 )
             await self._finalize_audit(
                 source_message,
@@ -668,19 +658,19 @@ class ManualPunishmentController:
                 reason=reason,
                 mute_duration_label=mute_duration_label,
                 role_names=role_names,
-                source_deletion="Completed",
+                source_deletion=discord_text("honeypot_manual_punishment.commands_and_controls.completed"),
                 outcomes=outcomes,
                 notification_result=notification_result,
             )
 
         result_lines = [outcome.detail for outcome in outcomes]
-        summary = "Manual punishment completed"
+        summary = discord_text("honeypot_manual_punishment.commands_and_controls.manual_punishment_completed")
         if not outcomes:
-            summary = "Evidence saved and the source message was deleted"
+            summary = discord_text("honeypot_manual_punishment.commands_and_controls.evidence_saved_and_the_source_message_was")
         if result_lines:
             summary += "\n" + "\n".join(result_lines)
         await interaction.followup.send(
-            f"{summary}\n{audit.primary.jump_url}",
+            discord_text("honeypot_manual_punishment.commands_and_controls.notification_with_evidence_link", summary=summary, primary_jump_url=audit.primary.jump_url),
             ephemeral=True,
         )
 
@@ -715,25 +705,25 @@ class ManualPunishmentController:
                     await self._record_failure(
                         source_message.guild.id,
                         "manual_punishment_modlog",
-                        f"ModLog failed after manual {kind}",
+                        discord_text("honeypot_manual_punishment.commands_and_controls.modlog_failed_after_manual", kind=kind),
                     )
                 return (
                     publication.PunishmentOutcome.succeeded_action(
                         kind,
-                        effect.label or f"{kind.title()}: Applied",
+                        effect.label or discord_text("honeypot_manual_punishment.commands_and_controls.applied", title=kind.title()),
                     ),
                 )
             if effect.status is EffectStatus.PLANNED:
                 return (
                     publication.PunishmentOutcome.planned(
                         kind,
-                        effect.label or f"{kind.title()}: Planned by dry run",
+                        effect.label or discord_text("honeypot_manual_punishment.commands_and_controls.planned_by_dry_run", title=kind.title()),
                     ),
                 )
             return (
                 publication.PunishmentOutcome.failed(
                     kind,
-                    effect.label or f"{kind.title()}: Failed",
+                    effect.label or discord_text("honeypot_manual_punishment.commands_and_controls.failed", title=kind.title()),
                 ),
             )
 
@@ -741,7 +731,7 @@ class ManualPunishmentController:
             planned = [
                 publication.PunishmentOutcome.planned(
                     "role",
-                    f"Role n’t {role.name}: Planned by dry run",
+                    discord_text("honeypot_manual_punishment.commands_and_controls.role_n_t_planned_by_dry_run", role_name=role.name),
                     role_id=role.id,
                     role_name=role.name,
                     notification_channel_id=entry.notification_channel_id,
@@ -752,7 +742,7 @@ class ManualPunishmentController:
                 planned.append(
                     publication.PunishmentOutcome.planned(
                         "mute",
-                        f"Mute: Planned for {mute_duration_label}",
+                        discord_text("honeypot_manual_punishment.commands_and_controls.mute_planned_for", mute_duration_label=mute_duration_label),
                         duration_label=mute_duration_label,
                     )
                 )
@@ -831,7 +821,7 @@ class ManualPunishmentController:
         try:
             await member.add_roles(
                 *pending,
-                reason=f"Manual punishment by {moderator} ({moderator.id}): {reason}",
+                reason=discord_text("honeypot_manual_punishment.commands_and_controls.manual_punishment_by", moderator=moderator, moderator_id=moderator.id, reason=reason),
             )
         except discord.HTTPException as error:
             if getattr(error, "status", None) in (400, 403, 404):
@@ -839,7 +829,7 @@ class ManualPunishmentController:
                     self.cog, member, {role.id for role in pending} & newly_marked, remove=True
                 )
             outcomes.extend(
-                publication.PunishmentOutcome.failed("role", f"Role n’t {role.name}: Failed")
+                publication.PunishmentOutcome.failed("role", discord_text("honeypot_manual_punishment.commands_and_controls.role_n_t_failed", role_name=role.name))
                 for role in pending
             )
         else:
@@ -866,17 +856,17 @@ class ManualPunishmentController:
         mutes = self.cog.bot.get_cog("Mutes")
         if mutes is None:
             return publication.PunishmentOutcome.failed(
-                "mute", "Mute: Failed because the Mutes cog is unavailable"
+                "mute", discord_text("honeypot_manual_punishment.commands_and_controls.mute_failed_because_the_mutes_cog_is")
             )
         mute_config = getattr(mutes, "config", None)
         if mute_config is None:
             return publication.PunishmentOutcome.failed(
-                "mute", "Mute: Failed because its role is not configured"
+                "mute", discord_text("honeypot_manual_punishment.commands_and_controls.mute_failed_because_its_role_is_not")
             )
         role_id = await mute_config.guild(source_message.guild).mute_role()
         if not role_id or source_message.guild.get_role(role_id) is None:
             return publication.PunishmentOutcome.failed(
-                "mute", "Mute: Failed because its role is not configured"
+                "mute", discord_text("honeypot_manual_punishment.commands_and_controls.mute_failed_because_its_role_is_not")
             )
         until = datetime.now(timezone.utc) + timedelta(seconds=duration_seconds)
         try:
@@ -888,9 +878,9 @@ class ManualPunishmentController:
                 reason=reason,
             )
         except discord.HTTPException:
-            return publication.PunishmentOutcome.failed("mute", "Mute: Failed")
+            return publication.PunishmentOutcome.failed("mute", discord_text("honeypot_manual_punishment.commands_and_controls.mute_failed"))
         if not getattr(response, "success", False):
-            return publication.PunishmentOutcome.failed("mute", "Mute: Rejected by the Mutes cog")
+            return publication.PunishmentOutcome.failed("mute", discord_text("honeypot_manual_punishment.commands_and_controls.mute_rejected_by_the_mutes_cog"))
         try:
             await modlog.create_case(
                 self.cog.bot,
@@ -907,7 +897,7 @@ class ManualPunishmentController:
             await self._record_failure(
                 source_message.guild.id,
                 "manual_punishment_modlog",
-                "ModLog failed after manual mute",
+                discord_text("honeypot_manual_punishment.commands_and_controls.modlog_failed_after_manual_mute"),
             )
         return publication.PunishmentOutcome.mute_succeeded(duration_label)
 
@@ -942,7 +932,7 @@ class ManualPunishmentController:
             await self._record_failure(
                 source_message.guild.id,
                 "manual_punishment_audit",
-                "Private audit could not be finalized",
+                discord_text("honeypot_manual_punishment.commands_and_controls.private_audit_could_not_be_finalized"),
             )
 
     async def _record_failure(self, guild_id: int, source: str, summary: str) -> None:
@@ -999,9 +989,9 @@ async def _send_pagified(ctx: Any, content: str) -> None:
 def _role_nt_role_error(cog: Any, guild: Any, role: Any) -> str | None:
     is_default = getattr(role, "is_default", None)
     if callable(is_default) and is_default():
-        return "The default server role cannot be a Role n’t"
+        return discord_text("honeypot_manual_punishment.commands_and_controls.the_default_server_role_cannot_be_a")
     if getattr(role, "managed", False):
-        return "Managed roles cannot be used as Role n’t punishments"
+        return discord_text("honeypot_manual_punishment.commands_and_controls.managed_roles_cannot_be_used_as_role")
     return cog._missing_role_assignment_permission(guild, role)
 
 
@@ -1024,7 +1014,7 @@ def _role_nt_channel_limit_exceeded(
 async def role_nt_add(cog: Any, ctx: Any, role: Any, channels: list[Any]) -> None:
     channels = list(channels)
     if not channels:
-        raise commands.UserFeedbackCheckFailure("Provide at least one source channel")
+        raise commands.UserFeedbackCheckFailure(discord_text("honeypot_manual_punishment.commands_and_controls.provide_at_least_one_source_channel"))
     role_error = _role_nt_role_error(cog, ctx.guild, role)
     if role_error is not None:
         raise commands.UserFeedbackCheckFailure(role_error)
@@ -1032,7 +1022,7 @@ async def role_nt_add(cog: Any, ctx: Any, role: Any, channels: list[Any]) -> Non
     channel_ids = {channel.id for channel in channels}
     if _role_nt_channel_limit_exceeded(configured, role.id, channel_ids):
         raise commands.UserFeedbackCheckFailure(
-            "A source channel cannot expose more than 25 Role n’t options"
+            discord_text("honeypot_manual_punishment.commands_and_controls.a_source_channel_cannot_expose_more_than")
         )
     previous = configured.get(role.id)
     source_channel_ids = list(previous.source_channel_ids if previous else ())
@@ -1050,26 +1040,25 @@ async def role_nt_add(cog: Any, ctx: Any, role: Any, channels: list[Any]) -> Non
     labels = ", ".join(f"#{channel.name}" for channel in channels)
     await _send_pagified(
         ctx,
-        f"Role n’t {role.name} is available in {labels}",
+        discord_text("honeypot_manual_punishment.commands_and_controls.role_n_t_is_available_in", role_name=role.name, labels=labels),
     )
 
 
 async def role_nt_remove_channels(cog: Any, ctx: Any, role: Any, channels: list[Any]) -> None:
     channels = list(channels)
     if not channels:
-        raise commands.UserFeedbackCheckFailure("Provide at least one source channel")
+        raise commands.UserFeedbackCheckFailure(discord_text("honeypot_manual_punishment.commands_and_controls.provide_at_least_one_source_channel"))
     setting, configured = await _configured_role_nt(cog, ctx.guild)
     current = configured.get(role.id)
     if current is None:
-        raise commands.UserFeedbackCheckFailure("That Role n’t is not configured")
+        raise commands.UserFeedbackCheckFailure(discord_text("honeypot_manual_punishment.commands_and_controls.that_role_n_t_is_not_configured"))
     remove_ids = {channel.id for channel in channels}
     remaining = tuple(
         channel_id for channel_id in current.source_channel_ids if channel_id not in remove_ids
     )
     if not remaining:
         raise commands.UserFeedbackCheckFailure(
-            "A Role n’t needs at least one source channel. Use the remove command "
-            "to delete the complete configuration"
+            discord_text("honeypot_manual_punishment.commands_and_controls.a_role_n_t_needs_at_least")
         )
     configured[role.id] = ManualPunishmentRoleSettings(
         role_id=role.id,
@@ -1080,7 +1069,7 @@ async def role_nt_remove_channels(cog: Any, ctx: Any, role: Any, channels: list[
     labels = ", ".join(f"#{channel.name}" for channel in channels)
     await _send_pagified(
         ctx,
-        f"Removed {labels} from Role n’t {role.name}",
+        discord_text("honeypot_manual_punishment.commands_and_controls.removed_from_role_n_t", labels=labels, role_name=role.name),
     )
 
 
@@ -1088,7 +1077,7 @@ async def role_nt_notification(cog: Any, ctx: Any, role: Any, channel: Any | Non
     setting, configured = await _configured_role_nt(cog, ctx.guild)
     current = configured.get(role.id)
     if current is None:
-        raise commands.UserFeedbackCheckFailure("That Role n’t is not configured")
+        raise commands.UserFeedbackCheckFailure(discord_text("honeypot_manual_punishment.commands_and_controls.that_role_n_t_is_not_configured"))
     if channel is None:
         configured_channel = (
             ctx.guild.get_channel(current.notification_channel_id)
@@ -1098,10 +1087,10 @@ async def role_nt_notification(cog: Any, ctx: Any, role: Any, channel: Any | Non
         label = (
             f"#{configured_channel.name}"
             if configured_channel is not None
-            else "the source channel"
+            else discord_text("honeypot_manual_punishment.commands_and_controls.the_source_channel")
         )
         await ctx.send(
-            f"Role n’t {role.name} notifications use {label}",
+            discord_text("honeypot_manual_punishment.commands_and_controls.role_n_t_notifications_use", role_name=role.name, label=label),
             allowed_mentions=discord.AllowedMentions.none(),
         )
         return
@@ -1115,7 +1104,7 @@ async def role_nt_notification(cog: Any, ctx: Any, role: Any, channel: Any | Non
     )
     await setting.set(_role_nt_payload(configured))
     await ctx.send(
-        f"Role n’t {role.name} notifications will be sent to #{channel.name}",
+        discord_text("honeypot_manual_punishment.commands_and_controls.role_n_t_notifications_will_be_sent", role_name=role.name, channel_name=channel.name),
         allowed_mentions=discord.AllowedMentions.none(),
     )
 
@@ -1124,7 +1113,7 @@ async def role_nt_notification_clear(cog: Any, ctx: Any, role: Any) -> None:
     setting, configured = await _configured_role_nt(cog, ctx.guild)
     current = configured.get(role.id)
     if current is None:
-        raise commands.UserFeedbackCheckFailure("That Role n’t is not configured")
+        raise commands.UserFeedbackCheckFailure(discord_text("honeypot_manual_punishment.commands_and_controls.that_role_n_t_is_not_configured"))
     configured[role.id] = ManualPunishmentRoleSettings(
         role_id=role.id,
         source_channel_ids=current.source_channel_ids,
@@ -1132,7 +1121,7 @@ async def role_nt_notification_clear(cog: Any, ctx: Any, role: Any) -> None:
     )
     await setting.set(_role_nt_payload(configured))
     await ctx.send(
-        f"Role n’t {role.name} notifications will use the source channel",
+        discord_text("honeypot_manual_punishment.commands_and_controls.role_n_t_notifications_will_use_the", role_name=role.name),
         allowed_mentions=discord.AllowedMentions.none(),
     )
 
@@ -1140,10 +1129,10 @@ async def role_nt_notification_clear(cog: Any, ctx: Any, role: Any) -> None:
 async def role_nt_remove(cog: Any, ctx: Any, role: Any) -> None:
     setting, configured = await _configured_role_nt(cog, ctx.guild)
     if configured.pop(role.id, None) is None:
-        raise commands.UserFeedbackCheckFailure("That Role n’t is not configured")
+        raise commands.UserFeedbackCheckFailure(discord_text("honeypot_manual_punishment.commands_and_controls.that_role_n_t_is_not_configured"))
     await setting.set(_role_nt_payload(configured))
     await ctx.send(
-        f"Removed Role n’t {role.name}",
+        discord_text("honeypot_manual_punishment.commands_and_controls.removed_role_n_t", role_name=role.name),
         allowed_mentions=discord.AllowedMentions.none(),
     )
 
@@ -1151,45 +1140,48 @@ async def role_nt_remove(cog: Any, ctx: Any, role: Any) -> None:
 async def role_nt_list(cog: Any, ctx: Any) -> None:
     _, configured = await _configured_role_nt(cog, ctx.guild)
     if not configured:
-        await ctx.send("No Role n’t punishments are configured")
+        await ctx.send(discord_text("honeypot_manual_punishment.commands_and_controls.no_role_n_t_punishments_are_configured"))
         return
     lines = []
     for role_id, entry in sorted(configured.items()):
         role = ctx.guild.get_role(role_id)
-        role_label = role.name if role is not None else f"Deleted role {role_id}"
+        role_label = role.name if role is not None else discord_text("honeypot_manual_punishment.commands_and_controls.deleted_role", role_id=role_id)
         channel_labels = []
         for channel_id in entry.source_channel_ids:
             channel = ctx.guild.get_channel(channel_id)
             channel_labels.append(
-                f"#{channel.name}" if channel is not None else f"deleted channel {channel_id}"
+                f"#{channel.name}" if channel is not None else discord_text("honeypot_manual_punishment.commands_and_controls.deleted_channel_2", channel_id=channel_id)
             )
         notification = ctx.guild.get_channel(entry.notification_channel_id)
         if notification is not None:
             notification_label = f"#{notification.name}"
         elif entry.notification_channel_id is None:
-            notification_label = "source channel"
+            notification_label = discord_text("honeypot_manual_punishment.commands_and_controls.source_channel")
         else:
-            notification_label = f"deleted channel {entry.notification_channel_id}"
+            notification_label = discord_text("honeypot_manual_punishment.commands_and_controls.deleted_channel", notification_channel_id=entry.notification_channel_id)
         lines.append(
-            f"{role_label}: {', '.join(channel_labels)}; notification: {notification_label}"
+            discord_text(
+                "honeypot_manual_punishment.commands_and_controls.role_channel_summary",
+                role_label=role_label,
+                channels=", ".join(channel_labels),
+                notification_label=notification_label,
+            )
         )
     await _send_pagified(
         ctx,
-        "Role n’t punishments\n" + "\n".join(lines),
+        discord_text("honeypot_manual_punishment.commands_and_controls.role_n_t_punishments") + "\n".join(lines),
     )
 
 
 async def show_status(cog: Any, ctx: Any) -> None:
     if not cog._group_overview_is_private(ctx):
-        await ctx.send("Run this command in a private staff channel")
+        await ctx.send(discord_text("honeypot_manual_punishment.commands_and_controls.run_this_command_in_a_private_staff"))
         return
     settings = GuildSettings.from_mapping(await cog.config.guild(ctx.guild).all())
     channel = ctx.guild.get_channel(settings.manual_evidence_channel)
-    label = f"#{channel.name}" if channel is not None else "not set"
+    label = f"#{channel.name}" if channel is not None else discord_text("honeypot_manual_punishment.commands_and_controls.not_set")
     await ctx.send(
-        "Manual punishment settings\n"
-        f"Private audit channel: {label}\n"
-        f"Configured Role n’t punishments: {len(settings.manual_punishment_roles)}",
+        discord_text("honeypot_manual_punishment.commands_and_controls.manual_punishment_settings_private_audit_channel_configured", label=label, manual_punishment_roles_count=len(settings.manual_punishment_roles)),
         allowed_mentions=discord.AllowedMentions.none(),
     )
 

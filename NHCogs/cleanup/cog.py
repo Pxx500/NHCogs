@@ -9,6 +9,8 @@ from redbot.core.commands import RawUserIdConverter
 
 from NHCogs.command_overview import send_group_overview
 from NHCogs.honeypot.cleanup import CleanupResult
+from NHCogs.messages import message as msg
+from NHCogs.messages import message_doc
 
 from .converters import RawMessageId, parse_raw_message_id
 
@@ -21,7 +23,7 @@ FALSE_VALUES = frozenset({"0", "no", "n", "false", "f", "off", "disable", "disab
 
 
 class Cleanup(commands.Cog):
-    """Delete recently observed messages without fetching channel history."""
+    __doc__ = msg("cleanup.cog.description")
 
     def __init__(self, bot, support, honeypot) -> None:
         self.bot = bot
@@ -37,15 +39,15 @@ class Cleanup(commands.Cog):
     )
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
+    @message_doc("cleanup.help.cleanup")
     async def cleanup(self, ctx: commands.Context) -> None:
-        """Delete recently observed messages without fetching channel history"""
-        await send_group_overview(ctx, title="Cleanup")
+        await send_group_overview(ctx, title=msg("cleanup.cog.overview"))
 
-    @cleanup.command(name="messages", usage="<count>")
+    @cleanup.command(name="messages", usage=msg("cleanup.usage.messages"))
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
+    @message_doc("cleanup.help.cleanup_messages")
     async def cleanup_messages(self, ctx: commands.Context, count: int) -> None:
-        """Delete recently observed messages from the current channel"""
         await self._run_cleanup(
             ctx,
             "clean up observed channel messages",
@@ -55,13 +57,13 @@ class Cleanup(commands.Cog):
     @cleanup.command(name="user")
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
+    @message_doc("cleanup.help.cleanup_user")
     async def cleanup_user(
         self,
         ctx: commands.Context,
         target: discord.Member | RawUserIdConverter,
         count: int,
     ) -> None:
-        """Delete recently observed messages from a user across this server"""
         user_id = int(getattr(target, "id", target))
         await self._run_cleanup(
             ctx,
@@ -72,13 +74,13 @@ class Cleanup(commands.Cog):
     @cleanup.command(name="after")
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
+    @message_doc("cleanup.help.cleanup_after")
     async def cleanup_after(
         self,
         ctx: commands.Context,
         message_id: RawMessageId | None = None,
         delete_pinned: bool = False,
     ) -> None:
-        """Delete retained messages after a retained message in this channel"""
         boundary_id = self._resolve_boundary_id(ctx, message_id)
         await self._run_cleanup(
             ctx,
@@ -92,17 +94,17 @@ class Cleanup(commands.Cog):
 
     @cleanup.command(
         name="before",
-        usage="[message_id] <count> [delete_pinned]",
+        usage=msg("cleanup.usage.before"),
     )
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
+    @message_doc("cleanup.help.cleanup_before")
     async def cleanup_before(
         self,
         ctx: commands.Context,
         *,
         arguments: str,
     ) -> None:
-        """Delete retained messages before a retained message in this channel"""
         boundary_id, count, delete_pinned = self._parse_before_arguments(ctx, arguments)
         await self._run_cleanup(
             ctx,
@@ -139,9 +141,7 @@ class Cleanup(commands.Cog):
             BOUNDARY_AND_COUNT_ARGUMENTS,
             BOUNDARY_COUNT_AND_FLAG_ARGUMENTS,
         }:
-            raise commands.UserFeedbackCheckFailure(
-                "Use: cleanup before [message_id] <count> [delete_pinned]"
-            )
+            raise commands.UserFeedbackCheckFailure(msg("cleanup.cog.before_usage"))
         try:
             boundary_id = parse_raw_message_id(parts[0])
         except ValueError as error:
@@ -157,7 +157,7 @@ class Cleanup(commands.Cog):
         try:
             return int(argument)
         except ValueError as error:
-            raise commands.UserFeedbackCheckFailure("count must be a number") from error
+            raise commands.UserFeedbackCheckFailure(msg("cleanup.cog.invalid_count")) from error
 
     @staticmethod
     def _parse_bool(argument: str) -> bool:
@@ -166,11 +166,12 @@ class Cleanup(commands.Cog):
             return True
         if normalized in FALSE_VALUES:
             return False
-        raise commands.UserFeedbackCheckFailure("delete_pinned must be true or false")
+        raise commands.UserFeedbackCheckFailure(msg("cleanup.cog.invalid_pinned"))
 
     @cleanup.command(name="between")
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
+    @message_doc("cleanup.help.cleanup_between")
     async def cleanup_between(
         self,
         ctx: commands.Context,
@@ -178,7 +179,6 @@ class Cleanup(commands.Cog):
         newer_id: RawMessageId,
         delete_pinned: bool = False,
     ) -> None:
-        """Delete retained messages between two retained messages in this channel"""
         await self._run_cleanup(
             ctx,
             "clean up observed messages between boundaries",
@@ -197,9 +197,7 @@ class Cleanup(commands.Cog):
         reference = getattr(ctx.message, "reference", None)
         message_id = getattr(reference, "message_id", None)
         if message_id is None:
-            raise commands.UserFeedbackCheckFailure(
-                "Provide a retained message ID or reply to a retained message"
-            )
+            raise commands.UserFeedbackCheckFailure(msg("cleanup.cog.missing_boundary"))
         return int(message_id)
 
     async def _run_cleanup(
@@ -222,7 +220,7 @@ class Cleanup(commands.Cog):
                 channel_id=ctx.channel.id,
                 message_id=ctx.message.id,
             )
-            await ctx.send("Cleanup failed and the error was logged, try again")
+            await ctx.send(msg("cleanup.cog.failed"))
             return
         await ctx.send(
             result.public_message,

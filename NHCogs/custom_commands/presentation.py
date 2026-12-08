@@ -3,6 +3,8 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+from NHCogs.messages import message as msg
+
 
 @dataclass(frozen=True)
 class ExactResponsePresentation:
@@ -17,7 +19,7 @@ def present_exact_response(content: str) -> ExactResponsePresentation:
             attachment=content.encode("utf-8"),
         )
     return ExactResponsePresentation(
-        description=f"```\n{content}\n```",
+        description=msg("custom_commands.presentation.code_block", content=content),
         attachment=None,
     )
 
@@ -26,6 +28,8 @@ def build_response_transcript(responses: Sequence[str]) -> bytes:
     sections = []
     for index, content in enumerate(responses, start=1):
         encoded = content.encode("utf-8")
-        marker = f"===== Response {index}: {len(encoded)} bytes =====\n".encode()
+        marker = msg(
+            "custom_commands.presentation.response_marker", index=index, encoded_count=len(encoded)
+        ).encode()
         sections.append(marker + encoded)
     return b"\n".join(sections)

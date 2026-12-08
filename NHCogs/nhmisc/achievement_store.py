@@ -11,6 +11,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
+from NHCogs.messages import message as discord_text
 from NHCogs.storage import SQLiteConnectionManager
 
 from .achievements_schema import initialize_achievements_schema
@@ -222,7 +223,7 @@ class AchievementStore:
         expected_proofs: Mapping[int, StargateProof | None],
     ) -> tuple[StargateProof, ...]:
         if set(expected_proofs) != {proof.ordinal for proof in proofs}:
-            raise GateProofConflict("Reviewed Gate proofs do not match the replacement")
+            raise GateProofConflict(discord_text('nhmisc_achievements.achievement_store.reviewed_gate_proofs_do_not_match_the'))
         replacements = []
         for proof in proofs:
             expected = expected_proofs[proof.ordinal]
@@ -256,16 +257,16 @@ class AchievementStore:
             for assignment in assignments
         )
         if len(set(assignment_keys)) != len(assignment_keys):
-            raise GateProofConflict("A Gate proof was assigned more than once")
+            raise GateProofConflict(discord_text('nhmisc_achievements.achievement_store.a_gate_proof_was_assigned_more_than'))
         if set(expected_proofs) != set(assignment_keys):
-            raise GateProofConflict("Reviewed Gate proofs do not match the batch")
+            raise GateProofConflict(discord_text('nhmisc_achievements.achievement_store.reviewed_gate_proofs_do_not_match_the_2'))
 
         replacements = []
         for assignment in assignments:
             key = (assignment.user_id, assignment.proof.ordinal)
             expected = expected_proofs[key]
             if expected is not None and expected.ordinal != assignment.proof.ordinal:
-                raise GateProofConflict("Reviewed Gate proof ordinal does not match")
+                raise GateProofConflict(discord_text('nhmisc_achievements.achievement_store.reviewed_gate_proof_ordinal_does_not_match'))
             target = (
                 assignment.proof
                 if replace_existing or expected is None
@@ -318,33 +319,33 @@ class AchievementStore:
                 (guild_id, user_id, STARGATE_COMPLETED_KEY),
             ).fetchall()
             if any(row["state"] == "pending" for row in rows):
-                raise GateProofConflict("A Gate increment is pending")
+                raise GateProofConflict(discord_text('nhmisc_achievements.achievement_store.a_gate_increment_is_pending'))
             awards = tuple(self._award_from_row(row) for row in rows)
             before = len(awards)
             if [award.ordinal for award in awards] != list(range(1, before + 1)):
-                raise GateProofConflict("Existing Gate numbering has gaps")
+                raise GateProofConflict(discord_text('nhmisc_achievements.achievement_store.existing_gate_numbering_has_gaps'))
             if not proofs or any(not 1 <= proof.ordinal <= tier_limit for proof in proofs):
-                raise GateProofConflict("Gate outside the configured tiers")
+                raise GateProofConflict(discord_text('nhmisc_achievements.achievement_store.gate_outside_the_configured_tiers'))
             after = max(before, *(proof.ordinal for proof in proofs))
             if after > tier_limit:
-                raise GateProofConflict("Existing count exceeds the configured tiers")
+                raise GateProofConflict(discord_text('nhmisc_achievements.achievement_store.existing_count_exceeds_the_configured_tiers'))
             by_source = {a.source_message_id: a.ordinal for a in awards if a.source_message_id}
             missing = []
             for proof in proofs:
                 if by_source.setdefault(proof.source_message_id, proof.ordinal) != proof.ordinal:
-                    raise GateProofConflict("Same proof used for different Gates")
+                    raise GateProofConflict(discord_text('nhmisc_achievements.achievement_store.same_proof_used_for_different_gates'))
                 award = awards[proof.ordinal - 1] if proof.ordinal <= before else None
                 if award is None or award.source_message_id is None:
                     missing.append(proof)
                 elif (award.source_channel_id, award.source_message_id) != (
                     proof.source_channel_id, proof.source_message_id
                 ):
-                    raise GateProofConflict(f"Gate {proof.ordinal} already has another proof")
+                    raise GateProofConflict(discord_text('nhmisc_achievements.achievement_store.gate_already_has_another_proof', ordinal=proof.ordinal))
             result = HistoricalGateRestore(before, after, proofs, tuple(missing), awards)
             if expected is None:
                 return result
             if result != expected:
-                raise GateProofConflict("Gate history changed since review")
+                raise GateProofConflict(discord_text('nhmisc_achievements.achievement_store.gate_history_changed_since_review'))
             now = datetime.now(timezone.utc).isoformat()
             connection.executemany(
                 """INSERT INTO achievement_awards
@@ -682,13 +683,13 @@ class AchievementStore:
             ).fetchone()
             if definition is None:
                 connection.rollback()
-                raise LookupError("Achievement does not exist")
+                raise LookupError(discord_text('nhmisc_achievements.achievement_store.achievement_does_not_exist'))
             if definition["kind"] != AchievementKind.BOOLEAN.value:
                 connection.rollback()
-                raise ValueError("Only boolean achievements can be granted")
+                raise ValueError(discord_text('nhmisc_achievements.achievement_store.only_boolean_achievements_can_be_granted'))
             if not bool(definition["grantable"]):
                 connection.rollback()
-                raise ValueError("Achievement cannot be granted directly")
+                raise ValueError(discord_text('nhmisc_achievements.achievement_store.achievement_cannot_be_granted_directly'))
             row = connection.execute(
                 """
                 SELECT * FROM achievement_awards
@@ -804,7 +805,11 @@ class AchievementStore:
                     or row["source_message_id"] != expected_message_id
                 ):
                     raise GateProofConflict(
-                        f"Gate {ordinal} for user {user_id} cannot accept a proof"
+                        discord_text(
+                            'nhmisc_achievements.achievement_store.gate_for_user_cannot_accept_a_proof',
+                            ordinal=ordinal,
+                            user_id=user_id,
+                        )
                     )
                 rows.append((row, source_channel_id, source_message_id))
             for row, source_channel_id, source_message_id in rows:
@@ -1165,7 +1170,7 @@ class AchievementStore:
             for user_id, completed_count in gate_tiers.items():
                 if completed_count < 0:
                     connection.rollback()
-                    raise ValueError("Gate tiers cannot be negative")
+                    raise ValueError(discord_text('nhmisc_achievements.achievement_store.gate_tiers_cannot_be_negative'))
                 connection.executemany(
                     """
                     INSERT OR IGNORE INTO achievement_awards (
@@ -1232,7 +1237,7 @@ class AchievementStore:
             ).fetchone()
             if row is None:
                 connection.rollback()
-                raise LookupError("Role is not bound to an achievement")
+                raise LookupError(discord_text('nhmisc_achievements.achievement_store.role_is_not_bound_to_an_achievement'))
             connection.execute(
                 """
                 UPDATE achievement_definitions
@@ -1257,7 +1262,7 @@ class AchievementStore:
     ) -> AchievementDefinition:
         normalized_name = display_name.strip()
         if not normalized_name:
-            raise ValueError("Achievement name cannot be empty")
+            raise ValueError(discord_text('nhmisc_achievements.achievement_store.achievement_name_cannot_be_empty'))
         definition = AchievementDefinition(
             key=f"achievement_{uuid4().hex}",
             display_name=normalized_name,
@@ -1305,7 +1310,7 @@ class AchievementStore:
     ) -> AchievementDefinition:
         normalized_name = display_name.strip()
         if not normalized_name:
-            raise ValueError("Achievement name cannot be empty")
+            raise ValueError(discord_text('nhmisc_achievements.achievement_store.achievement_name_cannot_be_empty'))
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
@@ -1319,7 +1324,7 @@ class AchievementStore:
             ).fetchone()
             if row is None:
                 connection.rollback()
-                raise LookupError("Achievement does not exist")
+                raise LookupError(discord_text('nhmisc_achievements.achievement_store.achievement_does_not_exist'))
             connection.execute(
                 """
                 UPDATE achievement_definitions
@@ -1355,11 +1360,11 @@ class AchievementStore:
             (guild_id, achievement_key),
         ).fetchone()
         if row is None:
-            raise LookupError("Achievement does not exist")
+            raise LookupError(discord_text('nhmisc_achievements.achievement_store.achievement_does_not_exist'))
         if achievement_key in SYSTEM_ACHIEVEMENT_KEYS:
-            raise ValueError("System achievements cannot be deleted")
+            raise ValueError(discord_text('nhmisc_achievements.achievement_store.system_achievements_cannot_be_deleted'))
         if row["role_id"] is not None:
-            raise ValueError("Unbind the Discord role before deleting this achievement")
+            raise ValueError(discord_text('nhmisc_achievements.achievement_store.unbind_the_discord_role_before_deleting_this'))
         award_count = int(
             connection.execute(
                 """
@@ -1402,7 +1407,7 @@ class AchievementStore:
             preview = self._deletion_preview(connection, guild_id, achievement_key)
             if preview.award_count != expected_award_count:
                 connection.rollback()
-                raise RuntimeError("Achievement changed during deletion review")
+                raise RuntimeError(discord_text('nhmisc_achievements.achievement_store.achievement_changed_during_deletion_review'))
             connection.execute(
                 """
                 DELETE FROM achievement_awards
@@ -1441,13 +1446,13 @@ class AchievementStore:
             ).fetchone()
             if row is None:
                 connection.rollback()
-                raise LookupError("Achievement does not exist")
+                raise LookupError(discord_text('nhmisc_achievements.achievement_store.achievement_does_not_exist'))
             if row["kind"] != AchievementKind.BOOLEAN.value:
                 connection.rollback()
-                raise ValueError("Only boolean achievements can bind roles")
+                raise ValueError(discord_text('nhmisc_achievements.achievement_store.only_boolean_achievements_can_bind_roles'))
             if row["role_id"] is not None:
                 connection.rollback()
-                raise ValueError("Achievement already has a role binding")
+                raise ValueError(discord_text('nhmisc_achievements.achievement_store.achievement_already_has_a_role_binding'))
             role_owner = connection.execute(
                 """
                 SELECT 1
@@ -1458,7 +1463,7 @@ class AchievementStore:
             ).fetchone()
             if role_owner is not None:
                 connection.rollback()
-                raise ValueError("Role is already bound to an achievement")
+                raise ValueError(discord_text('nhmisc_achievements.achievement_store.role_is_already_bound_to_an_achievement'))
             connection.execute(
                 """
                 UPDATE achievement_definitions
@@ -1516,7 +1521,7 @@ class AchievementStore:
             ).fetchone()
             if row is None:
                 connection.rollback()
-                raise LookupError("Role is not bound to an achievement")
+                raise LookupError(discord_text('nhmisc_achievements.achievement_store.role_is_not_bound_to_an_achievement'))
             target_owner = connection.execute(
                 """
                 SELECT 1
@@ -1527,7 +1532,7 @@ class AchievementStore:
             ).fetchone()
             if target_owner is not None:
                 connection.rollback()
-                raise ValueError("Role is already bound to an achievement")
+                raise ValueError(discord_text('nhmisc_achievements.achievement_store.role_is_already_bound_to_an_achievement'))
             connection.execute(
                 """
                 UPDATE achievement_definitions
@@ -1575,7 +1580,7 @@ class AchievementStore:
         boolean_users: dict[str, tuple[int, ...]],
     ) -> DiscordSnapshotResult:
         if any(count < 0 for count in gate_tiers.values()):
-            raise ValueError("Gate tiers cannot be negative")
+            raise ValueError(discord_text('nhmisc_achievements.achievement_store.gate_tiers_cannot_be_negative'))
         now = datetime.now(timezone.utc).isoformat()
         changed_user_ids: set[int] = set()
         gate_users_changed = 0

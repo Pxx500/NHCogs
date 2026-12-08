@@ -11,11 +11,13 @@ from datetime import datetime, timezone
 
 import discord
 
+from NHCogs.messages import message as discord_text
+
 from .captcha import generate_challenge, render_challenge
 
 VERIFY_CUSTOM_ID = "honeypot:captcha:verify"
 INVITATION_LIFETIME_SECONDS = 25
-PANEL_TEXT = "Complete the quick check below to lift your account restriction"
+PANEL_TEXT = discord_text("honeypot_captcha.verification.complete_the_quick_check_below_to_lift")
 log = logging.getLogger("red.Honeypot.captcha")
 
 
@@ -51,7 +53,7 @@ def _question_payload(question, stage: int) -> dict:
     embed = discord.Embed()
     embed.set_image(url="attachment://quick-check.webp")
     return {
-        "content": f"Quick check: {stage + 1} of 2\n{question.prompt}",
+        "content": discord_text("honeypot_captcha.verification.quick_check_of_2", stage=stage + 1, prompt=question.prompt),
         "attachments": [discord.File(io.BytesIO(question.image_webp), filename="quick-check.webp")],
         "embed": embed,
     }
@@ -62,8 +64,7 @@ def _deadline_text(result) -> str:
     if deadline is None:
         return ""
     return (
-        f"\nYour existing ban deadline still applies: <t:{int(deadline.timestamp())}:F>,"
-        " even if you contact a moderator"
+        discord_text("honeypot_captcha.verification.your_existing_ban_deadline_still_applies_t", timestamp=int(deadline.timestamp()))
     )
 
 
@@ -78,13 +79,13 @@ async def show_result(cog, interaction, result) -> None:  # noqa: PLR0912 - expl
         embed = payload["embed"]
         view = CaptchaQuestionView(cog, interaction.guild.id, interaction.user.id, result)
     elif result.status == "incorrect":
-        content = "That answer wasn't correct, but you can try one more full check"
+        content = discord_text("honeypot_captcha.verification.that_answer_wasn_t_correct_but_you")
         view = CaptchaRetryView(cog, interaction.guild.id, interaction.user.id)
     elif result.status == "locked":
-        content = "You've used both attempts, DM a moderator for help" + _deadline_text(result)
+        content = discord_text("honeypot_captcha.verification.you_ve_used_both_attempts_dm_a") + _deadline_text(result)
     elif result.status == "preparing":
-        content = "We're preparing your check, try again shortly"
-        view = CaptchaRetryView(cog, interaction.guild.id, interaction.user.id, label="Check again")
+        content = discord_text("honeypot_captcha.verification.we_re_preparing_your_check_try_again")
+        view = CaptchaRetryView(cog, interaction.guild.id, interaction.user.id, label=discord_text("honeypot_captcha.verification.check_again"))
     elif result.status == "complete":
         try:
             await interaction.delete_original_response()
@@ -94,18 +95,18 @@ async def show_result(cog, interaction, result) -> None:  # noqa: PLR0912 - expl
             log.warning("Could not dismiss completed CAPTCHA: interaction=%s", interaction.id, exc_info=True)
         return
     elif result.status == "complete_restricted":
-        content = "You passed the check, DM a moderator to review your restriction"
+        content = discord_text("honeypot_captcha.verification.you_passed_the_check_dm_a_moderator")
     elif result.status == "release_pending":
-        content = "Your answers are correct but your restriction is still in place, try again shortly"
-        view = CaptchaRetryView(cog, interaction.guild.id, interaction.user.id, label="Check again")
+        content = discord_text("honeypot_captcha.verification.your_answers_are_correct_but_your_restriction")
+        view = CaptchaRetryView(cog, interaction.guild.id, interaction.user.id, label=discord_text("honeypot_captcha.verification.check_again"))
     elif result.status == "dry_run":
-        content = "Preview mode leaves your roles unchanged"
+        content = discord_text("honeypot_captcha.verification.preview_mode_leaves_your_roles_unchanged")
     elif result.status == "stale":
-        content = "Use Verify to open your current check because this one is no longer active"
+        content = discord_text("honeypot_captcha.verification.use_verify_to_open_your_current_check")
     elif result.status in {"error", "protected", "ambiguous"}:
-        content = "We couldn't complete your check, DM a moderator for help" + _deadline_text(result)
+        content = discord_text("honeypot_captcha.verification.we_couldn_t_complete_your_check_dm") + _deadline_text(result)
     else:
-        content = "A check isn't available for your restriction, DM a moderator for help"
+        content = discord_text("honeypot_captcha.verification.a_check_isn_t_available_for_your")
     await _edit_response(interaction,
         content=content,
         embed=embed,
@@ -118,7 +119,7 @@ async def show_result(cog, interaction, result) -> None:  # noqa: PLR0912 - expl
 async def _current_cog(interaction):
     cog = interaction.client.get_cog("Honeypot")
     if cog is None:
-        await _edit_response(interaction, content="Verification is temporarily unavailable. Please try Verify again shortly", view=None, attachments=[], embed=None)
+        await _edit_response(interaction, content=discord_text("honeypot_captcha.verification.verification_is_temporarily_unavailable_please_try_verify"), view=None, attachments=[], embed=None)
     return cog
 
 
@@ -137,7 +138,7 @@ class CaptchaView(discord.ui.View):
         log.error("CAPTCHA handler failed: interaction=%s", interaction.id,
                   exc_info=(type(error), error, error.__traceback__))
         self.cog._support.schedule_error(source="Honeypot", action="CAPTCHA interaction", error=error)
-        await _edit_response(interaction, content="We couldn't complete your check, DM a moderator for help", view=None, attachments=[], embed=None, allowed_mentions=discord.AllowedMentions.none())
+        await _edit_response(interaction, content=discord_text("honeypot_captcha.verification.we_couldn_t_complete_your_check_dm"), view=None, attachments=[], embed=None, allowed_mentions=discord.AllowedMentions.none())
 
 
 class CaptchaPracticeView(CaptchaView):
@@ -150,7 +151,7 @@ class CaptchaPracticeView(CaptchaView):
         self._consumed = False
         if questions is None:
             button = discord.ui.Button(
-                label="Try CAPTCHA" if failures == 0 else "Try again",
+                label=discord_text("honeypot_captcha.verification.try_captcha") if failures == 0 else discord_text("honeypot_captcha.verification.try_again"),
                 style=discord.ButtonStyle.primary,
                 custom_id=secrets.token_urlsafe(24),
             )
@@ -171,16 +172,16 @@ class CaptchaPracticeView(CaptchaView):
         await _acknowledge(interaction, thinking=invitation)
         if interaction.guild is None or interaction.guild.id != self.guild_id or interaction.user.id != self.user_id:
             if invitation:
-                await _edit_response(interaction, content="This practice is for the selected member only")
+                await _edit_response(interaction, content=discord_text("honeypot_captcha.verification.this_practice_is_for_the_selected_member"))
             return
         if self._consumed:
             if invitation:
-                await _edit_response(interaction, content="This practice has already started. Use your private question reply")
+                await _edit_response(interaction, content=discord_text("honeypot_captcha.verification.this_practice_has_already_started_use_your"))
             return
         # Claim before rendering so simultaneous clicks cannot start extra attempts.
         self._consumed = True
         next_view = None
-        payload = {"content": "Practice passed! No roles or restrictions were changed", "attachments": [], "embed": None}
+        payload = {"content": discord_text("honeypot_captcha.verification.practice_passed_no_roles_or_restrictions_were"), "attachments": [], "embed": None}
         if self.questions is None:
             def prepare():
                 return tuple((item["answer"], render_challenge(item)) for item in (generate_challenge(), generate_challenge()))
@@ -189,10 +190,10 @@ class CaptchaPracticeView(CaptchaView):
             next_view = CaptchaPracticeView(self.cog, self.guild_id, self.user_id, questions=questions, failures=self.failures)
         elif choice != self.questions[self.stage][0]:
             if self.failures == 0:
-                payload["content"] = "That answer wasn't correct. You can try one more full practice"
+                payload["content"] = discord_text("honeypot_captcha.verification.that_answer_wasn_t_correct_you_can")
                 next_view = CaptchaPracticeView(self.cog, self.guild_id, self.user_id, failures=1)
             else:
-                payload["content"] = "Both practice attempts are used up. Run the test command again to play again. No restrictions were changed"
+                payload["content"] = discord_text("honeypot_captcha.verification.both_practice_attempts_are_used_up_run")
         elif self.stage == 0:
             next_view = CaptchaPracticeView(self.cog, self.guild_id, self.user_id, questions=self.questions, stage=1, failures=self.failures)
         if next_view is not None and next_view.questions is not None:
@@ -207,7 +208,7 @@ class VerifyPanelView(CaptchaView):
     def __init__(self, cog) -> None:
         super().__init__(timeout=None)
         self.cog = cog
-        button = discord.ui.Button(label="Verify", style=discord.ButtonStyle.primary, custom_id=VERIFY_CUSTOM_ID)
+        button = discord.ui.Button(label=discord_text("honeypot_captcha.verification.verify"), style=discord.ButtonStyle.primary, custom_id=VERIFY_CUSTOM_ID)
         button.callback = self.verify
         self.add_item(button)
 
@@ -215,16 +216,18 @@ class VerifyPanelView(CaptchaView):
         # thinking=True creates a private reply rather than updating the public panel.
         await _acknowledge(interaction, thinking=True)
         if interaction.guild is None:
-            await _edit_response(interaction, content="Use Verify in the server")
+            await _edit_response(interaction, content=discord_text("honeypot_captcha.verification.use_verify_in_the_server"))
             return
         await _start(interaction)
 
 
 class CaptchaRetryView(CaptchaView):
-    def __init__(self, cog, guild_id: int, user_id: int, *, label="Try again") -> None:
+    def __init__(self, cog, guild_id: int, user_id: int, *, label: str | None = None) -> None:
         super().__init__(timeout=300)
         self.cog, self.guild_id, self.user_id = cog, guild_id, user_id
-        button = discord.ui.Button(label=label, style=discord.ButtonStyle.primary, custom_id=secrets.token_urlsafe(24))
+        button = discord.ui.Button(
+            label=label if label is not None else discord_text("honeypot_captcha.verification.try_again"),
+            style=discord.ButtonStyle.primary, custom_id=secrets.token_urlsafe(24))
         button.callback = self.retry
         self.add_item(button)
 

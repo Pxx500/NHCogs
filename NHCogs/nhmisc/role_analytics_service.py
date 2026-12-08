@@ -15,6 +15,7 @@ from NHCogs.gateway_capabilities import (
     member_count_within_drift,
     require,
 )
+from NHCogs.messages import message as discord_text
 
 from .role_analytics_store import (
     MemberSnapshot,
@@ -27,13 +28,21 @@ REST_FETCH_TIMEOUT_SECONDS = 300.0
 CHUNK_FAILURE_ALERT_COOLDOWN_SECONDS = 3600.0
 MAX_ERROR_REASON_LENGTH = 300
 _STAGE_LABELS = {
-    "fetching_members_rest": "fetching members via REST",
+    "checking_preconditions": discord_text("nhmisc_role_analytics.role_analytics_service.stage_checking_preconditions"),
+    "allocating_generation": discord_text("nhmisc_role_analytics.role_analytics_service.stage_allocating_generation"),
+    "pruning_old_generations": discord_text("nhmisc_role_analytics.role_analytics_service.stage_pruning_old_generations"),
+    "snapshotting_members": discord_text("nhmisc_role_analytics.role_analytics_service.stage_snapshotting_members"),
+    "writing_database": discord_text("nhmisc_role_analytics.role_analytics_service.stage_writing_database"),
+    "replaying_events": discord_text("nhmisc_role_analytics.role_analytics_service.stage_replaying_events"),
+    "chunking_members": discord_text("nhmisc_role_analytics.role_analytics_service.stage_chunking_members"),
+    "activating_generation": discord_text("nhmisc_role_analytics.role_analytics_service.stage_activating_generation"),
+    "fetching_members_rest": discord_text('nhmisc_role_analytics.role_analytics_service.fetching_members_via_rest'),
 }
 
 
 def _summarize_rest_error(error: BaseException) -> str:
     if isinstance(error, asyncio.TimeoutError):
-        return "REST member fetch timed out"
+        return discord_text('nhmisc_role_analytics.role_analytics_service.rest_member_fetch_timed_out')
     collapsed = " ".join(str(error).split())
     text = collapsed or type(error).__name__
     if len(text) <= MAX_ERROR_REASON_LENGTH:
@@ -42,7 +51,7 @@ def _summarize_rest_error(error: BaseException) -> str:
 
 
 def _format_cleared_chunk_note(cleared: bool) -> str:
-    return ", cleared stale discord.py chunk request," if cleared else ""
+    return discord_text('nhmisc_role_analytics.role_analytics_service.cleared_stale_discord_py_chunk_request') if cleared else ""
 
 
 class SyncAlreadyRunningError(RuntimeError):
@@ -63,7 +72,7 @@ class AnalyticsDisabledError(RuntimeError):
 
 class FullMemberRequestCooldownError(RuntimeError):
     def __init__(self, retry_after: float) -> None:
-        super().__init__("A full member request is still on cooldown")
+        super().__init__(discord_text('nhmisc_role_analytics.role_analytics_service.a_full_member_request_is_still_on'))
         self.retry_after = retry_after
 
 
@@ -141,11 +150,11 @@ class RoleAnalyticsService:
         )
         parts: list[str] = []
         if progress.member_count is not None:
-            parts.append(f"{progress.member_count:,} members")
+            parts.append(discord_text('nhmisc_role_analytics.role_analytics_service.members', member_count=progress.member_count))
         if progress.detail:
             parts.append(progress.detail)
-        parts.append(f"stage {stage_elapsed:.1f}s")
-        parts.append(f"total {total_elapsed:.1f}s")
+        parts.append(discord_text('nhmisc_role_analytics.role_analytics_service.stage_s', stage_elapsed=stage_elapsed))
+        parts.append(discord_text('nhmisc_role_analytics.role_analytics_service.total_s', total_elapsed=total_elapsed))
         return f"{stage_label} ({', '.join(parts)})"
 
     def _set_sync_stage(
@@ -178,7 +187,7 @@ class RoleAnalyticsService:
 
     def member_cache_issue(self, guild: Any) -> str | None:
         if getattr(guild, "unavailable", False):
-            return "Discord reports this server as unavailable"
+            return discord_text('nhmisc_role_analytics.role_analytics_service.discord_reports_this_server_as_unavailable')
         if bool(guild.chunked):
             return None
         guild_id = int(guild.id)
@@ -210,7 +219,7 @@ class RoleAnalyticsService:
         guild_id = int(guild.id)
         lock = self._sync_locks[guild_id]
         if lock.locked():
-            raise SyncAlreadyRunningError("A role synchronization is already running")
+            raise SyncAlreadyRunningError(discord_text('nhmisc_role_analytics.role_analytics_service.a_role_synchronization_is_already_running'))
 
         async with lock:
             started = self._monotonic()
@@ -297,10 +306,12 @@ class RoleAnalyticsService:
                 reason = _summarize_rest_error(error)
                 await self._notify_chunk_failure(
                     guild,
-                    f"Gateway member chunking timed out after "
-                    f"{rest_notice.chunk_elapsed:.1f}s{cleared_note} "
-                    f"and REST fallback could not activate sync: {reason}\n"
-                    "Restart the bot to reset Gateway chunking",
+                    discord_text(
+                        'nhmisc_role_analytics.role_analytics_service.gateway_member_chunking_timed_out_after_s',
+                        chunk_elapsed=rest_notice.chunk_elapsed,
+                        cleared_note=cleared_note,
+                        reason=reason,
+                    ),
                     severe=True,
                 )
             raise
@@ -325,11 +336,13 @@ class RoleAnalyticsService:
             )
             await self._notify_chunk_failure(
                 guild,
-                f"Gateway member chunking timed out after "
-                f"{rest_notice.chunk_elapsed:.1f}s{cleared_note} "
-                f"and completed via REST fallback ({rest_notice.member_count:,} "
-                f"members in {rest_notice.rest_elapsed:.1f}s)\n"
-                "Restart the bot if Gateway chunking keeps failing",
+                discord_text(
+                    'nhmisc_role_analytics.role_analytics_service.gateway_member_chunking_timed_out_after_s_2',
+                    chunk_elapsed=rest_notice.chunk_elapsed,
+                    cleared_note=cleared_note,
+                    member_count=rest_notice.member_count,
+                    rest_elapsed=rest_notice.rest_elapsed,
+                ),
                 severe=False,
             )
         elapsed = self._monotonic() - started
@@ -390,7 +403,7 @@ class RoleAnalyticsService:
             manual=manual,
             generation=generation,
             member_count=len(members),
-            detail=f"{membership_count:,} memberships",
+            detail=discord_text('nhmisc_role_analytics.role_analytics_service.memberships', membership_count=membership_count),
         )
         await self._store.write_generation(guild_id, generation, members)
         self._log.info(
@@ -453,7 +466,7 @@ class RoleAnalyticsService:
         guild_id = int(guild.id)
         state = await self._store.get_state(guild_id)
         if not manual and not state.enabled:
-            raise AnalyticsDisabledError("Role analytics are disabled")
+            raise AnalyticsDisabledError(discord_text('nhmisc_role_analytics.role_analytics_service.role_analytics_are_disabled'))
         try:
             require(self._bot, "members")
         except GatewayCapabilityUnavailable as error:
@@ -467,9 +480,9 @@ class RoleAnalyticsService:
                 getattr(getattr(self._bot, "intents", None), "members", False)
             )
             reason = (
-                "Discord has not granted the Server Members intent"
+                discord_text('nhmisc_role_analytics.role_analytics_service.discord_has_not_granted_the_server_members')
                 if intents_members
-                else "the Server Members intent is disabled in bot configuration"
+                else discord_text('nhmisc_role_analytics.role_analytics_service.the_server_members_intent_is_disabled_in')
             )
             raise MemberIntentRequiredError(reason) from error
         if getattr(guild, "unavailable", False):
@@ -480,7 +493,7 @@ class RoleAnalyticsService:
                 "member_cache_incomplete",
             )
             raise MemberCacheUnavailableError(
-                "Discord reports this server as unavailable"
+                discord_text('nhmisc_role_analytics.role_analytics_service.discord_reports_this_server_as_unavailable')
             )
 
         needs_member_request = force_fresh or not bool(guild.chunked)
@@ -574,12 +587,14 @@ class RoleAnalyticsService:
         if not callable(fetch_members):
             await self._notify_chunk_failure(
                 guild,
-                f"Gateway member chunking timed out after {chunk_elapsed:.1f}s{cleared_note} "
-                "and REST member fetch is unavailable\n"
-                "Restart the bot to reset Gateway chunking",
+                discord_text(
+                    'nhmisc_role_analytics.role_analytics_service.gateway_member_chunking_timed_out_after_s_3',
+                    chunk_elapsed=chunk_elapsed,
+                    cleared_note=cleared_note,
+                ),
                 severe=True,
             )
-            raise MemberCacheUnavailableError("Fetching the member list timed out")
+            raise MemberCacheUnavailableError(discord_text('nhmisc_role_analytics.role_analytics_service.fetching_the_member_list_timed_out'))
 
         self._log.warning(
             "Role analytics Gateway chunk timed out for guild %s after %.1fs "
@@ -620,7 +635,7 @@ class RoleAnalyticsService:
             raw_members = self._resolve_complete_members(
                 guild,
                 rest_members,
-                source_label="REST member fetch",
+                source_label=discord_text('nhmisc_role_analytics.role_analytics_service.rest_member_fetch'),
             )
         except MemberIntentRequiredError:
             raise
@@ -628,13 +643,19 @@ class RoleAnalyticsService:
             reason = _summarize_rest_error(error)
             await self._notify_chunk_failure(
                 guild,
-                f"Gateway member chunking timed out after {chunk_elapsed:.1f}s{cleared_note} "
-                f"and REST fallback failed: {reason}\n"
-                "Restart the bot to reset Gateway chunking",
+                discord_text(
+                    'nhmisc_role_analytics.role_analytics_service.gateway_member_chunking_timed_out_after_s_4',
+                    chunk_elapsed=chunk_elapsed,
+                    cleared_note=cleared_note,
+                    reason=reason,
+                ),
                 severe=True,
             )
             raise MemberCacheUnavailableError(
-                f"Gateway chunk timed out and REST fallback failed: {reason}"
+                discord_text(
+                    'nhmisc_role_analytics.role_analytics_service.gateway_chunk_timed_out_and_rest_fallback',
+                    reason=reason,
+                )
             ) from error
 
         rest_elapsed = self._monotonic() - rest_started
@@ -802,14 +823,14 @@ class RoleAnalyticsService:
         try:
             require(self._bot, "members")
         except GatewayCapabilityUnavailable as error:
-            raise MemberIntentRequiredError("The members intent is unavailable") from error
+            raise MemberIntentRequiredError(discord_text('nhmisc_role_analytics.role_analytics_service.the_members_intent_is_unavailable')) from error
         if getattr(guild, "unavailable", False):
             raise MemberCacheUnavailableError(
-                "Discord reports this server as unavailable"
+                discord_text('nhmisc_role_analytics.role_analytics_service.discord_reports_this_server_as_unavailable')
             )
         if expected_token is not None and self._cache_token(guild) != expected_token:
             raise MemberCacheUnavailableError(
-                "Discord member cache was invalidated during synchronization"
+                discord_text('nhmisc_role_analytics.role_analytics_service.discord_member_cache_was_invalidated_during_synchronization')
             )
 
     def _resolve_complete_members(
@@ -817,7 +838,7 @@ class RoleAnalyticsService:
         guild: Any,
         chunked_members: Any = None,
         *,
-        source_label: str = "Discord chunk",
+        source_label: str = discord_text('nhmisc_role_analytics.role_analytics_service.discord_chunk'),
     ) -> tuple[Any, ...]:
         self._require_sync_active(guild)
         members = complete_guild_members(guild, chunked_members)
@@ -1080,7 +1101,7 @@ class RoleAnalyticsService:
                     try:
                         require(self._bot, "members")
                     except GatewayCapabilityUnavailable as error:
-                        raise MemberIntentRequiredError("The members intent is unavailable") from error
+                        raise MemberIntentRequiredError(discord_text('nhmisc_role_analytics.role_analytics_service.the_members_intent_is_unavailable')) from error
                     self._set_sync_stage(
                         guild_id,
                         "activating_generation",

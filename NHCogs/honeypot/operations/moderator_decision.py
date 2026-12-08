@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING
 
 import discord
 
+from NHCogs.messages import message as discord_text
+
 from ..detection_cases import (
     OPERATION_RESULT_KICK_MISSING,
     OPERATION_RESULT_KICK_OUTCOME_UNKNOWN,
@@ -44,7 +46,7 @@ async def apply_moderator_ignore(
         now,
     )
     if operation is None:
-        raise ValueError("detection case is already resolving or resolved")
+        raise ValueError(discord_text("honeypot_case_review.moderator_decision.detection_case_is_already_resolving_or_resolved"))
     if snapshot is not None:
         cog._deactivate_forward_purge(
             snapshot.case.guild_id, snapshot.case.user_id
@@ -120,7 +122,7 @@ async def _execute_moderator_action(
         member,
         effect_started_at,
         guild_settings,
-        reason=f"Honeypot review: {action.value.title()}",
+        reason=discord_text("honeypot_case_review.moderator_decision.honeypot_review", title=action.value.title()),
         origin=ModerationOrigin.MANUAL,
         action=action.value,
         moderator=moderator,

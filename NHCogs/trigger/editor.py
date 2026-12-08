@@ -6,6 +6,8 @@ from dataclasses import asdict, replace
 import discord
 from redbot.core import commands
 
+from NHCogs.messages import message as msg
+
 from ..editor_threads import (
     EDITOR_TIMEOUT_SECONDS,
     EditorThreadActivity,
@@ -25,7 +27,7 @@ def channel_list(guild, channels):
         channel.mention if (channel := guild.get_channel(item)) else f"`{item}`"
         for item in sorted(channels)
     )
-    return ", ".join(entries) or "No channels"
+    return ", ".join(entries) or msg("trigger.editor.no_channels")
 
 
 async def notice(interaction, text):
@@ -38,15 +40,26 @@ async def notice(interaction, text):
 
 
 def rule_embed(guild, rule):
-    embed = discord.Embed(title=rule.name or "New trigger")
+    embed = discord.Embed(title=rule.name or msg("trigger.editor.new_trigger"))
     if rule.id:
-        embed.add_field(name="ID", value=f"id:{rule.id}")
-    embed.add_field(name="State", value="Enabled" if rule.enabled else "Disabled")
-    embed.add_field(name="Phrase", value=(rule.phrase or "Not set")[:1024], inline=False)
+        embed.add_field(
+            name=msg("trigger.editor.id"), value=msg("trigger.editor.id_value", id=rule.id)
+        )
     embed.add_field(
-        name="Channel whitelist", value=channel_list(guild, rule.channels)[:1024], inline=False
+        name=msg("trigger.editor.state"),
+        value=msg("trigger.editor.enabled") if rule.enabled else msg("trigger.editor.disabled"),
     )
-    embed.description = rule.response or "No response set"
+    embed.add_field(
+        name=msg("trigger.editor.phrase"),
+        value=(rule.phrase or msg("trigger.editor.not_set"))[:1024],
+        inline=False,
+    )
+    embed.add_field(
+        name=msg("trigger.editor.channel_whitelist"),
+        value=channel_list(guild, rule.channels)[:1024],
+        inline=False,
+    )
+    embed.description = rule.response or msg("trigger.editor.no_response")
     return embed
 
 
@@ -84,9 +97,9 @@ class Editor(discord.ui.View):
         self.submitting = False
         self.deadline = None
         for field, label, maximum in (
-            ("name", "Name", NAME_LIMIT),
-            ("phrase", "Phrase", PHRASE_LIMIT),
-            ("response", "Response", MAX_RESPONSE),
+            ("name", msg("trigger.editor.name"), NAME_LIMIT),
+            ("phrase", msg("trigger.editor.phrase"), PHRASE_LIMIT),
+            ("response", msg("trigger.editor.response"), MAX_RESPONSE),
         ):
             button = discord.ui.Button(label=label, row=0)
 
@@ -100,15 +113,15 @@ class Editor(discord.ui.View):
 
     async def interaction_check(self, interaction):
         if interaction.user.id != self.owner:
-            await notice(interaction, "Only the moderator who opened this editor can change it")
+            await notice(interaction, msg("trigger.editor.not_owner"))
             return False
         if not await self.cog.authorized(interaction):
             return False
         if self.closed or self.is_finished():
-            await notice(interaction, "This editor has closed")
+            await notice(interaction, msg("trigger.editor.closed"))
             return False
         if self.submitting:
-            await notice(interaction, "The editor is busy")
+            await notice(interaction, msg("trigger.editor.busy"))
             return False
         self.touch()
         self.thread_activity.touch(self.thread)
@@ -120,9 +133,13 @@ class Editor(discord.ui.View):
         )
 
     def dashboard_embed(self):
-        return discord.Embed(title="Trigger editor" if self.original else "New trigger")
+        return discord.Embed(
+            title=msg("trigger.editor.editor_title")
+            if self.original
+            else msg("trigger.editor.new_trigger")
+        )
 
-    @discord.ui.button(label="View draft", row=2)
+    @discord.ui.button(label=msg("trigger.editor.view_draft"), row=2)
     async def preview(self, interaction, button):
         await interaction.response.send_message(
             embed=rule_embed(self.thread.guild, self.draft), ephemeral=True, allowed_mentions=QUIET
@@ -130,7 +147,7 @@ class Editor(discord.ui.View):
 
     @discord.ui.select(
         cls=discord.ui.ChannelSelect,
-        placeholder="Add or remove channels",
+        placeholder=msg("trigger.editor.select_channels"),
         channel_types=[discord.ChannelType.text, discord.ChannelType.news],
         min_values=1,
         max_values=25,
@@ -143,17 +160,17 @@ class Editor(discord.ui.View):
         )
         await self.refresh(interaction)
 
-    @discord.ui.button(label="Clear channels", row=2)
+    @discord.ui.button(label=msg("trigger.editor.clear_channels"), row=2)
     async def clear(self, interaction, button):
         self.draft = replace(self.draft, channels=())
         await self.refresh(interaction)
 
-    @discord.ui.button(label="Change state", row=2)
+    @discord.ui.button(label=msg("trigger.editor.change_state"), row=2)
     async def state(self, interaction, button):
         self.draft = replace(self.draft, enabled=not self.draft.enabled)
         await self.refresh(interaction)
 
-    @discord.ui.button(label="Save", style=discord.ButtonStyle.success, row=3)
+    @discord.ui.button(label=msg("trigger.editor.save"), style=discord.ButtonStyle.success, row=3)
     async def save(self, interaction, button):
         if self.closed or self.submitting:
             return
@@ -161,7 +178,7 @@ class Editor(discord.ui.View):
         draft = self.draft
         try:
             await interaction.response.defer()
-            subject = f"trigger `{draft.name}`"
+            subject = msg("trigger.editor.subject", name=draft.name)
             async with record_editor_save(
                 self.cog.support, self.thread, self.owner, subject,
                 before=self.original,
@@ -173,7 +190,11 @@ class Editor(discord.ui.View):
         else:
             self._close()
             retained = await complete_editor_save(
-                self.thread, receipt, f"{subject} (id:{saved.id})", self.owner, saved.revision
+                self.thread,
+                receipt,
+                msg("trigger.editor.saved_subject", subject=subject, id=saved.id),
+                self.owner,
+                saved.revision,
             )
             if retained:
                 await self._archive(retained)
@@ -181,7 +202,7 @@ class Editor(discord.ui.View):
             self.submitting = False
             self.touch()
 
-    @discord.ui.button(label="Cancel", row=3)
+    @discord.ui.button(label=msg("trigger.editor.cancel"), row=3)
     async def cancel(self, interaction, button):
         if self.submitting or self.closed:
             return
@@ -189,8 +210,8 @@ class Editor(discord.ui.View):
         try:
             await interaction.response.defer()
             self._close()
-            if not await delete_editor_thread(self.thread, "Trigger editor cancelled"):
-                await self._archive("Cancelled, but the editor thread could not be deleted")
+            if not await delete_editor_thread(self.thread, msg("trigger.editor.cancel_reason")):
+                await self._archive(msg("trigger.editor.archive_error"))
         finally:
             self.submitting = False
             self.touch()
@@ -232,7 +253,7 @@ class Editor(discord.ui.View):
             self.touch()
             return
         try:
-            await self.finish("Timed out")
+            await self.finish(msg("trigger.editor.timed_out"))
         except discord.HTTPException as error:
             self.cog.support.schedule_error(
                 source="MessageTriggers",

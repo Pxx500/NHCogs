@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 
 import discord
 
+from NHCogs.messages import message as discord_text
 from NHCogs.storage import finish_thread
 
 from . import joinwatch_state
@@ -26,7 +27,9 @@ from .settings import DEFAULTS
 WAVE_BATCH_SIZE = 5
 WAVE_INTERVAL_SECONDS = 10
 WAVE_RETENTION_DAYS = 90
-NOTIFICATION_TEXT = "Please complete the verification below"
+# This value is persisted and identifies restriction failures for reconciliation.
+RESTRICTION_OUTCOME_UNCERTAIN = "Restriction outcome needs moderator reconciliation"
+NOTIFICATION_TEXT = discord_text("honeypot_joinwatch.waves.please_complete_the_verification_below")
 CRITICAL_CONFIGURATION = (
     "joinwatch_auto_role_id", "joinwatch_auto_role_timer_minutes", "joinwatch_auto_role_action",
     "joinwatch_auto_role_enabled",
@@ -78,19 +81,19 @@ class JoinwatchWaves:
     async def status(self, guild, wave_id):
         record = (await self._records(guild)).get(wave_id)
         if record is None:
-            raise ValueError("This wave is no longer available")
+            raise ValueError(discord_text("honeypot_joinwatch.waves.this_wave_is_no_longer_available"))
         return record
 
     @staticmethod
     def _authorize(record, moderator_id, can_manage_messages):
         if record["moderator_id"] != moderator_id or not can_manage_messages:
-            raise PermissionError("Only the moderator who opened this preview can confirm it")
+            raise PermissionError(discord_text("honeypot_joinwatch.waves.only_the_moderator_who_opened_this_preview"))
 
     async def preview(self, guild, criteria: GroupCriteria, moderator_id, *, now=None, persist=True):
         observed = now or datetime.now(timezone.utc)
         history = await self._history(guild)
         if not history["observations"] and persist:
-            raise ValueError("Import first-join history before preparing a historical wave")
+            raise ValueError(discord_text("honeypot_joinwatch.waves.import_first_join_history_before_preparing_a"))
         matching = await asyncio.to_thread(historical_matches, history, criteria)
         record = {
             "id": uuid.uuid4().hex, "moderator_id": moderator_id, "status": "preview",
@@ -99,7 +102,7 @@ class JoinwatchWaves:
             "history_revision": history.get("import_revision", 0),
             "configuration": await self._configuration(guild),
             "sources": copy.deepcopy(history["sources"]),
-            "source": ", ".join(item["source"] for item in history["sources"]) or "live observations",
+            "source": ", ".join(item["source"] for item in history["sources"]) or discord_text("honeypot_joinwatch.waves.live_observations"),
             "complete": bool(history["sources"]) and all(item["complete"] for item in history["sources"]),
             "matching_present": 0, "already": 0, "excluded": 0, "new": 0,
             "excluded_reasons": {}, "targets": [], "entries": {},
@@ -133,12 +136,12 @@ class JoinwatchWaves:
         self._authorize(record, moderator_id, can_manage_messages)
         observed = now or datetime.now(timezone.utc)
         if utc_timestamp(record["expires_at"]) <= observed:
-            raise ValueError("This preview expired. Prepare a fresh preview")
+            raise ValueError(discord_text("honeypot_joinwatch.waves.this_preview_expired_prepare_a_fresh_preview"))
         history = await self._history(guild)
         if record["history_revision"] != history.get("import_revision", 0):
-            raise ValueError("Imported history changed. Prepare a fresh preview")
+            raise ValueError(discord_text("honeypot_joinwatch.waves.imported_history_changed_prepare_a_fresh_preview"))
         if record["configuration"] != await self._configuration(guild):
-            raise ValueError("Verification settings changed. Prepare a fresh preview")
+            raise ValueError(discord_text("honeypot_joinwatch.waves.verification_settings_changed_prepare_a_fresh_preview"))
 
     async def confirm(self, guild, wave_id, moderator_id, can_manage_messages, *, now=None):
         async with self._lock(guild):
@@ -149,7 +152,7 @@ class JoinwatchWaves:
             await self.validate_preview(guild, record, moderator_id, can_manage_messages, now=now)
             await self.cog._joinwatch_verification.check_configuration(guild)
             if any(wave["status"] in ACTIVE_WAVE_STATUSES for wave in (await self._records(guild)).values()):
-                raise ValueError("Another historical wave owns the queue. Finish or roll it back first")
+                raise ValueError(discord_text("honeypot_joinwatch.waves.another_historical_wave_owns_the_queue_finish"))
             record["status"] = "running" if record["targets"] else "completed"
             record["confirmed_at"] = (now or datetime.now(timezone.utc)).isoformat()
             record["entries"] = {uid: {"status": "queued"} for uid in record["targets"]}
@@ -182,7 +185,7 @@ class JoinwatchWaves:
             if record["status"] == "finished":
                 return record
             if record["status"] != "completed":
-                raise ValueError("Wait for the wave to complete before marking it finished")
+                raise ValueError(discord_text("honeypot_joinwatch.waves.wait_for_the_wave_to_complete_before"))
             record["status"] = "finished"
             record.pop("rollback", None)
             await self._save(guild, record)
@@ -195,13 +198,13 @@ class JoinwatchWaves:
             if record["status"] != "paused":
                 return record
             if record["configuration"] != await self._configuration(guild):
-                raise ValueError("Verification settings changed. Restore the confirmed configuration before resuming")
+                raise ValueError(discord_text("honeypot_joinwatch.waves.verification_settings_changed_restore_the_confirmed_configuration"))
             await self.cog._joinwatch_verification.check_configuration(guild)
             await self._reconcile(guild, record)
             for uid, entry in record["entries"].items():
                 if entry["status"] in {"uncertain", "notifying", "enrolling", "releasing"}:
                     await self._save(guild, record)
-                    raise ValueError(f"An interrupted effect for member {uid} needs moderator reconciliation before resuming")
+                    raise ValueError(discord_text("honeypot_joinwatch.waves.an_interrupted_effect_for_member_needs_moderator", uid=uid))
             record["status"] = "running"
             record.pop("error", None)
             await self._save(guild, record)
@@ -215,7 +218,7 @@ class JoinwatchWaves:
             if entry["status"] not in {"uncertain", "enrolling"}:
                 continue
             if (entry.get("reason") == "error" and entry.get("incident_id")
-                    and record.get("error") == "Restriction outcome needs moderator reconciliation"):
+                    and record.get("error") == RESTRICTION_OUTCOME_UNCERTAIN):
                 outcome = await self.cog._joinwatch_verification.reconcile_failed_wave_assignment(
                     guild, int(uid), record["id"], entry.get("incident_id"), record["configuration"]["joinwatch_auto_role_id"]
                 )
@@ -249,7 +252,7 @@ class JoinwatchWaves:
                         if entry["status"] == "notifying":
                             entry["reason"] = "notification_outcome_unknown"
                         entry["status"] = "uncertain"
-                        record["error"] = "Interrupted effect needs moderator reconciliation"
+                        record["error"] = discord_text("honeypot_joinwatch.waves.interrupted_effect_needs_moderator_reconciliation")
                 await self._save(guild, record)
             if not records:
                 self._mark_guild_idle(guild.id, coord, before_gen)
@@ -264,7 +267,7 @@ class JoinwatchWaves:
         async with self._lock(guild):
             record = await self.status(guild, wave_id)
             if record["configuration"] != await self._configuration(guild):
-                record.update(status="paused", error="Verification settings changed")
+                record.update(status="paused", error=discord_text("honeypot_joinwatch.waves.verification_settings_changed"))
                 await self._save(guild, record)
             if record["status"] != "running":
                 return False
@@ -282,12 +285,12 @@ class JoinwatchWaves:
                 return False
             entry = record["entries"][uid]
             if record["configuration"] != await self._configuration(guild):
-                record.update(status="paused", error="Verification settings changed")
+                record.update(status="paused", error=discord_text("honeypot_joinwatch.waves.verification_settings_changed"))
                 await self._save(guild, record)
                 return False
             if prepared.status != "ready" or not activate:
                 if prepared.status != "ready":
-                    record.update(status="paused", error=f"Question preparation: {prepared.status}")
+                    record.update(status="paused", error=discord_text("honeypot_joinwatch.waves.question_preparation", status=prepared.status))
                     await self._save(guild, record)
                 return False
             await lifecycle.check_configuration(guild)
@@ -302,7 +305,7 @@ class JoinwatchWaves:
                 entry.update(status="skipped", reason=result.status)
             else:
                 entry.update(status="uncertain", reason=result.status)
-                record.update(status="paused", error="Restriction outcome needs moderator reconciliation")
+                record.update(status="paused", error=RESTRICTION_OUTCOME_UNCERTAIN)
             await self._save(guild, record)
             return result.status == "enrolled"
 
@@ -319,7 +322,7 @@ class JoinwatchWaves:
                 await self.cog._joinwatch_verification.prepare_enrollment(member, source="wave", reasons=("group",), wave_id=record["id"])
             elif not any(role.id == active["role_id"] for role in member.roles):
                 entry.update(status="uncertain", reason="active_role_missing")
-                record.update(status="paused", error="An active restriction needs moderator reconciliation")
+                record.update(status="paused", error=discord_text("honeypot_joinwatch.waves.an_active_restriction_needs_moderator_reconciliation"))
                 break
             else:
                 selected.append(uid)
@@ -342,7 +345,7 @@ class JoinwatchWaves:
                 return False
             channel = guild.get_channel(record["configuration"]["captcha_channel"])
             if channel is None:
-                record.update(status="paused", error="Verification channel unavailable")
+                record.update(status="paused", error=discord_text("honeypot_joinwatch.waves.verification_channel_unavailable"))
                 await self._save(guild, record)
                 return False
             for uid in selected:
@@ -359,7 +362,7 @@ class JoinwatchWaves:
             except Exception:
                 for uid in selected:
                     record["entries"][uid].update(status="uncertain", reason="notification_outcome_unknown")
-                record.update(status="paused", error="Notification outcome unknown. Do not retry the ping")
+                record.update(status="paused", error=discord_text("honeypot_joinwatch.waves.notification_outcome_unknown_do_not_retry_the"))
                 await self._save(guild, record)
                 raise
             for uid in selected:
@@ -419,13 +422,13 @@ class JoinwatchWaves:
                 self._idle_guilds.pop(guild.id, None)
                 cooling_down = bool(record.get("last_batch_at")) and (observed - utc_timestamp(record["last_batch_at"])).total_seconds() < WAVE_INTERVAL_SECONDS
                 if record["configuration"] != await self._configuration(guild):
-                    record.update(status="paused", error="Verification settings changed")
+                    record.update(status="paused", error=discord_text("honeypot_joinwatch.waves.verification_settings_changed"))
                     await self._save(guild, record)
                     return record
                 try:
                     await self.cog._joinwatch_verification.check_configuration(guild)
                 except Exception:
-                    record.update(status="paused", error="Verification configuration is unavailable")
+                    record.update(status="paused", error=discord_text("honeypot_joinwatch.waves.verification_configuration_is_unavailable"))
                     await self._save(guild, record)
                     raise
                 queued = [] if any(entry["status"] == "enrolled" for entry in record["entries"].values()) else [uid for uid, entry in record["entries"].items() if entry["status"] in {"queued", "preparing"}][:WAVE_BATCH_SIZE]
@@ -437,7 +440,7 @@ class JoinwatchWaves:
             except Exception:
                 async with self._lock(guild):
                     failed = await self.status(guild, record["id"])
-                    failed.update(status="paused", error="Wave execution failed. Check moderator diagnostics")
+                    failed.update(status="paused", error=discord_text("honeypot_joinwatch.waves.wave_execution_failed_check_moderator_diagnostics"))
                     await self._save(guild, failed)
                 raise
             async with self._lock(guild):
@@ -455,7 +458,7 @@ class JoinwatchWaves:
             record = await self.status(guild, wave_id)
             self._authorize(record, moderator_id, can_manage_messages)
             if record["status"] == "finished":
-                raise ValueError("This wave is finished and can no longer be rolled back")
+                raise ValueError(discord_text("honeypot_joinwatch.waves.this_wave_is_finished_and_can_no"))
             targets = []
             for uid, entry in record["entries"].items():
                 active = await self.cog._joinwatch_verification.inspect_id(guild, int(uid))
@@ -474,10 +477,10 @@ class JoinwatchWaves:
             record = await self.status(guild, wave_id)
             self._authorize(record, moderator_id, can_manage_messages)
             if record["status"] == "finished":
-                raise ValueError("This wave is finished and can no longer be rolled back")
+                raise ValueError(discord_text("honeypot_joinwatch.waves.this_wave_is_finished_and_can_no"))
             rollback = record.get("rollback")
             if not rollback or rollback["token"] != confirmation_token or utc_timestamp(rollback["expires_at"]) <= (now or datetime.now(timezone.utc)):
-                raise ValueError("Rollback confirmation expired or changed")
+                raise ValueError(discord_text("honeypot_joinwatch.waves.rollback_confirmation_expired_or_changed"))
             record["status"] = "rolling_back"
             await self._save(guild, record)
             await self.cog._joinwatch_verification.cancel_wave_preparation(guild, wave_id)
@@ -491,13 +494,13 @@ class JoinwatchWaves:
                 try:
                     result = await self.cog._joinwatch_verification.release_id(guild, int(uid), incident_id=target["incident_id"], outcome="rollback")
                 except Exception:
-                    record.update(status="paused", error="Rollback outcome needs moderator reconciliation")
+                    record.update(status="paused", error=discord_text("honeypot_joinwatch.waves.rollback_outcome_needs_moderator_reconciliation"))
                     record["entries"][uid]["status"] = "uncertain"
                     await self._save(guild, record)
                     raise
                 if result.status not in {"released", "retained", "complete", "complete_restricted", "completed", "verified", "stale"}:
                     record["entries"][uid].update(status="uncertain", reason=result.status)
-                    record.update(status="paused", error="Rollback release needs moderator reconciliation")
+                    record.update(status="paused", error=discord_text("honeypot_joinwatch.waves.rollback_release_needs_moderator_reconciliation"))
                     await self._save(guild, record)
                     return record
                 record["entries"][uid]["status"] = "released"
@@ -515,7 +518,7 @@ class JoinwatchWaves:
                 if record["moderator_id"] == user_id:
                     record["moderator_id"] = 0
                     if record["status"] == "running":
-                        record.update(status="paused", error="Wave moderator data was deleted")
+                        record.update(status="paused", error=discord_text("honeypot_joinwatch.waves.wave_moderator_data_was_deleted"))
                 record["targets"] = [target for target in record["targets"] if target != uid]
                 record["entries"].pop(uid, None)
                 record["excluded_reasons"].pop(uid, None)

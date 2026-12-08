@@ -6,6 +6,8 @@ import discord
 from redbot.core import commands
 from redbot.core.utils.chat_formatting import pagify
 
+from NHCogs.messages import message as discord_text
+
 from .captcha_views import (
     INVITATION_LIFETIME_SECONDS,
     PANEL_TEXT,
@@ -22,14 +24,14 @@ def _private(cog, ctx) -> bool:
 
 async def config_captcha(cog, ctx) -> None:
     configured = GuildSettings.from_mapping(await cog.config.guild(ctx.guild).all())
-    await cog._send_config_dump(ctx, "CAPTCHA", [
-        ("Configuration", "\n".join((
-            f"New joins: {str(configured.joinwatch_captcha_enabled).lower()}",
-            f"Role (JoinWatch): {cog._format_role_setting(ctx.guild, configured.joinwatch_auto_role_id)}",
-            f"Channel: {cog._format_channel_setting(ctx.guild, configured.captcha_channel)}",
-            f"Moderator log: {cog._format_channel_setting(ctx.guild, configured.captcha_log_channel)}",
-            f"Panel: {'Published' if configured.captcha_panel_message_id else 'Not configured'}",
-            "Two full attempts, two questions per attempt. Existing deadlines still apply",
+    await cog._send_config_dump(ctx, discord_text("honeypot_captcha.commands.captcha"), [
+        (discord_text("honeypot_captcha.commands.configuration"), "\n".join((
+            discord_text("honeypot_captcha.commands.new_joins", lower=str(configured.joinwatch_captcha_enabled).lower()),
+            discord_text("honeypot_captcha.commands.role_joinwatch", role_setting=cog._format_role_setting(ctx.guild, configured.joinwatch_auto_role_id)),
+            discord_text("honeypot_captcha.commands.channel", channel_setting=cog._format_channel_setting(ctx.guild, configured.captcha_channel)),
+            discord_text("honeypot_captcha.commands.moderator_log", channel_setting=cog._format_channel_setting(ctx.guild, configured.captcha_log_channel)),
+            discord_text("honeypot_captcha.commands.panel", value=discord_text("honeypot_captcha.commands.published") if configured.captcha_panel_message_id else discord_text("honeypot_captcha.commands.not_configured")),
+            discord_text("honeypot_captcha.commands.two_full_attempts_two_questions_per_attempt"),
         )))
     ])
 
@@ -43,13 +45,13 @@ async def check_configuration(cog, guild) -> None:
 
 async def panel(cog, ctx) -> None:
     if not _private(cog, ctx):
-        await ctx.send("Run this command in a private moderator channel")
+        await ctx.send(discord_text("honeypot_captcha.commands.run_this_command_in_a_private_moderator"))
         return
     config = cog.config.guild(ctx.guild)
     channel_id = await config.captcha_channel()
     channel = cog._get_text_channel_or_thread(ctx.guild, channel_id)
     if channel is None:
-        raise commands.UserFeedbackCheckFailure("Configure a CAPTCHA channel first")
+        raise commands.UserFeedbackCheckFailure(discord_text("honeypot_captcha.commands.configure_a_captcha_channel_first"))
     missing = cog._missing_channel_permissions(ctx.guild, channel, send_messages=True, read_history=True)
     if missing:
         raise commands.UserFeedbackCheckFailure(missing)
@@ -64,14 +66,14 @@ async def panel(cog, ctx) -> None:
             old_message = None
         if old_message is not None:
             if old_channel_id != channel_id:
-                raise commands.UserFeedbackCheckFailure("The existing panel is in another channel. Move it deliberately before publishing another panel")
+                raise commands.UserFeedbackCheckFailure(discord_text("honeypot_captcha.commands.the_existing_panel_is_in_another_channel"))
             await old_message.edit(content=PANEL_TEXT, view=view, allowed_mentions=discord.AllowedMentions.none())
-            await ctx.send("The existing CAPTCHA panel is ready", allowed_mentions=discord.AllowedMentions.none())
+            await ctx.send(discord_text("honeypot_captcha.commands.the_existing_captcha_panel_is_ready"), allowed_mentions=discord.AllowedMentions.none())
             return
     message = await channel.send(PANEL_TEXT, view=view, allowed_mentions=discord.AllowedMentions.none())
     await config.captcha_panel_channel_id.set(channel.id)
     await config.captcha_panel_message_id.set(message.id)
-    await ctx.send("CAPTCHA panel published", allowed_mentions=discord.AllowedMentions.none())
+    await ctx.send(discord_text("honeypot_captcha.commands.captcha_panel_published"), allowed_mentions=discord.AllowedMentions.none())
 
 
 async def restore_panels(cog) -> None:
@@ -107,49 +109,49 @@ async def verification_route(cog, guild):
     channel = cog._get_text_channel_or_thread(guild, await config.captcha_channel())
     role = guild.get_role(await config.get_raw("joinwatch_auto_role_id"))
     if channel is None or role is None:
-        raise commands.UserFeedbackCheckFailure("Configure a CAPTCHA channel and restriction role first")
+        raise commands.UserFeedbackCheckFailure(discord_text("honeypot_captcha.commands.configure_a_captcha_channel_and_restriction_role"))
     return channel, role
 
 
 async def _require_member(cog, ctx, member_id, private, route) -> str:
     member = await cog._get_member_or_fetch(ctx.guild, member_id)
     if member is None:
-        raise commands.UserFeedbackCheckFailure("Couldn't find that member on this server")
+        raise commands.UserFeedbackCheckFailure(discord_text("honeypot_captcha.commands.couldn_t_find_that_member_on_this"))
     channel, role = route
     if not can_read_panel_after_assignment(channel, member, role):
         if private:
-            raise commands.UserFeedbackCheckFailure("This member is denied access to the CAPTCHA panel")
-        return "Verification is unavailable"
+            raise commands.UserFeedbackCheckFailure(discord_text("honeypot_captcha.commands.this_member_is_denied_access_to_the"))
+        return discord_text("honeypot_captcha.commands.verification_is_unavailable")
     result = await cog._joinwatch_verification.enroll_member(member, source="manual", moderator_id=ctx.author.id)
     if result.status != "enrolled":
         if not private:
-            return "No new verification was started"
+            return discord_text("honeypot_captcha.commands.no_new_verification_was_started")
         statuses = {
-            "active": "This check is already active or being prepared, with the same deadline and penalty",
-            "pending": "A restriction is already pending, so check its CAPTCHA status",
-            "protected": "This member is protected or is a bot",
-            "ambiguous": "This member already has a separate restriction",
-            "verified": "This member is already verified",
-            "dry_run": "Dry-run mode is enabled",
-            "preparing": "CAPTCHA questions are being prepared, so try again shortly",
+            "active": discord_text("honeypot_captcha.commands.this_check_is_already_active_or_being"),
+            "pending": discord_text("honeypot_captcha.commands.a_restriction_is_already_pending_so_check"),
+            "protected": discord_text("honeypot_captcha.commands.this_member_is_protected_or_is_a"),
+            "ambiguous": discord_text("honeypot_captcha.commands.this_member_already_has_a_separate_restriction"),
+            "verified": discord_text("honeypot_captcha.commands.this_member_is_already_verified"),
+            "dry_run": discord_text("honeypot_captcha.commands.dry_run_mode_is_enabled"),
+            "preparing": discord_text("honeypot_captcha.commands.captcha_questions_are_being_prepared_so_try"),
         }
-        detail = statuses.get(result.status, "Couldn't confirm a new ban deadline, so check the moderator log and role permissions")
+        detail = statuses.get(result.status, discord_text("honeypot_captcha.commands.couldn_t_confirm_a_new_ban_deadline"))
         if result.status == "active":
             entry = await cog._joinwatch_verification.inspect(member)
             if entry and entry.get("test"):
-                detail = "This member already has a CAPTCHA test that can't ban them"
+                detail = discord_text("honeypot_captcha.commands.this_member_already_has_a_captcha_test")
         return detail
     deadline = f"<t:{int(result.deadline.timestamp())}:R>"
     if await send_invitation(channel, member, deadline):
-        return "Captcha is active, ping sent"
-    return "Verification is active but I couldn't confirm the ping"
+        return discord_text("honeypot_captcha.commands.captcha_is_active_ping_sent")
+    return discord_text("honeypot_captcha.commands.verification_is_active_but_i_couldn_t")
 
 
 async def send_invitation(channel, member, deadline, *, ban_on_expiry=True):
-    consequence = " to avoid a ban" if ban_on_expiry else ""
+    consequence = discord_text("honeypot_captcha.commands.to_avoid_a_ban") if ban_on_expiry else ""
     try:
         await channel.send(
-            f"<@{member.id}>, please use Verify in this channel before the deadline ({deadline}){consequence}",
+            discord_text("honeypot_captcha.commands.please_use_verify_in_this_channel_before", member_id=member.id, deadline=deadline, consequence=consequence),
             delete_after=INVITATION_LIFETIME_SECONDS,
             allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=[member], replied_user=False),
         )
@@ -165,7 +167,7 @@ async def require(cog, ctx, member_id, *others):
     except commands.UserFeedbackCheckFailure:
         if private:
             raise
-        await ctx.send("Verification is unavailable")
+        await ctx.send(discord_text("honeypot_captcha.commands.verification_is_unavailable"))
         return
     ids = tuple(dict.fromkeys((member_id, *others)))
     lines = []
@@ -183,51 +185,51 @@ async def require(cog, ctx, member_id, *others):
 
 async def test(cog, ctx, member) -> None:
     if member.bot:
-        await ctx.send("Bots can't take the CAPTCHA test", allowed_mentions=discord.AllowedMentions.none())
+        await ctx.send(discord_text("honeypot_captcha.commands.bots_can_t_take_the_captcha_test"), allowed_mentions=discord.AllowedMentions.none())
         return
     if await cog._is_protected_member(member):
         await ctx.send(
-            "This member is protected from restrictions, but can still try the CAPTCHA",
+            discord_text("honeypot_captcha.commands.this_member_is_protected_from_restrictions_but"),
             view=CaptchaPracticeView(cog, ctx.guild.id, member.id),
             allowed_mentions=discord.AllowedMentions.none(),
         )
         return
     result = await cog._joinwatch_verification.enroll_test(member, moderator_id=ctx.author.id)
     descriptions = {
-        "active": "This member already has an active check. It hasn't been reset",
-        "pending": "This member has a pending role assignment. It hasn't been reset",
-        "ambiguous": "This member already has a restriction outside this check. It hasn't been changed",
-        "unavailable": "The test can't start. Check the configured JoinWatch role and the bot's role permissions",
-        "protected": "This member is now protected from restrictions. Run the command again to try the CAPTCHA without role changes",
-        "preparing": "Test check registered. The member can use Verify while the questions prepare",
-        "enrolled": "Test check registered. The member can use Verify",
-        "question": "Test check ready. The member can use Verify",
-        "complete": "Test check ready. The member can use Verify",
-        "dry_run": "Test is in dry-run mode. No role changes were made",
+        "active": discord_text("honeypot_captcha.commands.this_member_already_has_an_active_check"),
+        "pending": discord_text("honeypot_captcha.commands.this_member_has_a_pending_role_assignment"),
+        "ambiguous": discord_text("honeypot_captcha.commands.this_member_already_has_a_restriction_outside"),
+        "unavailable": discord_text("honeypot_captcha.commands.the_test_can_t_start_check_the"),
+        "protected": discord_text("honeypot_captcha.commands.this_member_is_now_protected_from_restrictions"),
+        "preparing": discord_text("honeypot_captcha.commands.test_check_registered_the_member_can_use"),
+        "enrolled": discord_text("honeypot_captcha.commands.test_check_registered_the_member_can_use_2"),
+        "question": discord_text("honeypot_captcha.commands.test_check_ready_the_member_can_use"),
+        "complete": discord_text("honeypot_captcha.commands.test_check_ready_the_member_can_use"),
+        "dry_run": discord_text("honeypot_captcha.commands.test_is_in_dry_run_mode_no"),
     }
-    await ctx.send(descriptions.get(result.status, "The test couldn't be started"), allowed_mentions=discord.AllowedMentions.none())
+    await ctx.send(descriptions.get(result.status, discord_text("honeypot_captcha.commands.the_test_couldn_t_be_started")), allowed_mentions=discord.AllowedMentions.none())
 
 
 async def status(cog, ctx, member) -> None:
     if not _private(cog, ctx):
-        await ctx.send("Run this command in a private moderator channel")
+        await ctx.send(discord_text("honeypot_captcha.commands.run_this_command_in_a_private_moderator"))
         return
     result = await cog._joinwatch_verification.inspect(member, include_interrupted=True)
     if not result:
-        await ctx.send("No active check for this member", allowed_mentions=discord.AllowedMentions.none())
+        await ctx.send(discord_text("honeypot_captcha.commands.no_active_check_for_this_member"), allowed_mentions=discord.AllowedMentions.none())
         return
     rows = [f"{key.replace('_', ' ').capitalize()}: {value}" for key, value in result.items()]
-    await cog._send_config_dump(ctx, "Member check", [("Current state", "\n".join(rows))])
+    await cog._send_config_dump(ctx, discord_text("honeypot_captcha.commands.member_check"), [(discord_text("honeypot_captcha.commands.current_state"), "\n".join(rows))])
 
 
 async def resolve(cog, ctx, member, reason: str) -> None:
     if not _private(cog, ctx):
-        await ctx.send("Run this command in a private moderator channel")
+        await ctx.send(discord_text("honeypot_captcha.commands.run_this_command_in_a_private_moderator"))
         return
     result = await cog._joinwatch_verification.release(member, outcome="manual", moderator_id=ctx.author.id, reason=reason)
     messages = {
-        "complete": "The member's check is resolved",
-        "complete_restricted": "The check is resolved, but an independent restriction remains",
-        "role_review": "Check who assigned the restriction role. If it belongs only to this interrupted check, remove it and run resolve again",
+        "complete": discord_text("honeypot_captcha.commands.the_member_s_check_is_resolved"),
+        "complete_restricted": discord_text("honeypot_captcha.commands.the_check_is_resolved_but_an_independent"),
+        "role_review": discord_text("honeypot_captcha.commands.check_who_assigned_the_restriction_role_if"),
     }
-    await ctx.send(messages.get(result.status, "The check couldn't be resolved. Review the current restriction"), allowed_mentions=discord.AllowedMentions.none())
+    await ctx.send(messages.get(result.status, discord_text("honeypot_captcha.commands.the_check_couldn_t_be_resolved_review")), allowed_mentions=discord.AllowedMentions.none())

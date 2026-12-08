@@ -5,11 +5,16 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
+from NHCogs.messages import message as discord_text
+
 from .detection_cases import (
+    HONEYPOT_CHANNEL_SIGNAL,
+    HONEYPOT_IMAGE_SIGNAL,
     OPERATION_RESULT_AMBIGUOUS_ROLE_OWNERSHIP,
     OPERATION_RESULT_CHANNEL_UNAVAILABLE,
     OPERATION_RESULT_KICK_OUTCOME_UNKNOWN,
     OPERATION_RESULT_UNSUPPORTED_CHANNEL,
+    REVIEW_UPLOAD_LIMIT_ERROR,
     AttachmentKey,
     AttachmentRecord,
     CaseSnapshot,
@@ -34,19 +39,18 @@ _DECISIONS = {
 }
 _IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp", ".gif")
 _DELETE_STATUS_LABELS = {
-    DeleteStatus.PENDING: "Deletion not attempted yet",
-    DeleteStatus.PLANNED: "Would be deleted (dry run)",
-    DeleteStatus.DELETED: "Deleted",
-    DeleteStatus.ALREADY_GONE: "Already gone",
-    DeleteStatus.FORBIDDEN: "Could not delete: missing permissions",
-    DeleteStatus.TRANSIENT_FAILURE: "Could not delete: temporary Discord error",
+    DeleteStatus.PENDING: discord_text("honeypot_case_review.summary.deletion_not_attempted_yet"),
+    DeleteStatus.PLANNED: discord_text("honeypot_case_review.summary.would_be_deleted_dry_run"),
+    DeleteStatus.DELETED: discord_text("honeypot_case_review.summary.deleted"),
+    DeleteStatus.ALREADY_GONE: discord_text("honeypot_case_review.summary.already_gone"),
+    DeleteStatus.FORBIDDEN: discord_text("honeypot_case_review.summary.could_not_delete_missing_permissions"),
+    DeleteStatus.TRANSIENT_FAILURE: discord_text("honeypot_case_review.summary.could_not_delete_temporary_discord_error"),
 }
 
 
 def _message_review_line(message: MessageRecord) -> str:
     return (
-        f"Message {message.sequence} in <#{message.channel_id}>: "
-        f"{_DELETE_STATUS_LABELS[message.delete_status]}"
+        discord_text("honeypot_case_review.summary.message_in", sequence=message.sequence, channel_id=message.channel_id, delete_status=_DELETE_STATUS_LABELS[message.delete_status])
     )
 
 
@@ -58,16 +62,16 @@ def _cached_purge_status(operation: OperationRecord) -> str:
     if delete_status is not None:
         return _DELETE_STATUS_LABELS[delete_status]
     if operation.result == OPERATION_RESULT_CHANNEL_UNAVAILABLE:
-        return "Could not delete: channel unavailable"
+        return discord_text("honeypot_case_review.summary.could_not_delete_channel_unavailable")
     if operation.result == OPERATION_RESULT_UNSUPPORTED_CHANNEL:
-        return "Could not delete: unsupported channel"
+        return discord_text("honeypot_case_review.summary.could_not_delete_unsupported_channel")
     if operation.status is OperationStatus.PENDING:
-        return "Waiting for deletion"
+        return discord_text("honeypot_case_review.summary.waiting_for_deletion")
     if operation.status is OperationStatus.RUNNING:
-        return "Deletion in progress"
+        return discord_text("honeypot_case_review.summary.deletion_in_progress")
     if operation.status in {OperationStatus.FAILED, OperationStatus.ABANDONED}:
-        return "Could not complete cleanup. See bot logs"
-    return "Cleanup completed"
+        return discord_text("honeypot_case_review.summary.could_not_complete_cleanup_see_bot_logs")
+    return discord_text("honeypot_case_review.summary.cleanup_completed")
 
 
 def case_custom_id(case_id: str, group: str, action: str) -> str:
@@ -109,7 +113,7 @@ def validate_image_review_action(
     if action == "fp" and (
         not items or not all(item.detector_matched for item in items)
     ):
-        raise ValueError("FP is only available for images flagged by the detector")
+        raise ValueError(discord_text("honeypot_case_review.summary.fp_is_only_available_for_images_flagged"))
 
 
 def bulk_image_confirmation_label(
@@ -117,10 +121,10 @@ def bulk_image_confirmation_label(
 ) -> str:
     validate_image_review_action(items, action)
     if action == "fp":
-        return "Confirm All FP"
+        return discord_text("honeypot_case_review.summary.confirm_all_fp")
     if all(item.detector_matched for item in items):
-        return "Confirm All TP"
-    return "Confirm Add all"
+        return discord_text("honeypot_case_review.summary.confirm_all_tp")
+    return discord_text("honeypot_case_review.summary.confirm_add_all")
 
 
 @dataclass(frozen=True)
@@ -222,7 +226,7 @@ class CaseReviewService:
                 item.decision == decision for item in feedback_items
             ):
                 return snapshot
-            raise ValueError("case has no unresolved image evidence")
+            raise ValueError(discord_text("honeypot_case_review.summary.case_has_no_unresolved_image_evidence"))
         await asyncio.to_thread(
             self._store.apply_attachment_decisions,
             case_id,
@@ -262,7 +266,7 @@ class CaseReviewService:
                 item.decision == decision for item in feedback_items
             ):
                 return snapshot
-            raise ValueError("message has no unresolved image evidence")
+            raise ValueError(discord_text("honeypot_case_review.summary.message_has_no_unresolved_image_evidence"))
         await asyncio.to_thread(
             self._store.apply_attachment_decisions,
             case_id,
@@ -281,7 +285,7 @@ class CaseReviewService:
             None,
         )
         if item is None:
-            raise ValueError("attachment is not captured image evidence")
+            raise ValueError(discord_text("honeypot_case_review.summary.attachment_is_not_captured_image_evidence"))
         validate_image_review_action((item,), action)
         await asyncio.to_thread(
             self._store.apply_attachment_decisions,
@@ -308,7 +312,7 @@ class CaseReviewService:
         expected = set(expected_keys)
         selected = tuple(item for item in items if item.key in expected)
         if {item.key for item in selected} != expected:
-            raise ValueError("confirmed image evidence is no longer available")
+            raise ValueError(discord_text("honeypot_case_review.summary.confirmed_image_evidence_is_no_longer_available"))
         return selected
 
     @staticmethod
@@ -350,11 +354,11 @@ def case_feedback_items(snapshot: CaseSnapshot) -> tuple[CaseFeedbackItem, ...]:
 
 
 def _signal_reason(detector: str, reason: str) -> str:
-    if (
-        detector == "honeypot"
-        and reason == "Message posted in a configured honeypot channel"
-    ):
-        return "Posted in honeypot channel"
+    if detector == "honeypot":
+        if reason == HONEYPOT_CHANNEL_SIGNAL:
+            return discord_text("honeypot_case_review.summary.posted_in_honeypot_channel")
+        if reason == HONEYPOT_IMAGE_SIGNAL:
+            return discord_text("honeypot_detection.moderation.known_suspicious_image_match")
     return reason
 
 
@@ -372,13 +376,14 @@ def _signal_reasons_by_message(snapshot: CaseSnapshot) -> dict[int, list[str]]:
             [],
         )
         for raw_reason in persisted_signal.signal.reason.splitlines():
-            reason = _signal_reason(detector, raw_reason.strip())
+            reason = raw_reason.strip()
             if not reason or (
                 detector == "honeypot"
                 and persisted_signal.message_sequence in image_message_sequences
-                and reason == "Known suspicious image match"
+                and reason == HONEYPOT_IMAGE_SIGNAL
             ):
                 continue
+            reason = _signal_reason(detector, reason)
             if reason not in reasons:
                 reasons.append(reason)
     return reasons_by_message
@@ -426,8 +431,7 @@ def render_timeline(snapshot: CaseSnapshot) -> CaseTimelineProjection:
         for message in sorted(snapshot.messages, key=lambda item: item.sequence)
     )
     cached_purge_notes = tuple(
-        f"Cached purge {index}: <#{operation.idempotency_key.rsplit(':', 2)[-2]}>: "
-        f"{_cached_purge_status(operation)}"
+        discord_text("honeypot_case_review.summary.cached_purge", index=index, rsplit=operation.idempotency_key.rsplit(':', 2)[-2], cached_purge_status=_cached_purge_status(operation))
         for index, operation in enumerate(
             (
                 operation
@@ -459,8 +463,7 @@ def render_timeline(snapshot: CaseSnapshot) -> CaseTimelineProjection:
         )
     )
     evidence_notes = tuple(
-        f"Evidence unavailable for message {attachment.message_sequence}, "
-        f"attachment {attachment.position + 1} ({attachment.filename})"
+        discord_text("honeypot_case_review.summary.evidence_unavailable_for_message_attachment", message_sequence=attachment.message_sequence, position=attachment.position + 1, filename=attachment.filename)
         for attachment in snapshot.attachments
         if attachment.capture_status in {"capture_failed", "capture_timeout"}
     )
@@ -470,12 +473,12 @@ def render_timeline(snapshot: CaseSnapshot) -> CaseTimelineProjection:
 
 def _resolution_label(resolution: str) -> str:
     labels = {
-        "ignore": "Ignore",
-        "kick": "Kick",
-        "ban": "Ban",
-        "images:tp": "All TP",
-        "images:fp": "All FP",
-        "images:ignore": "All ignored",
+        "ignore": discord_text("honeypot_case_review.summary.ignore"),
+        "kick": discord_text("honeypot_case_review.summary.kick"),
+        "ban": discord_text("honeypot_case_review.summary.ban"),
+        "images:tp": discord_text("honeypot_case_review.summary.all_tp"),
+        "images:fp": discord_text("honeypot_case_review.summary.all_fp"),
+        "images:ignore": discord_text("honeypot_case_review.summary.all_ignored"),
     }
     return labels.get(resolution, resolution.replace("_", " ").capitalize())
 
@@ -483,34 +486,39 @@ def _resolution_label(resolution: str) -> str:
 def _operation_warning(operation: OperationRecord) -> str:
     if operation.result == OPERATION_RESULT_KICK_OUTCOME_UNKNOWN:
         return (
-            "The previous kick outcome could not be confirmed, so the operation "
-            "was not retried. Review it manually"
+            discord_text("honeypot_case_review.summary.the_previous_kick_outcome_could_not_be")
         )
     if operation.result == OPERATION_RESULT_AMBIGUOUS_ROLE_OWNERSHIP:
         return (
-            "Bot could not confirm that this case applied the temporary mute role. "
-            "Review it manually"
+            discord_text("honeypot_case_review.summary.bot_could_not_confirm_that_this_case")
         )
     if operation.operation_type == OperationType.ROLE_RELEASE:
-        return "Temporary mute could not be removed. See bot logs"
+        return discord_text("honeypot_case_review.summary.temporary_mute_could_not_be_removed_see")
     if operation.operation_type == OperationType.ROLE_APPLY:
         if operation.status is OperationStatus.FAILED:
-            return "Temporary mute could not be applied; retry scheduled. See bot logs"
-        return "Temporary mute could not be applied. Review it manually"
+            return discord_text("honeypot_case_review.summary.temporary_mute_could_not_be_applied_retry")
+        return discord_text("honeypot_case_review.summary.temporary_mute_could_not_be_applied_review")
     if operation.operation_type in {
         OperationType.MODERATION_ACTION,
         OperationType.MODERATOR_BAN,
         OperationType.MODERATOR_KICK,
     }:
-        return "Moderation action failed. See bot logs"
-    return "Case publication failed. See bot logs"
+        return discord_text("honeypot_case_review.summary.moderation_action_failed_see_bot_logs")
+    return discord_text("honeypot_case_review.summary.case_publication_failed_see_bot_logs")
 
 
 def _publication_warning(attachment: AttachmentRecord) -> str:
     error = attachment.publication_error or ""
-    if "review destination upload limit" in error:
-        return f"{attachment.filename}: {error}"
-    return f"{attachment.filename}: Could not publish evidence. See bot logs"
+    if REVIEW_UPLOAD_LIMIT_ERROR in error:
+        prefix, suffix = "attachment exceeds the ", f" MiB {REVIEW_UPLOAD_LIMIT_ERROR}"
+        if error.startswith(prefix) and error.endswith(suffix):
+            return discord_text(
+                "honeypot_case_review.summary.evidence_exceeds_upload_limit",
+                filename=attachment.filename,
+                limit_mib=error[len(prefix):-len(suffix)],
+            )
+        return discord_text("honeypot_case_review.summary.evidence_upload_error", filename=attachment.filename, error=error)
+    return discord_text("honeypot_case_review.summary.could_not_publish_evidence_see_bot_logs", filename=attachment.filename)
 
 
 def _moderation_state(
@@ -533,13 +541,13 @@ def _moderation_state(
         if moderation.result is not None and moderation.result.startswith("planned_"):
             moderation_status = (
                 moderation.result.removeprefix("planned_").capitalize()
-                + " planned (dry run)"
+                + discord_text("honeypot_case_review.summary.planned_dry_run")
             )
         elif moderation.status is OperationStatus.SUCCEEDED:
             moderation_status = (action or "action").replace("_", " ").capitalize()
             moderation_actions = ()
         elif moderation.status in {OperationStatus.FAILED, OperationStatus.ABANDONED}:
-            moderation_status = "Action failed. See bot logs"
+            moderation_status = discord_text("honeypot_case_review.summary.action_failed_see_bot_logs")
             if (
                 moderation.status is OperationStatus.FAILED
                 and moderation.operation_type
@@ -554,7 +562,7 @@ def _moderation_state(
             ):
                 moderation_actions = ()
         else:
-            moderation_status = "Action pending"
+            moderation_status = discord_text("honeypot_case_review.summary.action_pending")
             moderation_actions = ()
     else:
         moderation_status = "none"
@@ -568,8 +576,8 @@ def _image_resolution_line(
     fallback_reviewer_id: int | None,
 ) -> str | None:
     decision_labels = {
-        "true_positive": "TP",
-        "false_positive": "FP",
+        "true_positive": discord_text("honeypot_case_review.summary.tp"),
+        "false_positive": discord_text("honeypot_case_review.summary.fp"),
         "ignored": "ignored",
     }
     reviewed = tuple(
@@ -584,7 +592,7 @@ def _image_resolution_line(
             (decision, count) for decision, count in counts.items() if count
         )
         if len(present) == 1:
-            summary = f"All {decision_labels[present[0][0]]}"
+            summary = discord_text("honeypot_case_review.summary.all", present=decision_labels[present[0][0]])
         else:
             summary = ", ".join(
                 f"{count} {decision_labels[decision]}"
@@ -613,7 +621,7 @@ def _image_resolution_line(
         visible = reviewer_ids[:3]
         reviewers = ", ".join(f"<@{reviewer_id}>" for reviewer_id in visible)
         if len(reviewer_ids) > len(visible):
-            reviewers += f", +{len(reviewer_ids) - len(visible)} more"
+            reviewers += discord_text("honeypot_case_review.summary.more_reviewers", count=len(reviewer_ids) - len(visible))
         summary += f" ({reviewers})"
     return summary
 
@@ -641,9 +649,9 @@ def _case_resolution_lines(
         )
         action_line = _resolution_label(action)
         if resolution.startswith("planned_"):
-            action_line += " (dry run)"
+            action_line += discord_text("honeypot_case_review.summary.dry_run")
         elif operation is not None and operation.operation_type == OperationType.MODERATION_ACTION:
-            action_line += " (automatically)"
+            action_line += discord_text("honeypot_case_review.summary.automatic_resolution")
         else:
             actor_id = (
                 operation.actor_id
@@ -661,7 +669,7 @@ def _case_resolution_lines(
     if action_line is not None or image_line is not None:
         return tuple(line for line in (action_line, image_line) if line is not None)
     if resolution == "expired":
-        return ("Expired automatically",)
+        return (discord_text("honeypot_case_review.summary.expired_automatically"),)
     return (_resolution_label(resolution),)
 
 
@@ -674,15 +682,15 @@ def _summary_signal_lines(
     for message in sorted_messages[:3]:
         reasons = reasons_by_message.get(message.sequence, ())
         summary_signal_lines_list.append(
-            f"Message {message.sequence} · <#{message.channel_id}>:"
+            discord_text("honeypot_case_review.summary.message", sequence=message.sequence, channel_id=message.channel_id)
         )
         visible_reasons = [" ".join(reason.split()) for reason in reasons[:2]]
         if not visible_reasons:
-            visible_reasons.append("Detection signal recorded")
+            visible_reasons.append(discord_text("honeypot_case_review.summary.detection_signal_recorded"))
         remaining = max(0, len(reasons) - len(visible_reasons))
         for index, reason in enumerate(visible_reasons):
             suffix = (
-                f" (+{remaining} more)"
+                discord_text("honeypot_case_review.summary.more_reasons", count=remaining)
                 if remaining and index == len(visible_reasons) - 1
                 else ""
             )
@@ -690,7 +698,7 @@ def _summary_signal_lines(
             summary_signal_lines_list.append(f"{reason[:available]}{suffix}")
     if len(sorted_messages) > 3:
         summary_signal_lines_list.append(
-            f"+{len(sorted_messages) - 3} additional messages in thread"
+            discord_text("honeypot_case_review.summary.additional_messages_in_thread", sorted_messages_count=len(sorted_messages) - 3)
         )
     return tuple(summary_signal_lines_list)
 
@@ -707,18 +715,18 @@ def _optional_summary_fields(
     """Build the summary embed fields that only appear when they have something to say."""
     optional_fields: list[CaseReviewField] = []
     if include_moderation and moderation_status != "none":
-        optional_fields.append(CaseReviewField("Moderation:", moderation_status))
+        optional_fields.append(CaseReviewField(discord_text("honeypot_case_review.summary.moderation"), moderation_status))
     if sum(item.decision is None for item in feedback_items) > 25:
         optional_fields.append(CaseReviewField(
-            "Review required:",
-            "Too many images for one menu\nReview them in the thread",
+            discord_text("honeypot_case_review.summary.review_required"),
+            discord_text("honeypot_case_review.summary.too_many_images_for_one_menu_review"),
         ))
     if incomplete_evidence:
-        optional_fields.append(CaseReviewField("Evidence:", "Capture incomplete"))
+        optional_fields.append(CaseReviewField(discord_text("honeypot_case_review.summary.evidence"), discord_text("honeypot_case_review.summary.capture_incomplete")))
     if needs_attention:
-        warning_lines += ("Staff attention required",)
+        warning_lines += (discord_text("honeypot_case_review.summary.staff_attention_required"),)
     if warning_lines:
-        optional_fields.extend(_field_chunks("Warnings:", warning_lines))
+        optional_fields.extend(_field_chunks(discord_text("honeypot_case_review.summary.warnings"), warning_lines))
     return tuple(optional_fields)
 
 
@@ -734,32 +742,32 @@ def _case_description(
     identity_lines.append(f"<@{snapshot.case.user_id}> ({snapshot.case.user_id})")
     if subject is not None and subject.account_created_at is not None:
         identity_lines.append(
-            f"Account created <t:{int(subject.account_created_at.timestamp())}:R>"
+            discord_text("honeypot_case_review.summary.account_created_t_r", timestamp=int(subject.account_created_at.timestamp()))
         )
     if subject is not None and subject.guild_joined_at is not None:
         identity_lines.append(
-            f"Joined server <t:{int(subject.guild_joined_at.timestamp())}:R>"
+            discord_text("honeypot_case_review.summary.joined_server_t_r", timestamp=int(subject.guild_joined_at.timestamp()))
         )
     status_labels = {
-        "pending": "Open",
-        "resolving": "Resolving",
-        "resolved": "Closed",
-        "expired": "Expired",
+        "pending": discord_text("honeypot_case_review.summary.open"),
+        "resolving": discord_text("honeypot_case_review.summary.resolving"),
+        "resolved": discord_text("honeypot_case_review.summary.closed"),
+        "expired": discord_text("honeypot_case_review.summary.expired"),
     }
     display_status = (
-        "Awaiting classification"
+        discord_text("honeypot_case_review.summary.awaiting_classification")
         if awaiting_classification
         else status_labels.get(snapshot.case.status.value, snapshot.case.status.value)
     )
-    identity_lines.append(f"Status: {display_status}")
-    standard_lines = [f"Messages: {len(snapshot.messages)}"]
+    identity_lines.append(discord_text("honeypot_case_review.summary.status", display_status=display_status))
+    standard_lines = [discord_text("honeypot_case_review.summary.messages", messages_count=len(snapshot.messages))]
     if snapshot.case.status.value in {"pending", "resolving"}:
         standard_lines.append(
-            f"Expires: <t:{int(snapshot.case.expires_at.timestamp())}:R>"
+            discord_text("honeypot_case_review.summary.expires_t_r", timestamp=int(snapshot.case.expires_at.timestamp()))
         )
     standard_lines.append("")
     if summary_signal_lines:
-        standard_lines.append("Signals:")
+        standard_lines.append(discord_text("honeypot_case_review.summary.signals"))
         standard_lines.extend(summary_signal_lines)
     return "\n".join(identity_lines + standard_lines)[:4096]
 
@@ -804,8 +812,7 @@ def render_case(snapshot: CaseSnapshot) -> CaseReviewProjection:
         and any(item.decision is None for item in feedback_items)
     )
     feedback_lines = tuple(
-        f"{item.message_sequence}.{item.position + 1} {item.filename}: "
-        f"{item.decision or 'pending'}"
+        discord_text("honeypot_case_review.summary.image_feedback_row", message_sequence=item.message_sequence, position=item.position + 1, filename=item.filename, value=item.decision or discord_text("honeypot_case_review.summary.feedback_pending"))
         for item in feedback_items
     )
     cached_purge_operations = tuple(
@@ -844,12 +851,11 @@ def render_case(snapshot: CaseSnapshot) -> CaseReviewProjection:
             and operation.status.value in {"failed", "abandoned"}
         )
     ) + tuple(
-        f"Evidence unavailable for message {attachment.message_sequence}, "
-        f"attachment {attachment.position + 1} ({attachment.filename})"
+        discord_text("honeypot_case_review.summary.evidence_unavailable_for_message_attachment", message_sequence=attachment.message_sequence, position=attachment.position + 1, filename=attachment.filename)
         for attachment in snapshot.attachments
         if attachment.capture_status in {"capture_failed", "capture_timeout"}
     )
-    title = "Detection case"
+    title = discord_text("honeypot_case_review.summary.detection_case")
     subject = snapshot.subject
     resolution_lines = _case_resolution_lines(
         snapshot,
@@ -933,14 +939,14 @@ def _field_chunks(name: str, lines: tuple[str, ...]) -> tuple[CaseReviewField, .
         for piece in pieces:
             added = len(piece) + (1 if current else 0)
             if current and current_size + added > _EMBED_FIELD_VALUE_LIMIT:
-                chunks.append(CaseReviewField(name if not chunks else f"{name} (continued)", "\n".join(current)))
+                chunks.append(CaseReviewField(name if not chunks else discord_text("honeypot_case_review.summary.continued_field", name=name), "\n".join(current)))
                 current = []
                 current_size = 0
                 added = len(piece)
             current.append(piece)
             current_size += added
     if current:
-        chunks.append(CaseReviewField(name if not chunks else f"{name} (continued)", "\n".join(current)))
+        chunks.append(CaseReviewField(name if not chunks else discord_text("honeypot_case_review.summary.continued_field", name=name), "\n".join(current)))
     return tuple(chunks)
 
 
@@ -959,28 +965,28 @@ def _bounded_field_pages(
 ) -> tuple[tuple[CaseReviewField, ...], ...]:
     fields: list[CaseReviewField] = []
     if case_summary:
-        fields.append(CaseReviewField("Case details:", case_summary))
+        fields.append(CaseReviewField(discord_text("honeypot_case_review.summary.case_details"), case_summary))
     if resolution_lines:
-        fields.extend(_field_chunks("Resolution:", resolution_lines))
+        fields.extend(_field_chunks(discord_text("honeypot_case_review.summary.resolution"), resolution_lines))
     fields.extend(optional_fields)
     for name, lines in (
-        ("Signals:", signal_lines),
-        ("Messages:", message_lines),
-        ("Cached purge:", cached_purge_lines),
-        ("Publication warnings:", publication_warning_lines),
-        ("Operation warnings:", operation_warning_lines),
-        ("Image feedback:", feedback_lines),
+        (discord_text("honeypot_case_review.summary.signals"), signal_lines),
+        (discord_text("honeypot_case_review.summary.messages_2"), message_lines),
+        (discord_text("honeypot_case_review.summary.cached_purge_2"), cached_purge_lines),
+        (discord_text("honeypot_case_review.summary.publication_warnings"), publication_warning_lines),
+        (discord_text("honeypot_case_review.summary.operation_warnings"), operation_warning_lines),
+        (discord_text("honeypot_case_review.summary.image_feedback"), feedback_lines),
     ):
         fields.extend(_field_chunks(name, lines))
     pages: list[tuple[CaseReviewField, ...]] = []
     current: list[CaseReviewField] = []
-    budget = 6000 - len("Detection case") - 4096
+    budget = 6000 - len(discord_text("honeypot_case_review.summary.detection_case")) - 4096
     for field in fields:
         size = len(field.name) + len(field.value)
         if current and (len(current) == _EMBED_FIELD_LIMIT or size > budget):
             pages.append(tuple(current))
             current = []
-            budget = 6000 - len("Detection case") - 4096
+            budget = 6000 - len(discord_text("honeypot_case_review.summary.detection_case")) - 4096
         current.append(field)
         budget -= size
     if current:

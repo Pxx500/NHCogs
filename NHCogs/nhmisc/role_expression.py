@@ -4,6 +4,8 @@ import re
 from dataclasses import dataclass
 from typing import TypeAlias
 
+from NHCogs.messages import message as discord_text
+
 
 class RoleExpressionSyntaxError(ValueError):
     """Raised when a role expression cannot be parsed."""
@@ -63,7 +65,7 @@ def _tokenize(text: str) -> list[tuple[str, int | str | None]]:
         if match is None:
             if text[position:].isspace():
                 break
-            raise RoleExpressionSyntaxError("Invalid role expression")
+            raise RoleExpressionSyntaxError(discord_text('nhmisc_role_analytics.role_expression.invalid_role_expression'))
         position = match.end()
         kind = match.lastgroup
         if kind == "mention":
@@ -73,10 +75,10 @@ def _tokenize(text: str) -> list[tuple[str, int | str | None]]:
         elif kind == "word":
             operator = match.group("word").upper()
             if operator not in {"NOT", "AND", "OR"}:
-                raise RoleExpressionSyntaxError("Unknown operator")
+                raise RoleExpressionSyntaxError(discord_text('nhmisc_role_analytics.role_expression.unknown_operator'))
             tokens.append((operator, None))
         elif kind == "invalid":
-            raise RoleExpressionSyntaxError("Invalid token")
+            raise RoleExpressionSyntaxError(discord_text('nhmisc_role_analytics.role_expression.invalid_token'))
         else:
             tokens.append((kind.upper(), None))
     return tokens
@@ -90,10 +92,10 @@ class _Parser:
 
     def parse(self) -> Expression:
         if not self._tokens:
-            raise RoleExpressionSyntaxError("Expression is empty")
+            raise RoleExpressionSyntaxError(discord_text('nhmisc_role_analytics.role_expression.expression_is_empty'))
         expression = self._parse_or()
         if self._peek() is not None:
-            raise RoleExpressionSyntaxError("Unexpected trailing token")
+            raise RoleExpressionSyntaxError(discord_text('nhmisc_role_analytics.role_expression.unexpected_trailing_token'))
         return expression
 
     def _parse_or(self) -> Expression:
@@ -116,7 +118,7 @@ class _Parser:
     def _parse_primary(self) -> Expression:
         token = self._peek()
         if token is None:
-            raise RoleExpressionSyntaxError("Missing operand")
+            raise RoleExpressionSyntaxError(discord_text('nhmisc_role_analytics.role_expression.missing_operand'))
         if token[0] == "ROLE":
             self._position += 1
             return Role(int(token[1]))
@@ -124,14 +126,17 @@ class _Parser:
             self._nesting_depth += 1
             if self._nesting_depth > MAX_EXPRESSION_NESTING_DEPTH:
                 raise RoleExpressionLimitError(
-                    f"Expression nesting is deeper than {MAX_EXPRESSION_NESTING_DEPTH} levels"
+                    discord_text(
+                        'nhmisc_role_analytics.role_expression.expression_nesting_is_deeper_than_levels',
+                        MAX_EXPRESSION_NESTING_DEPTH=MAX_EXPRESSION_NESTING_DEPTH,
+                    )
                 )
             expression = self._parse_or()
             if not self._accept("RPAREN"):
-                raise RoleExpressionSyntaxError("Unmatched parenthesis")
+                raise RoleExpressionSyntaxError(discord_text('nhmisc_role_analytics.role_expression.unmatched_parenthesis'))
             self._nesting_depth -= 1
             return expression
-        raise RoleExpressionSyntaxError("Expected role or parenthesized expression")
+        raise RoleExpressionSyntaxError(discord_text('nhmisc_role_analytics.role_expression.expected_role_or_parenthesized_expression'))
 
     def _peek(self) -> tuple[str, int | str | None] | None:
         if self._position >= len(self._tokens):
@@ -149,17 +154,26 @@ class _Parser:
 def parse_role_expression(text: str) -> Expression:
     if len(text) > MAX_EXPRESSION_LENGTH:
         raise RoleExpressionLimitError(
-            f"Expression is longer than {MAX_EXPRESSION_LENGTH:,} characters"
+            discord_text(
+                'nhmisc_role_analytics.role_expression.expression_is_longer_than_characters',
+                MAX_EXPRESSION_LENGTH=MAX_EXPRESSION_LENGTH,
+            )
         )
     tokens = _tokenize(text)
     if len(tokens) > MAX_EXPRESSION_TOKENS:
         raise RoleExpressionLimitError(
-            f"Expression contains more than {MAX_EXPRESSION_TOKENS} tokens"
+            discord_text(
+                'nhmisc_role_analytics.role_expression.expression_contains_more_than_tokens',
+                MAX_EXPRESSION_TOKENS=MAX_EXPRESSION_TOKENS,
+            )
         )
     expression = _Parser(tokens).parse()
     if len(role_ids(expression)) > MAX_EXPRESSION_ROLES:
         raise RoleExpressionLimitError(
-            f"Expression references more than {MAX_EXPRESSION_ROLES} roles"
+            discord_text(
+                'nhmisc_role_analytics.role_expression.expression_references_more_than_roles',
+                MAX_EXPRESSION_ROLES=MAX_EXPRESSION_ROLES,
+            )
         )
     return expression
 

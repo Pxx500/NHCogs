@@ -7,11 +7,15 @@ import logging
 import time
 from datetime import datetime, timezone
 
+from NHCogs.messages import message as discord_text
+
 log = logging.getLogger("red.NHCogs.loop_lag")
 
 # asyncio debug mode also times callbacks, but it captures a stack on every
 # scheduled call. This wrapper saves shallow task identity before each step.
 # It inspects the await chain only when a callback is slow.
+FAST_CALLBACK_LABEL = discord_text("shared.loop_lag.under_one_ms")
+OTHER_CALLBACK_LABEL = discord_text("shared.loop_lag.other_callbacks")
 THRESHOLD_SECONDS = 0.1
 PROBE_SECONDS = 1.0
 MIN_ATTRIBUTED_SECONDS = 0.001
@@ -62,23 +66,46 @@ def format_deadline(deadline: float) -> str:
 def summary_text() -> str:
     """Return the maintainer summary for this process."""
     if _measurement.active:
-        lines = [f"Loop lag measurement is on until {format_deadline(_measurement.active_until)}"]
+        lines = [
+            discord_text(
+                "shared.loop_lag.enabled", deadline=format_deadline(_measurement.active_until)
+            )
+        ]
     else:
-        lines = ["Loop lag measurement is off"]
+        lines = [discord_text("shared.loop_lag.disabled")]
     rows = sorted(
         _measurement.records.items(), key=lambda item: (-item[1][2], -item[1][0], item[0])
     )
     if _measurement.samples:
-        lines.append(f"Worst timer delay: {_measurement.worst_delay * MS_PER_SECOND:.0f} ms "
-                     f"across {_measurement.samples} samples")
+        lines.append(
+            discord_text(
+                "shared.loop_lag.worst_window",
+                delay=_measurement.worst_delay * MS_PER_SECOND,
+                samples=_measurement.samples,
+            )
+        )
         for label, (count, duration) in _measurement.worst_window:
-            lines.append(f"{_clip(label, 125)}: {duration * MS_PER_SECOND:.0f} ms across {count} calls")
+            lines.append(
+                discord_text(
+                    "shared.loop_lag.callback",
+                    label=_clip(label, 125),
+                    milliseconds=duration * MS_PER_SECOND,
+                    count=count,
+                )
+            )
     else:
-        lines.append("No timer samples yet")
+        lines.append(discord_text("shared.loop_lag.no_samples"))
     if not rows:
-        lines.append("No callbacks recorded over 100 ms")
+        lines.append(discord_text("shared.loop_lag.no_callbacks"))
     for label, row in rows[:SUMMARY_LIMIT]:
-        lines.append(f"{_clip(label, 160)}: {row[0]:.0f}, max {row[2]:.0f} ms")
+        lines.append(
+            discord_text(
+                "shared.loop_lag.callback_stats",
+                label=_clip(label, 160),
+                count=row[0],
+                maximum=row[2],
+            )
+        )
     return "\n".join(lines)
 
 
@@ -292,12 +319,12 @@ def _timed_run(self):
 def _collect_window_time(handle, elapsed: float, task_label: str | None) -> None:
     window = _measurement.window
     if elapsed < MIN_ATTRIBUTED_SECONDS:
-        label = "Callbacks under 1 ms"
+        label = FAST_CALLBACK_LABEL
     else:
         callback = handle._callback
         label = task_label or _clip(_describe_callback(callback, getattr(callback, "__self__", None)))
         if len(window) >= MAX_LABELS and label not in window:
-            label = "Other callbacks"
+            label = OTHER_CALLBACK_LABEL
     count, total = window.get(label, (0, 0.0))
     window[label] = (count + 1, total + elapsed)
 
@@ -362,7 +389,7 @@ def _capture_task_label(handle) -> str | None:
 def _label(handle, *, task_label: str | None = None) -> str:
     callback = getattr(handle, "_callback", None)
     if callback is None:
-        return "unknown callback"
+        return discord_text("shared.loop_lag.unknown_callback")
     owner = getattr(callback, "__self__", None)
     if _is_task(owner):
         return _describe_task(owner, task_label=task_label)

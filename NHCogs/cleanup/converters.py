@@ -1,5 +1,7 @@
 from redbot.core import commands
 
+from NHCogs.messages import message as msg
+
 SNOWFLAKE_THRESHOLD = 2**63
 MIN_SNOWFLAKE_DIGITS = 17
 
@@ -11,7 +13,7 @@ def parse_raw_message_id(argument: str) -> int:
         and int(argument) < SNOWFLAKE_THRESHOLD
     ):
         return int(argument)
-    raise ValueError(f"{argument} does not look like a valid message ID")
+    raise ValueError(msg("cleanup.converters.invalid_message_id", argument=argument))
 
 
 class RawMessageId(commands.Converter):

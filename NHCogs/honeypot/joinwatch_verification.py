@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import discord
 
 from NHCogs.account_snapshot import account_snapshot
+from NHCogs.messages import message as discord_text
 
 from . import joinwatch_publication, joinwatch_state
 from .captcha import CaptchaPreparation, CaptchaQuestion, generate_challenge
@@ -119,7 +120,7 @@ class JoinwatchVerification:
             log.exception("Could not settle JoinWatch history for guild %s", guild.id)
             try:
                 await self.cog._record_operational_failure(
-                    guild.id, "joinwatch_history", f"Verification history settlement failed: {error}")
+                    guild.id, "joinwatch_history", discord_text("honeypot_joinwatch.verification.verification_history_settlement_failed", error=error))
             except Exception:
                 log.exception("Could not report JoinWatch history storage failure")
             return False
@@ -291,7 +292,7 @@ class JoinwatchVerification:
             ready = self.preparation.get(preparation_key)
             if ready is None:
                 if self.preparation.failed(preparation_key):
-                    await self._audit(member, entry, "Image preparation failed")
+                    await self._audit(member, entry, discord_text("honeypot_joinwatch.verification.image_preparation_failed"))
                     if source == "wave":
                         self.preparation.forget(preparation_key)
                         return self._result("error", entry)
@@ -366,15 +367,15 @@ class JoinwatchVerification:
             )
             role = member.guild.get_role(entry["role_id"])
             try:
-                await member.add_roles(role, reason="Automated account status update")
+                await member.add_roles(role, reason=discord_text("honeypot_joinwatch.verification.automated_account_status_update"))
             except discord.HTTPException as error:
                 if getattr(error, "status", None) in (400, 403, 404):
                     await joinwatch_state.delete_pending_assignment(self.cog, member.guild, member.id, outcome="action_failed")
                     self._planned.pop(key, None)
                     self.preparation.forget(self._key(member, entry))
-                    await self._audit(member, entry, "Restriction application failed")
+                    await self._audit(member, entry, discord_text("honeypot_joinwatch.verification.restriction_application_failed"))
                 else:
-                    await self._audit(member, entry, "Restriction outcome needs moderator review")
+                    await self._audit(member, entry, discord_text("honeypot_joinwatch.verification.restriction_outcome_needs_moderator_review"))
                 return self._result("error", entry)
             entry.update(
                 {
@@ -388,7 +389,7 @@ class JoinwatchVerification:
             await joinwatch_state.delete_pending_assignment(self.cog, member.guild, member.id)
             self._planned.pop(key, None)
             await self._record_enrollment(member.guild, entry)
-            await self._audit(member, entry, "Awaiting verification")
+            await self._audit(member, entry, discord_text("honeypot_joinwatch.verification.awaiting_verification"))
             return self._result("enrolled", entry)
 
     async def reconcile_failed_wave_assignment(self, guild, user_id, wave_id, incident_id, role_id):
@@ -547,7 +548,7 @@ class JoinwatchVerification:
         except ValueError:
             await self.cog._record_operational_failure(
                 guild.id, "joinwatch_group_configuration",
-                "Live group enrollment stopped because CAPTCHA configuration is unavailable",
+                discord_text("honeypot_joinwatch.verification.live_group_enrollment_stopped_because_captcha_configuration"),
             )
             return False
         return True
@@ -590,7 +591,7 @@ class JoinwatchVerification:
             if questions is None:
                 if self.preparation.failed(key):
                     await self._infrastructure_failure(member, entry, "preparation_failed")
-                    await self._audit(member, entry, "Image preparation failed")
+                    await self._audit(member, entry, discord_text("honeypot_joinwatch.verification.image_preparation_failed"))
                 self.preparation.request(key, entry["challenge"], priority=0)
                 return self._result("preparing", entry)
             session_expiry = entry.get("session_expires_at")
@@ -738,10 +739,10 @@ class JoinwatchVerification:
                 await self._infrastructure_failure(member, entry, "release_failed")
                 return self._result("release_pending", entry)
             try:
-                await member.remove_roles(role, reason="Account verification completed")
+                await member.remove_roles(role, reason=discord_text("honeypot_joinwatch.verification.account_verification_completed"))
             except discord.HTTPException:
                 await self._infrastructure_failure(member, entry, "release_failed")
-                await self._audit(member, entry, "Restriction release failed")
+                await self._audit(member, entry, discord_text("honeypot_joinwatch.verification.restriction_release_failed"))
                 return self._result("release_pending", entry)
         if not entry.get("test") and entry.get("completion_outcome") == "passed":
             await joinwatch_state.write_row(
@@ -761,9 +762,9 @@ class JoinwatchVerification:
         await self._audit(
             member,
             entry,
-            f"Completed ({entry.get('completion_outcome', 'manual')})"
-            + (". An independent restriction remains" if retained else ""),
-            role_status=f"<@&{entry['role_id']}> retained" if retained else "Removed",
+            discord_text("honeypot_joinwatch.verification.completed", completion_outcome=entry.get('completion_outcome', 'manual'))
+            + (discord_text("honeypot_joinwatch.verification.an_independent_restriction_remains") if retained else ""),
+            role_status=discord_text("honeypot_joinwatch.verification.role_retained_label", role_id=entry["role_id"]) if retained else discord_text("honeypot_joinwatch.verification.removed"),
         )
         return self._result("complete_restricted" if retained else "complete", entry)
 
@@ -793,7 +794,7 @@ class JoinwatchVerification:
             pending = await self._interrupted_manual_assignment(member.guild, member.id)
             if pending:
                 return {"verification_state": "enrolling", "role_id": pending["role_id"],
-                        "next_step": "Review the restriction role and run the CAPTCHA resolve command"}
+                        "next_step": discord_text("honeypot_joinwatch.verification.review_the_restriction_role_and_run_the")}
         return active
 
     async def inspect_id(self, guild, user_id) -> dict | None:
@@ -882,12 +883,13 @@ class JoinwatchVerification:
                 )
         role = member.guild.get_role(entry["role_id"])
         if role_status is None:
-            role_status = "Not confirmed"
+            role_status = discord_text("honeypot_joinwatch.verification.not_confirmed")
             if entry.get("verification_state") == "active" or (role is not None and role in member.roles):
-                role_status = f"<@&{entry['role_id']}> applied"
                 if entry.get("verification_state") != "release_pending" and entry.get("expires_at"):
                     deadline = int(datetime.fromisoformat(entry["expires_at"]).timestamp())
-                    role_status += f" until <t:{deadline}:R>"
+                    role_status = discord_text("honeypot_joinwatch.verification.role_applied_until", role_id=entry["role_id"], deadline=deadline)
+                else:
+                    role_status = discord_text("honeypot_joinwatch.verification.role_applied", role_id=entry["role_id"])
         await joinwatch_publication.publish_joinwatch_incident(
             self.cog, member.guild, entry, role_status, destination=channel, member=member,
         )
@@ -898,21 +900,21 @@ class JoinwatchVerification:
         role_id = settings.get("joinwatch_auto_role_id")
         role = guild.get_role(role_id) if role_id else None
         if role is None:
-            issues.append("Configure the JoinWatch auto-role")
+            issues.append(discord_text("honeypot_joinwatch.verification.configure_the_joinwatch_auto_role"))
         elif missing := self.cog._missing_role_assignment_permission(guild, role):
             issues.append(missing)
         for channel_id, label, private in (
-            (settings.get("captcha_channel"), "CAPTCHA channel", False),
-            (settings.get("captcha_log_channel"), "CAPTCHA moderator log", True),
+            (settings.get("captcha_channel"), discord_text("honeypot_joinwatch.verification.captcha_channel"), False),
+            (settings.get("captcha_log_channel"), discord_text("honeypot_joinwatch.verification.captcha_moderator_log"), True),
         ):
             channel = (
                 self.cog._get_text_channel_or_thread(guild, channel_id) if channel_id else None
             )
             if channel is None:
-                issues.append(f"Configure the {label}")
+                issues.append(discord_text("honeypot_joinwatch.verification.configure_the", label=label))
                 continue
             if private and not self.cog._channel_is_private(guild, channel):
-                issues.append("The CAPTCHA moderator log must be private")
+                issues.append(discord_text("honeypot_joinwatch.verification.the_captcha_moderator_log_must_be_private"))
             missing = self.cog._missing_channel_permissions(
                 guild,
                 channel,
@@ -930,7 +932,7 @@ class JoinwatchVerification:
                         continue
                     access = channel.permissions_for(required_role)
                     if not (access.view_channel and access.read_message_history):
-                        issues.append(f"JoinWatch role {required_id} must be able to view the CAPTCHA channel and read its history")
+                        issues.append(discord_text("honeypot_joinwatch.verification.joinwatch_role_must_be_able_to_view", required_id=required_id))
         if require_panel and (issue := await self._panel_issue(guild, settings)):
             issues.append(issue)
         return tuple(issues)
@@ -940,16 +942,16 @@ class JoinwatchVerification:
         channel = self.cog._get_text_channel_or_thread(guild, channel_id) if channel_id else None
         message_id = settings.get("captcha_panel_message_id")
         if channel is None or channel_id != settings.get("captcha_channel") or message_id is None:
-            return "Publish a Verify panel in the configured CAPTCHA channel"
+            return discord_text("honeypot_joinwatch.verification.publish_a_verify_panel_in_the_configured")
         try:
             message = await channel.fetch_message(message_id)
         except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-            return "The Verify panel is unavailable. Check permissions and publish it again"
+            return discord_text("honeypot_joinwatch.verification.the_verify_panel_is_unavailable_check_permissions")
         components = [child for row in message.components for child in row.children]
         if not any(
             getattr(child, "custom_id", None) == "honeypot:captcha:verify" for child in components
         ):
-            return "The saved Verify panel has no Verify button. Publish it again"
+            return discord_text("honeypot_joinwatch.verification.the_saved_verify_panel_has_no_verify")
         return None
 
     async def check_configuration(self, guild) -> None:
@@ -1038,7 +1040,7 @@ class JoinwatchVerification:
                 log.exception("JoinWatch timer startup is blocked for guild %s", guild.id)
                 try:
                     await self.cog._record_operational_failure(
-                        guild.id, "joinwatch_startup_grace", f"JoinWatch timer startup is blocked: {reason}"
+                        guild.id, "joinwatch_startup_grace", discord_text("honeypot_joinwatch.verification.joinwatch_timer_startup_is_blocked", reason=reason)
                     )
                 except Exception:
                     log.exception("Could not report blocked JoinWatch startup for guild %s", guild.id)
@@ -1062,7 +1064,7 @@ class JoinwatchVerification:
                         continue
                     if entry.get("captcha_enabled") and guild.get_role(entry["role_id"]) is None:
                         if not await self.finish(guild, user_id, entry, "role_missing", store_name=store_name):
-                            raise RuntimeError("Could not close a restored JoinWatch case with a deleted role")
+                            raise RuntimeError(discord_text("honeypot_joinwatch.verification.could_not_close_a_restored_joinwatch_case"))
                         continue
                     deadline = grace_until
                     if entry.get("expires_at"):
@@ -1071,7 +1073,7 @@ class JoinwatchVerification:
                     entry["startup_grace_until"] = grace_until.isoformat()
                     self.event(entry, "startup_grace", now=grace_until - STARTUP_GRACE)
                     if not await self.persist_history(guild, user_id, entry, store_name=store_name):
-                        raise RuntimeError("Could not save restored JoinWatch deadlines")
+                        raise RuntimeError(discord_text("honeypot_joinwatch.verification.could_not_save_restored_joinwatch_deadlines"))
                     protected.add(user_id)
         return protected
 
@@ -1081,9 +1083,7 @@ class JoinwatchVerification:
             channel = self.cog._get_text_channel_or_thread(guild, channel_id) if channel_id else None
             if channel is not None and self.cog._channel_is_private(guild, channel):
                 await channel.send(
-                    f"JoinWatch restarted. {count} active verification deadline(s) "
-                    f"are protected until at least {grace_until:%Y-%m-%d %H:%M UTC}. "
-                    "Later deadlines were preserved",
+                    discord_text("honeypot_joinwatch.verification.joinwatch_restarted_active_verification_deadline_s_are", count=count, grace_until=grace_until),
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
         except Exception:

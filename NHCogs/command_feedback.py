@@ -9,18 +9,20 @@ from collections.abc import Awaitable, Callable
 import discord
 from redbot.core import commands
 
+from NHCogs.messages import message as discord_text
+
 log = logging.getLogger("red.NHCogs")
-UNEXPECTED_COMMAND_MESSAGE = "Something went wrong while running this command and the error was logged"
+UNEXPECTED_COMMAND_MESSAGE = discord_text("shared.command_feedback.unexpected_logged")
 _NO_REPLY = object()
 _LOCAL_CHECK_FAILURE = re.compile(r"^The check functions for command .+ failed\.$")
 _GLOBAL_CHECK_FAILURE = re.compile(r"^The global check functions for command .+ failed\.$")
 _IGNORED_ERROR_BASES = frozenset({BaseException, Exception, object})
 _STATIC_MESSAGES = (
-    ("NoPrivateMessage", "This command cannot be used in private messages"),
-    ("PrivateMessageOnly", "This command can only be used in private messages"),
-    ("NSFWChannelRequired", "This command can only be used in an NSFW channel"),
-    ("MaxConcurrencyReached", "That command is already running"),
-    ("DisabledCommand", "That command is disabled"),
+    ("NoPrivateMessage", discord_text("shared.command_feedback.guild_only")),
+    ("PrivateMessageOnly", discord_text("shared.command_feedback.dm_only")),
+    ("NSFWChannelRequired", discord_text("shared.command_feedback.nsfw_only")),
+    ("MaxConcurrencyReached", discord_text("shared.command_feedback.already_running")),
+    ("DisabledCommand", discord_text("shared.command_feedback.disabled")),
 )
 _PERMISSION_TYPES = (
     "MissingPermissions",
@@ -123,24 +125,24 @@ def _permission_names(error: BaseException) -> str:
 def _specific_feedback(error: BaseException) -> str | None:
     message = None
     if _matches(error, "UserFeedbackCheckFailure"):
-        message = _error_text(error) or "That command could not be completed"
+        message = _error_text(error) or discord_text("shared.command_feedback.check_failed")
     elif _matches(error, "MissingRequiredArgument"):
         param = getattr(error, "param", None)
-        name = getattr(param, "name", None) or "argument"
-        message = f"Missing required argument `{name}`"
+        name = getattr(param, "name", None) or discord_text("shared.command_feedback.unnamed_argument")
+        message = discord_text("shared.command_feedback.missing_argument", name=name)
     elif _matches(error, "BotMissingPermissions"):
         names = _permission_names(error)
         message = (
-            f"I need these permissions: {names}"
+            discord_text("shared.command_feedback.missing_bot_permissions", names=names)
             if names
-            else "I am missing permissions required for this command"
+            else discord_text("shared.command_feedback.missing_bot_permissions_unspecified")
         )
     elif _matches(error, "CommandOnCooldown"):
         retry_after = getattr(error, "retry_after", None)
         message = (
-            f"That command is on cooldown, try again in {retry_after:.1f} seconds"
+            discord_text("shared.command_feedback.cooldown_retry", retry_after=retry_after)
             if isinstance(retry_after, int | float)
-            else "That command is on cooldown"
+            else discord_text("shared.command_feedback.cooldown")
         )
     else:
         for name, static_message in _STATIC_MESSAGES:
@@ -153,21 +155,21 @@ def _specific_feedback(error: BaseException) -> str | None:
 def _argument_message(error: BaseException) -> str | None:
     for name in _ARGUMENT_TYPES:
         if _matches(error, name):
-            return _error_text(error) or "I could not understand that argument"
+            return _error_text(error) or discord_text("shared.command_feedback.bad_argument")
     return None
 
 
 def _check_message(error: BaseException) -> str | object | None:
     for name in _PERMISSION_TYPES:
         if _matches(error, name):
-            return "You do not have permission to use this command"
+            return discord_text("shared.command_feedback.denied")
     if not _matches(error, "CheckFailure"):
         return None
     text = _error_text(error)
     if _GLOBAL_CHECK_FAILURE.fullmatch(text):
         return _NO_REPLY
     if not text or _LOCAL_CHECK_FAILURE.fullmatch(text):
-        return "You do not have permission to use this command"
+        return discord_text("shared.command_feedback.denied")
     return text
 
 
@@ -214,5 +216,5 @@ async def respond_to_command_error(ctx, error: BaseException, *, report: ErrorRe
             await report(reported)
             message = UNEXPECTED_COMMAND_MESSAGE
         else:
-            message = "Something went wrong while running this command"
+            message = discord_text("shared.command_feedback.unexpected")
     await send_command_feedback(ctx, message)

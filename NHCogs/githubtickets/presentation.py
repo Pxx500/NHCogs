@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
+from NHCogs.messages import message as catalog_text
+
 DISCORD_MESSAGE_LIMIT = 2_000
 DISCORD_EMBED_DESCRIPTION_LIMIT = 4_096
 MAX_PR_TITLE_LENGTH = 256
@@ -10,182 +12,90 @@ MAX_GITHUB_USERNAME_LENGTH = 100
 _MAX_USER_MENTION = "<@18446744073709551615>"
 
 NEW_TICKET_COMMAND = "newticket"
-NEW_TICKET_COMMAND_DESCRIPTION = "Create a new GitHub ticket"
+NEW_TICKET_COMMAND_DESCRIPTION = catalog_text("githubtickets.ui.new_ticket_command_description")
 DEVELOPER_PROFILE_SLASH_COMMAND = "developerprofile"
-DEVELOPER_PROFILE_SLASH_DESCRIPTION = "Manage your developer profile"
+DEVELOPER_PROFILE_SLASH_DESCRIPTION = catalog_text("githubtickets.ui.developer_profile_slash_description")
+# Discord uses the context-menu name to look up the registered command
 DEVELOPER_PROFILE_COMMAND = "Developer Profile"
-DASHBOARD_TITLE = "GitHub Tickets"
-NEW_TICKET = "New Ticket"
-EDIT_PROFILE = "Edit Profile"
-BROWSE_CATEGORIES = "Browse Categories"
-FIND_BY_GITHUB_USERNAME = "Find by GitHub username"
-CLEAR_PROFILE = "Clear Profile"
-GITHUB_USERNAME = "GitHub username"
-GITHUB_USERNAME_DESCRIPTION = "Leave empty if it matches your Discord name"
-ENTER_GITHUB_USERNAME = "Enter a GitHub username"
-CATEGORIES = "Categories"
-SELECT_YOUR_CATEGORIES = "Select your categories"
-ALLOW_AUTOMATIC_PINGS = "Allow automatic pings"
-ARE_YOU_SURE = "Are you sure?"
-NO_PROFILE = "No profile"
-SELECT_A_CATEGORY = "Select a category"
-NO_USERS_FOUND = "No users found"
-NO_CATEGORIES_CONFIGURED = "No categories configured"
-PREVIOUS = "Previous"
-NEXT = "Next"
-BACK = "Back"
-CONFIRM_CATEGORIES = "Confirm categories"
-CREATE_TICKET = "Create Ticket"
-PR_TITLE = "PR title"
-ENTER_PR_TITLE = "Enter the PR title"
-PR_LINK = "PR link"
-ENTER_PR_LINK = "Enter the PR link"
-SELECT_CATEGORIES = "Select categories"
-PING_BEHAVIOR = "Ping behavior"
-SELECT_PING_BEHAVIOR = "Select ping behavior"
-DIRECT_REVIEWER = "Direct reviewer"
-DIRECT_REVIEWER_DESCRIPTION = "Ignored unless a direct ping option is selected"
-SELECT_A_REVIEWER = "Select a reviewer"
-NO_PING = "No ping"
-AUTOMATIC = "Automatic"
-DIRECT_THEN_WAIT = "Direct, then wait"
-DIRECT_THEN_AUTOMATIC = "Direct, then automatic"
-MARK_FINISHED = "Mark Finished"
-CLAIM = "Claim"
-DECLINE = "Decline"
-UNASSIGN = "Unassign"
-TICKET_CHANNEL_NOT_CONFIGURED = "Ticket channel is not configured"
-CANNOT_USE_ACTION = "You cannot use this action"
-TICKET_NOT_ACTIVE = "This ticket is no longer active"
-TICKET_ALREADY_CLAIMED = "This ticket has already been claimed"
-AUTOMATIC_REQUIRES_CATEGORY = "Select at least one category for automatic pings"
-DIRECT_REQUIRES_REVIEWER = "Select a reviewer for direct pings"
-CATEGORY_NO_LONGER_EXISTS = "This category no longer exists"
-COULD_NOT_CREATE_TICKET = "Could not create the ticket"
-COULD_NOT_COMPLETE_ACTION = "Could not complete this action"
-TICKET_CHANNEL_CLEARED = "Ticket channel cleared"
-TICKET_CHANNEL_MUST_BE_TEXT = "Ticket channel must be a text channel"
-LOG_CHANNEL_CLEARED = "Log channel cleared"
-ROLE_ALREADY_CONFIGURED = "Participant role is already configured"
-ROLE_NOT_CONFIGURED = "Participant role is not configured"
-CATEGORY_NAME_EMPTY = "Category name cannot be empty"
-CATEGORY_NAME_TOO_LONG = "Category name cannot exceed 100 characters"
-CATEGORY_ALREADY_EXISTS = "Category already exists"
-CATEGORY_NOT_FOUND = "Category not found"
-CATEGORY_LIMIT_REACHED = "Category limit reached"
-MAXIMUM_PINGS_NEGATIVE = "Maximum pings cannot be negative"
-INVALID_DURATION = "Invalid duration"
-DURATION_NEGATIVE = "Duration cannot be negative"
-INVALID_USER_ID = "Invalid user ID"
-
-HELP_COPY = (
-    "Configure GitHub Tickets",
-    "Configure the ticket channel",
-    "Set the ticket channel",
-    "Clear the ticket channel",
-    "Configure the log channel",
-    "Set the log channel",
-    "Clear the log channel",
-    "Configure participant roles",
-    "Add a participant role",
-    "Remove a participant role",
-    "Configure categories",
-    "Add a category",
-    "Rename a category",
-    "Remove a category",
-    "Set the maximum pings per ticket",
-    "Configure ticket timing",
-    "Set the protection period",
-    "Set the initial volunteer window",
-    "Set the Online response time",
-    "Set the Idle response time",
-    "Set the Do Not Disturb response time",
-    "Set the Offline response time",
-    "Set the direct response time",
-    "Manage developer profiles",
-    "Clear a developer profile",
-)
-
-FIXED_COPY = (
-    NEW_TICKET_COMMAND_DESCRIPTION,
-    DEVELOPER_PROFILE_SLASH_DESCRIPTION,
-    DEVELOPER_PROFILE_COMMAND,
-    DASHBOARD_TITLE,
-    NEW_TICKET,
-    EDIT_PROFILE,
-    BROWSE_CATEGORIES,
-    CLEAR_PROFILE,
-    GITHUB_USERNAME,
-    GITHUB_USERNAME_DESCRIPTION,
-    CATEGORIES,
-    SELECT_YOUR_CATEGORIES,
-    ALLOW_AUTOMATIC_PINGS,
-    ARE_YOU_SURE,
-    NO_PROFILE,
-    SELECT_A_CATEGORY,
-    NO_USERS_FOUND,
-    NO_CATEGORIES_CONFIGURED,
-    PREVIOUS,
-    NEXT,
-    BACK,
-    PR_TITLE,
-    ENTER_PR_TITLE,
-    PR_LINK,
-    ENTER_PR_LINK,
-    SELECT_CATEGORIES,
-    PING_BEHAVIOR,
-    SELECT_PING_BEHAVIOR,
-    DIRECT_REVIEWER,
-    DIRECT_REVIEWER_DESCRIPTION,
-    SELECT_A_REVIEWER,
-    NO_PING,
-    AUTOMATIC,
-    DIRECT_THEN_WAIT,
-    DIRECT_THEN_AUTOMATIC,
-    MARK_FINISHED,
-    CLAIM,
-    DECLINE,
-    UNASSIGN,
-    TICKET_CHANNEL_NOT_CONFIGURED,
-    CANNOT_USE_ACTION,
-    TICKET_NOT_ACTIVE,
-    TICKET_ALREADY_CLAIMED,
-    AUTOMATIC_REQUIRES_CATEGORY,
-    DIRECT_REQUIRES_REVIEWER,
-    CATEGORY_NO_LONGER_EXISTS,
-    COULD_NOT_CREATE_TICKET,
-    COULD_NOT_COMPLETE_ACTION,
-    TICKET_CHANNEL_CLEARED,
-    TICKET_CHANNEL_MUST_BE_TEXT,
-    ROLE_ALREADY_CONFIGURED,
-    ROLE_NOT_CONFIGURED,
-    CATEGORY_NAME_EMPTY,
-    CATEGORY_NAME_TOO_LONG,
-    CATEGORY_ALREADY_EXISTS,
-    CATEGORY_NOT_FOUND,
-    CATEGORY_LIMIT_REACHED,
-    MAXIMUM_PINGS_NEGATIVE,
-    INVALID_DURATION,
-    DURATION_NEGATIVE,
-    INVALID_USER_ID,
-    *HELP_COPY,
-)
-
+DASHBOARD_TITLE = catalog_text("githubtickets.send_group_overview.github_tickets")
+NEW_TICKET = catalog_text("githubtickets.ui.new_ticket")
+EDIT_PROFILE = catalog_text("githubtickets.ui.edit_profile")
+BROWSE_CATEGORIES = catalog_text("githubtickets.ui.browse_categories")
+FIND_BY_GITHUB_USERNAME = catalog_text("githubtickets.ui.find_by_github_username")
+CLEAR_PROFILE = catalog_text("githubtickets.ui.clear_profile")
+GITHUB_USERNAME = catalog_text("githubtickets.ui.github_username")
+GITHUB_USERNAME_DESCRIPTION = catalog_text("githubtickets.ui.github_username_description")
+ENTER_GITHUB_USERNAME = catalog_text("githubtickets.ui.enter_github_username")
+CATEGORIES = catalog_text("githubtickets.ui.categories")
+SELECT_YOUR_CATEGORIES = catalog_text("githubtickets.ui.select_your_categories")
+ALLOW_AUTOMATIC_PINGS = catalog_text("githubtickets.ui.allow_automatic_pings")
+ARE_YOU_SURE = catalog_text("githubtickets.ui.are_you_sure")
+NO_PROFILE = catalog_text("githubtickets.ui.no_profile")
+SELECT_A_CATEGORY = catalog_text("githubtickets.ui.select_a_category")
+NO_USERS_FOUND = catalog_text("githubtickets.ui.no_users_found")
+NO_CATEGORIES_CONFIGURED = catalog_text("githubtickets.ui.no_categories_configured")
+PREVIOUS = catalog_text("githubtickets.ui.previous")
+NEXT = catalog_text("githubtickets.ui.next")
+BACK = catalog_text("githubtickets.ui.back")
+CONFIRM_CATEGORIES = catalog_text("githubtickets.ui.confirm_categories")
+CREATE_TICKET = catalog_text("githubtickets.ui.create_ticket")
+PR_TITLE = catalog_text("githubtickets.ui.pr_title")
+ENTER_PR_TITLE = catalog_text("githubtickets.ui.enter_pr_title")
+PR_LINK = catalog_text("githubtickets.ui.pr_link")
+ENTER_PR_LINK = catalog_text("githubtickets.ui.enter_pr_link")
+SELECT_CATEGORIES = catalog_text("githubtickets.ui.select_categories")
+PING_BEHAVIOR = catalog_text("githubtickets.ui.ping_behavior")
+SELECT_PING_BEHAVIOR = catalog_text("githubtickets.ui.select_ping_behavior")
+DIRECT_REVIEWER = catalog_text("githubtickets.ui.direct_reviewer")
+DIRECT_REVIEWER_DESCRIPTION = catalog_text("githubtickets.ui.direct_reviewer_description")
+SELECT_A_REVIEWER = catalog_text("githubtickets.ui.select_a_reviewer")
+NO_PING = catalog_text("githubtickets.ui.no_ping")
+AUTOMATIC = catalog_text("githubtickets.ui.automatic")
+DIRECT_THEN_WAIT = catalog_text("githubtickets.ui.direct_then_wait")
+DIRECT_THEN_AUTOMATIC = catalog_text("githubtickets.ui.direct_then_automatic")
+MARK_FINISHED = catalog_text("githubtickets.ui.mark_finished")
+CLAIM = catalog_text("githubtickets.ui.claim")
+DECLINE = catalog_text("githubtickets.ui.decline")
+UNASSIGN = catalog_text("githubtickets.ui.unassign")
+TICKET_CHANNEL_NOT_CONFIGURED = catalog_text("githubtickets.channel.ticket_channel_is_not_configured")
+CANNOT_USE_ACTION = catalog_text("githubtickets.ui.cannot_use_action")
+TICKET_NOT_ACTIVE = catalog_text("githubtickets.ui.ticket_not_active")
+TICKET_ALREADY_CLAIMED = catalog_text("githubtickets.ui.ticket_already_claimed")
+AUTOMATIC_REQUIRES_CATEGORY = catalog_text("githubtickets.ui.automatic_requires_category")
+DIRECT_REQUIRES_REVIEWER = catalog_text("githubtickets.ui.direct_requires_reviewer")
+SELF_REVIEW_DENIED = catalog_text("githubtickets.ui.self_review_denied")
+CATEGORY_NO_LONGER_EXISTS = catalog_text("githubtickets.ui.category_no_longer_exists")
+COULD_NOT_CREATE_TICKET = catalog_text("githubtickets.ui.could_not_create_ticket")
+COULD_NOT_COMPLETE_ACTION = catalog_text("githubtickets.ui.could_not_complete_action")
+TICKET_CHANNEL_CLEARED = catalog_text("githubtickets.ui.ticket_channel_cleared")
+TICKET_CHANNEL_MUST_BE_TEXT = catalog_text("githubtickets.ui.ticket_channel_must_be_text")
+LOG_CHANNEL_CLEARED = catalog_text("githubtickets.ui.log_channel_cleared")
+ROLE_ALREADY_CONFIGURED = catalog_text("githubtickets.ui.role_already_configured")
+ROLE_NOT_CONFIGURED = catalog_text("githubtickets.ui.role_not_configured")
+CATEGORY_NAME_EMPTY = catalog_text("githubtickets.ui.category_name_empty")
+CATEGORY_NAME_TOO_LONG = catalog_text("githubtickets.ui.category_name_too_long")
+CATEGORY_ALREADY_EXISTS = catalog_text("githubtickets.ui.category_already_exists")
+CATEGORY_NOT_FOUND = catalog_text("githubtickets.ui.category_not_found")
+CATEGORY_LIMIT_REACHED = catalog_text("githubtickets.ui.category_limit_reached")
+MAXIMUM_PINGS_NEGATIVE = catalog_text("githubtickets.ui.maximum_pings_negative")
+INVALID_DURATION = catalog_text("githubtickets.ui.invalid_duration")
+DURATION_NEGATIVE = catalog_text("githubtickets.ui.duration_negative")
+INVALID_USER_ID = catalog_text("githubtickets.ui.invalid_user_id")
 
 def confirm_categories(candidate_count: int) -> str:
     if candidate_count == 0:
-        detail = "No one can receive automatic pings for all selected categories"
+        detail = catalog_text("githubtickets.confirm_categories.no_one_can_receive_automatic_pings_for")
     elif candidate_count == 1:
-        detail = "1 person can receive automatic pings for all selected categories"
+        detail = catalog_text("githubtickets.confirm_categories.1_person_can_receive_automatic_pings_for")
     else:
         detail = (
-            f"{candidate_count} people can receive automatic pings for all selected categories"
+            catalog_text("githubtickets.confirm_categories.people_can_receive_automatic_pings_for_all", candidate_count=candidate_count)
         )
-    return f"{CONFIRM_CATEGORIES}\n{detail}"
+    return catalog_text("githubtickets.confirm_categories", confirm_categories=CONFIRM_CATEGORIES, detail=detail)
 
 
 def _linked_title(title: str, url: str) -> str:
-    return f"[{title}](<{url}>)"
+    return catalog_text("githubtickets.linked_title", title=title, url=url)
 
 
 def ticket_message(
@@ -197,15 +107,15 @@ def ticket_message(
     reviewer_mention: str | None = None,
     reviewer_github: str | None = None,
 ) -> str:
-    metadata = [f"Author: {author_mention}"]
+    metadata = [catalog_text("githubtickets.ticket_message.author", author_mention=author_mention)]
     if categories:
         metadata.append(", ".join(categories))
     if reviewer_mention is not None:
-        reviewer = f"Reviewer: {reviewer_mention}"
+        reviewer = catalog_text("githubtickets.ticket_message.reviewer", reviewer_mention=reviewer_mention)
         if reviewer_github:
-            reviewer = f"{reviewer} | {reviewer_github}"
+            reviewer = catalog_text("githubtickets.ticket_message", reviewer=reviewer, reviewer_github=reviewer_github)
         metadata.append(reviewer)
-    return f"{_linked_title(title, url)}\n{' | '.join(metadata)}"
+    return catalog_text("githubtickets.ticket_message_linked_title_metadata", linked_title=_linked_title(title, url), metadata=' | '.join(metadata))
 
 
 def finished_ticket_log(
@@ -216,10 +126,10 @@ def finished_ticket_log(
     author_id: int,
     reviewer_id: int | None,
 ) -> str:
-    metadata = [f"Finished by <@{actor_id}>", f"Author <@{author_id}>"]
+    metadata = [catalog_text("githubtickets.finished_ticket_log.finished_by", actor_id=actor_id), catalog_text("githubtickets.finished_ticket_log.author", author_id=author_id)]
     if reviewer_id is not None:
-        metadata.append(f"Reviewer <@{reviewer_id}>")
-    return f"{_linked_title(title, url)}\n{' | '.join(metadata)}"
+        metadata.append(catalog_text("githubtickets.finished_ticket_log.reviewer", reviewer_id=reviewer_id))
+    return catalog_text("githubtickets.ticket_message_linked_title_metadata", linked_title=_linked_title(title, url), metadata=' | '.join(metadata))
 
 
 def ticket_category_selection_limit(categories: Sequence[str]) -> int:
@@ -243,11 +153,11 @@ def ticket_category_selection_limit(categories: Sequence[str]) -> int:
 
 
 def direct_review_notification(target_mention: str) -> str:
-    return f"{target_mention} was directly requested for review"
+    return catalog_text("githubtickets.direct_review_notification.was_directly_requested_for_review", target_mention=target_mention)
 
 
 def automatic_review_notification(target_mention: str) -> str:
-    return f"{target_mention} was automatically selected for review"
+    return catalog_text("githubtickets.automatic_review_notification.was_automatically_selected_for_review", target_mention=target_mention)
 
 
 def developer_profile(
@@ -261,10 +171,10 @@ def developer_profile(
         return NO_PROFILE
     first_line = mention
     if github_username:
-        first_line = f"{first_line} | {github_username}"
+        first_line = catalog_text("githubtickets.developer_profile", first_line=first_line, github_username=github_username)
     if not categories:
         return first_line
-    return f"{first_line}\n{', '.join(categories)}"
+    return catalog_text("githubtickets.developer_profile_first_line_categories", first_line=first_line, categories=', '.join(categories))
 
 
 def message_chunks(
@@ -298,16 +208,13 @@ def ping_summary(*, total: int, enabled: int) -> str:
     enabled_percent = enabled / total * 100 if total else 0.0
     disabled_percent = disabled / total * 100 if total else 0.0
     return (
-        "Automatic ping preferences\n"
-        f"Total developer profiles: {total}\n"
-        f"Enabled: {enabled} ({enabled_percent:.1f}%)\n"
-        f"Disabled: {disabled} ({disabled_percent:.1f}%)"
+        catalog_text("githubtickets.ping_summary.automatic_ping_preferences_total_developer_profiles_enabled", total=total, enabled=enabled, enabled_percent=enabled_percent, disabled=disabled, disabled_percent=disabled_percent)
     )
 
 
 def ping_profile_pages(*, enabled: bool, users: Sequence[str]) -> tuple[str, ...]:
-    status = "enabled" if enabled else "disabled"
-    heading = f"Automatic pings {status}: {len(users)}"
+    status = catalog_text("githubtickets.ping_profile_pages.enabled") if enabled else catalog_text("githubtickets.ping_profile_pages.disabled")
+    heading = catalog_text("githubtickets.ping_profile_pages.automatic_pings", status=status, user_count=len(users))
     # Leave room for the heading and page counter around each message chunk.
     page_counter_space = 50
     chunks = message_chunks(
@@ -315,9 +222,9 @@ def ping_profile_pages(*, enabled: bool, users: Sequence[str]) -> tuple[str, ...
         limit=DISCORD_MESSAGE_LIMIT - len(heading) - page_counter_space,
     )
     if len(chunks) == 1:
-        return (f"{heading}\n{chunks[0].rstrip()}",)
+        return (catalog_text("githubtickets.ping_profile_pages", heading=heading, content=chunks[0].rstrip()),)
     return tuple(
-        f"{heading}\n{chunk.rstrip()}\nPage {index} of {len(chunks)}"
+        catalog_text("githubtickets.ping_profile_pages.page_of", heading=heading, content=chunk.rstrip(), index=index, page_count=len(chunks))
         for index, chunk in enumerate(chunks, start=1)
     )
 
@@ -333,7 +240,7 @@ def category_page(
     if users:
         lines.extend(users)
         if page_count > 1:
-            lines.append(f"Page {page} of {page_count}")
+            lines.append(catalog_text("githubtickets.category_page.page_of", page=page, page_count=page_count))
     else:
         lines.append(NO_USERS_FOUND)
     return "\n".join(lines)
@@ -346,14 +253,14 @@ def thread_name(title: str) -> str:
 def duration_text(seconds: int) -> str:
     if seconds and seconds % 3600 == 0:
         value = seconds // 3600
-        unit = "hour" if value == 1 else "hours"
+        unit = catalog_text("githubtickets.duration_text.hour") if value == 1 else catalog_text("githubtickets.duration_text.hours")
     elif seconds and seconds % 60 == 0:
         value = seconds // 60
-        unit = "minute" if value == 1 else "minutes"
+        unit = catalog_text("githubtickets.duration_text.minute") if value == 1 else catalog_text("githubtickets.duration_text.minutes")
     else:
         value = seconds
-        unit = "second" if value == 1 else "seconds"
-    return f"{value} {unit}"
+        unit = catalog_text("githubtickets.duration_text.second") if value == 1 else catalog_text("githubtickets.duration_text.seconds")
+    return catalog_text("githubtickets.duration_text", value=value, unit=unit)
 
 
 def configuration_overview(
@@ -371,62 +278,62 @@ def configuration_overview(
     offline_response_seconds: int,
     direct_response_seconds: int,
 ) -> str:
-    channel = ticket_channel or "Not set"
-    log = log_channel or "Not set"
-    roles = ", ".join(participant_roles) if participant_roles else "None"
-    category_text = ", ".join(categories) if categories else "None"
+    channel = ticket_channel or catalog_text("githubtickets.configuration_overview.not_set")
+    log = log_channel or catalog_text("githubtickets.configuration_overview.not_set")
+    roles = ", ".join(participant_roles) if participant_roles else catalog_text("githubtickets.configuration_overview.none")
+    category_text = ", ".join(categories) if categories else catalog_text("githubtickets.configuration_overview.none")
     lines = (
-        f"Ticket channel: {channel}",
-        f"Log channel: {log}",
-        f"Participant roles: {roles}",
-        f"Categories: {category_text}",
-        f"Maximum pings: {max_pings}",
-        f"Protection period: {duration_text(protection_seconds)}",
-        f"Initial volunteer window: {duration_text(volunteer_seconds)}",
-        f"Online response time: {duration_text(online_response_seconds)}",
-        f"Idle response time: {duration_text(idle_response_seconds)}",
-        f"Do Not Disturb response time: {duration_text(dnd_response_seconds)}",
-        f"Offline response time: {duration_text(offline_response_seconds)}",
-        f"Direct response time: {duration_text(direct_response_seconds)}",
+        catalog_text("githubtickets.configuration_overview.ticket_channel", channel=channel),
+        catalog_text("githubtickets.configuration_overview.log_channel", log=log),
+        catalog_text("githubtickets.configuration_overview.participant_roles", roles=roles),
+        catalog_text("githubtickets.configuration_overview.categories", category_text=category_text),
+        catalog_text("githubtickets.configuration_overview.maximum_pings", max_pings=max_pings),
+        catalog_text("githubtickets.configuration_overview.protection_period", protection_duration=duration_text(protection_seconds)),
+        catalog_text("githubtickets.configuration_overview.initial_volunteer_window", volunteer_duration=duration_text(volunteer_seconds)),
+        catalog_text("githubtickets.configuration_overview.online_response_time", online_response_duration=duration_text(online_response_seconds)),
+        catalog_text("githubtickets.configuration_overview.idle_response_time", idle_response_duration=duration_text(idle_response_seconds)),
+        catalog_text("githubtickets.configuration_overview.do_not_disturb_response_time", dnd_response_duration=duration_text(dnd_response_seconds)),
+        catalog_text("githubtickets.configuration_overview.offline_response_time", offline_response_duration=duration_text(offline_response_seconds)),
+        catalog_text("githubtickets.configuration_overview.direct_response_time", direct_response_duration=duration_text(direct_response_seconds)),
     )
     return "\n".join(lines)
 
 
 def ticket_channel_set(channel_mention: str) -> str:
-    return f"Ticket channel set to {channel_mention}"
+    return catalog_text("githubtickets.ticket_channel_set.ticket_channel_set_to", channel_mention=channel_mention)
 
 
 def log_channel_set(channel_mention: str) -> str:
-    return f"Log channel set to {channel_mention}"
+    return catalog_text("githubtickets.log_channel_set.log_channel_set_to", channel_mention=channel_mention)
 
 
 def participant_role_added(role_mention: str) -> str:
-    return f"Participant role added: {role_mention}"
+    return catalog_text("githubtickets.participant_role_added.participant_role_added", role_mention=role_mention)
 
 
 def participant_role_removed(role_mention: str) -> str:
-    return f"Participant role removed: {role_mention}"
+    return catalog_text("githubtickets.participant_role_removed.participant_role_removed", role_mention=role_mention)
 
 
 def category_added(category: str) -> str:
-    return f"Category added: {category}"
+    return catalog_text("githubtickets.category_added.category_added", category=category)
 
 
 def category_renamed(old_name: str, new_name: str) -> str:
-    return f"Category renamed from {old_name} to {new_name}"
+    return catalog_text("githubtickets.category_renamed.category_renamed_from_to", old_name=old_name, new_name=new_name)
 
 
 def category_removed(category: str) -> str:
-    return f"Category removed: {category}"
+    return catalog_text("githubtickets.category_removed.category_removed", category=category)
 
 
 def maximum_pings_set(count: int) -> str:
-    return f"Maximum pings set to {count}"
+    return catalog_text("githubtickets.maximum_pings_set.maximum_pings_set_to", count=count)
 
 
 def timing_set(label: str, seconds: int) -> str:
-    return f"{label} set to {duration_text(seconds)}"
+    return catalog_text("githubtickets.timing_set.set_to", label=label, seconds_duration=duration_text(seconds))
 
 
 def profile_cleared(user_id: int) -> str:
-    return f"Profile cleared: {user_id}"
+    return catalog_text("githubtickets.profile_cleared.profile_cleared", user_id=user_id)

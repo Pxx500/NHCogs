@@ -9,6 +9,8 @@ from dataclasses import dataclass
 import discord
 from redbot.core import commands
 
+from NHCogs.messages import message as discord_text
+
 log = logging.getLogger("red.NHMisc")
 FORUM_TYPE_FORUM = 15
 FORUM_TYPE_MEDIA = 16
@@ -124,7 +126,7 @@ def _forum_by_name(ctx, argument: str):
 
 
 def _missing_forum_message(argument: str) -> str:
-    return f"I could not find a forum channel for `{argument.strip()}`"
+    return discord_text('nhmisc_forum_autopin.forum_autopin.i_could_not_find_a_forum_channel', strip=argument.strip())
 
 
 def _not_forum_message(channel, argument: str) -> str:
@@ -137,8 +139,8 @@ def _not_forum_message(channel, argument: str) -> str:
         isinstance(type_name, str) and type_name.casefold() in _THREAD_TYPE_NAMES
     )
     if is_thread:
-        return f"{label} is not a forum channel. Choose the forum channel, not a post"
-    return f"{label} is not a forum channel"
+        return discord_text('nhmisc_forum_autopin.forum_autopin.is_not_a_forum_channel_choose_the', label=label)
+    return discord_text('nhmisc_forum_autopin.forum_autopin.is_not_a_forum_channel', label=label)
 
 
 async def _fetch_channel(ctx, channel_id: int, argument: str):
@@ -149,11 +151,11 @@ async def _fetch_channel(ctx, channel_id: int, argument: str):
     try:
         channel = await fetch(channel_id)
     except discord.Forbidden:
-        return None, "I need the View Channel permission to use that forum"
+        return None, discord_text('nhmisc_forum_autopin.forum_autopin.i_need_the_view_channel_permission_to')
     except discord.NotFound:
         return None, None
     except discord.HTTPException:
-        return None, f"I could not look up `{argument.strip()}`"
+        return None, discord_text('nhmisc_forum_autopin.forum_autopin.i_could_not_look_up', strip=argument.strip())
     if not _channel_in_context_guild(ctx, channel):
         return None, None
     return channel, None
@@ -162,7 +164,7 @@ async def _fetch_channel(ctx, channel_id: int, argument: str):
 def _named_forum(ctx, argument: str):
     channel = _forum_by_name(ctx, argument.strip())
     if channel is None:
-        return None, f"I could not find a forum channel named `{argument.strip()}`"
+        return None, discord_text('nhmisc_forum_autopin.forum_autopin.i_could_not_find_a_forum_channel_2', strip=argument.strip())
     return channel, None
 
 
@@ -245,28 +247,28 @@ class ForumAutopinService:
 
     def missing_permissions(self, guild: discord.Guild, channel) -> str | None:
         me = getattr(guild, "me", None)
-        mention = getattr(channel, "mention", "that forum")
+        mention = getattr(channel, "mention", discord_text("nhmisc_forum_autopin.forum_autopin.unspecified_forum"))
         if me is None:
-            return "I cannot check permissions for that forum"
+            return discord_text('nhmisc_forum_autopin.forum_autopin.i_cannot_check_permissions_for_that_forum')
         try:
             permissions = channel.permissions_for(me)
         except (AttributeError, TypeError):
-            return "I cannot check permissions for that forum"
+            return discord_text('nhmisc_forum_autopin.forum_autopin.i_cannot_check_permissions_for_that_forum')
         missing = [
             label
             for attribute, label in (
-                ("view_channel", "View Channel"),
-                ("read_message_history", "Read Message History"),
-                ("pin_messages", "Pin Messages"),
+                ("view_channel", discord_text('nhmisc_forum_autopin.forum_autopin.view_channel')),
+                ("read_message_history", discord_text('nhmisc_forum_autopin.forum_autopin.read_message_history')),
+                ("pin_messages", discord_text('nhmisc_forum_autopin.forum_autopin.pin_messages')),
             )
             if not getattr(permissions, attribute, False)
         ]
         if not missing:
             return None
         if len(missing) == 1:
-            return f"I need the {missing[0]} permission in {mention}"
-        listed = ", ".join(missing[:-1]) + f", and {missing[-1]}"
-        return f"I need these permissions in {mention}: {listed}"
+            return discord_text('nhmisc_forum_autopin.forum_autopin.i_need_the_permission_in', missing=missing[0], mention=mention)
+        listed = ", ".join(missing[:-1]) + discord_text('nhmisc_forum_autopin.forum_autopin.and', missing=missing[-1])
+        return discord_text('nhmisc_forum_autopin.forum_autopin.i_need_these_permissions_in', mention=mention, listed=listed)
 
     async def handle_thread_create(self, thread: discord.Thread) -> None:
         """Pin the starter message for a new post in a configured forum."""
@@ -292,7 +294,7 @@ class ForumAutopinService:
                 parent_id,
             )
             await self._alert_missing_permission(
-                thread.guild, parent_id, "pin messages (Pin Messages)"
+                thread.guild, parent_id, discord_text('nhmisc_forum_autopin.forum_autopin.pin_messages_pin_messages')
             )
             return
         except discord.NotFound:
@@ -328,8 +330,11 @@ class ForumAutopinService:
         await self._send_alert(
             guild,
             (
-                f"Forum autopin is no longer configured for deleted forum "
-                f"`{channel.name}` (`{channel.id}`)"
+                discord_text(
+                    'nhmisc_forum_autopin.forum_autopin.forum_autopin_is_no_longer_configured_for',
+                    channel_name=channel.name,
+                    channel_id=channel.id,
+                )
             ),
             ping=False,
         )
@@ -371,7 +376,7 @@ class ForumAutopinService:
                 await self._alert_missing_permission(
                     thread.guild,
                     parent_id,
-                    "read starter messages (View Channel and Read Message History)",
+                    discord_text('nhmisc_forum_autopin.forum_autopin.read_starter_messages_view_channel_and_read'),
                 )
                 return None
             except discord.HTTPException:
@@ -397,8 +402,11 @@ class ForumAutopinService:
         delivered = await self._send_alert(
             guild,
             (
-                f"Forum autopin cannot {missing} in {forum_label}. "
-                "New posts will not be pinned until the permission is restored"
+                discord_text(
+                    'nhmisc_forum_autopin.forum_autopin.forum_autopin_cannot_in_new_posts_will',
+                    missing=missing,
+                    forum_label=forum_label,
+                )
             ),
             ping=True,
         )

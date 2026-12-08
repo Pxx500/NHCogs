@@ -2,6 +2,8 @@
 
 from typing import Any
 
+from NHCogs.messages import message as discord_text
+
 GRANT_FLAGS = {
     "members": ("gateway_guild_members", "gateway_guild_members_limited"),
     "presences": ("gateway_presence", "gateway_presence_limited"),
@@ -9,6 +11,7 @@ GRANT_FLAGS = {
 }
 MIN_DRIFT_TOLERANCE_GUILD_SIZE = 5
 MAX_MEMBER_COUNT_DRIFT_DENOMINATOR = 100
+DISCORD_CHUNK = discord_text("shared.gateway_capabilities.discord_chunk")
 
 
 class GatewayCapabilityUnavailable(RuntimeError):
@@ -16,7 +19,7 @@ class GatewayCapabilityUnavailable(RuntimeError):
 
     def __init__(self, capability: str):
         self.capability = capability
-        super().__init__(f"Gateway {capability} data is unavailable. Keep the operation pending")
+        super().__init__(discord_text("shared.gateway_capabilities.unavailable", capability=capability))
 
 
 def available(bot: Any, capability: str) -> bool:
@@ -92,28 +95,38 @@ def describe_incomplete_member_cache(
     guild: Any,
     chunked_members: Any = None,
     *,
-    source_label: str = "Discord chunk",
+    source_label: str = DISCORD_CHUNK,
 ) -> str:
     """Explain why a guild's member cache or chunk result is incomplete."""
     if getattr(guild, "unavailable", False):
-        return "Discord reports this server as unavailable"
+        return discord_text("shared.gateway_capabilities.guild_unavailable")
     has_member_count = hasattr(guild, "member_count")
     reported_count = getattr(guild, "member_count", None)
     if has_member_count and reported_count is None:
-        return "Discord did not report the server member count"
+        return discord_text("shared.gateway_capabilities.missing_count")
     if isinstance(chunked_members, (list, tuple)):
         actual = len({int(member.id): member for member in chunked_members})
         if reported_count is not None:
-            return (
-                f"{source_label} returned {actual:,} members "
-                f"while reporting {reported_count:,}"
+            return discord_text(
+                "shared.gateway_capabilities.incomplete_chunk",
+                source_label=source_label,
+                actual=actual,
+                reported_count=reported_count,
             )
-        return f"{source_label} returned {actual:,} members"
-    cached = len(getattr(guild, "members", ()))
-    chunked = "yes" if bool(getattr(guild, "chunked", False)) else "no"
-    if reported_count is not None:
-        return (
-            f"Discord member cache has {cached:,}/{reported_count:,} members "
-            f"(chunked: {chunked})"
+        return discord_text(
+            "shared.gateway_capabilities.chunk_count", source_label=source_label, actual=actual
         )
-    return f"Discord member cache has {cached:,} members (chunked: {chunked})"
+    cached = len(getattr(guild, "members", ()))
+    chunked = (
+        discord_text("shared.gateway_capabilities.yes")
+        if bool(getattr(guild, "chunked", False))
+        else discord_text("shared.gateway_capabilities.no")
+    )
+    if reported_count is not None:
+        return discord_text(
+            "shared.gateway_capabilities.incomplete_cache",
+            cached=cached,
+            reported_count=reported_count,
+            chunked=chunked,
+        )
+    return discord_text("shared.gateway_capabilities.cache_count", cached=cached, chunked=chunked)

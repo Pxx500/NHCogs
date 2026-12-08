@@ -2,18 +2,20 @@ from __future__ import annotations
 
 import asyncio
 
+from NHCogs.messages import message as discord_text
+
 
 def task_health_issue(
     task: asyncio.Task[object] | None,
     label: str,
 ) -> str | None:
     if task is None:
-        return f"{label} was not created"
+        return discord_text('nhmisc.runtime_health.was_not_created', label=label)
     if not task.done():
         return None
     if task.cancelled():
-        return f"{label} was cancelled"
+        return discord_text('nhmisc.runtime_health.was_cancelled', label=label)
     error = task.exception()
     if error is None:
-        return f"{label} stopped unexpectedly"
-    return f"{label} failed with {type(error).__name__}: {error}"
+        return discord_text('nhmisc.runtime_health.stopped_unexpectedly', label=label)
+    return discord_text('nhmisc.runtime_health.failed_with', label=label, name=type(error).__name__, error=error)

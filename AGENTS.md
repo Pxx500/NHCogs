@@ -31,6 +31,8 @@ Write all project-authored content in English, including code identifiers, comme
 
 ## Discord copy
 
+- Store all project-authored text that a cog displays in Discord in the English language files. This includes public and moderator messages, DMs, notifications, command help and errors, embed text, and labels and prompts for interactive components.
+- Store each dynamic message as a complete template with named placeholders. Pass the values from code and preserve Markdown and mention handling. Keep command names, component IDs, and other stable identifiers in code. Keep user-supplied content and console-only logs outside the language files.
 - Omit the final period in bot messages, embed fields, moderation reasons and short notices in exports. Keep question marks for questions.
 - Write conversationally. Join closely related thoughts when they read naturally as one sentence.
 - Review the text as it appears in Discord, including button labels, inserted values, errors and empty states.

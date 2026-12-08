@@ -1,0 +1,16 @@
+{
+  "consoledump.usage": "Usage: `consoledump <bot|honeypot> <hours 1-24> [debug|info|warning|error|critical]`\nScope: `bot` includes all captured Python logs. `honeypot` includes Honeypot logs and related tracebacks.\nHours: a whole number from 1 to 24.\nLevel (optional): the minimum log level to include. Omit it to include all levels.\nExamples: `consoledump bot 2`, `consoledump honeypot 1`, `consoledump bot 6 error`",
+  "consoledump.description": "Capture sanitized Python logs for private moderator exports.",
+  "help.console_dump": "Export recent sanitized Python logs to a private text channel",
+  "consoledump.private_channel_required": "Console dumps require a private text channel",
+  "consoledump.missing_permission": "You need Manage Messages to use this command",
+  "consoledump.public_channel": "Console dumps cannot be sent to a channel visible to `@everyone`",
+  "consoledump.cannot_check_permissions": "I couldn't check my permissions in this channel",
+  "consoledump.needs_view": "I need `View Channel` in {channel}",
+  "consoledump.needs_send": "I need `Send Messages` in {channel}",
+  "consoledump.needs_attach": "I need `Attach Files` in {channel}",
+  "log_buffer.all": "all",
+  "log_buffer.none": "none",
+  "log_buffer.header": "Read-only Python logging dump\nscope: {scope}\nrequested window: {hours} hour(s)\nminimum level: {level_name}\ngenerated at: {now}\ncapture started at: {started_at}\nmatching records: {matching_count}\nincluded records: {included_count}\nrecords evicted before request: {evicted_count}\nolder matching records omitted: {omitted_count}\noldest included: {oldest}\nnewest included: {newest}\n\n",
+  "log_buffer.empty_dump": "No matching log records are available"
+}

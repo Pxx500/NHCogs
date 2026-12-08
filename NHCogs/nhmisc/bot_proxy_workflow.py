@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING, Any
 
 import discord
 
+from NHCogs.messages import message as discord_text
+
 from .bot_proxy import (
     MAX_PROXY_CONTENT_LENGTH,
     ActiveSession,
@@ -26,19 +28,13 @@ SESSION_TIMEOUT_SECONDS = 10 * 60
 PRESETS_PER_PAGE = 20
 CONTENT_PREVIEW_LENGTH = 300
 BOT_PROXY_WORKFLOW_BUTTONS = (
-    "Set destination: choose a channel, channel ID, or message link for a reply\n"
-    "Set content: enter the message text\n"
-    "Identity: use the bot or choose a character. Characters cannot reply\n"
-    "Persistent Messaging: keep destination and identity after sending\n"
-    "Send Confirmation: require preview and confirmation before publishing\n"
-    "Send or Send now: publish the current draft\n"
-    "Cancel: close the session"
+    discord_text('nhmisc_bot_proxy.bot_proxy_workflow.set_destination_choose_a_channel_channel_id')
 )
 
 
 def bot_proxy_guide_embed() -> discord.Embed:
     return discord.Embed(
-        title="Bot Proxy guide",
+        title=discord_text('nhmisc_bot_proxy.bot_proxy_workflow.bot_proxy_guide'),
         description=BOT_PROXY_WORKFLOW_BUTTONS,
         color=discord.Color.blue(),
     )
@@ -62,14 +58,14 @@ async def _interaction_is_authorized(
 ) -> bool:
     if interaction.user.id != owner_id:
         await interaction.response.send_message(
-            f"Only the moderator who opened this {control} can use it",
+            discord_text('nhmisc_bot_proxy.bot_proxy_workflow.only_the_moderator_who_opened_this_can', control=control),
             ephemeral=True,
         )
         return False
     permissions = getattr(interaction, "permissions", None)
     if permissions is None or not permissions.manage_messages:
         await interaction.response.send_message(
-            "You need Manage Messages permission",
+            discord_text('nhmisc_bot_proxy.bot_proxy_workflow.you_need_manage_messages_permission'),
             ephemeral=True,
         )
         return False
@@ -102,25 +98,25 @@ class CharacterModal(discord.ui.Modal):
         preset: CharacterPreset | None = None,
         save_preset: bool = False,
     ) -> None:
-        title = "Save character" if save_preset else "One-time character"
+        title = discord_text('nhmisc_bot_proxy.bot_proxy_workflow.save_character') if save_preset else discord_text('nhmisc_bot_proxy.bot_proxy_workflow.one_time_character')
         super().__init__(title=title)
         self.session = session
         self.preset = preset
         self.save_preset = save_preset
         self.preset_name = discord.ui.TextInput(
-            label="Preset name",
+            label=discord_text('nhmisc_bot_proxy.bot_proxy_workflow.preset_name'),
             required=save_preset,
             max_length=80,
             default=preset.preset_name if preset is not None else None,
         )
         self.display_name = discord.ui.TextInput(
-            label="Public name",
+            label=discord_text('nhmisc_bot_proxy.bot_proxy_workflow.public_name'),
             required=True,
             max_length=80,
             default=preset.display_name if preset is not None else None,
         )
         self.avatar_url = discord.ui.TextInput(
-            label="Avatar HTTPS URL (optional)",
+            label=discord_text('nhmisc_bot_proxy.bot_proxy_workflow.avatar_https_url_optional'),
             required=False,
             max_length=2000,
         )
@@ -133,7 +129,7 @@ class CharacterModal(discord.ui.Modal):
         if not await _interaction_is_authorized(
             self.session.opener_id,
             interaction,
-            control="session",
+            control=discord_text('nhmisc_bot_proxy.bot_proxy_workflow.session'),
         ):
             return
         if not await self.session.enabled_for(interaction):
@@ -197,7 +193,7 @@ class CharacterModal(discord.ui.Modal):
                         avatar_sha256=avatar.sha256 if avatar is not None else None,
                     ))
                 await self.session.refresh()
-                await interaction.edit_original_response(content="Character selected")
+                await interaction.edit_original_response(content=discord_text('nhmisc_bot_proxy.bot_proxy_workflow.character_selected'))
         except Exception as error:  # noqa: BLE001
             await self.session.manager.handle_expected_or_reported_error(
                 interaction,
@@ -225,7 +221,7 @@ class IdentityPickerView(discord.ui.View):
         allowed = await _interaction_is_authorized(
             self.session.opener_id,
             interaction,
-            control="session",
+            control=discord_text('nhmisc_bot_proxy.bot_proxy_workflow.session'),
         )
         return allowed and await self.session.enabled_for(interaction)
 
@@ -246,8 +242,8 @@ class IdentityPickerView(discord.ui.View):
         start = self.page * PRESETS_PER_PAGE
         page_presets = self.presets[start : start + PRESETS_PER_PAGE]
         options = [
-            discord.SelectOption(label="Bot", value="bot"),
-            discord.SelectOption(label="One-time character", value="one-time"),
+            discord.SelectOption(label=discord_text('nhmisc_bot_proxy.bot_proxy_workflow.bot'), value="bot"),
+            discord.SelectOption(label=discord_text('nhmisc_bot_proxy.bot_proxy_workflow.one_time_character'), value="one-time"),
             *(
                 discord.SelectOption(
                     label=preset.preset_name,
@@ -258,7 +254,7 @@ class IdentityPickerView(discord.ui.View):
             ),
         ]
         select = discord.ui.Select(
-            placeholder="Choose identity",
+            placeholder=discord_text('nhmisc_bot_proxy.bot_proxy_workflow.choose_identity'),
             options=options,
             min_values=1,
             max_values=1,
@@ -267,7 +263,7 @@ class IdentityPickerView(discord.ui.View):
         select.callback = self._select
         self.add_item(select)
         create = discord.ui.Button(
-            label="Save new character",
+            label=discord_text('nhmisc_bot_proxy.bot_proxy_workflow.save_new_character'),
             style=discord.ButtonStyle.secondary,
             row=1,
         )
@@ -275,7 +271,7 @@ class IdentityPickerView(discord.ui.View):
         self.add_item(create)
         if self.session.draft.identity.kind is IdentityType.CHARACTER:
             upload = discord.ui.Button(
-                label="Upload avatar",
+                label=discord_text('nhmisc_bot_proxy.bot_proxy_workflow.upload_avatar'),
                 style=discord.ButtonStyle.secondary,
                 row=1,
             )
@@ -283,21 +279,21 @@ class IdentityPickerView(discord.ui.View):
             self.add_item(upload)
         if self.session.draft.identity.preset_name is not None:
             edit = discord.ui.Button(
-                label="Edit preset",
+                label=discord_text('nhmisc_bot_proxy.bot_proxy_workflow.edit_preset'),
                 style=discord.ButtonStyle.secondary,
                 row=1,
             )
             edit.callback = self._edit
             self.add_item(edit)
             delete = discord.ui.Button(
-                label="Delete preset",
+                label=discord_text('nhmisc_bot_proxy.bot_proxy_workflow.delete_preset'),
                 style=discord.ButtonStyle.danger,
                 row=1,
             )
             delete.callback = self._delete
             self.add_item(delete)
         previous = discord.ui.Button(
-            label="Previous",
+            label=discord_text('nhmisc_bot_proxy.bot_proxy_workflow.previous'),
             style=discord.ButtonStyle.secondary,
             row=2,
             disabled=self.page == 0,
@@ -306,7 +302,7 @@ class IdentityPickerView(discord.ui.View):
         self.add_item(previous)
         has_next = start + PRESETS_PER_PAGE < len(self.presets)
         next_button = discord.ui.Button(
-            label="Next",
+            label=discord_text('nhmisc_bot_proxy.bot_proxy_workflow.next'),
             style=discord.ButtonStyle.secondary,
             row=2,
             disabled=not has_next,
@@ -322,7 +318,7 @@ class IdentityPickerView(discord.ui.View):
         await interaction.response.defer()
         if value == "bot":
             self.session.draft.identity = ProxyIdentity(IdentityType.BOT)
-            content = "Bot selected"
+            content = discord_text('nhmisc_bot_proxy.bot_proxy_workflow.bot_selected')
         else:
             preset_name = value.removeprefix("preset:")
             summary = next(item for item in self.presets if item.preset_name == preset_name)
@@ -330,9 +326,9 @@ class IdentityPickerView(discord.ui.View):
                 self.session.guild.id, summary.preset_name,
             )
             if preset is None:
-                raise WorkflowInputError("This character preset no longer exists")
+                raise WorkflowInputError(discord_text('nhmisc_bot_proxy.bot_proxy_workflow.this_character_preset_no_longer_exists'))
             self.session.set_character(preset)
-            content = "Character selected"
+            content = discord_text('nhmisc_bot_proxy.bot_proxy_workflow.character_selected')
         await interaction.edit_original_response(content=content, view=None)
         await self.session.refresh()
 
@@ -345,7 +341,7 @@ class IdentityPickerView(discord.ui.View):
         await interaction.response.defer()
         await self.session.begin_input(InputMode.AVATAR, interaction)
         await interaction.edit_original_response(
-            content="Send one image attachment in the Bot Proxy thread",
+            content=discord_text('nhmisc_bot_proxy.bot_proxy_workflow.send_one_image_attachment_in_the_bot'),
             view=None,
         )
 
@@ -353,7 +349,7 @@ class IdentityPickerView(discord.ui.View):
         preset_name = self.session.draft.identity.preset_name
         if preset_name is None:
             await interaction.response.edit_message(
-                content="Select a saved character preset first",
+                content=discord_text('nhmisc_bot_proxy.bot_proxy_workflow.select_a_saved_character_preset_first'),
                 view=None,
             )
             return
@@ -363,7 +359,7 @@ class IdentityPickerView(discord.ui.View):
         )
         if preset is None:
             await interaction.response.edit_message(
-                content="This character preset no longer exists",
+                content=discord_text('nhmisc_bot_proxy.bot_proxy_workflow.this_character_preset_no_longer_exists'),
                 view=None,
             )
             return
@@ -375,7 +371,7 @@ class IdentityPickerView(discord.ui.View):
         preset_name = self.session.draft.identity.preset_name
         if preset_name is None:
             await interaction.response.edit_message(
-                content="Select a saved character preset first",
+                content=discord_text('nhmisc_bot_proxy.bot_proxy_workflow.select_a_saved_character_preset_first'),
                 view=None,
             )
             return
@@ -385,12 +381,12 @@ class IdentityPickerView(discord.ui.View):
         )
         if preset is None:
             await interaction.response.edit_message(
-                content="This character preset no longer exists",
+                content=discord_text('nhmisc_bot_proxy.bot_proxy_workflow.this_character_preset_no_longer_exists'),
                 view=None,
             )
             return
         await interaction.response.edit_message(
-            content=f"Delete character preset {preset.preset_name}?",
+            content=discord_text('nhmisc_bot_proxy.bot_proxy_workflow.delete_character_preset', preset_name=preset.preset_name),
             view=ConfirmDeleteCharacterView(self.session, preset),
         )
 
@@ -419,13 +415,13 @@ class ConfirmDeleteCharacterView(discord.ui.View):
         self.session = session
         self.preset = preset
         confirm = discord.ui.Button(
-            label="Delete",
+            label=discord_text('nhmisc_bot_proxy.bot_proxy_workflow.delete'),
             style=discord.ButtonStyle.danger,
         )
         confirm.callback = self._confirm
         self.add_item(confirm)
         cancel = discord.ui.Button(
-            label="Cancel",
+            label=discord_text('nhmisc_bot_proxy.bot_proxy_workflow.cancel'),
             style=discord.ButtonStyle.secondary,
         )
         cancel.callback = self._cancel
@@ -435,7 +431,7 @@ class ConfirmDeleteCharacterView(discord.ui.View):
         return await _interaction_is_authorized(
             self.session.opener_id,
             interaction,
-            control="session",
+            control=discord_text('nhmisc_bot_proxy.bot_proxy_workflow.session'),
         )
 
     async def _confirm(self, interaction: discord.Interaction) -> None:
@@ -458,12 +454,12 @@ class ConfirmDeleteCharacterView(discord.ui.View):
                 deleted,
             )
             await interaction.edit_original_response(
-                content="Character preset deleted",
+                content=discord_text('nhmisc_bot_proxy.bot_proxy_workflow.character_preset_deleted'),
                 view=None,
             )
 
     async def _cancel(self, interaction: discord.Interaction) -> None:
-        await interaction.response.edit_message(content="Cancelled", view=None)
+        await interaction.response.edit_message(content=discord_text("nhmisc_bot_proxy.bot_proxy_workflow.cancelled"), view=None)
 
     async def on_error(
         self,
@@ -484,36 +480,36 @@ class DashboardView(discord.ui.View):
         super().__init__(timeout=None)
         self.session = session
         busy = getattr(session, "_publishing", False)
-        self._add_button("Set destination", self._destination, row=0, disabled=busy)
-        self._add_button("Set content", self._content, row=0, disabled=busy)
-        self._add_button("Identity", self._identity, row=0, disabled=busy)
-        self._add_button("Help", self._help, row=0, disabled=busy)
+        self._add_button(discord_text('nhmisc_bot_proxy.bot_proxy_workflow.set_destination'), self._destination, row=0, disabled=busy)
+        self._add_button(discord_text('nhmisc_bot_proxy.bot_proxy_workflow.set_content'), self._content, row=0, disabled=busy)
+        self._add_button(discord_text('nhmisc_bot_proxy.bot_proxy_workflow.identity'), self._identity, row=0, disabled=busy)
+        self._add_button(discord_text('nhmisc_bot_proxy.bot_proxy_workflow.help'), self._help, row=0, disabled=busy)
         standalone_destination = (
             session.draft.destination is not None
             and session.draft.destination.message_id is None
         )
         self._add_button(
-            "Persistent Messaging: "
-            + ("On" if getattr(session, "persistent_messaging", False) else "Off"),
+            discord_text('nhmisc_bot_proxy.bot_proxy_workflow.persistent_messaging')
+            + (discord_text('nhmisc_bot_proxy.bot_proxy_workflow.on') if getattr(session, "persistent_messaging", False) else discord_text('nhmisc_bot_proxy.bot_proxy_workflow.off')),
             self._persistent,
             row=1,
             disabled=busy or not standalone_destination,
         )
         self._add_button(
-            "Send Confirmation: "
-            + ("On" if getattr(session, "send_confirmation", True) else "Off"),
+            discord_text('nhmisc_bot_proxy.bot_proxy_workflow.send_confirmation')
+            + (discord_text('nhmisc_bot_proxy.bot_proxy_workflow.on') if getattr(session, "send_confirmation", True) else discord_text('nhmisc_bot_proxy.bot_proxy_workflow.off')),
             self._confirmation,
             row=1,
             disabled=busy,
         )
         self._add_button(
-            "Send" if getattr(session, "send_confirmation", True) else "Send now",
+            discord_text('nhmisc_bot_proxy.bot_proxy_workflow.send') if getattr(session, "send_confirmation", True) else discord_text('nhmisc_bot_proxy.bot_proxy_workflow.send_now'),
             self._send,
             row=2,
             primary=True,
             disabled=busy or bool(session.draft.validation_errors()),
         )
-        self._add_button("Cancel", self._cancel, row=2, danger=True, disabled=busy)
+        self._add_button(discord_text('nhmisc_bot_proxy.bot_proxy_workflow.cancel'), self._cancel, row=2, danger=True, disabled=busy)
 
     def _add_button(
         self,
@@ -543,14 +539,14 @@ class DashboardView(discord.ui.View):
         allowed = await _interaction_is_authorized(
             self.session.opener_id,
             interaction,
-            control="session",
+            control=discord_text('nhmisc_bot_proxy.bot_proxy_workflow.session'),
         )
         if allowed and (
             self.session._publishing or self.session._publish_lock.locked()
         ):
             await self.session.manager.private_feedback(
                 interaction,
-                "Bot Proxy is already sending this message",
+                discord_text('nhmisc_bot_proxy.bot_proxy_workflow.bot_proxy_is_already_sending_this_message'),
             )
             return False
         if allowed:
@@ -561,14 +557,14 @@ class DashboardView(discord.ui.View):
         await interaction.response.defer(ephemeral=True, thinking=True)
         await self.session.begin_input(InputMode.DESTINATION, interaction)
         await interaction.edit_original_response(
-            content="Send a channel mention or ID for a standalone message, or a Discord message link for a reply",
+            content=discord_text('nhmisc_bot_proxy.bot_proxy_workflow.send_a_channel_mention_or_id_for'),
         )
 
     async def _content(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer(ephemeral=True, thinking=True)
         await self.session.begin_input(InputMode.CONTENT, interaction)
         await interaction.edit_original_response(
-            content="Send the exact text Bot Proxy should publish",
+            content=discord_text('nhmisc_bot_proxy.bot_proxy_workflow.send_the_exact_text_bot_proxy_should'),
         )
 
     async def _identity(self, interaction: discord.Interaction) -> None:
@@ -579,7 +575,7 @@ class DashboardView(discord.ui.View):
             self.session.guild.id
         )
         await interaction.edit_original_response(
-            content="Choose an identity",
+            content=discord_text('nhmisc_bot_proxy.bot_proxy_workflow.choose_an_identity'),
             view=IdentityPickerView(self.session, presets),
         )
 
@@ -598,7 +594,7 @@ class DashboardView(discord.ui.View):
         if destination is None or destination.message_id is not None:
             await self.session.manager.private_feedback(
                 interaction,
-                "Persistent Messaging requires a standalone channel destination",
+                discord_text('nhmisc_bot_proxy.bot_proxy_workflow.persistent_messaging_requires_a_standalone_channel_destination'),
             )
             return
         self.session.persistent_messaging = not self.session.persistent_messaging
@@ -643,9 +639,9 @@ class ConfirmSendingView(discord.ui.View):
     def __init__(self, session: BotProxyWorkflowSession) -> None:
         super().__init__(timeout=None)
         self.session = session
-        self._add("Confirm sending", self._confirm, primary=True)
-        self._add("Go back", self._back)
-        self._add("Cancel", self._cancel, danger=True)
+        self._add(discord_text('nhmisc_bot_proxy.bot_proxy_workflow.confirm_sending'), self._confirm, primary=True)
+        self._add(discord_text('nhmisc_bot_proxy.bot_proxy_workflow.go_back'), self._back)
+        self._add(discord_text('nhmisc_bot_proxy.bot_proxy_workflow.cancel'), self._cancel, danger=True)
 
     def _add(
         self,
@@ -668,7 +664,7 @@ class ConfirmSendingView(discord.ui.View):
         allowed = await _interaction_is_authorized(
             self.session.opener_id,
             interaction,
-            control="preview",
+            control=discord_text('nhmisc_bot_proxy.bot_proxy_workflow.preview'),
         )
         if allowed:
             self.session.touch()
@@ -755,7 +751,7 @@ class BotProxyWorkflowSession:
 
     def require_enabled(self) -> None:
         if self._data_deleted:
-            raise WorkflowInputError("Bot Proxy session is closed after user-data deletion")
+            raise WorkflowInputError(discord_text('nhmisc_bot_proxy.bot_proxy_workflow.bot_proxy_session_is_closed_after_user'))
         self.manager.require_enabled_now(self.guild.id)
 
     async def enabled_for(self, interaction: discord.Interaction) -> bool:
@@ -800,7 +796,7 @@ class BotProxyWorkflowSession:
             self.draft.destination is not None
             and self.draft.destination.message_id is not None
         ):
-            raise WorkflowInputError("Characters cannot reply to an existing message")
+            raise WorkflowInputError(discord_text('nhmisc_bot_proxy.bot_proxy_workflow.characters_cannot_reply_to_an_existing_message'))
 
     def set_character(self, preset: CharacterPreset) -> None:
         self.set_identity(ProxyIdentity(
@@ -813,31 +809,36 @@ class BotProxyWorkflowSession:
         ))
 
     def render_embed(self) -> discord.Embed:
-        destination = "Not set"
+        destination = discord_text('nhmisc_bot_proxy.bot_proxy_workflow.not_set')
         if self.draft.destination is not None:
             if self.draft.destination.message_id is None:
                 destination = f"<#{self.draft.destination.channel_id}>"
             else:
                 destination = (
-                    f"[Reply target](https://discord.com/channels/"
-                    f"{self.draft.destination.guild_id}/"
-                    f"{self.draft.destination.channel_id}/"
-                    f"{self.draft.destination.message_id})"
+                    discord_text(
+                        'nhmisc_bot_proxy.bot_proxy_workflow.reply_target_https_discord_com_channels',
+                        guild_id=self.draft.destination.guild_id,
+                        channel_id=self.draft.destination.channel_id,
+                        message_id=self.draft.destination.message_id,
+                    )
                 )
-        content = self.draft.content or "Not set"
+        content = self.draft.content or discord_text('nhmisc_bot_proxy.bot_proxy_workflow.not_set')
         if len(content) > CONTENT_PREVIEW_LENGTH:
             content = f"{content[: CONTENT_PREVIEW_LENGTH - 3]}..."
-        identity = "Bot"
+        identity = discord_text('nhmisc_bot_proxy.bot_proxy_workflow.bot')
         if self.draft.identity.kind is IdentityType.CHARACTER:
-            identity = self.draft.identity.display_name or "Invalid character"
+            identity = self.draft.identity.display_name or discord_text('nhmisc_bot_proxy.bot_proxy_workflow.invalid_character')
         errors = self.draft.validation_errors()
         return discord.Embed(
-            title="Bot Proxy",
+            title=discord_text('nhmisc_bot_proxy.bot_proxy_workflow.bot_proxy'),
             description=(
-                f"Destination: {destination}\n"
-                f"Identity: {identity}\n"
-                f"Content:\n{content}\n\n"
-                f"Status: {'Ready' if not errors else errors[0]}"
+                discord_text(
+                    'nhmisc_bot_proxy.bot_proxy_workflow.destination_identity_content_status',
+                    destination=destination,
+                    identity=identity,
+                    content=content,
+                    errors=discord_text("nhmisc_bot_proxy.bot_proxy_workflow.ready") if not errors else errors[0],
+                )
             ),
             color=discord.Color.blue(),
         )
@@ -867,7 +868,7 @@ class BotProxyWorkflowSession:
             permissions = message.channel.permissions_for(message.author)
             if not permissions.manage_messages:
                 await self.thread.send(
-                    "You need Manage Messages permission",
+                    discord_text('nhmisc_bot_proxy.bot_proxy_workflow.you_need_manage_messages_permission'),
                     allowed_mentions=_no_mentions(),
                 )
                 return True
@@ -903,10 +904,13 @@ class BotProxyWorkflowSession:
     ) -> None:
         if mode is InputMode.CONTENT:
             if not message.content.strip():
-                raise WorkflowInputError("Content cannot be empty")
+                raise WorkflowInputError(discord_text('nhmisc_bot_proxy.bot_proxy_workflow.content_cannot_be_empty'))
             if len(message.content) > MAX_PROXY_CONTENT_LENGTH:
                 raise WorkflowInputError(
-                    f"Content cannot exceed {MAX_PROXY_CONTENT_LENGTH} characters"
+                    discord_text(
+                        'nhmisc_bot_proxy.bot_proxy_workflow.content_cannot_exceed_characters',
+                        MAX_PROXY_CONTENT_LENGTH=MAX_PROXY_CONTENT_LENGTH,
+                    )
                 )
             self.draft.content = message.content
             return
@@ -919,7 +923,7 @@ class BotProxyWorkflowSession:
                 destination.message_id is not None
                 and self.draft.identity.kind is IdentityType.CHARACTER
             ):
-                raise WorkflowInputError("Characters cannot reply to an existing message")
+                raise WorkflowInputError(discord_text('nhmisc_bot_proxy.bot_proxy_workflow.characters_cannot_reply_to_an_existing_message'))
             self.draft.destination = destination
             if destination.message_id is not None:
                 self.persistent_messaging = False
@@ -950,13 +954,13 @@ class BotProxyWorkflowSession:
 
     async def _apply_avatar_input(self, message: discord.Message) -> None:
         if len(message.attachments) != 1:
-            raise WorkflowInputError("Send exactly one image attachment")
+            raise WorkflowInputError(discord_text('nhmisc_bot_proxy.bot_proxy_workflow.send_exactly_one_image_attachment'))
         loaded = await self.manager.load_avatar_attachment(message.attachments[0])
         async with self.manager.enabled_operation(self.guild):
             self.require_enabled()
             identity = self.draft.identity
             if identity.kind is not IdentityType.CHARACTER:
-                raise WorkflowInputError("Choose a character before uploading an avatar")
+                raise WorkflowInputError(discord_text('nhmisc_bot_proxy.bot_proxy_workflow.choose_a_character_before_uploading_an_avatar'))
             if identity.preset_name is None:
                 self.draft.identity = ProxyIdentity(
                     IdentityType.CHARACTER,
@@ -971,7 +975,7 @@ class BotProxyWorkflowSession:
                 identity.preset_name,
             )
             if preset is None:
-                raise WorkflowInputError("Character preset no longer exists")
+                raise WorkflowInputError(discord_text('nhmisc_bot_proxy.bot_proxy_workflow.character_preset_no_longer_exists'))
             updated = await self.manager.store.update_character(
                 guild_id=self.guild.id,
                 preset_name=preset.preset_name,
@@ -996,13 +1000,13 @@ class BotProxyWorkflowSession:
             destination.message_id is not None
             and self.draft.identity.kind is IdentityType.CHARACTER
         ):
-            raise WorkflowInputError("Characters cannot reply to an existing message")
+            raise WorkflowInputError(discord_text('nhmisc_bot_proxy.bot_proxy_workflow.characters_cannot_reply_to_an_existing_message'))
         self.draft.destination = destination
         if destination.message_id is not None:
             self.persistent_messaging = False
         await self.refresh()
         await self.thread.send(
-            f"{self.moderator.mention} destination updated",
+            discord_text('nhmisc_bot_proxy.bot_proxy_workflow.destination_updated', mention=self.moderator.mention),
             allowed_mentions=_moderator_mention(self.moderator),
         )
 
@@ -1010,7 +1014,7 @@ class BotProxyWorkflowSession:
         if self._publish_lock.locked():
             await self.manager.private_feedback(
                 interaction,
-                "Bot Proxy is already sending this message",
+                discord_text('nhmisc_bot_proxy.bot_proxy_workflow.bot_proxy_is_already_sending_this_message'),
             )
             return
         async with self._publish_lock:
@@ -1034,7 +1038,7 @@ class BotProxyWorkflowSession:
                 )
                 confirm_view = ConfirmSendingView(self)
                 control = await self.thread.send(
-                    "Confirm this exact Bot Proxy message",
+                    discord_text('nhmisc_bot_proxy.bot_proxy_workflow.confirm_this_exact_bot_proxy_message'),
                     view=confirm_view,
                     allowed_mentions=_no_mentions(),
                 )
@@ -1068,12 +1072,12 @@ class BotProxyWorkflowSession:
             if self._terminal.status is not None:
                 await self.manager.private_feedback(
                     interaction,
-                    "Bot Proxy session is already closed",
+                    discord_text('nhmisc_bot_proxy.bot_proxy_workflow.bot_proxy_session_is_already_closed'),
                 )
                 return
             draft = self._preview_draft
             if draft is None:
-                await self.manager.private_feedback(interaction, "Preview is no longer active")
+                await self.manager.private_feedback(interaction, discord_text('nhmisc_bot_proxy.bot_proxy_workflow.preview_is_no_longer_active'))
                 return
             if not await self._publish_frozen(
                 interaction,
@@ -1088,14 +1092,14 @@ class BotProxyWorkflowSession:
         if self._publish_lock.locked():
             await self.manager.private_feedback(
                 interaction,
-                "Bot Proxy is already sending this message",
+                discord_text('nhmisc_bot_proxy.bot_proxy_workflow.bot_proxy_is_already_sending_this_message'),
             )
             return
         async with self._publish_lock:
             if self._terminal.status is not None:
                 await self.manager.private_feedback(
                     interaction,
-                    "Bot Proxy session is already closed",
+                    discord_text('nhmisc_bot_proxy.bot_proxy_workflow.bot_proxy_session_is_already_closed'),
                 )
                 return
             errors = self.draft.validation_errors()

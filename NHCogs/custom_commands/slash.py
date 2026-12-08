@@ -6,12 +6,14 @@ from itertools import chain
 
 import discord
 
+from NHCogs.messages import message as msg
+
 from .catalog import PREVIEW_LENGTH
 from .preview import preview_links
 
 CATALOG_PAGE_SIZE = 20
 MATCH_PAGE_SIZE = 6
-STALE_PAGE_MESSAGE = "Open /cc list again because this catalog page has changed or expired"
+STALE_PAGE_MESSAGE = msg("custom_commands.slash.stale_page")
 
 
 def clip_markdown(text, budget):
@@ -106,10 +108,12 @@ def catalog_pages(entries, heading):
 
 class CatalogSearch(discord.ui.Modal):
     def __init__(self, results):
-        super().__init__(title="Search custom commands", timeout=900)
+        super().__init__(title=msg("custom_commands.slash.search_modal"), timeout=900)
         self.results = results
         self.term = discord.ui.TextInput(default=results.query, max_length=100, required=False)
-        self.add_item(discord.ui.Label(text="Name or response text", component=self.term))
+        self.add_item(
+            discord.ui.Label(text=msg("custom_commands.slash.search_input"), component=self.term)
+        )
 
     async def on_submit(self, interaction):
         if await self.results.interaction_check(interaction):
@@ -132,8 +136,12 @@ class CommandResults(discord.ui.LayoutView):
         self.catalog = catalog
         self.arguments = arguments
         self.ping = ping
-        title = f"**Custom commands** · {len(entries)} results"
-        search = f"\nSearch: {discord.utils.escape_markdown(query)}" if catalog and query else ""
+        title = msg("custom_commands.slash.results_title", entries_count=len(entries))
+        search = (
+            msg("custom_commands.slash.search_query", query=discord.utils.escape_markdown(query))
+            if catalog and query
+            else ""
+        )
         if catalog:
             grouped = catalog_pages(entries, title + search)
         else:
@@ -141,12 +149,22 @@ class CommandResults(discord.ui.LayoutView):
         pages = max(1, len(grouped))
         page = min(page, pages - 1)
         visible = grouped[page] if grouped else []
-        heading = f"{title} · {page + 1}/{pages}{search}"
-        self.add_item(discord.ui.TextDisplay(heading if entries else heading + "\nNo matching custom commands"))
+        heading = msg(
+            "custom_commands.slash.page_heading",
+            title=title,
+            page=page + 1,
+            pages=pages,
+            search=search,
+        )
+        self.add_item(
+            discord.ui.TextDisplay(
+                heading if entries else heading + msg("custom_commands.slash.empty_results")
+            )
+        )
         if catalog and visible:
             self.add_item(discord.ui.TextDisplay("\n".join(line for _, line in visible)))
             self.select = discord.ui.Select(
-                placeholder="Run a command from this page",
+                placeholder=msg("custom_commands.slash.select_command"),
                 options=[discord.SelectOption(label=name, value=name) for name, _ in visible],
             )
             self.select.callback = self.run_selected
@@ -155,32 +173,43 @@ class CommandResults(discord.ui.LayoutView):
             self.add_item(row)
         elif not catalog:
             for name, preview in visible:
-                button = discord.ui.Button(label="Use", style=discord.ButtonStyle.primary)
+                button = discord.ui.Button(
+                    label=msg("custom_commands.slash.use"), style=discord.ButtonStyle.primary
+                )
                 button.callback = partial(self.use, name=name)
                 self.add_item(discord.ui.Section(preview_line(name, preview, budget=500), accessory=button))
         if pages > 1 or catalog:
             navigation = discord.ui.ActionRow()
             if pages > 1:
-                previous = discord.ui.Button(label="Previous", disabled=page == 0)
+                previous = discord.ui.Button(
+                    label=msg("custom_commands.slash.previous"), disabled=page == 0
+                )
                 previous.callback = partial(self.turn, page=page - 1)
                 navigation.add_item(previous)
             if catalog:
-                search = discord.ui.Button(label="Search", style=discord.ButtonStyle.primary)
+                search = discord.ui.Button(
+                    label=msg("custom_commands.slash.search_button"),
+                    style=discord.ButtonStyle.primary,
+                )
                 search.callback = self.search
                 navigation.add_item(search)
             if pages > 1:
-                next_page = discord.ui.Button(label="Next", disabled=page == pages - 1)
+                next_page = discord.ui.Button(
+                    label=msg("custom_commands.slash.next"), disabled=page == pages - 1
+                )
                 next_page.callback = partial(self.turn, page=page + 1)
                 navigation.add_item(next_page)
             if catalog and query:
-                clear = discord.ui.Button(label="Clear search")
+                clear = discord.ui.Button(label=msg("custom_commands.slash.clear_search"))
                 clear.callback = partial(self.turn, page=0, query="")
                 navigation.add_item(clear)
             self.add_item(navigation)
 
     async def interaction_check(self, interaction):
         if interaction.user.id != self.origin.user.id:
-            await interaction.response.send_message("These results belong to another user", ephemeral=True)
+            await interaction.response.send_message(
+                msg("custom_commands.slash.not_requester"), ephemeral=True
+            )
             return False
         if not await self.cog.bot.tree.interaction_check(interaction):
             return False
@@ -234,7 +263,9 @@ class CommandResults(discord.ui.LayoutView):
         try:
             command = await self.cog.cc_lookup(interaction, name)
             if command is None:
-                await interaction.followup.send("No matching custom command", ephemeral=True)
+                await interaction.followup.send(
+                    msg("custom_commands.slash.no_match"), ephemeral=True
+                )
             else:
                 await self.cog.run_cc(interaction, self.origin, command, self.arguments, self.ping)
         finally:

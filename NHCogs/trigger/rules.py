@@ -5,8 +5,10 @@ import unicodedata
 from dataclasses import asdict, dataclass, replace
 from functools import cached_property
 
+from NHCogs.messages import message as msg
+
 MAX_SECONDS = 86400
-COOLDOWN_ERROR = "Enter whole seconds from 0 to 86400 for both cooldowns"
+COOLDOWN_ERROR = msg("trigger.rules.invalid_cooldowns")
 MAX_RESPONSE = 2000
 ID_DIGITS = 20
 NAME = re.compile(r"[a-z0-9_-]+")
@@ -109,26 +111,24 @@ class Catalog:
 
     def check_current(self, rule):
         if rule.id and self.rules.get(rule.id) != rule:
-            raise ValueError("This trigger has changed or was deleted. Open it again")
+            raise ValueError(msg("trigger.rules.stale_rule"))
 
     def save(self, draft):
         current = self.rules.get(draft.id)
         if draft.id and (current is None or current.revision != draft.revision):
-            raise ValueError("This trigger has changed or was deleted. Open it again")
+            raise ValueError(msg("trigger.rules.stale_rule"))
         if not NAME.fullmatch(draft.name):
-            raise ValueError(
-                "Use lowercase English letters, digits, hyphens or underscores for the name"
-            )
+            raise ValueError(msg("trigger.rules.invalid_name"))
         if not draft.needle or not draft.response.strip() or len(draft.response) > MAX_RESPONSE:
-            raise ValueError("Enter a phrase and a response of up to 2000 characters")
+            raise ValueError(msg("trigger.rules.invalid_content"))
         channels = tuple(sorted(set(draft.channels)))
         for other in self.rules.values():
             if other.id == draft.id:
                 continue
             if other.name == draft.name:
-                raise ValueError("That trigger name is already in use")
+                raise ValueError(msg("trigger.rules.duplicate_name"))
             if other.channels == channels and other.needle == draft.needle:
-                raise ValueError("A trigger with this phrase and channel list already exists")
+                raise ValueError(msg("trigger.rules.duplicate_phrase"))
         saved = replace(
             draft, channels=channels, id=draft.id or self.next_id, revision=draft.revision + 1
         )
@@ -148,13 +148,13 @@ class Catalog:
             else (self.blacklist, self.whitelist)
         )
         if add and opposite:
-            raise ValueError("Clear the other channel list first")
+            raise ValueError(msg("trigger.rules.conflicting_filter"))
         if add:
             selected.add(channel)
         elif channel in selected:
             selected.remove(channel)
         else:
-            raise ValueError(f"That channel is not on the {mode}")
+            raise ValueError(msg("trigger.rules.missing_channel", mode=mode))
 
     def forget_channel(self, channel):
         self.blacklist.discard(channel)

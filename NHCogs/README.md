@@ -5,6 +5,27 @@ error configuration.
 
 `[p]` means your bot prefix.
 
+## Editing Discord messages
+
+The [English language files](locales/en-US/) contain the messages, command help,
+and interface labels displayed by the cogs. Search this directory for the wording
+you want to change. Each JSON entry has a lookup key on the left and the text to
+edit on the right. Shared messages such as command errors are in `shared.json`.
+
+Keep the key and any named placeholders such as `{user_id}` when editing the
+text. You can move placeholders within a sentence. Preserve Discord Markdown
+and mention syntax as needed, and use `\n` for line breaks inside a JSON string.
+Install the updated extension and reload NHCogs to use the new text.
+
+GitHubTickets recognizes previously sent reviewer pings by their exact text when
+recovering an interrupted delivery. Edit those two templates after pending
+deliveries finish. NHModeration also recognizes its own filter configuration
+embeds by their title. After a title change, older embeds keep their previous
+title and can be filtered if edited.
+
+Red reads the installation notice, cog descriptions, and end-user data statements
+directly from the corresponding `info.json` files.
+
 ## Shared commands
 
 All commands below are moderator-only and require Manage Messages. Overview commands can

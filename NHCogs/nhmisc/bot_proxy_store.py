@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 
+from NHCogs.messages import message as discord_text
 from NHCogs.storage import SQLiteConnectionManager, apply_migrations
 
 MAX_AVATAR_BYTES = 2 * 1024 * 1024
@@ -115,10 +116,14 @@ class ProxyMessageEvent:
 def _clean_name(value: str, *, field: str) -> str:
     cleaned = " ".join(value.split())
     if not cleaned:
-        raise InvalidCharacter(f"{field} cannot be empty")
+        raise InvalidCharacter(discord_text('nhmisc_bot_proxy.bot_proxy_store.cannot_be_empty', field=field))
     if len(cleaned) > MAX_CHARACTER_NAME_LENGTH:
         raise InvalidCharacter(
-            f"{field} cannot exceed {MAX_CHARACTER_NAME_LENGTH} characters"
+            discord_text(
+                'nhmisc_bot_proxy.bot_proxy_store.cannot_exceed_characters',
+                field=field,
+                MAX_CHARACTER_NAME_LENGTH=MAX_CHARACTER_NAME_LENGTH,
+            )
         )
     return cleaned
 
@@ -134,12 +139,12 @@ def _validate_avatar(
 ) -> None:
     if avatar_bytes is None:
         if avatar_media_type is not None:
-            raise InvalidCharacter("avatar media type requires avatar data")
+            raise InvalidCharacter(discord_text('nhmisc_bot_proxy.bot_proxy_store.avatar_media_type_requires_avatar_data'))
         return
     if avatar_media_type not in ALLOWED_AVATAR_MEDIA_TYPES:
-        raise InvalidCharacter("unsupported avatar media type")
+        raise InvalidCharacter(discord_text('nhmisc_bot_proxy.bot_proxy_store.unsupported_avatar_media_type'))
     if len(avatar_bytes) > MAX_AVATAR_BYTES:
-        raise InvalidCharacter(f"avatar cannot exceed {MAX_AVATAR_BYTES} bytes")
+        raise InvalidCharacter(discord_text('nhmisc_bot_proxy.bot_proxy_store.avatar_cannot_exceed_bytes', MAX_AVATAR_BYTES=MAX_AVATAR_BYTES))
 
 
 def _create_bot_proxy_schema(connection: sqlite3.Connection) -> None:
@@ -293,8 +298,8 @@ class BotProxyStore:
         avatar_media_type: str | None,
         moderator_id: int,
     ) -> CharacterPreset:
-        cleaned_preset_name = _clean_name(preset_name, field="preset name")
-        cleaned_display_name = _clean_name(display_name, field="display name")
+        cleaned_preset_name = _clean_name(preset_name, field=discord_text('nhmisc_bot_proxy.bot_proxy_store.preset_name'))
+        cleaned_display_name = _clean_name(display_name, field=discord_text('nhmisc_bot_proxy.bot_proxy_store.display_name'))
         _validate_avatar(avatar_bytes, avatar_media_type)
         async with self._lock:
             return await asyncio.to_thread(
@@ -310,7 +315,7 @@ class BotProxyStore:
     async def get_character(
         self, guild_id: int, preset_name: str
     ) -> CharacterPreset | None:
-        name_key = _clean_name(preset_name, field="preset name").casefold()
+        name_key = _clean_name(preset_name, field=discord_text('nhmisc_bot_proxy.bot_proxy_store.preset_name')).casefold()
         async with self._lock:
             return await asyncio.to_thread(self._get_character_sync, guild_id, name_key)
 
@@ -330,9 +335,9 @@ class BotProxyStore:
         avatar_media_type: str | None,
         moderator_id: int,
     ) -> CharacterPreset:
-        name_key = _clean_name(preset_name, field="preset name").casefold()
-        cleaned_new_name = _clean_name(new_preset_name, field="preset name")
-        cleaned_display_name = _clean_name(display_name, field="display name")
+        name_key = _clean_name(preset_name, field=discord_text('nhmisc_bot_proxy.bot_proxy_store.preset_name')).casefold()
+        cleaned_new_name = _clean_name(new_preset_name, field=discord_text('nhmisc_bot_proxy.bot_proxy_store.preset_name'))
+        cleaned_display_name = _clean_name(display_name, field=discord_text('nhmisc_bot_proxy.bot_proxy_store.display_name'))
         _validate_avatar(avatar_bytes, avatar_media_type)
         async with self._lock:
             return await asyncio.to_thread(
@@ -350,7 +355,7 @@ class BotProxyStore:
     async def delete_character(
         self, *, guild_id: int, preset_name: str, expected_revision: int
     ) -> CharacterPreset:
-        name_key = _clean_name(preset_name, field="preset name").casefold()
+        name_key = _clean_name(preset_name, field=discord_text('nhmisc_bot_proxy.bot_proxy_store.preset_name')).casefold()
         async with self._lock:
             return await asyncio.to_thread(
                 self._delete_character_sync, guild_id, name_key, expected_revision

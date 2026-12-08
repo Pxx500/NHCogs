@@ -10,6 +10,8 @@ from uuid import uuid4
 
 import discord
 
+from NHCogs.messages import message as discord_text
+
 from .detection_cases import DeleteStatus
 
 _MAX_ERROR_LENGTH = 512
@@ -79,7 +81,7 @@ def read_file_bounded(path: Path, max_bytes: int) -> bytes:
         data = source.read(max_bytes + 1)
     if len(data) > max_bytes:
         raise AttachmentTooLargeError(
-            f"attachment exceeds the {max_bytes} byte evidence limit"
+            discord_text("honeypot_case_review.publication.attachment_exceeds_the_byte_evidence_limit", max_bytes=max_bytes)
         )
     return data
 
@@ -89,7 +91,7 @@ async def read_attachment_bounded(attachment: object, max_bytes: int) -> bytes:
         raise ValueError("attachment byte limit must be non-negative")
     read = getattr(attachment, "read", None)
     if not callable(read):
-        raise RuntimeError("attachment has no Discord download interface")
+        raise RuntimeError(discord_text("honeypot_detection.evidence.attachment_download_unavailable"))
     retry_delays = (1.0, 3.0)
     for attempt in range(3):
         try:
@@ -101,7 +103,7 @@ async def read_attachment_bounded(attachment: object, max_bytes: int) -> bytes:
                 data = bytes(data)
             if len(data) > max_bytes:
                 raise AttachmentTooLargeError(
-                    f"attachment exceeds the {max_bytes} byte evidence limit"
+                    discord_text("honeypot_case_review.publication.attachment_exceeds_the_byte_evidence_limit", max_bytes=max_bytes)
                 )
             return data
         except discord.Forbidden:
@@ -136,7 +138,7 @@ async def _capture_one(
         data = await reader(attachment, max_bytes)
         if len(data) > max_bytes:
             raise AttachmentTooLargeError(
-                f"attachment exceeds the {max_bytes} byte evidence limit"
+                discord_text("honeypot_case_review.publication.attachment_exceeds_the_byte_evidence_limit", max_bytes=max_bytes)
             )
         write_task = asyncio.create_task(asyncio.to_thread(temp_path.write_bytes, data))
         try:

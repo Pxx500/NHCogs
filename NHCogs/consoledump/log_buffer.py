@@ -8,6 +8,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
+from NHCogs.messages import message as msg
+
 MAX_RECORDS = 20_000
 MAX_BUFFER_BYTES = 32 * 1024 * 1024
 MAX_RECORD_BYTES = 256 * 1024
@@ -181,22 +183,34 @@ def _render_dump_header(
     newest_entry: CapturedLogEntry | None,
     omitted_count: int,
 ) -> str:
-    level_name = "all" if minimum_level is None else logging.getLevelName(minimum_level).lower()
-    oldest = oldest_entry.created_at.isoformat() if oldest_entry is not None else "none"
-    newest = newest_entry.created_at.isoformat() if newest_entry is not None else "none"
-    return (
-        "Read-only Python logging dump\n"
-        f"scope: {scope}\n"
-        f"requested window: {hours} hour(s)\n"
-        f"minimum level: {level_name}\n"
-        f"generated at: {now.isoformat()}\n"
-        f"capture started at: {snapshot.started_at.isoformat()}\n"
-        f"matching records: {matching_count}\n"
-        f"included records: {included_count}\n"
-        f"records evicted before request: {snapshot.evicted_count}\n"
-        f"older matching records omitted: {omitted_count}\n"
-        f"oldest included: {oldest}\n"
-        f"newest included: {newest}\n\n"
+    level_name = (
+        msg("consoledump.log_buffer.all")
+        if minimum_level is None
+        else logging.getLevelName(minimum_level).lower()
+    )
+    oldest = (
+        oldest_entry.created_at.isoformat()
+        if oldest_entry is not None
+        else msg("consoledump.log_buffer.none")
+    )
+    newest = (
+        newest_entry.created_at.isoformat()
+        if newest_entry is not None
+        else msg("consoledump.log_buffer.none")
+    )
+    return msg(
+        "consoledump.log_buffer.header",
+        scope=scope,
+        hours=hours,
+        level_name=level_name,
+        now=now.isoformat(),
+        started_at=snapshot.started_at.isoformat(),
+        matching_count=matching_count,
+        included_count=included_count,
+        evicted_count=snapshot.evicted_count,
+        omitted_count=omitted_count,
+        oldest=oldest,
+        newest=newest,
     )
 
 
@@ -230,7 +244,7 @@ def build_log_dump(
     body_size = sum(entry.byte_size for entry in matches)
     if matches:
         body_size += 2 * (total_matches - 1)
-    empty_body = "No matching log records are available"
+    empty_body = msg("consoledump.log_buffer.empty_dump")
 
     while True:
         remaining = total_matches - first_included

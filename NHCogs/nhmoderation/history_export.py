@@ -5,6 +5,8 @@ import zipfile
 from collections.abc import Iterable, Mapping
 from typing import BinaryIO
 
+from NHCogs.messages import message as catalog_text
+
 
 def write_archive(
     destination: BinaryIO,
@@ -25,5 +27,5 @@ def write_archive(
             counts[name] = count
         archive.writestr("manifest.json", json.dumps({**manifest, "counts": counts}, ensure_ascii=False, indent=2))
     if destination.tell() > max_bytes:
-        raise ValueError("The complete history export exceeds this server's upload limit. No records were omitted")
+        raise ValueError(catalog_text("nhmoderation.write_archive.the_complete_history_export_exceeds_this_server"))
     destination.seek(0)

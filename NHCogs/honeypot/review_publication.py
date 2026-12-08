@@ -20,9 +20,9 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 import discord
-from redbot.core.i18n import Translator
 
 from NHCogs.account_snapshot import account_snapshot
+from NHCogs.messages import message as discord_text
 
 from . import detection_runtime
 from .case_review import (
@@ -37,6 +37,7 @@ from .detection_cases import (
     MODERATION_SUPERSEDING_RESULTS,
     MODERATION_SUPERSEDING_TYPES,
     OPERATION_RESULT_KICK_MISSING,
+    REVIEW_UPLOAD_LIMIT_ERROR,
     AttachmentKey,
     NewAttachment,
     NewMessage,
@@ -51,7 +52,6 @@ from .views import (
     DetectionIndividualView,
 )
 
-_ = Translator("Honeypot", __file__)
 log = logging.getLogger("red.Honeypot")
 
 DETECTION_CAPTURE_DEADLINE_SECONDS = 20.0
@@ -59,6 +59,10 @@ DETECTION_CAPTURE_CONCURRENCY = 4
 DETECTION_PUBLICATION_FOLLOWER_WAIT_SECONDS = 5.0
 DETECTION_PUBLICATION_FOLLOWER_POLL_SECONDS = 0.05
 _TIMELINE_VIEW_UNSET = object()
+
+DETECTION_CASE_DELETION_IS_IN_PROGRESS = "detection case deletion is in progress"
+
+EVIDENCE_CAPTURE_CLAIM_IS_NO_LONGER_OWNED = "evidence capture claim is no longer owned"
 
 
 def _timeline_render_fingerprint(content: str, view: object) -> str:
@@ -273,7 +277,7 @@ async def _delete_detection_case_publications(cog, guild_id: int, case_id: str) 
 
     if thread is not None:
         try:
-            await thread.delete(reason="Honeypot user data deletion")
+            await thread.delete(reason=discord_text("honeypot_case_review.publication.honeypot_user_data_deletion"))
         except discord.NotFound:
             pass
     for channel_id, message_id in job.legacy_publications:
@@ -361,7 +365,7 @@ async def _capture_case_attachments(
                     position,
                     detection_runtime.CaptureStatus.FAILED,
                     None,
-                    "detection case deletion is in progress",
+                    DETECTION_CASE_DELETION_IS_IN_PROGRESS,
                 )
                 for position, _attachment in enumerate(message.attachments)
             )
@@ -433,7 +437,7 @@ async def _capture_case_attachments_unlocked(
                 position,
                 detection_runtime.CaptureStatus.FAILED,
                 None,
-                reservation.error or "evidence capture reservation unavailable",
+                reservation.error or discord_text("honeypot_case_review.publication.evidence_capture_reservation_unavailable"),
             )
             continue
         claim_tokens[position] = reservation.claim_token
@@ -454,7 +458,7 @@ async def _capture_case_attachments_unlocked(
             data = scan["data"]
             if len(data) > max_bytes:
                 raise detection_runtime.AttachmentTooLargeError(
-                    f"attachment exceeds the {max_bytes} byte evidence limit"
+                    discord_text("honeypot_case_review.publication.attachment_exceeds_the_byte_evidence_limit", max_bytes=max_bytes)
                 )
             return data
 
@@ -498,7 +502,7 @@ async def _capture_case_attachments_unlocked(
                 position,
                 claim_token,
                 detection_runtime.CaptureStatus.FAILED.value,
-                error="attachment capture cancelled",
+                error=discord_text("honeypot_case_review.publication.attachment_capture_cancelled"),
             )
         raise
     for task in pending:
@@ -513,7 +517,7 @@ async def _capture_case_attachments_unlocked(
                 position,
                 detection_runtime.CaptureStatus.TIMEOUT,
                 None,
-                "overall attachment capture deadline exceeded",
+                discord_text("honeypot_case_review.publication.overall_attachment_capture_deadline_exceeded"),
             )
     captures = tuple(
         captures_by_position[position]
@@ -555,7 +559,7 @@ async def _capture_case_attachments_unlocked(
                         capture.position,
                         detection_runtime.CaptureStatus.TOO_LARGE,
                         None,
-                        "captured attachment exceeds its reserved evidence bytes",
+                        discord_text("honeypot_case_review.publication.captured_attachment_exceeds_its_reserved_evidence_bytes"),
                     )
                 )
             else:
@@ -571,7 +575,7 @@ async def _capture_case_attachments_unlocked(
                         capture.position,
                         detection_runtime.CaptureStatus.FAILED,
                         None,
-                        "evidence capture claim is no longer owned",
+                        EVIDENCE_CAPTURE_CLAIM_IS_NO_LONGER_OWNED,
                     )
                 )
             continue
@@ -591,7 +595,7 @@ async def _capture_case_attachments_unlocked(
                 capture.position,
                 detection_runtime.CaptureStatus.FAILED,
                 None,
-                "evidence capture claim is no longer owned",
+                EVIDENCE_CAPTURE_CLAIM_IS_NO_LONGER_OWNED,
             )
         )
     failed_captures = tuple(
@@ -602,20 +606,19 @@ async def _capture_case_attachments_unlocked(
             detection_runtime.CaptureStatus.TIMEOUT,
         }
         and capture.error not in {
-            "detection case deletion is in progress",
-            "evidence capture claim is no longer owned",
+            DETECTION_CASE_DELETION_IS_IN_PROGRESS,
+            EVIDENCE_CAPTURE_CLAIM_IS_NO_LONGER_OWNED,
         }
     )
     if failed_captures:
         details = "; ".join(
-            f"attachment {capture.position + 1}: "
-            f"{capture.error or capture.status.value}"
+            discord_text("honeypot_case_review.publication.attachment", position=capture.position + 1, value=capture.error or capture.status.value)
             for capture in failed_captures[:3]
         )
         await cog._record_operational_failure(
             message.guild.id,
             "evidence_capture",
-            f"Failed to capture {len(failed_captures)} attachment(s): {details}"[:512],
+            discord_text("honeypot_case_review.publication.attachment_capture_errors", count=len(failed_captures), details=details)[:512],
             case_id=case_id,
             attempts=3,
             terminal=True,
@@ -630,9 +633,9 @@ def _case_timeline_attachment_line(attachment) -> str:
     )
     threshold = metadata.get("threshold")
     decisions = {
-        "true_positive": "TP",
-        "false_positive": "FP",
-        "ignored": "IGN",
+        "true_positive": discord_text("honeypot_case_review.publication.tp"),
+        "false_positive": discord_text("honeypot_case_review.publication.fp"),
+        "ignored": discord_text("honeypot_case_review.publication.attachment_ignored"),
     }
     decision = decisions.get(attachment.learning_decision, "?")
     if attachment.capture_status in {
@@ -640,16 +643,16 @@ def _case_timeline_attachment_line(attachment) -> str:
         detection_runtime.CaptureStatus.TIMEOUT.value,
         detection_runtime.CaptureStatus.TOO_LARGE.value,
     }:
-        return f"{attachment.key.position + 1}·CF"
+        return discord_text("honeypot_case_review.publication.attachment_capture_failed", position=attachment.key.position + 1)
     if metadata.get("exact_decision") is not None:
-        match = "SHA"
+        match = discord_text("honeypot_case_review.publication.attachment_exact_match")
     elif hash_diff == 0:
-        match = "OH"
+        match = discord_text("honeypot_case_review.publication.attachment_zero_distance_match")
     elif hash_diff is not None:
         difference = str(hash_diff)
         if threshold is not None:
             difference += f"/{threshold}"
-        match = f"HD {difference}"
+        match = discord_text("honeypot_case_review.publication.attachment_hash_distance", difference=difference)
     else:
         match = None
     details = f"{attachment.key.position + 1}·{decision}"
@@ -664,14 +667,14 @@ def _case_timeline_message_content(message) -> str:
     reasons = (
         "\n".join(f"- {reason}" for reason in message.signal_reasons)
         if message.signal_reasons
-        else "- Detection signal recorded"
+        else discord_text("honeypot_case_review.publication.detection_signal_recorded")
     )
-    content = (message.content or "(message with attachments only)").replace(
+    content = (message.content or discord_text("honeypot_case_review.publication.message_with_attachments_only")).replace(
         "```", "``\u200b`"
     )
-    source = message.jump_url or "Source unavailable"
+    source = message.jump_url or discord_text("honeypot_case_review.publication.source_unavailable")
     attachments = (
-        "\n\nFiles: "
+        discord_text("honeypot_case_review.publication.files")
         + "  ".join(
             _case_timeline_attachment_line(attachment)
             for attachment in message.attachments
@@ -680,10 +683,7 @@ def _case_timeline_message_content(message) -> str:
         else ""
     )
     return (
-        f"**M{message.sequence}** • {source} • "
-        f"<t:{int(message.created_at.timestamp())}:F>\n"
-        f"Status: {message.delete_status}\n"
-        f"Signals:\n{reasons}\n```\n{content}\n```{attachments}"
+        discord_text("honeypot_case_review.publication.m_t_f_status_signals", sequence=message.sequence, source=source, timestamp=int(message.created_at.timestamp()), delete_status=message.delete_status, reasons=reasons, content=content, attachments=attachments)
     )
 
 
@@ -692,7 +692,7 @@ def _case_timeline_message_chunks(message) -> tuple[str, ...]:
     metadata, opening, fenced = rendered.partition("```\n")
     content, closing, trailing = fenced.partition("\n```")
     if not opening or not closing:
-        raise RuntimeError("timeline message content is missing its code fence")
+        raise RuntimeError(discord_text("honeypot_case_review.publication.timeline_message_content_is_missing_its_code"))
 
     chunks: list[str] = []
     remaining = content
@@ -700,12 +700,12 @@ def _case_timeline_message_chunks(message) -> tuple[str, ...]:
         prefix = (
             metadata + opening
             if not chunks
-            else f"**M{message.sequence} (continued)**\n```\n"
+            else discord_text("honeypot_case_review.publication.timeline_message_continued", sequence=message.sequence)
         )
         suffix = "\n```"
         available = 2000 - len(prefix) - len(suffix)
         if available <= 0:
-            raise RuntimeError("timeline message metadata exceeds Discord's limit")
+            raise RuntimeError(discord_text("honeypot_case_review.publication.timeline_message_metadata_exceeds_discord_s_limit"))
         split_at = min(len(remaining), available)
         if split_at < len(remaining):
             newline = remaining.rfind("\n", 0, split_at + 1)
@@ -743,7 +743,7 @@ async def _complete_case_timeline_publication(
     render_fingerprint: str | None = None,
 ) -> None:
     if publication.claim_token is None:
-        raise RuntimeError("timeline publication is not claimed")
+        raise RuntimeError(discord_text("honeypot_case_review.publication.timeline_publication_is_not_claimed"))
     try:
         await asyncio.to_thread(
             cog._case_store.complete_timeline_publication,
@@ -803,7 +803,7 @@ async def _compensate_case_publication(cog, case_id: str, channel_id: int, messa
             message.id,
         )
     if not recorded:
-        raise RuntimeError("failed to retain a late case publication for cleanup")
+        raise RuntimeError(discord_text("honeypot_case_review.publication.failed_to_retain_a_late_case_publication"))
 
 
 async def _retry_detection_orphan_publications(cog) -> None:
@@ -871,7 +871,7 @@ async def _acquire_case_timeline_publication(
         if remaining <= 0:
             break
         await asyncio.sleep(min(DETECTION_PUBLICATION_FOLLOWER_POLL_SECONDS, remaining))
-    raise RuntimeError("timeline publication claim is unavailable")
+    raise RuntimeError(discord_text("honeypot_case_review.publication.timeline_publication_claim_is_unavailable"))
 
 
 async def _release_case_timeline_publication(cog, publication) -> None:
@@ -990,18 +990,18 @@ async def _upsert_case_timeline_text(
 
 def _case_note_chunks(notes: tuple[str, ...]) -> tuple[str, ...]:
     chunks: list[str] = []
-    current = "**Case operation notes**"
+    current = discord_text("honeypot_case_review.publication.case_operation_notes")
     for note in notes:
         line = f"\n- {note}"
         if len(current) + len(line) > 2000:
             chunks.append(current)
-            current = "**Case operation notes (continued)**" + line
+            current = discord_text("honeypot_case_review.publication.case_operation_notes_continued") + line
         else:
             current += line
     if notes:
         chunks.append(current)
     else:
-        chunks.append("**Case operation notes**\nNo current operation warnings")
+        chunks.append(discord_text("honeypot_case_review.publication.case_operation_notes_no_current_operation_warnings"))
     return tuple(chunks)
 
 
@@ -1016,12 +1016,12 @@ async def _ensure_detection_case_thread(cog, snapshot, summary_message):
     if thread is None:
         create_thread = getattr(summary_message, "create_thread", None)
         if not callable(create_thread):
-            raise RuntimeError("detection case summary cannot create a thread")
+            raise RuntimeError(discord_text("honeypot_case_review.publication.detection_case_summary_cannot_create_a_thread"))
         try:
             thread = await create_thread(
                 name=f"case-{snapshot.case.user_id}",
                 auto_archive_duration=1440,
-                reason="Honeypot detection case",
+                reason=discord_text("honeypot_case_review.publication.honeypot_detection_case"),
             )
         except discord.HTTPException as create_error:
             if not callable(fetch_thread):
@@ -1046,7 +1046,7 @@ async def _ensure_detection_case_thread(cog, snapshot, summary_message):
         delete = getattr(thread, "delete", None)
         if callable(delete):
             try:
-                await delete(reason="Honeypot user data deletion")
+                await delete(reason=discord_text("honeypot_case_review.publication.honeypot_user_data_deletion"))
             except discord.NotFound:
                 pass
         raise
@@ -1061,7 +1061,7 @@ async def _activate_detection_case_thread(thread):
     return await thread.edit(
         archived=False,
         locked=False,
-        reason="Honeypot detection case update",
+        reason=discord_text("honeypot_case_review.publication.honeypot_detection_case_update"),
     )
 
 
@@ -1069,7 +1069,7 @@ async def _finalize_detection_case_thread(thread) -> None:
     await thread.edit(
         archived=True,
         locked=True,
-        reason="Honeypot detection case resolved",
+        reason=discord_text("honeypot_case_review.publication.honeypot_detection_case_resolved"),
     )
 
 
@@ -1105,7 +1105,7 @@ async def _publish_case_timeline(
         content = (
             note_chunks[chunk_index]
             if chunk_index < len(note_chunks)
-            else "**Case operation notes**\nNo current operation warnings"
+            else discord_text("honeypot_case_review.publication.case_operation_notes_no_current_operation_warnings")
         )
         await _upsert_case_timeline_text(cog, publication, thread, content)
     if resolved or message_sequence is None:
@@ -1161,7 +1161,7 @@ async def _publish_case_timeline(
             content = (
                 message_chunks[chunk_index]
                 if chunk_index < len(message_chunks)
-                else f"**M{message.sequence} (continued)**\nNo additional content"
+                else discord_text("honeypot_case_review.publication.m_continued_no_additional_content", sequence=message.sequence)
             )
             view = (
                 DetectionCaseView(
@@ -1188,14 +1188,14 @@ async def _publish_case_timeline(
                 view=view,
                 evidence_batch=evidence_batch,
             )
-        limit_label = f"{upload_limit / (1024 * 1024):g} MiB"
+        limit_mib = upload_limit / (1024 * 1024)
         for attachment in oversized:
             await asyncio.to_thread(
                 cog._case_store.update_attachment_publication_error,
                 snapshot.case.case_id,
                 attachment.key.message_sequence,
                 attachment.key.position,
-                f"attachment exceeds the {limit_label} review destination upload limit",
+                f"attachment exceeds the {limit_mib:g} MiB {REVIEW_UPLOAD_LIMIT_ERROR}",
             )
         evidence_batches = (
             enumerate(batches)
@@ -1210,7 +1210,7 @@ async def _publish_case_timeline(
                 message_sequence=message.sequence,
                 chunk_index=chunk_index,
             )
-            content = f"Message {message.sequence} attachments"
+            content = discord_text("honeypot_case_review.publication.message_attachments", sequence=message.sequence)
             view = (
                 DetectionCaseView(
                     cog,
@@ -1314,8 +1314,7 @@ async def _publish_case_timeline(
             if obsolete.state != "published" or obsolete.message_id is None:
                 continue
             obsolete_content = (
-                f"Message {message.sequence} attachments: "
-                "No additional attachments"
+                discord_text("honeypot_case_review.publication.message_attachments_no_additional_attachments", sequence=message.sequence)
             )
             obsolete_fingerprint = _timeline_render_fingerprint(obsolete_content, None)
             if (
@@ -1441,7 +1440,7 @@ async def _publish_detection_case_serial(
         review_channel, discord.TextChannel
     ):
         raise RuntimeError(
-            "The configured review destination must be a text channel"
+            discord_text("honeypot_case_review.publication.the_configured_review_destination_must_be_a")
         )
     channel = review_channel
     has_persisted_primary = bool(
@@ -1449,12 +1448,12 @@ async def _publish_detection_case_serial(
     )
     if channel is None and not has_persisted_primary:
         raise RuntimeError(
-            "No configured detection case publication destination is available"
+            discord_text("honeypot_case_review.publication.no_configured_detection_case_publication_destination_is")
         )
     projection = render_case(snapshot)
     def projection_embed():
         page_embed = discord.Embed(
-            title=_(projection.title),
+            title=projection.title,
             description=projection.description,
             color=(
                 discord.Color.dark_red()
@@ -1467,7 +1466,7 @@ async def _publish_detection_case_serial(
             set_thumbnail(url=projection.thumbnail_url)
         for field in projection.pages[0]:
             page_embed.add_field(
-                name=_(field.name), value=_(field.value), inline=False
+                name=field.name, value=field.value, inline=False
             )
         return page_embed
 
@@ -1534,7 +1533,7 @@ async def _publish_detection_case_serial(
             return
     if channel is None:
         raise RuntimeError(
-            "No configured detection case publication destination is available"
+            discord_text("honeypot_case_review.publication.no_configured_detection_case_publication_destination_is")
         )
     summary_message = None
     token = await asyncio.to_thread(
@@ -1561,7 +1560,7 @@ async def _publish_detection_case_serial(
                 await _compensate_case_publication(cog,
                     case_id, channel.id, sent
                 )
-                raise RuntimeError("detection case primary publication lease was lost")
+                raise RuntimeError(discord_text("honeypot_case_review.publication.detection_case_primary_publication_lease_was_lost"))
             if guild is not None:
                 await cog._increment_stat(guild, "reviewed")
         except BaseException:
@@ -1601,7 +1600,7 @@ async def _publish_detection_case_serial(
                 snapshot.case.review_message_id
             )
     if summary_message is None:
-        raise RuntimeError("detection case summary publication is unavailable")
+        raise RuntimeError(discord_text("honeypot_case_review.publication.detection_case_summary_publication_is_unavailable"))
     thread = await _ensure_detection_case_thread(cog, snapshot, summary_message)
     thread = await _activate_detection_case_thread(thread)
     await _publish_case_timeline(cog,
@@ -1814,17 +1813,17 @@ async def _case_review_bulk_interaction(
     feedback_items: tuple[CaseFeedbackItem, ...] = (),
 ) -> bool:
     if not _case_review_has_permission(interaction):
-        await _case_review_error(interaction, _("You do not have permission to review this case"))
+        await _case_review_error(interaction, discord_text("honeypot_case_review.publication.you_do_not_have_permission_to_review"))
         return False
     if action in {"tp", "fp"} and not confirmed:
         pending_feedback = _pending_feedback_items(feedback_items)
         try:
             validate_image_review_action(pending_feedback, action)
         except ValueError as error:
-            await _case_review_error(interaction, _(str(error)))
+            await _case_review_error(interaction, str(error))
             return False
         await interaction.response.send_message(
-            _("Confirm this bulk image decision"),
+            discord_text("honeypot_case_review.publication.confirm_this_bulk_image_decision"),
             view=DetectionBulkConfirmationView(
                 cog,
                 case_id,
@@ -1870,7 +1869,7 @@ async def _case_review_message_bulk_interaction(
 ) -> bool:
     if not _case_review_has_permission(interaction):
         await _case_review_error(
-            interaction, _("You do not have permission to review this case")
+            interaction, discord_text("honeypot_case_review.publication.you_do_not_have_permission_to_review")
         )
         return False
     if action in {"tp", "fp"} and not confirmed:
@@ -1878,10 +1877,10 @@ async def _case_review_message_bulk_interaction(
         try:
             validate_image_review_action(pending_feedback, action)
         except ValueError as error:
-            await _case_review_error(interaction, _(str(error)))
+            await _case_review_error(interaction, str(error))
             return False
         await interaction.response.send_message(
-            _("Confirm this message's image decision"),
+            discord_text("honeypot_case_review.publication.confirm_this_message_s_image_decision"),
             view=DetectionBulkConfirmationView(
                 cog,
                 case_id,
@@ -1924,7 +1923,7 @@ async def _case_review_moderation_interaction(
 ) -> bool:
     if not _case_review_has_action_permission(interaction, action):
         await _case_review_error(
-            interaction, _("You do not have permission to review this case")
+            interaction, discord_text("honeypot_case_review.publication.you_do_not_have_permission_to_review")
         )
         return False
     await _case_review_defer(interaction)
@@ -1939,7 +1938,7 @@ async def _case_review_moderation_interaction(
             )
             return True
         if action not in {"ban", "kick"}:
-            raise ValueError("unsupported detection case moderation action")
+            raise ValueError(discord_text("honeypot_case_review.publication.unsupported_detection_case_moderation_action"))
         operation = await asyncio.to_thread(
             cog._case_store.claim_moderator_action,
             case_id,
@@ -1948,9 +1947,9 @@ async def _case_review_moderation_interaction(
             datetime.now(timezone.utc),
         )
         if operation is None:
-            raise ValueError("detection case is already resolving or resolved")
+            raise ValueError(discord_text("honeypot_case_review.publication.detection_case_is_already_resolving_or_resolved"))
         if operation.operation_type != f"moderator_{action}":
-            raise ValueError("another moderator action already owns this case")
+            raise ValueError(discord_text("honeypot_case_review.publication.another_moderator_action_already_owns_this_case"))
         now = datetime.now(timezone.utc)
         if operation.status.value == "failed" and operation.retry_at is not None:
             now = max(now, operation.retry_at)
@@ -1971,14 +1970,14 @@ async def _case_review_moderation_interaction(
         if persisted is None:
             if snapshot.case.status.value in {"resolved", "expired"}:
                 return True
-            raise ValueError("moderator action result is unavailable")
+            raise ValueError(discord_text("honeypot_case_review.publication.moderator_action_result_is_unavailable"))
         if persisted.status not in {
             OperationStatus.PENDING,
             OperationStatus.RUNNING,
             OperationStatus.SUCCEEDED,
         }:
             await _case_review_rerender_safely(cog, case_id)
-            raise ValueError("Moderator action failed")
+            raise ValueError(discord_text("honeypot_case_review.publication.moderator_action_failed"))
         return True
     except (KeyError, ValueError) as error:
         await _case_review_error(interaction, str(error))
@@ -1989,7 +1988,7 @@ async def _case_review_attachment_interaction(
     cog, interaction: discord.Interaction, key: AttachmentKey, action: str
 ) -> None:
     if not _case_review_has_permission(interaction):
-        await _case_review_error(interaction, _("You do not have permission to review this case"))
+        await _case_review_error(interaction, discord_text("honeypot_case_review.publication.you_do_not_have_permission_to_review"))
         return
     await _case_review_defer(interaction)
     try:
@@ -2012,7 +2011,7 @@ async def _case_review_individual_prompt(
     message_sequence: int | None = None,
 ) -> None:
     if not _case_review_has_permission(interaction):
-        await _case_review_error(interaction, _("You do not have permission to review this case"))
+        await _case_review_error(interaction, discord_text("honeypot_case_review.publication.you_do_not_have_permission_to_review"))
         return
     await interaction.response.defer(ephemeral=True, thinking=True)
     snapshot = await asyncio.to_thread(cog._case_store.get_case, case_id)
@@ -2027,10 +2026,10 @@ async def _case_review_individual_prompt(
     )
     if not feedback_items:
         await interaction.edit_original_response(
-            content=_("No unresolved image evidence remains"), view=None,
+            content=discord_text("honeypot_case_review.publication.no_unresolved_image_evidence_remains"), view=None,
         )
         return
     await interaction.edit_original_response(
-        content=_("Choose an image to review"),
+        content=discord_text("honeypot_case_review.publication.choose_an_image_to_review"),
         view=DetectionIndividualView(cog, feedback_items),
     )

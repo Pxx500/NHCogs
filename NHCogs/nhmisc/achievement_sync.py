@@ -5,6 +5,10 @@ import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
+from NHCogs.messages import message as discord_text
+
+ACHIEVEMENT_SYNC_CONFIRMATION = "confirm"
+
 
 @dataclass(frozen=True, slots=True)
 class DiscordRoleSnapshot:
@@ -32,20 +36,22 @@ class DiscordRoleSnapshot:
 
     def render_initialization_summary(self) -> str:
         distribution = "\n".join(
-            f"Tier {tier}: {count}"
+            discord_text('nhmisc_achievements.achievement_sync.tier', tier=tier, count=count)
             for tier, count in enumerate(self.gate_distribution, start=1)
         )
         boolean_count = sum(len(holders) for holders in self.boolean_users.values())
         return (
-            "Achievement initialization plan\n\n"
-            f"Role analytics snapshot: {self.snapshot_at}\n"
-            f"Gate holders: {len(self.gate_tiers)}\n"
-            f"Solo Gater holders: {boolean_count}\n"
-            f"Duplicate Gate-role users: {len(self.duplicate_gate_users)}\n"
-            f"Proofless achievements to create: {self.proofless_awards}\n"
-            f"Users affected: {len(self.affected_users)}\n\n"
-            f"Gate tier distribution:\n{distribution}\n\n"
-            "Type `confirm` to continue"
+            discord_text(
+                'nhmisc_achievements.achievement_sync.achievement_initialization_plan_role_analytics_snapshot_gate',
+                confirmation=ACHIEVEMENT_SYNC_CONFIRMATION,
+                snapshot_at=self.snapshot_at,
+                gate_tiers_count=len(self.gate_tiers),
+                boolean_count=boolean_count,
+                duplicate_gate_users_count=len(self.duplicate_gate_users),
+                proofless_awards=self.proofless_awards,
+                affected_users_count=len(self.affected_users),
+                distribution=distribution,
+            )
         )
 
 
@@ -59,13 +65,15 @@ class DiscordPriorityPlan:
 
     def render_summary(self) -> str:
         return (
-            "Discord-priority achievement sync plan\n\n"
-            f"Role analytics snapshot: {self.snapshot.snapshot_at}\n"
-            f"Gate users to update: {self.gate_users_changed}\n"
-            f"Proofless achievements to create: {self.boolean_grants}\n"
-            f"Active achievements to revoke: {self.boolean_revocations}\n"
-            f"Users affected: {len(self.affected_users)}\n\n"
-            "Type `confirm` to continue"
+            discord_text(
+                'nhmisc_achievements.achievement_sync.discord_priority_achievement_sync_plan_role_analytics',
+                confirmation=ACHIEVEMENT_SYNC_CONFIRMATION,
+                snapshot_at=self.snapshot.snapshot_at,
+                gate_users_changed=self.gate_users_changed,
+                boolean_grants=self.boolean_grants,
+                boolean_revocations=self.boolean_revocations,
+                affected_users_count=len(self.affected_users),
+            )
         )
 
 

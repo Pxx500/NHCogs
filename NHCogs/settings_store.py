@@ -12,6 +12,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from NHCogs.messages import message as discord_text
+
 from .storage import SQLiteConnectionManager, apply_migrations, finish_thread
 
 DEFAULT_ALERT_THRESHOLD = 10
@@ -39,7 +41,11 @@ class ReactionPresetSettings:
 
     @property
     def alert_people(self) -> str:
-        return "1 person" if self.alert_threshold == 1 else f"{self.alert_threshold} people"
+        return (
+            discord_text("shared.settings_store.one_person")
+            if self.alert_threshold == 1
+            else discord_text("shared.settings_store.people", count=self.alert_threshold)
+        )
 
 
 def _create_gallery(connection: sqlite3.Connection) -> None:

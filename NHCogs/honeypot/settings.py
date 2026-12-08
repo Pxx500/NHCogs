@@ -7,6 +7,8 @@ from enum import Enum
 from types import MappingProxyType
 from typing import TypeVar
 
+from NHCogs.messages import message as discord_text
+
 log = logging.getLogger("red.Honeypot")
 _T = TypeVar("_T")
 _EnumT = TypeVar("_EnumT", bound=Enum)
@@ -172,7 +174,7 @@ DEFAULTS: Mapping[str, object] = MappingProxyType(
         "gif_detector_debug_channel": None,
         "gif_detector_animation_enabled": True,
         "gif_detector_channels": [],
-        "gif_detector_secondary_message": "No gifs!",
+        "gif_detector_secondary_message": discord_text("honeypot_media.gif.no_gifs"),
         "gif_detector_retention_seconds": 5,
         "gif_detector_threshold": 3,
         "gif_detector_window_seconds": 60,

@@ -11,6 +11,8 @@ from uuid import uuid4
 
 import discord
 
+from NHCogs.messages import message as discord_text
+
 from .bot_proxy import (
     ActiveSession,
     BotProxyDraft,
@@ -45,6 +47,13 @@ class AvatarData:
     data: bytes
     media_type: str
     sha256: str
+
+
+_PRESET_ACTION_LABELS = {
+    "created": discord_text("nhmisc_bot_proxy.bot_proxy_manager.preset_created"),
+    "updated": discord_text("nhmisc_bot_proxy.bot_proxy_manager.preset_updated"),
+    "deleted": discord_text("nhmisc_bot_proxy.bot_proxy_manager.preset_deleted"),
+}
 
 
 class BotProxyWorkflowManager:
@@ -116,7 +125,7 @@ class BotProxyWorkflowManager:
 
     def _require_user_available(self, user_id: int) -> None:
         if user_id in self._deleting_user_ids:
-            raise WorkflowInputError("Bot Proxy user data is being deleted")
+            raise WorkflowInputError(discord_text('nhmisc_bot_proxy.bot_proxy_manager.bot_proxy_user_data_is_being_deleted'))
 
     def _state_lock(self, guild_id: int) -> asyncio.Lock:
         return self._state_locks.setdefault(guild_id, asyncio.Lock())
@@ -135,11 +144,11 @@ class BotProxyWorkflowManager:
 
     async def require_enabled(self, guild: discord.Guild) -> None:
         if not await self.enabled(guild):
-            raise WorkflowInputError("Bot Proxy is disabled")
+            raise WorkflowInputError(discord_text('nhmisc_bot_proxy.bot_proxy_manager.bot_proxy_is_disabled'))
 
     def require_enabled_now(self, guild_id: int) -> None:
         if guild_id in self._disabled_guild_ids:
-            raise WorkflowInputError("Bot Proxy is disabled")
+            raise WorkflowInputError(discord_text('nhmisc_bot_proxy.bot_proxy_manager.bot_proxy_is_disabled'))
 
     @asynccontextmanager
     async def enabled_operation(
@@ -183,7 +192,7 @@ class BotProxyWorkflowManager:
         async with self._state_lock(guild.id):
             self._require_user_available(moderator.id)
             if not await self._enabled_locked(guild):
-                raise WorkflowInputError("Bot Proxy is disabled")
+                raise WorkflowInputError(discord_text('nhmisc_bot_proxy.bot_proxy_manager.bot_proxy_is_disabled'))
             return await self._create_session(
                 guild,
                 moderator,
@@ -202,14 +211,14 @@ class BotProxyWorkflowManager:
         session_number = self._session_sequences.get(sequence_key, 0) + 1
         self._session_sequences[sequence_key] = session_number
         launcher = await workspace.send(
-            f"{moderator.mention} opened a Bot Proxy session",
+            discord_text('nhmisc_bot_proxy.bot_proxy_manager.opened_a_bot_proxy_session', moderator_mention=moderator.mention),
             allowed_mentions=_moderator_mention(moderator),
         )
         thread = await launcher.create_thread(
             name=f"bot-proxy-{moderator.display_name}-{session_number}"[:100],
             auto_archive_duration=60,
         )
-        placeholder = await thread.send("Opening Bot Proxy session")
+        placeholder = await thread.send(discord_text('nhmisc_bot_proxy.bot_proxy_manager.opening_bot_proxy_session'))
         active = ActiveSession(uuid4().hex, guild.id, moderator.id, thread.id)
         session = BotProxyWorkflowSession(
             self,
@@ -263,26 +272,30 @@ class BotProxyWorkflowManager:
     async def workspace_channel(self, guild: discord.Guild) -> discord.TextChannel:
         channel_id = await self.config.guild(guild).bot_proxy_channel()
         if channel_id is None:
-            raise WorkflowInputError("Bot Proxy channel is not configured")
+            raise WorkflowInputError(discord_text('nhmisc_bot_proxy.bot_proxy_manager.bot_proxy_channel_is_not_configured'))
         channel = guild.get_channel(channel_id)
         if not isinstance(channel, discord.TextChannel):
-            raise WorkflowInputError("Configured Bot Proxy channel is unavailable")
+            raise WorkflowInputError(discord_text('nhmisc_bot_proxy.bot_proxy_manager.configured_bot_proxy_channel_is_unavailable'))
         if channel.permissions_for(guild.default_role).view_channel:
-            raise WorkflowInputError("Configured Bot Proxy channel is visible to `@everyone`")
+            raise WorkflowInputError(discord_text('nhmisc_bot_proxy.bot_proxy_manager.configured_bot_proxy_channel_is_visible_to'))
         permissions = channel.permissions_for(guild.me)
         required = (
-            ("view_channel", "View Channel"),
-            ("send_messages", "Send Messages"),
-            ("create_public_threads", "Create Public Threads"),
-            ("send_messages_in_threads", "Send Messages in Threads"),
-            ("manage_threads", "Manage Threads"),
-            ("manage_messages", "Manage Messages"),
-            ("manage_webhooks", "Manage Webhooks"),
+            ("view_channel", discord_text('nhmisc_bot_proxy.bot_proxy_manager.view_channel')),
+            ("send_messages", discord_text('nhmisc_bot_proxy.bot_proxy_manager.send_messages')),
+            ("create_public_threads", discord_text('nhmisc_bot_proxy.bot_proxy_manager.create_public_threads')),
+            ("send_messages_in_threads", discord_text('nhmisc_bot_proxy.bot_proxy_manager.send_messages_in_threads')),
+            ("manage_threads", discord_text('nhmisc_bot_proxy.bot_proxy_manager.manage_threads')),
+            ("manage_messages", discord_text('nhmisc_bot_proxy.bot_proxy_manager.manage_messages')),
+            ("manage_webhooks", discord_text('nhmisc_bot_proxy.bot_proxy_manager.manage_webhooks')),
         )
         missing = [label for attr, label in required if not getattr(permissions, attr)]
         if missing:
             raise WorkflowInputError(
-                f"Bot is missing {', '.join(missing)} in {channel.mention}"
+                discord_text(
+                    'nhmisc_bot_proxy.bot_proxy_manager.bot_is_missing_in',
+                    missing=', '.join(missing),
+                    channel_mention=channel.mention,
+                )
             )
         return channel
 
@@ -313,33 +326,33 @@ class BotProxyWorkflowManager:
         if channel_id is not None:
             channel = _get_channel_or_thread(guild, channel_id)
             if channel is None:
-                raise WorkflowInputError("Channel is unavailable")
+                raise WorkflowInputError(discord_text('nhmisc_bot_proxy.bot_proxy_manager.channel_is_unavailable'))
             forum_or_media = tuple(
                 channel_type
                 for name in ("ForumChannel", "MediaChannel")
                 if (channel_type := getattr(discord, name, None)) is not None
             )
             if forum_or_media and isinstance(channel, forum_or_media):
-                raise WorkflowInputError("Choose an existing forum or media post")
+                raise WorkflowInputError(discord_text('nhmisc_bot_proxy.bot_proxy_manager.choose_an_existing_forum_or_media_post'))
             if not isinstance(channel, (discord.TextChannel, discord.Thread)):
-                raise WorkflowInputError("Choose a text channel or thread")
+                raise WorkflowInputError(discord_text('nhmisc_bot_proxy.bot_proxy_manager.choose_a_text_channel_or_thread'))
             return ProxyDestination(guild.id, channel.id)
         message_match = MESSAGE_LINK_PATTERN.fullmatch(value)
         if message_match is None or int(message_match.group(1)) != guild.id:
             raise WorkflowInputError(
-                "Send a channel mention, channel ID, or same-server message link"
+                discord_text('nhmisc_bot_proxy.bot_proxy_manager.send_a_channel_mention_channel_id_or')
             )
         channel_id = int(message_match.group(2))
         message_id = int(message_match.group(3))
         channel = _get_channel_or_thread(guild, channel_id)
         if channel is None:
-            raise WorkflowInputError("Message channel is unavailable")
+            raise WorkflowInputError(discord_text('nhmisc_bot_proxy.bot_proxy_manager.message_channel_is_unavailable'))
         if not isinstance(channel, (discord.TextChannel, discord.Thread)):
-            raise WorkflowInputError("Choose a message in a text channel or thread")
+            raise WorkflowInputError(discord_text('nhmisc_bot_proxy.bot_proxy_manager.choose_a_message_in_a_text_channel'))
         try:
             await channel.fetch_message(message_id)
         except discord.NotFound as error:
-            raise WorkflowInputError("Reply target no longer exists") from error
+            raise WorkflowInputError(discord_text('nhmisc_bot_proxy.bot_proxy_manager.reply_target_no_longer_exists')) from error
         return ProxyDestination(guild.id, channel_id, message_id)
 
     async def resolve_publish_channel(
@@ -351,36 +364,36 @@ class BotProxyWorkflowManager:
         identity_type: IdentityType = IdentityType.BOT,
     ) -> Any:
         if destination is None:
-            raise WorkflowInputError("Destination is not set")
+            raise WorkflowInputError(discord_text('nhmisc_bot_proxy.bot_proxy_manager.destination_is_not_set'))
         channel = _get_channel_or_thread(guild, destination.channel_id)
         if channel is None:
-            raise WorkflowInputError("Destination is unavailable")
+            raise WorkflowInputError(discord_text('nhmisc_bot_proxy.bot_proxy_manager.destination_is_unavailable'))
         moderator_permissions = channel.permissions_for(moderator)
         if not moderator_permissions.manage_messages:
-            raise WorkflowInputError("You need Manage Messages in the destination")
+            raise WorkflowInputError(discord_text('nhmisc_bot_proxy.bot_proxy_manager.you_need_manage_messages_in_the_destination'))
         bot_permissions = channel.permissions_for(guild.me)
         if not bot_permissions.view_channel:
-            raise WorkflowInputError("Bot cannot send messages in the destination")
+            raise WorkflowInputError(discord_text('nhmisc_bot_proxy.bot_proxy_manager.bot_cannot_send_messages_in_the_destination'))
         if isinstance(channel, discord.Thread):
             if not bot_permissions.send_messages_in_threads:
-                raise WorkflowInputError("Bot cannot send messages in this thread")
+                raise WorkflowInputError(discord_text('nhmisc_bot_proxy.bot_proxy_manager.bot_cannot_send_messages_in_this_thread'))
         elif not bot_permissions.send_messages:
-            raise WorkflowInputError("Bot cannot send messages in the destination")
+            raise WorkflowInputError(discord_text('nhmisc_bot_proxy.bot_proxy_manager.bot_cannot_send_messages_in_the_destination'))
         if destination.message_id is not None and not bot_permissions.read_message_history:
-            raise WorkflowInputError("Bot needs Read Message History for replies")
+            raise WorkflowInputError(discord_text('nhmisc_bot_proxy.bot_proxy_manager.bot_needs_read_message_history_for_replies'))
         parent_channel = getattr(channel, "parent", None) or channel
         if (
             identity_type is IdentityType.CHARACTER
             and not parent_channel.permissions_for(guild.me).manage_webhooks
         ):
-            raise WorkflowInputError("Bot needs Manage Webhooks for character messages")
+            raise WorkflowInputError(discord_text('nhmisc_bot_proxy.bot_proxy_manager.bot_needs_manage_webhooks_for_character_messages'))
         return channel
 
     async def load_avatar_url(self, value: str) -> AvatarData | None:
         if not value:
             return None
         if self._avatar_loader is None:
-            raise WorkflowInputError("Avatar loading is unavailable")
+            raise WorkflowInputError(discord_text('nhmisc_bot_proxy.bot_proxy_manager.avatar_loading_is_unavailable'))
         loaded = await self._avatar_loader.from_url(value)
         return AvatarData(
             loaded.avatar_bytes,
@@ -390,7 +403,7 @@ class BotProxyWorkflowManager:
 
     async def load_avatar_attachment(self, attachment: Any) -> AvatarData:
         if self._avatar_loader is None:
-            raise WorkflowInputError("Avatar loading is unavailable")
+            raise WorkflowInputError(discord_text('nhmisc_bot_proxy.bot_proxy_manager.avatar_loading_is_unavailable'))
         loaded = await self._avatar_loader.from_attachment(attachment)
         return AvatarData(
             loaded.avatar_bytes,
@@ -411,7 +424,7 @@ class BotProxyWorkflowManager:
             return False
         if not await self.enabled(session.guild):
             await session.thread.send(
-                "Bot Proxy is disabled",
+                discord_text('nhmisc_bot_proxy.bot_proxy_manager.bot_proxy_is_disabled'),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return True
@@ -429,10 +442,15 @@ class BotProxyWorkflowManager:
         identity = published_draft.identity
         identity_suffix = ""
         if identity.kind is IdentityType.CHARACTER:
-            identity_suffix = f" as {identity.display_name or 'character'}"
+            identity_suffix = discord_text('nhmisc_bot_proxy.bot_proxy_manager.as', value=identity.display_name or 'character')
         content_preview = _compact_content_preview(published_draft.content or "")
         notification = (
-            f"{moderator.mention} sent Bot Proxy{identity_suffix}: {message.jump_url}"
+            discord_text(
+                'nhmisc_bot_proxy.bot_proxy_manager.sent_bot_proxy',
+                moderator_mention=moderator.mention,
+                identity_suffix=identity_suffix,
+                jump_url=message.jump_url,
+            )
         )
         if content_preview:
             notification = f"{notification}\n{content_preview}"
@@ -452,11 +470,17 @@ class BotProxyWorkflowManager:
         action: str,
         preset: CharacterPreset,
     ) -> None:
+        action_label = _PRESET_ACTION_LABELS[action]
         try:
             await self._write_moderation_log(
                 guild,
-                f"{moderator.mention} {action} Bot Proxy character "
-                f"{preset.preset_name} as {preset.display_name}",
+                discord_text(
+                    'nhmisc_bot_proxy.bot_proxy_manager.bot_proxy_character_as',
+                    moderator_mention=moderator.mention,
+                    action=action_label,
+                    preset_name=preset.preset_name,
+                    preset_display_name=preset.display_name,
+                ),
             )
         except Exception as error:  # noqa: BLE001
             await self._error_reporter(
@@ -471,7 +495,7 @@ class BotProxyWorkflowManager:
     ) -> None:
         result = await self._moderation_log(guild, content)
         if result is False:
-            raise RuntimeError("Bot Proxy moderation log was not delivered")
+            raise RuntimeError(discord_text('nhmisc_bot_proxy.bot_proxy_manager.bot_proxy_moderation_log_was_not_delivered'))
 
     async def report_session_error(
         self,
@@ -510,7 +534,7 @@ class BotProxyWorkflowManager:
             thread_id=session.thread.id,
             message_id=session.dashboard.id,
         )
-        await self.private_feedback(interaction, "Bot Proxy failed")
+        await self.private_feedback(interaction, discord_text('nhmisc_bot_proxy.bot_proxy_manager.bot_proxy_failed'))
 
     async def private_feedback(
         self,

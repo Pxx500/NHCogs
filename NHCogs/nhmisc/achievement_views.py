@@ -4,6 +4,8 @@ from typing import TYPE_CHECKING, Any
 
 import discord
 
+from NHCogs.messages import message as discord_text
+
 if TYPE_CHECKING:
     from .achievement_definitions import AchievementDefinition
     from .achievement_store import AchievementDeletionPreview
@@ -24,7 +26,7 @@ class AchievementProfileView(discord.ui.View):
         self.publishing = False
 
     @discord.ui.button(
-        label="Send publicly",
+        label=discord_text('nhmisc_achievements.achievement_views.send_publicly'),
         style=discord.ButtonStyle.secondary,
     )
     async def send_publicly(
@@ -34,13 +36,13 @@ class AchievementProfileView(discord.ui.View):
     ) -> None:
         if self.publishing:
             await interaction.response.send_message(
-                "This profile is already being published",
+                discord_text('nhmisc_achievements.achievement_views.this_profile_is_already_being_published'),
                 ephemeral=True,
             )
             return
         if interaction.channel is None:
             await interaction.response.send_message(
-                "This profile cannot be published here",
+                discord_text('nhmisc_achievements.achievement_views.this_profile_cannot_be_published_here'),
                 ephemeral=True,
             )
             return
@@ -51,7 +53,11 @@ class AchievementProfileView(discord.ui.View):
         try:
             await interaction.channel.send(
                 content=(
-                    f"-# <@{self.requester_id}> used {self.command_mention}"
+                    discord_text(
+                        'nhmisc_achievements.achievement_views.used',
+                        requester_id=self.requester_id,
+                        command_mention=self.command_mention,
+                    )
                 ),
                 embed=self.embed,
                 allowed_mentions=discord.AllowedMentions.none(),
@@ -60,7 +66,7 @@ class AchievementProfileView(discord.ui.View):
             self.publishing = False
             button.disabled = False
             await interaction.edit_original_response(
-                content="I couldn't send this profile in the current channel",
+                content=discord_text('nhmisc_achievements.achievement_views.i_couldn_t_send_this_profile_in'),
                 view=self,
             )
             return
@@ -109,25 +115,25 @@ class AchievementGrantView(discord.ui.View):
             f"<@{member.id}>"
             for member in self.candidates
             if member.id in self.selected_user_ids
-        ] or ["None"]
+        ] or [discord_text('nhmisc_achievements.achievement_views.none')]
         achievement_lines = [
             definition.display_name
             for definition in self.definitions
             if definition.key in self.selected_keys
-        ] or ["None"]
+        ] or [discord_text('nhmisc_achievements.achievement_views.none')]
         lines = [
-            f"Source: [Open message]({self.source_message.jump_url})",
+            discord_text('nhmisc_achievements.achievement_views.source_open_message', jump_url=self.source_message.jump_url),
             "",
-            "Recipients:",
+            discord_text('nhmisc_achievements.achievement_views.recipients'),
             *user_lines,
             "",
-            "Achievements:",
+            discord_text('nhmisc_achievements.achievement_views.achievements'),
             *achievement_lines,
         ]
         if notice:
             lines.extend(("", notice))
         return discord.Embed(
-            title="Grant achievements",
+            title=discord_text('nhmisc_achievements.achievement_views.grant_achievements'),
             description="\n".join(lines),
             color=discord.Color.blue(),
         )
@@ -136,7 +142,7 @@ class AchievementGrantView(discord.ui.View):
         if interaction.user.id == self.opener_id:
             return True
         await interaction.response.send_message(
-            "Only the moderator who opened this review can control it",
+            discord_text('nhmisc_achievements.achievement_views.only_the_moderator_who_opened_this_review'),
             ephemeral=True,
         )
         return False
@@ -150,7 +156,7 @@ class AchievementGrantView(discord.ui.View):
                 pass
 
     @discord.ui.select(
-        placeholder="Choose recipients",
+        placeholder=discord_text('nhmisc_achievements.achievement_views.choose_recipients'),
         min_values=0,
         max_values=1,
         row=0,
@@ -169,7 +175,7 @@ class AchievementGrantView(discord.ui.View):
         )
 
     @discord.ui.select(
-        placeholder="Choose achievements",
+        placeholder=discord_text('nhmisc_achievements.achievement_views.choose_achievements'),
         min_values=0,
         max_values=1,
         row=1,
@@ -188,7 +194,7 @@ class AchievementGrantView(discord.ui.View):
         )
 
     @discord.ui.button(
-        label="Grant achievements",
+        label=discord_text('nhmisc_achievements.achievement_views.grant_achievements'),
         style=discord.ButtonStyle.green,
         row=2,
     )
@@ -200,7 +206,7 @@ class AchievementGrantView(discord.ui.View):
         await self.cog._confirm_achievement_grant(interaction, self)
 
     @discord.ui.button(
-        label="Cancel",
+        label=discord_text('nhmisc_achievements.achievement_views.cancel'),
         style=discord.ButtonStyle.danger,
         row=2,
     )
@@ -211,7 +217,7 @@ class AchievementGrantView(discord.ui.View):
     ) -> None:
         self.stop()
         await interaction.response.edit_message(
-            content="Achievement grant cancelled",
+            content=discord_text('nhmisc_achievements.achievement_views.achievement_grant_cancelled'),
             embed=None,
             view=None,
         )
@@ -282,18 +288,18 @@ class AchievementRevokeView(discord.ui.View):
             if definition.role_id is not None
         ]
         lines = [
-            "Recipients:",
+            discord_text('nhmisc_achievements.achievement_views.recipients'),
             *(f"<@{member.id}>" for member in self.members),
             "",
-            "Achievements to revoke:",
+            discord_text('nhmisc_achievements.achievement_views.achievements_to_revoke'),
             *(definition.display_name for definition in selected),
         ]
         if role_lines:
-            lines.extend(("", "Roles to remove:", *role_lines))
+            lines.extend(("", discord_text('nhmisc_achievements.achievement_views.roles_to_remove'), *role_lines))
         if notice:
             lines.extend(("", notice))
         return discord.Embed(
-            title="Revoke achievements",
+            title=discord_text('nhmisc_achievements.achievement_views.revoke_achievements'),
             description="\n".join(lines),
             color=discord.Color.orange(),
         )
@@ -302,7 +308,7 @@ class AchievementRevokeView(discord.ui.View):
         if interaction.user.id == self.opener_id:
             return True
         await interaction.response.send_message(
-            "Only the moderator who opened this review can control it",
+            discord_text('nhmisc_achievements.achievement_views.only_the_moderator_who_opened_this_review'),
             ephemeral=True,
         )
         return False
@@ -316,7 +322,7 @@ class AchievementRevokeView(discord.ui.View):
             pass
 
     @discord.ui.select(
-        placeholder="Choose achievements to revoke",
+        placeholder=discord_text('nhmisc_achievements.achievement_views.choose_achievements_to_revoke'),
         min_values=0,
         max_values=1,
         row=0,
@@ -335,7 +341,7 @@ class AchievementRevokeView(discord.ui.View):
         )
 
     @discord.ui.button(
-        label="Revoke achievements",
+        label=discord_text('nhmisc_achievements.achievement_views.revoke_achievements'),
         style=discord.ButtonStyle.danger,
         row=1,
     )
@@ -347,7 +353,7 @@ class AchievementRevokeView(discord.ui.View):
         await self.cog._confirm_achievement_revoke(interaction, self)
 
     @discord.ui.button(
-        label="Cancel",
+        label=discord_text('nhmisc_achievements.achievement_views.cancel'),
         style=discord.ButtonStyle.secondary,
         row=1,
     )
@@ -407,7 +413,7 @@ class GateRevokeView(discord.ui.View):
         if interaction.user.id == self.opener_id:
             return True
         await interaction.response.send_message(
-            "Only the moderator who opened this review can control it",
+            discord_text('nhmisc_achievements.achievement_views.only_the_moderator_who_opened_this_review'),
             ephemeral=True,
         )
         return False
@@ -422,7 +428,7 @@ class GateRevokeView(discord.ui.View):
                 pass
 
     @discord.ui.select(
-        placeholder="Choose a Stargate to revoke",
+        placeholder=discord_text('nhmisc_achievements.achievement_views.choose_a_stargate_to_revoke'),
         min_values=1,
         max_values=1,
         row=0,
@@ -442,7 +448,7 @@ class GateRevokeView(discord.ui.View):
         )
 
     @discord.ui.button(
-        label="Shift to fill gap",
+        label=discord_text('nhmisc_achievements.achievement_views.shift_to_fill_gap'),
         style=discord.ButtonStyle.danger,
         row=1,
     )
@@ -454,7 +460,7 @@ class GateRevokeView(discord.ui.View):
         await self.cog._confirm_gate_revoke(interaction, self, compact=True)
 
     @discord.ui.button(
-        label="Leave gap",
+        label=discord_text('nhmisc_achievements.achievement_views.leave_gap'),
         style=discord.ButtonStyle.danger,
         row=1,
     )
@@ -466,7 +472,7 @@ class GateRevokeView(discord.ui.View):
         await self.cog._confirm_gate_revoke(interaction, self, compact=False)
 
     @discord.ui.button(
-        label="Cancel",
+        label=discord_text('nhmisc_achievements.achievement_views.cancel'),
         style=discord.ButtonStyle.secondary,
         row=1,
     )
@@ -482,13 +488,13 @@ class GateRevokeView(discord.ui.View):
     def _configure_select(self) -> None:
         self.gate_select.options = [
             discord.SelectOption(
-                label=f"Stargate {award.ordinal}",
+                label=discord_text('nhmisc_achievements.achievement_views.stargate', ordinal=award.ordinal),
                 value=str(award.award_id),
                 description=(
-                    "Proof stored"
+                    discord_text('nhmisc_achievements.achievement_views.proof_stored')
                     if award.source_channel_id is not None
                     and award.source_message_id is not None
-                    else "No proof stored"
+                    else discord_text('nhmisc_achievements.achievement_views.no_proof_stored')
                 ),
                 default=award.award_id == self.selected_award_id,
             )
@@ -504,9 +510,9 @@ class GateRevokeView(discord.ui.View):
             return
         latest_ordinal = max(int(award.ordinal) for award in self.awards)
         if selected.ordinal == latest_ordinal:
-            self.shift.label = f"Revoke Stargate {selected.ordinal}"
+            self.shift.label = discord_text('nhmisc_achievements.achievement_views.revoke_stargate', ordinal=selected.ordinal)
         else:
-            self.shift.label = "Shift to fill gap"
+            self.shift.label = discord_text('nhmisc_achievements.achievement_views.shift_to_fill_gap')
         self.add_item(self.shift)
         if selected.ordinal != latest_ordinal:
             self.add_item(self.leave_gap)
@@ -545,18 +551,18 @@ class AchievementRoleBindView(discord.ui.View):
                 for definition in self.definitions
                 if definition.key == self.selected_key
             ),
-            "Select an achievement",
+            discord_text('nhmisc_achievements.achievement_views.select_an_achievement'),
         )
-        embed = discord.Embed(title="Bind achievement role")
-        embed.add_field(name="Achievement", value=selected, inline=False)
-        embed.add_field(name="Discord role", value=self.role.mention, inline=False)
+        embed = discord.Embed(title=discord_text('nhmisc_achievements.achievement_views.bind_achievement_role'))
+        embed.add_field(name=discord_text('nhmisc_achievements.achievement_views.achievement'), value=selected, inline=False)
+        embed.add_field(name=discord_text('nhmisc_achievements.achievement_views.discord_role'), value=self.role.mention, inline=False)
         embed.add_field(
-            name="Current role holders",
+            name=discord_text('nhmisc_achievements.achievement_views.current_role_holders'),
             value=str(len(self.holder_ids)),
             inline=False,
         )
         embed.add_field(
-            name="Achievements to import without proof",
+            name=discord_text('nhmisc_achievements.achievement_views.achievements_to_import_without_proof'),
             value=str(len(self.holder_ids)),
             inline=False,
         )
@@ -568,7 +574,7 @@ class AchievementRoleBindView(discord.ui.View):
         if interaction.user.id == self.opener_id:
             return True
         await interaction.response.send_message(
-            "Only the moderator who opened this can use it",
+            discord_text('nhmisc_achievements.achievement_views.only_the_moderator_who_opened_this_can'),
             ephemeral=True,
         )
         return False
@@ -582,7 +588,7 @@ class AchievementRoleBindView(discord.ui.View):
                 await self.message.edit(view=self)
             except discord.HTTPException:
                 pass
-    @discord.ui.select(placeholder="Select achievement", min_values=1, max_values=1)
+    @discord.ui.select(placeholder=discord_text('nhmisc_achievements.achievement_views.select_achievement'), min_values=1, max_values=1)
     async def achievement_select(
         self,
         interaction: discord.Interaction,
@@ -592,7 +598,7 @@ class AchievementRoleBindView(discord.ui.View):
         self.confirm.disabled = False
         await interaction.response.edit_message(embed=self.render_embed(), view=self)
 
-    @discord.ui.button(label="Confirm", style=discord.ButtonStyle.success, row=1)
+    @discord.ui.button(label=discord_text('nhmisc_achievements.achievement_views.confirm'), style=discord.ButtonStyle.success, row=1)
     async def confirm(
         self,
         interaction: discord.Interaction,
@@ -600,7 +606,7 @@ class AchievementRoleBindView(discord.ui.View):
     ) -> None:
         await self.cog._confirm_achievement_role_bind(interaction, self)
 
-    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary, row=1)
+    @discord.ui.button(label=discord_text('nhmisc_achievements.achievement_views.cancel'), style=discord.ButtonStyle.secondary, row=1)
     async def cancel(
         self,
         interaction: discord.Interaction,
@@ -645,49 +651,48 @@ class AchievementRoleReplaceView(discord.ui.View):
             - set(self.stored_holder_ids)
         )
         embed = discord.Embed(
-            title="Replace achievement role",
+            title=discord_text('nhmisc_achievements.achievement_views.replace_achievement_role'),
             description=(
-                "Choose whether members keep the old role. Selecting an option "
-                "applies the replacement immediately"
+                discord_text('nhmisc_achievements.achievement_views.choose_whether_members_keep_the_old_role')
             ),
             color=discord.Color.orange(),
         )
         embed.add_field(
-            name="Achievement",
+            name=discord_text('nhmisc_achievements.achievement_views.achievement'),
             value=f"{self.definition.display_name} (`{self.definition.key}`)",
             inline=False,
         )
-        embed.add_field(name="Old role", value=self.old_role.mention, inline=True)
-        embed.add_field(name="New role", value=self.new_role.mention, inline=True)
+        embed.add_field(name=discord_text('nhmisc_achievements.achievement_views.old_role'), value=self.old_role.mention, inline=True)
+        embed.add_field(name=discord_text('nhmisc_achievements.achievement_views.new_role'), value=self.new_role.mention, inline=True)
         embed.add_field(
-            name="Stored achievement holders",
+            name=discord_text('nhmisc_achievements.achievement_views.stored_achievement_holders'),
             value=str(len(self.stored_holder_ids)),
             inline=True,
         )
         embed.add_field(
-            name="Current old-role holders",
+            name=discord_text('nhmisc_achievements.achievement_views.current_old_role_holders'),
             value=str(len(self.old_holder_ids)),
             inline=True,
         )
         embed.add_field(
-            name="Current new-role holders",
+            name=discord_text('nhmisc_achievements.achievement_views.current_new_role_holders'),
             value=str(len(self.new_holder_ids)),
             inline=True,
         )
         embed.add_field(
-            name="Achievements to import without proof",
+            name=discord_text('nhmisc_achievements.achievement_views.achievements_to_import_without_proof'),
             value=str(imported_count),
             inline=True,
         )
         if notice:
-            embed.add_field(name="Cannot replace", value=notice, inline=False)
+            embed.add_field(name=discord_text('nhmisc_achievements.achievement_views.cannot_replace'), value=notice, inline=False)
         return embed
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id == self.opener_id:
             return True
         await interaction.response.send_message(
-            "Only the moderator who opened this review can control it",
+            discord_text('nhmisc_achievements.achievement_views.only_the_moderator_who_opened_this_review'),
             ephemeral=True,
         )
         return False
@@ -702,19 +707,19 @@ class AchievementRoleReplaceView(discord.ui.View):
                 pass
 
     @discord.ui.select(
-        placeholder="Choose replacement behavior",
+        placeholder=discord_text('nhmisc_achievements.achievement_views.choose_replacement_behavior'),
         min_values=1,
         max_values=1,
         options=(
             discord.SelectOption(
-                label="Move members to the new role",
+                label=discord_text('nhmisc_achievements.achievement_views.move_members_to_the_new_role'),
                 value="move",
-                description="Remove the old role from its current holders",
+                description=discord_text('nhmisc_achievements.achievement_views.remove_the_old_role_from_its_current'),
             ),
             discord.SelectOption(
-                label="Keep the old role on members",
+                label=discord_text('nhmisc_achievements.achievement_views.keep_the_old_role_on_members'),
                 value="keep",
-                description="Leave the old role assigned but stop tracking it",
+                description=discord_text('nhmisc_achievements.achievement_views.leave_the_old_role_assigned_but_stop'),
             ),
         ),
     )
@@ -729,7 +734,7 @@ class AchievementRoleReplaceView(discord.ui.View):
             remove_old=select.values[0] == "move",
         )
 
-    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary, row=1)
+    @discord.ui.button(label=discord_text('nhmisc_achievements.achievement_views.cancel'), style=discord.ButtonStyle.secondary, row=1)
     async def cancel(
         self,
         interaction: discord.Interaction,
@@ -737,7 +742,7 @@ class AchievementRoleReplaceView(discord.ui.View):
     ) -> None:
         self.stop()
         await interaction.response.edit_message(
-            content="Achievement role replacement cancelled",
+            content=discord_text('nhmisc_achievements.achievement_views.achievement_role_replacement_cancelled'),
             embed=None,
             view=None,
         )
@@ -758,36 +763,36 @@ class AchievementDeleteView(discord.ui.View):
 
     def render_embed(self, *, notice: str | None = None) -> discord.Embed:
         embed = discord.Embed(
-            title="Delete achievement",
+            title=discord_text('nhmisc_achievements.achievement_views.delete_achievement'),
             description=(
-                "This permanently deletes the achievement and every stored award for it"
+                discord_text('nhmisc_achievements.achievement_views.this_permanently_deletes_the_achievement_and_every')
             ),
             color=discord.Color.red(),
         )
         embed.add_field(
-            name="Achievement",
+            name=discord_text('nhmisc_achievements.achievement_views.achievement'),
             value=self.preview.definition.display_name,
             inline=False,
         )
         embed.add_field(
-            name="Key",
+            name=discord_text('nhmisc_achievements.achievement_views.key'),
             value=f"`{self.preview.definition.key}`",
             inline=False,
         )
         embed.add_field(
-            name="Stored awards",
+            name=discord_text('nhmisc_achievements.achievement_views.stored_awards'),
             value=str(self.preview.award_count),
             inline=False,
         )
         if notice:
-            embed.add_field(name="Cannot delete", value=notice, inline=False)
+            embed.add_field(name=discord_text('nhmisc_achievements.achievement_views.cannot_delete'), value=notice, inline=False)
         return embed
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id == self.opener_id:
             return True
         await interaction.response.send_message(
-            "Only the moderator who opened this review can control it",
+            discord_text('nhmisc_achievements.achievement_views.only_the_moderator_who_opened_this_review'),
             ephemeral=True,
         )
         return False
@@ -802,7 +807,7 @@ class AchievementDeleteView(discord.ui.View):
                 pass
 
     @discord.ui.button(
-        label="Delete achievement",
+        label=discord_text('nhmisc_achievements.achievement_views.delete_achievement'),
         style=discord.ButtonStyle.danger,
     )
     async def confirm(
@@ -813,7 +818,7 @@ class AchievementDeleteView(discord.ui.View):
         await self.cog._confirm_achievement_delete(interaction, self)
 
     @discord.ui.button(
-        label="Cancel",
+        label=discord_text('nhmisc_achievements.achievement_views.cancel'),
         style=discord.ButtonStyle.secondary,
     )
     async def cancel(
@@ -823,7 +828,7 @@ class AchievementDeleteView(discord.ui.View):
     ) -> None:
         self.stop()
         await interaction.response.edit_message(
-            content="Achievement deletion cancelled",
+            content=discord_text('nhmisc_achievements.achievement_views.achievement_deletion_cancelled'),
             embed=None,
             view=None,
         )
@@ -844,13 +849,13 @@ class _GateProofSelect(discord.ui.Select):
         if candidate.missing_ordinals:
             options = [
                 discord.SelectOption(
-                    label=f"{display_name}: Don't add proof"[:100],
+                    label=discord_text("nhmisc_achievements.achievement_views.skip_proof_option", display_name=display_name)[:100],
                     value="none",
                     default=selected is None,
                 ),
                 *(
                     discord.SelectOption(
-                        label=f"{display_name}: Gate {ordinal}"[:100],
+                        label=discord_text("nhmisc_achievements.achievement_views.gate_proof_option", display_name=display_name, ordinal=ordinal)[:100],
                         value=str(ordinal),
                         default=selected == ordinal,
                     )
@@ -861,7 +866,7 @@ class _GateProofSelect(discord.ui.Select):
         else:
             options = [
                 discord.SelectOption(
-                    label=f"{display_name}: No Gate proofs missing"[:100],
+                    label=discord_text("nhmisc_achievements.achievement_views.no_missing_proofs_option", display_name=display_name)[:100],
                     value="none",
                     default=True,
                 )
@@ -933,13 +938,13 @@ class GateProofView(discord.ui.View):
         if self.reviewing:
             assignments = self.selected_assignments
             selection_lines = [
-                f"<@{user_id}>: Gate {ordinal}"
+                discord_text('nhmisc_achievements.achievement_views.gate', user_id=user_id, ordinal=ordinal)
                 for user_id, ordinal in assignments.items()
-            ] or ["No proofs selected"]
+            ] or [discord_text('nhmisc_achievements.achievement_views.no_proofs_selected')]
             description = [
-                f"Source: [Open message]({self.source_message.jump_url})",
+                discord_text('nhmisc_achievements.achievement_views.source_open_message', jump_url=self.source_message.jump_url),
                 "",
-                "Proofs to attach:",
+                discord_text('nhmisc_achievements.achievement_views.proofs_to_attach'),
                 *selection_lines,
             ]
         else:
@@ -949,22 +954,26 @@ class GateProofView(discord.ui.View):
             for candidate in page_candidates:
                 ordinal = self.assignments[candidate.member.id]
                 if not candidate.missing_ordinals:
-                    selection = "No Gate proofs missing"
+                    selection = discord_text('nhmisc_achievements.achievement_views.no_gate_proofs_missing')
                 elif ordinal is None:
-                    selection = "Don't add proof"
+                    selection = discord_text('nhmisc_achievements.achievement_views.don_t_add_proof')
                 else:
-                    selection = f"Gate {ordinal}"
+                    selection = discord_text('nhmisc_achievements.achievement_views.gate_2', ordinal=ordinal)
                 selection_lines.append(f"<@{candidate.member.id}>: {selection}")
             description = [
-                f"Source: [Open message]({self.source_message.jump_url})",
-                f"Page {self.page_index + 1}/{self.page_count}",
+                discord_text('nhmisc_achievements.achievement_views.source_open_message', jump_url=self.source_message.jump_url),
+                discord_text(
+                    'nhmisc_achievements.achievement_views.page',
+                    page_index=self.page_index + 1,
+                    page_count=self.page_count,
+                ),
                 "",
                 *selection_lines,
             ]
         if notice:
             description.extend(("", notice))
         return discord.Embed(
-            title="Add Gate Proof",
+            title=discord_text('nhmisc_achievements.achievement_views.add_gate_proof'),
             description="\n".join(description),
             color=discord.Color.blue(),
         )
@@ -973,7 +982,7 @@ class GateProofView(discord.ui.View):
         if interaction.user.id == self.opener_id:
             return True
         await interaction.response.send_message(
-            "Only the moderator who opened this review can control it",
+            discord_text('nhmisc_achievements.achievement_views.only_the_moderator_who_opened_this_review'),
             ephemeral=True,
         )
         return False
@@ -988,7 +997,7 @@ class GateProofView(discord.ui.View):
                 pass
 
     @discord.ui.button(
-        label="Previous",
+        label=discord_text('nhmisc_achievements.achievement_views.previous'),
         style=discord.ButtonStyle.secondary,
         row=4,
     )
@@ -1009,7 +1018,7 @@ class GateProofView(discord.ui.View):
         )
 
     @discord.ui.button(
-        label="Next",
+        label=discord_text('nhmisc_achievements.achievement_views.next'),
         style=discord.ButtonStyle.secondary,
         row=4,
     )
@@ -1027,7 +1036,7 @@ class GateProofView(discord.ui.View):
         )
 
     @discord.ui.button(
-        label="Review",
+        label=discord_text('nhmisc_achievements.achievement_views.review'),
         style=discord.ButtonStyle.primary,
         row=4,
     )
@@ -1048,7 +1057,7 @@ class GateProofView(discord.ui.View):
         )
 
     @discord.ui.button(
-        label="Cancel",
+        label=discord_text('nhmisc_achievements.achievement_views.cancel'),
         style=discord.ButtonStyle.danger,
         row=4,
     )
@@ -1059,7 +1068,7 @@ class GateProofView(discord.ui.View):
     ) -> None:
         self.stop()
         await interaction.response.edit_message(
-            content="Gate proof attachment cancelled",
+            content=discord_text('nhmisc_achievements.achievement_views.gate_proof_attachment_cancelled'),
             embed=None,
             view=None,
         )
@@ -1079,10 +1088,10 @@ class GateProofView(discord.ui.View):
         self._configure_controls()
 
     def _configure_controls(self) -> None:
-        self.previous.label = "Back" if self.reviewing else "Previous"
+        self.previous.label = discord_text('nhmisc_achievements.achievement_views.back') if self.reviewing else discord_text('nhmisc_achievements.achievement_views.previous')
         self.previous.disabled = not self.reviewing and self.page_index == 0
         self.next.disabled = self.reviewing or self.page_index >= self.page_count - 1
-        self.review.label = "Attach proofs" if self.reviewing else "Review"
+        self.review.label = discord_text('nhmisc_achievements.achievement_views.attach_proofs') if self.reviewing else discord_text('nhmisc_achievements.achievement_views.review')
         self.review.style = (
             discord.ButtonStyle.green
             if self.reviewing
@@ -1110,7 +1119,7 @@ class GateProofBatchFallbackView(discord.ui.View):
         if interaction.user.id == self.opener_id:
             return True
         await interaction.response.send_message(
-            "Only the moderator who opened this review can control it",
+            discord_text('nhmisc_achievements.achievement_views.only_the_moderator_who_opened_this_review'),
             ephemeral=True,
         )
         return False
@@ -1125,7 +1134,7 @@ class GateProofBatchFallbackView(discord.ui.View):
                 pass
 
     @discord.ui.button(
-        label="Use normal Gate proof",
+        label=discord_text('nhmisc_achievements.achievement_views.use_normal_gate_proof'),
         style=discord.ButtonStyle.primary,
     )
     async def use_normal(
@@ -1135,7 +1144,7 @@ class GateProofBatchFallbackView(discord.ui.View):
     ) -> None:
         await self.cog._open_normal_gate_proof_fallback(interaction, self)
 
-    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.danger)
+    @discord.ui.button(label=discord_text('nhmisc_achievements.achievement_views.cancel'), style=discord.ButtonStyle.danger)
     async def cancel(
         self,
         interaction: discord.Interaction,
@@ -1143,7 +1152,7 @@ class GateProofBatchFallbackView(discord.ui.View):
     ) -> None:
         self.stop()
         await interaction.response.edit_message(
-            content="Gate proof attachment cancelled",
+            content=discord_text('nhmisc_achievements.achievement_views.gate_proof_attachment_cancelled'),
             embed=None,
             view=None,
         )
@@ -1169,7 +1178,7 @@ class GateProofBatchView(discord.ui.View):
         self.existing_proofs = existing_proofs
         self.message: discord.Message | None = None
         if existing_proofs:
-            self.attach.label = "Replace and add all"
+            self.attach.label = discord_text('nhmisc_achievements.achievement_views.replace_and_add_all')
             self.add_missing.disabled = all(
                 (entry.user_id, entry.ordinal) in existing_proofs
                 for entry in entries
@@ -1185,10 +1194,14 @@ class GateProofBatchView(discord.ui.View):
             target = (
                 replacement_lines if key in self.existing_proofs else proof_lines
             )
-            player_prefix = f"<@{entry.user_id}> Gate {entry.ordinal}"
+            player_prefix = discord_text('nhmisc_achievements.achievement_views.gate_3', user_id=entry.user_id, ordinal=entry.ordinal)
             existing = self.existing_proofs.get(key)
             if existing is None:
-                target.append(f"{player_prefix}: [Open proof]({entry.jump_url})")
+                target.append(discord_text(
+                    'nhmisc_achievements.achievement_views.open_proof',
+                    player_prefix=player_prefix,
+                    jump_url=entry.jump_url,
+                ))
                 continue
             guild_id = self.source_message.guild.id
             current_url = (
@@ -1197,32 +1210,37 @@ class GateProofBatchView(discord.ui.View):
                 f"{existing.source_message_id}"
             )
             target.append(
-                f"{player_prefix}: [Current proof]({current_url}) → "
-                f"[New proof]({entry.jump_url})"
+                discord_text(
+                    'nhmisc_achievements.achievement_views.current_proof_new_proof',
+                    player_prefix=player_prefix,
+                    current_url=current_url,
+                    jump_url=entry.jump_url,
+                )
             )
         description = [
-            "This only attaches proofs to existing Gates. It does not add or "
-            "increment any Gate",
+            discord_text('nhmisc_achievements.achievement_views.this_only_attaches_proofs_to_existing_gates'),
             "",
-            f"Players: {', '.join(f'<@{member_id}>' for member_id in self.members)}",
-            f"Request: [Open message]({self.source_message.jump_url})",
+            discord_text(
+                'nhmisc_achievements.achievement_views.players',
+                value=', '.join(f'<@{member_id}>' for member_id in self.members),
+            ),
+            discord_text('nhmisc_achievements.achievement_views.request_open_message', jump_url=self.source_message.jump_url),
         ]
         if replacement_lines:
             description.extend(
                 (
                     "",
-                    "Choose whether to replace existing proofs and add every "
-                    "missing proof, or add only missing proofs",
+                    discord_text('nhmisc_achievements.achievement_views.choose_whether_to_replace_existing_proofs_and'),
                 )
             )
         if replacement_lines:
-            description.extend(("", "Proofs to replace:", *replacement_lines))
+            description.extend(("", discord_text('nhmisc_achievements.achievement_views.proofs_to_replace'), *replacement_lines))
         if proof_lines:
-            description.extend(("", "Proofs to attach:", *proof_lines))
+            description.extend(("", discord_text('nhmisc_achievements.achievement_views.proofs_to_attach'), *proof_lines))
         if notice:
             description.extend(("", notice))
         return discord.Embed(
-            title="Batch Gate proof import detected",
+            title=discord_text('nhmisc_achievements.achievement_views.batch_gate_proof_import_detected'),
             description="\n".join(description),
             color=discord.Color.blue(),
         )
@@ -1231,7 +1249,7 @@ class GateProofBatchView(discord.ui.View):
         if interaction.user.id == self.opener_id:
             return True
         await interaction.response.send_message(
-            "Only the moderator who opened this review can control it",
+            discord_text('nhmisc_achievements.achievement_views.only_the_moderator_who_opened_this_review'),
             ephemeral=True,
         )
         return False
@@ -1246,7 +1264,7 @@ class GateProofBatchView(discord.ui.View):
                 pass
 
     @discord.ui.button(
-        label="Attach proofs",
+        label=discord_text('nhmisc_achievements.achievement_views.attach_proofs'),
         style=discord.ButtonStyle.green,
     )
     async def attach(
@@ -1261,7 +1279,7 @@ class GateProofBatchView(discord.ui.View):
         )
 
     @discord.ui.button(
-        label="Add missing only",
+        label=discord_text('nhmisc_achievements.achievement_views.add_missing_only'),
         style=discord.ButtonStyle.primary,
     )
     async def add_missing(
@@ -1276,7 +1294,7 @@ class GateProofBatchView(discord.ui.View):
         )
 
     @discord.ui.button(
-        label="Cancel",
+        label=discord_text('nhmisc_achievements.achievement_views.cancel'),
         style=discord.ButtonStyle.danger,
     )
     async def cancel(
@@ -1286,7 +1304,7 @@ class GateProofBatchView(discord.ui.View):
     ) -> None:
         self.stop()
         await interaction.response.edit_message(
-            content="Gate proof batch cancelled",
+            content=discord_text('nhmisc_achievements.achievement_views.gate_proof_batch_cancelled'),
             embed=None,
             view=None,
         )
@@ -1302,18 +1320,18 @@ class StargateActionsView(discord.ui.View):
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id == self.opener_id and interaction.permissions.manage_messages:
             return True
-        await interaction.response.send_message("Only the moderator who opened this menu can use it", ephemeral=True)
+        await interaction.response.send_message(discord_text('nhmisc_achievements.achievement_views.only_the_moderator_who_opened_this_menu'), ephemeral=True)
         return False
 
-    @discord.ui.button(label="Add Gate Proof", style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label=discord_text('nhmisc_achievements.achievement_views.add_gate_proof'), style=discord.ButtonStyle.secondary)
     async def add_proof(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await self.cog._add_gate_proof_context_action(interaction, self.source_message)
 
-    @discord.ui.button(label="Increment Gate roles", style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label=discord_text('nhmisc_achievements.achievement_views.increment_gate_roles'), style=discord.ButtonStyle.secondary)
     async def increment(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await self.cog._gate_increment_context_action(interaction, self.source_message)
 
-    @discord.ui.button(label="Restore historical Gates", style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label=discord_text('nhmisc_achievements.achievement_views.restore_historical_gates'), style=discord.ButtonStyle.secondary)
     async def restore(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await self.cog._restore_historical_gates_action(interaction, self.source_message)
 
@@ -1332,19 +1350,19 @@ class HistoricalGateRestoreView(discord.ui.View):
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id == self.opener_id and interaction.permissions.manage_messages:
             return True
-        await interaction.response.send_message("Only the reviewing moderator can confirm", ephemeral=True)
+        await interaction.response.send_message(discord_text('nhmisc_achievements.achievement_views.only_the_reviewing_moderator_can_confirm'), ephemeral=True)
         return False
 
-    @discord.ui.button(label="Restore historical Gates", style=discord.ButtonStyle.green)
+    @discord.ui.button(label=discord_text('nhmisc_achievements.achievement_views.restore_historical_gates'), style=discord.ButtonStyle.green)
     async def confirm(self, interaction: discord.Interaction, _button: discord.ui.Button) -> None:
         if self.submitted:
-            await interaction.response.send_message("This review was already submitted", ephemeral=True)
+            await interaction.response.send_message(discord_text('nhmisc_achievements.achievement_views.this_review_was_already_submitted'), ephemeral=True)
             return
         self.submitted = True
         self.stop()
         await self.cog._confirm_historical_gates(interaction, self)
 
-    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label=discord_text('nhmisc_achievements.achievement_views.cancel'), style=discord.ButtonStyle.secondary)
     async def cancel(self, interaction: discord.Interaction, _button: discord.ui.Button) -> None:
         self.stop()
-        await interaction.response.edit_message(content="Restoration cancelled", attachments=[], view=None)
+        await interaction.response.edit_message(content=discord_text('nhmisc_achievements.achievement_views.restoration_cancelled'), attachments=[], view=None)
