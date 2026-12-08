@@ -70,6 +70,18 @@ Names are resolved only from the Discord cache. The command does not call `fetch
 
 The `nhmod` root, all maintenance commands, and BanChart require Manage Messages.
 
+## Channel notices
+
+| Command | Description |
+|---|---|
+| `[p]nhmod notice` | Show the notice commands |
+| `[p]nhmod notice set <channel> <message>` | Preview a notice as a reply to your command |
+| `[p]nhmod notice clear <channel>` | Stop reposting and remove the current notice |
+
+Set and clear require Manage Messages in the target channel. The bot needs View Channel, Send Messages and Read Message History there. Enter the notice after the channel, or start it on the next line. Markdown, line breaks, indentation and custom emoji are sent exactly as entered. Mentions in the preview and notice do not ping anyone.
+
+Only the moderator who opened the preview can use its buttons. **Zatwierdź** publishes the notice. **Odrzuć** discards the preview. The preview expires after five minutes. Each channel keeps its own approved notice at the bottom as new messages arrive. The bot stores the approved text and its message ID until the notice is cleared, the channel is deleted or the bot leaves the server.
+
 ## Gallery channels
 
 | Command | Description |

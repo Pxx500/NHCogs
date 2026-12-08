@@ -152,6 +152,8 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
                 clean_prefix="!",
             )
 
+            ctx.author = SimpleNamespace()
+            ctx.channel = SimpleNamespace(permissions_for=lambda _: SimpleNamespace(manage_messages=True))
             ctx.command = module.NHModeration.nhmod
             overview_discord = module.send_group_overview.__globals__["discord"]
             with mock.patch.object(overview_discord, "Embed", _OverviewEmbed):
@@ -1427,6 +1429,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
                 mark_action_recovered=mock.AsyncMock(return_value=1)
             )
 
+            subject.notices = module.ChannelNotices(None)
             await module.NHModeration._startup_catchup(subject)
 
             subject._operational_errors.mark_action_recovered.assert_awaited_once_with(

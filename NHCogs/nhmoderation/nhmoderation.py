@@ -35,6 +35,7 @@ from .command_inputs import parse_banchart_arguments
 from .history import NHModerationHistory
 from .history_export import write_archive
 from .models import BanChartQuery, ModerationObservation
+from .notices import MAX_NOTICE_LENGTH, ChannelNotices, NoticePreview, require_notice_permissions
 from .reactions import (
     add_preset_reactions,
     can_seed_reactions,
@@ -124,6 +125,7 @@ class NHModeration(commands.Cog):
         self._galleries: dict[int, GallerySettings] = {}
         self._gallery_lock = asyncio.Lock()
         self._gallery_waiters: set[asyncio.Task] = set()
+        self.notices = ChannelNotices(self.config)
         self._reaction_presets: dict[int, ReactionPresetSettings] = {}
         self._reaction_lock = asyncio.Lock()
         self._reaction_permission_notices: set[int] = set()
@@ -139,6 +141,7 @@ class NHModeration(commands.Cog):
         self._galleries = await self._settings_store.load_galleries()
         self._reaction_presets = await self._settings_store.load_reaction_presets()
         guild_configs = await self.config.all_guilds()
+        self.notices.load(guild_configs)
         self._message_filter_groups = {}
         for guild_id, settings in guild_configs.items():
             groups = settings.get("message_filter_groups")
@@ -191,6 +194,7 @@ class NHModeration(commands.Cog):
     async def on_guild_remove(self, guild: discord.Guild) -> None:
         await self.history.delete_guild_data(guild.id)
         await self._operational_errors.delete_guild(guild.id, source="NHModeration")
+        self.notices.forget_guild(guild.id)
         await self._update_gallery(guild.id, lambda _: GallerySettings())
         await self._clear_reaction_presets(guild.id)
         await self._settings_store.clear_reaction_alerts(guild.id)
@@ -200,6 +204,7 @@ class NHModeration(commands.Cog):
 
     @commands.Cog.listener()
     async def on_guild_channel_delete(self, channel: discord.abc.GuildChannel) -> None:
+        await self.notices.clear(channel, deleted=True)
         await self._set_gallery_channel(channel.guild, channel.id, enabled=False)
         await self._update_reactions(channel.guild.id, lambda settings: replace(
             settings,
@@ -212,8 +217,16 @@ class NHModeration(commands.Cog):
     async def on_message(self, message: discord.Message) -> None:
         if await self._filter_message(message):
             return
+        if message.guild and await self.notices.is_current_post(message):
+            return
         if not await self._filter_gallery_message(message):
             await self._add_preset_reactions(message)
+            if message.guild and message.channel.id in self.notices.active:
+                try:
+                    await self.notices.refresh(message.channel, message.id)
+                except Exception as error:
+                    await self.report_operational_error(guild_id=message.guild.id, action="refresh channel notice",
+                                                        error=error, channel_id=message.channel.id)
 
     async def _filter_gallery_message(self, message: discord.Message) -> bool:
         settings = self._galleries.get(message.guild.id) if message.guild else None
@@ -550,6 +563,14 @@ class NHModeration(commands.Cog):
 
     async def _startup_catchup(self) -> None:
         await self.bot.wait_until_red_ready()
+        for channel_id in tuple(self.notices.active):
+            channel = self.bot.get_channel(channel_id)
+            if channel:
+                try:
+                    await self.notices.reconcile(channel)
+                except Exception as error:
+                    await self.report_operational_error(guild_id=channel.guild.id, action="restore channel notice",
+                                                        error=error, channel_id=channel_id)
         for guild in getattr(self.bot, "guilds", ()):
             try:
                 state = await self.history.status(guild.id)
@@ -811,14 +832,48 @@ class NHModeration(commands.Cog):
 
     @commands.group(name="nhmod", invoke_without_command=True)
     @commands.guild_only()
-    @commands.has_permissions(manage_messages=True)
     async def nhmod(self, ctx: commands.Context) -> None:
         """Manage moderation history and message rules"""
+        if not ctx.channel.permissions_for(ctx.author).manage_messages:
+            raise commands.UserFeedbackCheckFailure("You need Manage Messages in this channel")
         self._require_private_channel(ctx)
         await send_group_overview(ctx)
         await self._mark_operational_recovered(ctx.guild, "nhmod")
 
+    @nhmod.group(name="notice", invoke_without_command=True)
+    async def nhmod_notice(self, ctx: commands.Context) -> None:
+        """Keep a notice at the bottom of a text channel"""
+        require_notice_permissions(ctx.guild, ctx.channel, ctx.author)
+        await send_group_overview(ctx)
+
+    @nhmod_notice.command(name="set", usage="<channel> <message>", rest_is_raw=True)
+    async def nhmod_notice_set(self, ctx: commands.Context, channel: discord.TextChannel, *, message: str) -> None:
+        """Preview a notice before publishing it"""
+        require_notice_permissions(ctx.guild, channel, ctx.author)
+        # rest_is_raw includes the whitespace separating the channel from the body
+        if message.startswith("\r\n"):
+            message = message[2:]
+        elif message[:1].isspace():
+            message = message[1:]
+        if not message.strip() or len(message.encode("utf-16-le")) // 2 > MAX_NOTICE_LENGTH:
+            raise commands.UserFeedbackCheckFailure("Enter a notice of 1 to 2000 characters")
+        permissions = channel.permissions_for(ctx.guild.me)
+        if not (permissions.view_channel and permissions.send_messages and permissions.read_message_history):
+            raise commands.UserFeedbackCheckFailure("I need View Channel, Send Messages and Read Message History there")
+        view = NoticePreview(self, channel, ctx.author.id, message)
+        view.message = await ctx.message.reply(
+            message, view=view, mention_author=False, allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    @nhmod_notice.command(name="clear", usage="<channel>")
+    async def nhmod_notice_clear(self, ctx: commands.Context, channel: discord.TextChannel) -> None:
+        """Remove the notice from a channel"""
+        require_notice_permissions(ctx.guild, channel, ctx.author)
+        await self.notices.clear(channel)
+        await ctx.send(f"Notice cleared in {channel.mention}", allowed_mentions=discord.AllowedMentions.none())
+
     @nhmod.group(name="gallery", invoke_without_command=True)
+    @commands.has_permissions(manage_messages=True)
     async def nhmod_gallery(self, ctx: commands.Context) -> None:
         """Manage gallery channels, their exempt role, and deletion delay"""
         settings = self._galleries.get(ctx.guild.id, GallerySettings())
@@ -910,6 +965,7 @@ class NHModeration(commands.Cog):
                 self._galleries[guild_id] = updated
 
     @nhmod.group(name="reactions", invoke_without_command=True)
+    @commands.has_permissions(manage_messages=True)
     async def nhmod_reactions(self, ctx: commands.Context) -> None:
         """Manage automatic reactions on new messages"""
         settings = self._reaction_presets.get(ctx.guild.id, ReactionPresetSettings())
@@ -1121,6 +1177,7 @@ class NHModeration(commands.Cog):
                 self._reaction_presets[guild_id] = updated
 
     @nhmod.group(name="history", invoke_without_command=True)
+    @commands.has_permissions(manage_messages=True)
     async def nhmod_history(self, ctx: commands.Context) -> None:
         """Export stored moderation and account verification history"""
         self._require_private_channel(ctx)
@@ -1188,6 +1245,7 @@ class NHModeration(commands.Cog):
         await self._mark_operational_recovered(ctx.guild, "nhmod history export")
 
     @nhmod.command(name="status")
+    @commands.has_permissions(manage_messages=True)
     async def nhmod_status(self, ctx: commands.Context) -> None:
         """Show migration and synchronization health"""
         self._require_private_channel(ctx)
@@ -1221,6 +1279,7 @@ class NHModeration(commands.Cog):
         await self._mark_operational_recovered(ctx.guild, "nhmod status")
 
     @nhmod.group(name="filter", invoke_without_command=True)
+    @commands.has_permissions(manage_messages=True)
     async def nhmod_filter(self, ctx: commands.Context) -> None:
         """Manage filter groups, their phrases, and channel rules"""
         self._require_private_channel(ctx)
@@ -1439,6 +1498,7 @@ class NHModeration(commands.Cog):
             )
 
     @nhmod.group(name="migrate", invoke_without_command=True)
+    @commands.has_permissions(manage_messages=True)
     async def nhmod_migrate(self, ctx: commands.Context) -> None:
         """Plan or run the initial moderation history import"""
         self._require_private_channel(ctx)
@@ -1513,6 +1573,7 @@ class NHModeration(commands.Cog):
         await self._mark_operational_recovered(ctx.guild, "nhmod migrate run")
 
     @nhmod.command(name="sync")
+    @commands.has_permissions(manage_messages=True)
     async def nhmod_sync(self, ctx: commands.Context) -> None:
         """Run a low-cost incremental synchronization"""
         self._require_private_channel(ctx)
@@ -1524,6 +1585,7 @@ class NHModeration(commands.Cog):
         await self._mark_operational_recovered(ctx.guild, "nhmod sync")
 
     @nhmod.command(name="repair", usage="[confirm]")
+    @commands.has_permissions(manage_messages=True)
     async def nhmod_repair(
         self, ctx: commands.Context, confirmation: str | None = None
     ) -> None:

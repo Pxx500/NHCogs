@@ -42,7 +42,7 @@ Discord handles data on its platform under its own [privacy policy](https://disc
 - Local ticket data is removed when a ticket closes. Developer profiles remain until cleared or deleted, and completion logs on Discord can remain
 - Shared commands, published messages, and their versions remain until removed through the relevant feature or reviewed individually
 - Temporary diagnostic logs are kept for up to 24 hours. Exported logs and other copies are handled separately
-- Automatic reactions store channel and emoji settings per server. Reaction alerts retain flagged message IDs to prevent repeat notifications. These settings are deleted when the bot leaves the server
+- Channel notices store the approved text and Discord message IDs per channel until cleared or the channel or server is removed. Automatic reactions store channel and emoji settings per server. Reaction alerts retain flagged message IDs to prevent repeat notifications. These settings are deleted when the bot leaves the server
 
 ## Your choices and data requests
 
