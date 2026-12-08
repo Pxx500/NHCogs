@@ -109,6 +109,10 @@ Paste up to 20 different emoji together or separated by spaces. You can mix Unic
 | `[p]nhmod reactions channel` | List channels and channel commands |
 | `[p]nhmod reactions channel add <channel or ID>` | Add a text channel |
 | `[p]nhmod reactions channel remove <channel or ID>` | Remove a channel, including a deleted channel by ID |
+| `[p]nhmod reactions alert` | Show the threshold and alert commands. Private channels also show the destination and flag emoji |
+| `[p]nhmod reactions alert channel <channel\|clear>` | In a private channel, choose a private text channel for alerts or use `clear` to turn them off |
+| `[p]nhmod reactions alert threshold [count]` | Show or set the number of people needed for an alert (minimum 1, default 10) |
+| `[p]nhmod reactions alert emoji <emoji>` | Choose one Unicode or server emoji that flags a message |
 | `[p]nhmod reactions emoji` | Show the current reaction order and editing commands |
 | `[p]nhmod reactions emoji set <emoji...>` | Replace the list in the order entered |
 | `[p]nhmod reactions emoji list` | Show the current reaction order |
@@ -117,6 +121,8 @@ Paste up to 20 different emoji together or separated by spaces. You can mix Unic
 Give the bot View Channel, Read Message History and Add Reactions. To limit members to existing reactions, deny Add Reactions for `@everyone` and grant it to the bot.
 
 The bot reacts after phrase and gallery filtering. It skips its own messages, system notices and threads. Automatic reactions work without the Message Content intent.
+
+To flag posts for review, choose an alert channel and a flag emoji. For example, run `[p]nhmod reactions alert channel #auto-mod` and `[p]nhmod reactions alert emoji 🚩`. When automatic reactions are on, the bot watches only the configured reaction channels. By default, 10 distinct people flagging the same message trigger one alert with its link. For example, `[p]nhmod reactions alert threshold 5` sends the alert on the fifth flag. Normal and super reactions from the same person count once. The bot needs the server reaction events intent and permission to send messages in the alert channel. Alerts mention no one.
 
 ## Message phrase filter
 
@@ -166,7 +172,7 @@ source keys, reasons, or database identifiers.
 
 Gallery channel IDs, the exempt role ID, and the deletion delay are stored per server in the `gallery` table of the shared `NHCogs/settings.sqlite` database. The gallery does not store messages or attachments.
 
-Automatic reactions store the enabled setting, channel IDs and ordered emoji list in the server’s `reaction_presets` row. Leaving the server deletes that row.
+Automatic reactions store channel and emoji settings per server. Alerts store the source message ID to prevent repeat notifications. The bot deletes both when it leaves the server.
 
 NHModeration stores immutable source observations and rebuildable canonical actions. Stored fields may include guild, target, technical executor, credited moderator, and channel IDs, action type, timestamps, reasons, expiry, source identity, migration identity, attribution, and synchronization cursors. Operational failure records are stored in the shared operational error database. Message filter groups, phrases, modes, and channel IDs are stored per guild in the shared `NHCogs/settings.sqlite` database.
 
