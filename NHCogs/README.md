@@ -5,6 +5,10 @@ error configuration.
 
 `[p]` means your bot prefix.
 
+## Discord REST diagnostics
+
+Use `[p]traffic` for traffic history and CSV export commands. Collection starts when the optional [DiscordTraffic subcog](traffic/README.md) loads. ConsoleDump starts earlier and can collect logs even if the traffic monitor fails.
+
 ## Editing Discord messages
 
 The [English language files](locales/en-US/) contain the messages, command help,

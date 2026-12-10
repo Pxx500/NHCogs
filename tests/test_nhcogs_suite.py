@@ -36,6 +36,14 @@ class StubConsoleDump(StubLifecycle):
         _record_construction(bot, self.qualified_name)
 
 
+class StubDiscordTraffic(StubLifecycle):
+    qualified_name = "DiscordTraffic"
+
+    def __init__(self, bot):
+        self.bot = bot
+        _record_construction(bot, self.qualified_name)
+
+
 class StubOperationalSupport(StubLifecycle):
     qualified_name = "OperationalSupport"
 
@@ -124,6 +132,7 @@ def load_suite_module():
         "redbot.core.utils",
         "NHCogs",
         "NHCogs.consoledump",
+        "NHCogs.traffic.cog",
         "NHCogs.operational_support",
         "NHCogs.nhmisc",
         "NHCogs.honeypot",
@@ -193,6 +202,7 @@ def load_suite_module():
                 "redbot.core.utils": redbot_utils,
                 "NHCogs": module,
                 "NHCogs.consoledump": console_dump,
+                "NHCogs.traffic.cog": _stub_module("NHCogs.traffic.cog", DiscordTraffic=StubDiscordTraffic),
                 "NHCogs.operational_support": support,
                 "NHCogs.nhmisc": nhmisc,
                 "NHCogs.honeypot": honeypot,
@@ -284,6 +294,7 @@ class NHCogsSuiteTests(unittest.IsolatedAsyncioTestCase):
             [
                 "OperationalSupport",
                 "ConsoleDump",
+                "DiscordTraffic",
                 "NHMisc",
                 "Honeypot",
                 "Cleanup",
@@ -298,6 +309,7 @@ class NHCogsSuiteTests(unittest.IsolatedAsyncioTestCase):
             {
                 "OperationalSupport",
                 "ConsoleDump",
+                "DiscordTraffic",
                 "NHMisc",
                 "Honeypot",
                 "Cleanup",
@@ -325,6 +337,7 @@ class NHCogsSuiteTests(unittest.IsolatedAsyncioTestCase):
             {
                 "OperationalSupport",
                 "ConsoleDump",
+                "DiscordTraffic",
                 "NHMisc",
                 "Honeypot",
                 "Cleanup",
@@ -350,6 +363,7 @@ class NHCogsSuiteTests(unittest.IsolatedAsyncioTestCase):
             {
                 "OperationalSupport",
                 "ConsoleDump",
+                "DiscordTraffic",
                 "NHMisc",
                 "Honeypot",
                 "GitHubTickets",
@@ -365,6 +379,8 @@ class NHCogsSuiteTests(unittest.IsolatedAsyncioTestCase):
         failures = (
             ("ConsoleDump", "before"),
             ("ConsoleDump", "after"),
+            ("DiscordTraffic", "before"),
+            ("DiscordTraffic", "after"),
             ("NHMisc", "before"),
             ("NHMisc", "after"),
             ("Honeypot", "before"),
@@ -394,6 +410,7 @@ class NHCogsSuiteTests(unittest.IsolatedAsyncioTestCase):
                     for name in (
                         "OperationalSupport",
                         "ConsoleDump",
+                        "DiscordTraffic",
                         "NHMisc",
                         "Honeypot",
                         "Cleanup",
@@ -417,6 +434,7 @@ class NHCogsSuiteTests(unittest.IsolatedAsyncioTestCase):
         for name in (
             "OperationalSupport",
             "ConsoleDump",
+            "DiscordTraffic",
             "NHMisc",
             "Honeypot",
             "Cleanup",
@@ -435,6 +453,7 @@ class NHCogsSuiteTests(unittest.IsolatedAsyncioTestCase):
                 for other in (
                     "OperationalSupport",
                     "ConsoleDump",
+                    "DiscordTraffic",
                     "NHMisc",
                     "Honeypot",
                     "Cleanup",
@@ -457,6 +476,7 @@ class NHCogsSuiteTests(unittest.IsolatedAsyncioTestCase):
         for name in (
             "OperationalSupport",
             "ConsoleDump",
+            "DiscordTraffic",
             "NHMisc",
             "Honeypot",
             "Cleanup",
@@ -477,6 +497,7 @@ class NHCogsSuiteTests(unittest.IsolatedAsyncioTestCase):
                 for other in (
                     "OperationalSupport",
                     "ConsoleDump",
+                    "DiscordTraffic",
                     "NHMisc",
                     "Honeypot",
                     "Cleanup",
@@ -499,8 +520,8 @@ class NHCogsSuiteTests(unittest.IsolatedAsyncioTestCase):
                 await suite.setup(bot)
 
         self.assertEqual(bot.cogs, {})
-        self.assertEqual(bot.removed, ["NHMisc", "ConsoleDump", "OperationalSupport"])
-        self.assertEqual(bot.unloaded, ["Honeypot", "NHMisc", "ConsoleDump", "OperationalSupport"])
+        self.assertEqual(bot.removed, ["NHMisc", "DiscordTraffic", "ConsoleDump", "OperationalSupport"])
+        self.assertEqual(bot.unloaded, ["Honeypot", "NHMisc", "DiscordTraffic", "ConsoleDump", "OperationalSupport"])
 
     async def test_framework_cleanup_is_not_repeated_by_supervisor(self):
         with load_suite_module() as suite:
@@ -532,6 +553,7 @@ class NHCogsSuiteTests(unittest.IsolatedAsyncioTestCase):
             {
                 "OperationalSupport",
                 "ConsoleDump",
+                "DiscordTraffic",
                 "NHMisc",
                 "Honeypot",
                 "Cleanup",
@@ -543,6 +565,25 @@ class NHCogsSuiteTests(unittest.IsolatedAsyncioTestCase):
         log_output = "\n".join(captured.output)
         self.assertIn("githubtickets import exploded", log_output)
         self.assertIn("Traceback (most recent call last)", log_output)
+
+    async def test_traffic_import_failure_leaves_console_and_suite_available(self):
+        with load_suite_module() as suite:
+            bot = FakeBot()
+            import_module = suite.import_module
+
+            def import_without_observer(name, package=None):
+                if name == ".traffic.cog":
+                    raise ImportError("traffic observer unavailable")
+                return import_module(name, package)
+
+            suite.import_module = import_without_observer
+            with self.assertLogs("red.NHCogs", level="ERROR"):
+                await suite.setup(bot)
+
+        self.assertIn("ConsoleDump", bot.cogs)
+        self.assertIn("CustomCommands", bot.cogs)
+        self.assertNotIn("DiscordTraffic", bot.cogs)
+        self.assertEqual(bot.error_reports, [])
 
     async def test_existing_cog_conflict_does_not_block_other_subcogs(self):
         with load_suite_module() as suite:
@@ -559,6 +600,7 @@ class NHCogsSuiteTests(unittest.IsolatedAsyncioTestCase):
             {
                 "OperationalSupport",
                 "ConsoleDump",
+                "DiscordTraffic",
                 "NHMisc",
                 "Honeypot",
                 "Cleanup",
