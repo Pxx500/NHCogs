@@ -12,6 +12,9 @@ log = logging.getLogger("red.NHCogs")
 
 
 async def _report_suite_failure(bot, name: str, action: str, error: BaseException) -> None:
+    # An observer failure must not generate the outbound traffic it monitors
+    if name == "DiscordTraffic":
+        return
     support = bot.get_cog("OperationalSupport")
     if support is not None:
         await support.report_global_error(source=name, action=action, error=error)
@@ -148,6 +151,8 @@ async def setup(bot: Red) -> None:
         loaded.append(support)
         if consoledump := await _load_subcog(bot, ".consoledump", "ConsoleDump", support):
             loaded.append(consoledump)
+        if traffic := await _load_subcog(bot, ".traffic.cog", "DiscordTraffic"):
+            loaded.append(traffic)
         if nhmisc := await _load_subcog(bot, ".nhmisc", "NHMisc", support):
             loaded.append(nhmisc)
         honeypot = await _load_subcog(bot, ".honeypot", "Honeypot", support)

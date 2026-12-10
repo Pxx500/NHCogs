@@ -1,0 +1,1 @@
+"""Outbound Discord REST diagnostics."""

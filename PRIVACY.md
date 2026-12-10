@@ -41,7 +41,8 @@ Discord handles data on its platform under its own [privacy policy](https://disc
 - Local case attachment files are removed during resolution cleanup. Copies posted to Discord and separately saved image references can remain
 - Local ticket data is removed when a ticket closes. Developer profiles remain until cleared or deleted, and completion logs on Discord can remain
 - Shared commands, published messages, and their versions remain until removed through the relevant feature or reviewed individually
-- Temporary diagnostic logs are kept for up to 24 hours. Exported logs and other copies are handled separately
+- Outbound REST diagnostics retain timings, operation and attempt identifiers, handler names, sanitized route labels, and available guild and channel identifiers for up to 14 days. Capacity limits may remove older records sooner. Private guild exports include scoped operations and process-wide coverage markers. The monitor excludes payloads, tokens, full URLs and user identities
+- Temporary console logs are kept for up to 24 hours. Exported logs and other copies are handled separately
 - Channel notices store the approved text and Discord message IDs per channel until cleared or the channel or server is removed. Automatic reactions store channel and emoji settings per server. Reaction alerts retain flagged message IDs to prevent repeat notifications. These settings are deleted when the bot leaves the server
 
 ## Your choices and data requests
