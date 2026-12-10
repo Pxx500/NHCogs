@@ -82,10 +82,6 @@ _COLUMNS = (
     "gap_end",
 )
 _RUN_COLUMNS = ("capture_started_at", "red_version", "discord_py_version", "python_version")
-_CSV_SCOPE = (
-    "Guild-scoped authenticated REST and global coverage only "
-    "(excludes webhook adapter sends, interactions, CDN, Gateway and unscoped REST)"
-)
 _INSERT = f"INSERT INTO events ({', '.join(_COLUMNS)}) VALUES ({', '.join('?' for _ in _COLUMNS)})"
 _EXPORT_EVENTS = (
     f"SELECT events.*, {', '.join(_RUN_COLUMNS)} FROM events JOIN runs ON runs.run_id = events.run"
@@ -717,7 +713,7 @@ def _write_parts(
     limits: tuple[int, int],
     parts: list[Path],
 ) -> None:
-    columns = ("timestamp", "seq", *_COLUMNS[1:], *_RUN_COLUMNS, "coverage_scope")
+    columns = ("timestamp", "seq", *_COLUMNS[1:], *_RUN_COLUMNS)
     part_bytes, max_parts = limits
     with StringIO(newline="") as buffer, ExitStack() as files:
         writer = csv.writer(buffer)
@@ -728,7 +724,7 @@ def _write_parts(
         for row in events:
             buffer.seek(0)
             buffer.truncate()
-            writer.writerow([*(_csv_value(row, name) for name in columns[:-1]), _CSV_SCOPE])
+            writer.writerow(_csv_value(row, name) for name in columns)
             data = buffer.getvalue().encode()
             if stream is None or size + len(data) > part_bytes:
                 if len(header) + len(data) > part_bytes or len(parts) == max_parts:
