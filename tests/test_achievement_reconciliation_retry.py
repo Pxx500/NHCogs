@@ -1,5 +1,7 @@
 import asyncio
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import mock
 
@@ -73,7 +75,10 @@ class AchievementReconciliationRetryTests(unittest.IsolatedAsyncioTestCase):
             list_gate_projections=mock.AsyncMock(return_value={10: 1}),
         )
         self.cog._role_analytics = SimpleNamespace(reconcile_enabled_guilds=mock.AsyncMock())
-        self.cog._role_analytics_store = SimpleNamespace(matching_user_ids=mock.AsyncMock(return_value=()))
+        async def ready_role_roster(_guild_id, role_ids):
+            return {self.member.id}, {role_id: set() for role_id in role_ids}
+
+        self.cog._role_analytics_store = SimpleNamespace(ready_role_roster=ready_role_roster)
         support = object.__new__(nhmisc.OperationalSupport)
         support.operational_errors = SimpleNamespace(report=mock.AsyncMock())
 
@@ -247,7 +252,7 @@ class AchievementReconciliationRetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.channel.pings[0])
         self.assertIn("10 Solo Gater: _Forbidden", self.channel.messages[0].content)
 
-    async def test_departed_members_do_not_schedule_retry(self):
+    async def test_members_leaving_after_the_roster_read_do_not_schedule_retry(self):
         definition = type(nhmisc.SOLO_GATER_DEFINITION)(
             key="solo_gater", display_name="Solo Gater",
             kind=nhmisc.SOLO_GATER_DEFINITION.kind, role_id=123,
@@ -259,6 +264,110 @@ class AchievementReconciliationRetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.channel.messages, [])
         self.assertEqual(self.delays, [])
         self.assertEqual(self.guild.fetch_member.await_count, 2)
+
+    async def test_departed_award_holder_is_skipped_until_they_return(self):
+        await self.use_real_stores()
+        self.guild.fetch_member.side_effect = nhmisc.discord.NotFound()
+
+        await self.cog.on_resumed()
+
+        self.guild.fetch_member.assert_not_awaited()
+        self.assertEqual(self.channel.messages, [])
+        self.assertEqual(self.delays, [])
+
+        await self.cog.on_role_analytics_member_join(self.member)
+
+        self.guild.fetch_member.side_effect = None
+        self.guild.fetch_member.return_value = self.member
+
+        async def edit(*, roles, reason):
+            self.member.roles = roles
+
+        self.member.edit.side_effect = edit
+        await self.cog.on_resumed()
+
+        self.assertEqual(
+            {role.id for role in self.member.roles},
+            {nhmisc.GATE_TIER_ROLE_IDS[0], 123},
+        )
+
+    async def test_old_servable_roster_cannot_drive_edits_during_role_sync(self):
+        roster = await self.use_real_stores()
+        await self.cog.on_role_analytics_member_join(self.member)
+        guild_id = self.guild.id
+        generation = await roster.next_generation(guild_id)
+        self.assertEqual(await roster.matching_user_ids(guild_id, "1", ()), (self.member.id,))
+        self.guild.fetch_member.side_effect = None
+        self.guild.fetch_member.return_value = self.member
+
+        await self.cog.on_resumed()
+
+        self.guild.fetch_member.assert_not_awaited()
+        self.assertIn("paused", self.channel.messages[0].content)
+        await asyncio.wait_for(self.sleeping.wait(), 1)
+        self.assertEqual(self.delays, [30])
+
+        await roster.activate_generation(guild_id, generation, 0)
+        self.release.set()
+        await asyncio.wait_for(self.channel.edited.wait(), 1)
+
+        self.guild.fetch_member.assert_not_awaited()
+        self.assertTrue(self.channel.messages[0].content.endswith("Retry completed"))
+
+    async def test_present_member_with_unearned_gate_and_boolean_roles_loses_both(self):
+        await self.use_real_stores()
+        roles = self.guild.get_role
+        gate_role_id = nhmisc.GATE_TIER_ROLE_IDS[0]
+        member = SimpleNamespace(
+            id=11, bot=False, guild=self.guild, roles=[roles(gate_role_id), roles(123)],
+        )
+
+        async def edit(*, roles, reason):
+            member.roles = roles
+
+        member.edit = mock.AsyncMock(side_effect=edit)
+        await self.cog.on_role_analytics_member_join(member)
+        self.guild.fetch_member.side_effect = None
+        self.guild.fetch_member.return_value = member
+
+        await self.cog.on_resumed()
+
+        self.assertEqual(member.roles, [])
+        self.assertEqual(self.guild.fetch_member.await_args_list, [mock.call(11), mock.call(11)])
+
+    async def use_real_stores(self):
+        temp_dir = TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        root = Path(temp_dir.name)
+        guild_id = self.guild.id
+        roles = {
+            role_id: SimpleNamespace(id=role_id, managed=False, position=position)
+            for position, role_id in enumerate((*nhmisc.GATE_TIER_ROLE_IDS, 123), start=1)
+        }
+        self.guild.get_role = roles.get
+        definition = nhmisc.AchievementDefinition(
+            key="solo_gater", display_name="Solo Gater",
+            kind=nhmisc.SOLO_GATER_DEFINITION.kind, role_id=123,
+        )
+        achievements = nhmisc.AchievementStore(root / "achievements.sqlite")
+        await achievements.initialize()
+        await achievements.bootstrap_guild(
+            guild_id,
+            gate_tiers={self.member.id: 1},
+            boolean_definitions=(definition,),
+            boolean_users={definition.key: (self.member.id,)},
+        )
+        self.cog._achievement_store = achievements
+        roster = nhmisc.RoleAnalyticsStore(root / "role_analytics.sqlite")
+        await roster.initialize()
+        generation = await roster.next_generation(guild_id)
+        await roster.activate_generation(guild_id, generation, 0)
+        self.cog._role_analytics_store = roster
+        self.member.guild = self.guild
+        self.member.bot = False
+        service = nhmisc.RoleAnalyticsService(self.cog.bot, roster)
+        self.cog._role_analytics.member_joined = service.member_joined
+        return roster
 
     async def test_repeated_sync_keeps_one_retry_and_original_deadline(self):
         self.guild.fetch_member.side_effect = nhmisc.discord.HTTPException()

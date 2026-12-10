@@ -174,7 +174,6 @@
   "retrying_t_r": "Retrying <t:{retry_at}:R>",
   "achievement_role_reconciliation_paused_member_data_is": "Achievement role reconciliation paused: member data is unavailable\n\nPending work is preserved and will be retried",
   "the_error_channel_is_now_public": "The error channel is now public",
-  "role_analytics_are_unavailable": "Role analytics are unavailable",
   "achievement_database_reconciliation": "Achievement database reconciliation",
   "gate_projection_exceeds_configured_tiers": "Gate projection exceeds configured tiers",
   "achievement_data_is_busy_try_again_in": "Achievement data is busy. Try again in a moment",

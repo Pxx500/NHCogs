@@ -75,7 +75,7 @@ class SyncStatus(str, Enum):
 
 
 class AnalyticsUnavailableError(RuntimeError):
-    """Raised when a guild has no enabled active analytics generation."""
+    """Raised when a guild has no analytics generation suitable for the operation."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -202,6 +202,13 @@ class RoleAnalyticsStore:
                 predicate_sql,
                 tuple(parameters),
             )
+
+    async def ready_role_roster(
+        self, guild_id: int, role_ids: Sequence[int]
+    ) -> tuple[set[int], dict[int, set[int]]]:
+        """Return the active non-bot roster and requested role holders from one READY snapshot."""
+        async with self._lock:
+            return await asyncio.to_thread(self._ready_role_roster_sync, guild_id, tuple(role_ids))
 
     async def replace_member(
         self,
@@ -466,26 +473,27 @@ class RoleAnalyticsStore:
             )
 
     @staticmethod
-    def _servable_generation(
+    def _active_generation(
         connection: sqlite3.Connection,
         guild_id: int,
+        *,
+        require_ready: bool = False,
     ) -> int:
-        """Return the generation that queries read from.
-
-        An activated generation stays servable while a replacement is being
-        staged or a retry is pending. Staging writes to a different generation
-        and only the atomic activation swaps ``active_generation``, so the
-        status flag describes sync health and never gates reads.
-        """
+        """Ordinary analytics queries can keep serving a previously active generation."""
         row = connection.execute(
             """
-            SELECT enabled, active_generation
+            SELECT enabled, active_generation, status
             FROM role_analytics_state
             WHERE guild_id = ?
             """,
             (guild_id,),
         ).fetchone()
-        if row is None or not row["enabled"] or row["active_generation"] is None:
+        if (
+            row is None
+            or not row["enabled"]
+            or row["active_generation"] is None
+            or (require_ready and row["status"] != SyncStatus.READY.value)
+        ):
             raise AnalyticsUnavailableError(discord_text('nhmisc_role_analytics.role_analytics_store.role_analytics_are_not_ready'))
         return int(row["active_generation"])
 
@@ -496,7 +504,7 @@ class RoleAnalyticsStore:
         parameters: tuple[int, ...],
     ) -> int:
         with self._connection() as connection:
-            generation = self._servable_generation(connection, guild_id)
+            generation = self._active_generation(connection, guild_id)
             row = connection.execute(
                 f"""
                 SELECT COUNT(*) AS matching_count
@@ -517,7 +525,7 @@ class RoleAnalyticsStore:
         parameters: tuple[int, ...],
     ) -> tuple[int, ...]:
         with self._connection() as connection:
-            generation = self._servable_generation(connection, guild_id)
+            generation = self._active_generation(connection, guild_id)
             rows = connection.execute(
                 f"""
                 SELECT member.user_id
@@ -532,6 +540,37 @@ class RoleAnalyticsStore:
             ).fetchall()
             return tuple(int(row["user_id"]) for row in rows)
 
+    def _ready_role_roster_sync(
+        self, guild_id: int, role_ids: tuple[int, ...]
+    ) -> tuple[set[int], dict[int, set[int]]]:
+        users_by_role: dict[int, set[int]] = {role_id: set() for role_id in role_ids}
+        placeholders = ", ".join("?" for _ in users_by_role)
+        with self._connection() as connection:
+            connection.execute("BEGIN")
+            generation = self._active_generation(connection, guild_id, require_ready=True)
+            member_ids = {
+                row["user_id"]
+                for row in connection.execute(
+                    """
+                    SELECT user_id
+                    FROM role_analytics_members
+                    WHERE guild_id = ? AND generation = ? AND is_bot = 0
+                    """,
+                    (guild_id, generation),
+                )
+            }
+            for row in connection.execute(
+                f"""
+                SELECT user_id, role_id
+                FROM role_analytics_memberships
+                WHERE guild_id = ? AND generation = ? AND role_id IN ({placeholders})
+                """,
+                (guild_id, generation, *users_by_role),
+            ):
+                if row["user_id"] in member_ids:
+                    users_by_role[row["role_id"]].add(row["user_id"])
+        return member_ids, users_by_role
+
     def _replace_member_sync(
         self,
         guild_id: int,
@@ -540,7 +579,7 @@ class RoleAnalyticsStore:
     ) -> None:
         with self._connection() as connection:
             target_generation = (
-                self._servable_generation(connection, guild_id)
+                self._active_generation(connection, guild_id)
                 if generation is None
                 else generation
             )
@@ -586,7 +625,7 @@ class RoleAnalyticsStore:
     ) -> None:
         with self._connection() as connection:
             target_generation = (
-                self._servable_generation(connection, guild_id)
+                self._active_generation(connection, guild_id)
                 if generation is None
                 else generation
             )
@@ -606,7 +645,7 @@ class RoleAnalyticsStore:
     ) -> None:
         with self._connection() as connection:
             target_generation = (
-                self._servable_generation(connection, guild_id)
+                self._active_generation(connection, guild_id)
                 if generation is None
                 else generation
             )

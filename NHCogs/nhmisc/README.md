@@ -756,7 +756,9 @@ from the role-analytics snapshot, uploads a backup, and waits for the invoking m
 to type `confirm` before anything changes. This initializes achievement data from current
 Discord roles. Later uses deliberately replace achievement progress with Discord's current
 role state. In every normal sync, the achievement database has priority and Discord roles
-are restored from it.
+are restored from it. Role restoration waits for a ready Role Analytics snapshot and
+checks only current members. Members who leave keep their awards. Once a returning
+member appears in the snapshot, the next reconciliation can restore their roles.
 
 If achievement role reconciliation skips members, it posts a quiet error-channel record
 with each skipped user id, whether the miss was Gate or Solo Gater, and the exception,
@@ -767,7 +769,7 @@ message to that same final text without a ping. A crash still uses the
 normal operational error ping and does not ping again for the summary. A failed retry
 waits for the next regular or manual synchronization. Repeated syncs share one pending
 retry per guild. A successful manual sync completes the pending report early and cancels
-the delayed retry. Departed members are ignored. Retrying restores roles only and does
+the delayed retry. Retrying restores roles only and does
 not send achievement congratulations. A run that corrects nobody and skips nobody stays
 silent.
 
