@@ -60,7 +60,7 @@ def isolated_traffic(path):
 
 
 class TrafficCommandTests(unittest.IsolatedAsyncioTestCase):
-    async def test_missing_export_argument_displays_both_forms_with_active_prefix(self):
+    async def test_missing_export_argument_displays_all_forms_with_active_prefix(self):
         with TemporaryDirectory() as directory:
             with isolated_traffic(Path(directory)) as (traffic, cog, history, _):
                 ctx = SimpleNamespace(
@@ -74,9 +74,12 @@ class TrafficCommandTests(unittest.IsolatedAsyncioTestCase):
                 ctx.send.assert_awaited_once()
                 response = ctx.send.await_args.args[0]
                 self.assertIn("`?traffic export <hours>`", response)
-                self.assertIn("`?traffic export <start_utc> <end_utc>`", response)
+                self.assertIn("`?traffic export <start_date> <start_time> <end_time>`", response)
+                self.assertIn(
+                    "`?traffic export <start_date> <start_time> <end_date> <end_time>`", response
+                )
                 self.assertIn("whole hours", response)
-                self.assertIn("UTC timestamps", response)
+                self.assertIn("UTC", response)
                 history.export.assert_not_awaited()
 
 
@@ -144,7 +147,7 @@ async def invoke(cog, ctx, *args):
 
 
 class TrafficCommandBehaviorTests(unittest.IsolatedAsyncioTestCase):
-    async def test_overview_exposes_both_export_forms_without_status_in_public(self):
+    async def test_overview_exposes_all_export_forms_without_status_in_public(self):
         with TemporaryDirectory() as directory:
             with isolated_traffic(Path(directory)) as (traffic, cog, history, _):
                 ctx = context(traffic.DiscordTraffic.traffic, public=True)
@@ -155,7 +158,11 @@ class TrafficCommandBehaviorTests(unittest.IsolatedAsyncioTestCase):
                 reply = ctx.send.await_args.kwargs
                 ((_, commands),) = reply["embed"].fields
                 self.assertIn("`?traffic status`", commands)
-                self.assertIn("`?traffic export <hours> | <start_utc> <end_utc>`", commands)
+                self.assertIn(
+                    "`?traffic export <hours> | <start_date> <start_time> <end_time> "
+                    "| <start_date> <start_time> <end_date> <end_time>`",
+                    commands,
+                )
                 self.assertFalse(reply["allowed_mentions"].everyone)
                 history.export.assert_not_awaited()
 
@@ -231,11 +238,23 @@ class TrafficCommandBehaviorTests(unittest.IsolatedAsyncioTestCase):
                 history.export.side_effect = export
                 ctx.send.side_effect = send
 
-                await invoke(cog, ctx, "2024-01-01T13:00:00+01:00", "2024-01-01T13:00:00Z")
+                await invoke(cog, ctx, "2024-01-01", "12:00", "13:00")
 
                 ctx.send.assert_awaited_once()
                 self.assertTrue(uploaded[0].fp.closed)
                 self.assertFalse(uploaded[0].path.parent.exists())  # noqa: ASYNC240
+
+    async def test_export_uses_explicit_end_date_for_a_window_crossing_midnight(self):
+        with TemporaryDirectory() as directory:
+            with isolated_traffic(Path(directory)) as (traffic, cog, history, _):
+                ctx = context(traffic.DiscordTraffic.traffic_export)
+
+                await invoke(cog, ctx, "2024-01-01", "23:50", "2024-01-02", "00:10")
+
+                history.export.assert_awaited_once()
+                _, start, end, *_ = history.export.await_args.args
+                self.assertEqual(start, datetime(2024, 1, 1, 23, 50, tzinfo=timezone.utc))
+                self.assertEqual(end, datetime(2024, 1, 2, 0, 10, tzinfo=timezone.utc))
 
     async def test_export_rejects_bad_windows_and_keeps_failures_private(self):
         with TemporaryDirectory() as directory:
@@ -244,10 +263,12 @@ class TrafficCommandBehaviorTests(unittest.IsolatedAsyncioTestCase):
                 invalid = (
                     ("0h",),
                     ("337h",),
-                    ("2024-01-01T00:00:00Z",),
-                    ("2024-01-01T00:00:00", "2024-01-01T01:00:00Z"),
-                    ("2024-01-01T00:00:00Z", "2024-01-01T00:00:00Z"),
-                    ("2024-01-01T00:00:00+00:60", "2024-01-01T02:00:00Z"),
+                    ("2024-01-01", "00:00"),
+                    ("2024-01-01T00:00:00Z", "2024-01-01T01:00:00Z"),
+                    ("2024-01-01", "23:50", "00:10"),
+                    ("2024-01-01", "00:60", "02:00"),
+                    ("2024-02-30", "00:00", "02:00"),
+                    ("2024-01-01", "00:00", "2024-01-16", "00:00"),
                 )
                 for args in invalid:
                     with self.subTest(args=args):

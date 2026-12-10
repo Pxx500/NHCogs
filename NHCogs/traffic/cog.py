@@ -30,9 +30,7 @@ MAX_PARTS = 3
 MAX_PART_BYTES = 8 * 1024 * 1024
 UPLOAD_HEADROOM = 64 * 1024
 HOURS = re.compile(r"([0-9]{1,3})h")
-TIMESTAMP = re.compile(
-    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
-)
+TIMESTAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}")
 
 HEALTH = {
     "starting": msg("traffic.storage.starting"),
@@ -49,23 +47,30 @@ COVERAGE = {
 }
 
 
-def _parse_utc(value: str) -> datetime:
-    if TIMESTAMP.fullmatch(value) is None:
-        raise ValueError("An ISO 8601 timestamp with an explicit UTC offset is required")
-    if value.endswith("Z"):
-        value = f"{value[:-1]}+00:00"
-    return datetime.fromisoformat(value).astimezone(timezone.utc)
+def _parse_utc(date: str, time: str) -> datetime:
+    timestamp = f"{date} {time}"
+    if TIMESTAMP.fullmatch(timestamp) is None:
+        raise ValueError("Use YYYY-MM-DD and HH:MM for UTC dates and times")
+    return datetime.fromisoformat(timestamp).replace(tzinfo=timezone.utc)
 
 
-def _export_window(first: str, second: str | None, now: datetime) -> tuple[datetime, datetime]:
-    if second is None:
-        match = HOURS.fullmatch(first)
-        hours = int(match[1]) if match is not None else 0
-        if not 1 <= hours <= MAX_HOURS:
-            raise ValueError("Hours outside the export window")
-        return now - timedelta(hours=hours), now
+def _export_window(arguments: tuple[str, ...], now: datetime) -> tuple[datetime, datetime]:
+    match arguments:
+        case (relative,):
+            match_hours = HOURS.fullmatch(relative)
+            hours = int(match_hours[1]) if match_hours is not None else 0
+            if not 1 <= hours <= MAX_HOURS:
+                raise ValueError("Hours outside the export window")
+            return now - timedelta(hours=hours), now
+        case (start_date, start_time, end_time):
+            end_date = start_date
+        case (start_date, start_time, end_date, end_time):
+            pass
+        case _:
+            raise ValueError("Invalid export arguments")
 
-    start, end = _parse_utc(first), _parse_utc(second)
+    start = _parse_utc(start_date, start_time)
+    end = _parse_utc(end_date, end_time)
     if not start < end <= now or end - start > MAX_WINDOW:
         raise ValueError("Invalid export bounds")
     return start, end
@@ -216,13 +221,20 @@ class DiscordTraffic(commands.Cog):
     async def traffic_export(
         self,
         ctx: commands.Context,
-        hours_or_start_utc: str,
-        end_utc: str | None = None,
+        hours_or_start_date: str,
+        start_time: str | None = None,
+        end_date_or_time: str | None = None,
+        end_time: str | None = None,
     ) -> None:
         self._require_export_destination(ctx)
         try:
-            start, end = _export_window(hours_or_start_utc, end_utc, datetime.now(timezone.utc))
-        except (OverflowError, ValueError):
+            arguments = tuple(
+                value
+                for value in (hours_or_start_date, start_time, end_date_or_time, end_time)
+                if value is not None
+            )
+            start, end = _export_window(arguments, datetime.now(timezone.utc))
+        except ValueError:
             raise commands.BadArgument() from None
 
         part_bytes = min(MAX_PART_BYTES, ctx.guild.filesize_limit - UPLOAD_HEADROOM)

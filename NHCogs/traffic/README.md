@@ -17,9 +17,10 @@ The bot needs **View Channel** and **Send Messages** in the invoking channel. Th
 | `[p]traffic` | Show the traffic command overview |
 | `[p]traffic status` | Show current storage health, capture coverage, observer installation time in UTC and retention |
 | `[p]traffic export <hours>` | Export a recent window as CSV. Use a whole number followed by `h`, from `1h` through `336h` |
-| `[p]traffic export <start_utc> <end_utc>` | Export a window starting at the first timestamp and ending just before the second timestamp |
+| `[p]traffic export <start_date> <start_time> <end_time>` | Export a window within one UTC date |
+| `[p]traffic export <start_date> <start_time> <end_date> <end_time>` | Export a window across UTC dates |
 
-Use `[p]traffic export 6h` for the previous six hours. For a specific interval, use `[p]traffic export 2026-12-10T12:00:00Z 2026-12-10T13:00:00Z`. Timestamps use ISO 8601 with seconds and either `Z` or a numeric UTC offset such as `+01:00`. The start must precede the end, the end cannot be in the future, and the interval must be at most 14 days.
+Use `[p]traffic export 6h` for the previous six hours, `[p]traffic export 2026-12-10 17:10 17:20` for ten minutes on one date, or `[p]traffic export 2026-12-10 23:50 2026-12-11 00:10` for twenty minutes across midnight. Use UTC dates in `YYYY-MM-DD` format and 24-hour times in `HH:MM` format. Each interval includes its start and ends just before its end time. The end must follow the start, cannot be in the future, and must be within 14 days of the start.
 
 The bot handles one export per server at a time. Each export uploads up to three CSV files in one Discord message. Each part is limited to 8 MiB or the server's lower upload limit with 64 KiB of headroom. Request a shorter window if the export exceeds that budget. The bot removes its temporary files after the invocation.
 
