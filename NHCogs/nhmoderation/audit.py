@@ -6,10 +6,11 @@ import logging
 from collections import OrderedDict, defaultdict, deque
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from itertools import groupby
 from pathlib import Path
 from time import monotonic, time
+from typing import Generic, TypeVar
 
 import discord
 
@@ -49,14 +50,16 @@ DELETE_OPTIONS = {
     "individual": ("audit.field.individual", False),
     "ignore_commands": ("audit.field.ignore_commands", False),
 }
+ChangeValue_co = TypeVar("ChangeValue_co", covariant=True)
+PermissionOverwrites = dict[discord.Role | discord.Member, discord.PermissionOverwrite]
 
 
 @dataclass(frozen=True)
-class ResourceChange:
+class ResourceChange(Generic[ChangeValue_co]):
     attribute: str
     label: str
-    before: object
-    after: object
+    before: ChangeValue_co
+    after: ChangeValue_co
 
 
 @dataclass(frozen=True)
@@ -102,12 +105,12 @@ class Destination:
 class AuditLog:
     def __init__(self, cog, database_path: Path) -> None:
         self.cog = cog
-        self._recent = defaultdict(lambda: deque(maxlen=RECENT_EVENTS_LIMIT))
+        self._recent: dict[int, deque[discord.AuditLogEntry]] = defaultdict(lambda: deque(maxlen=RECENT_EVENTS_LIMIT))
         self._delete_counts: dict[int, OrderedDict[int, int]] = defaultdict(OrderedDict)
-        self._bans = defaultdict(lambda: deque(maxlen=RECENT_EVENTS_LIMIT))
+        self._bans: dict[int, deque[tuple[datetime, int]]] = defaultdict(lambda: deque(maxlen=RECENT_EVENTS_LIMIT))
         self._pending_leaves: dict[tuple[int, int], asyncio.Event] = {}
         self._invites: dict[int, dict[str, int | None]] = {}
-        self._invite_locks = defaultdict(asyncio.Lock)
+        self._invite_locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
         self._active_errors: dict[tuple[int, str], float] = {}
         self._member_locks = tuple(asyncio.Lock() for _ in range(MEMBER_LOCK_STRIPES))
         self.role_delivery = RoleAuditDelivery(database_path, self._send_role_batch, self._report_role_failure)
@@ -389,7 +392,9 @@ class AuditLog:
                 guild, destination, discord.AuditLogAction.member_role_update, after.id,
                 use_gateway=True, matches_change=lambda candidate: _roles_match(candidate, added, removed),
             )
-            if not _ignored_moderator(config, entry):
+            if entry is not None and _ignored_moderator(config, entry):
+                await self.role_delivery.remember(guild.id, entry.id)
+            else:
                 await self.role_delivery.enqueue(RoleChange(
                     guild_id=guild.id, member_id=after.id, channel_id=destination.channel.id, received_at=received_at,
                     entry_id=entry.id if entry else None, actor_id=entry.user_id if entry else None,
@@ -397,7 +402,6 @@ class AuditLog:
                     changes=[*(("removed", role.id) for role in removed), *(("added", role.id) for role in added)],
                 ))
                 return
-            await self.role_delivery.remember(guild.id, entry.id)
         if fields:
             await destination.send(text("audit.member.updated"), after.mention, fields, author=after)
 
@@ -454,7 +458,7 @@ class AuditLog:
         fields += _actor_fields(entry)
         await destination.send(text(f"audit.resource.{name}"), channel.mention, fields)
 
-    async def _overwrite_entry(self, channel, destination, change: ResourceChange):
+    async def _overwrite_entry(self, channel, destination, change: ResourceChange[PermissionOverwrites]):
         old = {target.id: overwrite for target, overwrite in change.before.items()}
         new = {target.id: overwrite for target, overwrite in change.after.items()}
         changed = old.keys() | new.keys()
@@ -527,7 +531,9 @@ class AuditLog:
 
     def _consume_ban(self, guild_id: int, user_id: int) -> bool:
         since = discord.utils.utcnow() - AUDIT_RECENCY
-        bans = self._bans.get(guild_id, ())
+        bans = self._bans.get(guild_id)
+        if not bans:
+            return False
         if matched := next((ban for ban in bans if ban[0] >= since and ban[1] == user_id), None):
             bans.remove(matched)
             return True
@@ -818,7 +824,7 @@ def _resource_changes(before, after, attributes) -> list[ResourceChange]:
     return changes
 
 
-def _overwrite_change(before, after) -> ResourceChange | None:
+def _overwrite_change(before, after) -> ResourceChange[PermissionOverwrites] | None:
     if before is None:
         return None
     old, new = before.overwrites, after.overwrites
