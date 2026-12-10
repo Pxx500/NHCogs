@@ -999,28 +999,46 @@ class NHModeration(commands.Cog):
 
     async def _send_audit_configuration(self, ctx: commands.Context) -> None:
         config = await self.config.guild(ctx.guild).all()
+        groups = {}
+        for name in EVENT_NAMES:
+            event = config["audit_events"].get(name, {})
+            channel_id = event.get("channel")
+            channel = ctx.guild.get_channel(channel_id) if channel_id is not None else None
+            route = channel.mention if channel and channel_is_private(ctx.guild, channel) else catalog_text("audit.configuration.unset")
+            enabled = event.get("enabled", False)
+            label = catalog_text(f"audit.event.{name}")
+            options = []
+            if not event.get("embeds", True):
+                options.append(catalog_text("audit.configuration.plain"))
+            if name in BOT_EVENTS and "bots" in event and event["bots"] != (name == "user_change"):
+                key = "audit.configuration.include_bots" if event["bots"] else "audit.configuration.exclude_bots"
+                options.append(catalog_text(key))
+            if event.get("color") is not None:
+                options.append(f"#{event['color']:06x}")
+            if event.get("emoji"):
+                label = f"{event['emoji']} {label}"
+            if options:
+                label += f" ({', '.join(options)})"
+            groups.setdefault((enabled, route), []).append(label)
+
         fields = []
-        for event_name in EVENT_NAMES:
-            event = config["audit_events"].get(event_name, {})
-            saved_channel = event.get("channel")
-            channel = ctx.guild.get_channel(saved_channel) if saved_channel is not None else None
-            fields.append((event_name, catalog_text(
-                "audit.configuration.event",
-                enabled=self._audit_switch_label(event.get("enabled", False)),
-                channel=channel.name if channel and channel_is_private(ctx.guild, channel) else catalog_text("audit.configuration.unset"),
-                embeds=self._audit_switch_label(event.get("embeds", True)),
-                bots=self._audit_switch_label(event.get("bots", event_name == "user_change"))
-                if event_name in BOT_EVENTS else catalog_text("audit.configuration.not_applicable"),
-                color=str(discord.Colour(event["color"])) if event.get("color") is not None else catalog_text("audit.configuration.default"),
-                emoji=event.get("emoji") or catalog_text("audit.configuration.unset"),
-            )))
-        for collection in ("channels", "users", "moderators"):
-            fields.append((
-                catalog_text(f"audit.ignored.{collection}"),
-                str(len(config[f"audit_ignored_{collection}"])),
-            ))
-        levels = config["audit_events"].get("commands_used", {}).get("levels", DEFAULT_COMMAND_LEVELS)
-        fields.append((catalog_text("audit.command.levels"), ", ".join(levels)))
+        for (enabled, route), labels in sorted(groups.items(), key=lambda item: not item[0][0]):
+            heading = f"{self._audit_switch_label(enabled)} · {route}"
+            line = ""
+            for label in labels:
+                if line and len(line) + 2 + len(label) > MAX_FIELD_VALUE_LENGTH:
+                    fields.append((heading, line))
+                    line = ""
+                line = f"{line}, {label}" if line else label
+            fields.append((heading, line))
+        fields.append((catalog_text("audit.configuration.ignored"), catalog_text(
+            "audit.configuration.counts", channels=len(config["audit_ignored_channels"]),
+            users=len(config["audit_ignored_users"]), moderators=len(config["audit_ignored_moderators"]),
+        )))
+        commands_used = config["audit_events"].get("commands_used", {})
+        if commands_used.get("enabled") or "levels" in commands_used:
+            levels = commands_used.get("levels", DEFAULT_COMMAND_LEVELS)
+            fields.append((catalog_text("audit.command.levels"), ", ".join(levels)))
         for embed in overview_embeds(catalog_text("audit.configuration.title"), "", fields):
             await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
 
