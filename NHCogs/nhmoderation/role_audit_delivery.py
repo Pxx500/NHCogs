@@ -46,21 +46,42 @@ class RoleAuditDelivery:
         finally:
             self._changed.set()
 
+    async def has_recorded(self, guild_id: int, entry_id: int) -> bool:
+        return await finish_thread(self._has_recorded, guild_id, entry_id)
+
+    def _has_recorded(self, guild_id: int, entry_id: int) -> bool:
+        with self._database.connection() as conn:
+            return conn.execute(
+                "SELECT 1 FROM role_audit_seen WHERE guild_id = ? AND entry_id = ? AND seen_at >= ?",
+                (guild_id, entry_id, time() - AUDIT_REPLAY_SECONDS),
+            ).fetchone() is not None
+
+    async def remember(self, guild_id: int, entry_id: int) -> None:
+        await finish_thread(self._remember, guild_id, entry_id)
+
+    def _remember(self, guild_id: int, entry_id: int) -> None:
+        with self._database.connection() as conn, conn:
+            self._record_entry(conn, guild_id, entry_id)
+
+    @staticmethod
+    def _record_entry(conn, guild_id: int, entry_id: int) -> bool:
+        now = time()
+        conn.execute("DELETE FROM role_audit_seen WHERE seen_at < ?", (now - AUDIT_REPLAY_SECONDS,))
+        return bool(conn.execute(
+            "INSERT OR IGNORE INTO role_audit_seen VALUES (?, ?, ?)", (guild_id, entry_id, now),
+        ).rowcount)
+
     def _write(self, change: RoleChange) -> None:
         with self._database.connection() as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
-            conn.execute("DELETE FROM role_audit_seen WHERE seen_at < ?", (time() - AUDIT_REPLAY_SECONDS,))
-            if change.entry_id is not None and not conn.execute(
-                "INSERT OR IGNORE INTO role_audit_seen VALUES (?, ?, ?)",
-                (change.guild_id, change.entry_id, time()),
-            ).rowcount:
+            if change.entry_id is not None and not self._record_entry(conn, change.guild_id, change.entry_id):
                 return
             for start in range(0, len(change.changes), ROLE_CHANGES_PER_POST):
                 part = change.changes[start:start + ROLE_CHANGES_PER_POST]
-                self._append(conn, change, part)
+                self._append(conn, change, part, [] if start else change.context)
 
     @staticmethod
-    def _append(conn, change: RoleChange, part: list[tuple[str, int]]) -> None:
+    def _append(conn, change: RoleChange, part: list[tuple[str, int]], context: list[tuple[str, str]]) -> None:
         tail = conn.execute("""
             SELECT * FROM role_audit_batches WHERE guild_id = ? AND member_id = ?
             ORDER BY batch_id DESC LIMIT 1
@@ -85,7 +106,7 @@ class RoleAuditDelivery:
                 (guild_id, channel_id, member_id, actor_id, reason, deadline, sealed, nonce, changes, context)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (change.guild_id, change.channel_id, change.member_id, change.actor_id, change.reason, deadline,
-              not can_group, secrets.token_hex(10), json.dumps(part), json.dumps(change.context)))
+              not can_group, secrets.token_hex(10), json.dumps(part), json.dumps(context)))
 
     async def run(self) -> None:
         await finish_thread(self._database.open)

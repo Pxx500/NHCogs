@@ -100,6 +100,15 @@ class MessageEditAuditTests(unittest.IsolatedAsyncioTestCase):
         self.red_modlog.send.assert_not_awaited()
         self.destination.send.assert_not_awaited()
 
+    async def test_embed_keeps_black_and_puts_custom_emoji_in_description(self):
+        emoji = "<:audit:123456789012345678>"
+        await self.set_event(color=0, emoji=emoji)
+        await self.dispatch()
+        embed = self.destination.send.await_args.kwargs["embed"]
+        self.assertEqual(embed.color, 0)
+        self.assertIn(emoji, embed.description)
+        self.assertNotIn(emoji, embed.author.name)
+
     async def test_plaintext_keeps_link_and_disables_mentions(self):
         for embeds, embed_permission in ((False, True), (True, False)):
             with self.subTest(embeds=embeds, embed_permission=embed_permission):

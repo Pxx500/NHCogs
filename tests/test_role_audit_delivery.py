@@ -111,12 +111,17 @@ class RoleAuditDeliveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_splits_large_batches_without_losing_role_changes(self):
         sends = AsyncMock()
         delivery = self.delivery_type(self.path, sends, self.failures)
-        change = replace(self.role_change(1, 51), changes=[("added", role_id) for role_id in range(60, 165)])
+        change = replace(
+            self.role_change(1, 51, context=[("Before", "Nickname: Synthetic")]),
+            changes=[("added", role_id) for role_id in range(60, 165)],
+        )
         await delivery.enqueue(change)
         self.start(delivery)
         await self.wait_for(lambda: sends.await_count == 4)
         decoded = [item for call in sends.await_args_list for item in json.loads(call.args[0]["changes"])]
         self.assertEqual(decoded, [["added", role_id] for role_id in range(60, 165)])
+        contexts = [json.loads(call.args[0]["context"]) for call in sends.await_args_list]
+        self.assertEqual(contexts, [[["Before", "Nickname: Synthetic"]], [], [], []])
 
     async def test_fixed_window_expires_from_first_change(self):
         sends = AsyncMock()

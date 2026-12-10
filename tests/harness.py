@@ -574,6 +574,8 @@ def _isolated_honeypot_modules(data_path: Path):
 
     discord.Object = _Object
     discord.ForumChannel = type("ForumChannel", (), {})
+    discord.MemberFlags = type("MemberFlags", (), {})
+    discord.PermissionOverwrite = type("PermissionOverwrite", (), {})
     discord.InvalidData = type("InvalidData", (Exception,), {})
     discord.RateLimited = type("RateLimited", (Exception,), {})
     discord.Forbidden = type("Forbidden", (Exception,), {})
@@ -829,6 +831,7 @@ def _isolated_honeypot_modules(data_path: Path):
         mod_or_permissions=_mod_or_permissions,
         bot_has_guild_permissions=lambda **kwargs: (lambda function: function),
         permissions_check=lambda predicate: (lambda function: function),
+        check=lambda predicate: (lambda function: function),
     )
     redbot = ModuleType("redbot")
     redbot.core = ModuleType("redbot.core")

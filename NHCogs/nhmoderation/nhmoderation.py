@@ -22,7 +22,7 @@ from NHCogs.messages import message as catalog_text
 from NHCogs.messages import message_doc
 
 from ..account_snapshot import account_snapshot
-from ..command_feedback import respond_to_command_error
+from ..command_feedback import respond_to_command_error, send_command_feedback
 from ..command_overview import (
     MAX_FIELD_VALUE_LENGTH,
     channel_is_private,
@@ -100,6 +100,14 @@ def gallery_message_text(message: discord.Message, bot_user: discord.ClientUser 
     if not content and len(message.components) == 1 and isinstance(message.components[0], discord.TextDisplay):
         return message.components[0].content
     return content
+
+
+def _require_private_audit_channel(ctx: commands.Context) -> bool:
+    if not channel_is_private(ctx.guild, ctx.channel):
+        raise commands.UserFeedbackCheckFailure(
+            catalog_text("nhmoderation.require_private_channel.run_this_command_in_a_channel_hidden")
+        )
+    return True
 
 
 class NHModeration(commands.Cog):
@@ -600,13 +608,12 @@ class NHModeration(commands.Cog):
             prefix = f"{ctx.clean_prefix}{command.qualified_name}"
             usage = f"{prefix} {public_usage(command)}"
             read_usage = command.extras.get("read_usage")
-            replies = [f"`{usage}` — {command.short_doc}"]
+            template = "shared.command_overview.invocation"
+            replies = [catalog_text(template, usage=usage, description=command.short_doc)]
             if read_usage:
-                replies.insert(0, f"`{prefix} {read_usage}` — {command.extras['read_help']}")
-            await ctx.send(
-                "\n".join(replies),
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
+                replies.insert(0, catalog_text(template, usage=f"{prefix} {read_usage}",
+                                               description=command.extras["read_help"]))
+            await send_command_feedback(ctx, "\n".join(replies))
             return
 
         async def report(original: BaseException) -> None:
@@ -896,10 +903,7 @@ class NHModeration(commands.Cog):
             await self._report_background_error(guild, "modlog event", error)
 
     def _require_private_channel(self, ctx: commands.Context) -> None:
-        if not channel_is_private(ctx.guild, ctx.channel):
-            raise commands.UserFeedbackCheckFailure(
-                catalog_text("nhmoderation.require_private_channel.run_this_command_in_a_channel_hidden")
-            )
+        _require_private_audit_channel(ctx)
 
     @commands.command(
         name="banchart",
@@ -1007,7 +1011,7 @@ class NHModeration(commands.Cog):
                 embeds=self._audit_switch_label(event.get("embeds", True)),
                 bots=self._audit_switch_label(event.get("bots", event_name == "user_change"))
                 if event_name in BOT_EVENTS else catalog_text("audit.configuration.not_applicable"),
-                color=str(discord.Colour(event["color"])) if event.get("color") else catalog_text("audit.configuration.default"),
+                color=str(discord.Colour(event["color"])) if event.get("color") is not None else catalog_text("audit.configuration.default"),
                 emoji=event.get("emoji") or catalog_text("audit.configuration.unset"),
             )))
         for collection in ("channels", "users", "moderators"):
@@ -1075,6 +1079,7 @@ class NHModeration(commands.Cog):
     )
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
+    @commands.check(_require_private_audit_channel)
     @message_doc("audit.help.channel")
     async def nhmod_audit_channel(
         self, ctx: commands.Context, event: str, channel: Literal["clear"] | discord.TextChannel | None = None,
@@ -1083,7 +1088,6 @@ class NHModeration(commands.Cog):
         event = self._audit_event_name(event)
         config = self.config.guild(ctx.guild)
         if channel is None:
-            self._require_private_channel(ctx)
             channel_id = await config.get_raw("audit_events", event, "channel", default=None)
             destination = ctx.guild.get_channel(channel_id) if channel_id is not None else None
             channel_name = destination.name if destination and channel_is_private(ctx.guild, destination) else catalog_text("audit.configuration.unset")
@@ -1113,12 +1117,14 @@ class NHModeration(commands.Cog):
     async def nhmod_audit_emoji(self, ctx: commands.Context, emoji: str, event: str, *additional: str) -> None:
         events = tuple(self._audit_event_name(name) for name in (event, *additional))
         if emoji != "clear":
-            if not ctx.channel.permissions_for(ctx.guild.me).add_reactions:
-                raise commands.BotMissingPermissions(["add_reactions"])
+            permissions = ctx.channel.permissions_for(ctx.guild.me)
+            missing = [name for name in ("add_reactions", "read_message_history") if not getattr(permissions, name)]
+            if missing:
+                raise commands.BotMissingPermissions(missing)
             try:
                 await ctx.message.add_reaction(emoji)
             except discord.HTTPException as error:
-                if error.code == UNKNOWN_EMOJI_ERROR:
+                if error.code == UNKNOWN_EMOJI_ERROR or error.status in (HTTPStatus.BAD_REQUEST, HTTPStatus.FORBIDDEN):
                     raise commands.BadArgument(catalog_text("audit.configuration.invalid_emoji")) from error
                 raise
         await self._set_audit_events(ctx, events, "emoji", None if emoji == "clear" else emoji)
@@ -1129,14 +1135,14 @@ class NHModeration(commands.Cog):
     @message_doc("audit.help.commandlevel")
     async def nhmod_audit_commandlevel(self, ctx: commands.Context, level: str, *additional: str) -> None:
         allowed = (*DEFAULT_COMMAND_LEVELS, "NONE")
-        levels = ["NONE" if value.upper() == "ALL" else value.upper() for value in (level, *additional)]
+        levels = list(dict.fromkeys(value.upper() for value in (level, *additional)))
         if any(value not in allowed for value in levels):
             raise commands.BadArgument(catalog_text("audit.configuration.invalid_level", levels=", ".join(allowed)))
         await self._set_audit_events(ctx, ("commands_used",), "levels", levels)
 
     async def _send_audit_options(self, ctx: commands.Context, name: str, options: dict) -> None:
         values = await self.config.guild(ctx.guild).get_raw("audit_events", name, default={})
-        fields = [(label, self._audit_switch_label(values.get(option, default)))
+        fields = [(catalog_text(label), self._audit_switch_label(values.get(option, default)))
                   for option, (*_, label, default) in options.items()]
         for embed in overview_embeds(catalog_text("audit.configuration.title"), "", fields):
             await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
@@ -1270,6 +1276,7 @@ class NHModeration(commands.Cog):
             await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
 
     async def _set_audit_ignored(self, ctx: commands.Context, name: str, argument: str, *, add: bool) -> None:
+        self._require_private_channel(ctx)
         channel = name == "channels"
         pattern = r"(?:<#([0-9]{1,20})>|([0-9]{1,20}))" if channel else r"(?:<@!?([0-9]{1,20})>|([0-9]{1,20}))"
         match = re.fullmatch(pattern, argument)
