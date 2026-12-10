@@ -1235,28 +1235,21 @@ class NHMisc(commands.Cog):
             for definition in await self._achievement_store.list_definitions(guild.id)
             if definition.role_id is not None
         )
-        users_by_role = await self._role_analytics_users_with_roles(
+        member_ids, users_by_role = await self._role_analytics_store.ready_role_roster(
             guild.id,
             (
                 *GATE_TIER_ROLE_IDS,
                 *(definition.role_id for definition in definitions),
             ),
         )
-        if users_by_role is None:
-            raise AnalyticsUnavailableError(discord_text('nhmisc_achievements.role_analytics_are_unavailable'))
-        gate_role_count = len(GATE_TIER_ROLE_IDS)
         actual_gate_roles: dict[int, set[int]] = {}
-        for role_id, user_ids in zip(
-            GATE_TIER_ROLE_IDS,
-            users_by_role[:gate_role_count],
-            strict=True,
-        ):
-            for user_id in user_ids:
+        for role_id in GATE_TIER_ROLE_IDS:
+            for user_id in users_by_role[role_id]:
                 actual_gate_roles.setdefault(user_id, set()).add(role_id)
         projections = await self._achievement_store.list_gate_projections(guild.id)
         corrected = 0
         skips: list[ReconciliationSkip] = []
-        for user_id in set(actual_gate_roles) | set(projections):
+        for user_id in (actual_gate_roles.keys() | projections.keys()) & member_ids:
             completed_count = projections.get(user_id, 0)
             expected = (
                 {GATE_TIER_ROLE_IDS[completed_count - 1]}
@@ -1294,19 +1287,15 @@ class NHMisc(commands.Cog):
                     )
                 )
 
-        for definition, actual_user_ids in zip(
-            definitions,
-            users_by_role[gate_role_count:],
-            strict=True,
-        ):
-            actual_users = set(actual_user_ids)
+        for definition in definitions:
+            actual_users = users_by_role[definition.role_id]
             stored_users = set(
                 await self._achievement_store.projected_users_for_boolean(
                     guild.id,
                     definition.key,
                 )
             )
-            for user_id in actual_users ^ stored_users:
+            for user_id in (actual_users ^ stored_users) & member_ids:
                 should_have_role = user_id in stored_users
                 try:
                     member = await guild.fetch_member(user_id)
