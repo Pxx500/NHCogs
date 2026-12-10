@@ -56,6 +56,7 @@ class TrafficHistoryTests(unittest.IsolatedAsyncioTestCase):
         history.emit("http_attempt_response", guild_id=1, operation_id=10, status=200)
         rows = read_csv(await self.export(history))
 
+        self.assertNotIn("coverage_scope", rows[0])
         self.assertEqual(
             [row["event"] for row in rows],
             ["capture_start", "operation_started", "transport_traced", "http_attempt_response"],
