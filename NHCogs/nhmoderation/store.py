@@ -131,7 +131,38 @@ def _migration_4(connection: sqlite3.Connection) -> None:
     connection.execute("DROP TABLE IF EXISTS operational_failures")
 
 
-MIGRATIONS = (_migration_1, _migration_2, _migration_3, _migration_4)
+def _migration_5(connection: sqlite3.Connection) -> None:
+    connection.execute("""
+        CREATE TABLE role_audit_batches (
+            batch_id INTEGER PRIMARY KEY,
+            guild_id INTEGER NOT NULL,
+            channel_id INTEGER NOT NULL,
+            member_id INTEGER NOT NULL,
+            actor_id INTEGER,
+            reason TEXT,
+            deadline REAL NOT NULL,
+            sealed INTEGER NOT NULL,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            nonce TEXT NOT NULL UNIQUE,
+            changes TEXT NOT NULL,
+            context TEXT NOT NULL
+        )
+    """)
+    connection.execute("""
+        CREATE INDEX role_audit_batches_member
+        ON role_audit_batches(guild_id, member_id, batch_id)
+    """)
+    connection.execute("""
+        CREATE TABLE role_audit_seen (
+            guild_id INTEGER NOT NULL,
+            entry_id INTEGER NOT NULL,
+            seen_at REAL NOT NULL,
+            PRIMARY KEY (guild_id, entry_id)
+        )
+    """)
+
+
+MIGRATIONS = (_migration_1, _migration_2, _migration_3, _migration_4, _migration_5)
 
 
 class ModerationStore:
@@ -692,6 +723,10 @@ class ModerationStore:
 
     def _delete_user_sync(self, user_id: int) -> set[int]:
         with closing(self._connect()) as connection, connection:
+            connection.execute(
+                "DELETE FROM role_audit_batches WHERE member_id = ? OR actor_id = ?",
+                (user_id, user_id),
+            )
             guild_ids = {
                 row[0]
                 for row in connection.execute(
@@ -746,6 +781,8 @@ class ModerationStore:
             connection.execute("DELETE FROM moderation_observations WHERE guild_id = ?", (guild_id,))
             connection.execute("DELETE FROM moderation_sync_state WHERE guild_id = ?", (guild_id,))
             connection.execute("DELETE FROM moderation_migration_runs WHERE guild_id = ?", (guild_id,))
+            connection.execute("DELETE FROM role_audit_batches WHERE guild_id = ?", (guild_id,))
+            connection.execute("DELETE FROM role_audit_seen WHERE guild_id = ?", (guild_id,))
 
     async def sync_state(self, guild_id: int) -> SynchronizationState:
         return await asyncio.to_thread(self._sync_state_sync, guild_id)
