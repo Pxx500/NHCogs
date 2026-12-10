@@ -4,6 +4,45 @@ NHModeration stores ban-related moderation evidence in SQLite, renders BanChart 
 
 Version 1 does not replace ban, unban, mute, warn, or softban commands.
 
+## Private audit logs
+
+All audit events are disabled by default. Configure a text channel hidden from `@everyone`
+for each event you enable. Configuration commands require Manage Messages. Run the overview
+in a private channel to see server settings.
+
+The bot needs View Channel and Send Messages in the destination. Without Embed Links it
+sends plain text. Enable Message Content intent and leave the message cache enabled to
+capture previous text. Member, invite and voice events also require their respective
+gateway intents. View Audit Log allows moderator attribution. Manage Guild allows invite
+usage tracking for join records. The emoji command requires Add Reactions on the command channel.
+
+The edit log records the previous text and a link to the current message. The deletion log
+records cached text and attachment names. Neither log sends attachment files. Missing or
+public destinations receive no audit entry. The edit listener writes a console diagnostic.
+Other listeners report the routing problem through the configured operational error
+reporting path. These diagnostics omit message contents. Command activity can include
+the original text and arguments, so enable it only for the privileges you need to log.
+
+Event identifiers are case-insensitive:
+
+- Messages: `message_edit`, `message_delete`, `commands_used`
+- Members: `user_change`, `user_join`, `user_left`, `voice_change`
+- Channels: `channel_create`, `channel_change`, `channel_delete`
+- Roles: `role_create`, `role_change`, `role_delete`
+- Threads: `thread_create`, `thread_change`, `thread_delete`
+- Invites: `invite_created`, `invite_deleted`
+- Server and expressions: `guild_change`, `emoji_change`, `stickers_change`
+
+Use only one event logger per guild during cutover.
+
+Role changes for the same member are combined within a one-second window when the
+destination, audit actor and reason match. The log shows additions and removals in the
+order they occurred. When Discord does not provide a matching actor, the role change
+gets its own entry. Pending role records survive a restart and are delivered with the
+same Discord nonce on retry. If the event is disabled or the destination changes while
+a record is waiting, delivery stops and the operational error channel receives a
+diagnostic.
+
 ## Installation
 
 ```ini
@@ -49,6 +88,40 @@ Names are resolved only from the Discord cache. The command does not call `fetch
 |---|---|
 | `[p]nhmod` | Show the NHModeration command overview |
 | `[p]nhmod status` | Show private migration, historical coverage, synchronization, and schedule health |
+| `[p]nhmod audit` | Show audit log commands and the current event settings in private channels |
+| `[p]nhmod audit toggle <true\|false> <events...>` | Turn logging for selected events on or off |
+| `[p]nhmod audit all <true\|false>` | Turn logging for all events on or off |
+| `[p]nhmod audit channel <event>` | Show the private destination for an event from a private channel |
+| `[p]nhmod audit channel <event> <channel\|clear> [events...]` | Set or clear the private destination for one or more events |
+| `[p]nhmod audit embeds <true\|false> <events...>` | Use embeds or plain text for selected events |
+| `[p]nhmod audit bots <event> <true\|false>` | Include or exclude bot activity for an event |
+| `[p]nhmod audit colour <color\|default> <events...>` | Set or reset the embed color for selected events |
+| `[p]nhmod audit emoji <emoji\|clear> <events...>` | Set or clear an emoji for selected events |
+| `[p]nhmod audit commandlevel <levels...>` | Replace the command privileges to log. Values are `NONE` (public), `MOD`, `ADMIN`, `BOT_OWNER` and `GUILD_OWNER` |
+| `[p]nhmod audit member` | Show the enabled member-change options in private channels |
+| `[p]nhmod audit member all <true\|false>` | Turn all member-change options on or off |
+| `[p]nhmod audit member nickname <true\|false>` | Log nickname changes |
+| `[p]nhmod audit member flags <true\|false>` | Log member flag changes |
+| `[p]nhmod audit member timeout <true\|false>` | Log timeout changes |
+| `[p]nhmod audit member pending <true\|false>` | Log membership screening changes |
+| `[p]nhmod audit member avatar <true\|false>` | Log server avatar changes |
+| `[p]nhmod audit member boost <true\|false>` | Log boost changes |
+| `[p]nhmod audit member roles <true\|false>` | Log roles added to and removed from members |
+| `[p]nhmod audit delete` | Show the deletion options in private channels |
+| `[p]nhmod audit delete cachedonly <true\|false>` | Require a cached message for a single deletion |
+| `[p]nhmod audit delete bulk <true\|false>` | Log a summary when Discord reports a bulk deletion |
+| `[p]nhmod audit delete individual <true\|false>` | Add individual cached message records after a bulk summary |
+| `[p]nhmod audit delete ignorecommands <true\|false>` | Omit deleted messages recognized as commands |
+| `[p]nhmod audit ignore` | Show counts and commands for ignored channels, users and moderators |
+| `[p]nhmod audit ignore channels` | List ignored channels in a private channel |
+| `[p]nhmod audit ignore channels add <channel>` | Ignore a source channel by mention or ID |
+| `[p]nhmod audit ignore channels remove <channel>` | Stop ignoring a source channel |
+| `[p]nhmod audit ignore users` | List ignored users in a private channel |
+| `[p]nhmod audit ignore users add <user>` | Ignore a user by mention or ID |
+| `[p]nhmod audit ignore users remove <user>` | Stop ignoring a user |
+| `[p]nhmod audit ignore moderators` | List ignored moderators in a private channel |
+| `[p]nhmod audit ignore moderators add <user>` | Ignore a moderator by mention or ID |
+| `[p]nhmod audit ignore moderators remove <user>` | Stop ignoring a moderator |
 | `[p]nhmod history` | Show the stored-history export command |
 | `[p]nhmod history export` | Export stored ban, detection, JoinWatch and retained join records as a private ZIP |
 | `[p]nhmod filter` | Show all filter commands and configured groups |

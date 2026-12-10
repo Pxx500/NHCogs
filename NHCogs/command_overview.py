@@ -141,9 +141,12 @@ async def send_group_overview(
         usage = f"{ctx.clean_prefix}{child.qualified_name}"
         read_help = getattr(child, "extras", {}).get("read_help")
         if read_help:
+            read_usage = getattr(child, "extras", {}).get("read_usage")
             command_lines.append(
                 discord_text(
-                    "shared.command_overview.invocation", usage=usage, description=read_help
+                    "shared.command_overview.invocation",
+                    usage=f"{usage} {read_usage}" if read_usage else usage,
+                    description=read_help,
                 )
             )
         if isinstance(signature, str) and signature.strip():

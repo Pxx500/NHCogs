@@ -1,0 +1,146 @@
+import unittest
+from contextlib import ExitStack
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+from tests.harness import _operational_support
+from tests.test_nhmoderation_cog import _OverviewEmbed, loaded_nhmoderation
+
+_BOT_MEMBER = object()
+
+
+class _AuditEmbed(_OverviewEmbed):
+    def set_author(self, *, name, icon_url):
+        self.author = SimpleNamespace(name=name, icon_url=icon_url)
+
+
+def _channel(channel_id, *, private=True, send_messages=True, embed_links=True):
+    return SimpleNamespace(
+        id=channel_id,
+        name="private-edit-log",
+        permissions_for=lambda member: SimpleNamespace(
+            view_channel=member is _BOT_MEMBER or not private,
+            send_messages=send_messages, embed_links=embed_links,
+        ),
+        send=AsyncMock(),
+    )
+
+
+class MessageEditAuditTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.module = stack.enter_context(loaded_nhmoderation())
+        stack.enter_context(patch.object(self.module.discord, "Embed", _AuditEmbed))
+        stack.enter_context(patch.object(self.module.discord.utils, "escape_markdown", str, create=True))
+        self.destination, self.red_modlog = _channel(20), _channel(21)
+        self.guild = SimpleNamespace(
+            id=10, me=_BOT_MEMBER, default_role=object(),
+            get_channel={20: self.destination, 21: self.red_modlog}.get,
+        )
+        self.bot = SimpleNamespace(cog_disabled_in_guild=AsyncMock(return_value=False))
+        self.subject = self.module.NHModeration(self.bot, _operational_support())
+        self.settings = self.subject.config.guild(self.guild)
+        self.before = SimpleNamespace(
+            author=SimpleNamespace(
+                bot=False, id=60, mention="<@60>", display_name="Test member",
+                display_avatar=SimpleNamespace(url="https://example.test/avatar"),
+            ),
+            channel=SimpleNamespace(id=30, mention="<#30>", parent_id=31),
+            guild=self.guild, content="previous @everyone content", reference=None,
+        )
+        self.after = SimpleNamespace(id=40, content="current content", jump_url=(
+            "https://discord.com/channels/10/30/40"
+        ))
+
+    async def set_event(self, **overrides):
+        await self.settings.set_raw(
+            "audit_events", "message_edit", value={"enabled": True, "channel": 20} | overrides,
+        )
+
+    async def dispatch(self):
+        await self.subject.on_audit_message_edit(self.before, self.after)
+
+    async def test_embed_shows_previous_content_and_link_without_pings(self):
+        await self.set_event(color=0x284456)
+        await self.dispatch()
+        self.destination.send.assert_awaited_once()
+        kwargs = self.destination.send.await_args.kwargs
+        embed = kwargs["embed"]
+        rendered = " ".join((embed.description, *(field.value for field in embed.fields)))
+        for expected in (self.before.content, self.after.jump_url, "60", "30"):
+            self.assertIn(expected, rendered)
+        self.assertNotIn(self.after.content, rendered)
+        self.assertEqual(embed.color, 0x284456)
+        self.assertEqual(len(embed.fields), 4)
+        self.assertIn("Test member (60)", embed.author.name)
+        mentions = kwargs["allowed_mentions"]
+        self.assertFalse(mentions.everyone or mentions.roles or mentions.users)
+        self.red_modlog.send.assert_not_awaited()
+
+    async def test_missing_and_public_routes_do_not_disclose_content(self):
+        with patch.object(
+            self.module.modlog, "get_modlog_channel", AsyncMock(return_value=self.red_modlog),
+            create=True,
+        ) as red_lookup:
+            for channel_id in (None, 123, 22):
+                with self.subTest(channel_id=channel_id):
+                    public = _channel(22, private=False)
+                    original = self.guild.get_channel
+                    self.guild.get_channel = {20: self.destination, 22: public}.get
+                    await self.set_event(channel=channel_id)
+                    with self.assertLogs("red.NHModeration.audit", "WARNING") as messages:
+                        await self.dispatch()
+                    self.assertIn("10", messages.output[0])
+                    self.assertNotIn(self.before.content, messages.output[0])
+                    self.assertNotIn(self.after.content, messages.output[0])
+                    self.guild.get_channel = original
+                    public.send.assert_not_awaited()
+            red_lookup.assert_not_awaited()
+        self.red_modlog.send.assert_not_awaited()
+        self.destination.send.assert_not_awaited()
+
+    async def test_plaintext_keeps_link_and_disables_mentions(self):
+        for embeds, embed_permission in ((False, True), (True, False)):
+            with self.subTest(embeds=embeds, embed_permission=embed_permission):
+                await self.set_event(embeds=embeds)
+                self.destination = _channel(20, embed_links=embed_permission)
+                self.guild.get_channel = {20: self.destination}.get
+                await self.dispatch()
+                content = self.destination.send.await_args.args[0]
+                self.assertIn(self.before.content, content)
+                self.assertIn(self.after.jump_url, content)
+                self.assertNotIn(self.after.content, content)
+
+    async def test_suppresses_disabled_ignored_and_unchanged_edits(self):
+        await self.dispatch()
+        await self.set_event()
+        await self.settings.set_raw("audit_ignored_channels", value=[31])
+        await self.dispatch()
+        await self.settings.set_raw("audit_ignored_channels", value=[30])
+        await self.dispatch()
+        await self.settings.clear_raw("audit_ignored_channels")
+        await self.settings.set_raw("audit_ignored_users", value=[60])
+        await self.dispatch()
+        await self.settings.clear_raw("audit_ignored_users")
+        self.before.author.bot = True
+        await self.dispatch()
+        self.before.author.bot = False
+        self.bot.cog_disabled_in_guild.return_value = True
+        await self.dispatch()
+        self.bot.cog_disabled_in_guild.return_value = False
+        self.after.content = self.before.content
+        await self.dispatch()
+        self.destination.send.assert_not_awaited()
+
+    async def test_bot_option_allows_edit_to_empty_and_missing_send_permission_blocks(self):
+        await self.set_event(bots=True)
+        self.after.content = ""
+        self.before.author.bot = True
+        blocked = _channel(20, send_messages=False)
+        self.guild.get_channel = {20: blocked}.get
+        await self.dispatch()
+        blocked.send.assert_not_awaited()
+        self.guild.get_channel = {20: self.destination}.get
+        await self.dispatch()
+        self.destination.send.assert_awaited_once()

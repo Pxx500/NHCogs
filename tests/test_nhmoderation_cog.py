@@ -1485,11 +1485,15 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
             scheduler = asyncio.create_task(work())
             startup = asyncio.create_task(work())
             gateway_catchup = asyncio.create_task(work())
+            invite_refresh = asyncio.create_task(work())
+            role_delivery = asyncio.create_task(work())
             sync = asyncio.create_task(work())
             await started.wait()
             subject._scheduler_task = scheduler
             subject._startup_task = startup
             subject._gateway_catchup_task = gateway_catchup
+            subject._audit_invites_task = invite_refresh
+            subject._audit_role_delivery_task = role_delivery
             subject._sync_tasks = {10: sync}
             subject._gallery_waiters = {asyncio.create_task(work())}
 
@@ -1499,7 +1503,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(
                 all(
                     task.done()
-                    for task in (scheduler, startup, gateway_catchup, sync)
+                    for task in (scheduler, startup, gateway_catchup, invite_refresh, role_delivery, sync)
                 )
             )
             self.assertEqual(subject._sync_tasks, {})
@@ -1507,6 +1511,8 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(subject._scheduler_task)
             self.assertIsNone(subject._startup_task)
             self.assertIsNone(subject._gateway_catchup_task)
+            self.assertIsNone(subject._audit_invites_task)
+            self.assertIsNone(subject._audit_role_delivery_task)
 
     async def test_shared_operational_errors_used_and_guild_scoped(self):
         with loaded_nhmoderation() as module:
