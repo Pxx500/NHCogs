@@ -173,6 +173,32 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("!nhmod migrate plan", rendered)
             self.assertIn("!nhmod migrate run", rendered)
 
+    async def test_audit_overview_groups_staged_routes_and_shows_overrides(self):
+        with loaded_nhmoderation() as module:
+            subject = module.NHModeration(SimpleNamespace(), _operational_support())
+            channel = SimpleNamespace(mention="<#20>", permissions_for=lambda _: SimpleNamespace(view_channel=False))
+            guild = SimpleNamespace(id=10, default_role=object(), get_channel={20: channel}.get)
+            ctx = SimpleNamespace(guild=guild, channel=channel, command=module.NHModeration.nhmod_audit,
+                                  clean_prefix="!", send=mock.AsyncMock())
+            discord = module.overview_embeds.__globals__["discord"]
+            with mock.patch.object(discord, "Embed", _OverviewEmbed):
+                await ctx.command.callback(subject, ctx)
+                fresh = ctx.send.await_args_list[0].kwargs["embed"]
+                self.assertEqual(len(fresh.fields), 2)
+                self.assertEqual(len(fresh.fields[0].value.split(", ")), 21)
+                await subject.config.guild(guild).set_raw("audit_events", value={
+                    "message_edit": {"channel": 20, "embeds": False, "color": 0, "bots": True},
+                    "message_delete": {"channel": 20},
+                    "user_join": {"channel": 20, "enabled": True},
+                })
+                ctx.send.reset_mock()
+                await ctx.command.callback(subject, ctx)
+                fields = ctx.send.await_args_list[0].kwargs["embed"].fields
+                self.assertEqual((fields[0].name, fields[0].value), ("On · <#20>", "Member joins"))
+                staged = next(field.value for field in fields if field.name == "Off · <#20>")
+                self.assertIn("Message edits (plain text, includes bots, #000000)", staged)
+                self.assertIn("Message deletions", staged)
+
     async def test_filter_commands_normalize_persist_list_and_remove_phrases(self):
         with loaded_nhmoderation() as module:
             subject = module.NHModeration(SimpleNamespace(), _operational_support())
