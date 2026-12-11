@@ -71,7 +71,7 @@ A separate diagnostic varied the scheduler between adjacent bans in the same pro
 
 ## Upgrade and rollback
 
-The offline `python tools/discord-delivery-replay/admission.py` rehearsal loads the NHCogs suite into Red and unloads DiscordTraffic or NHModeration first. It checks queued cancellation, in-flight completion across extension replacement and restoration of the HTTP client. A separate local-server scenario in the same script returns actual bucket headers to discord.py with observation enabled and disabled, then verifies that another channel sends while the exhausted channel waits.
+The offline `python tools/discord-delivery-replay/admission.py` rehearsal loads the NHCogs suite into Red and unloads DiscordTraffic or NHModeration first. It checks queued cancellation, in-flight completion across extension replacement and restoration of the HTTP client. A local server returns bucket headers to discord.py with observation enabled and disabled, then verifies that another channel sends while the exhausted channel waits. A second scenario cancels an audit lookup during a global 429 and checks that discord.py completes its retry and a ban reaches the server.
 
 Use one audit publisher per server. Steps 1–3 cover the one-time maintenance window for switching from the previous one-second role queue. Routine reloads of the ten-second queue resume pending posts automatically. `[p]` means the bot’s current prefix.
 

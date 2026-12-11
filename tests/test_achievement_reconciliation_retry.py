@@ -49,7 +49,7 @@ class AchievementReconciliationRetryTests(unittest.IsolatedAsyncioTestCase):
         self.channel = ErrorChannel()
         role = SimpleNamespace(id=nhmisc.GATE_TIER_ROLE_IDS[0], managed=False, position=1)
         self.member = SimpleNamespace(
-            id=10, roles=[], top_role=SimpleNamespace(position=1), edit=mock.AsyncMock(),
+            id=10, roles=[], top_role=SimpleNamespace(position=1), add_roles=mock.AsyncMock(),
         )
         self.guild = SimpleNamespace(
             id=1, default_role=SimpleNamespace(id=1),
@@ -66,6 +66,7 @@ class AchievementReconciliationRetryTests(unittest.IsolatedAsyncioTestCase):
                 gateway_guild_members=True, gateway_guild_members_limited=False,
             ),
         )
+        self.cog._authorized_gate_role_edits = {}
         self.cog._achievement_reconciliations = {}
         self.cog._achievement_reconciliation_runs = set()
         self.cog._achievement_reconciliation_closing = False
@@ -123,7 +124,7 @@ class AchievementReconciliationRetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.channel.pings, [False])
         self.assertIn("Members corrected: 1", self.channel.messages[0].content)
         self.assertTrue(self.channel.messages[0].content.endswith("Retry completed"))
-        self.member.edit.assert_awaited_once()
+        self.member.add_roles.assert_awaited_once()
 
     async def test_member_capability_loss_preserves_retry_until_restored(self):
         self.cog.bot.intents = SimpleNamespace(members=False)
@@ -144,7 +145,7 @@ class AchievementReconciliationRetryTests(unittest.IsolatedAsyncioTestCase):
         self.release.set()
         await asyncio.wait_for(pending, 1)
         self.assertIsNone(state.task)
-        self.member.edit.assert_awaited_once()
+        self.member.add_roles.assert_awaited_once()
 
     async def test_failed_retry_pings_a_new_message_without_scheduling_another(self):
         self.guild.fetch_member.side_effect = nhmisc.discord.HTTPException()
@@ -182,7 +183,45 @@ class AchievementReconciliationRetryTests(unittest.IsolatedAsyncioTestCase):
             self.channel.messages[0].content,
         )
         self.assertIn("Retrying <t:", self.channel.messages[0].content)
-        self.member.edit.assert_not_awaited()
+        self.member.add_roles.assert_not_awaited()
+
+    async def test_queued_reconciliation_preserves_concurrent_moderation_changes(self):
+        # The REST snapshot is detached from the member roles on Discord.
+        roles = {55}
+        fetched = asyncio.Event()
+        resumed = asyncio.Event()
+        resumed.set()
+        self.cog.bot.http = SimpleNamespace(_global_over=resumed)
+        self.member.roles = [SimpleNamespace(id=55)]
+
+        async def fetch(user_id):
+            resumed.clear()
+            fetched.set()
+            return self.member
+
+        async def replace_roles(*, roles, reason):
+            self.fail("Reconciliation must not replace the full role list")
+
+        async def add(role, *, reason):
+            self.assertEqual(roles, {99})
+            roles.add(role.id)
+
+        async def moderate():
+            roles.remove(55)
+            roles.add(99)
+
+        self.guild.fetch_member.side_effect = fetch
+        self.member.edit = replace_roles
+        self.member.add_roles = add
+        gate = nhmisc.for_bot(self.cog.bot)
+        reconcile = asyncio.create_task(self.cog._reconcile_achievement_roles_once(self.guild))
+        await asyncio.wait_for(fetched.wait(), 1)
+        action = asyncio.create_task(gate.run(nhmisc.Priority.ENFORCEMENT, moderate))
+        await asyncio.sleep(0)
+        resumed.set()
+        await asyncio.wait_for(action, 1)
+        self.assertEqual(await asyncio.wait_for(reconcile, 1), (1, ()))
+        self.assertEqual(roles, {99, nhmisc.GATE_TIER_ROLE_IDS[0]})
 
     async def test_reconciliation_restores_gate_below_bot_for_higher_ranked_member(self):
         staff_role = SimpleNamespace(id=500, managed=False, position=101)
@@ -199,10 +238,10 @@ class AchievementReconciliationRetryTests(unittest.IsolatedAsyncioTestCase):
 
         await self.cog.on_resumed()
 
-        self.member.edit.assert_awaited_once()
+        self.member.add_roles.assert_awaited_once()
         self.assertEqual(
-            {role.id for role in self.member.edit.await_args.kwargs["roles"]},
-            {staff_role.id, nhmisc.GATE_TIER_ROLE_IDS[0]},
+            self.member.add_roles.await_args.args,
+            (roles[nhmisc.GATE_TIER_ROLE_IDS[0]],),
         )
         self.assertIn("Members corrected: 1", self.channel.messages[0].content)
         self.assertIn("Members skipped: 0", self.channel.messages[0].content)
@@ -247,7 +286,7 @@ class AchievementReconciliationRetryTests(unittest.IsolatedAsyncioTestCase):
         self.cog._achievement_store.projected_users_for_boolean = mock.AsyncMock(return_value=(10,))
         self.guild.fetch_member.side_effect = None
         self.guild.fetch_member.return_value = self.member
-        self.member.edit.side_effect = nhmisc.discord.Forbidden()
+        self.member.add_roles.side_effect = nhmisc.discord.Forbidden()
 
         await self.cog.on_resumed()
 
@@ -282,10 +321,10 @@ class AchievementReconciliationRetryTests(unittest.IsolatedAsyncioTestCase):
         self.guild.fetch_member.side_effect = None
         self.guild.fetch_member.return_value = self.member
 
-        async def edit(*, roles, reason):
-            self.member.roles = roles
+        async def add(role, *, reason):
+            self.member.roles.append(role)
 
-        self.member.edit.side_effect = edit
+        self.member.add_roles.side_effect = add
         await self.cog.on_resumed()
 
         self.assertEqual(
@@ -324,10 +363,10 @@ class AchievementReconciliationRetryTests(unittest.IsolatedAsyncioTestCase):
             id=11, bot=False, guild=self.guild, roles=[roles(gate_role_id), roles(123)],
         )
 
-        async def edit(*, roles, reason):
-            member.roles = roles
+        async def remove(role, *, reason):
+            member.roles.remove(role)
 
-        member.edit = mock.AsyncMock(side_effect=edit)
+        member.remove_roles = mock.AsyncMock(side_effect=remove)
         await self.cog.on_role_analytics_member_join(member)
         self.guild.fetch_member.side_effect = None
         self.guild.fetch_member.return_value = member

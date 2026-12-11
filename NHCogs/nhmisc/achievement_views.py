@@ -52,7 +52,7 @@ class AchievementProfileView(discord.ui.View):
         button.disabled = True
         await interaction.response.edit_message(view=self)
         try:
-            await for_bot(interaction.client).run(Priority.REPLY, interaction.channel.send,
+            await for_bot(interaction.client).send_message(Priority.REPLY, interaction.channel,
                 content=(
                     discord_text(
                         'nhmisc_achievements.achievement_views.used',

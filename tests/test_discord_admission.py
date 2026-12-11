@@ -10,6 +10,93 @@ spec.loader.exec_module(delivery)
 
 
 class AdmissionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_same_channel_audit_gets_a_turn_after_four_background_posts(self):
+        resumed = asyncio.Event()
+        gate = delivery.DiscordAdmission(background_interval=0, global_ready=lambda: resumed)
+        order = []
+
+        async def post(value):
+            order.append(value)
+
+        scope = ("messages", 77)
+        tasks = [asyncio.create_task(gate.run_scoped(delivery.Priority.AUDIT, scope, post, "audit"))]
+        tasks.extend(
+            asyncio.create_task(gate.run_scoped(delivery.Priority.BACKGROUND, scope, post, index))
+            for index in range(12)
+        )
+        await asyncio.sleep(0)
+        resumed.set()
+        await asyncio.wait_for(asyncio.gather(*tasks), 2)
+        self.assertEqual(order, [0, 1, 2, 3, "audit", *range(4, 12)])
+
+    async def test_another_channel_does_not_reset_a_waiting_audits_turn(self):
+        gate = delivery.DiscordAdmission(background_interval=0)
+        p = delivery.Priority
+        order = []
+        release = asyncio.Queue()
+        started = asyncio.Queue()
+
+        async def hold(index):
+            order.append(index)
+            started.put_nowait(index)
+            await release.get()
+
+        async def audit():
+            order.append("audit")
+
+        async def exercise():
+            running = asyncio.create_task(gate.run_message(p.BACKGROUND, 77, hold, 0))
+            await started.get()
+            tasks = [running, asyncio.create_task(gate.run_message(p.AUDIT, 77, audit))]
+            tasks.extend(asyncio.create_task(gate.run_message(p.BACKGROUND, 77, hold, i)) for i in range(1, 7))
+            for i in range(7):
+                if i:
+                    await started.get()
+                await gate.run_message(p.BACKGROUND, 78, asyncio.sleep, 0)
+                release.put_nowait(None)
+            await asyncio.gather(*tasks)
+
+        await asyncio.wait_for(exercise(), 3)
+        self.assertEqual(order, [0, 1, 2, 3, 4, "audit", 5, 6])
+
+    async def test_cancelled_background_call_leaves_global_retry_and_its_slot_with_the_client(self):
+        resumed = asyncio.Event()
+        resumed.set()
+        started = asyncio.Event()
+        retry = asyncio.Event()
+        bot = SimpleNamespace(http=SimpleNamespace(_global_over=resumed))
+        gate = delivery.start_for_bot(bot)
+
+        async def read():
+            resumed.clear()
+            started.set()
+            await retry.wait()
+            resumed.set()
+            raise OSError("late read failure")
+
+        for route in ("audit-log", "invites", "vanity", "members", "bans", "edit-message", None):
+            started.clear()
+            retry.clear()
+            scope = (route, 12) if route else None
+            priority = delivery.Priority.AUDIT if route == "audit-log" else delivery.Priority.BACKGROUND
+            task = asyncio.create_task(gate.run_scoped(priority, scope, read))
+            await asyncio.wait_for(started.wait(), 2)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            delivery.close_for_bot(bot)
+            gate = delivery.start_for_bot(bot)
+            if scope is not None:
+                self.assertIn(scope, gate._busy)
+            self.assertEqual(gate._background, 1)
+            ban = asyncio.create_task(gate.run(delivery.Priority.ENFORCEMENT, asyncio.sleep, 0, "ban"))
+            await asyncio.sleep(0)
+            self.assertFalse(ban.done())
+            retry.set()
+            self.assertEqual(await asyncio.wait_for(ban, 2), "ban")
+            self.assertFalse(gate._busy)
+            self.assertEqual(gate._active, 0)
+
     async def test_observed_exhausted_bucket_skips_only_its_major_resource(self):
         loop = asyncio.get_running_loop()
         http = SimpleNamespace(
@@ -130,16 +217,19 @@ class AdmissionTests(unittest.IsolatedAsyncioTestCase):
         gate = delivery.DiscordAdmission(capacity=4, background_capacity=2, background_interval=0)
         release = asyncio.Event()
         entered = []
+        ready_started = asyncio.Event()
 
         async def hold(name):
             entered.append(name)
+            if name == "ready":
+                ready_started.set()
             await release.wait()
 
         tasks = []
         try:
             for scope in ("slow", "slow", "ready"):
                 tasks.append(asyncio.create_task(gate.run_scoped(delivery.Priority.AUDIT, scope, hold, scope)))
-                await asyncio.sleep(0)
+            await asyncio.wait_for(ready_started.wait(), 2)
             self.assertEqual(entered, ["slow", "ready"])
         finally:
             release.set()

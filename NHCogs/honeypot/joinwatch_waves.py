@@ -359,7 +359,7 @@ class JoinwatchWaves:
             # The same persistent Verify handler handles invitations and the main panel.
             kwargs["view"] = VerifyPanelView(self.cog)
             try:
-                message = await for_bot(self.cog.bot).run(Priority.REPLY, channel.send, content, delete_after=INVITATION_LIFETIME_SECONDS, **kwargs)
+                message = await for_bot(self.cog.bot).send_message(Priority.REPLY, channel, content, delete_after=INVITATION_LIFETIME_SECONDS, **kwargs)
             except Exception:
                 for uid in selected:
                     record["entries"][uid].update(status="uncertain", reason="notification_outcome_unknown")

@@ -37,8 +37,8 @@ class DiscordTicketProjection:
     ) -> int:
         channel = self._cached_channel(ticket.channel_id)
         try:
-            message = await for_bot(self._bot).run_scoped(
-                Priority.BACKGROUND, ("messages", ticket.channel_id), channel.send,
+            message = await for_bot(self._bot).run_message(
+                Priority.BACKGROUND, ticket.channel_id, channel.send,
                 self._ticket_content(ticket, reviewer_github=reviewer_github),
                 view=self._ticket_view(ticket),
                 allowed_mentions=discord.AllowedMentions.none(),
@@ -141,8 +141,8 @@ class DiscordTicketProjection:
             replied_user=False,
         )
         try:
-            await for_bot(self._bot).run_scoped(
-                Priority.BACKGROUND if automatic else Priority.REPLY, ("messages", thread_id),
+            await for_bot(self._bot).run_message(
+                Priority.BACKGROUND if automatic else Priority.REPLY, thread_id,
                 thread.send, content, allowed_mentions=allowed_mentions,
             )
         except discord.NotFound as error:

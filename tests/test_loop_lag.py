@@ -511,7 +511,7 @@ class LoopLagTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(loop_lag.active())
 
             ctx.channel.permissions_for = lambda role: SimpleNamespace(
-                view_channel=role is not ctx.guild.default_role
+                view_channel=role is not ctx.guild.default_role, manage_messages=True
             )
             await module.OperationalSupport.lag.callback(support, ctx, "on")
             started = ctx.send.await_args.args[0]

@@ -19,7 +19,7 @@ import discord
 from redbot.core import commands
 from redbot.core.data_manager import cog_data_path
 
-from NHCogs.command_reply import send_followup, send_reply
+from NHCogs.command_reply import send_followup, send_private_reply, send_reply
 from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.gateway_capabilities import (
     GatewayCapabilityUnavailable,
@@ -29,6 +29,7 @@ from NHCogs.gateway_capabilities import (
 )
 from NHCogs.messages import message as discord_text
 from NHCogs.messages import message_doc
+from NHCogs.storage import finish_worker
 
 from ..command_overview import send_group_overview
 from ..operational_errors import OperationalFailure
@@ -90,7 +91,6 @@ from .gate_increment_store import (
 from .gate_roles import (
     GATE_TIER_ROLE_IDS,
     SINGLEPLAYER_GATE_COMPLETED_ROLE_ID,
-    build_role_ids_for_target,
     plan_gate_transition,
 )
 from .role_analytics_service import (
@@ -591,7 +591,7 @@ def _validate_gate_increment_configuration(guild) -> tuple:
 def _plan_gate_revoke_roles(guild, member, current_count: int) -> tuple:
     if not 1 <= current_count <= len(GATE_TIER_ROLE_IDS):
         raise commands.UserFeedbackCheckFailure(discord_text('nhmisc_achievements.stored_gate_progress_is_invalid'))
-    _validate_gate_increment_configuration(guild)
+    tiers = _validate_gate_increment_configuration(guild)
     current_role_ids = tuple(role.id for role in member.roles)
     current_gate_role_ids = {
         role_id for role_id in current_role_ids if role_id in GATE_TIER_ROLE_IDS
@@ -600,24 +600,9 @@ def _plan_gate_revoke_roles(guild, member, current_count: int) -> tuple:
         raise commands.UserFeedbackCheckFailure(
             discord_text('nhmisc_achievements.this_user_s_gate_role_is_out')
         )
-    original_roles = tuple(
-        role for role in member.roles if role.id != guild.default_role.id
-    )
-    target_count = current_count - 1
-    desired_role_ids = [
-        role_id
-        for role_id in current_role_ids
-        if role_id not in GATE_TIER_ROLE_IDS
-        and role_id != guild.default_role.id
-    ]
-    if target_count:
-        desired_role_ids.append(GATE_TIER_ROLE_IDS[target_count - 1])
-    desired_roles = tuple(guild.get_role(role_id) for role_id in desired_role_ids)
-    if any(role is None for role in desired_roles):
-        raise commands.UserFeedbackCheckFailure(
-            discord_text('nhmisc_achievements.gate_roles_are_configured_incorrectly')
-        )
-    return target_count, original_roles, desired_roles
+    original = tiers[current_count - 1]
+    replacement = tiers[current_count - 2] if current_count > 1 else None
+    return original, replacement
 
 
 class NHMisc(commands.Cog):
@@ -1263,7 +1248,7 @@ class NHMisc(commands.Cog):
                 continue
             try:
                 member = await for_bot(self.bot).run(Priority.BACKGROUND, guild.fetch_member, user_id)
-                if await for_bot(self.bot).run(Priority.BACKGROUND, self._restore_gate_projection,
+                if await self._restore_gate_projection(
                     guild,
                     member,
                     completed_count,
@@ -1302,7 +1287,7 @@ class NHMisc(commands.Cog):
                 should_have_role = user_id in stored_users
                 try:
                     member = await for_bot(self.bot).run(Priority.BACKGROUND, guild.fetch_member, user_id)
-                    await for_bot(self.bot).run(Priority.BACKGROUND, self._edit_achievement_roles,
+                    await self._edit_achievement_roles(
                         guild,
                         member,
                         add_role_ids=(definition.role_id,) if should_have_role else (),
@@ -1337,8 +1322,8 @@ class NHMisc(commands.Cog):
                     )
         return corrected, tuple(skips)
 
-    @staticmethod
     async def _restore_gate_projection(
+        self,
         guild: discord.Guild,
         member: discord.Member,
         completed_count: int,
@@ -1348,33 +1333,26 @@ class NHMisc(commands.Cog):
         if not 0 <= completed_count <= len(GATE_TIER_ROLE_IDS):
             raise commands.UserFeedbackCheckFailure(discord_text('nhmisc_achievements.gate_projection_exceeds_configured_tiers'))
         _validate_gate_increment_configuration(guild)
-        current_role_ids = tuple(role.id for role in member.roles)
-        non_gate_role_ids = tuple(
-            role_id
-            for role_id in current_role_ids
-            if role_id not in GATE_TIER_ROLE_IDS
-            and role_id != guild.default_role.id
-        )
-        desired_role_ids = non_gate_role_ids
-        if completed_count:
-            desired_role_ids = (
-                *desired_role_ids,
-                GATE_TIER_ROLE_IDS[completed_count - 1],
+        target = GATE_TIER_ROLE_IDS[completed_count - 1] if completed_count else None
+        return await self._set_gate_roles(guild, member, target, reason=reason)
+
+    async def _set_gate_roles(self, guild, member, target, *, reason, extra_role_ids=()):
+        # Add the target before removing old tiers, so a failed grant keeps the current tier.
+        tiers = tuple(role.id for role in member.roles if role.id in GATE_TIER_ROLE_IDS)
+        desired = (target,) if target is not None else ()
+        additions = (*desired, *extra_role_ids)
+        removals = tuple(role_id for role_id in tiers if role_id != target)
+        key = (guild.id, member.id)
+        changing_tier = len(removals) > 1 or bool(removals and desired and target not in tiers)
+        if changing_tier:
+            self._authorized_gate_role_edits[key] = frozenset(desired)
+        try:
+            return await self._edit_achievement_roles(
+                guild, member, add_role_ids=additions, remove_role_ids=removals, reason=reason,
             )
-        current_assignable = {
-            role_id
-            for role_id in current_role_ids
-            if role_id != guild.default_role.id
-        }
-        if set(desired_role_ids) == current_assignable:
-            return False
-        desired_roles = [guild.get_role(role_id) for role_id in desired_role_ids]
-        if any(role is None for role in desired_roles):
-            raise commands.UserFeedbackCheckFailure(
-                discord_text('nhmisc_achievements.gate_roles_are_configured_incorrectly')
-            )
-        await member.edit(roles=desired_roles, reason=reason)
-        return True
+        finally:
+            if changing_tier:
+                self._authorized_gate_role_edits.pop(key, None)
 
     async def _role_analytics_startup_reconcile(self) -> None:
         await self.bot.wait_until_ready()
@@ -1879,12 +1857,8 @@ class NHMisc(commands.Cog):
 
             try:
                 await self._require_private_moderation_log_channel(guild)
-                target_count, original_roles, desired_roles = (
-                    _plan_gate_revoke_roles(
-                        guild,
-                        member,
-                        len(live_awards),
-                    )
+                result = await self._apply_gate_revoke(
+                    guild, member, reviewed_awards, reviewed_award, interaction.user.id, compact=compact,
                 )
             except commands.UserFeedbackCheckFailure as error:
                 await interaction.edit_original_response(
@@ -1893,64 +1867,6 @@ class NHMisc(commands.Cog):
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
                 return
-
-            self._authorized_gate_role_edits[key] = frozenset(
-                {GATE_TIER_ROLE_IDS[target_count - 1]} if target_count else set()
-            )
-            try:
-                try:
-                    await for_bot(self.bot).run(Priority.REPLY, member.edit,
-                        roles=desired_roles,
-                        reason=(
-                            discord_text(
-                                'nhmisc_achievements.revoke_stargate_through_nhmisc_by_moderator',
-                                ordinal=reviewed_award.ordinal,
-                                id=interaction.user.id,
-                            )
-                        ),
-                    )
-                except Exception:
-                    await interaction.edit_original_response(
-                        embed=view.render_embed(
-                            notice=discord_text('nhmisc_achievements.the_gate_role_could_not_be_changed')
-                        ),
-                        view=view,
-                        allowed_mentions=discord.AllowedMentions.none(),
-                    )
-                    return
-
-                result = await self._achievement_store.revoke_stargate(
-                    guild.id,
-                    member.id,
-                    expected_awards=reviewed_awards,
-                    selected_award_id=reviewed_award.award_id,
-                    compact=compact,
-                )
-                if result is None:
-                    role_restored = True
-                    try:
-                        await for_bot(self.bot).run(Priority.REPLY, member.edit,
-                            roles=original_roles,
-                            reason=discord_text('nhmisc_achievements.restore_gate_role_after_stale_revoke'),
-                        )
-                    except Exception:
-                        role_restored = False
-                    await interaction.edit_original_response(
-                        embed=view.render_embed(
-                            notice=(
-                                discord_text('nhmisc_achievements.gate_progress_changed_the_revoke_was_cancelled')
-                                if role_restored
-                                else (
-                                    discord_text('nhmisc_achievements.gate_progress_changed_and_the_original_gate')
-                                )
-                            )
-                        ),
-                        view=view,
-                        allowed_mentions=discord.AllowedMentions.none(),
-                    )
-                    return
-            finally:
-                self._authorized_gate_role_edits.pop(key, None)
 
             await self._finish_gate_revoke(
                 interaction,
@@ -1961,6 +1877,78 @@ class NHMisc(commands.Cog):
                 result,
                 compact=compact,
             )
+
+    async def _apply_gate_revoke(self, guild, member, awards, selected, moderator_id, *, compact):
+        original, replacement = _plan_gate_revoke_roles(guild, member, len(awards))
+        gate = for_bot(self.bot)
+        reason = discord_text(
+            'nhmisc_achievements.revoke_stargate_through_nhmisc_by_moderator',
+            ordinal=selected.ordinal,
+            id=moderator_id,
+        )
+        submitted = False
+
+        async def write(operation, role):
+            nonlocal submitted
+            submitted = True
+            # Settle an admitted request before checking live roles on cancellation.
+            await finish_worker(asyncio.create_task(operation(role, reason=reason)))
+
+        async def repair():
+            return await finish_worker(asyncio.create_task(self._repair_gate_revoke(guild, member.id)))
+
+        key = (guild.id, member.id)
+        self._authorized_gate_role_edits[key] = frozenset({replacement.id} if replacement else ())
+        try:
+            try:
+                if replacement is not None:
+                    await gate.run(Priority.REPLY, write, member.add_roles, replacement)
+                await gate.run(Priority.REPLY, write, member.remove_roles, original)
+            except (Exception, asyncio.CancelledError) as error:
+                if submitted:
+                    await repair()
+                if isinstance(error, asyncio.CancelledError):
+                    raise
+                raise commands.UserFeedbackCheckFailure(
+                    discord_text('nhmisc_achievements.the_gate_role_could_not_be_changed')
+                ) from error
+
+            commit = asyncio.create_task(self._achievement_store.revoke_stargate(
+                guild.id,
+                member.id,
+                expected_awards=awards,
+                selected_award_id=selected.award_id,
+                compact=compact,
+            ))
+            try:
+                result = await finish_worker(commit)
+            except (Exception, asyncio.CancelledError):
+                await repair()
+                raise
+            if result is None:
+                restored = await repair()
+                raise commands.UserFeedbackCheckFailure(
+                    discord_text('nhmisc_achievements.gate_progress_changed_the_revoke_was_cancelled')
+                    if restored else discord_text('nhmisc_achievements.gate_progress_changed_and_the_original_gate')
+                )
+            return result
+        finally:
+            self._authorized_gate_role_edits.pop(key, None)
+
+    async def _repair_gate_revoke(self, guild, member_id) -> bool:
+        # Either Discord write may have succeeded without a reply, and the database
+        # can commit while cancellation is pending. Reconcile from both live states.
+        try:
+            member = await for_bot(self.bot).run(Priority.REPLY, guild.fetch_member, member_id)
+            count = await self._achievement_store.get_gate_projection(guild.id, member_id)
+            await self._restore_gate_projection(
+                guild, member, count,
+                reason=discord_text('nhmisc_achievements.restore_gate_role_after_stale_revoke'),
+            )
+        except Exception:
+            log.exception("Failed to reconcile Gate revoke for member %s", member_id)
+            return False
+        return True
 
     async def _finish_gate_revoke(
         self,
@@ -2219,7 +2207,7 @@ class NHMisc(commands.Cog):
                             raise GateProofConflict(discord_text('nhmisc_achievements.member_or_gate_role_changed'))
                         await self._achievement_store.apply_gate_restore(guild.id, user_id, plan, len(GATE_TIER_ROLE_IDS))
                         saved = True
-                        await for_bot(self.bot).run(Priority.BACKGROUND, self._restore_gate_projection, guild, member, plan.after, reason=discord_text('nhmisc_achievements.historical_gate_restoration'))
+                        await self._restore_gate_projection(guild, member, plan.after, reason=discord_text('nhmisc_achievements.historical_gate_restoration'))
                     results.append(discord_text('nhmisc_achievements.gate_confirmed', user_id=user_id, after=plan.after))
                 except (GateProofConflict, discord.HTTPException, commands.UserFeedbackCheckFailure) as error:
                     status = discord_text('nhmisc_achievements.history_saved_reopen_to_retry_role') if saved else discord_text('nhmisc_achievements.skipped_3')
@@ -2959,7 +2947,7 @@ class NHMisc(commands.Cog):
                 ctx.author.id,
                 str(error),
             )
-            view.message = await send_reply(
+            view.message = await send_private_reply(
                 ctx, content=discord_text('nhmisc_achievements.gate_proof_batch_failed_2', error=error),
                 view=view,
                 allowed_mentions=discord.AllowedMentions.none(),
@@ -2975,7 +2963,7 @@ class NHMisc(commands.Cog):
                 )
             except ValueError as error:
                 raise commands.UserFeedbackCheckFailure(str(error)) from error
-        view.message = await send_reply(
+        view.message = await send_private_reply(
             ctx, embed=view.render_embed(),
             view=view,
             allowed_mentions=discord.AllowedMentions.none(),
@@ -3060,7 +3048,7 @@ class NHMisc(commands.Cog):
             )
         definitions = await self._achievement_store.list_definitions(ctx.guild.id)
         if not definitions:
-            await send_reply(ctx, discord_text('nhmisc_achievements.no_achievements_are_configured'))
+            await send_private_reply(ctx, discord_text('nhmisc_achievements.no_achievements_are_configured'))
             return
         embed = discord.Embed(title=discord_text('nhmisc_achievements.achievements_2'))
         for definition in definitions:
@@ -3074,7 +3062,7 @@ class NHMisc(commands.Cog):
                 value=discord_text('nhmisc_achievements.key_role', key=definition.key, role=role),
                 inline=False,
             )
-        await send_reply(
+        await send_private_reply(
             ctx, embed=embed,
             allowed_mentions=discord.AllowedMentions.none(),
         )
@@ -3117,7 +3105,7 @@ class NHMisc(commands.Cog):
             )
         )
         if not affected:
-            await send_reply(ctx, discord_text('nhmisc_achievements.all_current_gate_holders_have_proofs_for'))
+            await send_private_reply(ctx, discord_text('nhmisc_achievements.all_current_gate_holders_have_proofs_for'))
             return
 
         try:
@@ -3159,7 +3147,7 @@ class NHMisc(commands.Cog):
             inline=False,
         )
         embed.set_footer(text=discord_text('nhmisc_achievements.complete_report_attached'))
-        await send_reply(
+        await send_private_reply(
             ctx, embed=embed,
             file=discord.File(io.BytesIO(payload.data), filename=payload.filename),
             allowed_mentions=discord.AllowedMentions.none(),
@@ -3189,7 +3177,7 @@ class NHMisc(commands.Cog):
             )
         except (LookupError, ValueError) as error:
             raise commands.UserFeedbackCheckFailure(str(error)) from error
-        await send_reply(
+        await send_private_reply(
             ctx, discord_text(
                 'nhmisc_achievements.renamed_achievement_to',
                 key=definition.key,
@@ -3230,7 +3218,7 @@ class NHMisc(commands.Cog):
         from .achievement_views import AchievementDeleteView
 
         view = AchievementDeleteView(self, ctx.author.id, preview)
-        view.message = await send_reply(
+        view.message = await send_private_reply(
             ctx, embed=view.render_embed(),
             view=view,
             allowed_mentions=discord.AllowedMentions.none(),
@@ -3373,19 +3361,28 @@ class NHMisc(commands.Cog):
                 already_count += 1
         if not projected_roles:
             return tuple(created_keys), already_count, False
+        new_roles = {definition.role_id for definition in definitions if definition.key in created_keys}
+        added = []
+        reason = discord_text('nhmisc_achievements.achievement_grant_from_message', source_message_id=source_message.id)
         try:
-            await for_bot(self.bot).run(Priority.BACKGROUND, self._edit_achievement_roles,
-                source_message.guild,
-                member,
-                add_role_ids=tuple(role.id for role in projected_roles),
-                reason=discord_text('nhmisc_achievements.achievement_grant_from_message', source_message_id=source_message.id),
-            )
-        except (discord.Forbidden, discord.HTTPException):
+            for role in projected_roles:
+                changed = await self._edit_achievement_roles(
+                    source_message.guild, member, add_role_ids=(role.id,), reason=reason,
+                )
+                if changed and role.id in new_roles:
+                    added.append(role)
+        except (commands.UserFeedbackCheckFailure, discord.HTTPException):
             await self._achievement_store.revoke_booleans(
                 source_message.guild.id,
                 (member.id,),
                 tuple(created_keys),
             )
+            # Preserve pre-existing awards and roles even when a later grant fails.
+            for role in added:
+                try:
+                    await for_bot(self.bot).run(Priority.BACKGROUND, member.remove_roles, role, reason=reason)
+                except discord.HTTPException:
+                    log.exception("Failed to undo achievement role %s for member %s", role.id, member.id)
             return (), already_count, True
         return tuple(created_keys), already_count, False
 
@@ -3725,7 +3722,7 @@ class NHMisc(commands.Cog):
                     member = await for_bot(self.bot).run(
                         Priority.BACKGROUND, interaction.guild.fetch_member, user_id,
                     )
-                await for_bot(self.bot).run(Priority.BACKGROUND, self._edit_achievement_roles,
+                await self._edit_achievement_roles(
                     interaction.guild,
                     member,
                     add_role_ids=add_role_ids,
@@ -3915,7 +3912,7 @@ class NHMisc(commands.Cog):
             )
             try:
                 if role_ids:
-                    await for_bot(self.bot).run(Priority.BACKGROUND, self._edit_achievement_roles,
+                    await self._edit_achievement_roles(
                         interaction.guild,
                         member,
                         remove_role_ids=role_ids,
@@ -3989,34 +3986,34 @@ class NHMisc(commands.Cog):
             )
         return roles
 
-    @staticmethod
     async def _edit_achievement_roles(
+        self,
         guild: discord.Guild,
         member: discord.Member,
         *,
         add_role_ids: tuple[int, ...] = (),
         remove_role_ids: tuple[int, ...] = (),
         reason: str,
-    ) -> None:
-        add_ids = set(add_role_ids)
+    ) -> bool:
+        # REST member snapshots may be stale by the time the scheduler admits the write.
+        # Only send one targeted change per request, never a replacement role list.
+        current = {role.id for role in member.roles}
         remove_ids = set(remove_role_ids)
-        current_ids = {
-            role.id
-            for role in member.roles
-            if role.id != guild.default_role.id
-        }
-        desired_ids = (current_ids | add_ids) - remove_ids
-        desired_roles = [
-            guild.get_role(role_id)
-            for role_id in desired_ids
+        additions = [
+            guild.get_role(role_id) for role_id in dict.fromkeys(add_role_ids)
+            if role_id not in current and role_id not in remove_ids
         ]
-        if any(role is None for role in desired_roles):
+        removals = [guild.get_role(role_id) for role_id in sorted(remove_ids & current)]
+        if any(role is None or role.id == guild.default_role.id for role in additions + removals):
             raise commands.UserFeedbackCheckFailure(
                 discord_text('nhmisc_achievements.achievement_roles_are_configured_incorrectly')
             )
-        if desired_ids == current_ids:
-            return
-        await member.edit(roles=desired_roles, reason=reason)
+        gate = for_bot(self.bot)
+        for role in additions:
+            await gate.run(Priority.BACKGROUND, member.add_roles, role, reason=reason)
+        for role in removals:
+            await gate.run(Priority.BACKGROUND, member.remove_roles, role, reason=reason)
+        return bool(additions or removals)
 
     def _format_active_rolesync(self, guild_id: int) -> str | None:
         service = getattr(self, "_role_analytics", None)
@@ -4120,10 +4117,10 @@ class NHMisc(commands.Cog):
 
     async def _upload_achievement_sync_backup(
         self,
-        guild: discord.Guild,
-        alert_channel: discord.TextChannel,
+        ctx: commands.Context,
         snapshot: DiscordRoleSnapshot,
     ) -> None:
+        guild = ctx.guild
         database_bytes = await self._achievement_store.backup_database()
         holder_ids = {
             user_id for user_ids in snapshot.role_holders.values() for user_id in user_ids
@@ -4167,8 +4164,8 @@ class NHMisc(commands.Cog):
             for name, data in artifacts
         ]
         try:
-            await for_bot(self.bot).run_scoped(
-                Priority.REPLY, ("messages", alert_channel.id), alert_channel.send,
+            await send_private_reply(
+                ctx,
                 discord_text(
                     'nhmisc_role_analytics.achievement_synchronization_backup_database_sha_256_discord',
                     database_hash=database_hash,
@@ -4306,17 +4303,13 @@ class NHMisc(commands.Cog):
                 snapshot,
                 bootstrapped=bootstrapped,
             )
-            await self._upload_achievement_sync_backup(
-                ctx.guild,
-                error_channel,
-                snapshot,
-            )
-
-            plan_message = await self._support.send_log_message(error_channel, summary)
-            if plan_message is None:
+            await self._upload_achievement_sync_backup(ctx, snapshot)
+            try:
+                await send_private_reply(ctx, summary, allowed_mentions=discord.AllowedMentions.none())
+            except discord.HTTPException as error:
                 raise commands.UserFeedbackCheckFailure(
                     discord_text('nhmisc_achievements.could_not_publish_the_synchronization_plan')
-                )
+                ) from error
 
             confirmed = await self._wait_for_achievement_sync_confirmation(
                 guild_id=guild_id,
@@ -4358,7 +4351,7 @@ class NHMisc(commands.Cog):
                     discord_text('nhmisc_achievements.achievement_initialization_was_already_completed'),
                 )
                 return
-            await self._support.send_log_message(error_channel, completion)
+            await send_private_reply(ctx, completion, allowed_mentions=discord.AllowedMentions.none())
         finally:
             self._achievement_syncing_guilds.discard(guild_id)
 
@@ -4462,7 +4455,7 @@ class NHMisc(commands.Cog):
                 await self._role_analytics_unavailable_message(ctx.guild.id)
             ) from error
         if not user_ids:
-            await send_reply(ctx, discord_text('nhmisc_role_analytics.no_users_match_this_expression'))
+            await send_private_reply(ctx, discord_text('nhmisc_role_analytics.no_users_match_this_expression'))
             return
 
         members = [ctx.guild.get_member(user_id) for user_id in user_ids]
@@ -4498,7 +4491,7 @@ class NHMisc(commands.Cog):
             await send_reply(ctx, discord_text('nhmisc.export_is_too_large_to_upload'))
             return
 
-        await send_reply(
+        await send_private_reply(
             ctx, discord_text(
                 'nhmisc_role_analytics.users_match_2',
                 user_ids_count=len(user_ids),
@@ -4514,6 +4507,7 @@ class NHMisc(commands.Cog):
         *,
         title: str,
         current: tuple[str, ...] | None = None,
+        check_member=None,
     ) -> None:
         async def send_configuration() -> None:
             if not current:
@@ -4524,7 +4518,7 @@ class NHMisc(commands.Cog):
                 value="\n".join(current),
                 inline=False,
             )
-            await send_reply(ctx, embed=embed, allowed_mentions=discord.AllowedMentions.none())
+            await send_private_reply(ctx, embed=embed, check_member=check_member, allowed_mentions=discord.AllowedMentions.none())
 
         await send_group_overview(
             ctx,
@@ -4645,7 +4639,7 @@ class NHMisc(commands.Cog):
         manager = self._ensure_bot_proxy()
         if enabled is None:
             current = await manager.enabled(ctx.guild)
-            await send_reply(
+            await send_private_reply(
                 ctx, discord_text('nhmisc_bot_proxy.bot_proxy_2', current=discord_text("nhmisc_bot_proxy.option_enabled") if current else discord_text("nhmisc_bot_proxy.option_disabled")),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
@@ -4663,13 +4657,13 @@ class NHMisc(commands.Cog):
         try:
             workspace = await manager.workspace_channel(ctx.guild)
         except ValueError as error:
-            await send_reply(
+            await send_private_reply(
                 ctx, str(error),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
         if ctx.channel.id != workspace.id:
-            await send_reply(
+            await send_private_reply(
                 ctx, discord_text('nhmisc_bot_proxy.run_this_command_in_the_configured_private'),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
@@ -4677,7 +4671,7 @@ class NHMisc(commands.Cog):
         try:
             await manager.require_enabled(ctx.guild)
         except ValueError as error:
-            await send_reply(
+            await send_private_reply(
                 ctx, str(error),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
@@ -4685,7 +4679,7 @@ class NHMisc(commands.Cog):
         try:
             await manager.create_session(ctx.guild, ctx.author)
         except ValueError as error:
-            await send_reply(
+            await send_private_reply(
                 ctx, str(error),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
@@ -4698,7 +4692,7 @@ class NHMisc(commands.Cog):
                 error=error,
                 channel_id=ctx.channel.id,
             )
-            await send_reply(
+            await send_private_reply(
                 ctx, discord_text('nhmisc_bot_proxy.bot_proxy_failed'),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
@@ -4739,7 +4733,7 @@ class NHMisc(commands.Cog):
             return
         if channel is None:
             channel_id = await self.config.guild(ctx.guild).bot_proxy_channel()
-            await send_reply(
+            await send_private_reply(
                 ctx, discord_text(
                     'nhmisc_bot_proxy.bot_proxy_channel',
                     configured_channel_label=self._configured_channel_label(ctx.guild, channel_id),
@@ -4771,7 +4765,7 @@ class NHMisc(commands.Cog):
                 )
             )
         await self.config.guild(ctx.guild).bot_proxy_channel.set(channel.id)
-        await send_reply(ctx, discord_text('nhmisc_bot_proxy.bot_proxy_channel_set_to', channel_mention=channel.mention))
+        await send_private_reply(ctx, discord_text('nhmisc_bot_proxy.bot_proxy_channel_set_to', channel_mention=channel.mention))
 
     @botproxy.command(
         name="deleteclosed",
@@ -4790,7 +4784,7 @@ class NHMisc(commands.Cog):
         setting = self.config.guild(ctx.guild).bot_proxy_delete_closed_sessions
         if enabled is None:
             current = await setting()
-            await send_reply(
+            await send_private_reply(
                 ctx, discord_text(
                     'nhmisc_bot_proxy.delete_closed_bot_proxy_sessions',
                     current=discord_text("nhmisc_bot_proxy.option_enabled") if current else discord_text("nhmisc_bot_proxy.option_disabled"),
@@ -4799,7 +4793,7 @@ class NHMisc(commands.Cog):
             )
             return
         await setting.set(enabled)
-        await send_reply(
+        await send_private_reply(
             ctx, discord_text(
                 'nhmisc_bot_proxy.delete_closed_bot_proxy_sessions_2',
                 enabled=discord_text("nhmisc_bot_proxy.option_enabled") if enabled else discord_text("nhmisc_bot_proxy.option_disabled"),
@@ -4886,16 +4880,21 @@ class NHMisc(commands.Cog):
     ) -> None:
         channel_id = await getattr(self.config.guild(ctx.guild), config_key)()
         embed = discord.Embed(title=title)
+        public = self._channel_is_public(ctx)
         current = (
             discord_text('nhmisc.run_this_command_in_a_channel_hidden')
-            if self._channel_is_public(ctx)
+            if public
             else discord_text(
                 'nhmisc.channel',
                 configured_channel_label=self._configured_channel_label(ctx.guild, channel_id),
             )
         )
         embed.add_field(name=discord_text('nhmisc.current_configuration'), value=current, inline=False)
-        await send_reply(ctx, embed=embed)
+        if public:
+            await send_reply(ctx, embed=embed)
+        else:
+            check = self._check_activity_staff if config_key == "activity_channel" else None
+            await send_private_reply(ctx, embed=embed, check_member=check)
 
     async def _handle_log_channel_word_or_show(
         self,
@@ -5927,7 +5926,7 @@ class NHMisc(commands.Cog):
             elif recovery is RecoveryAction.CONFLICT:
                 conflict_code = "roles_changed"
             else:
-                failure_code = await for_bot(self.bot).run(Priority.BACKGROUND, self._apply_fixed_gate_target,
+                failure_code = await self._apply_fixed_gate_target(
                     guild,
                     member,
                     member_plan.target_role_id,
@@ -5957,8 +5956,8 @@ class NHMisc(commands.Cog):
                 key, member_plan.position, failure_code or "unknown"
             )
 
-    @staticmethod
     async def _apply_fixed_gate_target(
+        self,
         guild: discord.Guild,
         member: discord.Member,
         target_role_id: int,
@@ -5968,32 +5967,19 @@ class NHMisc(commands.Cog):
         grant_solo: bool = False,
         extra_role_ids: tuple[int, ...] = (),
     ) -> str | None:
-        desired_role_ids = build_role_ids_for_target(
-            (role.id for role in member.roles),
-            target_role_id,
-        )
-        if grant_solo and SINGLEPLAYER_GATE_COMPLETED_ROLE_ID not in desired_role_ids:
-            desired_role_ids = (*desired_role_ids, SINGLEPLAYER_GATE_COMPLETED_ROLE_ID)
-        for role_id in extra_role_ids:
-            if role_id not in desired_role_ids:
-                desired_role_ids = (*desired_role_ids, role_id)
-        desired_roles = [
-            guild.get_role(role_id)
-            for role_id in desired_role_ids
-            if role_id != guild.default_role.id
-        ]
-        if any(role is None for role in desired_roles):
-            return "role_missing"
-        await member.edit(
-            roles=desired_roles,
-            reason=(
-                discord_text(
+        if grant_solo:
+            extra_role_ids = (*extra_role_ids, SINGLEPLAYER_GATE_COMPLETED_ROLE_ID)
+        try:
+            await self._set_gate_roles(
+                guild, member, target_role_id, extra_role_ids=extra_role_ids,
+                reason=discord_text(
                     'nhmisc_achievements.gate_increment_for_message_moderator',
                     message_id=key.message_id,
                     moderator_id=moderator_id,
-                )
-            ),
-        )
+                ),
+            )
+        except commands.UserFeedbackCheckFailure:
+            return "role_missing"
         return None
 
     async def _publish_gate_increment_result(
@@ -6104,7 +6090,7 @@ class NHMisc(commands.Cog):
             )
             return True
         try:
-            result_message = await for_bot(self.bot).run(Priority.REPLY, source_message.reply,
+            result_message = await for_bot(self.bot).run_message(Priority.REPLY, source_message.channel.id, source_message.reply,
                 content,
                 allowed_mentions=allowed_mentions,
                 nonce=f"gate-{snapshot.operation.operation_id}",
@@ -6326,6 +6312,7 @@ class NHMisc(commands.Cog):
         await self._send_nhmisc_overview(
             ctx,
             title=discord_text('nhmisc.sticky_roles'),
+            check_member=self._check_manage_guild,
             current=tuple(role_lines),
         )
 
@@ -6435,6 +6422,7 @@ class NHMisc(commands.Cog):
         await self._send_nhmisc_overview(
             ctx,
             title=discord_text('nhmisc.sticky_role_debug_logging'),
+            check_member=self._check_manage_guild,
             current=(
                 discord_text('nhmisc.enabled_2')
                 + (discord_text('nhmisc.yes') if config["sticky_debug_logging_enabled"] else discord_text('nhmisc.no')),
@@ -6468,6 +6456,7 @@ class NHMisc(commands.Cog):
         await self._send_nhmisc_overview(
             ctx,
             title=discord_text('nhmisc.activity_tracking'),
+            check_member=self._check_activity_staff,
             current=(
                 discord_text(
                     'nhmisc.summary_channel',
@@ -7278,6 +7267,7 @@ class NHMisc(commands.Cog):
         before_role_ids = {role.id for role in before.roles}
         after_role_ids = {role.id for role in after.roles}
         changed_role_ids = before_role_ids ^ after_role_ids
+        authorized_gate_roles = self._authorized_gate_role_edits.get((after.guild.id, after.id))
         if (
             after.bot
             or not changed_role_ids
@@ -7300,12 +7290,11 @@ class NHMisc(commands.Cog):
         corrected_roles: list[int] = []
         before_gate_roles = before_role_ids & set(GATE_TIER_ROLE_IDS)
         after_gate_roles = after_role_ids & set(GATE_TIER_ROLE_IDS)
-        authorized_gate_roles = self._authorized_gate_role_edits.get(
-            (after.guild.id, after.id)
-        )
-        authorized_gate_change = (
-            before_gate_roles != after_gate_roles
-            and authorized_gate_roles == frozenset(after_gate_roles)
+        # Discord emits a separate event for each added and removed tier.
+        authorized_gate_change = authorized_gate_roles is not None and (
+            after_gate_roles == authorized_gate_roles
+            or after_gate_roles == before_gate_roles | authorized_gate_roles
+            or authorized_gate_roles <= after_gate_roles < before_gate_roles
         )
         restored_gate = False
         if before_gate_roles != after_gate_roles and not authorized_gate_change:
@@ -7320,7 +7309,7 @@ class NHMisc(commands.Cog):
             )
             if after_gate_roles != expected_gate_roles:
                 try:
-                    restored_gate = await for_bot(self.bot).run(Priority.BACKGROUND, self._restore_gate_projection,
+                    restored_gate = await self._restore_gate_projection(
                         after.guild,
                         after,
                         completed_count,
@@ -7357,7 +7346,7 @@ class NHMisc(commands.Cog):
             if (role_id in after_role_ids) == should_have_role:
                 continue
             try:
-                await for_bot(self.bot).run(Priority.BACKGROUND, self._edit_achievement_roles,
+                await self._edit_achievement_roles(
                     after.guild,
                     after,
                     add_role_ids=(role_id,) if should_have_role else (),
@@ -7951,8 +7940,8 @@ class NHMisc(commands.Cog):
         self, channel: discord.TextChannel, summary: DailySummary
     ) -> None:
         try:
-            await for_bot(self.bot).run_scoped(
-                Priority.BACKGROUND, ("messages", channel.id), channel.send,
+            await for_bot(self.bot).send_message(
+                Priority.BACKGROUND, channel,
                 embed=self._build_daily_summary_embed(summary, title_prefix=discord_text('nhmisc_activity.daily')),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
@@ -8010,18 +7999,24 @@ class NHMisc(commands.Cog):
         await self._activity_store.prune_history_rows_older_than(guild_id, cutoff)
 
     async def _require_manage_guild(self, ctx: commands.Context) -> None:
-        permissions = getattr(ctx.author, "guild_permissions", None)
+        await self._check_manage_guild(ctx.author)
+
+    async def _check_manage_guild(self, member: discord.Member) -> None:
+        permissions = getattr(member, "guild_permissions", None)
         has_permission = bool(permissions and permissions.manage_guild)
-        if has_permission or await self.bot.is_admin(ctx.author):
+        if has_permission or await self.bot.is_admin(member):
             return
         raise commands.UserFeedbackCheckFailure(discord_text('nhmisc_activity.you_need_manage_server_permission'))
 
     async def _require_activity_staff(self, ctx: commands.Context) -> None:
-        permissions = getattr(ctx.author, "guild_permissions", None)
+        await self._check_activity_staff(ctx.author)
+
+    async def _check_activity_staff(self, member: discord.Member) -> None:
+        permissions = getattr(member, "guild_permissions", None)
         has_permission = bool(
             permissions and (permissions.manage_messages or permissions.manage_guild)
         )
-        if has_permission or await self.bot.is_admin(ctx.author):
+        if has_permission or await self.bot.is_admin(member):
             return
         raise commands.UserFeedbackCheckFailure(
             discord_text('nhmisc_activity.you_need_manage_messages_or_manage_server')
@@ -8231,13 +8226,13 @@ class NHMisc(commands.Cog):
                 )
                 return
         else:
-            await for_bot(self.bot).run(Priority.REPLY, channel.send, prompt, allowed_mentions=discord.AllowedMentions.none())
+            await for_bot(self.bot).send_message(Priority.REPLY, channel, prompt, allowed_mentions=discord.AllowedMentions.none())
 
         deadline = time.monotonic() + 300
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                await for_bot(self.bot).run(Priority.REPLY, channel.send, discord_text('nhmisc.sticky_role_db_decision_timed_out_no'))
+                await for_bot(self.bot).send_message(Priority.REPLY, channel, discord_text('nhmisc.sticky_role_db_decision_timed_out_no'))
                 return
 
             def check(message: discord.Message) -> bool:
@@ -8251,7 +8246,7 @@ class NHMisc(commands.Cog):
             try:
                 message = await self.bot.wait_for("message", check=check, timeout=remaining)
             except asyncio.TimeoutError:
-                await for_bot(self.bot).run(Priority.REPLY, channel.send, discord_text('nhmisc.sticky_role_db_decision_timed_out_no'))
+                await for_bot(self.bot).send_message(Priority.REPLY, channel, discord_text('nhmisc.sticky_role_db_decision_timed_out_no'))
                 return
 
             if not await self._can_answer_sticky_db_prompt(message, guild, requester):
@@ -8262,7 +8257,7 @@ class NHMisc(commands.Cog):
                 config_removed, rows_removed = await self._sticky_roles.remove_sticky_role(
                     guild.id, role_id
                 )
-                await for_bot(self.bot).run(Priority.REPLY, channel.send,
+                await for_bot(self.bot).send_message(Priority.REPLY, channel,
                     discord_text(
                         'nhmisc.sticky_role_db_entry_removed_config_row',
                         config_removed=discord_text("nhmisc.sticky_role_yes") if config_removed else discord_text("nhmisc.sticky_role_no"),
@@ -8274,7 +8269,7 @@ class NHMisc(commands.Cog):
                 config_removed = await self._sticky_roles.unconfigure_sticky_role(
                     guild.id, role_id
                 )
-                await for_bot(self.bot).run(Priority.REPLY, channel.send,
+                await for_bot(self.bot).send_message(Priority.REPLY, channel,
                     discord_text(
                         'nhmisc.sticky_role_config_removed_saved_user_role',
                         config_removed=discord_text("nhmisc.sticky_role_yes") if config_removed else discord_text("nhmisc.sticky_role_no"),
@@ -8288,7 +8283,7 @@ class NHMisc(commands.Cog):
                 )
                 return
 
-            await for_bot(self.bot).run(Priority.REPLY, channel.send,
+            await for_bot(self.bot).send_message(Priority.REPLY, channel,
                 discord_text(
                     'nhmisc.invalid_response_use_remove_keep_or_change',
                     role_id=role_id,
@@ -8322,25 +8317,25 @@ class NHMisc(commands.Cog):
         role_argument: str,
     ) -> None:
         if not role_argument:
-            await for_bot(self.bot).run(Priority.REPLY, channel.send, discord_text('nhmisc.missing_replacement_role_no_changes_made'))
+            await for_bot(self.bot).send_message(Priority.REPLY, channel, discord_text('nhmisc.missing_replacement_role_no_changes_made'))
             return
 
         try:
             new_role_id = self._parse_role_id(role_argument)
         except commands.UserFeedbackCheckFailure as exc:
-            await for_bot(self.bot).run(Priority.REPLY, channel.send, discord_text('nhmisc.no_changes_were_made', exc=exc))
+            await for_bot(self.bot).send_message(Priority.REPLY, channel, discord_text('nhmisc.no_changes_were_made', exc=exc))
             return
 
         if new_role_id == old_role_id:
-            await for_bot(self.bot).run(Priority.REPLY, channel.send, discord_text('nhmisc.replacement_role_has_the_same_id_no'))
+            await for_bot(self.bot).send_message(Priority.REPLY, channel, discord_text('nhmisc.replacement_role_has_the_same_id_no'))
             return
 
         new_role = guild.get_role(new_role_id)
         if new_role is None:
-            await for_bot(self.bot).run(Priority.REPLY, channel.send, discord_text('nhmisc.replacement_role_does_not_exist_on_this'))
+            await for_bot(self.bot).send_message(Priority.REPLY, channel, discord_text('nhmisc.replacement_role_does_not_exist_on_this'))
             return
         if not self._can_restore_role(guild, new_role):
-            await for_bot(self.bot).run(Priority.REPLY, channel.send,
+            await for_bot(self.bot).send_message(Priority.REPLY, channel,
                 discord_text('nhmisc.i_cannot_restore_the_replacement_role_check')
             )
             return
@@ -8348,7 +8343,7 @@ class NHMisc(commands.Cog):
         config_moved, old_rows_removed, new_rows_inserted = await self._sticky_roles.replace_sticky_role(
             guild.id, old_role_id, new_role_id
         )
-        await for_bot(self.bot).run(Priority.REPLY, channel.send,
+        await for_bot(self.bot).send_message(Priority.REPLY, channel,
             discord_text(
                 'nhmisc.sticky_role_db_entry_changed_replacement_role',
                 new_role_mention=new_role.mention,

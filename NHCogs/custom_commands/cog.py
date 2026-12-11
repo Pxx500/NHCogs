@@ -15,7 +15,12 @@ from redbot.core.data_manager import cog_data_path
 from redbot.core.utils import menus
 from redbot.core.utils.chat_formatting import pagify
 
-from NHCogs.command_reply import send_followup, send_interaction_reply, send_reply
+from NHCogs.command_reply import (
+    send_followup,
+    send_interaction_reply,
+    send_private_reply,
+    send_reply,
+)
 from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as msg
 from NHCogs.messages import message_doc
@@ -680,6 +685,7 @@ class CustomCommands(commands.Cog):
             await ctx.send_help(ctx.command)
             return
         target, days = self._resolve_comchart_request(ctx, target_or_days, days)
+        send = send_reply if ctx.channel.permissions_for(ctx.guild.default_role).view_channel else send_private_reply
         await self._check_comchart_access(ctx, target)
         today = datetime.now(timezone.utc).date()
         rows = await self.catalog.usage_counts(
@@ -689,7 +695,7 @@ class CustomCommands(commands.Cog):
             end_day=today + timedelta(days=1),
         )
         if not rows:
-            await send_reply(
+            await send(
                 ctx, msg("custom_commands.cog.empty_chart"),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
@@ -714,7 +720,7 @@ class CustomCommands(commands.Cog):
             donut_title=msg("custom_commands.cog.donut_title"),
             filename="comchart.png",
         )
-        await send_reply(ctx, file=chart, allowed_mentions=discord.AllowedMentions.none())
+        await send(ctx, file=chart, allowed_mentions=discord.AllowedMentions.none())
 
     @staticmethod
     def _resolve_comchart_request(ctx, target_or_days: str, days: int | None):

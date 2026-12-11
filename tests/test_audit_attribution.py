@@ -8,7 +8,7 @@ from time import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from tests.harness import _operational_support
+from tests.harness import _operational_support, moderator_context
 from tests.test_nhmoderation_cog import _OverviewEmbed, loaded_nhmoderation
 
 
@@ -178,6 +178,24 @@ class AuditAttributionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("Added: <@&70>", self.channel.send.await_args.args[0])
                 self.channel.send.reset_mock()
 
+    async def test_unrelated_erasure_preserves_a_role_change_with_an_ignore_list(self):
+        await self.set_event("user_change")
+        await self.subject.config.guild(self.guild).set_raw("audit_ignored_moderators", value=[999])
+        before = SimpleNamespace(id=30, guild=self.guild, bot=False, roles=[])
+        after = SimpleNamespace(**(vars(before) | {"roles": [SimpleNamespace(id=70)]}))
+        await self.subject.on_audit_member_update(before, after)
+        await self.subject.red_delete_data_for_user(requester="user_strict", user_id=77)
+        self.entries = [SimpleNamespace(
+            id=1001, guild=self.guild, action=self.actions.member_role_update, created_at=self.now(),
+            target=after, user_id=77, reason="private reason", before=before, after=after,
+        )]
+        await self.flush_messages()
+        self.channel.send.assert_awaited_once()
+        output = self.channel.send.await_args.args[0]
+        self.assertIn("Added: <@&70>", output)
+        self.assertNotIn("<@77>", output)
+        self.assertNotIn("private reason", output)
+
     async def test_sealed_deletions_wait_for_their_active_moderator_lookups(self):
         await self.set_event("message_delete")
         author = SimpleNamespace(id=30, bot=False, mention="<@30>", display_name="Test member")
@@ -234,8 +252,7 @@ class AuditAttributionTests(unittest.IsolatedAsyncioTestCase):
                 guild_id=10, channel_id=source.id, message_id=200, cached_message=cached,
             ))
         lookup.assert_awaited_once()
-        self.assertFalse(self.subject.audit.outbox.active_lookups)
-        await self.flush_messages()
+        await asyncio.wait_for(self.flush_messages(), 2)
         self.assertIn("ordinary deletion", self.channel.send.await_args.args[0])
 
     async def test_busy_optional_lookup_slots_keep_the_ninth_deletion(self):
@@ -394,6 +411,38 @@ class AuditAttributionTests(unittest.IsolatedAsyncioTestCase):
         self.channel.send.assert_awaited_once()
         self.assertIn("room-31", self.channel.send.await_args.args[0])
 
+    async def test_command_batches_keep_callers_and_respect_destination_visibility(self):
+        await self.set_event("commands_used")
+        self.guild.owner_id = 1
+        self.subject.bot.is_owner = AsyncMock(return_value=False)
+        self.subject.bot.is_admin = AsyncMock(return_value=False)
+        self.subject.bot.is_mod = AsyncMock(return_value=True)
+        requires = SimpleNamespace(privilege_level=SimpleNamespace(name="MOD"))
+        with patch.object(self.module.discord, "ChannelType", SimpleNamespace(private_thread=object()), create=True):
+            for embeds, public in ((True, True), (False, True), (True, False), (False, False)):
+                with self.subTest(embeds=embeds, public=public):
+                    self.channel.send.reset_mock()
+                    self.channel.permissions_for = lambda member, visible=public, rich=embeds: SimpleNamespace(
+                        view_channel=visible or member is self.bot_member, send_messages=True, embed_links=rich,
+                    )
+                    for uid, command in ((30, "ban"), (30, "kick"), (31, "unban")):
+                        await self.subject.on_audit_command(SimpleNamespace(
+                            guild=self.guild, channel=self.channel,
+                            author=SimpleNamespace(id=uid, display_name=f"Mod {uid}", bot=False),
+                            command=SimpleNamespace(qualified_name=command, requires=requires),
+                            message=SimpleNamespace(content=f"!{command} private-argument"),
+                        ))
+                    await self.flush_messages()
+                    self.channel.send.assert_awaited_once()
+                    call = self.channel.send.await_args
+                    body = call.kwargs["embed"].description if embeds else call.args[0]
+                    self.assertEqual(body.count("<@30>"), 1)
+                    self.assertEqual(body.count("<@31>"), 1)
+                    expected = ("<@30>", "ban", "kick", "<@31>", "unban")
+                    positions = [body.index(label) for label in expected]
+                    self.assertEqual(positions, sorted(positions))
+                    self.assertEqual("private-argument" in body, not public)
+
     async def test_public_log_warns_when_its_scope_changes(self):
         self.channel.permissions_for = lambda _: SimpleNamespace(view_channel=True)
         ctx = SimpleNamespace(bot=SimpleNamespace(), guild=self.guild, send=AsyncMock())
@@ -522,7 +571,7 @@ class AuditAttributionTests(unittest.IsolatedAsyncioTestCase):
     async def test_queue_overview_reports_intake_count_while_storage_is_unavailable(self):
         audit = self.subject.audit
         audit.unaccepted[self.guild.id] = 3
-        ctx = SimpleNamespace(bot=self.subject.bot, guild=self.guild, channel=self.channel, send=AsyncMock())
+        ctx = moderator_context(guild=self.guild, channel=self.channel, send=AsyncMock())
         for offline in (True, False):
             with self.subTest(startup_failure=offline), patch.object(audit, "_storage_offline", offline), patch.object(
                 audit.outbox, "guild_status", side_effect=sqlite3.OperationalError("private diagnostic")
@@ -539,7 +588,7 @@ class AuditAttributionTests(unittest.IsolatedAsyncioTestCase):
         store = self.subject.audit.outbox
         store.append(10, 20, time(), {"description": "private sample"})
         store.append(11, 21, time(), {"description": "other server"})
-        ctx = SimpleNamespace(bot=self.subject.bot, guild=self.guild, channel=self.channel, send=AsyncMock())
+        ctx = moderator_context(guild=self.guild, channel=self.channel, send=AsyncMock())
         await self.subject.nhmod_audit_queue.callback(self.subject, ctx)
         reply = ctx.send.await_args.args[0]
         self.assertIn("Waiting posts: 1", reply)
@@ -550,6 +599,47 @@ class AuditAttributionTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(self.module.commands.UserFeedbackCheckFailure):
             await self.subject.nhmod_audit_queue.callback(self.subject, ctx)
         ctx.send.assert_awaited_once()
+
+    async def test_edit_received_during_send_denial_only_logs_a_sanitized_warning(self):
+        await self.set_event("message_edit")
+        self.can_send = False
+        self.subject.report_operational_error = AsyncMock()
+        before = SimpleNamespace(guild=self.guild, author=SimpleNamespace(id=30, bot=False),
+                                 channel=self.channel, content="private original")
+        after = SimpleNamespace(content="private revision")
+        with self.assertLogs("red.NHModeration.audit", level="WARNING") as messages:
+            await self.subject.on_audit_message_edit(before, after)
+        self.assertIn("Skipped message edit audit", messages.output[0])
+        self.assertNotIn(before.content, str(messages.output))
+        self.assertNotIn(after.content, str(messages.output))
+        self.subject.report_operational_error.assert_not_awaited()
+        self.assertEqual(self.subject.audit.outbox.guild_status(self.guild.id)[0], 0)
+
+    async def test_role_change_received_during_send_denial_retries_and_reports_once(self):
+        await self.set_event("user_change")
+        audit = self.subject.audit
+        self.can_send = False
+        self.subject.report_operational_error = AsyncMock()
+        await self.subject.on_audit_member_update(
+            SimpleNamespace(id=30, guild=self.guild, bot=False, roles=[]),
+            SimpleNamespace(id=30, guild=self.guild, bot=False, roles=[SimpleNamespace(id=70)]),
+        )
+        self.assertEqual(audit.outbox.guild_status(self.guild.id)[0], 1)
+        start = time() + 11
+        with patch.object(audit.outbox, "_clock", return_value=start) as clock:
+            route, = audit.outbox.schedule(set(), 1)[0]
+            await audit.publisher._send(*route)
+            await asyncio.sleep(0)
+            self.subject.report_operational_error.assert_awaited_once()
+            self.assertIn("permission", str(self.subject.report_operational_error.await_args.kwargs["error"]))
+            self.channel.send.assert_not_awaited()
+            self.can_send = True
+            clock.return_value += 2
+            self.assertEqual(audit.outbox.schedule(set(), 1)[0], [route])
+            await audit.publisher._send(*route)
+        self.channel.send.assert_awaited_once()
+        self.assertIn("Added: <@&70>", self.channel.send.await_args.args[0])
+        self.assertEqual(audit.outbox.guild_status(self.guild.id)[0], 0)
 
     async def test_pending_role_batch_retries_guild_and_destination_permissions(self):
         await self.set_event("user_change")

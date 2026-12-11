@@ -17,6 +17,7 @@ from http import HTTPStatus
 from pathlib import Path
 from time import time
 
+from ..messages import message as text
 from ..storage import (
     SQLiteConnectionManager,
     apply_migrations,
@@ -31,7 +32,9 @@ NONCE_RETRY_SECONDS = 30
 BATCH_SECONDS = 10
 MAX_RECORDS = 5
 MAX_SUBJECTS = 3
-MAX_ACTIVE_DESTINATIONS = 2
+MAX_OPTIONAL_LOOKUPS = 8
+ROUTE_PAGE_SIZE = 32
+MAX_ACTIVE_NOTICES = 2
 log = logging.getLogger("red.NHModeration.audit")
 
 
@@ -82,23 +85,28 @@ class AuditPart:
 
 
 def render_descriptions(events: list[dict]) -> str:
-    def description(item, *, compact_member=False):
+    grouped = len(events) > 1
+
+    def description(item):
         data = item["details"]
         body = data["description"]
         if "title" not in data:
             return body
-        if compact_member:
+        if grouped and data.get("member_label"):
             body = body.partition("\n")[2]
         return "\n".join(filter(None, (f"**{data['title']}**", body,
                                        *(f"{name}: {value}" for name, value in data["fields"]))))
 
-    if len(events) == 1:
-        return description(events[0])
     rows = []
     previous_member = None
     for item in events:
-        member = item["details"].get("member_label")
-        row = f"<t:{int(item['at'])}:T> · {description(item, compact_member=bool(member))}"
+        row = description(item)
+        member = None
+        if grouped:
+            row = f"<t:{int(item['at'])}:T> · {row}"
+            member = item["details"].get("member_label")
+        if item["kind"] == "commands_used":
+            member = text("audit.command.caller", id=item["subject"])
         if member and member != previous_member:
             row = member + "\n" + row
         rows.append(row)
@@ -158,11 +166,30 @@ class AuditOutbox:
         self._coordination = get_path_coordination(path)
         self._sends = vars(self._coordination).setdefault("audit_inflight_claims", {})
         self._intakes = vars(self._coordination).setdefault("audit_active_intakes", set())
-        self.active_lookups: dict[str, asyncio.Event] = vars(self._coordination).setdefault("audit_active_lookups", {})
+        self._lookups: dict[str, asyncio.Event] = vars(self._coordination).setdefault("audit_active_lookups", {})
         self._clock = clock
         self.blocked_guilds: frozenset[int] = frozenset()
         self._writer_lock = threading.Lock()
         self._writer: ThreadPoolExecutor | None = None
+
+    @contextmanager
+    def track_lookup(self, record_id):
+        """Register before the SQLite write so even a full batch waits for its lookup."""
+        if record_id is None or len(self._lookups) >= MAX_OPTIONAL_LOOKUPS:
+            yield False
+            return
+        pending = self._lookups[record_id] = asyncio.Event()
+        try:
+            yield True
+        finally:
+            self._lookups.pop(record_id)
+            pending.set()
+
+    async def wait_for_lookups(self, records):
+        for record in records:
+            pending = self._lookups.get(record["id"])
+            if pending is not None:
+                await pending.wait()
 
     @contextmanager
     def track_intake(self):
@@ -385,7 +412,7 @@ class AuditOutbox:
             if not ambiguous:
                 conn.execute("UPDATE audit_parts SET attempts = attempts + 1 WHERE nonce = ?", (nonce,))
         if ambiguous:
-            raise UnconfirmedDelivery("A previous audit send could not be confirmed")
+            raise UnconfirmedDelivery(text("audit.delivery.unconfirmed"))
         return AuditPart(row["guild_id"], row["channel_id"], nonce, payload,
                          min(row["expires_at"], first_attempt + NONCE_RETRY_SECONDS))
 
@@ -458,9 +485,8 @@ class AuditOutbox:
 
     @staticmethod
     def _close_lookup(details):
-        # The source actor is unknown. Keep the base record, preserve the ignore-list
-        # check and never attach information collected from before the erasure.
-        return {**details, "role_lookup": None, "lookup_reserve": 0, "awaiting_lookup": True, "lookup_closed": True}
+        # A late lookup could reattach the erased actor. Keep the unattributed change.
+        return {**details, "role_lookup": None, "lookup_reserve": 0, "lookup_closed": True}
 
     def forget_user(self, user_id):
         with self._database.connection() as conn, conn:
@@ -500,13 +526,13 @@ class AuditOutbox:
             wake = conn.execute("SELECT MIN(expires_at) FROM audit_parts").fetchone()[0]
             due = []
             if limit:
-                # Only placeholders are generated. The set is bounded by the sender count.
                 exclude = ""
                 params = [now]
                 if busy:
-                    placeholders = ", ".join("(?, ?)" for _ in busy)
-                    exclude = f"AND (guild_id, channel_id) NOT IN (VALUES {placeholders})"
-                    params.extend(value for route in busy for value in route)
+                    exclude = """AND (guild_id, channel_id) NOT IN (
+                        SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?)
+                    )"""
+                    params.append(json.dumps(list(busy)))
                 if self.blocked_guilds:
                     exclude += " AND guild_id NOT IN (SELECT value FROM json_each(?))"
                     params.append(json.dumps(sorted(self.blocked_guilds)))
@@ -564,14 +590,14 @@ class AuditOutbox:
                         and not temporary_denial)
             if rejected and attempts <= 1:
                 conn.execute("DELETE FROM audit_parts WHERE nonce = ?", (nonce,))
-                return f"Discord rejected an audit post (HTTP {status})"
+                return text("audit.delivery.rejected", status=status)
             if temporary_denial and attempts == 1 and not preflight:
                 # A definite rejection of our only submitted operation permits a later retry.
                 conn.execute("UPDATE audit_parts SET first_attempt = NULL, attempts = 0 WHERE nonce = ?", (nonce,))
                 first = None
             if first is not None and (rejected or not 0 <= now - first < NONCE_RETRY_SECONDS):
                 conn.execute("UPDATE audit_parts SET held = 1, group_key = NULL WHERE nonce = ?", (nonce,))
-                return "A previous audit send could not be confirmed"
+                return text("audit.delivery.unconfirmed")
             delay = max(min(60, 2 ** min(failures, 6)), retry_after)
             deadline = min(now + delay, expiry)
             if first is not None:
@@ -579,7 +605,7 @@ class AuditOutbox:
             conn.execute("UPDATE audit_parts SET group_key = NULL, ready_at = ?, failures = failures + 1 WHERE nonce = ?",
                          (deadline, nonce))
             if status == HTTPStatus.FORBIDDEN and failures == 0:
-                return "Audit delivery is waiting for permission to post in the configured channel"
+                return text("audit.delivery.permission")
             return None
 
     async def deliver(self, nonce, publish, expected_payload=None):
@@ -668,14 +694,16 @@ class AuditPublisher:
     def wake(self):
         self._changed.set()
 
-    def stop(self):
+    def stop(self, admission=None):
         self._stopping = True
         self._stopped.set()
+        if admission is not None:
+            admission.cancel_waiting(self._owned | self._notices)
         self.wake()
 
-    def _notice(self, guild_id, detail):
+    def notice(self, guild_id, detail):
         log.warning("Audit delivery in guild %s: %s", guild_id, detail)
-        if len(self._notices) < MAX_ACTIVE_DESTINATIONS:
+        if len(self._notices) < MAX_ACTIVE_NOTICES:
             task = asyncio.create_task(self._notify(guild_id, detail))
             self._notices.add(task)
             task.add_done_callback(self._notices.discard)
@@ -689,14 +717,14 @@ class AuditPublisher:
     async def _send(self, guild_id, channel_id, nonce):
         try:
             await self._dispatch(guild_id, channel_id, nonce)
-        except UnconfirmedDelivery:
-            self._notice(guild_id, "A previous audit send could not be confirmed")
+        except UnconfirmedDelivery as error:
+            self.notice(guild_id, str(error))
         except Exception as error:
             preflight = isinstance(error, AuditPreflightError)
             status = error.status if isinstance(error, _DiscordRejection) else HTTPStatus.FORBIDDEN if preflight else None
             detail = await self.store.io(self.store.record_failure, nonce, status, getattr(error, "retry_after", 0), preflight)
             if detail:
-                self._notice(guild_id, detail)
+                self.notice(guild_id, detail)
 
     def _finished(self, route, task):
         del self._active[route]
@@ -710,9 +738,13 @@ class AuditPublisher:
         try:
             expired = await self.store.io(self.store.expire)
             for guild_id, count in expired.items():
-                self._notice(guild_id, f"{count} pending audit records expired")
-            return await self.store.io(self.store.schedule, set(self._active),
-                                       MAX_ACTIVE_DESTINATIONS - len(self._active))
+                self.notice(guild_id, text("audit.delivery.expired", count=count))
+            # Only the shared scheduler limits active HTTP calls. Keep one
+            # candidate per destination, even when other channels are parked.
+            due, delay = await self.store.io(self.store.schedule, set(self._active), ROUTE_PAGE_SIZE)
+            if len(due) == ROUTE_PAGE_SIZE:
+                self.wake()
+            return due, delay
         except (sqlite3.Error, OSError) as error:
             log.warning("Audit storage unavailable (%s)", type(error).__name__)
             self._storage_delayed = True

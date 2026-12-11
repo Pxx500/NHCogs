@@ -5,6 +5,7 @@ import types
 import unittest
 from unittest import mock
 
+from tests.harness import moderator_context
 from tests.test_bot_proxy_avatar import bot_proxy_avatar
 from tests.test_bot_proxy_workflow_manager import manager_module
 from tests.test_chatchart import load_nhmisc_module
@@ -53,8 +54,7 @@ class _Config:
 class BotProxyCommandTests(unittest.IsolatedAsyncioTestCase):
     async def test_toggle_assembles_the_real_manager_with_shared_reporting(self):
         guild = types.SimpleNamespace(id=10, default_role=object())
-        ctx = types.SimpleNamespace(
-            bot=types.SimpleNamespace(),
+        ctx = moderator_context(
             guild=guild,
             channel=types.SimpleNamespace(
                 permissions_for=lambda _role: types.SimpleNamespace(view_channel=False)
@@ -84,8 +84,7 @@ class BotProxyCommandTests(unittest.IsolatedAsyncioTestCase):
         self,
     ) -> None:
         guild = types.SimpleNamespace(id=10)
-        ctx = types.SimpleNamespace(
-            bot=types.SimpleNamespace(),
+        ctx = moderator_context(
             guild=guild,
             channel=types.SimpleNamespace(id=30),
             send=mock.AsyncMock(),
@@ -162,8 +161,7 @@ class BotProxyCommandTests(unittest.IsolatedAsyncioTestCase):
         self,
     ) -> None:
         guild = types.SimpleNamespace(id=10)
-        ctx = types.SimpleNamespace(
-            bot=types.SimpleNamespace(),
+        ctx = moderator_context(
             guild=guild,
             channel=types.SimpleNamespace(id=30),
             author=types.SimpleNamespace(id=20),
@@ -191,8 +189,7 @@ class BotProxyCommandTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_deleteclosed_configuration_can_be_shown_and_changed(self) -> None:
         config = _Config()
-        ctx = types.SimpleNamespace(
-            bot=types.SimpleNamespace(),
+        ctx = moderator_context(
             guild=types.SimpleNamespace(id=10),
             channel=types.SimpleNamespace(id=20),
             send=mock.AsyncMock(),
@@ -243,8 +240,7 @@ class BotProxyCommandTests(unittest.IsolatedAsyncioTestCase):
         config = _Config()
         guild = types.SimpleNamespace(id=10, me=object(), default_role=object())
         invocation_channel = types.SimpleNamespace(id=30)
-        ctx = types.SimpleNamespace(
-            bot=types.SimpleNamespace(),
+        ctx = moderator_context(
             guild=guild,
             channel=invocation_channel,
             send=mock.AsyncMock(),

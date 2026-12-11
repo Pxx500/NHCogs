@@ -13,7 +13,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import mock
 
-from tests.harness import _Bot, _isolated_honeypot_modules, _operational_support
+from tests.harness import _Bot, _isolated_honeypot_modules, _operational_support, moderator_context
 
 
 class _OverviewEmbed:
@@ -275,8 +275,7 @@ class DiagnosticSettingsFlowTests(unittest.IsolatedAsyncioTestCase):
                         )
                     )
                 )
-                ctx = SimpleNamespace(
-                    bot=SimpleNamespace(),
+                ctx = moderator_context(
                     guild=SimpleNamespace(id=100),
                     send=mock.AsyncMock(),
                 )
@@ -427,8 +426,7 @@ class JoinwatchCommandTests(unittest.IsolatedAsyncioTestCase):
                             return_value=SimpleNamespace(all=mock.AsyncMock(return_value=config))
                         ))
                         cog._get_member_or_fetch = mock.AsyncMock(return_value=automatic)
-                        ctx = SimpleNamespace(
-                            bot=SimpleNamespace(),
+                        ctx = moderator_context(
                             guild=guild, send=mock.AsyncMock(),
                             channel=SimpleNamespace(permissions_for=lambda role: SimpleNamespace(view_channel=False)),
                         )
@@ -584,6 +582,7 @@ class GroupOverviewTests(unittest.IsolatedAsyncioTestCase):
                     mention="<#77>",
                 )
                 guild = SimpleNamespace(
+                    id=10,
                     default_role=object(),
                     get_channel=mock.Mock(
                         side_effect=lambda channel_id: (
@@ -605,8 +604,7 @@ class GroupOverviewTests(unittest.IsolatedAsyncioTestCase):
                 cog._send_group_overview = honeypot.Honeypot._send_group_overview.__get__(
                     cog, honeypot.Honeypot
                 )
-                ctx = SimpleNamespace(
-                    bot=SimpleNamespace(),
+                ctx = moderator_context(
                     guild=guild,
                     clean_prefix="!",
                     command=_registered_command_tree(

@@ -6,7 +6,7 @@ import discord
 from redbot.core import commands
 from redbot.core.utils.chat_formatting import pagify
 
-from NHCogs.command_reply import send_reply
+from NHCogs.command_reply import send_private_reply, send_reply
 from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as discord_text
 
@@ -72,7 +72,7 @@ async def panel(cog, ctx) -> None:
             await for_bot(ctx.bot).run(Priority.REPLY, old_message.edit, content=PANEL_TEXT, view=view, allowed_mentions=discord.AllowedMentions.none())
             await send_reply(ctx, discord_text("honeypot_captcha.commands.the_existing_captcha_panel_is_ready"), allowed_mentions=discord.AllowedMentions.none())
             return
-    message = await for_bot(cog.bot).run(Priority.REPLY, channel.send, PANEL_TEXT, view=view, allowed_mentions=discord.AllowedMentions.none())
+    message = await for_bot(cog.bot).send_message(Priority.REPLY, channel, PANEL_TEXT, view=view, allowed_mentions=discord.AllowedMentions.none())
     await config.captcha_panel_channel_id.set(channel.id)
     await config.captcha_panel_message_id.set(message.id)
     await send_reply(ctx, discord_text("honeypot_captcha.commands.captcha_panel_published"), allowed_mentions=discord.AllowedMentions.none())
@@ -152,7 +152,7 @@ async def _require_member(cog, ctx, member_id, private, route) -> str:
 async def send_invitation(cog, channel, member, deadline, *, ban_on_expiry=True):
     consequence = discord_text("honeypot_captcha.commands.to_avoid_a_ban") if ban_on_expiry else ""
     try:
-        await for_bot(cog.bot).run(Priority.REPLY, channel.send,
+        await for_bot(cog.bot).send_message(Priority.REPLY, channel,
             discord_text("honeypot_captcha.commands.please_use_verify_in_this_channel_before", member_id=member.id, deadline=deadline, consequence=consequence),
             delete_after=INVITATION_LIFETIME_SECONDS,
             allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=[member], replied_user=False),
@@ -181,8 +181,9 @@ async def require(cog, ctx, member_id, *others):
                 raise
             notice = str(error)
         lines.append(f"<@{uid}> {notice}" if len(ids) > 1 else notice)
+    send = send_private_reply if private else send_reply
     for page in pagify("\n".join(lines), page_length=1900):
-        await send_reply(ctx, page, allowed_mentions=discord.AllowedMentions.none())
+        await send(ctx, page, allowed_mentions=discord.AllowedMentions.none())
 
 
 async def test(cog, ctx, member) -> None:
@@ -218,7 +219,7 @@ async def status(cog, ctx, member) -> None:
         return
     result = await cog._joinwatch_verification.inspect(member, include_interrupted=True)
     if not result:
-        await send_reply(ctx, discord_text("honeypot_captcha.commands.no_active_check_for_this_member"), allowed_mentions=discord.AllowedMentions.none())
+        await send_private_reply(ctx, discord_text("honeypot_captcha.commands.no_active_check_for_this_member"), allowed_mentions=discord.AllowedMentions.none())
         return
     rows = [f"{key.replace('_', ' ').capitalize()}: {value}" for key, value in result.items()]
     await cog._send_config_dump(ctx, discord_text("honeypot_captcha.commands.member_check"), [(discord_text("honeypot_captcha.commands.current_state"), "\n".join(rows))])
@@ -234,4 +235,4 @@ async def resolve(cog, ctx, member, reason: str) -> None:
         "complete_restricted": discord_text("honeypot_captcha.commands.the_check_is_resolved_but_an_independent"),
         "role_review": discord_text("honeypot_captcha.commands.check_who_assigned_the_restriction_role_if"),
     }
-    await send_reply(ctx, messages.get(result.status, discord_text("honeypot_captcha.commands.the_check_couldn_t_be_resolved_review")), allowed_mentions=discord.AllowedMentions.none())
+    await send_private_reply(ctx, messages.get(result.status, discord_text("honeypot_captcha.commands.the_check_couldn_t_be_resolved_review")), allowed_mentions=discord.AllowedMentions.none())

@@ -349,7 +349,7 @@ class _ShotDiagnostic:
             response_cleanup=response_cleanup,
         )
         try:
-            await for_bot(self.cog.bot).run(Priority.BACKGROUND, self.channel.send,
+            await for_bot(self.cog.bot).send_message(Priority.BACKGROUND, self.channel,
                 content,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
@@ -444,7 +444,7 @@ async def _run_secondary(
     final_state = "completed"
     try:
         try:
-            warning = await for_bot(cog.bot).run(Priority.REPLY, message.channel.send,
+            warning = await for_bot(cog.bot).send_message(Priority.REPLY, message.channel,
                 discord_text("honeypot_media.gif.gif_response", author_mention=message.author.mention, text=text),
                 allowed_mentions=_author_mentions(message),
             )
@@ -586,7 +586,7 @@ async def _run_animated(
     impact_deadline = started_at + retention_seconds
     try:
         try:
-            warning = await for_bot(cog.bot).run(Priority.REPLY, message.channel.send,
+            warning = await for_bot(cog.bot).send_message(Priority.REPLY, message.channel,
                 render_icbm_frame(message.author.mention, rocket_position=0),
                 allowed_mentions=_author_mentions(message),
             )

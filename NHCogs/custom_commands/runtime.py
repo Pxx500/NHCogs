@@ -354,7 +354,7 @@ class CustomCommandRuntime:
         if direct:
             await ctx.interaction.edit_original_response(**options)
         else:
-            await for_bot(ctx.bot).run_scoped(Priority.REPLY, ("messages", ctx.channel.id), ctx.channel.send, **options)
+            await for_bot(ctx.bot).send_message(Priority.REPLY, ctx.channel, **options)
 
     @staticmethod
     def access_facts(guild, author, channel, *, check_private=True):

@@ -112,7 +112,7 @@ class ConsoleDump(commands.Cog):
                 allowed_mentions=discord.AllowedMentions.none(),
             )
 
-        await for_bot(ctx.bot).run_scoped(Priority.REPLY, ("messages", channel.id), upload)
+        await for_bot(ctx.bot).run_message(Priority.REPLY, channel.id, upload)
 
     @staticmethod
     def _missing_channel_permissions(

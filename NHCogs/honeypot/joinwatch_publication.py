@@ -251,7 +251,7 @@ async def publish_joinwatch_incident(
     if destination is None:
         return
     try:
-        alert_message = await for_bot(cog.bot).run(Priority.REPLY, destination.send, embed=embed, allowed_mentions=discord.AllowedMentions.none())
+        alert_message = await for_bot(cog.bot).send_message(Priority.REPLY, destination, embed=embed, allowed_mentions=discord.AllowedMentions.none())
         incident.update(alert_channel_id=alert_message.channel.id, alert_message_id=alert_message.id)
         await joinwatch_state.store_alert_reference(
             cog,
@@ -302,7 +302,7 @@ async def publish_legacy_timer_result(
         inline=False,
     )
     try:
-        await for_bot(cog.bot).run(Priority.REPLY, destination.send, embed=embed)
+        await for_bot(cog.bot).send_message(Priority.REPLY, destination, embed=embed)
     except discord.HTTPException as exc:
         log.debug(
             "Failed to send legacy joinwatch timer result for user %s in guild %s",

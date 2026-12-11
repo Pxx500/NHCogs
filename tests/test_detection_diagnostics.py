@@ -2,6 +2,7 @@
 imagescan sample bookkeeping they read.
 """
 
+import asyncio
 import base64
 import json
 import shutil
@@ -18,7 +19,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from tests.detection_case_fixtures import capture_attachment
-from tests.harness import _Bot, _isolated_honeypot_modules, _operational_support
+from tests.harness import _Bot, _isolated_honeypot_modules, _operational_support, moderator_context
 from tests.test_chatchart import load_nhmisc_module
 
 
@@ -54,6 +55,38 @@ class DetectionDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
         connection.execute(
             "INSERT INTO imagescan_profile (guild_id) VALUES (?)", (str(guild_id),)
         )
+
+    async def test_imagescan_dump_checks_privacy_before_export_and_each_upload(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
+            export = mock.AsyncMock()
+            ctx = moderator_context(
+                guild=SimpleNamespace(id=10, default_role=object()),
+                channel=SimpleNamespace(permissions_for=lambda _: SimpleNamespace(view_channel=True)),
+                send=mock.AsyncMock(),
+            )
+            callback = honeypot.Honeypot.imagescan_dump.callback
+            with mock.patch.object(honeypot.imagescan, "_imagescan_create_dump_archives", export):
+                with self.assertRaises(honeypot.commands.UserFeedbackCheckFailure):
+                    await callback(object(), ctx)
+                export.assert_not_awaited()
+
+                ctx.channel.permissions_for = lambda _: SimpleNamespace(view_channel=False)
+                live = ctx.bot.get_guild(ctx.guild.id)
+                folder = Path(directory) / "export"
+                await asyncio.to_thread(folder.mkdir)
+                export.return_value = (folder, [folder / "example.zip"])
+                attachment = mock.Mock()
+
+                async def revoke_after_summary(*_args):
+                    live.get_member = lambda _: None
+
+                ctx.send.side_effect = revoke_after_summary
+                with mock.patch.object(honeypot.discord, "File", return_value=attachment):
+                    with self.assertRaises(honeypot.commands.UserFeedbackCheckFailure):
+                        await callback(object(), ctx)
+                ctx.send.assert_awaited_once()
+                attachment.close.assert_called_once()
+                self.assertFalse(await asyncio.to_thread(folder.exists))
 
     async def test_imagescan_dump_isolates_guild_and_includes_uncheckpointed_wal_rows(self):
         with TemporaryDirectory() as directory:
@@ -253,7 +286,7 @@ class DetectionDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
             get_role=roles.get,
             default_role=object(),
         )
-        return SimpleNamespace(bot=SimpleNamespace(), guild=guild, channel=SimpleNamespace(permissions_for=lambda role: SimpleNamespace(view_channel=False)), send=mock.AsyncMock())
+        return moderator_context(guild=guild, channel=SimpleNamespace(permissions_for=lambda role: SimpleNamespace(view_channel=False)), send=mock.AsyncMock())
 
     @staticmethod
     def _doctor_config(**overrides):
@@ -886,7 +919,7 @@ class DetectionDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
                         )
                     )
                 )
-                ctx = SimpleNamespace(bot=SimpleNamespace(), guild=SimpleNamespace(id=10), send=mock.AsyncMock())
+                ctx = moderator_context(guild=SimpleNamespace(id=10), send=mock.AsyncMock())
 
                 await cog.config_stats(ctx)
 
@@ -956,7 +989,7 @@ class DetectionDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
                         )
                     )
                 )
-                ctx = SimpleNamespace(bot=SimpleNamespace(), guild=SimpleNamespace(id=10), send=mock.AsyncMock())
+                ctx = moderator_context(guild=SimpleNamespace(id=10), send=mock.AsyncMock())
 
                 await cog.config_stats(ctx)
 

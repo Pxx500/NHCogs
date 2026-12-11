@@ -60,6 +60,37 @@ def isolated_traffic(path):
 
 
 class TrafficCommandTests(unittest.IsolatedAsyncioTestCase):
+    async def test_prefix_replies_to_a_limited_channel_leave_capacity_for_other_channels(self):
+        with TemporaryDirectory() as directory:
+            with isolated_traffic(Path(directory)) as (traffic, _, _, _):
+                blocked = context(traffic.DiscordTraffic.traffic_export)
+                free = context(traffic.DiscordTraffic.traffic_export)
+                free.channel.id = blocked.channel.id + 1
+                free.bot = blocked.bot
+                route = f"POST /channels/{{channel_id}}/messages:{blocked.channel.id}"
+                bucket = SimpleNamespace(remaining=0, expires=asyncio.get_running_loop().time() + 10)
+                blocked.bot.http = SimpleNamespace(_bucket_hashes={}, _buckets={route: bucket})
+                release = asyncio.Event()
+
+                async def wait_for_discord(*_args, **_kwargs):
+                    await release.wait()
+
+                blocked.send.side_effect = wait_for_discord
+                tasks = [
+                    asyncio.create_task(traffic.send_command_feedback(blocked, "Busy"))
+                    for _ in range(5)
+                ]
+                try:
+                    await asyncio.sleep(0)
+                    await asyncio.wait_for(traffic.send_command_feedback(free, "Ready"), timeout=1)
+                    free.send.assert_awaited_once()
+                    blocked.send.assert_not_awaited()
+                finally:
+                    release.set()
+                    for task in tasks:
+                        task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+
     async def test_missing_export_argument_displays_all_forms_with_active_prefix(self):
         with TemporaryDirectory() as directory:
             with isolated_traffic(Path(directory)) as (traffic, cog, history, _):
@@ -111,9 +142,13 @@ class Embed:
 
 
 def context(command, *, public=False, moderator=True, text=True, attach=True):
-    author, default_role, bot_member = object(), object(), object()
+    class Caller:
+        id = 100
+
+    author, default_role, bot_member = Caller(), object(), object()
     guild = SimpleNamespace(
         id=42,
+        unavailable=False,
         default_role=default_role,
         me=bot_member,
         filesize_limit=512 * 1024,
@@ -129,8 +164,11 @@ def context(command, *, public=False, moderator=True, text=True, attach=True):
         ),
     }
     channel = TextChannel(perms) if text else SimpleNamespace(permissions_for=perms.__getitem__)
+    channel.id = 200
+    guild.get_channel_or_thread = {channel.id: channel}.get
+    guild.get_member = {author.id: author}.get
     return SimpleNamespace(
-        bot=SimpleNamespace(),
+        bot=SimpleNamespace(get_guild={guild.id: guild}.get),
         author=author,
         channel=channel,
         guild=guild,

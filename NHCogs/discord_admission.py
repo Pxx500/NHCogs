@@ -3,6 +3,7 @@
 import asyncio
 from collections import OrderedDict
 from enum import IntEnum
+from functools import partial
 
 MAX_SYNC_BEFORE_AUDIT = 4
 _INTERACTION_REPLY = object()
@@ -77,6 +78,7 @@ def start_for_bot(bot):
         fresh._active = gate._active
         fresh._background = gate._background
         fresh._busy = gate._busy.copy()
+        fresh._background_tasks = gate._background_tasks
         fresh._next_start = gate._next_start
         gate._successor = fresh
         return fresh
@@ -99,6 +101,7 @@ class DiscordAdmission:
         self._active = self._background = 0
         self._next_start = 0.0
         self._busy = set()
+        self._background_tasks = set()
         # Index eligible scopes separately so a blocked channel cannot make a release
         # scan all its waiters. Rotate ready scopes after each grant within a lane.
         self._waiters = [{} for _ in Priority]
@@ -137,17 +140,18 @@ class DiscordAdmission:
 
     def _reserve(self, priority, scope):
         self._active += 1
+        if priority >= Priority.BACKGROUND:
+            self._background += 1
+            self._next_start = asyncio.get_running_loop().time() + self.interval
+            if priority == Priority.AUDIT or not self._waiters[Priority.AUDIT]:
+                self._sync_streak = 0
+            elif self._ready[Priority.AUDIT]:
+                self._sync_streak += 1
+        # Count a competing audit before the reservation hides this channel.
         if scope is not None and scope is not _INTERACTION_REPLY:
             self._busy.add(scope)
             for ready in self._ready:
                 ready.pop(scope, None)
-        if priority >= Priority.BACKGROUND:
-            self._background += 1
-            self._next_start = asyncio.get_running_loop().time() + self.interval
-            if priority == Priority.AUDIT or not self._ready[Priority.AUDIT]:
-                self._sync_streak = 0
-            else:
-                self._sync_streak += 1
 
     def _global_paused(self):
         event = self._global_ready() if self._global_ready else None
@@ -285,6 +289,8 @@ class DiscordAdmission:
                 del queue[waiter]
                 if not queue and lane.get(scope) is queue:
                     del lane[scope]
+                    if priority == Priority.AUDIT and not lane:
+                        self._sync_streak = 0
                     self._ready[priority].pop(scope, None)
                     if scope in self._cooldowns and not any(scope in pending for pending in self._waiters):
                         self._cooldowns.pop(scope).cancel()
@@ -305,12 +311,27 @@ class DiscordAdmission:
             raise ValueError("Use direct admission for enforcement requests")
         return await self._run(priority, scope, operation, args, kwargs)
 
+    async def run_message(self, priority, channel_id, operation, /, *args, **kwargs):
+        """Share the channel's create-message limit across commands and publishers."""
+        scope = ("messages", channel_id) if channel_id is not None else None
+        return await self.run_scoped(priority, scope, operation, *args, **kwargs)
+
+    async def send_message(self, priority, channel, /, *args, **kwargs):
+        return await self.run_message(priority, channel.id, channel.send, *args, **kwargs)
+
     async def run(self, priority, operation, /, *args, **kwargs):
         return await self._run(priority, None, operation, args, kwargs)
 
     async def run_interaction_reply(self, operation, /, *args, **kwargs):
         """A follow-up webhook shares reply capacity but has its own rate limits."""
         return await self._run(Priority.REPLY, _INTERACTION_REPLY, operation, args, kwargs)
+
+    def _background_finished(self, priority, scope, task):
+        self._background_tasks.discard(task)
+        self._release(priority, scope)
+        if not task.cancelled():
+            # A timed-out caller is no longer waiting for the result.
+            task.exception()
 
     async def _run(self, priority, scope, operation, args, kwargs):
         if self._closed:
@@ -329,7 +350,17 @@ class DiscordAdmission:
                 if scope is _INTERACTION_REPLY or not self._global_paused() and not self._park_exhausted(scope):
                     break
                 self._release(priority, scope)
+        background_task = None
         try:
-            return await operation(*args, **kwargs)
+            request = operation(*args, **kwargs)
+            if priority < Priority.BACKGROUND:
+                return await request
+            # Cancelling discord.py during a global 429 can leave its global
+            # event cleared. Keep the slot until the client finishes the call.
+            background_task = asyncio.ensure_future(request)
+            self._background_tasks.add(background_task)
+            background_task.add_done_callback(partial(self._background_finished, priority, scope))
+            return await asyncio.shield(background_task)
         finally:
-            self._release(priority, scope)
+            if background_task is None:
+                self._release(priority, scope)

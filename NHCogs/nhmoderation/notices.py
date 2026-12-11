@@ -82,7 +82,7 @@ class ChannelNotices:
         current = self.active.get(channel.id)
         if current:
             await self._remove_previous(channel, current)
-        sent = await for_bot(self.bot).run(Priority.BACKGROUND, channel.send, text, allowed_mentions=discord.AllowedMentions.none())
+        sent = await for_bot(self.bot).send_message(Priority.BACKGROUND, channel, text, allowed_mentions=discord.AllowedMentions.none())
         notice = {"text": text, "message": sent.id}
         if current:
             notice["previous"] = current["message"]

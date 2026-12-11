@@ -14,7 +14,7 @@ import discord
 from redbot.core import commands
 from redbot.core.utils.chat_formatting import box, pagify
 
-from NHCogs.command_reply import send_reply
+from NHCogs.command_reply import send_private_reply, send_reply
 from NHCogs.messages import message as discord_text
 
 from . import channel_routing, joinwatch_state
@@ -730,4 +730,4 @@ async def honeypot_doctor(cog, ctx: commands.Context) -> None:
     ]
     results.extend(await _run_doctor_checks(checks))
     for page in _render_doctor_results(results):
-        await send_reply(ctx, page)
+        await send_private_reply(ctx, page)

@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import mock
 
-from tests.harness import _Bot, _isolated_honeypot_modules, _operational_support
+from tests.harness import _Bot, _isolated_honeypot_modules, _operational_support, moderator_context
 from tests.test_captcha_views import interaction
 from tests.test_daily_stats import _Embed
 from tests.test_joinwatch_verification import _runtime
@@ -110,7 +110,7 @@ class CaptchaCommandTests(unittest.IsolatedAsyncioTestCase):
                 guild = SimpleNamespace(id=10)
                 owner = SimpleNamespace(check_configuration=mock.AsyncMock(), enable_existing=mock.AsyncMock(return_value=40), restore=mock.AsyncMock())
                 cog = SimpleNamespace(_joinwatch_verification=owner, _channel_is_private=lambda *args: True, config=SimpleNamespace(guild=lambda target: SimpleNamespace(joinwatch_captcha_enabled=configured)))
-                ctx = SimpleNamespace(bot=SimpleNamespace(), guild=guild, channel=object(), send=mock.AsyncMock())
+                ctx = moderator_context(guild=guild, send=mock.AsyncMock())
                 await honeypot.joinwatch_commands.captcha_toggle(cog, ctx, True)
                 self.assertIs(configured.value, True)
                 owner.enable_existing.assert_awaited_once_with(guild)
@@ -121,7 +121,7 @@ class CaptchaCommandTests(unittest.IsolatedAsyncioTestCase):
         with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
             cog = honeypot.Honeypot(_Bot(), _operational_support())
             guild = SimpleNamespace(id=123)
-            ctx = SimpleNamespace(bot=SimpleNamespace(), guild=guild, channel=object(), command=cog.joinwatch_raid, clean_prefix="!", send=mock.AsyncMock())
+            ctx = moderator_context(guild=guild, command=cog.joinwatch_raid, clean_prefix="!", send=mock.AsyncMock())
             cog._channel_is_private = mock.Mock(return_value=True)
             cog._missing_action_permission = mock.Mock(return_value=None)
             cog._joinwatch_verification.check_configuration = mock.AsyncMock()
@@ -139,7 +139,7 @@ class CaptchaCommandTests(unittest.IsolatedAsyncioTestCase):
             threshold = _ScalarSetting(5)
             cog = honeypot.Honeypot(_Bot(), _operational_support())
             cog.config = SimpleNamespace(guild=lambda _: SimpleNamespace(joinwatch_raid_threshold=threshold))
-            ctx = SimpleNamespace(bot=SimpleNamespace(), guild=object(), channel=object(), command=cog.joinwatch_raid_threshold,
+            ctx = moderator_context(guild=SimpleNamespace(id=10), command=cog.joinwatch_raid_threshold,
                                   clean_prefix="!", send=mock.AsyncMock())
             cog._channel_is_private = mock.Mock(return_value=False)
             await cog.joinwatch_raid_threshold(ctx, 10)
@@ -157,7 +157,7 @@ class CaptchaCommandTests(unittest.IsolatedAsyncioTestCase):
             window = _ScalarSetting(120)
             cog = honeypot.Honeypot(_Bot(), _operational_support())
             cog.config = SimpleNamespace(guild=lambda _: SimpleNamespace(joinwatch_raid_join_window_minutes=window))
-            ctx = SimpleNamespace(bot=SimpleNamespace(), guild=object(), channel=object(), command=cog.joinwatch_raid_window,
+            ctx = moderator_context(guild=SimpleNamespace(id=10), command=cog.joinwatch_raid_window,
                                   clean_prefix="!", send=mock.AsyncMock())
             cog._channel_is_private = mock.Mock(return_value=False)
             await cog.joinwatch_raid_window(ctx, 30)

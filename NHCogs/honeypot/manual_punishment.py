@@ -14,7 +14,7 @@ import discord
 from redbot.core import commands, modlog
 from redbot.core.utils.chat_formatting import pagify
 
-from NHCogs.command_reply import send_reply
+from NHCogs.command_reply import send_private_reply, send_reply
 from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as discord_text
 
@@ -984,9 +984,9 @@ async def _configured_role_nt(
     return setting, configured
 
 
-async def _send_pagified(ctx: Any, content: str) -> None:
+async def _send_pagified(ctx: Any, content: str, *, send=send_reply) -> None:
     for page in pagify(content, page_length=2_000, delims=["\n", ", "]):
-        await send_reply(ctx,
+        await send(ctx,
             page,
             allowed_mentions=discord.AllowedMentions.none(),
         )
@@ -1144,9 +1144,10 @@ async def role_nt_remove(cog: Any, ctx: Any, role: Any) -> None:
 
 
 async def role_nt_list(cog: Any, ctx: Any) -> None:
+    send = send_private_reply if cog._group_overview_is_private(ctx) else send_reply
     _, configured = await _configured_role_nt(cog, ctx.guild)
     if not configured:
-        await send_reply(ctx, discord_text("honeypot_manual_punishment.commands_and_controls.no_role_n_t_punishments_are_configured"))
+        await send(ctx, discord_text("honeypot_manual_punishment.commands_and_controls.no_role_n_t_punishments_are_configured"))
         return
     lines = []
     for role_id, entry in sorted(configured.items()):
@@ -1176,6 +1177,7 @@ async def role_nt_list(cog: Any, ctx: Any) -> None:
     await _send_pagified(
         ctx,
         discord_text("honeypot_manual_punishment.commands_and_controls.role_n_t_punishments") + "\n".join(lines),
+        send=send,
     )
 
 
@@ -1186,7 +1188,7 @@ async def show_status(cog: Any, ctx: Any) -> None:
     settings = GuildSettings.from_mapping(await cog.config.guild(ctx.guild).all())
     channel = ctx.guild.get_channel(settings.manual_evidence_channel)
     label = f"#{channel.name}" if channel is not None else discord_text("honeypot_manual_punishment.commands_and_controls.not_set")
-    await send_reply(ctx,
+    await send_private_reply(ctx,
         discord_text("honeypot_manual_punishment.commands_and_controls.manual_punishment_settings_private_audit_channel_configured", label=label, manual_punishment_roles_count=len(settings.manual_punishment_roles)),
         allowed_mentions=discord.AllowedMentions.none(),
     )

@@ -9,7 +9,7 @@ import discord
 from redbot.core import Config, commands
 from redbot.core.data_manager import cog_data_path
 
-from NHCogs.command_reply import send_reply
+from NHCogs.command_reply import send_private_reply, send_reply
 from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as discord_text
 from NHCogs.messages import message_doc
@@ -244,18 +244,18 @@ class OperationalSupport(commands.Cog):
     async def lag(self, ctx: commands.Context, state: str | None = None) -> None:
         self._require_private_configuration(ctx)
         if state is None:
-            await send_reply(ctx, loop_lag.summary_text())
+            await send_private_reply(ctx, loop_lag.summary_text())
             return
         word = state.strip().lower()
         if word == "on":
             deadline = await loop_lag.enable(self.bot, self.config)
-            await send_reply(ctx,
+            await send_private_reply(ctx,
                 discord_text("shared.loop_lag.enabled", deadline=loop_lag.format_deadline(deadline))
             )
             return
         if word == "off":
             await loop_lag.disable(self.config)
-            await send_reply(ctx, loop_lag.summary_text())
+            await send_private_reply(ctx, loop_lag.summary_text())
             return
         raise commands.UserFeedbackCheckFailure(discord_text("shared.operational_support.lag_usage"))
 
@@ -295,7 +295,7 @@ class OperationalSupport(commands.Cog):
                 value=maintainer_value,
                 inline=False,
             )
-        await send_reply(ctx, embed=embed, allowed_mentions=discord.AllowedMentions.none())
+        await send_private_reply(ctx, embed=embed, allowed_mentions=discord.AllowedMentions.none())
 
     @staticmethod
     def _require_private_configuration(ctx: commands.Context) -> None:
@@ -613,7 +613,7 @@ class OperationalSupport(commands.Cog):
 
     async def _send_log_request(self, channel, priority, publish, log_failure):
         try:
-            return await for_bot(self.bot).run_scoped(priority, ("messages", channel.id), publish)
+            return await for_bot(self.bot).run_message(priority, channel.id, publish)
         except discord.HTTPException as error:
             if log_failure:
                 log.exception("Failed to send voice log message to channel %s", channel.id)

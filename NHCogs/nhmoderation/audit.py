@@ -39,7 +39,6 @@ INVITE_REFRESH_SECONDS = 300
 AUDIT_ERROR_INTERVAL = 300
 MEMBER_LOCK_STRIPES = 64
 BAN_EVENT_GRACE_SECONDS = 0.25
-MAX_OPTIONAL_LOOKUPS = 8
 MAX_INTAKE_HANDLERS = 256
 _intake_token = ContextVar("audit_intake_token", default=None)
 _event_time = ContextVar("audit_event_time", default=None)
@@ -81,7 +80,7 @@ class ResourceChange(Generic[ChangeValue_co]):
 @dataclass(frozen=True)
 class Destination:
     channel: discord.TextChannel
-    permissions: discord.Permissions
+    permissions: discord.Permissions | None
     event: dict
     private: bool
     audit: AuditLog
@@ -97,7 +96,15 @@ class Destination:
 
     @property
     def embeds(self) -> bool:
-        return self.event.get("embeds", True) and self.permissions.embed_links
+        # Discord masks Embed Links during a send denial. Recheck it at publication.
+        return self.event.get("embeds", True) and (
+            self.permissions is None or not self.permissions.send_messages or self.permissions.embed_links
+        )
+
+    @property
+    def can_read_audit_log(self) -> bool:
+        return (self.guild.me is not None and self.guild.me.guild_permissions.view_audit_log
+                and self.permissions is not None and self.permissions.view_audit_log)
 
     def with_emoji(self, value: str) -> str:
         emoji = self.event.get("emoji")
@@ -156,10 +163,10 @@ def _track_intake(handler):
             await handler(self, *args, **kwargs)
             return
         if self._storage_offline:
-            await self._reject_intake(args, "audit storage unavailable")
+            await self._reject_intake(args, text("audit.delivery.storage_unavailable"))
             return
         if len(self._intake) >= MAX_INTAKE_HANDLERS:
-            await self._reject_intake(args, "intake capacity reached")
+            await self._reject_intake(args, text("audit.delivery.capacity"))
             return
         task = asyncio.current_task()
         self._intake.add(task)
@@ -230,7 +237,7 @@ class AuditLog:
             if self._closing:
                 return
             for guild_id, count in self._old_role_batches.items():
-                self.publisher._notice(guild_id, f"Audit delivery paused: {count} posts remain in the previous role queue")
+                self.publisher.notice(guild_id, text("audit.delivery.paused", count=count))
             await self.publisher.run()
         finally:
             if self._intake:
@@ -242,15 +249,29 @@ class AuditLog:
         self._stop_requested.set()
         if self._ready_wait is not None and not self._ready_wait.done():
             self._ready_wait.cancel()
-        self.publisher.stop()
-        for_bot(self.cog.bot).cancel_waiting(self.publisher._owned)
+        self.publisher.stop(for_bot(self.cog.bot))
         if self._publishing is not None:
             # A request already handed to discord.py can settle after cog unload.
             # A replacement publisher shares its route reservation.
             await asyncio.wait({self._publishing}, timeout=2)
 
     async def _report_delivery(self, guild_id, detail):
-        await self.cog.report_operational_error(guild_id=guild_id, action="deliver audit posts", error=RuntimeError(detail))
+        await self.cog.report_operational_error(
+            guild_id=guild_id, action=text("audit.delivery.publish"), error=RuntimeError(detail),
+        )
+
+    async def queue_summary(self, guild_id: int) -> str:
+        refused = self.unaccepted.get(guild_id, 0)
+        if not self._storage_offline:
+            try:
+                pending, held, age, size = await self.outbox.io(self.outbox.guild_status, guild_id)
+            except (sqlite3.Error, OSError, RuntimeError):
+                pass
+            else:
+                return text("audit.queue.status", pending=pending, held=held, age=age,
+                            kib=(size + 1023) // 1024, refused=refused,
+                            previous=self._old_role_batches.get(guild_id, 0))
+        return text("audit.queue.unavailable", refused=refused)
 
     async def _reject_intake(self, args, reason):
         source = next((arg for arg in args if hasattr(arg, "guild") or hasattr(arg, "guild_id") or hasattr(arg, "id")), None)
@@ -263,23 +284,23 @@ class AuditLog:
         self.unaccepted[guild_id] += 1
         guild = self.cog.bot.get_guild(guild_id)
         if guild is not None:
-            await self._report_audit_error(guild, "accept audit events", f"{reason}; {self.unaccepted[guild_id]} unaccepted since load")
+            await self._report_audit_error(
+                guild, text("audit.delivery.accept"),
+                text("audit.delivery.intake", reason=reason, count=self.unaccepted[guild_id]),
+            )
 
     async def _dispatch_message(self, guild_id, channel_id, nonce):
         payload = await self.outbox.io(self.outbox.inspect, nonce)
         if payload is None:
             return
-        # A full batch can become ready while its listener still has a lookup
-        # in flight. Let it commit its result before acquiring a Discord send slot.
-        for record in payload["events"]:
-            pending = self.outbox.active_lookups.get(record["id"])
-            if pending is not None:
-                await pending.wait()
+        await self.outbox.wait_for_lookups(payload["events"])
+        if self._closing:
+            return
         await self._resolve_role_records(guild_id, channel_id, nonce, payload)
         if self._closing:
             return
-        await for_bot(self.cog.bot).run_scoped(
-            Priority.AUDIT, ("messages", channel_id), self._publish_message, guild_id, channel_id, nonce
+        await for_bot(self.cog.bot).run_message(
+            Priority.AUDIT, channel_id, self._publish_message, guild_id, channel_id, nonce
         )
 
     async def _resolve_role_records(self, guild_id, channel_id, nonce, payload):
@@ -354,8 +375,6 @@ class AuditLog:
                 details = record["details"]
                 if (permits_sources(payload, record) and _policy_matches(record, event)
                         and event.get("enabled") and event.get("channel") == channel_id
-                        and not (details.get("lookup_closed")
-                                 and (details.get("requires_actor") or config["audit_ignored_moderators"]))
                         and record["subject"] not in config["audit_ignored_users"]
                         and details.get("actor") not in config["audit_ignored_moderators"]
                         and not (record["kind"] in BOT_EVENTS and details["bot"]
@@ -446,21 +465,23 @@ class AuditLog:
     async def destination(self, guild, name: str, event: dict, *sources) -> Destination | None:
         channel_id = event.get("channel")
         channel = guild.get_channel(channel_id) if channel_id is not None else None
-        action = f"route {name} audit"
+        action = text("audit.delivery.route", event=name)
         private = channel is not None and channel_is_private(guild, channel)
-        if channel is None or (name == "message_edit" and not private):
-            if name == "message_edit":
-                log.warning("Skipped message edit audit in guild %s: private destination %s is unavailable",
-                            guild.id, channel_id)
-            else:
-                await self._report_audit_error(
-                    guild, action, "Audit destination is unavailable", channel_id=channel_id,
-                )
+        permissions = channel.permissions_for(guild.me) if channel is not None and guild.me is not None else None
+        can_send = permissions is not None and permissions.view_channel and permissions.send_messages
+        if name == "message_edit" and not (private and can_send):
+            log.warning("Skipped message edit audit in guild %s: private destination %s is unavailable",
+                        guild.id, channel_id)
             return None
-        permissions = channel.permissions_for(guild.me) if guild.me is not None else None
-        if permissions is None or not permissions.view_channel or not permissions.send_messages:
+        if channel is None:
+            await self._report_audit_error(
+                guild, action, text("audit.delivery.unavailable"), channel_id=channel_id,
+            )
             return None
-        await self._recover_audit_error(guild, action)
+        # Queue other events during temporary permission loss. The publisher
+        # reports the denial and retries against the configured audience.
+        if can_send:
+            await self._recover_audit_error(guild, action)
         return Destination(channel, permissions, event, private, self, guild, name,
                            tuple(s for s in sources if s is not None), _event_time.get() or time())
 
@@ -512,32 +533,27 @@ class AuditLog:
                             tuple((s.id, _source_is_public(destination.guild, s)) for s in destination.sources),
                             destination.private, (destination.embeds, event.get("color"), event.get("emoji") or ""),
                             details, batchable, record_id)
-        pending = None
-        if record_id is not None and len(self.outbox.active_lookups) < MAX_OPTIONAL_LOOKUPS:
-            pending = self.outbox.active_lookups[record_id] = asyncio.Event()
-        try:
+        with self.outbox.track_lookup(record_id) as lookup_reserved:
             try:
                 nonce = await self.outbox.io(self.outbox.collect, record, entry_id, _intake_token.get())
             except (sqlite3.Error, OSError) as error:
-                reason = "audit storage is full" if "full" in str(error).lower() else "audit storage unavailable"
+                reason = (text("audit.delivery.storage_full") if "full" in str(error).lower()
+                          else text("audit.delivery.storage_unavailable"))
                 await self._reject_intake((destination.guild,), reason)
                 return
             self.publisher.wake()
             remaining = AUDIT_RECENCY.total_seconds() - max(0, time() - received_at)
-            if not nonce or pending is None or remaining <= 0:
+            if not nonce or not lookup_reserved or remaining <= 0:
                 return
-            updates, suppress = await asyncio.wait_for(enrich(), timeout=remaining)
-            updates["lookup_reserve"] = 0
-            await self.outbox.io(partial(self.outbox.resolve_record, intake=_intake_token.get()), nonce, record_id, updates, suppress)
-        except (discord.HTTPException, OSError, sqlite3.Error, asyncio.TimeoutError) as exc:
-            failure = type(exc).__name__
-        else:
-            return
-        finally:
-            if pending is not None:
-                self.outbox.active_lookups.pop(record_id)
-                pending.set()
-        await self._report_audit_error(destination.guild, "read optional audit details", failure)
+            try:
+                updates, suppress = await asyncio.wait_for(enrich(), timeout=remaining)
+                updates["lookup_reserve"] = 0
+                await self.outbox.io(partial(self.outbox.resolve_record, intake=_intake_token.get()), nonce, record_id, updates, suppress)
+            except (discord.HTTPException, OSError, sqlite3.Error, asyncio.TimeoutError) as exc:
+                failure = type(exc).__name__
+            else:
+                return
+        await self._report_audit_error(destination.guild, text("audit.delivery.lookup"), failure)
 
     async def _ignore_delete(self, config: dict, event: dict, message: discord.Message) -> bool:
         if _ignored_author(config, event, message.author):
@@ -627,7 +643,7 @@ class AuditLog:
         self, guild, destination: Destination, action: discord.AuditLogAction, target_id: int | str,
         *, use_gateway: bool = False, matches_change: Callable[[discord.AuditLogEntry], bool] | None = None,
     ) -> discord.AuditLogEntry | None:
-        if not (guild.me.guild_permissions.view_audit_log and destination.permissions.view_audit_log):
+        if not destination.can_read_audit_log:
             return None
         def unique_match(entries):
             matches = {
@@ -674,7 +690,7 @@ class AuditLog:
             return
         if added or removed:
             delta = {"added": [role.id for role in added], "removed": [role.id for role in removed]}
-            may_attribute = bool(guild.me.guild_permissions.view_audit_log and destination.permissions.view_audit_log)
+            may_attribute = destination.can_read_audit_log
             candidates = self._recent.get(guild.id, ()) if may_attribute else ()
             entry = await self._match_role_entry(candidates, guild.id, after.id, received_at, delta)
             if entry is not None and _ignored_moderator(config, entry):
@@ -787,7 +803,7 @@ class AuditLog:
         )
 
     async def _read_invites(self, guild) -> list[discord.Invite] | None:
-        action = "read audit invite counts"
+        action = text("audit.delivery.invites")
         try:
             invites = await for_bot(self.cog.bot).run_scoped(
                 Priority.AUDIT, ("invites", guild.id), guild.invites,

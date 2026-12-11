@@ -1025,7 +1025,7 @@ async def _on_member_update_locked(cog, before: discord.Member, after: discord.M
             )
             embed.set_thumbnail(url=after.display_avatar)
             try:
-                await for_bot(cog.bot).run(Priority.BACKGROUND, bait_channel.send,
+                await for_bot(cog.bot).send_message(Priority.BACKGROUND, bait_channel,
                     embed=embed,
                     allowed_mentions=discord.AllowedMentions.none(),
                 )

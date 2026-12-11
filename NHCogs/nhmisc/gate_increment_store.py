@@ -125,7 +125,13 @@ def classify_member_recovery(
         member.target_role_id
     }:
         return RecoveryAction.COMPLETE
-    if current_roles == set(member.expected_gate_role_ids):
+    expected = set(member.expected_gate_role_ids)
+    if current_roles == expected:
+        return RecoveryAction.RETRY
+    # Only a previously started swap may have both the original and new tier.
+    if (member.state in {MemberState.IN_PROGRESS, MemberState.FAILED}
+            and member.target_role_id is not None
+            and current_roles == expected | {member.target_role_id}):
         return RecoveryAction.RETRY
     return RecoveryAction.CONFLICT
 

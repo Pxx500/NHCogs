@@ -151,7 +151,7 @@ def _fixture(groups, count=7):
     guild = SimpleNamespace(id=123)
     members = {uid: SimpleNamespace(id=uid, guild=guild, bot=False, roles=[]) for uid in ids}
     guild.get_member = members.get
-    guild.get_channel = lambda _channel_id: SimpleNamespace(send=send)
+    guild.get_channel = lambda channel_id: SimpleNamespace(id=channel_id, send=send)
     lifecycle = _Lifecycle()
     cog = SimpleNamespace(bot=SimpleNamespace(), config=SimpleNamespace(guild=lambda _: cfg),
                           _joinwatch_verification=lifecycle, _case_store=_AuxiliaryStore(history))
@@ -565,7 +565,7 @@ class JoinwatchWaveTests(unittest.IsolatedAsyncioTestCase):
                         raise ConnectionError("reply lost")
                     return SimpleNamespace(id=1000)
 
-                guild.get_channel = lambda _: SimpleNamespace(send=unknown_send)
+                guild.get_channel = lambda channel_id: SimpleNamespace(id=channel_id, send=unknown_send)
                 owner = waves.JoinwatchWaves(cog)
                 preview = await owner.preview(guild, groups.GroupCriteria(3, 15, 6), 42, now=now)
                 await owner.confirm(guild, preview["id"], 42, True, now=now)

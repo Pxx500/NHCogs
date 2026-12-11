@@ -114,7 +114,7 @@ async def _publish_guild(
         return
     if stats.publication_message_id is not None:
         return
-    message = await for_bot(cog.bot).run(Priority.BACKGROUND, channel.send,
+    message = await for_bot(cog.bot).send_message(Priority.BACKGROUND, channel,
         embed=build_embed(report_date, stats, bot=cog.bot),
         allowed_mentions=discord.AllowedMentions.none(),
     )

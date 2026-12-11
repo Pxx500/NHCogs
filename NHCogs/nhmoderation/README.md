@@ -25,16 +25,17 @@ in the command channel.
 The edit log shows the text before and after each cached edit with a link to the message. An empty version is labeled `No text`. Long versions are shortened to fit in one entry. The deletion log
 records cached text and attachment names. Both logs show the author mention, user ID and source channel together.
 An uncached deletion shows the message ID when cache-only logging is disabled. Neither log sends attachment files. Public destinations receive deletions only from sources visible to everyone. Private threads are excluded.
-The edit listener writes a console diagnostic if its private destination is unavailable.
+If the private edit channel is missing, public or unwritable, the bot skips the edit and writes a console diagnostic without message content.
+For other events, the bot reports a missing destination through the configured error channel. When the destination exists but the bot temporarily lacks permission to send, it queues the event and retries until delivery or expiry.
+
 The first audit entry opens a ten-second window. Later activity does not extend it. A post can group different events for one subject or the same event type for up to three subjects. Each post holds up to five records. A full post, a change of source, destination, audience or display settings, or Discord's message length limit starts a new group. Some events, including invite and image entries, stay separate.
 
 For example, a member who joins and receives three roles can appear in one post when those events share a destination. Role additions and removals appear in order. Each change shows its moderator and private reason when available. If evidence identifying a moderator is ambiguous, their name is omitted.
 
 The publisher checks the configured destination, audience, ignore settings and permissions again before sending. Accepted entries survive a reload. If Discord may have accepted a post, the bot can retry with the same send identifier within 30 seconds of its first attempt. Once the post is held, retries stop and later posts continue automatically. If Discord later shows the bot its own message with the matching identifier in the expected server and channel, the bot removes the saved copy. Otherwise the record expires 24 hours after intake. This process requires no moderator action. `[p]nhmod audit queue` optionally shows counts in a private channel. See the [upgrade and rollback instructions](../../tools/discord-delivery-replay/README.md#upgrade-and-rollback) when switching versions.
-Other listeners report the routing problem through the configured operational error
-reporting path, which limits repeated alerts for the same route. These diagnostics omit message contents.
+
 Ignoring a category also ignores its channels and threads. Ignoring a moderator suppresses events
-attributed to that moderator. If Discord cannot identify who deleted a message or changed a role, the audit entry shows the change without naming a moderator. Public command logs show the command name and omit arguments.
+attributed to that moderator. If Discord cannot identify who deleted a message or changed a role, the audit entry shows the change without naming a moderator. Grouped command entries identify each caller. Public command logs show the command name and omit arguments.
 Private destinations can also receive full command text, audit reasons and invite codes.
 
 Event identifiers are case-insensitive:

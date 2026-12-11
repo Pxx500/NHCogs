@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+from tests.test_discord_admission import delivery
 from tests.test_nhmoderation_cog import loaded_nhmoderation
 
 
@@ -274,6 +275,33 @@ class AuditOutboxTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(self.module.UnconfirmedDelivery):
             self.store.begin_attempt(due[0][2])
         self.assertEqual(self.store.schedule(set(), 2)[0], [(1, 2, next_nonce)])
+
+    async def test_a_page_of_rate_limited_destinations_does_not_block_the_next_channel(self):
+        loop = asyncio.get_running_loop()
+        expiry = loop.time() + 60
+        ready_channel = self.module.ROUTE_PAGE_SIZE + 1
+        gate = delivery.DiscordAdmission(bucket_expiry=lambda scope: expiry if scope[1] != ready_channel else None)
+        for channel in range(1, ready_channel + 1):
+            self.append(channel=channel)
+        sent = asyncio.Event()
+
+        async def publish(part):
+            self.assertEqual(part.channel_id, ready_channel)
+            sent.set()
+            return SimpleNamespace(id=1, guild=SimpleNamespace(id=1), channel=SimpleNamespace(id=ready_channel))
+
+        async def dispatch(guild_id, channel_id, nonce):
+            await gate.run_scoped(delivery.Priority.AUDIT, ("messages", channel_id), self.store.deliver, nonce, publish)
+
+        publisher = self.module.AuditPublisher(self.store, dispatch, AsyncMock())
+        worker = asyncio.create_task(publisher.run())
+        try:
+            await asyncio.wait_for(sent.wait(), 2)
+        finally:
+            publisher.stop()
+            gate.close()
+            await asyncio.wait_for(worker, 2)
+        self.assertEqual(self.store.guild_status(1)[0], self.module.ROUTE_PAGE_SIZE)
 
     async def test_publisher_drains_other_channel_after_restart_while_first_is_waiting(self):
         slow = self.append(channel=7)

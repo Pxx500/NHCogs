@@ -10,6 +10,7 @@ import sqlite3
 import tempfile
 import typing
 import zipfile
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from time import perf_counter
@@ -18,7 +19,7 @@ import discord
 from redbot.core import commands
 from redbot.core.utils.chat_formatting import box
 
-from NHCogs.command_reply import send_reply
+from NHCogs.command_reply import channel_is_private, send_private_reply, send_reply
 from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as discord_text
 
@@ -1037,15 +1038,18 @@ async def imagescan_status(cog, ctx: commands.Context) -> None:
 
 
 async def imagescan_dump(cog, ctx: commands.Context) -> None:
+    if not channel_is_private(ctx.guild, ctx.channel):
+        raise commands.UserFeedbackCheckFailure(discord_text("shared.operational_support.private_only"))
     temp_root: Path | None = None
     try:
         temp_root, archives = await _imagescan_create_dump_archives(cog, ctx.guild.id)
         if not archives:
-            await send_reply(ctx, discord_text("honeypot_media.image_scan.no_image_scan_dump_files_were_created"))
+            await send_private_reply(ctx, discord_text("honeypot_media.image_scan.no_image_scan_dump_files_were_created"))
             return
-        await send_reply(ctx, discord_text("honeypot_media.image_scan.image_scan_dump_created_sending_file_s", count=len(archives)))
+        await send_private_reply(ctx, discord_text("honeypot_media.image_scan.image_scan_dump_created_sending_file_s", count=len(archives)))
         for archive in archives:
-            await send_reply(ctx, file=discord.File(archive))
+            with closing(discord.File(archive)) as attachment:
+                await send_private_reply(ctx, file=attachment)
     finally:
         if temp_root is not None:
             shutil.rmtree(temp_root, ignore_errors=True)

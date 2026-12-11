@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from tests.harness import moderator_context
 from tests.storage_loader import load_shared_storage
 
 PACKAGE_PATH = Path(__file__).parents[1] / "NHCogs" / "custom_commands"
@@ -512,11 +513,10 @@ class CommandUsageChartTests(unittest.IsolatedAsyncioTestCase):
                 view_channel=member != "everyone" or not private,
             ),
         )
-        return types.SimpleNamespace(
-            bot=types.SimpleNamespace(),
+        return moderator_context(
             guild=types.SimpleNamespace(id=1, name="Guild", default_role="everyone",
                                         get_channel_or_thread=lambda _: channel),
-            channel=channel, author="moderator", send=mock.AsyncMock(),
+            channel=channel, author=types.SimpleNamespace(id=99), send=mock.AsyncMock(),
             send_help=mock.AsyncMock(), command=cog.CustomCommands.comchart,
         )
 

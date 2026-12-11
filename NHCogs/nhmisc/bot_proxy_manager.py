@@ -213,7 +213,7 @@ class BotProxyWorkflowManager:
         sequence_key = (guild.id, moderator.id)
         session_number = self._session_sequences.get(sequence_key, 0) + 1
         self._session_sequences[sequence_key] = session_number
-        launcher = await for_bot(self.bot).run(Priority.REPLY, workspace.send,
+        launcher = await for_bot(self.bot).send_message(Priority.REPLY, workspace,
             discord_text('nhmisc_bot_proxy.bot_proxy_manager.opened_a_bot_proxy_session', moderator_mention=moderator.mention),
             allowed_mentions=_moderator_mention(moderator),
         )
@@ -221,7 +221,7 @@ class BotProxyWorkflowManager:
             name=f"bot-proxy-{moderator.display_name}-{session_number}"[:100],
             auto_archive_duration=60,
         )
-        placeholder = await for_bot(self.bot).run(Priority.REPLY, thread.send, discord_text('nhmisc_bot_proxy.bot_proxy_manager.opening_bot_proxy_session'))
+        placeholder = await for_bot(self.bot).send_message(Priority.REPLY, thread, discord_text('nhmisc_bot_proxy.bot_proxy_manager.opening_bot_proxy_session'))
         active = ActiveSession(uuid4().hex, guild.id, moderator.id, thread.id)
         session = BotProxyWorkflowSession(
             self,
@@ -426,7 +426,7 @@ class BotProxyWorkflowManager:
         if session is None:
             return False
         if not await self.enabled(session.guild):
-            await for_bot(self.bot).run(Priority.REPLY, session.thread.send,
+            await for_bot(self.bot).send_message(Priority.REPLY, session.thread,
                 discord_text('nhmisc_bot_proxy.bot_proxy_manager.bot_proxy_is_disabled'),
                 allowed_mentions=discord.AllowedMentions.none(),
             )

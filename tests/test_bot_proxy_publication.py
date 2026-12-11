@@ -80,7 +80,7 @@ def assert_user_only_mentions(test: unittest.TestCase, mentions: object) -> None
 class BotProxyPublisherTests(unittest.IsolatedAsyncioTestCase):
     async def test_bot_preview_is_exact_untracked_and_suppresses_mentions(self) -> None:
         preview = SimpleNamespace(id=300)
-        channel = SimpleNamespace(send=mock.AsyncMock(return_value=preview))
+        channel = SimpleNamespace(id=200, send=mock.AsyncMock(return_value=preview))
         store = SimpleNamespace(record_message=mock.AsyncMock())
         publisher = bot_proxy.BotProxyPublisher(SimpleNamespace(), store)
         draft = BotProxyDraft(

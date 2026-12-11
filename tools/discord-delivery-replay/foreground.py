@@ -60,7 +60,7 @@ class AuditLoad:
         return await self.channel.send(embed=discord.Embed.from_dict(part.payload), nonce=part.nonce)
 
     async def dispatch(self, guild_id, channel_id, nonce):
-        await self.gate.run_scoped(Priority.AUDIT, ("messages", channel_id), self.store.deliver, nonce, self.publish)
+        await self.gate.run_message(Priority.AUDIT, channel_id, self.store.deliver, nonce, self.publish)
         if len(self.wire.accepted) == self.queued:
             self.completed.set()
 
@@ -156,8 +156,8 @@ async def foreground(guild, gate, args):
         try:
             if args.direct:
                 await operation(*pos, **kwargs)
-            elif shared_reply:
-                await gate.run_scoped(p, ("messages", AUDIT), operation, *pos, **kwargs)
+            elif p == Priority.REPLY:
+                await gate.run_message(p, AUDIT if shared_reply else SOURCE, operation, *pos, **kwargs)
             else:
                 await gate.run(p, operation, *pos, **kwargs)
         finally:

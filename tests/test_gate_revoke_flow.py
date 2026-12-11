@@ -312,10 +312,20 @@ class GateRevokeExecutionTests(unittest.IsolatedAsyncioTestCase):
                 solo_role,
                 roles[nhmisc.GATE_TIER_ROLE_IDS[len(ordinals) - 1]],
             ),
-            edit=mock.AsyncMock(),
         )
+
+        async def add(role, **kwargs):
+            if role not in member.roles:
+                member.roles = (*member.roles, role)
+
+        async def remove(role, **kwargs):
+            member.roles = tuple(item for item in member.roles if item.id != role.id)
+
+        member.add_roles = mock.AsyncMock(side_effect=add)
+        member.remove_roles = mock.AsyncMock(side_effect=remove)
         guild = SimpleNamespace(
             id=10,
+            fetch_member=mock.AsyncMock(return_value=member),
             default_role=default_role,
             me=SimpleNamespace(
                 guild_permissions=SimpleNamespace(manage_roles=True),
@@ -355,16 +365,8 @@ class GateRevokeExecutionTests(unittest.IsolatedAsyncioTestCase):
 
         await cog._confirm_gate_revoke(interaction, view, compact=False)
 
-        member.edit.assert_awaited_once()
-        changed_role_ids = {role.id for role in member.edit.await_args_list[0].kwargs["roles"]}
-        self.assertEqual(
-            changed_role_ids,
-            {
-                500,
-                nhmisc.SINGLEPLAYER_GATE_COMPLETED_ROLE_ID,
-                nhmisc.GATE_TIER_ROLE_IDS[1],
-            },
-        )
+        self.assertEqual(member.add_roles.await_args.args[0].id, nhmisc.GATE_TIER_ROLE_IDS[1])
+        self.assertEqual(member.remove_roles.await_args.args[0].id, nhmisc.GATE_TIER_ROLE_IDS[2])
         self.assertEqual(
             tuple(award.ordinal for award in await store.get_active_stargates(10, 42)),
             (1, 3),
@@ -403,11 +405,8 @@ class GateRevokeExecutionTests(unittest.IsolatedAsyncioTestCase):
 
         await cog._confirm_gate_revoke(interaction, view, compact=True)
 
-        changed_role_ids = {role.id for role in member.edit.await_args.kwargs["roles"]}
-        self.assertEqual(
-            changed_role_ids,
-            {500, nhmisc.SINGLEPLAYER_GATE_COMPLETED_ROLE_ID},
-        )
+        member.add_roles.assert_not_awaited()
+        self.assertEqual(member.remove_roles.await_args.args[0].id, nhmisc.GATE_TIER_ROLE_IDS[0])
         self.assertEqual(await store.get_active_stargates(10, 42), ())
 
     async def test_stale_confirmation_does_not_change_discord_or_database(self):
@@ -421,7 +420,8 @@ class GateRevokeExecutionTests(unittest.IsolatedAsyncioTestCase):
 
         await cog._confirm_gate_revoke(interaction, view, compact=True)
 
-        member.edit.assert_not_awaited()
+        member.add_roles.assert_not_awaited()
+        member.remove_roles.assert_not_awaited()
         self.assertIn(
             "changed",
             interaction.edit_original_response.await_args.kwargs["embed"].description,
@@ -430,17 +430,149 @@ class GateRevokeExecutionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_discord_failure_leaves_database_unchanged(self):
         cog, interaction, member, _guild, store, awards, view = await self._fixture()
-        member.edit.side_effect = RuntimeError("Discord unavailable")
+        member.add_roles.side_effect = RuntimeError("Discord unavailable")
 
         await cog._confirm_gate_revoke(interaction, view, compact=True)
 
         self.assertEqual(await store.get_active_stargates(10, 42), awards)
 
+    async def test_failed_second_write_undoes_only_the_gate_swap(self):
+        cog, interaction, member, _guild, store, awards, view = await self._fixture()
+        first, second = nhmisc.GATE_TIER_ROLE_IDS[:2]
+        remove = member.remove_roles.side_effect
+
+        async def deny_first_removal(role, **kwargs):
+            if role.id == second:
+                raise nhmisc.discord.Forbidden()
+            await remove(role, **kwargs)
+
+        member.remove_roles.side_effect = deny_first_removal
+
+        await cog._confirm_gate_revoke(interaction, view, compact=True)
+
+        self.assertEqual(await store.get_active_stargates(10, 42), awards)
+        self.assertEqual({role.id for role in member.roles} & set(nhmisc.GATE_TIER_ROLE_IDS), {second})
+        self.assertEqual([call.args[0].id for call in member.add_roles.await_args_list], [first])
+        self.assertEqual([call.args[0].id for call in member.remove_roles.await_args_list], [second, first])
+        self.assertEqual(cog._authorized_gate_role_edits, {})
+
+    async def test_lost_grant_response_repairs_only_gate_roles_and_allows_retry(self):
+        cog, interaction, member, guild, store, awards, view = await self._fixture()
+        first, second = nhmisc.GATE_TIER_ROLE_IDS[:2]
+        add = member.add_roles.side_effect
+
+        async def lose_response(role, **kwargs):
+            await add(role, **kwargs)
+            member.roles = tuple(item for item in member.roles if item.id != 500)
+            member.roles += (SimpleNamespace(id=99),)
+            raise ConnectionResetError
+
+        member.add_roles.side_effect = lose_response
+        await cog._confirm_gate_revoke(interaction, view, compact=True)
+
+        guild.fetch_member.assert_awaited_once_with(member.id)
+        self.assertEqual(await store.get_active_stargates(10, 42), awards)
+        self.assertEqual({role.id for role in member.roles},
+                         {0, 99, second, nhmisc.SINGLEPLAYER_GATE_COMPLETED_ROLE_ID})
+        member.add_roles.side_effect = add
+        await cog._confirm_gate_revoke(interaction, view, compact=True)
+        self.assertEqual({role.id for role in member.roles},
+                         {0, 99, first, nhmisc.SINGLEPLAYER_GATE_COMPLETED_ROLE_ID})
+        self.assertEqual(len(await store.get_active_stargates(10, 42)), 1)
+
+    async def test_cancel_between_role_requests_repairs_the_intermediate_tier(self):
+        cog, interaction, member, guild, store, awards, view = await self._fixture()
+        original_roles = member.roles
+        queued = asyncio.Event()
+        ready = asyncio.Event()
+        ready.set()
+        cog.bot.http = SimpleNamespace(_global_over=ready)
+        add = member.add_roles.side_effect
+
+        async def pause_after_grant(role, **kwargs):
+            await add(role, **kwargs)
+            ready.clear()
+
+        member.add_roles.side_effect = pause_after_grant
+        gate = nhmisc.for_bot(cog.bot)
+        wait = gate._wait
+
+        async def record_wait(*args):
+            queued.set()
+            await wait(*args)
+
+        gate._wait = record_wait
+        operation = asyncio.create_task(cog._confirm_gate_revoke(interaction, view, compact=True))
+        await asyncio.wait_for(queued.wait(), 1)
+        operation.cancel()
+        ready.set()
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(operation, 2)
+
+        guild.fetch_member.assert_awaited_once_with(member.id)
+        self.assertEqual(member.roles, original_roles)
+        self.assertEqual(await store.get_active_stargates(10, 42), awards)
+        self.assertEqual(cog._authorized_gate_role_edits, {})
+
+    async def test_cancel_during_inflight_grant_waits_for_discord_before_repair(self):
+        cog, interaction, member, guild, store, awards, view = await self._fixture()
+        original_roles = member.roles
+        started = asyncio.Event()
+        proceed = asyncio.Event()
+        add = member.add_roles.side_effect
+
+        async def delayed_grant(role, **kwargs):
+            started.set()
+            await proceed.wait()
+            guild.fetch_member.assert_not_awaited()
+            await add(role, **kwargs)
+
+        member.add_roles.side_effect = delayed_grant
+        operation = asyncio.create_task(cog._confirm_gate_revoke(interaction, view, compact=True))
+        await asyncio.wait_for(started.wait(), 1)
+        operation.cancel()
+        proceed.set()
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(operation, 2)
+
+        guild.fetch_member.assert_awaited_once_with(member.id)
+        member.remove_roles.assert_awaited_once()
+        self.assertEqual(member.roles, original_roles)
+        self.assertEqual(await store.get_active_stargates(guild.id, member.id), awards)
+
+    async def test_cancel_during_commit_keeps_the_committed_tier(self):
+        cog, interaction, member, guild, store, _, view = await self._fixture()
+        started = asyncio.Event()
+        proceed = asyncio.Event()
+        revoke = store.revoke_stargate
+
+        async def pending_commit(*args, **kwargs):
+            started.set()
+            await proceed.wait()
+            return await revoke(*args, **kwargs)
+
+        store.revoke_stargate = pending_commit
+        operation = asyncio.create_task(cog._confirm_gate_revoke(interaction, view, compact=True))
+        await asyncio.wait_for(started.wait(), 1)
+        operation.cancel()
+        proceed.set()
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(operation, 2)
+
+        self.assertEqual(len(await store.get_active_stargates(guild.id, member.id)), 1)
+        self.assertEqual({role.id for role in member.roles} & set(nhmisc.GATE_TIER_ROLE_IDS),
+                         {nhmisc.GATE_TIER_ROLE_IDS[0]})
+        member.add_roles.assert_awaited_once()
+        member.remove_roles.assert_awaited_once()
+
     async def test_transaction_conflict_restores_original_discord_roles(self):
         cog, interaction, member, _guild, store, awards, view = await self._fixture()
 
-        async def change_proof_after_role_edit(**_kwargs):
-            if member.edit.await_count == 1:
+        remove = member.remove_roles.side_effect
+
+        async def change_proof_after_role_edit(role, **kwargs):
+            await remove(role, **kwargs)
+            if member.remove_roles.await_count == 1:
                 await store.replace_stargate_proof_links(
                     10,
                     42,
@@ -448,15 +580,13 @@ class GateRevokeExecutionTests(unittest.IsolatedAsyncioTestCase):
                     expected_proofs={1: StargateProof(1, 20, 101)},
                 )
 
-        member.edit.side_effect = change_proof_after_role_edit
+        member.remove_roles.side_effect = change_proof_after_role_edit
 
         await cog._confirm_gate_revoke(interaction, view, compact=True)
 
-        self.assertEqual(member.edit.await_count, 2)
-        restored_role_ids = {
-            role.id for role in member.edit.await_args_list[1].kwargs["roles"]
-        }
-        self.assertEqual(restored_role_ids, {role.id for role in member.roles} - {0})
+        first, second = nhmisc.GATE_TIER_ROLE_IDS[:2]
+        self.assertEqual([call.args[0].id for call in member.add_roles.await_args_list], [first, second])
+        self.assertEqual([call.args[0].id for call in member.remove_roles.await_args_list], [second, first])
         self.assertEqual(len(await store.get_active_stargates(10, 42)), len(awards))
 
     async def test_two_concurrent_confirms_can_revoke_only_once(self):
@@ -479,7 +609,8 @@ class GateRevokeExecutionTests(unittest.IsolatedAsyncioTestCase):
             cog._confirm_gate_revoke(second_interaction, second_view, compact=True),
         )
 
-        self.assertEqual(member.edit.await_count, 1)
+        member.add_roles.assert_awaited_once()
+        member.remove_roles.assert_awaited_once()
         self.assertEqual(len(await store.get_active_stargates(10, 42)), 1)
 
 

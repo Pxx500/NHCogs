@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import mock
 
-from tests.harness import SQLiteLiveMap, _isolated_honeypot_modules
+from tests.harness import SQLiteLiveMap, _isolated_honeypot_modules, moderator_context
 from tests.operations.test_role_apply import RoleApplyHandlerTests
 from tests.test_joinwatch_rejoin import _Embed
 from tests.test_manual_punishment import _CommandTree, _source_message
@@ -408,7 +408,7 @@ class VerificationLifecycleTests(unittest.IsolatedAsyncioTestCase):
             cog._missing_action_permission = mock.Mock(return_value=None)
             channels[88].send = mock.AsyncMock()
             channels[88].overwrites_for = mock.Mock(return_value=SimpleNamespace(view_channel=None, read_message_history=None))
-            ctx = SimpleNamespace(bot=SimpleNamespace(), guild=guild, channel=channels[89], author=SimpleNamespace(id=99), send=mock.AsyncMock())
+            ctx = moderator_context(guild=guild, channel=channels[89], author=SimpleNamespace(id=99), send=mock.AsyncMock())
             try:
                 with mock.patch.object(runtime.owner, "_audit", mock.AsyncMock()):
                     await honeypot.Honeypot.captcha_member(cog, ctx, 20, 404, 21, 20)

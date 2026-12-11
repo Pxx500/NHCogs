@@ -869,7 +869,7 @@ class BotProxyWorkflowSession:
         try:
             permissions = message.channel.permissions_for(message.author)
             if not permissions.manage_messages:
-                await for_bot(self.manager.bot).run(Priority.REPLY, self.thread.send,
+                await for_bot(self.manager.bot).send_message(Priority.REPLY, self.thread,
                     discord_text('nhmisc_bot_proxy.bot_proxy_workflow.you_need_manage_messages_permission'),
                     allowed_mentions=_no_mentions(),
                 )
@@ -934,7 +934,7 @@ class BotProxyWorkflowSession:
 
     async def _show_input_error(self, content: str) -> None:
         if self._input_interaction is None:
-            await for_bot(self.manager.bot).run(Priority.REPLY, self.thread.send, content, allowed_mentions=_no_mentions())
+            await for_bot(self.manager.bot).send_message(Priority.REPLY, self.thread, content, allowed_mentions=_no_mentions())
             return
         await self._input_interaction.edit_original_response(content=content, view=None)
 
@@ -1007,7 +1007,7 @@ class BotProxyWorkflowSession:
         if destination.message_id is not None:
             self.persistent_messaging = False
         await self.refresh()
-        await for_bot(self.manager.bot).run(Priority.REPLY, self.thread.send,
+        await for_bot(self.manager.bot).send_message(Priority.REPLY, self.thread,
             discord_text('nhmisc_bot_proxy.bot_proxy_workflow.destination_updated', mention=self.moderator.mention),
             allowed_mentions=_moderator_mention(self.moderator),
         )
@@ -1039,7 +1039,7 @@ class BotProxyWorkflowSession:
                     channel=self.thread,
                 )
                 confirm_view = ConfirmSendingView(self)
-                control = await for_bot(self.manager.bot).run(Priority.REPLY, self.thread.send,
+                control = await for_bot(self.manager.bot).send_message(Priority.REPLY, self.thread,
                     discord_text('nhmisc_bot_proxy.bot_proxy_workflow.confirm_this_exact_bot_proxy_message'),
                     view=confirm_view,
                     allowed_mentions=_no_mentions(),

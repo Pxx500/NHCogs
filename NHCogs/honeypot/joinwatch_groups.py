@@ -417,7 +417,7 @@ class JoinwatchGroups:
                     deferred.add(guild_id)
                     continue
                 heading = discord_text(_RAID_NOTICE_MESSAGES[notice])
-                await for_bot(self.cog.bot).run(Priority.REPLY, channel.send, heading, allowed_mentions=discord.AllowedMentions.none())
+                await for_bot(self.cog.bot).send_message(Priority.REPLY, channel, heading, allowed_mentions=discord.AllowedMentions.none())
                 await asyncio.to_thread(store.acknowledge_raid_notice, notice_id)
             except Exception:
                 logging.getLogger(__name__).exception("Could not publish raid notice for guild %s", guild_id)

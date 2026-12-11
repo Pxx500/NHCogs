@@ -820,7 +820,7 @@ class WorkflowSession:
         try:
             outcome = self.draft.process_message(message.content)
         except WorkflowInputError as error:
-            await for_bot(self._manager.bot).run(Priority.REPLY, self.thread.send,
+            await for_bot(self._manager.bot).send_message(Priority.REPLY, self.thread,
                 str(error),
                 allowed_mentions=discord.AllowedMentions.none(),
                 delete_after=15,
@@ -884,7 +884,7 @@ class WorkflowSession:
             return
         self._close(msg("custom_commands.workflows.saved"))
         retained = await complete_editor_save(
-            self.thread, receipt, subject, self.opener_id, saved.revision, bot=self._manager.bot
+            self.thread, receipt, subject, self.opener_id, saved.revision, support=self._manager.support
         )
         if retained:
             await self._archive(retained)
@@ -1016,7 +1016,7 @@ class WorkflowManager:
             report_cleanup_error=report_cleanup_error,
         ) as thread:
             session = WorkflowSession(self, thread=thread, opener=ctx.author, draft=draft)
-            session.dashboard = await for_bot(self.bot).run(Priority.REPLY, thread.send,
+            session.dashboard = await for_bot(self.bot).send_message(Priority.REPLY, thread,
                 embed=session.render_embed(),
                 view=session.view,
                 allowed_mentions=discord.AllowedMentions.none(),

@@ -192,7 +192,7 @@ class Editor(discord.ui.View):
                 msg("trigger.editor.saved_subject", subject=subject, id=saved.id),
                 self.owner,
                 saved.revision,
-                bot=self.cog.bot,
+                support=self.cog.support,
             )
             if retained:
                 await self._archive(retained)

@@ -452,7 +452,7 @@ async def publish_public_result(
             discord_text("honeypot_manual_punishment.publication.failed_because_the_configured_channel_is_unavailable"),
         )
     try:
-        await for_bot(bot).run(Priority.REPLY, destination.send,
+        await for_bot(bot).send_message(Priority.REPLY, destination,
             content,
             allowed_mentions=discord.AllowedMentions(
                 everyone=False,

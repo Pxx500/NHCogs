@@ -3,7 +3,7 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-from tests.harness import _operational_support
+from tests.harness import _operational_support, moderator_context
 from tests.test_nhmoderation_cog import _OverviewEmbed, loaded_nhmoderation
 
 
@@ -86,7 +86,10 @@ class ReactionPresetTests(unittest.IsolatedAsyncioTestCase):
         with loaded_nhmoderation() as module:
             subject, ctx, guild, channel = self._world(module)
             guild.default_role = object()
-            ctx.channel = SimpleNamespace(permissions_for=lambda _: SimpleNamespace(view_channel=False))
+            ctx = moderator_context(
+                guild=guild, send=ctx.send,
+                channel=SimpleNamespace(permissions_for=lambda _: SimpleNamespace(view_channel=False)),
+            )
             destination = SimpleNamespace(id=21, name="auto-mod", guild=guild, mention="<#21>", send=mock.AsyncMock())
             destination.permissions_for = lambda role: SimpleNamespace(view_channel=role is guild.me, send_messages=True)
             ctx.guild.get_channel = {20: channel, 21: destination}.get

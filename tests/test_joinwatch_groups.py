@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-from tests.harness import _isolated_honeypot_modules
+from tests.harness import _isolated_honeypot_modules, moderator_context
 
 
 class _Value:
@@ -136,11 +136,12 @@ class JoinwatchHistoryTests(unittest.IsolatedAsyncioTestCase):
         with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)):
             command = importlib.import_module("NHCogs.honeypot.joinwatch_commands")
             member = SimpleNamespace(id=1)
-            guild = SimpleNamespace(unavailable=False, chunked=False, members=[], member_count=1)
+            guild = SimpleNamespace(id=10, unavailable=False, chunked=False, members=[], member_count=1)
             cog = SimpleNamespace(_channel_is_private=lambda *_: True,
                                   _joinwatch_groups=SimpleNamespace(rebuild_history=AsyncMock(return_value=(1, 0, 0))))
-            bot = SimpleNamespace(intents=SimpleNamespace(members=True), _nhcogs_gateway_grants={"members": True})
-            ctx = SimpleNamespace(guild=guild, channel=object(), bot=bot, send=AsyncMock())
+            ctx = moderator_context(guild=guild, send=AsyncMock())
+            ctx.bot.intents = SimpleNamespace(members=True)
+            ctx.bot._nhcogs_gateway_grants = {"members": True}
             guild.chunk = AsyncMock()
             with self.assertRaisesRegex(command.commands.UserFeedbackCheckFailure, "incomplete"):
                 await command.history_rebuild(cog, ctx)
@@ -158,13 +159,16 @@ class JoinwatchHistoryTests(unittest.IsolatedAsyncioTestCase):
 
             drifted_members = [SimpleNamespace(id=idx) for idx in range(1, 11)]
             drifted_guild = SimpleNamespace(
+                id=11,
                 unavailable=False,
                 chunked=False,
                 members=[],
                 member_count=11,
                 chunk=AsyncMock(return_value=drifted_members),
             )
-            drifted_ctx = SimpleNamespace(guild=drifted_guild, channel=object(), bot=bot, send=AsyncMock())
+            drifted_ctx = moderator_context(guild=drifted_guild, send=AsyncMock())
+            drifted_ctx.bot.intents = ctx.bot.intents
+            drifted_ctx.bot._nhcogs_gateway_grants = ctx.bot._nhcogs_gateway_grants
             cog._joinwatch_groups.rebuild_history.reset_mock()
             await command.history_rebuild(cog, drifted_ctx)
             cog._joinwatch_groups.rebuild_history.assert_awaited_once_with(
@@ -213,7 +217,7 @@ class JoinwatchHistoryTests(unittest.IsolatedAsyncioTestCase):
                                   joinwatch_raid_threshold=_Value(5), joinwatch_raid_join_window_minutes=_Value(120), captcha_log_channel=_Value(55))
             store = _history_store(directory)
             guild = SimpleNamespace(id=123)
-            channel = SimpleNamespace(send=AsyncMock())
+            channel = SimpleNamespace(id=55, send=AsyncMock())
             bot = SimpleNamespace(get_guild=lambda _: guild, cog_disabled_in_guild=AsyncMock(return_value=False))
             cog = SimpleNamespace(config=SimpleNamespace(guild=lambda _: cfg), _case_store=store, bot=bot,
                                   _get_text_channel_or_thread=lambda _, cid: channel if cid == 55 else None,
@@ -302,7 +306,7 @@ class JoinwatchHistoryTests(unittest.IsolatedAsyncioTestCase):
             groups = importlib.import_module("NHCogs.honeypot.joinwatch_groups")
             store = _history_store(directory)
             guild = SimpleNamespace(id=123)
-            channel = SimpleNamespace(send=AsyncMock())
+            channel = SimpleNamespace(id=55, send=AsyncMock())
             cfg = SimpleNamespace(captcha_log_channel=_Value(55))
             bot = SimpleNamespace(get_guild=lambda _: guild, cog_disabled_in_guild=AsyncMock(return_value=False))
             cog = SimpleNamespace(bot=bot, config=SimpleNamespace(guild=lambda _: cfg), _case_store=store,

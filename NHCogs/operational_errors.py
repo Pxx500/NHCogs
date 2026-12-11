@@ -343,7 +343,7 @@ class OperationalErrorReporter:
             return await current.send(content, file=file, allowed_mentions=allowed_mentions)
 
         destination_id = channel.id if channel is not None else channel_id
-        return await for_bot(self._bot).run_scoped(Priority.REPLY, ("messages", destination_id), publish)
+        return await for_bot(self._bot).run_message(Priority.REPLY, destination_id, publish)
 
     @staticmethod
     def _format_context(failure: OperationalFailure) -> str | None:

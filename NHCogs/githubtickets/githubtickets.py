@@ -10,7 +10,7 @@ from redbot.core import Config, commands
 from redbot.core.bot import Red
 from redbot.core.data_manager import cog_data_path
 
-from NHCogs.command_reply import send_interaction_reply, send_reply
+from NHCogs.command_reply import send_interaction_reply, send_private_reply, send_reply
 from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.gateway_capabilities import GatewayCapabilityUnavailable, require
 from NHCogs.messages import message as catalog_text
@@ -477,8 +477,8 @@ class GitHubTickets(commands.Cog):
             channel = self.bot.get_channel(guild_settings.log_channel_id)
             if channel is None:
                 return
-            await for_bot(self.bot).run_scoped(
-                Priority.BACKGROUND, ("messages", channel.id), channel.send,
+            await for_bot(self.bot).send_message(
+                Priority.BACKGROUND, channel,
                 presentation.finished_ticket_log(
                     title=ticket.pr_title,
                     url=ticket.pr_url,
@@ -825,7 +825,7 @@ class GitHubTickets(commands.Cog):
                 direct_response_seconds=guild_settings.direct_response_seconds,
             )
         for chunk in presentation.message_chunks(content):
-            await send_reply(
+            await send_private_reply(
                 ctx, chunk,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
@@ -954,7 +954,7 @@ class GitHubTickets(commands.Cog):
         )
         channel_id = getattr(guild_settings, raw_key)
         text = missing if channel_id is None else catalog_text("githubtickets.show_text_channel", label=label, channel_id=channel_id)
-        await send_reply(
+        await send_private_reply(
             ctx, text,
             allowed_mentions=discord.AllowedMentions.none(),
         )
@@ -1302,4 +1302,4 @@ class GitHubTickets(commands.Cog):
                 enabled=automatic_pings, users=[line for _, _, line in users]
             )
         for page in pages:
-            await send_reply(ctx, page, allowed_mentions=discord.AllowedMentions.none())
+            await send_private_reply(ctx, page, allowed_mentions=discord.AllowedMentions.none())

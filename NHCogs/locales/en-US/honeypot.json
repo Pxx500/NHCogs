@@ -290,7 +290,7 @@
   "help.imagescan_detector_threshold": "Set maximum image hash distance",
   "help.imagescan_detector_toggle": "Enable or disable production image detection",
   "help.imagescan_dropfile": "Remove a stored image file while keeping its hashes active",
-  "help.imagescan_dump": "Export image shadow-review events and copied files",
+  "help.imagescan_dump": "Export image shadow-review events and copied files in a private moderator channel",
   "help.imagescan_import_tp_zip": "Import true-positive scam images from attached zip files",
   "help.imagescan_model_rebuild": "Recompute image detector threshold state",
   "help.imagescan_remove": "Remove an image sample and its stored file from the active dataset",

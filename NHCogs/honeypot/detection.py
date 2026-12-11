@@ -23,7 +23,7 @@ import discord
 from redbot.core import commands, modlog
 from redbot.core.utils.chat_formatting import box
 
-from NHCogs.command_reply import send_reply
+from NHCogs.command_reply import send_private_reply, send_reply
 from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as discord_text
 
@@ -268,7 +268,7 @@ async def _send_config_dump(
     entries: list[tuple[str, typing.Any]],
 ) -> None:
     lines = [f"{label}: {value}" for label, value in entries]
-    await send_reply(ctx, discord_text("honeypot_detection.moderation.section_heading", title=title) + box("\n".join(lines)))
+    await send_private_reply(ctx, discord_text("honeypot_detection.moderation.section_heading", title=title) + box("\n".join(lines)))
 
 
 def _dry_run_label(cog, action: str) -> str:
@@ -1938,7 +1938,7 @@ async def punishment_mute_role(cog, ctx: commands.Context, role: discord.Role | 
             return
         v = await cog.config.guild(ctx.guild).mute_role()
         r = ctx.guild.get_role(v) if v else None
-        await send_reply(ctx, discord_text("honeypot_detection.moderation.mute_role_2", role=r.mention if r else discord_text("honeypot_detection.moderation.not_set")))
+        await send_private_reply(ctx, discord_text("honeypot_detection.moderation.mute_role_2", role=r.mention if r else discord_text("honeypot_detection.moderation.not_set")))
     else:
         await cog.config.guild(ctx.guild).mute_role.set(role.id)
         await send_reply(ctx, discord_text("honeypot_detection.moderation.mute_role_set_to", role_mention=role.mention))
@@ -2208,7 +2208,7 @@ async def role(cog, ctx: commands.Context, role: discord.Role | str | None = Non
             return
         v = await cog.config.guild(ctx.guild).baitrole_id()
         r = ctx.guild.get_role(v) if v else None
-        await send_reply(ctx, discord_text("honeypot_detection.moderation.bait_role_2", role=r.mention if r else discord_text("honeypot_detection.moderation.not_set")))
+        await send_private_reply(ctx, discord_text("honeypot_detection.moderation.bait_role_2", role=r.mention if r else discord_text("honeypot_detection.moderation.not_set")))
     else:
         await cog.config.guild(ctx.guild).baitrole_id.set(role.id)
         await send_reply(ctx, discord_text("honeypot_detection.moderation.bait_role_set_to", role_mention=role.mention))

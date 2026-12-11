@@ -1083,7 +1083,7 @@ class JoinwatchVerification:
             channel_id = await self.cog.config.guild(guild).get_raw("captcha_log_channel")
             channel = self.cog._get_text_channel_or_thread(guild, channel_id) if channel_id else None
             if channel is not None and self.cog._channel_is_private(guild, channel):
-                await for_bot(self.cog.bot).run(Priority.REPLY, channel.send,
+                await for_bot(self.cog.bot).send_message(Priority.REPLY, channel,
                     discord_text("honeypot_joinwatch.verification.joinwatch_restarted_active_verification_deadline_s_are", count=count, grace_until=grace_until),
                     allowed_mentions=discord.AllowedMentions.none(),
                 )

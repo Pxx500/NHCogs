@@ -246,7 +246,7 @@ class MessageTriggers(commands.Cog):
             ctx, msg("trigger.cog.editor_title"), report_cleanup_error=report_cleanup_error
         ) as thread:
             editor = Editor(self, ctx.author.id, thread, draft)
-            editor.message = await for_bot(self.bot).run_scoped(Priority.REPLY, ("messages", thread.id), thread.send,
+            editor.message = await for_bot(self.bot).send_message(Priority.REPLY, thread,
                 embed=editor.dashboard_embed(), view=editor, allowed_mentions=QUIET
             )
         self.editors.add(editor)
@@ -537,6 +537,6 @@ class MessageTriggers(commands.Cog):
                 self.last_sent[shared_key] = self.last_sent[rule_key] = monotonic()
 
             try:
-                await for_bot(self.bot).run_scoped(Priority.BACKGROUND, ("messages", channel.id), publish)
+                await for_bot(self.bot).run_message(Priority.BACKGROUND, channel.id, publish)
             except discord.HTTPException:
                 return

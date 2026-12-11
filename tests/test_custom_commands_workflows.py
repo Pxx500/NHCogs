@@ -321,11 +321,27 @@ class WorkflowDraftTests(unittest.TestCase):
 
 
 def editor_log_support():
-    channel = SimpleNamespace(guild=SimpleNamespace(id=100, filesize_limit=10_485_760), send=mock.AsyncMock())
-    return SimpleNamespace(bot=SimpleNamespace(), require_private_log_channel=mock.AsyncMock(return_value=channel))
+    channel = SimpleNamespace(id=20, guild=SimpleNamespace(id=100, filesize_limit=10_485_760), send=mock.AsyncMock())
+    bot = SimpleNamespace(get_guild=mock.Mock(return_value=channel.guild))
+    return SimpleNamespace(bot=bot, require_private_log_channel=mock.AsyncMock(return_value=channel))
 
 
 class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_editor_stops_before_uploading_a_copy_when_the_log_becomes_public(self):
+        support = editor_log_support()
+        channel = support.require_private_log_channel.return_value
+        thread = SimpleNamespace(id=10, guild=channel.guild)
+
+        async def change_visibility(*args, **kwargs):
+            support.require_private_log_channel.side_effect = workflows.commands.UserFeedbackCheckFailure("public")
+            return channel.send.return_value
+
+        channel.send.side_effect = change_visibility
+        with self.assertRaises(workflows.commands.UserFeedbackCheckFailure):
+            async with workflows.record_editor_save(support, thread, 42, "command", before=None, after={"name": "new"}):
+                self.fail("An incomplete private log must prevent the save")
+        channel.send.assert_awaited_once()
+
     def test_invalid_argument_indices_fit_in_the_thread_dashboard(self):
         first = 10 ** 128
         content = f"{{{first}}} {{{first + 9}}}"
@@ -1342,8 +1358,7 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
         )
 
         session.touch()
-        await asyncio.sleep(0)
-        await asyncio.sleep(0)
+        await asyncio.wait_for(session._timeout_task, 2)
 
         self.assertTrue(session.finished)
         self.assertEqual(session.status, "Timed out")
@@ -1374,8 +1389,7 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
         )
 
         session.touch()
-        await asyncio.sleep(0)
-        await asyncio.sleep(0)
+        await asyncio.wait_for(session._timeout_task, 2)
 
         self.assertTrue(session.finished)
         manager.remove.assert_called_once_with(10)

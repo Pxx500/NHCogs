@@ -195,7 +195,7 @@ class BotProxyPublisher:
         if draft.content is None:
             raise RuntimeError("validated Bot Proxy draft has no content")
         if draft.identity.kind is IdentityType.BOT:
-            return await for_bot(self.bot).run(Priority.REPLY, channel.send,
+            return await for_bot(self.bot).send_message(Priority.REPLY, channel,
                 content=draft.content,
                 allowed_mentions=_no_mentions(),
             )
@@ -211,12 +211,12 @@ class BotProxyPublisher:
         if destination is None or draft.content is None:
             raise RuntimeError("validated Bot Proxy draft is incomplete")
         if destination.message_id is None:
-            return await for_bot(self.bot).run(Priority.REPLY, channel.send,
+            return await for_bot(self.bot).send_message(Priority.REPLY, channel,
                 content=draft.content,
                 allowed_mentions=_user_only_mentions(),
             )
         source_message = await for_bot(self.bot).run(Priority.REPLY, channel.fetch_message, destination.message_id)
-        return await for_bot(self.bot).run(Priority.REPLY, source_message.reply,
+        return await for_bot(self.bot).run_message(Priority.REPLY, channel.id, source_message.reply,
             content=draft.content,
             allowed_mentions=_user_only_mentions(),
             mention_author=False,

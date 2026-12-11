@@ -2,17 +2,18 @@
 
 import asyncio
 import json
+from http import HTTPStatus
 from importlib.util import find_spec
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import discord
-from fixtures import AUDIT, SOURCE, guild_payload
+from fixtures import AUDIT, SOURCE, TARGET, guild_payload
 from redbot.__main__ import parse_cli_flags
 from redbot.core import data_manager
 from redbot.core.bot import Red
-from wire import Wire
+from wire import COOLDOWN, Wire
 
 from NHCogs.discord_admission import Priority, _bucket_expiry, for_bot
 from NHCogs.traffic.transport import TrafficObserver
@@ -29,6 +30,40 @@ class ExhaustedChannel(Wire):
                 "X-RateLimit-Reset-After": "0.5",
             })
         return response
+
+
+class LimitedLookup(Wire):
+    def limit_response(self, name, status, payload):
+        if name == "audit-lookup" and not self.fault_injected:
+            self.fault_injected = True
+            return HTTPStatus.TOO_MANY_REQUESTS, {"global": True, "retry_after": COOLDOWN}
+        return status, payload
+
+
+async def check_cancelled_lookup():
+    wire = LimitedLookup("quiet")
+    async with wire.serve() as connector, discord.Client(intents=discord.Intents.none(), connector=connector) as bot:
+        state = bot._connection
+        state.user = discord.ClientUser(state=state, data=await bot.http.static_login("offline-only"))
+        guild = discord.Guild(state=state, data=guild_payload())
+        gate = for_bot(bot)
+
+        async def read():
+            return [entry async for entry in guild.audit_logs(limit=5)]
+
+        async with asyncio.timeout(3):
+            lookup = asyncio.create_task(gate.run_scoped(Priority.AUDIT, ("audit-log", guild.id), read))
+            while bot.http._global_over.is_set():  # noqa: ASYNC110 - wait until the client owns the retry
+                await asyncio.sleep(.001)
+            lookup.cancel()
+            result, = await asyncio.gather(lookup, return_exceptions=True)
+            assert isinstance(result, asyncio.CancelledError)
+            await gate.run(Priority.ENFORCEMENT, guild.ban, discord.Object(id=TARGET), delete_message_seconds=0)
+            while gate._active:  # noqa: ASYNC110 - the lookup retry can finish after the ban
+                await asyncio.sleep(.001)
+        assert bot.http._global_over.is_set()
+        assert [event["status"] for event in wire.events if event["name"] == "audit-lookup"] == [429, 200]
+        assert sum(event["name"] == "ban" for event in wire.events) == 1
 
 
 async def check_bucket(observer_enabled):
@@ -106,6 +141,8 @@ async def check_red_reload(work):
 
 
 async def main():
+    await check_cancelled_lookup()
+    print("An abandoned audit lookup completed its global retry and the ban reached the server")
     for enabled in (False, True):
         names = await check_bucket(enabled)
         print(f"discord.py {discord.__version__}, observer={enabled}: {names}")

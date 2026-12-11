@@ -3,6 +3,7 @@ import types
 import unittest
 from unittest import mock
 
+from tests.harness import moderator_context
 from tests.test_chatchart import load_nhmisc_module
 from tests.test_forum_autopin import make_support
 
@@ -100,8 +101,7 @@ class ConfigurationStatusTests(unittest.IsolatedAsyncioTestCase):
             default_role=object(),
             get_channel=self.channels.get,
         )
-        self.ctx = types.SimpleNamespace(
-            bot=types.SimpleNamespace(),
+        self.ctx = moderator_context(
             guild=self.guild,
             channel=FakeInvocationChannel(public=False),
             clean_prefix="!",

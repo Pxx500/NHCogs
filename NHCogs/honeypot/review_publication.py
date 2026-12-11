@@ -971,7 +971,7 @@ async def _upsert_case_timeline_text(
     if evidence_batch:
         send_kwargs["files"] = _case_timeline_discord_files(evidence_batch)
     try:
-        message = await for_bot(cog.bot).run(Priority.BACKGROUND, thread.send,
+        message = await for_bot(cog.bot).send_message(Priority.BACKGROUND, thread,
             content,
             **send_kwargs,
             allowed_mentions=discord.AllowedMentions.none(),
@@ -1286,7 +1286,7 @@ async def _publish_case_timeline(
                 continue
             files = _case_timeline_discord_files(batch)
             try:
-                published = await for_bot(cog.bot).run(Priority.BACKGROUND, thread.send,
+                published = await for_bot(cog.bot).send_message(Priority.BACKGROUND, thread,
                     content,
                     files=files,
                     view=view,
@@ -1545,7 +1545,7 @@ async def _publish_detection_case_serial(
             _renew_case_publication_claim(cog, case_id, "primary", token)
         )
         try:
-            sent = await for_bot(cog.bot).run(Priority.REPLY, channel.send,
+            sent = await for_bot(cog.bot).send_message(Priority.REPLY, channel,
                 embed=embed,
                 view=view,
                 nonce=UUID(case_id).int & ((1 << 63) - 1),

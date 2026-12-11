@@ -16,7 +16,7 @@ from typing import Any, Literal
 import discord
 from redbot.core import commands
 
-from NHCogs.command_reply import send_reply
+from NHCogs.command_reply import send_private_reply, send_reply
 from NHCogs.messages import message as discord_text
 
 from .settings import GuildSettings
@@ -253,7 +253,7 @@ async def configure_single(
             await send_reply(ctx, discord_text("honeypot.channels.run_this_command_in_a_private_moderator"))
             return
         channel_id = await accessor()
-        await send_reply(ctx,
+        await send_private_reply(ctx,
             discord_text("honeypot.channels.overview_single_channel",
                 label=spec.label,
                 channel=cog._format_channel_setting(ctx.guild, channel_id),

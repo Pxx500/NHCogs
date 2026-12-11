@@ -14,7 +14,7 @@ import discord
 from redbot.core import commands
 from redbot.core.utils.chat_formatting import box, pagify
 
-from NHCogs.command_reply import send_reply
+from NHCogs.command_reply import send_private_reply, send_reply
 from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as discord_text
 
@@ -148,7 +148,7 @@ async def joinwatch_autorole_role(
             return
         role_id = await cog.config.guild(ctx.guild).joinwatch_auto_role_id()
         configured_role = ctx.guild.get_role(role_id) if role_id else None
-        await send_reply(ctx,
+        await send_private_reply(ctx,
             discord_text("honeypot_joinwatch.commands.joinwatch_auto_role",
                 role=configured_role.mention if configured_role else discord_text("honeypot_joinwatch.commands.not_set"),
             )
@@ -290,7 +290,7 @@ async def joinwatch_bantimers(cog, ctx: commands.Context) -> None:
         for index, member in enumerate(without_timer, 1)
     )
     for page in pagify("\n".join(lines), page_length=1900):
-        await send_reply(ctx, page, allowed_mentions=discord.AllowedMentions.none())
+        await send_private_reply(ctx, page, allowed_mentions=discord.AllowedMentions.none())
 
 
 async def joinwatch_autorole_randomize_toggle(
@@ -413,7 +413,7 @@ async def config_joinwatch(cog, ctx: commands.Context) -> None:
         discord_text("honeypot_joinwatch.commands.raid_join_window_minutes_2", joinwatch_raid_join_window_minutes=guild_settings.joinwatch_raid_join_window_minutes),
         discord_text("honeypot_joinwatch.commands.group_criteria_accounts_minutes_hours", joinwatch_groups_minimum_accounts=guild_settings.joinwatch_groups_minimum_accounts, joinwatch_groups_join_window_minutes=guild_settings.joinwatch_groups_join_window_minutes, joinwatch_groups_creation_distance_hours=guild_settings.joinwatch_groups_creation_distance_hours),
     ]
-    await send_reply(ctx, discord_text("honeypot_joinwatch.commands.joinwatch_config") + box("\n".join(lines)))
+    await send_private_reply(ctx, discord_text("honeypot_joinwatch.commands.joinwatch_config") + box("\n".join(lines)))
 
 
 async def _require_private(cog, ctx) -> bool:
@@ -432,7 +432,7 @@ async def captcha_toggle(cog, ctx, value: bool) -> None:
     adopted = 0
     if value:
         adopted = await cog._joinwatch_verification.enable_existing(ctx.guild)
-    await send_reply(ctx, discord_text("honeypot_joinwatch.commands.captcha_for_new_age_based_joinwatch_entries", lower=str(value).lower(), adopted=adopted), allowed_mentions=discord.AllowedMentions.none())
+    await send_private_reply(ctx, discord_text("honeypot_joinwatch.commands.captcha_for_new_age_based_joinwatch_entries", lower=str(value).lower(), adopted=adopted), allowed_mentions=discord.AllowedMentions.none())
 
 
 async def groups_toggle(cog, ctx, value: bool) -> None:
@@ -441,7 +441,7 @@ async def groups_toggle(cog, ctx, value: bool) -> None:
     if value:
         await check_configuration(cog, ctx.guild)
     await cog.config.guild(ctx.guild).joinwatch_groups_enabled.set(value)
-    await send_reply(ctx, discord_text("honeypot_joinwatch.commands.group_rule_for_new_joins_no_historical", lower=str(value).lower()), allowed_mentions=discord.AllowedMentions.none())
+    await send_private_reply(ctx, discord_text("honeypot_joinwatch.commands.group_rule_for_new_joins_no_historical", lower=str(value).lower()), allowed_mentions=discord.AllowedMentions.none())
 
 
 async def raid_threshold(cog, ctx, accounts):
@@ -457,7 +457,7 @@ async def raid_threshold(cog, ctx, accounts):
     message = discord_text("honeypot_joinwatch.commands.raid_start_threshold_matching_accounts", setting=await setting())
     if accounts is None:
         message += f"\n`{ctx.clean_prefix}{ctx.command.qualified_name} {ctx.command.usage}`"
-    await send_reply(ctx, message, allowed_mentions=discord.AllowedMentions.none())
+    await send_private_reply(ctx, message, allowed_mentions=discord.AllowedMentions.none())
 
 
 async def raid_window(cog, ctx, minutes):
@@ -471,7 +471,7 @@ async def raid_window(cog, ctx, minutes):
     message = discord_text("honeypot_joinwatch.commands.raid_join_window_minutes", setting=await setting())
     if minutes is None:
         message += f"\n`{ctx.clean_prefix}{ctx.command.qualified_name} {ctx.command.usage}`"
-    await send_reply(ctx, message, allowed_mentions=discord.AllowedMentions.none())
+    await send_private_reply(ctx, message, allowed_mentions=discord.AllowedMentions.none())
 
 
 async def raid(cog, ctx, enabled):
@@ -492,7 +492,7 @@ async def raid(cog, ctx, enabled):
         message = discord_text("honeypot_joinwatch.commands.raid_verification_is_armed_and_waiting_for")
     if enabled is None:
         message += f"\n`{ctx.clean_prefix}{ctx.command.qualified_name} {ctx.command.usage}`"
-    await send_reply(ctx, message, allowed_mentions=discord.AllowedMentions.none())
+    await send_private_reply(ctx, message, allowed_mentions=discord.AllowedMentions.none())
 
 
 async def config_groups(cog, ctx) -> None:
@@ -683,7 +683,7 @@ async def groups_criteria(cog, ctx, minimum_accounts, join_window_minutes, creat
         return
     criteria = _criteria(minimum_accounts, join_window_minutes, creation_distance_hours)
     preview = await cog._joinwatch_groups.criteria_preview(ctx.guild, criteria, ctx.author.id)
-    await send_reply(ctx, embed=wave_embed(preview, criteria_change=True), view=CriteriaConfirmationView(cog, preview, ctx.author.id), allowed_mentions=discord.AllowedMentions.none())
+    await send_private_reply(ctx, embed=wave_embed(preview, criteria_change=True), view=CriteriaConfirmationView(cog, preview, ctx.author.id), allowed_mentions=discord.AllowedMentions.none())
 
 
 async def wave(cog, ctx, minimum_accounts, join_window_minutes, creation_distance_hours):
@@ -692,7 +692,7 @@ async def wave(cog, ctx, minimum_accounts, join_window_minutes, creation_distanc
     criteria = _criteria(minimum_accounts, join_window_minutes, creation_distance_hours)
     preview = await cog._joinwatch_waves.preview(ctx.guild, criteria, ctx.author.id)
     candidates = "\n".join(discord_text("honeypot_joinwatch.commands.wave_candidate_row", uid=uid, getattr=getattr(ctx.guild.get_member(int(uid)), 'display_name', discord_text("honeypot_joinwatch.commands.member_not_cached"))) for uid in preview['targets'])
-    message = await send_reply(ctx, embed=wave_embed(preview), view=WaveControlView(cog, preview), file=discord.File(io.BytesIO(candidates.encode('utf-8')), filename="wave-candidates.txt"), allowed_mentions=discord.AllowedMentions.none())
+    message = await send_private_reply(ctx, embed=wave_embed(preview), view=WaveControlView(cog, preview), file=discord.File(io.BytesIO(candidates.encode('utf-8')), filename="wave-candidates.txt"), allowed_mentions=discord.AllowedMentions.none())
     await cog._joinwatch_waves.attach_message(ctx.guild, preview['id'], ctx.channel.id, message.id)
 
 
@@ -718,7 +718,7 @@ async def history_rebuild(cog, ctx):
         added, known, undated = await cog._joinwatch_groups.rebuild_history(guild, members)
     except ValueError as error:
         raise commands.UserFeedbackCheckFailure(str(error)) from error
-    await send_reply(ctx,
+    await send_private_reply(ctx,
         discord_text("honeypot_joinwatch.commands.joinwatch_history_added_from_current_join_dates", added=added, known=known, undated=undated)
     )
 
@@ -736,7 +736,7 @@ async def history_import(cog, ctx):
         result = await cog._joinwatch_groups.import_history(ctx.guild, payload)
     except (ValueError, TypeError) as error:
         raise commands.UserFeedbackCheckFailure(str(error)) from error
-    await send_reply(ctx, discord_text("honeypot_joinwatch.commands.history_imported_observations_total_no_roles_were", imported=result['imported'], total=result['total']), allowed_mentions=discord.AllowedMentions.none())
+    await send_private_reply(ctx, discord_text("honeypot_joinwatch.commands.history_imported_observations_total_no_roles_were", imported=result['imported'], total=result['total']), allowed_mentions=discord.AllowedMentions.none())
 
 
 async def update_wave_message(cog, guild, record):

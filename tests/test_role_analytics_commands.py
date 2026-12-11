@@ -11,6 +11,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
 
+from tests.harness import moderator_context
 from tests.test_forum_autopin import make_support
 
 ROOT_PACKAGE_NAME = "nhmisc_role_analytics_commands_test_root"
@@ -304,8 +305,7 @@ class FakeGuild:
 
 
 def make_context(guild):
-    return types.SimpleNamespace(
-        bot=types.SimpleNamespace(),
+    return moderator_context(
         guild=guild,
         channel=guild.channel,
         author=types.SimpleNamespace(id=999),
@@ -753,10 +753,10 @@ class RoleAnalyticsCommandTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_sync_backup_uploads_database_and_discord_role_artifacts(self):
         cog = self.make_cog()
-        guild = FakeGuild(public=True)
+        guild = FakeGuild()
         guild.members = [FakeMember(10, (100,), name="alice", display_name="Alice")]
         guild.member_count = 1
-        alert_channel = types.SimpleNamespace(id=40, send=mock.AsyncMock())
+        ctx = make_context(guild)
         database_bytes = b"SQLite format 3\x00backup"
         cog._achievement_store.backup_database.return_value = database_bytes
         snapshot = types.SimpleNamespace(
@@ -766,14 +766,9 @@ class RoleAnalyticsCommandTests(unittest.IsolatedAsyncioTestCase):
             reported_member_count=1,
         )
 
-        await nhmisc.NHMisc._upload_achievement_sync_backup(
-            cog,
-            guild,
-            alert_channel,
-            snapshot,
-        )
+        await nhmisc.NHMisc._upload_achievement_sync_backup(cog, ctx, snapshot)
 
-        send_call = alert_channel.send.await_args
+        send_call = ctx.send.await_args
         files = send_call.kwargs["files"]
         files_by_suffix = {Path(file.filename).suffixes[-1]: file for file in files}
         sqlite_file = files_by_suffix[".sqlite3"]
@@ -836,11 +831,7 @@ class RoleAnalyticsCommandTests(unittest.IsolatedAsyncioTestCase):
 
         await nhmisc.NHMisc.rolesync_discord.callback(cog, ctx)
 
-        cog._upload_achievement_sync_backup.assert_awaited_once_with(
-            guild,
-            ctx.channel,
-            snapshot,
-        )
+        cog._upload_achievement_sync_backup.assert_awaited_once_with(ctx, snapshot)
         cog._achievement_store.bootstrap_guild.assert_awaited_once_with(
             guild.id,
             gate_tiers={10: 1},
@@ -993,11 +984,8 @@ class RoleAnalyticsCommandTests(unittest.IsolatedAsyncioTestCase):
 
         await nhmisc.NHMisc.rolesync_discord.callback(cog, ctx)
 
-        cog._upload_achievement_sync_backup.assert_awaited_once_with(
-            guild,
-            ctx.channel,
-            snapshot,
-        )
+        cog._upload_achievement_sync_backup.assert_awaited_once_with(ctx, snapshot)
+        self.assertEqual(ctx.send.await_args.args, ("original plan",))
         self.assertEqual(
             cog._support.send_log_message.await_args_list[-1].args,
             (

@@ -6,6 +6,8 @@
 
 The bot classifies individual outgoing calls at the operation that issues them. A workflow can use several priorities. The paths below are relative to `NHCogs/`.
 
+Use `send_reply` for command replies and `send_private_reply` for protected output. The latter checks the live channel and caller after waiting. For channel posts use `send_message` on the shared scheduler or `run_message` when the operation needs to check live state before sending. These paths share the same channel limit. If a caller times out or unloads, admitted P2 and P3 calls keep their slots until discord.py finishes, including any global rate-limit retry.
+
 | Workflow | Calls that go through admission |
 | --- | --- |
 | NHMisc role tracking and achievements | Scheduled synchronization, startup repair, progress-message edits, role restoration and role writes from bulk reconciliation use P2. The REST member scan releases its slot between pages of at most 1,000 members. Optional voice and role attribution reads use P3. Requested achievement cards, confirmations, notices requiring staff attention and command replies use P1 (`nhmisc/nhmisc.py`, `role_analytics_service.py`, `achievement_views.py`) |

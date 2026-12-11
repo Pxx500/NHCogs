@@ -15,7 +15,7 @@ def world(module):
     guild.get_channel = lambda channel_id: channel if channel_id == channel.id else None
     channel.permissions_for = lambda _: SimpleNamespace(manage_messages=True, view_channel=True,
                                                          send_messages=True, read_message_history=True)
-    ctx = SimpleNamespace(bot=SimpleNamespace(), guild=guild, author=member, message=SimpleNamespace(reply=mock.AsyncMock()),
+    ctx = SimpleNamespace(bot=SimpleNamespace(), guild=guild, author=member, message=SimpleNamespace(channel=channel, reply=mock.AsyncMock()),
                           send=mock.AsyncMock())
     subject = module.NHModeration(SimpleNamespace(user=SimpleNamespace(id=50)), _operational_support())
     interaction = SimpleNamespace(user=member, response=SimpleNamespace(defer=mock.AsyncMock(),
