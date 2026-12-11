@@ -10,10 +10,10 @@ All audit events are disabled by default. Configure a text channel hidden from `
 for each event you enable. Configuration commands require Manage Messages. Run the overview,
 destination commands and ignore list changes in a private channel.
 
-The private overview lists events together when they share a destination and logging status.
+The private overview shows the server and its Red ModLog channel, then each event's status and configured destination on a separate line.
 By default, events use embeds with no custom color or emoji. Member updates include bots,
 while edits, deletions and voice events exclude them. Overrides appear beside the affected
-event. Open `[p]nhmod audit ignore channels` to see which channels the count includes.
+event. Ignored channels appear at the bottom of the overview.
 
 The bot needs View Channel and Send Messages in the destination. Without Embed Links it
 sends plain text. Enable Message Content intent and leave the message cache enabled to
@@ -97,7 +97,7 @@ Names are resolved only from the Discord cache. The command does not call `fetch
 |---|---|
 | `[p]nhmod` | Show the NHModeration command overview |
 | `[p]nhmod status` | Show private migration, historical coverage, synchronization, and schedule health |
-| `[p]nhmod audit` | Show audit commands and, in private channels, events grouped by status and destination with format overrides and ignore counts |
+| `[p]nhmod audit` | Show audit commands and, in private channels, one row per event with its status, destination and format overrides, followed by ignored entries |
 | `[p]nhmod audit toggle <true\|false> <events...>` | Turn logging for selected events on or off |
 | `[p]nhmod audit all <true\|false>` | Turn logging for all events on or off |
 | `[p]nhmod audit channel <event>` | Show the private destination for an event from a private channel |
