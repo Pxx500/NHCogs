@@ -316,16 +316,23 @@ class AuditOutbox:
                 and max(now, event.received_at) < tail["ready_at"] and event.batchable):
             payload = json.loads(tail["payload"])
             events = payload["events"]
+            # Commit order remains authoritative for consecutive gateway changes.
+            # A clock correction or a slow listener may produce an earlier timestamp;
+            # its original deadline may shorten the window, never extend it.
+            deadline = min(tail["ready_at"], event.received_at + BATCH_SECONDS)
+            latest = max(now, event.received_at, *(item["at"] for item in events))
             subjects = {item["subject"] for item in events} | {event.subject_id}
             same_kind = all(item["kind"] == event.kind for item in events)
             if (None not in subjects and len(subjects) <= MAX_SUBJECTS and (len(subjects) == 1 or same_kind)
-                    and event.received_at >= events[-1]["at"]):
+                    and latest < deadline):
                 events.append(record)
                 limit = 4096 if event.presentation[0] else 2000
                 reserve = sum(item["details"].get("lookup_reserve", 0) for item in events)
                 if len(render_descriptions(events).encode("utf-16-le")) <= 2 * (limit - reserve):
-                    conn.execute("UPDATE audit_parts SET payload = ? WHERE nonce = ?",
-                                 (json.dumps(payload), tail["nonce"]))
+                    conn.execute("""
+                        UPDATE audit_parts SET payload = ?, ready_at = ?, expires_at = MIN(expires_at, ?)
+                        WHERE nonce = ?
+                    """, (json.dumps(payload), deadline, event.received_at + RETENTION_SECONDS, tail["nonce"]))
                     if len(events) == MAX_RECORDS:
                         self._seal_open(conn, event.guild_id, event.channel_id)
                     return tail["nonce"]

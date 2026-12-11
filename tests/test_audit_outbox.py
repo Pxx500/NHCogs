@@ -531,3 +531,29 @@ class AuditOutboxTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(empty.collect(self.event(5, "join", "stale", guild_id=60), None, token))
             finally:
                 empty.close()
+
+    def test_small_wall_clock_reversal_keeps_order_and_cannot_extend_the_window(self):
+        first = self.store.collect(self.event(5, "roles", "first grant"))
+        self.now -= .125
+        self.assertEqual(self.store.collect(self.event(5, "roles", "second grant")), first)
+        self.now += .030
+        self.assertEqual(self.store.collect(self.event(5, "roles", "third grant")), first)
+        before = self.store.inspect(first)["events"]
+        self.assertEqual([item["at"] for item in before], [1000, 999.875, 999.905])
+        self.assertEqual([item["details"]["description"] for item in before], ["first grant", "second grant", "third grant"])
+        self.store.close()
+        self.open()
+        self.now = 1009.875
+        following = self.store.collect(self.event(5, "roles", "next window"))
+        self.assertNotEqual(first, following)
+        self.assertIsNotNone(self.store.begin_attempt(first))
+        self.now = 999.875 + self.module.RETENTION_SECONDS
+        self.assertEqual(self.store.expire(), {1: 1})
+        self.assertTrue(self.store.confirm(1, 2, first))
+
+    def test_delayed_record_does_not_join_if_its_own_window_would_already_have_closed(self):
+        first = self.store.collect(self.event(5, "roles", "newer event"))
+        self.now += 3
+        delayed = self.store.collect(self.event(5, "roles", "late intake", received_at=self.now - 10))
+        self.assertNotEqual(first, delayed)
+        self.assertEqual(self.store.begin_attempt(first).payload["events"][0]["details"]["description"], "newer event")
