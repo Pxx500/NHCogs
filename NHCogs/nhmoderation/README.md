@@ -4,10 +4,10 @@ NHModeration stores ban-related moderation evidence in SQLite, renders BanChart 
 
 Version 1 does not replace ban, unban, mute, warn, or softban commands.
 
-## Private audit logs
+## Audit logs
 
-All audit events are disabled by default. Configure a text channel hidden from `@everyone`
-for each event you enable. Configuration commands require Manage Messages. Run the overview,
+All audit events are disabled by default. Configure a text channel for each event you enable. Message edits require a private destination.
+For other events, selecting a destination visible to `@everyone` saves it and returns a warning. Changing which events an active public log records also gives a warning. Configuration commands require Manage Messages. Run the overview,
 destination commands and ignore list changes in a private channel.
 
 The private overview shows the server and its Red ModLog channel, then each event's status and configured destination on a separate line.
@@ -22,14 +22,14 @@ gateway intents. View Audit Log allows moderator attribution. Manage Guild allow
 usage tracking for join records. The emoji command requires Add Reactions and Read Message History
 in the command channel.
 
-The edit log records the previous text and a link to the current message. The deletion log
-records cached text and attachment names. Neither log sends attachment files. Missing or
-public destinations receive no audit entry. The edit listener writes a console diagnostic.
+The edit log shows the text before and after each cached edit with a link to the message. An empty version is labeled `No text`. Long versions are shortened to fit in one entry. The deletion log
+records cached text and attachment names. Neither log sends attachment files. Public destinations receive deletions only from sources visible to everyone. Private threads are excluded.
+The edit listener writes a console diagnostic if its private destination is unavailable.
 Other listeners report the routing problem through the configured operational error
 reporting path, which limits repeated alerts for the same route. These diagnostics omit message contents.
 Ignoring a category also ignores its channels and threads. Ignoring a moderator suppresses events
-attributed to that moderator. Command activity can include
-the original text and arguments, so enable it only for the privileges you need to log.
+attributed to that moderator. Public command logs show the command name and omit arguments.
+Private destinations can also receive full command text, audit reasons and invite codes.
 
 Event identifiers are case-insensitive:
 
@@ -48,7 +48,7 @@ destination, audit actor and reason match. The log shows additions and removals 
 order they occurred. When Discord does not provide a matching actor, the role change
 gets its own entry. Pending role records survive a restart and are delivered with the
 same Discord nonce on retry. Delivery retries when the guild is temporarily unavailable or the bot
-cannot send to the private destination. If the event is disabled or the destination changes while
+cannot send to the destination. If the event is disabled or the destination changes while
 a record is waiting, delivery stops and the operational error channel receives a
 diagnostic.
 
@@ -100,7 +100,7 @@ Names are resolved only from the Discord cache. The command does not call `fetch
 | `[p]nhmod audit` | Show audit commands and, in private channels, one row per event with its status, destination and format overrides, followed by ignored entries |
 | `[p]nhmod audit toggle <true\|false> <events...>` | Turn logging for selected events on or off |
 | `[p]nhmod audit all <true\|false>` | Turn logging for all events on or off |
-| `[p]nhmod audit channel <event>` | Show the private destination for an event from a private channel |
+| `[p]nhmod audit channel <event>` | Show the destination for an event from a private channel |
 | `[p]nhmod audit channel <event> <channel\|clear> [events...]` | Set or clear destinations from a private channel |
 | `[p]nhmod audit embeds <true\|false> <events...>` | Use embeds or plain text for selected events |
 | `[p]nhmod audit bots <event> <true\|false>` | Include or exclude bot activity for an event |

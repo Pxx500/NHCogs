@@ -61,7 +61,7 @@ class MessageEditAuditTests(unittest.IsolatedAsyncioTestCase):
     async def dispatch(self):
         await self.subject.on_audit_message_edit(self.before, self.after)
 
-    async def test_embed_shows_previous_content_and_link_without_pings(self):
+    async def test_embed_shows_before_after_and_link_without_pings(self):
         await self.set_event(color=0x284456)
         await self.dispatch()
         self.destination.send.assert_awaited_once()
@@ -70,7 +70,7 @@ class MessageEditAuditTests(unittest.IsolatedAsyncioTestCase):
         rendered = " ".join((embed.description, *(field.value for field in embed.fields)))
         for expected in (self.before.content, self.after.jump_url, "60", "30"):
             self.assertIn(expected, rendered)
-        self.assertNotIn(self.after.content, rendered)
+        self.assertIn(f"**Before**\n{self.before.content}\n\n**After**\n{self.after.content}", rendered)
         self.assertEqual(embed.color, 0x284456)
         self.assertEqual(len(embed.fields), 4)
         self.assertIn("Test member (60)", embed.author.name)
@@ -119,7 +119,28 @@ class MessageEditAuditTests(unittest.IsolatedAsyncioTestCase):
                 content = self.destination.send.await_args.args[0]
                 self.assertIn(self.before.content, content)
                 self.assertIn(self.after.jump_url, content)
-                self.assertNotIn(self.after.content, content)
+                self.assertIn(f"**After**\n{self.after.content}", content)
+
+    async def test_long_versions_share_space_and_keep_the_link(self):
+        for embeds, limit in ((True, 4096), (False, 2000)):
+            await self.set_event(embeds=embeds)
+            for before, after in (("x" * 4000, "y" * 4000), ("", "y" * 3000), ("x" * 3000, "")):
+                self.before.content, self.after.content = before, after
+                await self.dispatch()
+                sent = self.destination.send.await_args
+                if embeds:
+                    body = sent.kwargs["embed"].description
+                    self.assertTrue(any(self.after.jump_url in field.value for field in sent.kwargs["embed"].fields))
+                else:
+                    body = sent.args[0]
+                    self.assertIn(self.after.jump_url, body)
+                self.assertLessEqual(len(body), limit)
+                self.assertIn("x" * 700 if before else "**Before**\nNo text", body)
+                self.assertIn("y" * 700 if after else "**After**\nNo text", body)
+                if len(before) + len(after) > limit:
+                    self.assertIn("…", body)
+                else:
+                    self.assertIn(before or after, body)
 
     async def test_suppresses_disabled_ignored_and_unchanged_edits(self):
         await self.dispatch()
