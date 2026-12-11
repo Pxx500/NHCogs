@@ -216,6 +216,7 @@ class FakeResponse:
 class FakeInteraction:
     def __init__(self):
         self.response = FakeResponse()
+        self.client = types.SimpleNamespace()
         self.followup = types.SimpleNamespace(send=mock.AsyncMock())
         self.guild_id = 100
         self.deleted_original_responses = 0

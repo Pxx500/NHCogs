@@ -305,6 +305,7 @@ class FakeGuild:
 
 def make_context(guild):
     return types.SimpleNamespace(
+        bot=types.SimpleNamespace(),
         guild=guild,
         channel=guild.channel,
         author=types.SimpleNamespace(id=999),
@@ -755,7 +756,7 @@ class RoleAnalyticsCommandTests(unittest.IsolatedAsyncioTestCase):
         guild = FakeGuild(public=True)
         guild.members = [FakeMember(10, (100,), name="alice", display_name="Alice")]
         guild.member_count = 1
-        alert_channel = types.SimpleNamespace(send=mock.AsyncMock())
+        alert_channel = types.SimpleNamespace(id=40, send=mock.AsyncMock())
         database_bytes = b"SQLite format 3\x00backup"
         cog._achievement_store.backup_database.return_value = database_bytes
         snapshot = types.SimpleNamespace(

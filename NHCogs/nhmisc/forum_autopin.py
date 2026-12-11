@@ -9,6 +9,7 @@ from dataclasses import dataclass
 import discord
 from redbot.core import commands
 
+from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as discord_text
 
 log = logging.getLogger("red.NHMisc")
@@ -149,7 +150,7 @@ async def _fetch_channel(ctx, channel_id: int, argument: str):
     if not callable(fetch):
         return None, None
     try:
-        channel = await fetch(channel_id)
+        channel = await for_bot(bot).run(Priority.REPLY, fetch, channel_id)
     except discord.Forbidden:
         return None, discord_text('nhmisc_forum_autopin.forum_autopin.i_need_the_view_channel_permission_to')
     except discord.NotFound:
@@ -212,9 +213,11 @@ class ForumAutopinService:
         self,
         config,
         *,
+        bot,
         alert_sender: AlertSender,
         logger: logging.Logger = log,
     ) -> None:
+        self._bot = bot
         self._config = config
         self._send_alert = alert_sender
         self._log = logger
@@ -284,7 +287,7 @@ class ForumAutopinService:
             return
 
         try:
-            await starter_message.pin(reason=AUDIT_REASON)
+            await for_bot(self._bot).run(Priority.BACKGROUND, starter_message.pin, reason=AUDIT_REASON)
         except discord.Forbidden:
             self._log.warning(
                 "Forum autopin cannot pin starter message %s "
@@ -352,7 +355,7 @@ class ForumAutopinService:
         parent_id = thread.parent_id
         for attempt in range(2):
             try:
-                return await thread.fetch_message(thread.id)
+                return await for_bot(self._bot).run(Priority.BACKGROUND, thread.fetch_message, thread.id)
             except discord.NotFound:
                 if attempt == 0:
                     await asyncio.sleep(RETRY_SECONDS)

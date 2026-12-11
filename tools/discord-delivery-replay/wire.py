@@ -9,7 +9,7 @@ from itertools import count
 from time import perf_counter
 
 from aiohttp import TCPConnector, web
-from fixtures import AUDIT, BOT, EVIDENCE, INTERACTION, MODLOG, SOURCE, message, user
+from fixtures import AUDIT, BOT, EVIDENCE, INTERACTION, MOD, MODLOG, SOURCE, message, user
 
 COOLDOWN = 0.1
 
@@ -38,6 +38,7 @@ class Wire:
         self.accepted = {}
         self.subjects = []
         self.role_mentions = []
+        self.audit_bodies = []
         self.fault_injected = False
 
     def mark(self, name, **details):
@@ -70,10 +71,25 @@ class Wire:
             )
         return status, payload
 
+    def accept(self, encoded, extra, nonce, payload):
+        if extra["enforce_nonce"] and nonce in self.accepted:
+            payload = self.accepted[nonce]
+        else:
+            self.accepted[nonce] = payload
+            self.audit_bodies.append(encoded)
+            description = encoded["embeds"][0]["description"]
+            self.subjects.extend(int(uid) for uid in re.findall(r"<@(\d+)>", description) if int(uid) != MOD)
+            self.role_mentions.append(re.findall(r"<@&(\d+)>", description))
+        extra["message_id"] = payload["id"]
+        return payload
+
     async def respond(self, request):
         method = request.method
         path = request.match_info["route"].split("/")
         name, payload = self.route(method, path)
+        encoded = await request.json() if request.can_read_body else {}
+        if name == "audit-post" and encoded.get("content") == "Moderator reply":
+            name = "staff-reply"
         status = HTTPStatus.NO_CONTENT if name in {"source-delete", "ban"} else HTTPStatus.OK
         if name == "evidence" and self.scenario == "failed-evidence":
             status, payload = (
@@ -81,27 +97,20 @@ class Wire:
                 {"message": "Synthetic permission failure", "code": 50013},
             )
         status, payload = self.limit_response(name, status, payload)
-        encoded = await request.json() if request.can_read_body else {}
         extra = {}
         if name == "audit-post":
             extra = {"nonce": encoded.get("nonce"), "enforce_nonce": encoded.get("enforce_nonce")}
         if name == "audit-post" and status == HTTPStatus.OK:
             # Model the short, recent-nonce server contract for this fault only.
             nonce = extra["nonce"]
-            if extra["enforce_nonce"] and nonce in self.accepted:
-                payload = self.accepted[nonce]
-            else:
-                self.accepted[nonce] = payload
-                description = encoded["embeds"][0]["description"]
-                self.subjects.extend(int(uid) for uid in re.findall(r"<@(\d+)>", description))
-                self.role_mentions.append(re.findall(r"<@&(\d+)>", description))
-            extra["message_id"] = payload["id"]
+            payload = self.accept(encoded, extra, nonce, payload)
             if self.scenario == "restart-inflight" and not self.fault_injected:
                 self.fault_injected = True
                 self.mark(name, method=method, status=None, **extra)
                 self.audit_started.set()
                 await self.release_response.wait()
-                return web.Response(status=HTTPStatus.NO_CONTENT)
+                request.transport.abort()
+                return web.Response()
             if self.scenario == "lost-response" and not self.fault_injected:
                 self.fault_injected = True
                 self.mark(name, method=method, status=None, **extra)

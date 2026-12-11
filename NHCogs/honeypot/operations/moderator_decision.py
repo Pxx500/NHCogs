@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 import discord
 
+from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as discord_text
 
 from ..detection_cases import (
@@ -67,7 +68,7 @@ async def _ban_already_applied(
     if target is None:
         target = await cog._get_user_or_object(user_id)
     try:
-        await guild.fetch_ban(target)
+        await for_bot(cog.bot).run(Priority.ENFORCEMENT, guild.fetch_ban, target)
     except discord.NotFound:
         return False
     else:
@@ -86,7 +87,7 @@ async def _decision_target(
         member = await cog._get_user_or_object(user_id)
     if member is None and action is ActionIntent.KICK:
         try:
-            member = await guild.fetch_member(user_id)
+            member = await for_bot(cog.bot).run(Priority.ENFORCEMENT, guild.fetch_member, user_id)
         except discord.NotFound:
             return None
     if member is None:

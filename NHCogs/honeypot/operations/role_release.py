@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, cast
 
 import discord
 
+from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as discord_text
 
 from .. import joinwatch_state
@@ -62,7 +63,7 @@ async def _role_release_locked(cog: Honeypot, context: OperationContext) -> Oper
         if not callable(fetch_member):
             raise RuntimeError("detection case member lookup is unavailable")
         try:
-            member = await fetch_member(context.snapshot.case.user_id)
+            member = await for_bot(cog.bot).run(Priority.ENFORCEMENT, fetch_member, context.snapshot.case.user_id)
         except discord.NotFound:
             member = None
         except discord.HTTPException as error:

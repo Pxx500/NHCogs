@@ -85,6 +85,7 @@ class FakeResponse:
 class FakeInteraction:
     def __init__(self):
         self.response = FakeResponse()
+        self.client = types.SimpleNamespace()
         self.followup = types.SimpleNamespace(send=mock.AsyncMock())
 
 

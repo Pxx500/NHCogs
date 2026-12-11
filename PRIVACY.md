@@ -1,6 +1,6 @@
 # NHBot privacy policy
 
-Last updated: 8 December 2026
+Last updated: 11 December 2026
 
 NHBot supports moderation and community features in the NewHorizons Discord server. This policy covers its NHCogs features, depending on which are enabled.
 
@@ -34,6 +34,8 @@ Data is stored on the computer or server running the bot. Access to files on tha
 Discord handles data on its platform under its own [privacy policy](https://discord.com/privacy).
 
 ## Retention
+
+When audit logging is enabled, NHModeration temporarily saves pending posts in SQLite. They can contain the message text before and after an edit, deleted text and attachment names, command text, reasons, timestamps, and IDs for the people and channels involved. Confirmation removes the local record. If Discord may have accepted a post, later posts continue while the bot waits for confirmation from its own message in the configured channel. Undelivered records expire 24 hours after intake. The publisher prunes overdue content on startup and during operation. Leaving a server clears its pending posts. A Red user-data deletion request removes pending records identified with that user as subject or actor. Discord controls retention of posts already sent.
 
 - Temporary message IDs and comparison data used to detect repeated spam are kept for up to 14 days. These records do not contain message text or attachments
 - Detailed activity counts are kept for the configured period. Older summaries contain totals without user IDs

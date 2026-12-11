@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 
 import discord
 
+from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as discord_text
 
 from . import joinwatch_state
@@ -153,7 +154,7 @@ async def _update_current_incident(
         return
     try:
         message = channel.get_partial_message(int(message_id))
-        await message.edit(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+        await for_bot(cog.bot).run(Priority.REPLY, message.edit, embed=embed, allowed_mentions=discord.AllowedMentions.none())
     except (discord.NotFound, discord.Forbidden, TypeError, ValueError) as exc:
         member_id = incident.get("member_id")
         if member_id is not None:
@@ -187,7 +188,7 @@ async def _update_legacy_incident(
     if channel is None:
         return
     try:
-        message = await channel.fetch_message(int(message_id))
+        message = await for_bot(cog.bot).run(Priority.REPLY, channel.fetch_message, int(message_id))
     except (discord.NotFound, TypeError, ValueError):
         return
     except (discord.Forbidden, discord.HTTPException) as exc:
@@ -210,7 +211,7 @@ async def _update_legacy_incident(
     else:
         embed.add_field(name=field_name, value=status, inline=False)
     try:
-        await message.edit(embed=embed)
+        await for_bot(cog.bot).run(Priority.REPLY, message.edit, embed=embed)
     except discord.HTTPException as exc:
         log.debug(
             "Failed to edit joinwatch alert message %s in guild %s",
@@ -250,7 +251,7 @@ async def publish_joinwatch_incident(
     if destination is None:
         return
     try:
-        alert_message = await destination.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+        alert_message = await for_bot(cog.bot).run(Priority.REPLY, destination.send, embed=embed, allowed_mentions=discord.AllowedMentions.none())
         incident.update(alert_channel_id=alert_message.channel.id, alert_message_id=alert_message.id)
         await joinwatch_state.store_alert_reference(
             cog,
@@ -301,7 +302,7 @@ async def publish_legacy_timer_result(
         inline=False,
     )
     try:
-        await destination.send(embed=embed)
+        await for_bot(cog.bot).run(Priority.REPLY, destination.send, embed=embed)
     except discord.HTTPException as exc:
         log.debug(
             "Failed to send legacy joinwatch timer result for user %s in guild %s",

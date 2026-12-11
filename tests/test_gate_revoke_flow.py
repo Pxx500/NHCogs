@@ -331,6 +331,7 @@ class GateRevokeExecutionTests(unittest.IsolatedAsyncioTestCase):
             delete_original_response=mock.AsyncMock(),
         )
         cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = SimpleNamespace()
         cog._achievement_store = store
         cog._gate_revoke_locks = {}
         cog._authorized_gate_role_edits = {}

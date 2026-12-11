@@ -70,7 +70,7 @@ class CaptchaCommandTests(unittest.IsolatedAsyncioTestCase):
             runtime.cog._channel_is_private = lambda *args: False
             runtime.cog._joinwatch_verification = runtime.owner
             original = copy.deepcopy(runtime.raw)
-            ctx = SimpleNamespace(guild=runtime.member.guild, channel=object(), author=SimpleNamespace(id=99), send=mock.AsyncMock())
+            ctx = SimpleNamespace(bot=SimpleNamespace(), guild=runtime.member.guild, channel=object(), author=SimpleNamespace(id=99), send=mock.AsyncMock())
             captcha = importlib.import_module("NHCogs.honeypot.captcha")
             rng = SimpleNamespace(choice=lambda choices: choices[0], randint=lambda low, high: low, randrange=lambda stop: 2, shuffle=lambda items: None)
             try:
@@ -110,7 +110,7 @@ class CaptchaCommandTests(unittest.IsolatedAsyncioTestCase):
                 guild = SimpleNamespace(id=10)
                 owner = SimpleNamespace(check_configuration=mock.AsyncMock(), enable_existing=mock.AsyncMock(return_value=40), restore=mock.AsyncMock())
                 cog = SimpleNamespace(_joinwatch_verification=owner, _channel_is_private=lambda *args: True, config=SimpleNamespace(guild=lambda target: SimpleNamespace(joinwatch_captcha_enabled=configured)))
-                ctx = SimpleNamespace(guild=guild, channel=object(), send=mock.AsyncMock())
+                ctx = SimpleNamespace(bot=SimpleNamespace(), guild=guild, channel=object(), send=mock.AsyncMock())
                 await honeypot.joinwatch_commands.captcha_toggle(cog, ctx, True)
                 self.assertIs(configured.value, True)
                 owner.enable_existing.assert_awaited_once_with(guild)
@@ -121,7 +121,7 @@ class CaptchaCommandTests(unittest.IsolatedAsyncioTestCase):
         with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
             cog = honeypot.Honeypot(_Bot(), _operational_support())
             guild = SimpleNamespace(id=123)
-            ctx = SimpleNamespace(guild=guild, channel=object(), command=cog.joinwatch_raid, clean_prefix="!", send=mock.AsyncMock())
+            ctx = SimpleNamespace(bot=SimpleNamespace(), guild=guild, channel=object(), command=cog.joinwatch_raid, clean_prefix="!", send=mock.AsyncMock())
             cog._channel_is_private = mock.Mock(return_value=True)
             cog._missing_action_permission = mock.Mock(return_value=None)
             cog._joinwatch_verification.check_configuration = mock.AsyncMock()
@@ -139,7 +139,7 @@ class CaptchaCommandTests(unittest.IsolatedAsyncioTestCase):
             threshold = _ScalarSetting(5)
             cog = honeypot.Honeypot(_Bot(), _operational_support())
             cog.config = SimpleNamespace(guild=lambda _: SimpleNamespace(joinwatch_raid_threshold=threshold))
-            ctx = SimpleNamespace(guild=object(), channel=object(), command=cog.joinwatch_raid_threshold,
+            ctx = SimpleNamespace(bot=SimpleNamespace(), guild=object(), channel=object(), command=cog.joinwatch_raid_threshold,
                                   clean_prefix="!", send=mock.AsyncMock())
             cog._channel_is_private = mock.Mock(return_value=False)
             await cog.joinwatch_raid_threshold(ctx, 10)
@@ -157,7 +157,7 @@ class CaptchaCommandTests(unittest.IsolatedAsyncioTestCase):
             window = _ScalarSetting(120)
             cog = honeypot.Honeypot(_Bot(), _operational_support())
             cog.config = SimpleNamespace(guild=lambda _: SimpleNamespace(joinwatch_raid_join_window_minutes=window))
-            ctx = SimpleNamespace(guild=object(), channel=object(), command=cog.joinwatch_raid_window,
+            ctx = SimpleNamespace(bot=SimpleNamespace(), guild=object(), channel=object(), command=cog.joinwatch_raid_window,
                                   clean_prefix="!", send=mock.AsyncMock())
             cog._channel_is_private = mock.Mock(return_value=False)
             await cog.joinwatch_raid_window(ctx, 30)
@@ -177,7 +177,7 @@ class CaptchaCommandTests(unittest.IsolatedAsyncioTestCase):
                 cog = honeypot.Honeypot(_Bot(), _operational_support())
                 cog._channel_is_private = mock.Mock(return_value=False)
                 cog.config = SimpleNamespace(guild=mock.Mock(side_effect=AssertionError("Protected config read")))
-                ctx = SimpleNamespace(guild=SimpleNamespace(id=1), channel=object(), send=mock.AsyncMock())
+                ctx = SimpleNamespace(bot=SimpleNamespace(), guild=SimpleNamespace(id=1), channel=object(), send=mock.AsyncMock())
                 await cog.honeypot_doctor(ctx)
                 cog.config.guild.assert_not_called()
                 self.assertIn("private", ctx.send.await_args.args[0].lower())
@@ -198,7 +198,7 @@ class CaptchaCommandTests(unittest.IsolatedAsyncioTestCase):
                 commands = importlib.import_module("NHCogs.honeypot.captcha_commands")
                 owner = SimpleNamespace(inspect=mock.AsyncMock())
                 cog = SimpleNamespace(_joinwatch_verification=owner, _channel_is_private=lambda *args: False)
-                ctx = SimpleNamespace(guild=SimpleNamespace(id=1), channel=object(), send=mock.AsyncMock())
+                ctx = SimpleNamespace(bot=SimpleNamespace(), guild=SimpleNamespace(id=1), channel=object(), send=mock.AsyncMock())
                 await commands.status(cog, ctx, SimpleNamespace(id=2))
                 owner.inspect.assert_not_awaited()
                 self.assertIn("private", ctx.send.await_args.args[0].lower())
@@ -215,7 +215,7 @@ class CaptchaCommandTests(unittest.IsolatedAsyncioTestCase):
                     cog._case_store.record_daily_stat(10, now - timedelta(days=1), "detections")
                     cog._case_store.record_daily_stat(99, now, "detections")
                 before = cog._case_store.get_daily_stats(10, now.date())
-                ctx = SimpleNamespace(guild=SimpleNamespace(id=10), send=mock.AsyncMock())
+                ctx = SimpleNamespace(bot=SimpleNamespace(), guild=SimpleNamespace(id=10), send=mock.AsyncMock())
                 with mock.patch.object(honeypot.daily_stats, "datetime", SimpleNamespace(now=lambda tz: now)), mock.patch.object(honeypot.discord, "Embed", _Embed), mock.patch.object(honeypot.discord, "Color", SimpleNamespace(blue=lambda: 1)):
                     await cog.honeypot_stats_preview(ctx)
                     embed = ctx.send.await_args.kwargs['embed']
@@ -236,7 +236,7 @@ class CaptchaCommandTests(unittest.IsolatedAsyncioTestCase):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
                 owner = SimpleNamespace(confirm_criteria=mock.AsyncMock())
-                cog = SimpleNamespace(_joinwatch_groups=owner, _channel_is_private=lambda *args: True)
+                cog = SimpleNamespace(bot=SimpleNamespace(), _joinwatch_groups=owner, _channel_is_private=lambda *args: True)
                 criteria = {"minimum_accounts": 3, "join_window_minutes": 15, "creation_distance_hours": 6}
                 preview = {"criteria": criteria, "previous": criteria}
                 view = honeypot.joinwatch_commands.CriteriaConfirmationView(cog, preview, 20)
@@ -267,7 +267,7 @@ class CaptchaCommandTests(unittest.IsolatedAsyncioTestCase):
                     with self.subTest(guild_allowed=guild_allowed, channel_allowed=channel_allowed):
                         record = {"id": "wave", "moderator_id": 20, "status": "running", "criteria": {"minimum_accounts": 5, "join_window_minutes": 15, "creation_distance_hours": 6}}
                         owner = SimpleNamespace(pause=mock.AsyncMock(return_value=record))
-                        cog = SimpleNamespace(_joinwatch_waves=owner, _channel_is_private=lambda *args: True)
+                        cog = SimpleNamespace(bot=SimpleNamespace(), _joinwatch_waves=owner, _channel_is_private=lambda *args: True)
                         view = honeypot.joinwatch_commands.WaveControlView(cog, record)
                         click = SimpleNamespace(
                             user=SimpleNamespace(id=20, guild_permissions=SimpleNamespace(manage_messages=guild_allowed)),

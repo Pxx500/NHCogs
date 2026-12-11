@@ -322,7 +322,7 @@ class WorkflowDraftTests(unittest.TestCase):
 
 def editor_log_support():
     channel = SimpleNamespace(guild=SimpleNamespace(id=100, filesize_limit=10_485_760), send=mock.AsyncMock())
-    return SimpleNamespace(require_private_log_channel=mock.AsyncMock(return_value=channel))
+    return SimpleNamespace(bot=SimpleNamespace(), require_private_log_channel=mock.AsyncMock(return_value=channel))
 
 
 class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
@@ -330,7 +330,7 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
         first = 10 ** 128
         content = f"{{{first}}} {{{first + 9}}}"
         session = workflows.WorkflowSession(
-            SimpleNamespace(), thread=SimpleNamespace(id=10), opener=SimpleNamespace(id=200),
+            SimpleNamespace(bot=SimpleNamespace()), thread=SimpleNamespace(id=10), opener=SimpleNamespace(id=200),
             draft=workflows.WorkflowDraft("example", responses=[catalog.ResponseDraft(content)]),
         )
         fields = {field["name"]: field["value"] for field in session.render_embed().fields}
@@ -340,7 +340,7 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
     def test_thread_dashboard_shows_responses_and_keeps_access_lists_in_the_form(self):
         ids = tuple(1_000_000_000_000_000_000 + value for value in range(25))
         session = workflows.WorkflowSession(
-            SimpleNamespace(session_timeout_seconds=30 * 60),
+            SimpleNamespace(bot=SimpleNamespace(), session_timeout_seconds=30 * 60),
             thread=SimpleNamespace(
                 id=10, guild=SimpleNamespace(get_member=lambda _: None),
             ),
@@ -360,6 +360,7 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
     async def test_access_control_is_configured_and_saved_with_command(self):
         stored = SimpleNamespace(create=mock.AsyncMock())
         manager = SimpleNamespace(
+            bot=SimpleNamespace(),
             catalog=stored, session_timeout_seconds=30 * 60,
             remove=mock.Mock(), support=editor_log_support(),
         )
@@ -436,6 +437,7 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_add_modal_preserves_content_and_refreshes_the_dashboard(self):
         manager = SimpleNamespace(
+            bot=SimpleNamespace(),
             catalog=SimpleNamespace(),
             session_timeout_seconds=workflows.SESSION_TIMEOUT_SECONDS,
             remove=mock.Mock(),
@@ -469,6 +471,7 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_weight_move_and_confirmed_delete_use_the_selected_response(self):
         manager = SimpleNamespace(
+            bot=SimpleNamespace(),
             catalog=SimpleNamespace(),
             session_timeout_seconds=workflows.SESSION_TIMEOUT_SECONDS,
             remove=mock.Mock(),
@@ -552,6 +555,7 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_view_exact_sends_selected_whitespace_in_a_private_code_block(self):
         manager = SimpleNamespace(
+            bot=SimpleNamespace(),
             catalog=SimpleNamespace(),
             session_timeout_seconds=workflows.SESSION_TIMEOUT_SECONDS,
             remove=mock.Mock(),
@@ -586,6 +590,7 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_view_exact_attaches_code_fence_content_without_rewriting_it(self):
         manager = SimpleNamespace(
+            bot=SimpleNamespace(),
             catalog=SimpleNamespace(),
             session_timeout_seconds=workflows.SESSION_TIMEOUT_SECONDS,
             remove=mock.Mock(),
@@ -615,6 +620,7 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_view_exposes_paged_response_controls_and_selection(self):
         manager = SimpleNamespace(
+            bot=SimpleNamespace(),
             catalog=SimpleNamespace(),
             session_timeout_seconds=workflows.SESSION_TIMEOUT_SECONDS,
             remove=mock.Mock(),
@@ -679,7 +685,7 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_failed_edit_keeps_the_published_controls_available_to_refresh(self):
-        manager = SimpleNamespace(available=mock.AsyncMock(return_value=True), session_timeout_seconds=1800)
+        manager = SimpleNamespace(bot=SimpleNamespace(), available=mock.AsyncMock(return_value=True), session_timeout_seconds=1800)
         session = workflows.WorkflowSession(
             manager, thread=SimpleNamespace(id=10), opener=SimpleNamespace(id=200),
             draft=workflows.WorkflowDraft("hello", responses=[catalog.ResponseDraft("first")]),
@@ -699,7 +705,7 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await session.view.interaction_check(click))
 
     async def test_open_response_forms_reject_a_changed_selection(self):
-        manager = SimpleNamespace(available=mock.AsyncMock(return_value=True), session_timeout_seconds=1800)
+        manager = SimpleNamespace(bot=SimpleNamespace(), available=mock.AsyncMock(return_value=True), session_timeout_seconds=1800)
         session = workflows.WorkflowSession(
             manager, thread=SimpleNamespace(id=10), opener=SimpleNamespace(id=200),
             draft=workflows.WorkflowDraft("hello", responses=[catalog.ResponseDraft("first")]),
@@ -723,6 +729,7 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_page_navigation_clears_pending_delete_confirmation(self):
         manager = SimpleNamespace(
+            bot=SimpleNamespace(),
             catalog=SimpleNamespace(),
             session_timeout_seconds=workflows.SESSION_TIMEOUT_SECONDS,
             remove=mock.Mock(),
@@ -763,6 +770,7 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Error", {field["name"] for field in session.render_embed().fields})
     def test_dashboard_renders_only_the_current_five_response_page(self):
         manager = SimpleNamespace(
+            bot=SimpleNamespace(),
             catalog=SimpleNamespace(),
             session_timeout_seconds=workflows.SESSION_TIMEOUT_SECONDS,
             remove=mock.Mock(),
@@ -803,6 +811,7 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
 
     def test_dashboard_uses_a_singular_response_heading(self):
         manager = SimpleNamespace(
+            bot=SimpleNamespace(),
             catalog=SimpleNamespace(),
             session_timeout_seconds=workflows.SESSION_TIMEOUT_SECONDS,
             remove=mock.Mock(),
@@ -824,6 +833,7 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
 
     def test_dashboard_keeps_configured_cooldowns_and_arguments(self):
         manager = SimpleNamespace(
+            bot=SimpleNamespace(),
             catalog=SimpleNamespace(),
             session_timeout_seconds=workflows.SESSION_TIMEOUT_SECONDS,
             remove=mock.Mock(),
@@ -848,6 +858,7 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
 
     def test_page_and_selection_follow_add_move_and_delete(self):
         manager = SimpleNamespace(
+            bot=SimpleNamespace(),
             catalog=SimpleNamespace(),
             session_timeout_seconds=workflows.SESSION_TIMEOUT_SECONDS,
             remove=mock.Mock(),
@@ -885,6 +896,7 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_only_opener_messages_change_session_state(self):
         manager = SimpleNamespace(
+            bot=SimpleNamespace(),
             catalog=SimpleNamespace(),
             session_timeout_seconds=workflows.SESSION_TIMEOUT_SECONDS,
             remove=mock.Mock(),
@@ -928,6 +940,7 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_ordinary_message_addition_selects_the_new_response_page(self):
         manager = SimpleNamespace(
+            bot=SimpleNamespace(),
             catalog=SimpleNamespace(),
             session_timeout_seconds=workflows.SESSION_TIMEOUT_SECONDS,
             remove=mock.Mock(),
@@ -965,6 +978,7 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
         stored = SimpleNamespace(revision=1)
         catalog_store = SimpleNamespace(create=mock.AsyncMock(return_value=stored))
         manager = SimpleNamespace(
+            bot=SimpleNamespace(),
             catalog=catalog_store,
             session_timeout_seconds=workflows.SESSION_TIMEOUT_SECONDS,
             support=editor_log_support(),
@@ -1023,6 +1037,7 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
             return SimpleNamespace(revision=3)
 
         manager = SimpleNamespace(
+            bot=SimpleNamespace(),
             catalog=SimpleNamespace(edit=mock.AsyncMock(side_effect=edit)),
             session_timeout_seconds=60,
             support=editor_log_support(),
@@ -1064,6 +1079,7 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
         ):
             with self.subTest(failure=failure):
                 manager = SimpleNamespace(
+                    bot=SimpleNamespace(),
                     catalog=SimpleNamespace(create=mock.AsyncMock(return_value=SimpleNamespace(revision=1))),
                     support=editor_log_support(), remove=mock.Mock(), session_timeout_seconds=60,
                 )
@@ -1090,6 +1106,7 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_missing_receipt_keeps_complete_multipart_evidence_in_the_private_log(self):
         manager = SimpleNamespace(
+            bot=SimpleNamespace(),
             catalog=SimpleNamespace(edit=mock.AsyncMock(return_value=SimpleNamespace(revision=2))),
             support=editor_log_support(), remove=mock.Mock(), session_timeout_seconds=60,
         )
@@ -1131,7 +1148,7 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
         thread.edit.assert_awaited_once_with(archived=True, locked=True)
 
     async def test_disabling_the_cog_rejects_open_controls_and_modal_submissions(self):
-        manager = SimpleNamespace(available=mock.AsyncMock(return_value=False))
+        manager = SimpleNamespace(bot=SimpleNamespace(), available=mock.AsyncMock(return_value=False))
         session = workflows.WorkflowSession(
             manager, thread=SimpleNamespace(id=10), opener=SimpleNamespace(id=200),
             draft=workflows.WorkflowDraft("hello"),
@@ -1149,7 +1166,7 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
         manager = workflows.WorkflowManager(
             SimpleNamespace(),
             support,
-            available=mock.AsyncMock(return_value=True), logger=mock.Mock(),
+            bot=SimpleNamespace(), available=mock.AsyncMock(return_value=True), logger=mock.Mock(),
         )
         thread = SimpleNamespace(
             id=10,
@@ -1159,6 +1176,7 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
             edit=mock.AsyncMock(),
         )
         ctx = SimpleNamespace(
+            bot=SimpleNamespace(),
             author=SimpleNamespace(id=200),
             channel=SimpleNamespace(
                 type=workflows.discord.ChannelType.text,
@@ -1176,7 +1194,7 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
         manager = workflows.WorkflowManager(
             SimpleNamespace(),
             SimpleNamespace(operational_errors=SimpleNamespace(report=mock.AsyncMock())),
-            available=mock.AsyncMock(return_value=True), logger=mock.Mock(),
+            bot=SimpleNamespace(), available=mock.AsyncMock(return_value=True), logger=mock.Mock(),
         )
         for channel_type in (
             workflows.discord.ChannelType.news,
@@ -1186,6 +1204,7 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
         ):
             create_thread = mock.AsyncMock()
             ctx = SimpleNamespace(
+                bot=SimpleNamespace(),
                 channel=SimpleNamespace(type=channel_type, create_thread=create_thread),
                 message=SimpleNamespace(create_thread=create_thread),
             )
@@ -1198,7 +1217,7 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
         manager = workflows.WorkflowManager(
             SimpleNamespace(),
             SimpleNamespace(operational_errors=SimpleNamespace(report=mock.AsyncMock())),
-            available=mock.AsyncMock(return_value=True), logger=mock.Mock(),
+            bot=SimpleNamespace(), available=mock.AsyncMock(return_value=True), logger=mock.Mock(),
         )
         thread = SimpleNamespace(
             id=11,
@@ -1209,6 +1228,7 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
             edit=mock.AsyncMock(),
         )
         ctx = SimpleNamespace(
+            bot=SimpleNamespace(),
             author=SimpleNamespace(id=200),
             channel=SimpleNamespace(
                 type=workflows.discord.ChannelType.text,
@@ -1244,6 +1264,7 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_activity_replaces_the_pending_inactivity_timeout(self):
         manager = SimpleNamespace(
+            bot=SimpleNamespace(),
             session_timeout_seconds=60,
             remove=mock.Mock(),
             _report_failure=mock.AsyncMock(),
@@ -1273,6 +1294,7 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_finish_removes_controls_from_the_terminal_dashboard(self):
         manager = SimpleNamespace(
+            bot=SimpleNamespace(),
             session_timeout_seconds=60,
             remove=mock.Mock(),
             _report_failure=mock.AsyncMock(),
@@ -1302,6 +1324,7 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_zero_inactivity_timeout_finishes_and_archives_session(self):
         manager = SimpleNamespace(
+            bot=SimpleNamespace(),
             session_timeout_seconds=0,
             remove=mock.Mock(),
             _report_failure=mock.AsyncMock(),
@@ -1328,6 +1351,7 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_dashboard_edit_failure_is_reported_without_blocking_cleanup(self):
         manager = SimpleNamespace(
+            bot=SimpleNamespace(),
             session_timeout_seconds=0,
             remove=mock.Mock(),
             _report_failure=mock.AsyncMock(),

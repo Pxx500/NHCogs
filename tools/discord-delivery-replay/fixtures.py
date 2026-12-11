@@ -91,7 +91,7 @@ def message(uid, channel, author, content=""):
     }
 
 
-async def role_sequences(cog, guild):
+async def role_sequences(cog, guild, *, first, stop):
     clock = discord.utils.time_snowflake(discord.utils.utcnow())
     for i, (subject, old, new, action, changed) in enumerate(
         (
@@ -102,6 +102,8 @@ async def role_sequences(cog, guild):
             (GUILD + 101, [FEATURES, STONE], [FEATURES, STONE, VSCODE], "$add", VSCODE),
         )
     ):
+        if not first <= i < stop:
+            continue
         data = {
             "id": str(clock + i),
             "action_type": discord.AuditLogAction.member_role_update.value,

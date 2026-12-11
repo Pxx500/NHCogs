@@ -1,5 +1,8 @@
 import asyncio
+import sqlite3
+import threading
 import unittest
+from contextlib import closing
 from importlib import import_module
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -57,6 +60,49 @@ class AuditOutboxTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.store.confirm(1, 99, first))
         self.assertTrue(self.store.confirm(1, 2, attempted.nonce))
 
+    async def test_publisher_finishes_uncertain_posts_without_operator_action(self):
+        acknowledged = self.append(channel=7)
+        expired = self.append(channel=8)
+        for nonce in (acknowledged, expired):
+            self.store.begin_attempt(nonce)
+        self.store.close()
+        self.open()
+        self.now += self.module.NONCE_RETRY_SECONDS + 1
+        following = self.append(channel=7, content="another event")
+        confirmed = asyncio.Event()
+        cleaned = asyncio.Event()
+        sent = []
+
+        async def send(part):
+            sent.append(part.nonce)
+            return SimpleNamespace(id=1, guild=SimpleNamespace(id=1), channel=SimpleNamespace(id=part.channel_id))
+
+        async def dispatch(guild_id, channel_id, nonce):
+            await self.store.deliver(nonce, send)
+            if nonce == following:
+                confirmed.set()
+
+        async def report(guild_id, detail):
+            if "expired" in detail:
+                cleaned.set()
+
+        publisher = self.module.AuditPublisher(self.store, dispatch, report)
+        worker = asyncio.create_task(publisher.run())
+        try:
+            await asyncio.wait_for(confirmed.wait(), 2)
+            receipt = SimpleNamespace(nonce=acknowledged, guild=SimpleNamespace(id=1), channel=SimpleNamespace(id=7),
+                                      author=SimpleNamespace(id=42), webhook_id=None)
+            self.assertTrue(await self.store.confirm_message(receipt, 42))
+            self.now = 1000 + self.module.RETENTION_SECONDS
+            publisher.wake()
+            await asyncio.wait_for(cleaned.wait(), 2)
+            self.assertEqual(self.store.guild_status(1), (0, 0, 0, 0))
+            self.assertFalse(self.store.confirm(1, 8, expired))
+            self.assertEqual(sent, [following])
+        finally:
+            publisher.stop()
+            await asyncio.wait_for(worker, 2)
+
     def test_expiry_runs_from_intake_including_unsent_and_held_content(self):
         held = self.append()
         self.store.begin_attempt(held)
@@ -88,7 +134,7 @@ class AuditOutboxTests(unittest.IsolatedAsyncioTestCase):
 
     def event(self, member, kind, value, **changes):
         fields = {"guild_id": 1, "channel_id": 2, "subject_id": member, "kind": kind, "received_at": self.now,
-                  "sources": ((90, True),), "private": False, "presentation": (True, None, ""), "details": {"value": value}}
+                  "sources": ((90, True),), "private": False, "presentation": (True, None, ""), "details": {"description": value}}
         return self.module.AuditEvent(**(fields | changes))
 
     def test_fixed_window_survives_restart_and_seals_at_exact_boundary(self):
@@ -102,7 +148,7 @@ class AuditOutboxTests(unittest.IsolatedAsyncioTestCase):
         second = self.store.collect(self.event(5, "roles", "removed"))
         self.assertNotEqual(second, first)
         part = self.store.begin_attempt(first)
-        self.assertEqual([e["details"]["value"] for e in part.payload["events"]], ["welcome", "granted"])
+        self.assertEqual([e["details"]["description"] for e in part.payload["events"]], ["welcome", "granted"])
         self.assertTrue(self.store.confirm(1, 2, first))
         self.assertIsNone(self.store.begin_attempt(second))
 
@@ -253,3 +299,235 @@ class AuditOutboxTests(unittest.IsolatedAsyncioTestCase):
             for publisher in publishers:
                 publisher.stop()
             await asyncio.wait_for(asyncio.gather(*tasks), 3)
+
+    def test_expiry_preserves_younger_records_and_holds_a_changed_attempt(self):
+        for attempted in (False, True):
+            with self.subTest(attempted=attempted):
+                nonce = self.store.collect(self.event(5, "roles", "first"))
+                self.now += 3
+                self.assertEqual(self.store.collect(self.event(5, "roles", "second")), nonce)
+                self.now += 7
+                if attempted:
+                    self.assertIsNotNone(self.store.begin_attempt(nonce))
+                self.now += self.module.RETENTION_SECONDS - 10
+                self.assertEqual(self.store.expire(), {1: 1})
+                self.store.close()
+                self.open()
+                if attempted:
+                    self.assertIsNone(self.store.begin_attempt(nonce))
+                else:
+                    self.assertEqual([e["details"]["description"] for e in self.store.inspect(nonce)["events"]], ["second"])
+                self.now += 3
+                self.assertEqual(self.store.expire(), {1: 1})
+                self.assertEqual(self.store.schedule(set(), 2), ([], None))
+
+    async def test_preflight_snapshot_must_still_match_at_first_attempt(self):
+        nonce = self.store.collect(self.event(5, "roles", "initial"))
+        approved = self.store.inspect(nonce)
+        record = approved["events"][0]["id"]
+        self.store.resolve_record(nonce, record, {"description": "changed"})
+        self.now += 10
+        publish = AsyncMock()
+        await self.store.deliver(nonce, publish, approved)
+        publish.assert_not_awaited()
+        self.assertFalse(self.store.confirm(1, 2, nonce))
+        self.assertIsNotNone(self.store.begin_attempt(nonce, self.store.inspect(nonce)))
+
+    async def test_reload_purge_after_begin_before_submit_prevents_the_post(self):
+        old = self.store
+        nonce = old.collect(self.event(7, "edit", "do not send"))
+        self.now += 10
+        self.open()
+        entered, release = threading.Event(), threading.Event()
+        begin = old.begin_attempt
+
+        def pause(*args):
+            part = begin(*args)
+            entered.set()
+            release.wait(3)
+            return part
+
+        old.begin_attempt = pause
+        publish = AsyncMock()
+        pending = asyncio.create_task(old.deliver(nonce, publish))
+        try:
+            self.assertTrue(await asyncio.to_thread(entered.wait, 2))
+            await self.store.io(self.store.forget_user, 7)
+        finally:
+            release.set()
+            await pending
+        publish.assert_not_awaited()
+        self.assertIsNone(self.store.inspect(nonce))
+
+    def test_expired_retry_does_not_spin_when_preflight_also_fails(self):
+        nonce = self.append()
+        self.store.begin_attempt(nonce)
+        self.now += self.module.NONCE_RETRY_SECONDS
+        self.assertIn("could not be confirmed", self.store.record_failure(nonce, None))
+        self.assertIsNone(self.store.inspect(nonce))
+        self.assertGreater(self.store.schedule(set(), 2)[1], 0)
+
+    def test_known_rejection_ambiguous_retry_and_long_rate_limit(self):
+        nonce = self.append()
+        self.store.begin_attempt(nonce)
+        self.assertIn("HTTP 400", self.store.record_failure(nonce, 400))
+        self.assertIsNone(self.store.inspect(nonce))
+        nonce = self.append()
+        self.store.begin_attempt(nonce)
+        self.assertIsNone(self.store.record_failure(nonce, 429, 120))
+        self.assertEqual(self.store.schedule(set(), 1), ([], 120))
+        self.now += 120
+        self.assertIsNotNone(self.store.begin_attempt(nonce))
+        self.assertTrue(self.store.confirm(1, 2, nonce))
+        nonce = self.append()
+        self.store.begin_attempt(nonce)
+        self.store.close()
+        self.open()
+        self.assertIsNotNone(self.store.begin_attempt(nonce))
+        self.assertIn("could not be confirmed", self.store.record_failure(nonce, 404))
+        self.assertTrue(self.store.confirm(1, 2, nonce))
+
+    async def test_worker_recovers_after_a_database_lock(self):
+        nonce = self.append()
+        dispatched = asyncio.Event()
+        first_check = threading.Event()
+        expire = self.store.expire
+
+        def expire_pending():
+            first_check.set()
+            return expire()
+
+        self.store.expire = expire_pending
+        async def dispatch(guild_id, channel_id, found):
+            self.assertEqual(found, nonce)
+            self.store.begin_attempt(found)
+            self.store.confirm(guild_id, channel_id, found)
+            dispatched.set()
+
+        with self.store._database.connection() as conn:
+            conn.execute("PRAGMA busy_timeout = 10")
+        publisher = self.module.AuditPublisher(self.store, dispatch, AsyncMock())
+        with closing(sqlite3.connect(self.path)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            task = asyncio.create_task(publisher.run())
+            try:
+                self.assertTrue(await asyncio.to_thread(first_check.wait, 2))
+                await asyncio.sleep(.05)
+                self.assertFalse(task.done())
+                self.assertFalse(dispatched.is_set())
+                writer.rollback()
+                await asyncio.wait_for(dispatched.wait(), 3)
+            finally:
+                publisher.stop()
+                await asyncio.wait_for(task, 2)
+
+    def test_erasure_prevents_stale_intake_from_recreating_guild_or_user_after_reload(self):
+        old = self.store
+        with old.track_intake() as token:
+            self.open()
+            self.store.forget_guild(8)
+            self.store.forget_user(6)
+            self.assertIsNone(old.collect(self.event(5, "join", "removed", guild_id=8), None, token))
+            self.assertIsNone(old.collect(self.event(6, "join", "removed"), None, token))
+            self.assertIsNotNone(old.collect(self.event(7, "join", "unrelated"), None, token))
+        with old.track_intake() as fresh:
+            self.assertIsNotNone(old.collect(self.event(6, "join", "new activity"), None, fresh))
+
+    def test_pending_attribution_cannot_restore_an_erased_moderator_or_inviter(self):
+        event = self.event(5, "roles", "base")
+        event.details.update(role_lookup={"added": [70]}, awaiting_lookup=True)
+        nonce = self.store.collect(event)
+        record_id = self.store.inspect(nonce)["events"][0]["id"]
+        self.store.forget_user(7)
+        self.store.close()
+        self.open()
+        self.assertFalse(self.store.resolve_record(nonce, record_id, {"actor": 7, "fields": [["Reason", "erased"]]}))
+        retained = self.store.inspect(nonce)["events"][0]["details"]
+        self.assertTrue(retained["lookup_closed"])
+        self.assertIsNone(retained["role_lookup"])
+        self.assertNotIn("erased", str(retained))
+
+        joined = self.event(5, "join", "invited")
+        joined.details.update(inviter=7, fields=[["Invite code", "inviter info"]])
+        nonce = self.store.collect(joined)
+        self.store.forget_user(7)
+        self.assertFalse(any(item["details"].get("inviter") for item in (self.store.inspect(nonce) or {}).get("events", [])))
+
+    async def test_preflight_permission_loss_retries_after_permission_returns(self):
+        nonce = self.append()
+        async def preflight(part):
+            raise self.module.AuditPreflightError("destination unavailable")
+        with self.assertRaises(PermissionError):
+            await self.store.deliver(nonce, preflight)
+        self.assertFalse(self.store.confirm(1, 2, nonce))
+        notice = self.store.record_failure(nonce, 403)
+        self.assertIn("permission", notice)
+        self.now += 100
+        self.assertIsNotNone(self.store.begin_attempt(nonce))
+        self.assertIsNone(self.store.record_failure(nonce, 403))
+        self.now += 100
+        self.assertIsNotNone(self.store.begin_attempt(nonce))
+
+    async def test_purge_of_one_member_during_first_reservation_preserves_the_others(self):
+        old = self.store
+        nonce = old.collect(self.event(5, "edit", "erase this"))
+        self.assertEqual(nonce, old.collect(self.event(6, "edit", "keep this")))
+        self.now += 10
+        self.open()
+        entered, release = threading.Event(), threading.Event()
+        begin = old.begin_attempt
+        def pause(*args):
+            part = begin(*args)
+            entered.set()
+            release.wait(3)
+            return part
+        old.begin_attempt = pause
+        publish = AsyncMock()
+        pending = asyncio.create_task(old.deliver(nonce, publish))
+        try:
+            self.assertTrue(await asyncio.to_thread(entered.wait, 2))
+            await self.store.io(self.store.forget_user, 5)
+        finally:
+            release.set()
+            await pending
+        publish.assert_not_awaited()
+        remaining = self.store.begin_attempt(nonce)
+        self.assertEqual([item["subject"] for item in remaining.payload["events"]], [6])
+        self.assertNotIn("erase this", str(remaining.payload))
+
+    def test_erasure_matches_mentions_in_structured_fields_and_preserves_unrelated_enrichment(self):
+        resource = self.event(500, "channel_change", "overwrite")
+        resource.details.update(fields=[["Permissions", "<@!7>: read"]])
+        nonce = self.store.collect(resource)
+        self.store.forget_user(7)
+        self.assertIsNone(self.store.inspect(nonce))
+        with self.store.track_intake() as token:
+            joined = self.event(5, "join", "base")
+            joined.details.update(awaiting_lookup=True)
+            nonce = self.store.collect(joined, None, token)
+            rec_id = self.store.inspect(nonce)["events"][0]["id"]
+            self.store.forget_user(7)
+            self.assertTrue(self.store.resolve_record(nonce, rec_id, {"inviter": 8}, intake=token))
+            self.assertEqual(self.store.inspect(nonce)["events"][0]["details"]["inviter"], 8)
+            self.assertTrue(self.store.resolve_record(nonce, rec_id, {"actor": 7}, intake=token))
+            self.assertIsNone(self.store.inspect(nonce))
+
+    def test_local_permission_check_cannot_reset_an_earlier_ambiguous_wire_send(self):
+        nonce = self.append()
+        self.store.begin_attempt(nonce)
+        self.store.record_failure(nonce, None)
+        self.now += self.module.NONCE_RETRY_SECONDS
+        self.assertIn("could not be confirmed", self.store.record_failure(nonce, 403, 0, True))
+        self.assertTrue(self.store.confirm(1, 2, nonce))
+
+    def test_erasure_on_a_new_database_handles_absent_tables(self):
+        empty = self.module.AuditOutbox(self.path.parent / "fresh.sqlite")
+        with empty.track_intake() as token:
+            empty.forget_user(50)
+            empty.forget_guild(60)
+            empty.open()
+            try:
+                self.assertIsNone(empty.collect(self.event(50, "join", "stale"), None, token))
+                self.assertIsNone(empty.collect(self.event(5, "join", "stale", guild_id=60), None, token))
+            finally:
+                empty.close()

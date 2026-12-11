@@ -1,5 +1,23 @@
 # Outgoing operation inventory
 
+## Operations using shared admission
+
+The bot classifies individual outgoing calls at the operation that issues them. A workflow can use several priorities. The paths below are relative to `NHCogs/`.
+
+| Workflow | Calls that go through admission |
+| --- | --- |
+| NHMisc role tracking and achievements | Scheduled synchronization, startup repair, progress-message edits, role restoration and role writes from bulk reconciliation use P2. The REST member scan releases its slot between pages of at most 1,000 members. Optional voice and role attribution reads use P3. Requested achievement cards, confirmations, notices requiring staff attention and command replies use P1 (`nhmisc/nhmisc.py`, `role_analytics_service.py`, `achievement_views.py`) |
+| NHMisc forums and bot proxy | Automatic forum post fetch and pin use P2. Interactive proxy sends, reply target lookups, dashboard updates, webhook discovery and creation use P1. Session teardown and startup recovery use P2. Character publication uses the webhook's own transport (`nhmisc/forum_autopin.py`, `bot_proxy*.py`) |
+| MessageTriggers | An automatic response uses P2 per channel. When it reaches the front, the bot rechecks the winning rule, cog state and moderation filter. Editor replies use P1 (`trigger/cog.py`, `trigger/editor.py`) |
+| CustomCommands and shared editors | Requested responses, editor threads and editor evidence use P1. Periodic thread refresh, archive and recovery-copy cleanup use P2. Local catalog writes stay in SQLite (`custom_commands/`, `editor_threads.py`) |
+| GitHubTickets | Ticket publication, message edit and deletion, thread creation and cleanup, recovery lookups, automatic reviewer pings and ticket completion logs use P2. Human-requested reviewer pings, command replies and dashboard follow-ups use P1 (`githubtickets/discord_projection.py`, `githubtickets/githubtickets.py`, `githubtickets/dashboard.py`, `githubtickets/ticket_views.py`) |
+| ConsoleDump and shared replies | Requested console exports use P1. Immediately before attaching the file the bot checks the current channel visibility and the moderator's permissions again. Command overviews and command errors use the reply priority (`consoledump/consoledump.py`, `command_overview.py`, `command_feedback.py`, `command_reply.py`) |
+| DiscordTraffic | Requested reports and exports use P1. Its HTTP observer records existing calls independently of scheduling (`traffic/cog.py`, `traffic/transport.py`) |
+
+Initial interaction callbacks and deferrals go directly to the interaction adapter to meet Discord's acknowledgement deadline. Follow-up messages in these workflows use P1 capacity and the webhook's own rate limits. Edits to or deletion of an interaction's original response also use the interaction adapter. Red's own help rendering, guild member chunking over the Gateway, CDN attachment reads, external GitHub requests and calls made by other installed cogs use their respective clients.
+
+## Baseline for the replay
+
 This inventory describes repository call sites at `eb044745fc90107febb1f62107fd786557e9608b`. Suite setup attempts to load the components listed below, subject to startup and dependency failures (`NHCogs/__init__.py:145`). It does not establish which components are loaded in production.
 
 P0 through P3 are proposed classifications from the delivery plan, not implemented admission policy. The operation's purpose determines its class. An interactive response is P1, routine maintenance is P2, optional audit attribution and routine audit posts are P3, and an enforcement action or a read required to perform it is P0. Required evidence in the manual punishment workflow must receive foreground access. The exact treatment of every optional side effect still needs a caller-level review before integration.
@@ -30,10 +48,21 @@ Shared code can issue its own operations on behalf of multiple components. `NHCo
 
 An isolated replay must record these stages separately. A slow or failed required evidence destination has different consequences from a slow optional NHModeration audit destination. Do not infer completion of a network attempt from a logical method call, since discord.py may wait and retry inside that call.
 
-## Coverage limits
+## Baseline coverage limits
 
 - This is a workflow inventory, with representative real call sites. It groups repeated replies and view actions instead of enumerating each branch or generated route. It does not prove that every dynamic callback has been classified.
 - Interaction initial responses, deferrals, follow-ups and edits must be recorded through the interaction/webhook adapter. Bot-token `HTTPClient` instrumentation alone is insufficient to establish their coverage. NHMisc's character webhook and attachment reads are additional distinct paths.
 - Red modlog and Mutes, other installed cogs, external GitHub services, and other processes using the bot token are outside this repository's direct call-site inventory. Their internal request counts, retry behavior and production presence require separate evidence.
 - Paged iterators, bulk deletion, uploads, command pagination, and loops over members or destinations can issue multiple requests from one high-level workflow. Separate logical operations from actual HTTP attempts and retries in the replay.
 - No route, queue, fairness or cooldown guarantee is implemented by this inventory. The stage-1 replay must establish observed transport coverage and baseline timings before later admission changes.
+
+## Moderation, cleanup and staff notifications on this branch
+
+| Workflow | How its operations run |
+| --- | --- |
+| Manual Honeypot punishment | Initial interaction acknowledgement uses the interaction adapter. P0 covers the member lookup, required private evidence, source deletion, roles, kicks and bans. P1 covers the final case edits, public result and moderator follow-up. The bot checks the audience of the evidence channel again before each write |
+| Automatic enforcement and JoinWatch | P0 covers member resolution for enforcement, role assignments and releases, source deletion attempts and kicks or bans. Routine invitation bookkeeping and incident messages use P1 for participant and staff replies. Reports, panel maintenance and post-ban cleanup use P2 |
+| Cleanup and moderation history | Cleanup handles each individual or bulk deletion through P2. The history reader returns capacity between groups of at most 100 records. A discord.py iterator can make another HTTP request inside a group if Discord omits records. Red's own case-history operations keep their native transport |
+| NHModeration notices and reactions | A moderated source deletion is P0. Each preset reaction, scheduled notice refresh and timeout cleanup uses P2. A reaction alert fetches the source and checks voters in groups of at most 100 at P1, then rechecks the private destination when the alert is allowed to send |
+| Staff and command replies | Operational error alerts are P1 and share the channel's message-send scope. A failed log request releases its slot before the bot reports the error. Configured routine logs run at P2, and their callers can request P1 for time-sensitive alerts. Command replies use the Red context's active transport |
+| Other transports | Interaction callbacks, including initial deferral and modal presentation, keep Discord's response deadline. Editing an interaction's original response uses its webhook. Calls into Red Mutes and Red modlog, attachment reads and external image services can add latency outside NHCogs admission |

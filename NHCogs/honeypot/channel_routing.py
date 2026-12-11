@@ -16,6 +16,7 @@ from typing import Any, Literal
 import discord
 from redbot.core import commands
 
+from NHCogs.command_reply import send_reply
 from NHCogs.messages import message as discord_text
 
 from .settings import GuildSettings
@@ -242,17 +243,17 @@ async def configure_single(
     if isinstance(target, str):
         _require_clear_channel(target)
         await accessor.set(None)
-        await ctx.send(
+        await send_reply(ctx,
             discord_text("honeypot.channels.channel_cleared", label=spec.label),
             allowed_mentions=discord.AllowedMentions.none(),
         )
         return
     if target is None:
         if not cog._channel_is_private(ctx.guild, ctx.channel):
-            await ctx.send(discord_text("honeypot.channels.run_this_command_in_a_private_moderator"))
+            await send_reply(ctx, discord_text("honeypot.channels.run_this_command_in_a_private_moderator"))
             return
         channel_id = await accessor()
-        await ctx.send(
+        await send_reply(ctx,
             discord_text("honeypot.channels.overview_single_channel",
                 label=spec.label,
                 channel=cog._format_channel_setting(ctx.guild, channel_id),
@@ -262,7 +263,7 @@ async def configure_single(
         return
     _validate_target(cog, ctx, spec, target)
     await accessor.set(target.id)
-    await ctx.send(
+    await send_reply(ctx,
         discord_text("honeypot.channels.channel_set_to",
             label=spec.label,
             channel_mention=target.mention,
@@ -282,7 +283,7 @@ async def list_multiple(cog: Any, ctx: commands.Context, key: str) -> None:
         cog._format_channel_setting(ctx.guild, channel_id)
         for channel_id in channel_ids
     ) or discord_text("honeypot.channels.not_configured")
-    await ctx.send(discord_text("honeypot.channels.overview_channel_list", label=spec.label, channels=rendered))
+    await send_reply(ctx, discord_text("honeypot.channels.overview_channel_list", label=spec.label, channels=rendered))
 
 
 async def add_multiple(
@@ -304,7 +305,7 @@ async def add_multiple(
                 discord_text("honeypot.channels.already_includes_that_channel", label=spec.label)
             )
         channel_ids.append(channel_id)
-    await ctx.send(
+    await send_reply(ctx,
         discord_text("honeypot.channels.channel_added",
             label=spec.label,
             channel_mention=scope_channel.mention,
@@ -330,7 +331,7 @@ async def remove_multiple(
                 discord_text("honeypot.channels.does_not_include_that_channel", label=spec.label)
             )
         channel_ids.remove(channel_id)
-    await ctx.send(
+    await send_reply(ctx,
         discord_text("honeypot.channels.channel_removed",
             label=spec.label,
             channel_mention=scope_channel.mention,

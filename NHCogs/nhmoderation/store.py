@@ -180,6 +180,13 @@ class ModerationStore:
         with closing(self._connect()) as connection:
             apply_migrations(connection, MIGRATIONS, label="NHModeration")
 
+    async def pending_role_batches(self) -> dict[int, int]:
+        return await asyncio.to_thread(self._pending_role_batches)
+
+    def _pending_role_batches(self) -> dict[int, int]:
+        with closing(self._connect()) as connection:
+            return dict(connection.execute("SELECT guild_id, COUNT(*) FROM role_audit_batches GROUP BY guild_id"))
+
     async def guilds_needing_projection(self, projection_version: int) -> tuple[int, ...]:
         return await asyncio.to_thread(
             self._guilds_needing_projection_sync,
@@ -635,6 +642,7 @@ class ModerationStore:
                     (user_id,),
                 )
             }
+            connection.execute("DELETE FROM role_audit_batches WHERE member_id = ? OR actor_id = ?", (user_id, user_id))
             # Account and activity snapshots belong to the target. A moderator's
             # request must not erase another member's reason or evidence.
             connection.execute(

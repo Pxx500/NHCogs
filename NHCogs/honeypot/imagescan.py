@@ -18,6 +18,8 @@ import discord
 from redbot.core import commands
 from redbot.core.utils.chat_formatting import box
 
+from NHCogs.command_reply import send_reply
+from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as discord_text
 
 from . import detection_runtime
@@ -785,14 +787,14 @@ async def _scan_case_message_images(
 async def imagescan_add(cog, ctx: commands.Context) -> None:
     reference = getattr(ctx.message, "reference", None)
     if reference is None or reference.message_id is None:
-        await ctx.send(discord_text("honeypot_media.image_scan.please_reply_to_an_offending_message"))
+        await send_reply(ctx, discord_text("honeypot_media.image_scan.please_reply_to_an_offending_message"))
         return
     target = reference.resolved
     if not isinstance(target, discord.Message):
         try:
-            target = await ctx.channel.fetch_message(reference.message_id)
+            target = await for_bot(ctx.bot).run(Priority.REPLY, ctx.channel.fetch_message, reference.message_id)
         except (discord.HTTPException, discord.NotFound, discord.Forbidden):
-            await ctx.send(discord_text("honeypot_media.image_scan.i_couldn_t_fetch_the_replied_message"))
+            await send_reply(ctx, discord_text("honeypot_media.image_scan.i_couldn_t_fetch_the_replied_message"))
             return
     attachments = [
         attachment
@@ -800,7 +802,7 @@ async def imagescan_add(cog, ctx: commands.Context) -> None:
         if _imagescan_is_image_attachment(attachment)
     ][:IMAGE_SCAN_MAX_ATTACHMENTS]
     if not attachments:
-        await ctx.send(discord_text("honeypot_media.image_scan.no_images_found"))
+        await send_reply(ctx, discord_text("honeypot_media.image_scan.no_images_found"))
         return
     inserted = duplicates = conflicts = errors = 0
     inserted_sample_ids: list[str] = []
@@ -837,7 +839,7 @@ async def imagescan_add(cog, ctx: commands.Context) -> None:
             ctx.guild.id,
             guild_settings.imagescan_detector_threshold,
         )
-        await ctx.send(discord_text("honeypot_media.image_scan.rejected_tp_fp_overlap_model_unchanged"))
+        await send_reply(ctx, discord_text("honeypot_media.image_scan.rejected_tp_fp_overlap_model_unchanged"))
         return
     parts = []
     if inserted:
@@ -848,7 +850,7 @@ async def imagescan_add(cog, ctx: commands.Context) -> None:
         parts.append(discord_text("honeypot_media.image_scan.conflict", count=conflicts))
     if errors:
         parts.append(discord_text("honeypot_media.image_scan.failed_2", count=errors))
-    await ctx.send(discord_text("honeypot_media.image_scan.imagescan_add", result=", ".join(parts) or discord_text("honeypot_media.image_scan.no_changes")))
+    await send_reply(ctx, discord_text("honeypot_media.image_scan.imagescan_add", result=", ".join(parts) or discord_text("honeypot_media.image_scan.no_changes")))
 
 
 def _delete_imagescan_sample_file(path: Path) -> bool:
@@ -863,22 +865,22 @@ async def imagescan_dropfile(cog, ctx: commands.Context, identifier: str) -> Non
     rows = await _imagescan_sample_rows(cog, ctx.guild.id)
     sample = match_imagescan_sample_identifier(rows, identifier)
     if sample is None:
-        await ctx.send(discord_text("honeypot_media.image_scan.no_unique_active_image_sample_matched", identifier=identifier))
+        await send_reply(ctx, discord_text("honeypot_media.image_scan.no_unique_active_image_sample_matched", identifier=identifier))
         return
     file_path = sample.get("file_path")
     deleted = False
     if file_path:
         path = Path(str(file_path))
         if not is_imagescan_sample_path_safe(cog._imagescan_files_path, path):
-            await ctx.send(discord_text("honeypot_media.image_scan.refused_to_touch_a_file_outside_image"))
+            await send_reply(ctx, discord_text("honeypot_media.image_scan.refused_to_touch_a_file_outside_image"))
             return
         try:
             deleted = await asyncio.to_thread(_delete_imagescan_sample_file, path)
         except OSError:
-            await ctx.send(discord_text("honeypot_media.image_scan.failed_to_delete_sample_file"))
+            await send_reply(ctx, discord_text("honeypot_media.image_scan.failed_to_delete_sample_file"))
             return
     await _imagescan_update_sample_file(cog, ctx.guild.id, str(sample["sample_id"]), None, 0)
-    await ctx.send(
+    await send_reply(ctx,
         discord_text("honeypot_media.image_scan.sample_file_dropped_file_deleted_hash_retained",
             sample_id=sample["sample_id"],
             sha=str(sample["sha256"])[:12],
@@ -891,19 +893,19 @@ async def imagescan_remove(cog, ctx: commands.Context, identifier: str) -> None:
     rows = await _imagescan_sample_rows(cog, ctx.guild.id)
     sample = match_imagescan_sample_identifier(rows, identifier)
     if sample is None:
-        await ctx.send(discord_text("honeypot_media.image_scan.no_unique_active_image_sample_matched", identifier=identifier))
+        await send_reply(ctx, discord_text("honeypot_media.image_scan.no_unique_active_image_sample_matched", identifier=identifier))
         return
     file_path = sample.get("file_path")
     deleted_file = False
     if file_path:
         path = Path(str(file_path))
         if not is_imagescan_sample_path_safe(cog._imagescan_files_path, path):
-            await ctx.send(discord_text("honeypot_media.image_scan.refused_to_touch_a_file_outside_image"))
+            await send_reply(ctx, discord_text("honeypot_media.image_scan.refused_to_touch_a_file_outside_image"))
             return
         try:
             deleted_file = await asyncio.to_thread(_delete_imagescan_sample_file, path)
         except OSError:
-            await ctx.send(discord_text("honeypot_media.image_scan.failed_to_delete_sample_file"))
+            await send_reply(ctx, discord_text("honeypot_media.image_scan.failed_to_delete_sample_file"))
             return
     await _imagescan_delete_sample(cog, ctx.guild.id, str(sample["sample_id"]))
     raw_config = await cog.config.guild(ctx.guild).all()
@@ -912,7 +914,7 @@ async def imagescan_remove(cog, ctx: commands.Context, identifier: str) -> None:
         ctx.guild.id,
         guild_settings.imagescan_detector_threshold,
     )
-    await ctx.send(
+    await send_reply(ctx,
         discord_text("honeypot_media.image_scan.sample_removed_file_deleted_effective_threshold",
             sample_id=sample["sample_id"],
             sha=str(sample["sha256"])[:12],
@@ -925,7 +927,7 @@ async def imagescan_remove(cog, ctx: commands.Context, identifier: str) -> None:
 async def imagescan_detector_toggle(cog, ctx: commands.Context, value: bool = None) -> None:
     if value is None:
         v = await cog.config.guild(ctx.guild).imagescan_detector_enabled()
-        await ctx.send(
+        await send_reply(ctx,
             discord_text("honeypot_media.image_scan.current_choices",
                 value=str(v).lower(),
                 options=cog._format_options(BOOL_OPTIONS),
@@ -933,13 +935,13 @@ async def imagescan_detector_toggle(cog, ctx: commands.Context, value: bool = No
         )
         return
     await cog.config.guild(ctx.guild).imagescan_detector_enabled.set(value)
-    await ctx.send(discord_text("honeypot_media.image_scan.image_detector_enabled_set_to", value=value))
+    await send_reply(ctx, discord_text("honeypot_media.image_scan.image_detector_enabled_set_to", value=value))
 
 
 async def imagescan_detector_action(cog, ctx: commands.Context, value: str = None) -> None:
     if value is None:
         v = await cog.config.guild(ctx.guild).imagescan_detector_action()
-        await ctx.send(
+        await send_reply(ctx,
             discord_text("honeypot_media.image_scan.current_choices",
                 value=v,
                 options=cog._format_options(IMAGE_SCAN_DETECTOR_ACTION_OPTIONS),
@@ -947,14 +949,14 @@ async def imagescan_detector_action(cog, ctx: commands.Context, value: str = Non
         )
         return
     if value not in IMAGE_SCAN_DETECTOR_ACTION_OPTIONS:
-        await ctx.send(
+        await send_reply(ctx,
             discord_text("honeypot_media.image_scan.choose_one_of",
                 options=cog._format_options(IMAGE_SCAN_DETECTOR_ACTION_OPTIONS),
             )
         )
         return
     await cog.config.guild(ctx.guild).imagescan_detector_action.set(value)
-    await ctx.send(discord_text("honeypot_media.image_scan.image_detector_action_set_to", value=value))
+    await send_reply(ctx, discord_text("honeypot_media.image_scan.image_detector_action_set_to", value=value))
 
 
 async def imagescan_detector_threshold(cog, ctx: commands.Context, value: int = None) -> None:
@@ -965,7 +967,7 @@ async def imagescan_detector_threshold(cog, ctx: commands.Context, value: int = 
             ctx.guild.id,
             guild_settings.imagescan_detector_threshold,
         )
-        await ctx.send(
+        await send_reply(ctx,
             discord_text("honeypot_media.image_scan.threshold_effective_2",
                 configured=state["configured_threshold"],
                 effective=state["effective_threshold"],
@@ -973,11 +975,11 @@ async def imagescan_detector_threshold(cog, ctx: commands.Context, value: int = 
         )
         return
     if value < 0 or value > 100:
-        await ctx.send(discord_text("honeypot_media.image_scan.threshold_must_be_between_0_and_100"))
+        await send_reply(ctx, discord_text("honeypot_media.image_scan.threshold_must_be_between_0_and_100"))
         return
     await cog.config.guild(ctx.guild).imagescan_detector_threshold.set(value)
     await cog._imagescan_model_state(ctx.guild.id, value)
-    await ctx.send(discord_text("honeypot_media.image_scan.image_detector_threshold_set_to", value=value))
+    await send_reply(ctx, discord_text("honeypot_media.image_scan.image_detector_threshold_set_to", value=value))
 
 
 async def imagescan_model_rebuild(cog, ctx: commands.Context) -> None:
@@ -988,9 +990,9 @@ async def imagescan_model_rebuild(cog, ctx: commands.Context) -> None:
         guild_settings.imagescan_detector_threshold,
     )
     if not state["valid"]:
-        await ctx.send(discord_text("honeypot_media.image_scan.rejected_tp_fp_overlap_model_unchanged"))
+        await send_reply(ctx, discord_text("honeypot_media.image_scan.rejected_tp_fp_overlap_model_unchanged"))
         return
-    await ctx.send(
+    await send_reply(ctx,
         discord_text("honeypot_media.image_scan.model_rebuilt_effective_threshold",
             threshold=state["effective_threshold"],
         )
@@ -1031,7 +1033,7 @@ async def imagescan_status(cog, ctx: commands.Context) -> None:
             discord_text("honeypot_media.image_scan.download_hash_compare_avg_ms", avg=avg('download_ms_total', 'download_ms_count'), avg_2=avg('hash_ms_total', 'hash_ms_count'), avg_3=avg('compare_ms_total', 'compare_ms_count'))
         ),
     ]
-    await ctx.send(discord_text("honeypot_media.image_scan.image_scan_status") + box("\n".join(lines)))
+    await send_reply(ctx, discord_text("honeypot_media.image_scan.image_scan_status") + box("\n".join(lines)))
 
 
 async def imagescan_dump(cog, ctx: commands.Context) -> None:
@@ -1039,11 +1041,11 @@ async def imagescan_dump(cog, ctx: commands.Context) -> None:
     try:
         temp_root, archives = await _imagescan_create_dump_archives(cog, ctx.guild.id)
         if not archives:
-            await ctx.send(discord_text("honeypot_media.image_scan.no_image_scan_dump_files_were_created"))
+            await send_reply(ctx, discord_text("honeypot_media.image_scan.no_image_scan_dump_files_were_created"))
             return
-        await ctx.send(discord_text("honeypot_media.image_scan.image_scan_dump_created_sending_file_s", count=len(archives)))
+        await send_reply(ctx, discord_text("honeypot_media.image_scan.image_scan_dump_created_sending_file_s", count=len(archives)))
         for archive in archives:
-            await ctx.send(file=discord.File(archive))
+            await send_reply(ctx, file=discord.File(archive))
     finally:
         if temp_root is not None:
             shutil.rmtree(temp_root, ignore_errors=True)
@@ -1056,7 +1058,7 @@ async def imagescan_import_tp_zip(cog, ctx: commands.Context) -> None:
         target = reference.resolved
         if not isinstance(target, discord.Message):
             try:
-                target = await ctx.channel.fetch_message(reference.message_id)
+                target = await for_bot(ctx.bot).run(Priority.REPLY, ctx.channel.fetch_message, reference.message_id)
             except (discord.HTTPException, discord.NotFound, discord.Forbidden):
                 target = None
         if isinstance(target, discord.Message):
@@ -1067,9 +1069,9 @@ async def imagescan_import_tp_zip(cog, ctx: commands.Context) -> None:
         if (attachment.filename or "").lower().endswith(".zip")
     ]
     if not zip_attachments:
-        await ctx.send(discord_text("honeypot_media.image_scan.attach_a_zip_file_or_reply_to"))
+        await send_reply(ctx, discord_text("honeypot_media.image_scan.attach_a_zip_file_or_reply_to"))
         return
-    progress = await ctx.send(discord_text("honeypot_media.image_scan.importing_zip_file_s"))
+    progress = await send_reply(ctx, discord_text("honeypot_media.image_scan.importing_zip_file_s"))
     inserted = duplicates = conflicts = errors = skipped = 0
     error_notes: list[str] = []
     inserted_sample_ids: list[str] = []
@@ -1133,7 +1135,7 @@ async def imagescan_import_tp_zip(cog, ctx: commands.Context) -> None:
                 processed += 1
                 if processed == 1 or processed % 25 == 0:
                     try:
-                        await progress.edit(
+                        await for_bot(ctx.bot).run(Priority.REPLY, progress.edit,
                             content=discord_text("honeypot_media.image_scan.imported_image_s", count=processed)
                         )
                     except discord.HTTPException:
@@ -1152,7 +1154,7 @@ async def imagescan_import_tp_zip(cog, ctx: commands.Context) -> None:
             ctx.guild.id,
             guild_settings.imagescan_detector_threshold,
         )
-        await progress.edit(content=discord_text("honeypot_media.image_scan.rejected_tp_fp_overlap_model_unchanged"))
+        await for_bot(ctx.bot).run(Priority.REPLY, progress.edit, content=discord_text("honeypot_media.image_scan.rejected_tp_fp_overlap_model_unchanged"))
         return
     final_message = discord_text("honeypot_media.image_scan.import_finished_added_already_known_conflicts_failed",
         inserted=inserted,
@@ -1167,7 +1169,7 @@ async def imagescan_import_tp_zip(cog, ctx: commands.Context) -> None:
         if len(error_notes) > 5:
             shown_errors += discord_text("honeypot_media.image_scan.and_more", count=len(error_notes) - 5)
         final_message = discord_text("honeypot_media.image_scan.failed", final_message=final_message, shown_errors=shown_errors)
-    await progress.edit(content=final_message)
+    await for_bot(ctx.bot).run(Priority.REPLY, progress.edit, content=final_message)
 
 
 async def config_imagescan(cog, ctx: commands.Context) -> None:

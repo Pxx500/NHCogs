@@ -101,6 +101,7 @@ class ConfigurationStatusTests(unittest.IsolatedAsyncioTestCase):
             get_channel=self.channels.get,
         )
         self.ctx = types.SimpleNamespace(
+            bot=types.SimpleNamespace(),
             guild=self.guild,
             channel=FakeInvocationChannel(public=False),
             clean_prefix="!",

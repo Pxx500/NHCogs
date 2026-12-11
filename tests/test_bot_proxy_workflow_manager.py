@@ -171,6 +171,7 @@ class _Workspace(discord.TextChannel):
 class BotProxyWorkflowManagerTests(unittest.IsolatedAsyncioTestCase):
     def _session(self, *, store=None, draft=None):
         manager = manager_module.BotProxyWorkflowManager(
+            bot=SimpleNamespace(),
             config=SimpleNamespace(),
             store=store or SimpleNamespace(),
             moderation_log=mock.AsyncMock(),
@@ -287,6 +288,7 @@ class BotProxyWorkflowManagerTests(unittest.IsolatedAsyncioTestCase):
             bot_proxy_enabled=mock.AsyncMock(return_value=False)
         )
         manager = manager_module.BotProxyWorkflowManager(
+            bot=SimpleNamespace(),
             config=SimpleNamespace(guild=lambda _guild: guild_config),
             store=SimpleNamespace(),
             moderation_log=mock.AsyncMock(),
@@ -391,6 +393,7 @@ class BotProxyWorkflowManagerTests(unittest.IsolatedAsyncioTestCase):
         launcher = SimpleNamespace(id=40, create_thread=mock.AsyncMock(return_value=thread))
         workspace = _Workspace(launcher)
         manager = manager_module.BotProxyWorkflowManager(
+            bot=SimpleNamespace(),
             config=SimpleNamespace(guild=lambda _guild: SimpleNamespace(
                 bot_proxy_enabled=mock.AsyncMock(return_value=True),
             )),
@@ -424,6 +427,7 @@ class BotProxyWorkflowManagerTests(unittest.IsolatedAsyncioTestCase):
             guild=lambda _guild: SimpleNamespace(bot_proxy_enabled=setting)
         )
         manager = manager_module.BotProxyWorkflowManager(
+            bot=SimpleNamespace(),
             config=config,
             store=SimpleNamespace(),
             moderation_log=mock.AsyncMock(),
@@ -467,6 +471,7 @@ class BotProxyWorkflowManagerTests(unittest.IsolatedAsyncioTestCase):
         setting = Setting()
         guild = SimpleNamespace(id=10)
         manager = manager_module.BotProxyWorkflowManager(
+            bot=SimpleNamespace(),
             config=SimpleNamespace(
                 guild=lambda _guild: SimpleNamespace(bot_proxy_enabled=setting)
             ),
@@ -498,6 +503,7 @@ class BotProxyWorkflowManagerTests(unittest.IsolatedAsyncioTestCase):
         )
         guild = SimpleNamespace(id=10)
         manager = manager_module.BotProxyWorkflowManager(
+            bot=SimpleNamespace(),
             config=SimpleNamespace(
                 guild=lambda _guild: SimpleNamespace(bot_proxy_enabled=setting)
             ),
@@ -552,6 +558,7 @@ class BotProxyWorkflowManagerTests(unittest.IsolatedAsyncioTestCase):
     async def test_disabled_session_rejects_stale_input_and_publication(self) -> None:
         active = manager_module.ActiveSession("session", 10, 20, 50)
         manager = manager_module.BotProxyWorkflowManager(
+            bot=SimpleNamespace(),
             config=SimpleNamespace(),
             store=SimpleNamespace(remove_active_session=mock.AsyncMock()),
             moderation_log=mock.AsyncMock(return_value=True),
@@ -591,6 +598,7 @@ class BotProxyWorkflowManagerTests(unittest.IsolatedAsyncioTestCase):
     async def test_disabled_manager_does_not_consume_thread_input(self) -> None:
         setting = mock.AsyncMock(return_value=False)
         manager = manager_module.BotProxyWorkflowManager(
+            bot=SimpleNamespace(),
             config=SimpleNamespace(
                 guild=lambda _guild: SimpleNamespace(bot_proxy_enabled=setting)
             ),
@@ -643,6 +651,7 @@ class BotProxyWorkflowManagerTests(unittest.IsolatedAsyncioTestCase):
             remove_active_session=mock.AsyncMock(),
         )
         manager = manager_module.BotProxyWorkflowManager(
+            bot=SimpleNamespace(),
             config=config,
             store=store,
             moderation_log=mock.AsyncMock(),
@@ -681,6 +690,7 @@ class BotProxyWorkflowManagerTests(unittest.IsolatedAsyncioTestCase):
             )
         )
         manager = manager_module.BotProxyWorkflowManager(
+            bot=SimpleNamespace(),
             config=config,
             store=SimpleNamespace(),
             moderation_log=mock.AsyncMock(),
@@ -699,6 +709,7 @@ class BotProxyWorkflowManagerTests(unittest.IsolatedAsyncioTestCase):
         active = manager_module.ActiveSession("session", 10, 20, 50)
         store = SimpleNamespace(remove_active_session=mock.AsyncMock())
         manager = manager_module.BotProxyWorkflowManager(
+            bot=SimpleNamespace(),
             config=SimpleNamespace(),
             store=store,
             moderation_log=mock.AsyncMock(return_value=True),
@@ -732,6 +743,7 @@ class BotProxyWorkflowManagerTests(unittest.IsolatedAsyncioTestCase):
     async def test_concurrent_send_clicks_publish_only_once(self) -> None:
         active = manager_module.ActiveSession("session", 10, 20, 50)
         manager = manager_module.BotProxyWorkflowManager(
+            bot=SimpleNamespace(),
             config=SimpleNamespace(),
             store=SimpleNamespace(remove_active_session=mock.AsyncMock()),
             moderation_log=mock.AsyncMock(return_value=True),
@@ -795,6 +807,7 @@ class BotProxyWorkflowManagerTests(unittest.IsolatedAsyncioTestCase):
     ) -> None:
         active = manager_module.ActiveSession("session", 10, 20, 50)
         manager = manager_module.BotProxyWorkflowManager(
+            bot=SimpleNamespace(),
             config=SimpleNamespace(),
             store=SimpleNamespace(remove_active_session=mock.AsyncMock()),
             moderation_log=mock.AsyncMock(return_value=True),
@@ -915,6 +928,7 @@ class BotProxyWorkflowManagerTests(unittest.IsolatedAsyncioTestCase):
         active = manager_module.ActiveSession("session", 10, 20, 50)
         reporter = mock.AsyncMock()
         manager = manager_module.BotProxyWorkflowManager(
+            bot=SimpleNamespace(),
             config=SimpleNamespace(),
             store=SimpleNamespace(),
             moderation_log=mock.AsyncMock(return_value=True),
@@ -970,6 +984,7 @@ class BotProxyWorkflowManagerTests(unittest.IsolatedAsyncioTestCase):
             get_channel=lambda channel_id: channel if channel_id == 30 else None,
         )
         manager = manager_module.BotProxyWorkflowManager(
+            bot=SimpleNamespace(),
             config=SimpleNamespace(),
             store=SimpleNamespace(),
             moderation_log=mock.AsyncMock(),
@@ -988,6 +1003,7 @@ class BotProxyWorkflowManagerTests(unittest.IsolatedAsyncioTestCase):
         category = SimpleNamespace(id=30)
         guild = SimpleNamespace(id=10, get_channel=lambda _channel_id: category)
         manager = manager_module.BotProxyWorkflowManager(
+            bot=SimpleNamespace(),
             config=SimpleNamespace(),
             store=SimpleNamespace(),
             moderation_log=mock.AsyncMock(),
@@ -999,6 +1015,7 @@ class BotProxyWorkflowManagerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_character_and_reply_are_rejected_at_mutation_boundary(self) -> None:
         manager = manager_module.BotProxyWorkflowManager(
+            bot=SimpleNamespace(),
             config=SimpleNamespace(),
             store=SimpleNamespace(),
             moderation_log=mock.AsyncMock(),
@@ -1040,6 +1057,7 @@ class BotProxyWorkflowManagerTests(unittest.IsolatedAsyncioTestCase):
             update_character=mock.AsyncMock(),
         )
         manager = manager_module.BotProxyWorkflowManager(
+            bot=SimpleNamespace(),
             config=SimpleNamespace(),
             store=store,
             moderation_log=mock.AsyncMock(),
@@ -1082,6 +1100,7 @@ class BotProxyWorkflowManagerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_valid_queued_content_removes_input_and_ephemeral_prompt(self) -> None:
         manager = manager_module.BotProxyWorkflowManager(
+            bot=SimpleNamespace(),
             config=SimpleNamespace(),
             store=SimpleNamespace(),
             moderation_log=mock.AsyncMock(),
@@ -1118,6 +1137,7 @@ class BotProxyWorkflowManagerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_revoked_permission_input_is_still_consumed_and_deleted(self) -> None:
         manager = manager_module.BotProxyWorkflowManager(
+            bot=SimpleNamespace(),
             config=SimpleNamespace(),
             store=SimpleNamespace(),
             moderation_log=mock.AsyncMock(),
@@ -1153,6 +1173,7 @@ class BotProxyWorkflowManagerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_confirmation_off_publishes_valid_content_on_enter(self) -> None:
         manager = manager_module.BotProxyWorkflowManager(
+            bot=SimpleNamespace(),
             config=SimpleNamespace(),
             store=SimpleNamespace(),
             moderation_log=mock.AsyncMock(return_value=True),
@@ -1209,6 +1230,7 @@ class BotProxyWorkflowManagerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_preview_freezes_draft_without_publishing_destination(self) -> None:
         manager = manager_module.BotProxyWorkflowManager(
+            bot=SimpleNamespace(),
             config=SimpleNamespace(),
             store=SimpleNamespace(),
             moderation_log=mock.AsyncMock(),
@@ -1249,6 +1271,7 @@ class BotProxyWorkflowManagerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_confirm_keeps_session_and_persistent_mode_clears_only_content(self) -> None:
         manager = manager_module.BotProxyWorkflowManager(
+            bot=SimpleNamespace(),
             config=SimpleNamespace(),
             store=SimpleNamespace(remove_active_session=mock.AsyncMock()),
             moderation_log=mock.AsyncMock(return_value=True),
@@ -1298,6 +1321,7 @@ class BotProxyWorkflowManagerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_stale_confirm_cannot_publish_after_session_closes(self) -> None:
         manager = manager_module.BotProxyWorkflowManager(
+            bot=SimpleNamespace(),
             config=SimpleNamespace(),
             store=SimpleNamespace(remove_active_session=mock.AsyncMock()),
             moderation_log=mock.AsyncMock(return_value=True),
@@ -1334,6 +1358,7 @@ class BotProxyWorkflowManagerTests(unittest.IsolatedAsyncioTestCase):
     async def test_prompt_cleanup_failure_does_not_block_session_close(self) -> None:
         reporter = mock.AsyncMock()
         manager = manager_module.BotProxyWorkflowManager(
+            bot=SimpleNamespace(),
             config=SimpleNamespace(),
             store=SimpleNamespace(remove_active_session=mock.AsyncMock()),
             moderation_log=mock.AsyncMock(return_value=True),
@@ -1366,6 +1391,7 @@ class BotProxyWorkflowManagerTests(unittest.IsolatedAsyncioTestCase):
         reporter = mock.AsyncMock()
         moderation_log = mock.AsyncMock(return_value=False)
         manager = manager_module.BotProxyWorkflowManager(
+            bot=SimpleNamespace(),
             config=SimpleNamespace(),
             store=SimpleNamespace(),
             moderation_log=moderation_log,

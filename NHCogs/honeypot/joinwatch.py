@@ -395,7 +395,7 @@ async def _apply_joinwatch_assignment_actions_locked(
                 )
                 continue
             try:
-                await member.add_roles(role, reason=discord_text("honeypot_joinwatch.activity.automated_account_status_update"))
+                await for_bot(cog.bot).run(Priority.ENFORCEMENT, member.add_roles, role, reason=discord_text("honeypot_joinwatch.activity.automated_account_status_update"))
                 if not data.get("test") and not data.get("restore_incident"):
                     await cog._record_daily_stat(guild, datetime.now(timezone.utc), "shadowbans")
                     await cog._increment_stat(guild, "joinwatch_auto_roles")
@@ -500,7 +500,7 @@ async def _apply_joinwatch_role_actions_locked(
         role_id = typing.cast(int, selected_action.role_id)
         if data.get("source") == "raid" and guild.get_member(member_id) is None:
             try:
-                member = await guild.fetch_member(member_id)
+                member = await for_bot(cog.bot).run(Priority.ENFORCEMENT, guild.fetch_member, member_id)
             except discord.HTTPException as error:
                 if getattr(error, "code", None) != UNKNOWN_MEMBER:
                     await _reschedule_joinwatch_role_retry(cog, guild, member_id_str, data, now,
@@ -885,7 +885,7 @@ async def _on_member_join_locked(cog, member: discord.Member, *, raid_join=False
                     )
                 else:
                     try:
-                        await member.add_roles(role, reason=discord_text("honeypot_joinwatch.activity.automated_account_status_update"))
+                        await for_bot(cog.bot).run(Priority.ENFORCEMENT, member.add_roles, role, reason=discord_text("honeypot_joinwatch.activity.automated_account_status_update"))
                         if not incident.get("test") and not incident.get("restore_incident"):
                             await cog._record_daily_stat(member.guild, datetime.now(timezone.utc), "shadowbans")
                             await cog._increment_stat(member.guild, "joinwatch_auto_roles")
@@ -1025,7 +1025,7 @@ async def _on_member_update_locked(cog, before: discord.Member, after: discord.M
             )
             embed.set_thumbnail(url=after.display_avatar)
             try:
-                await bait_channel.send(
+                await for_bot(cog.bot).run(Priority.BACKGROUND, bait_channel.send,
                     embed=embed,
                     allowed_mentions=discord.AllowedMentions.none(),
                 )

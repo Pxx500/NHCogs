@@ -253,7 +253,7 @@ class DetectionDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
             get_role=roles.get,
             default_role=object(),
         )
-        return SimpleNamespace(guild=guild, channel=SimpleNamespace(permissions_for=lambda role: SimpleNamespace(view_channel=False)), send=mock.AsyncMock())
+        return SimpleNamespace(bot=SimpleNamespace(), guild=guild, channel=SimpleNamespace(permissions_for=lambda role: SimpleNamespace(view_channel=False)), send=mock.AsyncMock())
 
     @staticmethod
     def _doctor_config(**overrides):
@@ -473,6 +473,7 @@ class DetectionDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
                     guild=lambda guild: SimpleNamespace(review_channel=review_setting)
                 )
                 ctx = SimpleNamespace(
+                    bot=SimpleNamespace(),
                     guild=SimpleNamespace(id=10, me=SimpleNamespace()),
                     send=mock.AsyncMock(),
                 )
@@ -885,7 +886,7 @@ class DetectionDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
                         )
                     )
                 )
-                ctx = SimpleNamespace(guild=SimpleNamespace(id=10), send=mock.AsyncMock())
+                ctx = SimpleNamespace(bot=SimpleNamespace(), guild=SimpleNamespace(id=10), send=mock.AsyncMock())
 
                 await cog.config_stats(ctx)
 
@@ -955,7 +956,7 @@ class DetectionDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
                         )
                     )
                 )
-                ctx = SimpleNamespace(guild=SimpleNamespace(id=10), send=mock.AsyncMock())
+                ctx = SimpleNamespace(bot=SimpleNamespace(), guild=SimpleNamespace(id=10), send=mock.AsyncMock())
 
                 await cog.config_stats(ctx)
 
@@ -982,7 +983,7 @@ class DetectionDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
                     joinwatch_pending_roles=mock.AsyncMock(return_value={}),
                 )
                 cog.config = SimpleNamespace(guild=lambda guild: guild_config)
-                ctx = SimpleNamespace(guild=SimpleNamespace(id=10), send=mock.AsyncMock())
+                ctx = SimpleNamespace(bot=SimpleNamespace(), guild=SimpleNamespace(id=10), send=mock.AsyncMock())
 
                 await cog.honeypot_mod_stats(ctx)
 
@@ -1013,7 +1014,7 @@ class DetectionDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
                     joinwatch_pending_roles=mock.AsyncMock(return_value={}),
                 )
                 cog.config = SimpleNamespace(guild=lambda guild: guild_config)
-                ctx = SimpleNamespace(guild=SimpleNamespace(id=10), send=mock.AsyncMock())
+                ctx = SimpleNamespace(bot=SimpleNamespace(), guild=SimpleNamespace(id=10), send=mock.AsyncMock())
 
                 await cog.honeypot_mod_stats(ctx)
 

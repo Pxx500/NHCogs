@@ -1,4 +1,5 @@
 import asyncio
+import re
 import unittest
 from contextlib import ExitStack
 from datetime import datetime, timezone
@@ -95,31 +96,72 @@ class AuditAttributionTests(unittest.IsolatedAsyncioTestCase):
             await self.subject.on_audit_member_update(before, after)
         await self.subject.on_audit_member_update(empty, assigned)
 
-        sent = asyncio.Event()
+        await self.flush_messages()
+        await self.flush_messages()
+        output = "\n".join(call.args[0] for call in self.channel.send.await_args_list)
+        self.assertEqual(output.count("Added: <@&70>"), 2)
+        self.assertEqual(output.count("Removed: <@&70>"), 1)
+        self.assertEqual(output.count("<@40>"), 2)
+        self.assertLess(output.index("Added:"), output.index("Removed:"))
+        self.assertLess(output.index("Removed:"), output.rindex("Added:"))
 
-        async def send(*args, **kwargs):
-            if self.channel.send.await_count == 2:
-                sent.set()
+    async def test_join_and_distinct_moderators_keep_one_member_heading_and_ordered_reasons(self):
+        for kind in ("user_join", "user_change"):
+            await self.set_event(kind)
+        self.bot_member.guild_permissions.manage_guild = False
+        member = SimpleNamespace(id=30, guild=self.guild, bot=False, roles=[], mention="<@30>", display_name="Test member",
+                                 created_at=self.now(), joined_at=self.now())
+        await self.subject.on_audit_member_join(member)
+        for index, roles in enumerate(([70], [])):
+            after = SimpleNamespace(**(vars(member) | {"roles": [SimpleNamespace(id=role) for role in roles]}))
+            entry = SimpleNamespace(guild=self.guild, id=100 + index, action=self.actions.member_role_update,
+                                    created_at=self.now(), target=member, user_id=40 + index, reason=f"reason-{index}",
+                                    before=SimpleNamespace(roles=member.roles), after=SimpleNamespace(roles=after.roles))
+            await self.subject.on_audit_observed_entry(entry)
+            await self.subject.on_audit_member_update(member, after)
+            member = after
+        await self.flush_messages()
+        self.channel.send.assert_awaited_once()
+        body = self.channel.send.await_args.args[0]
+        self.assertEqual(body.count("<@30>"), 1)
+        expected = ("Member joined", "Added: <@&70>", "<@40>", "reason-0", "Removed: <@&70>", "<@41>", "reason-1")
+        positions = [body.index(label) for label in expected]
+        self.assertEqual(positions, sorted(positions))
 
-        self.channel.send.side_effect = send
-        worker = asyncio.create_task(self.subject.audit.role_delivery.run())
-        try:
-            done, _ = await asyncio.wait(
-                {signal := asyncio.create_task(sent.wait()), worker},
-                timeout=2, return_when=asyncio.FIRST_COMPLETED,
-            )
-            if worker in done:
-                await worker
-            messages = [call.args[0] for call in self.channel.send.await_args_list]
-            self.assertEqual(len(messages), 2, messages)
-            self.assertIn("Added: <@&70>\nRemoved: <@&70>", messages[0])
-            self.assertIn("<@40>", messages[0])
-            self.assertIn("Added: <@&70>", messages[1])
-            self.assertNotIn("<@40>", messages[1])
-        finally:
-            worker.cancel()
-            signal.cancel()
-            await asyncio.gather(worker, signal, return_exceptions=True)
+    async def test_large_change_uses_one_late_attribution_and_keeps_all_roles(self):
+        await self.set_event("user_change")
+        roles = [SimpleNamespace(id=100000000000000000 + index) for index in range(75)]
+        before = SimpleNamespace(id=30, guild=self.guild, bot=False, roles=[])
+        after = SimpleNamespace(**(vars(before) | {"roles": roles}))
+        await self.subject.on_audit_member_update(before, after)
+        self.assertEqual(self.lookups, [])
+        self.entries = [SimpleNamespace(guild=self.guild, id=100, action=self.actions.member_role_update,
+                                        created_at=self.now(), target=after, user_id=40, reason="large role change",
+                                        before=before, after=after)]
+        for _ in range(3):
+            await self.flush_messages()
+        posts = [call.args[0] for call in self.channel.send.await_args_list]
+        self.assertEqual(len(posts), 3)
+        self.assertEqual(self.lookups, [self.actions.member_role_update])
+        for post in posts:
+            self.assertIn("large role change", post)
+            self.assertIn("<@40>", post)
+            self.assertLessEqual(len(post), 2000)
+        self.assertEqual([body for post in posts for body in re.findall(r"<@&(\d+)>", post)],
+                         [str(role.id) for role in roles])
+
+    async def test_late_ignored_actor_suppresses_every_part(self):
+        await self.set_event("user_change")
+        await self.subject.config.guild(self.guild).set_raw("audit_ignored_moderators", value=[40])
+        before = SimpleNamespace(id=30, guild=self.guild, bot=False, roles=[])
+        after = SimpleNamespace(**(vars(before) | {"roles": [SimpleNamespace(id=n) for n in range(70, 112)]}))
+        await self.subject.on_audit_member_update(before, after)
+        self.entries = [SimpleNamespace(guild=self.guild, id=100, action=self.actions.member_role_update,
+                                        created_at=self.now(), target=after, user_id=40, reason="private moderation",
+                                        before=before, after=after)]
+        await self.flush_messages()
+        self.channel.send.assert_not_awaited()
+        self.assertEqual(self.subject.audit.outbox.schedule(set(), 2), ([], None))
 
     async def test_delete_uses_only_the_matching_source_and_a_fresh_audit_count(self):
         await self.set_event("message_delete")
@@ -187,9 +229,26 @@ class AuditAttributionTests(unittest.IsolatedAsyncioTestCase):
         self.channel.send.assert_awaited_once()
         self.assertIn("source 31", self.channel.send.await_args.args[0])
 
+    async def test_public_channel_deletion_uses_its_last_known_visibility(self):
+        await self.set_event("channel_delete")
+        self.channel.permissions_for = lambda _: SimpleNamespace(
+            view_channel=True, send_messages=True, embed_links=False, view_audit_log=False,
+        )
+        with (patch.object(self.actions, "channel_delete", object(), create=True),
+              patch.object(self.module.discord, "ChannelType", SimpleNamespace(private_thread=object()), create=True)):
+            for source_id, visible in ((31, True), (32, False)):
+                source = SimpleNamespace(
+                    id=source_id, guild=self.guild, name=f"room-{source_id}", mention=f"<#{source_id}>", type="text",
+                    permissions_for=lambda _, allowed=visible: SimpleNamespace(view_channel=allowed),
+                )
+                await self.subject.on_audit_channel_delete(source)
+                await self.flush_messages()
+        self.channel.send.assert_awaited_once()
+        self.assertIn("room-31", self.channel.send.await_args.args[0])
+
     async def test_public_log_warns_when_its_scope_changes(self):
         self.channel.permissions_for = lambda _: SimpleNamespace(view_channel=True)
-        ctx = SimpleNamespace(guild=self.guild, send=AsyncMock())
+        ctx = SimpleNamespace(bot=SimpleNamespace(), guild=self.guild, send=AsyncMock())
         await self.subject.config.guild(self.guild).set_raw("audit_events", "message_delete", value={"channel": 20})
         for command, args, warned in (
             (self.subject.nhmod_audit_toggle, (True, "message_delete"), True),
@@ -213,6 +272,7 @@ class AuditAttributionTests(unittest.IsolatedAsyncioTestCase):
                     view_channel=visible or member is self.bot_member, send_messages=True, embed_links=False,
                 )
                 await self.subject.on_audit_invite_create(invite)
+                await self.flush_messages()
                 output = self.channel.send.await_args.args[0]
                 self.assertIn(self.channel.mention, output)
                 self.assertEqual(invite.code in output, not public)
@@ -232,11 +292,14 @@ class AuditAttributionTests(unittest.IsolatedAsyncioTestCase):
         before = SimpleNamespace(channel=None, mute=False, deaf=False)
         connected = SimpleNamespace(channel=source, mute=False, deaf=False)
         await self.subject.on_audit_voice_state_update(member, before, connected)
+        await self.flush_messages()
         self.assertEqual(self.lookups, [])
         await self.subject.on_audit_voice_state_update(
             member, connected, SimpleNamespace(channel=source, mute=True, deaf=False),
         )
+        await self.flush_messages()
         await self.subject.on_audit_member_update(member, SimpleNamespace(**(vars(member) | {"nick": "New"})))
+        await self.flush_messages()
         messages = [call.args[0] for call in self.channel.send.await_args_list]
         self.assertEqual(["<@40>" in message for message in messages], [False, True, False])
 
@@ -258,40 +321,90 @@ class AuditAttributionTests(unittest.IsolatedAsyncioTestCase):
         self.subject.report_operational_error = AsyncMock()
         for _ in range(3):
             await self.subject.on_audit_member_join(member)
+            await self.flush_messages()
         messages = [call.kwargs["embed"] for call in self.channel.send.await_args_list]
         self.assertEqual([any(field.name == "Invite code" for field in embed.fields) for embed in messages],
                          [False, False, True])
         await self.subject.on_audit_member_join(member)
+        await self.flush_messages()
+        self.assertEqual(self.subject.audit.unaccepted[10], 0)
         self.assertEqual(self.guild.invites.await_count, 4)
         self.assertEqual(self.channel.send.await_count, 4)
         self.subject.report_operational_error.assert_awaited_once()
 
+    async def test_restart_during_invite_lookup_keeps_the_member_join(self):
+        await self.set_event("user_join")
+        await self.subject.config.guild(self.guild).set_raw("audit_ignored_moderators", value=[40])
+        self.embed_links = True
+        member = SimpleNamespace(id=30, guild=self.guild, mention="<@30>", display_name="Test member",
+                                 created_at=self.now(), joined_at=self.now())
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def invites():
+            entered.set()
+            await release.wait()
+            return []
+
+        self.guild.features = []
+        self.guild.invites = invites
+        listener = asyncio.create_task(self.subject.on_audit_member_join(member))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            store = self.subject.audit.outbox
+            restarted = type(store)(store._database.path, clock=lambda: time() + 11)
+            try:
+                restarted.open()
+                (_, _, nonce), = restarted.schedule(set(), 2)[0]
+                record, = restarted.inspect(nonce)["events"]
+                self.assertEqual((record["kind"], record["subject"]), ("user_join", member.id))
+                with patch.object(self.subject.audit, "outbox", restarted):
+                    await self.subject.audit._dispatch_message(self.guild.id, self.channel.id, nonce)
+                self.channel.send.assert_awaited_once()
+                self.assertIn("<@30>", self.channel.send.await_args.kwargs["embed"].description)
+            finally:
+                restarted.close()
+        finally:
+            release.set()
+            await listener
+
+    async def test_queue_overview_is_private_guild_scoped_and_contains_counts_only(self):
+        store = self.subject.audit.outbox
+        store.append(10, 20, time(), {"description": "private sample"})
+        store.append(11, 21, time(), {"description": "other server"})
+        ctx = SimpleNamespace(bot=self.subject.bot, guild=self.guild, channel=self.channel, send=AsyncMock())
+        await self.subject.nhmod_audit_queue.callback(self.subject, ctx)
+        reply = ctx.send.await_args.args[0]
+        self.assertIn("Waiting posts: 1", reply)
+        self.assertIn("Awaiting delivery confirmation: 0", reply)
+        self.assertNotIn("private sample", reply)
+        self.assertNotIn("other server", reply)
+        self.channel.permissions_for = lambda _: SimpleNamespace(view_channel=True)
+        with self.assertRaises(self.module.commands.UserFeedbackCheckFailure):
+            await self.subject.nhmod_audit_queue.callback(self.subject, ctx)
+        ctx.send.assert_awaited_once()
+
     async def test_pending_role_batch_retries_guild_and_destination_permissions(self):
         await self.set_event("user_change")
-        delivery = self.subject.audit.role_delivery
+        delivery = self.subject.audit.outbox
         await self.subject.on_audit_member_update(
             SimpleNamespace(id=30, guild=self.guild, bot=False, roles=[]),
             SimpleNamespace(id=30, guild=self.guild, bot=False, roles=[SimpleNamespace(id=70)]),
         )
-        batch, _ = delivery._next()
-        nonce = batch["nonce"]
-        self.subject.bot.get_guild = lambda _: None
-        await delivery._deliver(batch)
-        self.assertIsNone(delivery._next()[0])
-        delivery._retry(batch["batch_id"], time() - 1)
-
-        self.subject.bot.get_guild = {10: self.guild}.get
-        self.can_send = False
-        batch, _ = delivery._next()
-        await delivery._deliver(batch)
-        self.assertIsNone(delivery._next()[0])
-        delivery._retry(batch["batch_id"], time() - 1)
-
-        self.can_send = True
-        batch, _ = delivery._next()
-        await delivery._deliver(batch)
-        self.assertEqual(self.channel.send.await_args.kwargs["nonce"], nonce)
-        self.assertEqual(delivery._next(), (None, None))
+        with patch.object(delivery, "_clock", return_value=time() + 11):
+            route = delivery.schedule(set(), 1)[0][0]
+            self.subject.bot.get_guild = lambda _: None
+            with self.assertRaises(ConnectionError):
+                await self.subject.audit._dispatch_message(*route)
+            self.subject.bot.get_guild = {10: self.guild}.get
+            self.can_send = False
+            with self.assertRaises(PermissionError):
+                await self.subject.audit._dispatch_message(*route)
+            self.channel.send.assert_not_awaited()
+            self.can_send = True
+            await self.subject.audit._dispatch_message(*route)
+            self.assertEqual(self.channel.send.await_args.kwargs["nonce"], route[2])
+            self.assertEqual(delivery.schedule(set(), 1), ([], None))
 
     async def test_missing_destination_alert_is_throttled_and_recovers(self):
         await self.set_event("voice_change")
@@ -309,6 +422,7 @@ class AuditAttributionTests(unittest.IsolatedAsyncioTestCase):
         self.guild.get_channel = {20: self.channel}.get
         for _ in range(2):
             await self.subject.on_audit_voice_state_update(member, before, after)
+            await self.flush_messages()
         self.subject._mark_operational_recovered.assert_awaited_once_with(self.guild, "route voice_change audit")
         self.assertEqual(self.channel.send.await_count, 2)
 
@@ -325,6 +439,7 @@ class AuditAttributionTests(unittest.IsolatedAsyncioTestCase):
 
         await settings.set_raw("audit_ignored_channels", value=[])
         await self.subject.on_audit_thread_delete(payload)
+        await self.flush_messages()
         self.channel.send.assert_awaited_once()
 
     async def test_tag_only_sticker_change_and_ignored_actor(self):
@@ -337,6 +452,7 @@ class AuditAttributionTests(unittest.IsolatedAsyncioTestCase):
             before=SimpleNamespace(emoji=before.emoji), after=SimpleNamespace(emoji=after.emoji),
         )]
         await self.subject.on_audit_sticker_update(self.guild, [before], [after])
+        await self.flush_messages()
         self.assertIn("Sticker updated", self.channel.send.await_args.args[0])
         self.assertIn("Tags: 🌵", self.channel.send.await_args.args[0])
         self.assertIn("<@40>", self.channel.send.await_args.args[0])

@@ -11,6 +11,8 @@ from redbot.core import Config, commands, modlog
 from redbot.core.bot import Red
 from redbot.core.data_manager import cog_data_path
 
+from NHCogs.command_reply import send_reply
+from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as discord_text
 from NHCogs.messages import message_doc
 from NHCogs.storage import close_sqlite_async
@@ -685,13 +687,13 @@ class Honeypot(commands.Cog):
         if member is not None:
             return member
         try:
-            return await guild.fetch_member(member_id)
+            return await for_bot(self.bot).run(Priority.ENFORCEMENT, guild.fetch_member, member_id)
         except (discord.HTTPException, discord.NotFound, discord.Forbidden):
             return None
 
     async def _get_user_or_object(self, user_id: int) -> discord.User | discord.Object:
         try:
-            return await self.bot.fetch_user(user_id)
+            return await for_bot(self.bot).run(Priority.ENFORCEMENT, self.bot.fetch_user, user_id)
         except (discord.HTTPException, discord.NotFound, discord.Forbidden):
             return discord.Object(id=user_id)
 
@@ -751,7 +753,7 @@ class Honeypot(commands.Cog):
         if not callable(fetch_channel):
             return None
         try:
-            channel = await fetch_channel(channel_id)
+            channel = await for_bot(self.bot).run(Priority.BACKGROUND, fetch_channel, channel_id)
         except discord.NotFound:
             return None
         if isinstance(channel, (discord.TextChannel, discord.Thread)):
@@ -759,7 +761,7 @@ class Honeypot(commands.Cog):
         return None
 
     async def _fetch_message_channel(
-        self, guild: discord.Guild, channel_id: int | None
+        self, guild: discord.Guild, channel_id: int | None, *, priority=Priority.ENFORCEMENT
     ) -> typing.Any | None:
         if channel_id is None:
             return None
@@ -773,7 +775,7 @@ class Honeypot(commands.Cog):
             if not callable(fetch_channel):
                 raise RuntimeError("detection source channel cannot be fetched")
             try:
-                channel = await fetch_channel(channel_id)
+                channel = await for_bot(self.bot).run(priority, fetch_channel, channel_id)
             except discord.NotFound:
                 return None
         if not callable(getattr(channel, "fetch_message", None)):
@@ -904,7 +906,7 @@ class Honeypot(commands.Cog):
                     )
                     return True
                 try:
-                    resolved_member = await fetch_member(member.id)
+                    resolved_member = await for_bot(self.bot).run(Priority.ENFORCEMENT, fetch_member, member.id)
                 except discord.NotFound:
                     return False
                 except discord.HTTPException as error:
@@ -1676,7 +1678,7 @@ class Honeypot(commands.Cog):
     async def imagescan_cleanup_events(self, ctx: commands.Context, confirm: str = None) -> None:
         should_delete = (confirm or "").lower() == "confirm"
         if confirm is not None and not should_delete:
-            await ctx.send(discord_text("honeypot.use_confirm_to_delete_event_files_or"))
+            await send_reply(ctx, discord_text("honeypot.use_confirm_to_delete_event_files_or"))
             return
         plan = await asyncio.to_thread(
             plan_imagescan_event_cache_cleanup,
@@ -1686,7 +1688,7 @@ class Honeypot(commands.Cog):
         )
         size_mb = plan["bytes"] / 1024 / 1024
         if should_delete:
-            await ctx.send(
+            await send_reply(ctx,
                 discord_text("honeypot.image_scan_event_cleanup_finished_deleted_event",
                     deleted=plan["deleted_event_dirs"],
                     event_dirs=plan["event_dirs"],
@@ -1695,7 +1697,7 @@ class Honeypot(commands.Cog):
                 )
             )
         else:
-            await ctx.send(
+            await send_reply(ctx,
                 discord_text("honeypot.image_scan_event_cleanup_dry_run_event",
                     event_dirs=plan["event_dirs"],
                     files=plan["files"],
@@ -2603,7 +2605,7 @@ class Honeypot(commands.Cog):
     @commands.has_permissions(manage_messages=True)
     @message_doc("honeypot.help.honeypot_stats_preview")
     async def honeypot_stats_preview(self, ctx: commands.Context) -> None:
-        await ctx.send(embed=await daily_stats.build_preview_embed(self, ctx.guild), allowed_mentions=discord.AllowedMentions.none())
+        await send_reply(ctx, embed=await daily_stats.build_preview_embed(self, ctx.guild), allowed_mentions=discord.AllowedMentions.none())
 
     @debug.command(name="resetstats")
     @commands.has_permissions(manage_messages=True)

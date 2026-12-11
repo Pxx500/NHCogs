@@ -11,6 +11,7 @@ from uuid import uuid4
 
 import discord
 
+from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as discord_text
 
 from .bot_proxy import (
@@ -60,15 +61,17 @@ class BotProxyWorkflowManager:
     def __init__(
         self,
         *,
+        bot,
         config: Any,
         store: BotProxyStore,
         moderation_log: Any,
         error_reporter: Any,
         avatar_loader: Any | None = None,
     ) -> None:
+        self.bot = bot
         self.config = config
         self.store = store
-        self.publisher = BotProxyPublisher(store)
+        self.publisher = BotProxyPublisher(bot, store)
         self.registry = SessionRegistry()
         self.sessions: dict[str, BotProxyWorkflowSession] = {}
         self._state_locks: dict[int, asyncio.Lock] = {}
@@ -210,15 +213,15 @@ class BotProxyWorkflowManager:
         sequence_key = (guild.id, moderator.id)
         session_number = self._session_sequences.get(sequence_key, 0) + 1
         self._session_sequences[sequence_key] = session_number
-        launcher = await workspace.send(
+        launcher = await for_bot(self.bot).run(Priority.REPLY, workspace.send,
             discord_text('nhmisc_bot_proxy.bot_proxy_manager.opened_a_bot_proxy_session', moderator_mention=moderator.mention),
             allowed_mentions=_moderator_mention(moderator),
         )
-        thread = await launcher.create_thread(
+        thread = await for_bot(self.bot).run(Priority.REPLY, launcher.create_thread,
             name=f"bot-proxy-{moderator.display_name}-{session_number}"[:100],
             auto_archive_duration=60,
         )
-        placeholder = await thread.send(discord_text('nhmisc_bot_proxy.bot_proxy_manager.opening_bot_proxy_session'))
+        placeholder = await for_bot(self.bot).run(Priority.REPLY, thread.send, discord_text('nhmisc_bot_proxy.bot_proxy_manager.opening_bot_proxy_session'))
         active = ActiveSession(uuid4().hex, guild.id, moderator.id, thread.id)
         session = BotProxyWorkflowSession(
             self,
@@ -253,7 +256,7 @@ class BotProxyWorkflowManager:
             self.registry.remove(active.session_id)
             self.sessions.pop(active.session_id, None)
             try:
-                await thread.edit(archived=True, locked=True)
+                await for_bot(self.bot).run(Priority.BACKGROUND, thread.edit, archived=True, locked=True)
                 if recorded:
                     await self.store.remove_active_session(active.session_id)
             except Exception as cleanup_error:
@@ -350,7 +353,7 @@ class BotProxyWorkflowManager:
         if not isinstance(channel, (discord.TextChannel, discord.Thread)):
             raise WorkflowInputError(discord_text('nhmisc_bot_proxy.bot_proxy_manager.choose_a_message_in_a_text_channel'))
         try:
-            await channel.fetch_message(message_id)
+            await for_bot(self.bot).run(Priority.REPLY, channel.fetch_message, message_id)
         except discord.NotFound as error:
             raise WorkflowInputError(discord_text('nhmisc_bot_proxy.bot_proxy_manager.reply_target_no_longer_exists')) from error
         return ProxyDestination(guild.id, channel_id, message_id)
@@ -423,7 +426,7 @@ class BotProxyWorkflowManager:
         if session is None:
             return False
         if not await self.enabled(session.guild):
-            await session.thread.send(
+            await for_bot(self.bot).run(Priority.REPLY, session.thread.send,
                 discord_text('nhmisc_bot_proxy.bot_proxy_manager.bot_proxy_is_disabled'),
                 allowed_mentions=discord.AllowedMentions.none(),
             )

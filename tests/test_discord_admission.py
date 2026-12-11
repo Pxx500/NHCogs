@@ -2,6 +2,7 @@ import asyncio
 import unittest
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
+from types import SimpleNamespace
 
 spec = spec_from_file_location("discord_admission", Path(__file__).parents[1] / "NHCogs/discord_admission.py")
 delivery = module_from_spec(spec)
@@ -9,6 +10,95 @@ spec.loader.exec_module(delivery)
 
 
 class AdmissionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_observed_exhausted_bucket_skips_only_its_major_resource(self):
+        loop = asyncio.get_running_loop()
+        http = SimpleNamespace(
+            _bucket_hashes={delivery._ROUTES["messages"]: "shared", delivery._ROUTES["edit-message"]: "shared"},
+            _buckets={"shared:14": SimpleNamespace(remaining=0, expires=loop.time() + 0.1)},
+        )
+        gate = delivery.DiscordAdmission(background_interval=0, bucket_expiry=lambda scope: delivery._bucket_expiry(http, scope))
+        order = []
+
+        async def record(value):
+            order.append(value)
+
+        blocked = asyncio.create_task(gate.run_scoped(delivery.Priority.BACKGROUND, ("edit-message", 14), record, "edit"))
+        await asyncio.sleep(0)
+        await gate.run_scoped(delivery.Priority.AUDIT, ("messages", 15), record, "audit")
+        self.assertEqual(order, ["audit"])
+        await asyncio.wait_for(blocked, 2)
+        self.assertEqual(order, ["audit", "edit"])
+
+    async def test_global_pause_preserves_foreground_order_and_allows_webhooks(self):
+        resumed = asyncio.Event()
+        gate = delivery.DiscordAdmission(background_interval=0, global_ready=lambda: resumed)
+        order = []
+
+        async def record(value):
+            order.append(value)
+
+        priorities = (delivery.Priority.AUDIT, delivery.Priority.REPLY, delivery.Priority.ENFORCEMENT)
+        tasks = [asyncio.create_task(gate.run(p, record, p.name)) for p in priorities]
+        await asyncio.sleep(0)
+        await asyncio.wait_for(gate.run_interaction_reply(record, "webhook"), 1)
+        self.assertEqual(order, ["webhook"])
+        resumed.set()
+        await asyncio.wait_for(asyncio.gather(*tasks), 1)
+        self.assertEqual(order, ["webhook", "ENFORCEMENT", "REPLY", "AUDIT"])
+
+    async def test_reload_preserves_running_route_until_old_client_call_finishes(self):
+        bot = SimpleNamespace()
+        old = delivery.start_for_bot(bot)
+        release = asyncio.Event()
+        new_send = asyncio.Event()
+        scope = ("messages", 87)
+        active = asyncio.create_task(old.run_scoped(delivery.Priority.AUDIT, scope, release.wait))
+        await asyncio.sleep(0)
+        delivery.close_for_bot(bot)
+        new = delivery.start_for_bot(bot)
+
+        async def send():
+            new_send.set()
+
+        waiting = asyncio.create_task(new.run_scoped(delivery.Priority.REPLY, scope, send))
+        await asyncio.sleep(0)
+        self.assertFalse(new_send.is_set())
+        release.set()
+        await asyncio.wait_for(asyncio.gather(active, waiting), 1)
+        self.assertTrue(new_send.is_set())
+
+    async def test_old_producers_cannot_create_a_new_gate_after_teardown(self):
+        bot = SimpleNamespace()
+        old = delivery.start_for_bot(bot)
+        delivery.close_for_bot(bot)
+        with self.assertRaises(asyncio.CancelledError):
+            await delivery.for_bot(bot).run(delivery.Priority.BACKGROUND, asyncio.sleep, 0)
+        new = delivery.start_for_bot(bot)
+        self.assertIsNot(old, new)
+        self.assertEqual(await new.run(delivery.Priority.REPLY, asyncio.sleep, 0, "delivered"), "delivered")
+
+    async def test_reconnect_replaces_a_paused_session_without_new_requests(self):
+        bot = SimpleNamespace(http=SimpleNamespace(_global_over=asyncio.Event()))
+        gate = delivery.start_for_bot(bot)
+        task = asyncio.create_task(gate.run(delivery.Priority.REPLY, asyncio.sleep, 0, "sent"))
+        await asyncio.sleep(0)
+        self.assertFalse(task.done())
+        bot.http._global_over = asyncio.Event()
+        bot.http._global_over.set()
+        self.assertEqual(await asyncio.wait_for(task, 3), "sent")
+
+    async def test_producer_unload_cancels_waiters_only(self):
+        gate = delivery.DiscordAdmission(background_capacity=1, background_interval=0)
+        release = asyncio.Event()
+        tasks = [asyncio.create_task(gate.run(delivery.Priority.AUDIT, release.wait)) for _ in range(2)]
+        await asyncio.sleep(0)
+        gate.cancel_waiting(tasks)
+        with self.assertRaises(asyncio.CancelledError):
+            await tasks[1]
+        self.assertFalse(tasks[0].done())
+        release.set()
+        self.assertTrue(await tasks[0])
+
     async def test_waiting_ban_and_reply_can_start_while_an_audit_send_is_blocked(self):
         gate = delivery.DiscordAdmission(capacity=3, background_capacity=1, background_interval=0)
         started = []

@@ -241,6 +241,7 @@ nhmisc = load_nhmisc_module()
 
 class FakeContext:
     def __init__(self, guild):
+        self.bot = types.SimpleNamespace()
         self.guild = guild
         self.channel = FakeTextChannel(456, "test-channel")
         self.author = object()

@@ -9,6 +9,7 @@ from enum import Enum
 from importlib import import_module
 from typing import Any
 
+from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as discord_text
 
 MAX_PROXY_CONTENT_LENGTH = 2000
@@ -142,7 +143,8 @@ def _store_sender(identity_type: IdentityType) -> Any:
 
 
 class BotProxyPublisher:
-    def __init__(self, store: Any) -> None:
+    def __init__(self, bot, store: Any) -> None:
+        self.bot = bot
         self._store = store
         self._webhook_locks: dict[tuple[int, int], asyncio.Lock] = {}
 
@@ -193,7 +195,7 @@ class BotProxyPublisher:
         if draft.content is None:
             raise RuntimeError("validated Bot Proxy draft has no content")
         if draft.identity.kind is IdentityType.BOT:
-            return await channel.send(
+            return await for_bot(self.bot).run(Priority.REPLY, channel.send,
                 content=draft.content,
                 allowed_mentions=_no_mentions(),
             )
@@ -204,18 +206,17 @@ class BotProxyPublisher:
         )
         return message
 
-    @staticmethod
-    async def _publish_bot(draft: BotProxyDraft, channel: Any) -> Any:
+    async def _publish_bot(self, draft: BotProxyDraft, channel: Any) -> Any:
         destination = draft.destination
         if destination is None or draft.content is None:
             raise RuntimeError("validated Bot Proxy draft is incomplete")
         if destination.message_id is None:
-            return await channel.send(
+            return await for_bot(self.bot).run(Priority.REPLY, channel.send,
                 content=draft.content,
                 allowed_mentions=_user_only_mentions(),
             )
-        source_message = await channel.fetch_message(destination.message_id)
-        return await source_message.reply(
+        source_message = await for_bot(self.bot).run(Priority.REPLY, channel.fetch_message, destination.message_id)
+        return await for_bot(self.bot).run(Priority.REPLY, source_message.reply,
             content=draft.content,
             allowed_mentions=_user_only_mentions(),
             mention_author=False,
@@ -285,12 +286,12 @@ class BotProxyPublisher:
     async def _owned_webhook(self, guild_id: int, parent_channel: Any) -> Any:
         webhook_id = await self._store.get_webhook_id(guild_id, parent_channel.id)
         if webhook_id is not None:
-            for webhook in await parent_channel.webhooks():
+            for webhook in await for_bot(self.bot).run(Priority.REPLY, parent_channel.webhooks):
                 if webhook.id == webhook_id:
                     return webhook
             await self._store.forget_webhook(guild_id, parent_channel.id)
 
-        webhook = await parent_channel.create_webhook(name=discord_text("nhmisc_bot_proxy.bot_proxy.webhook_name"))
+        webhook = await for_bot(self.bot).run(Priority.REPLY, parent_channel.create_webhook, name=discord_text("nhmisc_bot_proxy.bot_proxy.webhook_name"))
         await self._store.remember_webhook(guild_id, parent_channel.id, webhook.id)
         return webhook
 
@@ -299,7 +300,7 @@ class BotProxyPublisher:
             await self._store.record_message(message_id=message.id, **record)
         except Exception:  # noqa: BLE001
             try:
-                await message.delete()
+                await for_bot(self.bot).run(Priority.REPLY, message.delete)
             except Exception:  # noqa: BLE001
                 log.exception(
                     "Failed to delete untracked Bot Proxy message %s",
@@ -312,12 +313,14 @@ class BotProxySession:
     def __init__(
         self,
         *,
+        bot,
         active: ActiveSession,
         registry: SessionRegistry,
         store: Any,
         thread: Any,
         dashboard: Any,
     ) -> None:
+        self.bot = bot
         self.active = active
         self._registry = registry
         self._store = store
@@ -353,7 +356,7 @@ class BotProxySession:
         failure: Exception | None = None
         for resource in (self._thread, launcher):
             try:
-                await resource.delete()
+                await for_bot(self.bot).run(Priority.BACKGROUND, resource.delete)
             except Exception as error:  # noqa: BLE001
                 if _is_discord_not_found(error):
                     continue
@@ -367,14 +370,14 @@ class BotProxySession:
     ) -> Exception | None:
         failure: Exception | None = None
         try:
-            await self._dashboard.edit(
+            await for_bot(self.bot).run(Priority.BACKGROUND, self._dashboard.edit,
                 content=discord_text('nhmisc_bot_proxy.bot_proxy.bot_proxy_session', status_value=_SESSION_STATUS_LABELS[status]),
                 view=None,
             )
         except Exception as error:  # noqa: BLE001
             failure = error
         try:
-            await self._thread.edit(archived=True, locked=True)
+            await for_bot(self.bot).run(Priority.BACKGROUND, self._thread.edit, archived=True, locked=True)
         except Exception as error:  # noqa: BLE001
             if failure is None:
                 failure = error

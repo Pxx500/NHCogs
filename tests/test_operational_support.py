@@ -238,6 +238,23 @@ class OperationalSupportTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(message, delivered)
         channel.send.assert_awaited_once()
 
+    async def test_failed_log_releases_its_channel_before_reporting_to_the_same_channel(self):
+        channel = FakeTextChannel()
+        channel.guild = self.guild
+        channel.send = mock.AsyncMock(side_effect=[discord.HTTPException("send failed"), "delivered"])
+        self.guild.channels[channel.id] = channel
+        await self.support.log_config.guild(self.guild).moderation_log_channel.set(channel.id)
+
+        async def report(**details):
+            self.assertEqual(details["channel_id"], channel.id)
+            await self.support.send_log_message(channel, "delivery failed", log_failure=False)
+
+        self.support.report_operational_error = report
+        sent = await asyncio.wait_for(self.support.send_moderation_log(self.guild, "private log"), timeout=2)
+        self.assertFalse(sent)
+        self.assertEqual([call.args[0] for call in channel.send.await_args_list],
+                         ["private log", "delivery failed"])
+
     async def test_log_transport_failure_is_recorded_without_raising(self):
         await self.support.cog_load()
         channel = FakeTextChannel()

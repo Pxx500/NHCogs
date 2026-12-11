@@ -9,6 +9,7 @@ from collections.abc import Awaitable, Callable
 import discord
 from redbot.core import commands
 
+from NHCogs.command_reply import send_reply
 from NHCogs.messages import message as discord_text
 
 log = logging.getLogger("red.NHCogs")
@@ -198,7 +199,7 @@ async def send_command_feedback(ctx, content: str) -> None:
         log.error("Could not send command error feedback")
         return
     try:
-        await send(content, allowed_mentions=discord.AllowedMentions.none())
+        await send_reply(ctx, content, allowed_mentions=discord.AllowedMentions.none())
     except Exception:
         log.exception("Could not send command error feedback")
 

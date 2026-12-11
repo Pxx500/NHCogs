@@ -274,6 +274,7 @@ class AchievementProfileViewTests(unittest.IsolatedAsyncioTestCase):
             command_mention="</achievements:123>",
         )
         interaction = SimpleNamespace(
+            client=SimpleNamespace(),
             channel=SimpleNamespace(send=mock.AsyncMock()),
             response=SimpleNamespace(edit_message=mock.AsyncMock()),
             delete_original_response=mock.AsyncMock(),
@@ -297,6 +298,7 @@ class AchievementProfileViewTests(unittest.IsolatedAsyncioTestCase):
             command_mention="</achievements:123>",
         )
         interaction = SimpleNamespace(
+            client=SimpleNamespace(),
             channel=SimpleNamespace(
                 send=mock.AsyncMock(side_effect=RuntimeError("forbidden"))
             ),
@@ -569,6 +571,7 @@ class GateProofViewTests(unittest.IsolatedAsyncioTestCase):
                 )
                 existing = (await store.get_profile(1, 10)).stargate_proofs[0]
                 cog = object.__new__(nhmisc.NHMisc)
+                cog.bot = SimpleNamespace()
                 cog._achievement_store = store
                 cog._fetch_gate_increment_source = mock.AsyncMock(return_value=source)
                 cog._require_private_moderation_log_channel = mock.AsyncMock()
@@ -664,6 +667,7 @@ class GateProofEntryPointTests(unittest.IsolatedAsyncioTestCase):
                                      response=SimpleNamespace(defer=mock.AsyncMock()),
                                      edit_original_response=mock.AsyncMock())
         cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = SimpleNamespace()
         cog._gate_revoke_locks = {}
         cog._require_private_moderation_log_channel = mock.AsyncMock()
         cog._fetch_gate_increment_source = mock.AsyncMock(return_value=message)
@@ -703,7 +707,7 @@ class GateProofEntryPointTests(unittest.IsolatedAsyncioTestCase):
         )
         cog._resolve_gate_proof_message_link = mock.AsyncMock()
         guild = SimpleNamespace(id=1)
-        ctx = SimpleNamespace(guild=guild, channel=SimpleNamespace(), send=mock.AsyncMock())
+        ctx = SimpleNamespace(bot=SimpleNamespace(), guild=guild, channel=SimpleNamespace(), send=mock.AsyncMock())
 
         with self.assertRaisesRegex(RuntimeError, "public channel"):
             await nhmisc.NHMisc.achievement_proof(
@@ -724,7 +728,7 @@ class GateProofEntryPointTests(unittest.IsolatedAsyncioTestCase):
             fetch_channel=mock.AsyncMock(return_value=thread),
         )
         cog = object.__new__(nhmisc.NHMisc)
-        ctx = SimpleNamespace(guild=guild)
+        ctx = SimpleNamespace(bot=SimpleNamespace(), guild=guild)
 
         resolved = await cog._resolve_gate_proof_message_link(
             ctx,
@@ -742,7 +746,7 @@ class GateProofEntryPointTests(unittest.IsolatedAsyncioTestCase):
             fetch_channel=mock.AsyncMock(),
         )
         cog = object.__new__(nhmisc.NHMisc)
-        ctx = SimpleNamespace(guild=guild)
+        ctx = SimpleNamespace(bot=SimpleNamespace(), guild=guild)
 
         with self.assertRaisesRegex(
             nhmisc.commands.UserFeedbackCheckFailure,
@@ -761,6 +765,7 @@ class GateProofEntryPointTests(unittest.IsolatedAsyncioTestCase):
         source_message = SimpleNamespace(guild=guild)
         sent_message = SimpleNamespace()
         ctx = SimpleNamespace(
+            bot=SimpleNamespace(),
             guild=guild,
             author=SimpleNamespace(id=99),
             send=mock.AsyncMock(return_value=sent_message),
@@ -805,6 +810,7 @@ class GateProofEntryPointTests(unittest.IsolatedAsyncioTestCase):
         source_message = SimpleNamespace(guild=guild)
         sent_message = SimpleNamespace()
         ctx = SimpleNamespace(
+            bot=SimpleNamespace(),
             guild=guild,
             author=SimpleNamespace(id=99),
             send=mock.AsyncMock(return_value=sent_message),
@@ -845,6 +851,7 @@ class GateProofEntryPointTests(unittest.IsolatedAsyncioTestCase):
         source_message = SimpleNamespace(guild=guild)
         sent_message = SimpleNamespace()
         ctx = SimpleNamespace(
+            bot=SimpleNamespace(),
             guild=guild,
             author=SimpleNamespace(id=99),
             send=mock.AsyncMock(return_value=sent_message),
@@ -907,6 +914,7 @@ class GateProofEntryPointTests(unittest.IsolatedAsyncioTestCase):
             nhmisc.GateProofBatchEntry(12, 1, 1, 20, 30),
         )
         cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = SimpleNamespace()
 
         normalized, members = await cog._resolve_gate_proof_batch_members(
             guild,
@@ -931,6 +939,7 @@ class GateProofEntryPointTests(unittest.IsolatedAsyncioTestCase):
         )
         entries = (nhmisc.GateProofBatchEntry(12, 1, 1, 20, 30),)
         cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = SimpleNamespace()
 
         with self.assertRaises(nhmisc.discord.HTTPException):
             await cog._resolve_gate_proof_batch_members(
@@ -948,6 +957,7 @@ class GateProofEntryPointTests(unittest.IsolatedAsyncioTestCase):
         )
         cog._resolve_gate_proof_message_link = mock.AsyncMock()
         ctx = SimpleNamespace(
+            bot=SimpleNamespace(),
             guild=guild,
             clean_prefix="?",
             send=mock.AsyncMock(),

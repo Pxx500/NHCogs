@@ -8,6 +8,8 @@ import discord
 from redbot.core import commands
 from redbot.core.bot import Red
 
+from NHCogs.command_reply import send_reply
+from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as msg
 from NHCogs.messages import message_doc
 
@@ -49,18 +51,18 @@ class ConsoleDump(commands.Cog):
     ) -> None:
         channel = ctx.channel
         if not isinstance(channel, discord.TextChannel):
-            await ctx.send(msg("consoledump.consoledump.private_channel_required"))
+            await send_reply(ctx, msg("consoledump.consoledump.private_channel_required"))
             return
         if not channel.permissions_for(ctx.author).manage_messages:
-            await ctx.send(msg("consoledump.consoledump.missing_permission"))
+            await send_reply(ctx, msg("consoledump.consoledump.missing_permission"))
             return
         if channel.permissions_for(ctx.guild.default_role).view_channel:
-            await ctx.send(msg("consoledump.consoledump.public_channel"))
+            await send_reply(ctx, msg("consoledump.consoledump.public_channel"))
             return
 
         missing_permissions = self._missing_channel_permissions(ctx.guild, channel)
         if missing_permissions is not None:
-            await ctx.send(missing_permissions)
+            await send_reply(ctx, missing_permissions)
             return
 
         normalized_scope = scope.casefold() if scope is not None else None
@@ -82,7 +84,7 @@ class ConsoleDump(commands.Cog):
             or not 1 <= parsed_hours <= MAX_DUMP_HOURS
             or (normalized_level is not None and normalized_level not in levels)
         ):
-            await ctx.send(CONSOLE_DUMP_USAGE)
+            await send_reply(ctx, CONSOLE_DUMP_USAGE)
             return
 
         dump = build_log_dump(
@@ -93,10 +95,22 @@ class ConsoleDump(commands.Cog):
             upload_limit=int(ctx.guild.filesize_limit),
             now=datetime.now(timezone.utc),
         )
-        await ctx.send(
-            file=discord.File(io.BytesIO(dump.content), filename=dump.filename),
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
+        async def upload():
+            current = ctx.guild.get_channel(channel.id)
+            if current is None or current.permissions_for(ctx.guild.default_role).view_channel:
+                return await ctx.send(msg("consoledump.consoledump.public_channel"))
+            caller = ctx.guild.get_member(ctx.author.id)
+            if caller is None or not current.permissions_for(caller).manage_messages:
+                return await ctx.send(msg("consoledump.consoledump.missing_permission"))
+            missing = self._missing_channel_permissions(ctx.guild, current)
+            if missing is not None:
+                return await ctx.send(missing)
+            return await ctx.send(
+                file=discord.File(io.BytesIO(dump.content), filename=dump.filename),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+
+        await for_bot(ctx.bot).run_scoped(Priority.REPLY, ("messages", channel.id), upload)
 
     @staticmethod
     def _missing_channel_permissions(

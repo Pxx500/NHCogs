@@ -32,6 +32,14 @@ class _CommandTree:
         self.remove_count += 1
 
 
+def _private_evidence(source, channel):
+    channel.id = 900
+    source.guild.default_role = object()
+    source.guild.get_channel = {channel.id: channel}.get
+    channel.permissions_for = lambda _: SimpleNamespace(view_channel=False)
+    return channel
+
+
 def _source_message(*, channel=None, guild=None, attachments=()):
     channel = channel or SimpleNamespace(id=100, name="french", mention="#french")
     guild = guild or SimpleNamespace(id=1)
@@ -177,10 +185,36 @@ class ManualPunishmentPublicationTests(unittest.IsolatedAsyncioTestCase):
                             target,
                             moderator,
                             (outcome,),
+                            bot=SimpleNamespace(),
                             reason="reposting",
                         )
 
                         self.assertEqual(channel.send.await_args.args[0], expected)
+
+    async def test_evidence_stops_if_the_destination_becomes_public_between_sends(self):
+        with TemporaryDirectory() as directory:
+            with _isolated_honeypot_modules(Path(directory)):
+                module = import_module("NHCogs.honeypot.manual_punishment")
+                publication = module.publication
+                attachment = SimpleNamespace(to_file=mock.AsyncMock(return_value=object()))
+                source = _source_message(attachments=(attachment,))
+                primary = SimpleNamespace(delete=mock.AsyncMock())
+                channel = _private_evidence(source, SimpleNamespace())
+
+                async def first_send(**kwargs):
+                    channel.permissions_for = lambda _: SimpleNamespace(view_channel=True)
+                    return primary
+
+                channel.send = mock.AsyncMock(side_effect=first_send)
+                with self.assertRaises(PermissionError):
+                    await publication.create_private_audit(
+                        publication.DiscordAdmission(), channel, source,
+                        SimpleNamespace(id=10, display_name="moderator"),
+                        module.PunishmentSelection(capture_evidence=True, member_action=module.MemberAction.BAN),
+                        reason="scam", mute_duration_label=None,
+                    )
+                channel.send.assert_awaited_once()
+                primary.delete.assert_awaited_once()
 
     async def test_no_evidence_audit_never_copies_source_content_or_attachments(self):
         with TemporaryDirectory() as directory:
@@ -198,7 +232,7 @@ class ManualPunishmentPublicationTests(unittest.IsolatedAsyncioTestCase):
 
                 audit = await publication.create_private_audit(
                     publication.DiscordAdmission(),
-                    channel,
+                    _private_evidence(source, channel),
                     source,
                     SimpleNamespace(id=10, display_name="moderator"),
                     selection,
@@ -235,7 +269,7 @@ class ManualPunishmentPublicationTests(unittest.IsolatedAsyncioTestCase):
 
                 audit = await publication.create_private_audit(
                     publication.DiscordAdmission(),
-                    channel,
+                    _private_evidence(source, channel),
                     source,
                     SimpleNamespace(id=10, display_name="moderator"),
                     module.PunishmentSelection(),
@@ -275,6 +309,7 @@ class ManualPunishmentPublicationTests(unittest.IsolatedAsyncioTestCase):
                     target,
                     moderator,
                     outcomes,
+                    bot=SimpleNamespace(),
                     reason="repeated disruption",
                 )
 
@@ -319,7 +354,7 @@ class ManualPunishmentPublicationTests(unittest.IsolatedAsyncioTestCase):
                 moderator = SimpleNamespace(id=10, display_name="moderator")
                 audit = await publication.create_private_audit(
                     publication.DiscordAdmission(),
-                    evidence_channel,
+                    _private_evidence(source, evidence_channel),
                     source,
                     moderator,
                     selection,
@@ -339,6 +374,7 @@ class ManualPunishmentPublicationTests(unittest.IsolatedAsyncioTestCase):
                 )
 
                 await publication.finalize_private_audit(
+                    SimpleNamespace(),
                     audit,
                     source,
                     moderator,
@@ -377,6 +413,7 @@ class ManualPunishmentPublicationTests(unittest.IsolatedAsyncioTestCase):
                     SimpleNamespace(id=20),
                     moderator,
                     outcomes,
+                    bot=SimpleNamespace(),
                     reason="r" * publication.MAX_REASON_LENGTH,
                 )
                 public_content = public_channel.send.await_args.args[0]

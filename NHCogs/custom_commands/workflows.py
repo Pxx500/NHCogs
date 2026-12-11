@@ -9,6 +9,8 @@ from typing import Any
 import discord
 from redbot.core import commands
 
+from NHCogs.command_reply import send_followup
+from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.editor_threads import (
     EDITOR_TIMEOUT_SECONDS,
     EditorThreadActivity,
@@ -584,7 +586,7 @@ class WorkflowSession:
         self.draft = draft
         self.dashboard: discord.Message | None = None
         self.status = msg("custom_commands.workflows.editing")
-        self.thread_activity = EditorThreadActivity()
+        self.thread_activity = EditorThreadActivity(manager.bot)
         self.finished = False
         self.submitting = False
         self.page = 0
@@ -818,7 +820,7 @@ class WorkflowSession:
         try:
             outcome = self.draft.process_message(message.content)
         except WorkflowInputError as error:
-            await self.thread.send(
+            await for_bot(self._manager.bot).run(Priority.REPLY, self.thread.send,
                 str(error),
                 allowed_mentions=discord.AllowedMentions.none(),
                 delete_after=15,
@@ -869,19 +871,20 @@ class WorkflowSession:
             ) as receipt:
                 saved = await self._write_draft()
         except StaleRevision:
-            await interaction.followup.send(
+            await send_followup(
+                interaction,
                 msg("custom_commands.workflows.stale_session"),
                 ephemeral=True,
             )
             await self.update_dashboard()
             return
         except (CatalogError, commands.UserFeedbackCheckFailure) as error:
-            await interaction.followup.send(str(error), ephemeral=True)
+            await send_followup(interaction, str(error), ephemeral=True)
             await self.update_dashboard()
             return
         self._close(msg("custom_commands.workflows.saved"))
         retained = await complete_editor_save(
-            self.thread, receipt, subject, self.opener_id, saved.revision
+            self.thread, receipt, subject, self.opener_id, saved.revision, bot=self._manager.bot
         )
         if retained:
             await self._archive(retained)
@@ -911,7 +914,7 @@ class WorkflowSession:
             await interaction.response.defer()
             self._close(msg("custom_commands.workflows.cancelled"))
             if not await delete_editor_thread(
-                self.thread, msg("custom_commands.workflows.cancel_reason")
+                self._manager.bot, self.thread, msg("custom_commands.workflows.cancel_reason")
             ):
                 await self._archive(msg("custom_commands.workflows.archive_error"))
         finally:
@@ -938,7 +941,7 @@ class WorkflowSession:
     async def _archive(self, status: str) -> None:
         if self.dashboard is not None:
             try:
-                await self.dashboard.edit(
+                await for_bot(self._manager.bot).run(Priority.REPLY, self.dashboard.edit,
                     content=status,
                     embed=None,
                     view=None,
@@ -953,7 +956,7 @@ class WorkflowSession:
                     message_id=self.dashboard.id,
                 )
         try:
-            await self.thread.edit(archived=True, locked=True)
+            await for_bot(self._manager.bot).run(Priority.BACKGROUND, self.thread.edit, archived=True, locked=True)
         except discord.HTTPException as error:
             await self._manager._report_failure(
                 guild_id=self.thread.guild.id,
@@ -980,10 +983,12 @@ class WorkflowManager:
         catalog: CustomCommandCatalog,
         support: Any,
         *,
+        bot,
         available,
         logger: logging.Logger,
         session_timeout_seconds: float = SESSION_TIMEOUT_SECONDS,
     ):
+        self.bot = bot
         self.catalog = catalog
         self.available = available
         self.support = support
@@ -1011,7 +1016,7 @@ class WorkflowManager:
             report_cleanup_error=report_cleanup_error,
         ) as thread:
             session = WorkflowSession(self, thread=thread, opener=ctx.author, draft=draft)
-            session.dashboard = await thread.send(
+            session.dashboard = await for_bot(self.bot).run(Priority.REPLY, thread.send,
                 embed=session.render_embed(),
                 view=session.view,
                 allowed_mentions=discord.AllowedMentions.none(),
@@ -1074,7 +1079,8 @@ class WorkflowManager:
         )
         try:
             if interaction.response.is_done():
-                await interaction.followup.send(
+                await send_followup(
+                    interaction,
                     msg("custom_commands.workflows.action_failed"),
                     ephemeral=True,
                 )

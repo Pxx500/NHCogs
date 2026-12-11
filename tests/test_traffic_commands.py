@@ -64,6 +64,7 @@ class TrafficCommandTests(unittest.IsolatedAsyncioTestCase):
         with TemporaryDirectory() as directory:
             with isolated_traffic(Path(directory)) as (traffic, cog, history, _):
                 ctx = SimpleNamespace(
+                    bot=SimpleNamespace(),
                     command=traffic.DiscordTraffic.traffic_export,
                     clean_prefix="?",
                     send=mock.AsyncMock(),
@@ -129,6 +130,7 @@ def context(command, *, public=False, moderator=True, text=True, attach=True):
     }
     channel = TextChannel(perms) if text else SimpleNamespace(permissions_for=perms.__getitem__)
     return SimpleNamespace(
+        bot=SimpleNamespace(),
         author=author,
         channel=channel,
         guild=guild,

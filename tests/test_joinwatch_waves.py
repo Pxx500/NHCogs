@@ -153,7 +153,7 @@ def _fixture(groups, count=7):
     guild.get_member = members.get
     guild.get_channel = lambda _channel_id: SimpleNamespace(send=send)
     lifecycle = _Lifecycle()
-    cog = SimpleNamespace(config=SimpleNamespace(guild=lambda _: cfg),
+    cog = SimpleNamespace(bot=SimpleNamespace(), config=SimpleNamespace(guild=lambda _: cfg),
                           _joinwatch_verification=lifecycle, _case_store=_AuxiliaryStore(history))
     return cog, guild, cfg, lifecycle, ids, now, sent, configuration
 

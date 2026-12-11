@@ -734,9 +734,10 @@ class RoleAnalyticsServiceTests(unittest.IsolatedAsyncioTestCase):
                 self._state._chunk_requests[self.id] = types.SimpleNamespace(waiters=[])
                 await __import__("asyncio").Event().wait()
 
-            async def fetch_members(self, *, limit=None):
+            async def fetch_members(self, *, limit, after):
                 self.fetch_limit = limit
-                for member in fresh_members:
+                page = [member for member in fresh_members if after is None or member.id > after.id][:limit]
+                for member in reversed(page):
                     yield member
 
         guild = HangingRestGuild(
@@ -755,7 +756,7 @@ class RoleAnalyticsServiceTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(result.source, "rest-fetch")
         self.assertEqual(result.member_count, 2)
-        self.assertIsNone(guild.fetch_limit)
+        self.assertEqual(guild.fetch_limit, 1000)
         self.assertNotIn(guild.id, guild._state._chunk_requests)
         self.assertTrue(service.has_verified_member_cache(guild))
         role_30_sql, role_30_params = role_expression.compile_role_expression(
@@ -769,6 +770,15 @@ class RoleAnalyticsServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(notice_guild, guild)
         self.assertIn("cleared stale discord.py chunk request", notice_detail)
         self.assertIn("REST fallback", notice_detail)
+
+        # discord.py returns each REST page in reverse order. Resume after its largest ID.
+        fresh_members.extend(FakeMember(index, (123, 10)) for index in range(3, 1002))
+        large_guild = HangingRestGuild(fresh_members, reported_count=len(fresh_members))
+        large_guild.id = 789
+        with mock.patch.object(role_analytics_service, "CHUNK_TIMEOUT_SECONDS", 0.01):
+            large_result = await service.sync_guild(large_guild, manual=True)
+        self.assertEqual(large_result.member_count, 1001)
+        del fresh_members[2:]
 
         # Same count but mismatched user IDs must NOT verify RAM cache.
         mismatched_ram_guild = HangingRestGuild(
@@ -804,7 +814,7 @@ class RoleAnalyticsServiceTests(unittest.IsolatedAsyncioTestCase):
                 self._state._chunk_requests[self.id] = types.SimpleNamespace(waiters=[])
                 await __import__("asyncio").Event().wait()
 
-            async def fetch_members(self, *, limit=None):
+            async def fetch_members(self, *, limit, after):
                 if self._error is not None:
                     raise self._error
                 yield FakeMember(1, (123, 10))
@@ -863,7 +873,7 @@ class RoleAnalyticsServiceTests(unittest.IsolatedAsyncioTestCase):
             async def chunk(self, *, cache):
                 await __import__("asyncio").Event().wait()
 
-            async def fetch_members(self, *, limit=None):
+            async def fetch_members(self, *, limit, after):
                 if self._on_fetch is not None:
                     self._on_fetch()
                 for member in members:
@@ -941,14 +951,16 @@ class RoleAnalyticsServiceTests(unittest.IsolatedAsyncioTestCase):
                 clock.value += 30.0
                 await __import__("asyncio").Event().wait()
 
-            async def fetch_members(self, *, limit=None):
-                for idx, member in enumerate(batch, start=1):
-                    if idx == 1000:
-                        clock.value += 5.0
+            async def fetch_members(self, *, limit, after):
+                if after is None:
+                    clock.value += 5.0
+                    page = batch[:limit]
+                else:
+                    clock.value += 2.0
+                    seen_progress.append(self._svc.format_sync_progress(self.id))
+                    page = [member for member in batch if member.id > after.id][:limit]
+                for member in reversed(page):
                     yield member
-                    if idx == 1000:
-                        clock.value += 2.0
-                        seen_progress.append(self._svc.format_sync_progress(self.id))
 
         service = role_analytics_service.RoleAnalyticsService(
             FakeBot(), self.store, monotonic=clock.monotonic
@@ -976,7 +988,7 @@ class RoleAnalyticsServiceTests(unittest.IsolatedAsyncioTestCase):
             async def chunk(self, *, cache):
                 await __import__("asyncio").Event().wait()
 
-            async def fetch_members(self, *, limit=None):
+            async def fetch_members(self, *, limit, after):
                 fetch_entered.set()
                 await __import__("asyncio").Event().wait()
                 yield  # pragma: no cover
@@ -1013,7 +1025,7 @@ class RoleAnalyticsServiceTests(unittest.IsolatedAsyncioTestCase):
                     return members[:1]
                 return list(members)
 
-            async def fetch_members(self, *, limit=None):
+            async def fetch_members(self, *, limit, after):
                 if self.mode == "rest_fail":
                     raise RuntimeError("http 503")
                 for member in members:

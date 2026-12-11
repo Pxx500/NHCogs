@@ -143,10 +143,12 @@ async def _cleanup_cancelled_setup(bot: Red, loaded: list) -> None:
 
 
 async def setup(bot: Red) -> None:
+    discord_admission.start_for_bot(bot)
     loaded = []
     try:
         support = await _load_subcog(bot, ".operational_support", "OperationalSupport")
         if support is None:
+            discord_admission.close_for_bot(bot)
             return
         loaded.append(support)
         if consoledump := await _load_subcog(bot, ".consoledump", "ConsoleDump", support):

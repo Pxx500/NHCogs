@@ -10,6 +10,7 @@ import discord
 from emoji import emoji_list
 from redbot.core import commands
 
+from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as catalog_text
 
 log = logging.getLogger("red.NHModeration")
@@ -56,11 +57,11 @@ def can_seed_reactions(channel: discord.abc.GuildChannel, member: discord.Member
     return permissions.view_channel and permissions.read_message_history and permissions.add_reactions
 
 
-async def add_preset_reactions(message: discord.Message, emojis: tuple[str, ...], permission_notices: set[int]) -> None:
+async def add_preset_reactions(bot, message: discord.Message, emojis: tuple[str, ...], permission_notices: set[int]) -> None:
     channel_id = message.channel.id
     if can_seed_reactions(message.channel, message.guild.me):
         try:
-            await _add_in_order(message, emojis)
+            await _add_in_order(bot, message, emojis)
         except discord.Forbidden:
             pass
         else:
@@ -71,7 +72,7 @@ async def add_preset_reactions(message: discord.Message, emojis: tuple[str, ...]
         log.warning("Missing permission to add preset reactions in channel %s", channel_id)
 
 
-async def _add_in_order(message: discord.Message, emojis: tuple[str, ...]) -> None:
+async def _add_in_order(bot, message: discord.Message, emojis: tuple[str, ...]) -> None:
     channel_id = message.channel.id
     for token in emojis:
         try:
@@ -79,7 +80,7 @@ async def _add_in_order(message: discord.Message, emojis: tuple[str, ...]) -> No
             reaction = message.guild.get_emoji(key) if isinstance(key, int) else token
             if reaction is None:
                 continue
-            await message.add_reaction(reaction)
+            await for_bot(bot).run_scoped(Priority.BACKGROUND, ("reactions", channel_id), message.add_reaction, reaction)
         except discord.NotFound as error:
             if error.code == _UNKNOWN_EMOJI:
                 continue
@@ -96,7 +97,7 @@ async def _add_in_order(message: discord.Message, emojis: tuple[str, ...]) -> No
             log.debug("Discord rejected preset %s in channel %s: %s", token, channel_id, error)
 
 
-async def reached_alert_threshold(message: discord.Message, token: str, threshold: int) -> bool:
+async def reached_alert_threshold(bot, message: discord.Message, token: str, threshold: int) -> bool:
     key = emoji_key(token)
     for reaction in message.reactions:
         if emoji_key(str(reaction.emoji)) != key or reaction.count < threshold:
@@ -104,10 +105,25 @@ async def reached_alert_threshold(message: discord.Message, token: str, threshol
         voters = set()
         for kind, count in ((discord.ReactionType.normal, reaction.normal_count),
                             (discord.ReactionType.burst, reaction.burst_count)):
-            if count:
-                async for user in reaction.users(type=kind, limit=None):
-                    if not user.bot:
-                        voters.add(user.id)
-                        if len(voters) == threshold:
-                            return True
+            if not count:
+                continue
+            users = reaction.users(type=kind, limit=None)
+            while True:
+                has_more = await for_bot(bot).run(Priority.REPLY, _read_voter_page, users, voters, threshold)
+                if len(voters) == threshold:
+                    return True
+                if not has_more:
+                    break
     return False
+
+async def _read_voter_page(users, voters, threshold):
+    # discord.py fetches at most 100 voters per page
+    for _ in range(100):
+        user = await anext(users, None)
+        if user is None:
+            return False
+        if not user.bot:
+            voters.add(user.id)
+            if len(voters) == threshold:
+                return False
+    return True

@@ -12,6 +12,8 @@ from redbot.core import commands
 from redbot.core.commands import Parameter
 from redbot.core.utils.chat_formatting import humanize_list
 
+from NHCogs.command_reply import send_followup, send_reply
+from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as msg
 
 from ..slash_response import slash_response_header
@@ -267,7 +269,7 @@ class CustomCommandRuntime:
             return
         if (command is not None and self.can_use(command, ctx.guild, ctx.author, ctx.channel)
                 and await self._bot.message_eligible_as_command(message)):
-            await ctx.send(msg("custom_commands.runtime.use_slash"))
+            await send_reply(ctx, msg("custom_commands.runtime.use_slash"))
 
     async def execute(self, ctx, command: CustomCommand, *, ping: discord.Member | None = None) -> bool:
         if not self.can_use(command, ctx.guild, ctx.author, ctx.channel):
@@ -349,8 +351,10 @@ class CustomCommandRuntime:
             view = discord.ui.LayoutView(timeout=None)
             view.add_item(discord.ui.TextDisplay(content))
             options["view"] = view
-        send = ctx.interaction.edit_original_response if direct else ctx.channel.send
-        await send(**options)
+        if direct:
+            await ctx.interaction.edit_original_response(**options)
+        else:
+            await for_bot(ctx.bot).run_scoped(Priority.REPLY, ("messages", ctx.channel.id), ctx.channel.send, **options)
 
     @staticmethod
     def access_facts(guild, author, channel, *, check_private=True):
@@ -380,7 +384,8 @@ class CustomCommandRuntime:
                 await interaction.edit_original_response(
                     content=msg("custom_commands.runtime.running")
                 )
-            await interaction.followup.send(
+            await send_followup(
+                interaction,
                 content, ephemeral=True, allowed_mentions=discord.AllowedMentions.none()
             )
 

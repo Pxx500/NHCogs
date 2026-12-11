@@ -221,6 +221,7 @@ class GateIncrementDatabasePlanningTests(unittest.IsolatedAsyncioTestCase):
         guild = SimpleNamespace(id=1, fetch_member=mock.AsyncMock(return_value=member))
         source = SimpleNamespace(id=50, guild=guild, webhook_id=99, raw_mentions=(10,))
         cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = SimpleNamespace()
         cog._achievement_store = SimpleNamespace(get_active_stargates=mock.AsyncMock(
             return_value=(SimpleNamespace(ordinal=1, source_message_id=50),)
         ))
@@ -243,6 +244,7 @@ class GateIncrementDatabasePlanningTests(unittest.IsolatedAsyncioTestCase):
             raw_mentions=(10,),
         )
         cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = SimpleNamespace()
         cog._achievement_store = SimpleNamespace(
             get_active_stargates=mock.AsyncMock(return_value=awards)
         )
@@ -501,6 +503,7 @@ class GateIncrementExecutionTests(unittest.IsolatedAsyncioTestCase):
             channel=SimpleNamespace(id=90),
         )
         cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = SimpleNamespace()
         cog._gate_increment_store = self.store
         key = cog._gate_increment_key(source)
         await self.store.claim(
@@ -603,6 +606,7 @@ class GateIncrementExecutionTests(unittest.IsolatedAsyncioTestCase):
             reply=mock.AsyncMock(return_value=result),
         )
         cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = SimpleNamespace()
         cog._gate_increment_store = self.store
 
         with mock.patch.object(
@@ -668,6 +672,7 @@ class GateIncrementExecutionTests(unittest.IsolatedAsyncioTestCase):
             reply=mock.AsyncMock(return_value=result),
         )
         cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = SimpleNamespace()
         cog._gate_increment_store = self.store
 
         with mock.patch.object(
@@ -1229,6 +1234,7 @@ class GateIncrementReviewOutcomeTests(unittest.IsolatedAsyncioTestCase):
                 await store.mark_member_failed(key, position, "forbidden")
         await store.finalize_operation(key)
         cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = SimpleNamespace()
         cog._gate_increment_store = store
         cog._achievement_store = SimpleNamespace(
             get_active_stargates=awards.get_active_stargates,
@@ -1343,6 +1349,7 @@ class GateIncrementReviewOutcomeTests(unittest.IsolatedAsyncioTestCase):
         guild = _manageable_gate_guild()
         guild.fetch_member = fetch_member
         cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = SimpleNamespace()
         cog._achievement_store = SimpleNamespace(
             list_definitions=mock.AsyncMock(return_value=()),
             get_active_stargates=mock.AsyncMock(return_value=()),
@@ -1537,6 +1544,7 @@ class GateIncrementReviewOutcomeTests(unittest.IsolatedAsyncioTestCase):
             ),
         )
         cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = SimpleNamespace()
         cog._achievement_store = SimpleNamespace(
             list_definitions=mock.AsyncMock(return_value=definitions),
             get_active_stargates=mock.AsyncMock(return_value=()),

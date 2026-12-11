@@ -1155,6 +1155,7 @@ class GifDetectorRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 cog._is_protected_member = mock.AsyncMock(return_value=False)
                 debug_record = SimpleNamespace(edit=mock.AsyncMock())
                 debug_channel = SimpleNamespace(
+                    bot=SimpleNamespace(),
                     send=mock.AsyncMock(return_value=debug_record)
                 )
                 cog._get_text_channel_or_thread = mock.Mock(
@@ -1317,6 +1318,7 @@ class GifDetectorRuntimeTests(unittest.IsolatedAsyncioTestCase):
                     ),
                 )
                 channel = SimpleNamespace(
+                    bot=SimpleNamespace(),
                     send=mock.AsyncMock(
                         side_effect=lambda *args, **kwargs: (
                             events.append("warning-send") or warning
@@ -1376,7 +1378,7 @@ class GifDetectorCommandTests(unittest.IsolatedAsyncioTestCase):
                 cog = SimpleNamespace(
                     config=SimpleNamespace(guild=lambda guild: guild_config),
                 )
-                ctx = SimpleNamespace(guild=SimpleNamespace(id=1), send=mock.AsyncMock())
+                ctx = SimpleNamespace(bot=SimpleNamespace(), guild=SimpleNamespace(id=1), send=mock.AsyncMock())
                 command = getattr(gif_detector, "gif_detector_retention", None)
 
                 self.assertTrue(callable(command), "retention command is not registered")
@@ -1414,7 +1416,7 @@ class GifDetectorCommandTests(unittest.IsolatedAsyncioTestCase):
                 cog = SimpleNamespace(
                     config=SimpleNamespace(guild=lambda guild: guild_config),
                 )
-                ctx = SimpleNamespace(guild=SimpleNamespace(id=1), send=mock.AsyncMock())
+                ctx = SimpleNamespace(bot=SimpleNamespace(), guild=SimpleNamespace(id=1), send=mock.AsyncMock())
 
                 await gif_detector.gif_detector_threshold(cog, ctx, 4)
                 await gif_detector.gif_detector_window(cog, ctx, 90)
@@ -1488,6 +1490,7 @@ class GifDetectorCommandTests(unittest.IsolatedAsyncioTestCase):
                     ],
                 )
                 ctx = SimpleNamespace(
+                    bot=SimpleNamespace(),
                     clean_prefix="?",
                     command=SimpleNamespace(
                         name="gifdetector",
@@ -1618,7 +1621,7 @@ class GifDetectorCommandTests(unittest.IsolatedAsyncioTestCase):
                 private_channel = SimpleNamespace(
                     permissions_for=lambda member: SimpleNamespace(view_channel=False)
                 )
-                ctx = SimpleNamespace(guild=guild, channel=private_channel, send=mock.AsyncMock())
+                ctx = SimpleNamespace(bot=SimpleNamespace(), guild=guild, channel=private_channel, send=mock.AsyncMock())
 
                 await cog.honeypot_doctor(ctx)
 
@@ -1661,6 +1664,7 @@ class GifDetectorCommandTests(unittest.IsolatedAsyncioTestCase):
                     mention="#gifs-thread",
                 )
                 ctx = SimpleNamespace(
+                    bot=SimpleNamespace(),
                     guild=SimpleNamespace(id=1),
                     channel=thread,
                     send=mock.AsyncMock(),
@@ -2029,6 +2033,7 @@ class GifDetectorRuntimeEdgeCaseTests(unittest.IsolatedAsyncioTestCase):
                 message = SimpleNamespace(
                     guild=SimpleNamespace(id=1),
                     channel=SimpleNamespace(
+                        bot=SimpleNamespace(),
                         send=mock.AsyncMock(return_value=warning)
                     ),
                     author=SimpleNamespace(mention="@User"),

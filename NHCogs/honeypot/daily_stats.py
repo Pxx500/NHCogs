@@ -8,6 +8,7 @@ from datetime import date, datetime, time, timedelta, timezone
 
 import discord
 
+from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as discord_text
 
 from .detection_cases import DailyStatsSnapshot
@@ -113,7 +114,7 @@ async def _publish_guild(
         return
     if stats.publication_message_id is not None:
         return
-    message = await channel.send(
+    message = await for_bot(cog.bot).run(Priority.BACKGROUND, channel.send,
         embed=build_embed(report_date, stats, bot=cog.bot),
         allowed_mentions=discord.AllowedMentions.none(),
     )

@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, cast
 
 import discord
 
+from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as discord_text
 
 from .. import joinwatch_state
@@ -87,7 +88,7 @@ async def _add_case_role(
     )
     if not started:
         raise RuntimeError("detection operation lease was lost")
-    await member.add_roles(role, reason=discord_text("honeypot_case_review.role_assignment.detection_case_pending_moderator_review"))
+    await for_bot(cog.bot).run(Priority.ENFORCEMENT, member.add_roles, role, reason=discord_text("honeypot_case_review.role_assignment.detection_case_pending_moderator_review"))
     result = None
     try:
         ownership_result = await asyncio.to_thread(
@@ -211,7 +212,7 @@ async def _role_apply_locked(cog: Honeypot, context: OperationContext) -> Operat
         if not callable(fetch_member):
             raise RuntimeError("detection case member lookup is unavailable")
         try:
-            member = await fetch_member(context.snapshot.case.user_id)
+            member = await for_bot(cog.bot).run(Priority.ENFORCEMENT, fetch_member, context.snapshot.case.user_id)
         except discord.NotFound:
             return OperationOutcome(result=OPERATION_RESULT_MEMBER_UNAVAILABLE)
         except discord.HTTPException as error:

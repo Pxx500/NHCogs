@@ -5,6 +5,7 @@ import typing
 import discord
 from redbot.core import commands
 
+from NHCogs.command_reply import send_reply
 from NHCogs.messages import message as discord_text
 
 ConfigurationSender = typing.Callable[[], typing.Awaitable[None]]
@@ -178,7 +179,7 @@ async def send_group_overview(
         )
 
     for embed in overview_embeds(overview_title, description, fields):
-        await ctx.send(
-            embed=embed,
+        await send_reply(
+            ctx, embed=embed,
             allowed_mentions=discord.AllowedMentions.none(),
         )

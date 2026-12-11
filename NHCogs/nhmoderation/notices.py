@@ -10,6 +10,7 @@ from weakref import WeakValueDictionary
 import discord
 from redbot.core import commands
 
+from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as catalog_text
 
 MAX_NOTICE_LENGTH = 2000
@@ -31,7 +32,8 @@ def require_notice_permissions(guild: discord.Guild, channel: discord.TextChanne
 
 
 class ChannelNotices:
-    def __init__(self, config):
+    def __init__(self, bot, config):
+        self.bot = bot
         self.config = config
         self.active = {}
         self.locks = WeakValueDictionary()
@@ -72,7 +74,7 @@ class ChannelNotices:
     async def _remove_previous(self, channel, notice):
         if previous := notice.get("previous"):
             with suppress(discord.NotFound):
-                await channel.get_partial_message(previous).delete()
+                await for_bot(self.bot).run(Priority.BACKGROUND, channel.get_partial_message(previous).delete)
             notice = {key: value for key, value in notice.items() if key not in {"previous", "guild"}}
             await self._save(channel, notice)
 
@@ -80,7 +82,7 @@ class ChannelNotices:
         current = self.active.get(channel.id)
         if current:
             await self._remove_previous(channel, current)
-        sent = await channel.send(text, allowed_mentions=discord.AllowedMentions.none())
+        sent = await for_bot(self.bot).run(Priority.BACKGROUND, channel.send, text, allowed_mentions=discord.AllowedMentions.none())
         notice = {"text": text, "message": sent.id}
         if current:
             notice["previous"] = current["message"]
@@ -88,7 +90,7 @@ class ChannelNotices:
             await self._save(channel, notice)
         except Exception:
             with suppress(discord.NotFound):
-                await sent.delete()
+                await for_bot(self.bot).run(Priority.BACKGROUND, sent.delete)
             raise
         self._cancel_refresh(channel.id)
         await self._remove_previous(channel, notice)
@@ -151,7 +153,7 @@ class ChannelNotices:
         async with self.lock(channel.id):
             if notice := self.active.get(channel.id):
                 await self._remove_previous(channel, notice)
-                message = await anext(channel.history(limit=1), None)
+                message = await for_bot(self.bot).run(Priority.BACKGROUND, anext, channel.history(limit=1), None)
                 if message is None or message.id != notice["message"]:
                     await self._publish(channel, notice["text"])
 
@@ -163,7 +165,7 @@ class ChannelNotices:
                 if not deleted:
                     await self._remove_previous(channel, notice)
                     with suppress(discord.NotFound):
-                        await channel.get_partial_message(notice["message"]).delete()
+                        await for_bot(self.bot).run(Priority.BACKGROUND, channel.get_partial_message(notice["message"]).delete)
                 await self._save(channel, None)
                 self._cancel_refresh(channel.id)
 
@@ -206,11 +208,11 @@ class NoticePreview(discord.ui.View):
                 guild_id=self.channel.guild.id, action="publish channel notice",
                 error=error, channel_id=self.channel.id,
             )
-            await interaction.followup.send(catalog_text("nhmoderation.finish.could_not_publish_the_notice"), ephemeral=True)
+            await for_bot(self.cog.bot).run_interaction_reply(interaction.followup.send, catalog_text("nhmoderation.finish.could_not_publish_the_notice"), ephemeral=True)
             return
         self.stop()
         with suppress(discord.NotFound):
-            await self.message.delete()
+            await for_bot(self.cog.bot).run(Priority.REPLY, self.message.delete)
 
     @discord.ui.button(label=catalog_text("nhmoderation.approve.approve"), style=discord.ButtonStyle.success)
     async def approve(self, interaction, button):
@@ -224,4 +226,4 @@ class NoticePreview(discord.ui.View):
         if self.message is not None and not self.decided:
             self.decided = True
             with suppress(discord.NotFound):
-                await self.message.delete()
+                await for_bot(self.cog.bot).run(Priority.BACKGROUND, self.message.delete)

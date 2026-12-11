@@ -10,6 +10,8 @@ from redbot.core import Config, commands
 from redbot.core.bot import Red
 from redbot.core.data_manager import cog_data_path
 
+from NHCogs.command_reply import send_interaction_reply, send_reply
+from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.gateway_capabilities import GatewayCapabilityUnavailable, require
 from NHCogs.messages import message as catalog_text
 from NHCogs.messages import message_doc
@@ -367,10 +369,8 @@ class GitHubTickets(commands.Cog):
 
     @staticmethod
     async def _send_interaction_failure(interaction: discord.Interaction) -> None:
-        response = interaction.response
-        is_done = getattr(response, "is_done", lambda: False)
-        sender = interaction.followup.send if is_done() else response.send_message
-        await sender(
+        await send_interaction_reply(
+            interaction,
             presentation.COULD_NOT_COMPLETE_ACTION,
             ephemeral=True,
             allowed_mentions=discord.AllowedMentions.none(),
@@ -477,7 +477,8 @@ class GitHubTickets(commands.Cog):
             channel = self.bot.get_channel(guild_settings.log_channel_id)
             if channel is None:
                 return
-            await channel.send(
+            await for_bot(self.bot).run_scoped(
+                Priority.BACKGROUND, ("messages", channel.id), channel.send,
                 presentation.finished_ticket_log(
                     title=ticket.pr_title,
                     url=ticket.pr_url,
@@ -824,8 +825,8 @@ class GitHubTickets(commands.Cog):
                 direct_response_seconds=guild_settings.direct_response_seconds,
             )
         for chunk in presentation.message_chunks(content):
-            await ctx.send(
-                chunk,
+            await send_reply(
+                ctx, chunk,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
 
@@ -857,7 +858,7 @@ class GitHubTickets(commands.Cog):
         channel: discord.abc.GuildChannel,
     ) -> None:
         if not isinstance(channel, discord.TextChannel):
-            await ctx.send(presentation.TICKET_CHANNEL_MUST_BE_TEXT)
+            await send_reply(ctx, presentation.TICKET_CHANNEL_MUST_BE_TEXT)
             return
         await self._store_text_channel(
             ctx,
@@ -927,10 +928,10 @@ class GitHubTickets(commands.Cog):
                 if raw_key == "ticket_channel_id"
                 else presentation.LOG_CHANNEL_CLEARED
             )
-            await ctx.send(cleared)
+            await send_reply(ctx, cleared)
             return
         if require_text and not isinstance(channel, discord.TextChannel):
-            await ctx.send(presentation.TICKET_CHANNEL_MUST_BE_TEXT)
+            await send_reply(ctx, presentation.TICKET_CHANNEL_MUST_BE_TEXT)
             return
         await self._store_text_channel(ctx, channel, raw_key=raw_key, label=label)
 
@@ -943,8 +944,8 @@ class GitHubTickets(commands.Cog):
         missing: str,
     ) -> None:
         if not command_overview.group_overview_is_private(ctx):
-            await ctx.send(
-                catalog_text("githubtickets.show_text_channel.run_this_command_in_a_private_moderator"),
+            await send_reply(
+                ctx, catalog_text("githubtickets.show_text_channel.run_this_command_in_a_private_moderator"),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
@@ -953,8 +954,8 @@ class GitHubTickets(commands.Cog):
         )
         channel_id = getattr(guild_settings, raw_key)
         text = missing if channel_id is None else catalog_text("githubtickets.show_text_channel", label=label, channel_id=channel_id)
-        await ctx.send(
-            text,
+        await send_reply(
+            ctx, text,
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
@@ -972,8 +973,8 @@ class GitHubTickets(commands.Cog):
             if raw_key == "ticket_channel_id"
             else presentation.log_channel_set(channel.mention)
         )
-        await ctx.send(
-            confirmation,
+        await send_reply(
+            ctx, confirmation,
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
@@ -992,13 +993,13 @@ class GitHubTickets(commands.Cog):
         guild_config = self.config.guild(ctx.guild)
         role_ids = list(await guild_config.get_raw("participant_role_ids", default=[]))
         if role.id in role_ids:
-            await ctx.send(presentation.ROLE_ALREADY_CONFIGURED)
+            await send_reply(ctx, presentation.ROLE_ALREADY_CONFIGURED)
             return
         role_ids.append(role.id)
         await guild_config.set_raw("participant_role_ids", value=role_ids)
         self._participant_roles[ctx.guild.id] = frozenset(role_ids)
-        await ctx.send(
-            presentation.participant_role_added(role.mention),
+        await send_reply(
+            ctx, presentation.participant_role_added(role.mention),
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
@@ -1012,13 +1013,13 @@ class GitHubTickets(commands.Cog):
         guild_config = self.config.guild(ctx.guild)
         role_ids = list(await guild_config.get_raw("participant_role_ids", default=[]))
         if role.id not in role_ids:
-            await ctx.send(presentation.ROLE_NOT_CONFIGURED)
+            await send_reply(ctx, presentation.ROLE_NOT_CONFIGURED)
             return
         role_ids.remove(role.id)
         await guild_config.set_raw("participant_role_ids", value=role_ids)
         self._participant_roles[ctx.guild.id] = frozenset(role_ids)
-        await ctx.send(
-            presentation.participant_role_removed(role.mention),
+        await send_reply(
+            ctx, presentation.participant_role_removed(role.mention),
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
@@ -1037,10 +1038,10 @@ class GitHubTickets(commands.Cog):
     ) -> None:
         normalized = name.strip().lower()
         if not normalized:
-            await ctx.send(presentation.CATEGORY_NAME_EMPTY)
+            await send_reply(ctx, presentation.CATEGORY_NAME_EMPTY)
             return
         if len(normalized) > MAX_CATEGORY_NAME_LENGTH:
-            await ctx.send(presentation.CATEGORY_NAME_TOO_LONG)
+            await send_reply(ctx, presentation.CATEGORY_NAME_TOO_LONG)
             return
         try:
             category = await self.store.add_category(
@@ -1049,15 +1050,15 @@ class GitHubTickets(commands.Cog):
                 datetime.now(timezone.utc),
             )
         except InvalidCategoryName:
-            await ctx.send(presentation.CATEGORY_NAME_EMPTY)
+            await send_reply(ctx, presentation.CATEGORY_NAME_EMPTY)
             return
         except CategoryAlreadyExists:
-            await ctx.send(presentation.CATEGORY_ALREADY_EXISTS)
+            await send_reply(ctx, presentation.CATEGORY_ALREADY_EXISTS)
             return
         except CategoryLimitReached:
-            await ctx.send(presentation.CATEGORY_LIMIT_REACHED)
+            await send_reply(ctx, presentation.CATEGORY_LIMIT_REACHED)
             return
-        await ctx.send(presentation.category_added(category.name))
+        await send_reply(ctx, presentation.category_added(category.name))
 
     @githubtickets_category.command(name="rename")
     @message_doc("githubtickets.help.githubtickets_category_rename")
@@ -1071,10 +1072,10 @@ class GitHubTickets(commands.Cog):
         normalized_old_name = old_name.strip().lower()
         normalized_new_name = new_name.strip().lower()
         if not normalized_new_name:
-            await ctx.send(presentation.CATEGORY_NAME_EMPTY)
+            await send_reply(ctx, presentation.CATEGORY_NAME_EMPTY)
             return
         if len(normalized_new_name) > MAX_CATEGORY_NAME_LENGTH:
-            await ctx.send(presentation.CATEGORY_NAME_TOO_LONG)
+            await send_reply(ctx, presentation.CATEGORY_NAME_TOO_LONG)
             return
         try:
             category = await self.store.rename_category(
@@ -1083,16 +1084,16 @@ class GitHubTickets(commands.Cog):
                 normalized_new_name,
             )
         except InvalidCategoryName:
-            await ctx.send(presentation.CATEGORY_NAME_EMPTY)
+            await send_reply(ctx, presentation.CATEGORY_NAME_EMPTY)
             return
         except CategoryAlreadyExists:
-            await ctx.send(presentation.CATEGORY_ALREADY_EXISTS)
+            await send_reply(ctx, presentation.CATEGORY_ALREADY_EXISTS)
             return
         if category is None:
-            await ctx.send(presentation.CATEGORY_NOT_FOUND)
+            await send_reply(ctx, presentation.CATEGORY_NOT_FOUND)
             return
-        await ctx.send(
-            presentation.category_renamed(normalized_old_name, category.name)
+        await send_reply(
+            ctx, presentation.category_renamed(normalized_old_name, category.name)
         )
 
     @githubtickets_category.command(name="remove")
@@ -1113,10 +1114,10 @@ class GitHubTickets(commands.Cog):
             None,
         )
         if category is None:
-            await ctx.send(presentation.CATEGORY_NOT_FOUND)
+            await send_reply(ctx, presentation.CATEGORY_NOT_FOUND)
             return
         await self.store.delete_category(category.category_id)
-        await ctx.send(presentation.category_removed(category.name))
+        await send_reply(ctx, presentation.category_removed(category.name))
 
     @githubtickets.command(name="maxpings")
     @message_doc("githubtickets.help.githubtickets_maxpings")
@@ -1126,10 +1127,10 @@ class GitHubTickets(commands.Cog):
         count: int,
     ) -> None:
         if count < 0:
-            await ctx.send(presentation.MAXIMUM_PINGS_NEGATIVE)
+            await send_reply(ctx, presentation.MAXIMUM_PINGS_NEGATIVE)
             return
         await self.config.guild(ctx.guild).set_raw("max_pings", value=count)
-        await ctx.send(presentation.maximum_pings_set(count))
+        await send_reply(ctx, presentation.maximum_pings_set(count))
 
     @githubtickets.group(name="timing", invoke_without_command=True)
     @message_doc("githubtickets.help.githubtickets_timing")
@@ -1210,13 +1211,13 @@ class GitHubTickets(commands.Cog):
         try:
             seconds = settings.parse_duration(duration)
         except settings.NegativeDuration:
-            await ctx.send(presentation.DURATION_NEGATIVE)
+            await send_reply(ctx, presentation.DURATION_NEGATIVE)
             return
         except settings.InvalidDuration:
-            await ctx.send(presentation.INVALID_DURATION)
+            await send_reply(ctx, presentation.INVALID_DURATION)
             return
         await self.config.guild(ctx.guild).set_raw(key, value=seconds)
-        await ctx.send(presentation.timing_set(label, seconds))
+        await send_reply(ctx, presentation.timing_set(label, seconds))
 
     @githubtickets.group(name="profile", invoke_without_command=True)
     @message_doc("githubtickets.help.githubtickets_profile")
@@ -1232,7 +1233,7 @@ class GitHubTickets(commands.Cog):
     ) -> None:
         parsed_user_id = profile_user_id(user_id)
         if parsed_user_id is None:
-            await ctx.send(presentation.INVALID_USER_ID)
+            await send_reply(ctx, presentation.INVALID_USER_ID)
             return
         await self.store.save_profile(
             guild_id=ctx.guild.id,
@@ -1242,7 +1243,7 @@ class GitHubTickets(commands.Cog):
             automatic_pings=False,
             updated_at=datetime.now(timezone.utc),
         )
-        await ctx.send(presentation.profile_cleared(parsed_user_id))
+        await send_reply(ctx, presentation.profile_cleared(parsed_user_id))
 
     @githubtickets_profile.group(name="pings", invoke_without_command=True)
     @message_doc("githubtickets.help.githubtickets_profile_pings")
@@ -1301,4 +1302,4 @@ class GitHubTickets(commands.Cog):
                 enabled=automatic_pings, users=[line for _, _, line in users]
             )
         for page in pages:
-            await ctx.send(page, allowed_mentions=discord.AllowedMentions.none())
+            await send_reply(ctx, page, allowed_mentions=discord.AllowedMentions.none())

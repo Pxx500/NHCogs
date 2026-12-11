@@ -159,6 +159,7 @@ class AchievementReconciliationRetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.channel.pings[1])
         self.assertFalse(self.channel.pings[0])
         self.assertTrue(self.channel.messages[1].content.endswith("Retry failed"))
+        await asyncio.wait_for(self.channel.edited.wait(), 1)
         self.assertTrue(self.channel.messages[0].content.endswith("Retry failed"))
         self.assertIn("10 Gate: _HTTPException", self.channel.messages[1].content)
         self.assertTrue(self.channel.edited.is_set())
@@ -232,6 +233,7 @@ class AchievementReconciliationRetryTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(self.channel.edited.wait(), 1)
         self.assertEqual(self.channel.pings, [False])
         self.assertEqual(len(self.channel.messages), 1)
+        await asyncio.wait_for(self.channel.edited.wait(), 1)
         self.assertTrue(self.channel.messages[0].content.endswith("Retry failed"))
         self.assertEqual(self.cog._support.operational_errors.report.await_count, 2)
 
@@ -391,7 +393,7 @@ class AchievementReconciliationRetryTests(unittest.IsolatedAsyncioTestCase):
             member_count=1, membership_count=1, elapsed_seconds=0.1,
         ))
         self.cog._role_analytics.is_syncing = lambda _: False
-        await self.cog.rolesync(SimpleNamespace(guild=self.guild, send=mock.AsyncMock()))
+        await self.cog.rolesync(SimpleNamespace(bot=SimpleNamespace(), guild=self.guild, send=mock.AsyncMock()))
         self.assertTrue(self.channel.messages[0].content.endswith("Retry completed"))
         self.release.set()
         await asyncio.sleep(0)

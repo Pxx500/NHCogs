@@ -16,6 +16,7 @@ from typing import Any
 import discord
 from redbot.core import commands
 
+from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as discord_text
 
 from . import captcha_commands
@@ -416,7 +417,7 @@ class JoinwatchGroups:
                     deferred.add(guild_id)
                     continue
                 heading = discord_text(_RAID_NOTICE_MESSAGES[notice])
-                await channel.send(heading, allowed_mentions=discord.AllowedMentions.none())
+                await for_bot(self.cog.bot).run(Priority.REPLY, channel.send, heading, allowed_mentions=discord.AllowedMentions.none())
                 await asyncio.to_thread(store.acknowledge_raid_notice, notice_id)
             except Exception:
                 logging.getLogger(__name__).exception("Could not publish raid notice for guild %s", guild_id)
@@ -458,7 +459,7 @@ class JoinwatchGroups:
         member = guild.get_member(uid)
         if member is None:
             try:
-                member = await guild.fetch_member(uid)
+                member = await for_bot(self.cog.bot).run(Priority.BACKGROUND, guild.fetch_member, uid)
             except discord.NotFound as error:
                 if error.code != UNKNOWN_MEMBER:
                     raise
@@ -477,7 +478,7 @@ class JoinwatchGroups:
             return
         if result.status in ("enrolled", "existing"):
             deadline = f"<t:{int(result.deadline.timestamp())}:R>"
-            sent = await captcha_commands.send_invitation(channel, member, deadline, ban_on_expiry=result.status == "enrolled")
+            sent = await captcha_commands.send_invitation(self.cog, channel, member, deadline, ban_on_expiry=result.status == "enrolled")
             if not sent:
                 await self.cog._record_operational_failure(guild.id, "joinwatch_raid_invitation",
                                                            discord_text("honeypot_joinwatch.history_and_groups.verification_is_active_for_but_i_couldn", uid=uid))

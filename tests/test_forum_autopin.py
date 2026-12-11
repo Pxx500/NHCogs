@@ -389,13 +389,14 @@ class FakeMessage:
 def make_service(*, alerts=None):
     config = FakeConfigRoot()
     alerts = alerts if alerts is not None else AlertRecorder()
-    service = forum_autopin.ForumAutopinService(config, alert_sender=alerts)
+    service = forum_autopin.ForumAutopinService(config, bot=types.SimpleNamespace(), alert_sender=alerts)
     return service, config, alerts
 
 
 def make_context(guild):
     return types.SimpleNamespace(
         guild=guild,
+        bot=types.SimpleNamespace(),
         author=types.SimpleNamespace(id=999),
         send=mock.AsyncMock(),
     )
@@ -408,7 +409,7 @@ class ForumAutopinCommandTests(unittest.IsolatedAsyncioTestCase):
         cog.config = FakeConfigRoot()
         cog._support = make_support(cog.bot, cog.config)
         cog._forum_autopin = forum_autopin.ForumAutopinService(
-            cog.config, alert_sender=AlertRecorder()
+            cog.config, bot=cog.bot, alert_sender=AlertRecorder()
         )
         return cog
 

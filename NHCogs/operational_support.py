@@ -9,6 +9,8 @@ import discord
 from redbot.core import Config, commands
 from redbot.core.data_manager import cog_data_path
 
+from NHCogs.command_reply import send_reply
+from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as discord_text
 from NHCogs.messages import message_doc
 
@@ -242,18 +244,18 @@ class OperationalSupport(commands.Cog):
     async def lag(self, ctx: commands.Context, state: str | None = None) -> None:
         self._require_private_configuration(ctx)
         if state is None:
-            await ctx.send(loop_lag.summary_text())
+            await send_reply(ctx, loop_lag.summary_text())
             return
         word = state.strip().lower()
         if word == "on":
             deadline = await loop_lag.enable(self.bot, self.config)
-            await ctx.send(
+            await send_reply(ctx,
                 discord_text("shared.loop_lag.enabled", deadline=loop_lag.format_deadline(deadline))
             )
             return
         if word == "off":
             await loop_lag.disable(self.config)
-            await ctx.send(loop_lag.summary_text())
+            await send_reply(ctx, loop_lag.summary_text())
             return
         raise commands.UserFeedbackCheckFailure(discord_text("shared.operational_support.lag_usage"))
 
@@ -293,7 +295,7 @@ class OperationalSupport(commands.Cog):
                 value=maintainer_value,
                 inline=False,
             )
-        await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+        await send_reply(ctx, embed=embed, allowed_mentions=discord.AllowedMentions.none())
 
     @staticmethod
     def _require_private_configuration(ctx: commands.Context) -> None:
@@ -352,7 +354,7 @@ class OperationalSupport(commands.Cog):
 
     async def _show_nullable_setting(self, ctx: commands.Context, *, field: str) -> None:
         if not channel_is_private(ctx.guild, ctx.channel):
-            await ctx.send(
+            await send_reply(ctx,
                 discord_text("shared.operational_support.private_only"),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
@@ -376,7 +378,7 @@ class OperationalSupport(commands.Cog):
         if missing is not None:
             raise commands.UserFeedbackCheckFailure(missing)
         await self.config.guild(ctx.guild).error_channel.set(channel.id)
-        await ctx.send(
+        await send_reply(ctx,
             discord_text("shared.operational_support.channel_updated"),
             allowed_mentions=discord.AllowedMentions.none(),
         )
@@ -384,7 +386,7 @@ class OperationalSupport(commands.Cog):
     async def _clear_error_channel(self, ctx: commands.Context) -> None:
         self._require_private_configuration(ctx)
         await self.config.guild(ctx.guild).error_channel.clear()
-        await ctx.send(
+        await send_reply(ctx,
             discord_text("shared.operational_support.channel_cleared"),
             allowed_mentions=discord.AllowedMentions.none(),
         )
@@ -398,7 +400,7 @@ class OperationalSupport(commands.Cog):
     async def _set_error_maintainer(self, ctx: commands.Context, user_id: int) -> None:
         self._require_private_configuration(ctx)
         await self.config.guild(ctx.guild).error_maintainer_id.set(user_id)
-        await ctx.send(
+        await send_reply(ctx,
             discord_text("shared.operational_support.maintainer_updated"),
             allowed_mentions=discord.AllowedMentions.none(),
         )
@@ -406,7 +408,7 @@ class OperationalSupport(commands.Cog):
     async def _clear_error_maintainer(self, ctx: commands.Context) -> None:
         self._require_private_configuration(ctx)
         await self.config.guild(ctx.guild).error_maintainer_id.clear()
-        await ctx.send(
+        await send_reply(ctx,
             discord_text("shared.operational_support.maintainer_cleared"),
             allowed_mentions=discord.AllowedMentions.none(),
         )
@@ -520,13 +522,14 @@ class OperationalSupport(commands.Cog):
         config_key: str,
         content: str,
         *,
+        priority: Priority = Priority.BACKGROUND,
         ping_user: discord.abc.Snowflake | None = None,
         require_private: bool = False,
         log_failure: bool = True,
     ) -> bool:
         """Send to a configured guild log destination."""
         return await self.send_configured_log_message(
-            guild, config_key, content, ping_user=ping_user,
+            guild, config_key, content, priority=priority, ping_user=ping_user,
             require_private=require_private, log_failure=log_failure,
         ) is not None
 
@@ -536,6 +539,7 @@ class OperationalSupport(commands.Cog):
         config_key: str,
         content: str,
         *,
+        priority: Priority = Priority.BACKGROUND,
         ping_user: discord.abc.Snowflake | None = None,
         require_private: bool = False,
         log_failure: bool = True,
@@ -568,12 +572,15 @@ class OperationalSupport(commands.Cog):
             if ping_user is not None
             else None
         )
-        return await self.send_log_message(
-            channel,
-            content,
-            allowed_mentions=allowed_mentions,
-            log_failure=log_failure,
-        )
+        async def publish():
+            if await config_value() != channel.id:
+                return None
+            live = self.get_log_channel(guild, channel.id)
+            if live is None or (require_private and live.permissions_for(guild.default_role).view_channel):
+                return None
+            return await live.send(content, allowed_mentions=allowed_mentions or discord.AllowedMentions.none())
+
+        return await self._send_log_request(channel, priority, publish, log_failure)
 
     async def send_moderation_log(
         self,
@@ -599,10 +606,14 @@ class OperationalSupport(commands.Cog):
         allowed_mentions: discord.AllowedMentions | None = None,
         log_failure: bool = True,
     ) -> discord.Message | None:
-        if allowed_mentions is None:
-            allowed_mentions = discord.AllowedMentions.none()
+        async def publish():
+            return await channel.send(content, allowed_mentions=allowed_mentions or discord.AllowedMentions.none())
+
+        return await self._send_log_request(channel, Priority.BACKGROUND, publish, log_failure)
+
+    async def _send_log_request(self, channel, priority, publish, log_failure):
         try:
-            return await channel.send(content, allowed_mentions=allowed_mentions)
+            return await for_bot(self.bot).run_scoped(priority, ("messages", channel.id), publish)
         except discord.HTTPException as error:
             if log_failure:
                 log.exception("Failed to send voice log message to channel %s", channel.id)

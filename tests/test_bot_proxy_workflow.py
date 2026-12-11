@@ -56,6 +56,7 @@ class BotProxySessionLifecycleTests(unittest.IsolatedAsyncioTestCase):
         thread = SimpleNamespace(edit=mock.AsyncMock())
         dashboard = SimpleNamespace(edit=mock.AsyncMock())
         session = BotProxySession(
+            bot=SimpleNamespace(),
             active=active,
             registry=registry,
             store=store,
@@ -85,6 +86,7 @@ class BotProxySessionLifecycleTests(unittest.IsolatedAsyncioTestCase):
             edit=mock.AsyncMock(side_effect=RuntimeError("Discord unavailable"))
         )
         session = BotProxySession(
+            bot=SimpleNamespace(),
             active=active,
             registry=registry,
             store=store,
@@ -107,6 +109,7 @@ class BotProxySessionLifecycleTests(unittest.IsolatedAsyncioTestCase):
         dashboard = SimpleNamespace(edit=mock.AsyncMock())
         launcher = SimpleNamespace(delete=mock.AsyncMock())
         session = BotProxySession(
+            bot=SimpleNamespace(),
             active=active,
             registry=registry,
             store=store,

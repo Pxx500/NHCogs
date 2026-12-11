@@ -73,6 +73,7 @@ def _leaf_command_names(command):
 
 class FakeContext:
     def __init__(self, guild_id=42, *, manage_messages=True, private=True):
+        self.bot = SimpleNamespace()
         default_role = object()
         self.guild = (
             SimpleNamespace(id=guild_id, default_role=default_role)

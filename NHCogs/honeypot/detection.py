@@ -23,9 +23,10 @@ import discord
 from redbot.core import commands, modlog
 from redbot.core.utils.chat_formatting import box
 
+from NHCogs.command_reply import send_reply
+from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as discord_text
 
-from ..discord_admission import Priority, for_bot
 from ..gateway_capabilities import GatewayCapabilityUnavailable, available
 from . import detection_runtime, imagescan, joinwatch_state, review_publication
 from .capture_capability import capture_needs_unavailable_content
@@ -243,7 +244,7 @@ async def _remove_review_mute_role(
     if await cog._is_joinwatch_active_role(member.guild, member.id, role.id):
         return True
     try:
-        await member.remove_roles(role, reason=reason)
+        await for_bot(cog.bot).run(Priority.ENFORCEMENT, member.remove_roles, role, reason=reason)
     except discord.NotFound:
         return True
     except discord.HTTPException:
@@ -267,7 +268,7 @@ async def _send_config_dump(
     entries: list[tuple[str, typing.Any]],
 ) -> None:
     lines = [f"{label}: {value}" for label, value in entries]
-    await ctx.send(discord_text("honeypot_detection.moderation.section_heading", title=title) + box("\n".join(lines)))
+    await send_reply(ctx, discord_text("honeypot_detection.moderation.section_heading", title=title) + box("\n".join(lines)))
 
 
 def _dry_run_label(cog, action: str) -> str:
@@ -1382,7 +1383,7 @@ async def _delete_cached_message_ref(cog, guild: discord.Guild, user_id: int, re
     if not callable(get_partial_message):
         return False
     try:
-        await get_partial_message(ref.message_id).delete()
+        await for_bot(cog.bot).run(Priority.BACKGROUND, get_partial_message(ref.message_id).delete)
         await cog._message_registry.forget(ref.message_id)
         return True
     except discord.NotFound:
@@ -1805,7 +1806,7 @@ async def on_message(
 async def honeypot_toggle(cog, ctx: commands.Context, value: bool = None) -> None:
     if value is None:
         v = await cog.config.guild(ctx.guild).enabled()
-        await ctx.send(
+        await send_reply(ctx,
             discord_text("honeypot_detection.moderation.current_choices",
                 value=str(v).lower(),
                 options=cog._format_options(BOOL_OPTIONS),
@@ -1813,45 +1814,45 @@ async def honeypot_toggle(cog, ctx: commands.Context, value: bool = None) -> Non
         )
     else:
         await cog.config.guild(ctx.guild).enabled.set(value)
-        await ctx.send(discord_text("honeypot_detection.moderation.enabled_set_to", value=value))
+        await send_reply(ctx, discord_text("honeypot_detection.moderation.enabled_set_to", value=value))
 
 
 async def action(cog, ctx: commands.Context, value: str = None) -> None:
     if value is None:
         v = await cog.config.guild(ctx.guild).action()
-        await ctx.send(
+        await send_reply(ctx,
             discord_text("honeypot_detection.moderation.current_choices",
                 value=v or discord_text("honeypot_detection.moderation.not_set"),
                 options=cog._format_options(CORE_ACTION_OPTIONS),
             )
         )
     elif value not in CORE_ACTION_OPTIONS:
-        await ctx.send(discord_text("honeypot_detection.moderation.choose_one_of", options=cog._format_options(CORE_ACTION_OPTIONS)))
+        await send_reply(ctx, discord_text("honeypot_detection.moderation.choose_one_of", options=cog._format_options(CORE_ACTION_OPTIONS)))
     else:
         await cog.config.guild(ctx.guild).action.set(value)
-        await ctx.send(discord_text("honeypot_detection.moderation.action_set_to", value=value))
+        await send_reply(ctx, discord_text("honeypot_detection.moderation.action_set_to", value=value))
 
 
 async def fallback_action(cog, ctx: commands.Context, value: str = None) -> None:
     if value is None:
         v = await cog.config.guild(ctx.guild).fallback_action()
-        await ctx.send(
+        await send_reply(ctx,
             discord_text("honeypot_detection.moderation.current_choices",
                 value=v,
                 options=cog._format_options(FALLBACK_ACTION_OPTIONS),
             )
         )
     elif value not in FALLBACK_ACTION_OPTIONS:
-        await ctx.send(discord_text("honeypot_detection.moderation.choose_one_of", options=cog._format_options(FALLBACK_ACTION_OPTIONS)))
+        await send_reply(ctx, discord_text("honeypot_detection.moderation.choose_one_of", options=cog._format_options(FALLBACK_ACTION_OPTIONS)))
     else:
         await cog.config.guild(ctx.guild).fallback_action.set(value)
-        await ctx.send(discord_text("honeypot_detection.moderation.fallback_action_set_to", value=value))
+        await send_reply(ctx, discord_text("honeypot_detection.moderation.fallback_action_set_to", value=value))
 
 
 async def dry_run(cog, ctx: commands.Context, value: bool = None) -> None:
     if value is None:
         v = await cog.config.guild(ctx.guild).dry_run()
-        await ctx.send(
+        await send_reply(ctx,
             discord_text("honeypot_detection.moderation.current_choices",
                 value=str(v).lower(),
                 options=cog._format_options(BOOL_OPTIONS),
@@ -1859,29 +1860,29 @@ async def dry_run(cog, ctx: commands.Context, value: bool = None) -> None:
         )
     else:
         await cog.config.guild(ctx.guild).dry_run.set(value)
-        await ctx.send(discord_text("honeypot_detection.moderation.dry_run_set_to", value=value))
+        await send_reply(ctx, discord_text("honeypot_detection.moderation.dry_run_set_to", value=value))
 
 
 async def whitelist_mode(cog, ctx: commands.Context, value: str = None) -> None:
     if value is None:
         v = await cog.config.guild(ctx.guild).whitelist_mode()
-        await ctx.send(
+        await send_reply(ctx,
             discord_text("honeypot_detection.moderation.current_choices",
                 value=v,
                 options=cog._format_options(WHITELIST_MODE_OPTIONS),
             )
         )
     elif value not in WHITELIST_MODE_OPTIONS:
-        await ctx.send(discord_text("honeypot_detection.moderation.choose_one_of", options=cog._format_options(WHITELIST_MODE_OPTIONS)))
+        await send_reply(ctx, discord_text("honeypot_detection.moderation.choose_one_of", options=cog._format_options(WHITELIST_MODE_OPTIONS)))
     else:
         await cog.config.guild(ctx.guild).whitelist_mode.set(value)
-        await ctx.send(discord_text("honeypot_detection.moderation.whitelist_mode_set_to", value=value))
+        await send_reply(ctx, discord_text("honeypot_detection.moderation.whitelist_mode_set_to", value=value))
 
 
 async def automated_kick_fail_warn(cog, ctx: commands.Context, value: bool = None) -> None:
     if value is None:
         v = await cog.config.guild(ctx.guild).automated_kick_fail_warning()
-        await ctx.send(
+        await send_reply(ctx,
             discord_text("honeypot_detection.moderation.current_choices",
                 value=str(v).lower(),
                 options=cog._format_options(BOOL_OPTIONS),
@@ -1889,7 +1890,7 @@ async def automated_kick_fail_warn(cog, ctx: commands.Context, value: bool = Non
         )
     else:
         await cog.config.guild(ctx.guild).automated_kick_fail_warning.set(value)
-        await ctx.send(discord_text("honeypot_detection.moderation.warn_on_automated_kick_fail_set_to", value=value))
+        await send_reply(ctx, discord_text("honeypot_detection.moderation.warn_on_automated_kick_fail_set_to", value=value))
 
 
 async def create(cog, ctx: commands.Context) -> None:
@@ -1913,7 +1914,7 @@ async def create(cog, ctx: commands.Context) -> None:
     async with cog.config.guild(ctx.guild).honeypot_channels() as channel_ids:
         if honeypot_channel.id not in channel_ids:
             channel_ids.append(honeypot_channel.id)
-    await ctx.send(discord_text("honeypot_detection.moderation.honeypot_channel_added", channel_mention=honeypot_channel.mention))
+    await send_reply(ctx, discord_text("honeypot_detection.moderation.honeypot_channel_added", channel_mention=honeypot_channel.mention))
 
 
 def _require_clear_role_word(role: str) -> None:
@@ -1929,25 +1930,25 @@ async def punishment_mute_role(cog, ctx: commands.Context, role: discord.Role | 
     if isinstance(role, str):
         _require_clear_role_word(role)
         await cog.config.guild(ctx.guild).mute_role.set(None)
-        await ctx.send(discord_text("honeypot_detection.moderation.mute_role_cleared"))
+        await send_reply(ctx, discord_text("honeypot_detection.moderation.mute_role_cleared"))
         return
     if role is None:
         if not _role_setting_is_visible(cog, ctx):
-            await ctx.send(discord_text("honeypot_detection.moderation.run_this_command_in_a_private_moderator"))
+            await send_reply(ctx, discord_text("honeypot_detection.moderation.run_this_command_in_a_private_moderator"))
             return
         v = await cog.config.guild(ctx.guild).mute_role()
         r = ctx.guild.get_role(v) if v else None
-        await ctx.send(discord_text("honeypot_detection.moderation.mute_role_2", role=r.mention if r else discord_text("honeypot_detection.moderation.not_set")))
+        await send_reply(ctx, discord_text("honeypot_detection.moderation.mute_role_2", role=r.mention if r else discord_text("honeypot_detection.moderation.not_set")))
     else:
         await cog.config.guild(ctx.guild).mute_role.set(role.id)
-        await ctx.send(discord_text("honeypot_detection.moderation.mute_role_set_to", role_mention=role.mention))
+        await send_reply(ctx, discord_text("honeypot_detection.moderation.mute_role_set_to", role_mention=role.mention))
 
 
 async def purge_backward(cog, ctx: commands.Context, seconds: int = None) -> None:
     if seconds is None:
         raw_config = await cog.config.guild(ctx.guild).all()
         guild_settings = GuildSettings.from_mapping(raw_config)
-        await ctx.send(
+        await send_reply(ctx,
             discord_text("honeypot_detection.moderation.backward_purge_window_s",
                 seconds=_purge_backward_seconds(
                     guild_settings.purge_backward_seconds
@@ -1955,7 +1956,7 @@ async def purge_backward(cog, ctx: commands.Context, seconds: int = None) -> Non
             )
         )
     elif seconds < PURGE_MIN_RETENTION_SECONDS or seconds > PURGE_BACKWARD_MAX_SECONDS:
-        await ctx.send(
+        await send_reply(ctx,
             discord_text("honeypot_detection.moderation.backward_purge_must_be_between_and_seconds",
                 minimum=PURGE_MIN_RETENTION_SECONDS,
                 maximum=PURGE_BACKWARD_MAX_SECONDS,
@@ -1963,14 +1964,14 @@ async def purge_backward(cog, ctx: commands.Context, seconds: int = None) -> Non
         )
     else:
         await cog.config.guild(ctx.guild).purge_backward_seconds.set(seconds)
-        await ctx.send(discord_text("honeypot_detection.moderation.backward_purge_window_set_to_s", seconds=seconds))
+        await send_reply(ctx, discord_text("honeypot_detection.moderation.backward_purge_window_set_to_s", seconds=seconds))
 
 
 async def purge_forward(cog, ctx: commands.Context, seconds: int = None) -> None:
     if seconds is None:
         raw_config = await cog.config.guild(ctx.guild).all()
         guild_settings = GuildSettings.from_mapping(raw_config)
-        await ctx.send(
+        await send_reply(ctx,
             discord_text("honeypot_detection.moderation.forward_purge_window_s",
                 seconds=_purge_forward_seconds(
                     guild_settings.purge_forward_seconds
@@ -1978,20 +1979,20 @@ async def purge_forward(cog, ctx: commands.Context, seconds: int = None) -> None
             )
         )
     elif seconds < 0 or seconds > PURGE_FORWARD_MAX_SECONDS:
-        await ctx.send(
+        await send_reply(ctx,
             discord_text("honeypot_detection.moderation.forward_purge_must_be_between_0_and",
                 maximum=PURGE_FORWARD_MAX_SECONDS,
             )
         )
     else:
         await cog.config.guild(ctx.guild).purge_forward_seconds.set(seconds)
-        await ctx.send(discord_text("honeypot_detection.moderation.forward_purge_window_set_to_s", seconds=seconds))
+        await send_reply(ctx, discord_text("honeypot_detection.moderation.forward_purge_window_set_to_s", seconds=seconds))
 
 
 async def spam_toggle(cog, ctx: commands.Context, value: bool = None) -> None:
     if value is None:
         v = await cog.config.guild(ctx.guild).spam_enabled()
-        await ctx.send(
+        await send_reply(ctx,
             discord_text("honeypot_detection.moderation.current_choices",
                 value=str(v).lower(),
                 options=cog._format_options(BOOL_OPTIONS),
@@ -1999,31 +2000,31 @@ async def spam_toggle(cog, ctx: commands.Context, value: bool = None) -> None:
         )
     else:
         await cog.config.guild(ctx.guild).spam_enabled.set(value)
-        await ctx.send(discord_text("honeypot_detection.moderation.spam_detection_set_to", value=value))
+        await send_reply(ctx, discord_text("honeypot_detection.moderation.spam_detection_set_to", value=value))
 
 
 async def spam_action(cog, ctx: commands.Context, value: str = None) -> None:
     if value is None:
         v = await cog.config.guild(ctx.guild).spam_action()
-        await ctx.send(
+        await send_reply(ctx,
             discord_text("honeypot_detection.moderation.current_choices",
                 value=v,
                 options=cog._format_options(CORE_ACTION_OPTIONS),
             )
         )
     elif value not in CORE_ACTION_OPTIONS:
-        await ctx.send(discord_text("honeypot_detection.moderation.choose_one_of", options=cog._format_options(CORE_ACTION_OPTIONS)))
+        await send_reply(ctx, discord_text("honeypot_detection.moderation.choose_one_of", options=cog._format_options(CORE_ACTION_OPTIONS)))
     else:
         await cog.config.guild(ctx.guild).spam_action.set(value)
-        await ctx.send(discord_text("honeypot_detection.moderation.spam_action_set_to", value=value))
+        await send_reply(ctx, discord_text("honeypot_detection.moderation.spam_action_set_to", value=value))
 
 
 async def spam_window(cog, ctx: commands.Context, seconds: int = None) -> None:
     if seconds is None:
         v = await cog.config.guild(ctx.guild).spam_window_seconds()
-        await ctx.send(discord_text("honeypot_detection.moderation.spam_window_s", seconds=v))
+        await send_reply(ctx, discord_text("honeypot_detection.moderation.spam_window_s", seconds=v))
     elif seconds < SPAM_WINDOW_MIN_SECONDS or seconds > SPAM_WINDOW_MAX_SECONDS:
-        await ctx.send(
+        await send_reply(ctx,
             discord_text("honeypot_detection.moderation.seconds_must_be_between_and",
                 minimum=SPAM_WINDOW_MIN_SECONDS,
                 maximum=SPAM_WINDOW_MAX_SECONDS,
@@ -2031,15 +2032,15 @@ async def spam_window(cog, ctx: commands.Context, seconds: int = None) -> None:
         )
     else:
         await cog.config.guild(ctx.guild).spam_window_seconds.set(seconds)
-        await ctx.send(discord_text("honeypot_detection.moderation.spam_window_set_to_s", seconds=seconds))
+        await send_reply(ctx, discord_text("honeypot_detection.moderation.spam_window_set_to_s", seconds=seconds))
 
 
 async def spam_channels(cog, ctx: commands.Context, count: int = None) -> None:
     if count is None:
         v = await cog.config.guild(ctx.guild).spam_min_channels()
-        await ctx.send(discord_text("honeypot_detection.moderation.spam_channel_threshold", count=v))
+        await send_reply(ctx, discord_text("honeypot_detection.moderation.spam_channel_threshold", count=v))
     elif count < SPAM_CHANNEL_MIN or count > SPAM_CHANNEL_MAX:
-        await ctx.send(
+        await send_reply(ctx,
             discord_text("honeypot_detection.moderation.channel_count_must_be_between_and",
                 minimum=SPAM_CHANNEL_MIN,
                 maximum=SPAM_CHANNEL_MAX,
@@ -2047,13 +2048,13 @@ async def spam_channels(cog, ctx: commands.Context, count: int = None) -> None:
         )
     else:
         await cog.config.guild(ctx.guild).spam_min_channels.set(count)
-        await ctx.send(discord_text("honeypot_detection.moderation.spam_channel_threshold_set_to", count=count))
+        await send_reply(ctx, discord_text("honeypot_detection.moderation.spam_channel_threshold_set_to", count=count))
 
 
 async def review_toggle(cog, ctx: commands.Context, value: bool = None) -> None:
     if value is None:
         v = await cog.config.guild(ctx.guild).review_enabled()
-        await ctx.send(
+        await send_reply(ctx,
             discord_text("honeypot_detection.moderation.current_choices",
                 value=str(v).lower(),
                 options=cog._format_options(BOOL_OPTIONS),
@@ -2061,13 +2062,13 @@ async def review_toggle(cog, ctx: commands.Context, value: bool = None) -> None:
         )
     else:
         await cog.config.guild(ctx.guild).review_enabled.set(value)
-        await ctx.send(discord_text("honeypot_detection.moderation.review_enabled_set_to", value=value))
+        await send_reply(ctx, discord_text("honeypot_detection.moderation.review_enabled_set_to", value=value))
 
 
 async def review_kick_fail_warn(cog, ctx: commands.Context, value: str = None) -> None:
     if value is None:
         v = await cog.config.guild(ctx.guild).review_kick_fail_warning()
-        await ctx.send(
+        await send_reply(ctx,
             discord_text("honeypot_detection.moderation.current_choices",
                 value=v,
                 options=cog._format_options(REVIEW_KICK_FAIL_WARNING_MODES),
@@ -2076,10 +2077,10 @@ async def review_kick_fail_warn(cog, ctx: commands.Context, value: str = None) -
         return
     value = value.lower()
     if value not in REVIEW_KICK_FAIL_WARNING_MODES:
-        await ctx.send(discord_text("honeypot_detection.moderation.choose_one_of", options=cog._format_options(REVIEW_KICK_FAIL_WARNING_MODES)))
+        await send_reply(ctx, discord_text("honeypot_detection.moderation.choose_one_of", options=cog._format_options(REVIEW_KICK_FAIL_WARNING_MODES)))
         return
     await cog.config.guild(ctx.guild).review_kick_fail_warning.set(value)
-    await ctx.send(discord_text("honeypot_detection.moderation.kick_fail_warning_set_to", value=value))
+    await send_reply(ctx, discord_text("honeypot_detection.moderation.kick_fail_warning_set_to", value=value))
 
 
 async def roles_add(cog, ctx: commands.Context, role: discord.Role) -> None:
@@ -2087,7 +2088,7 @@ async def roles_add(cog, ctx: commands.Context, role: discord.Role) -> None:
         if role.id in roles:
             raise commands.UserFeedbackCheckFailure(discord_text("honeypot_detection.moderation.that_role_is_already_whitelisted"))
         roles.append(role.id)
-    await ctx.send(discord_text("honeypot_detection.moderation.added_to_the_whitelist", role=role.mention))
+    await send_reply(ctx, discord_text("honeypot_detection.moderation.added_to_the_whitelist", role=role.mention))
 
 
 async def roles_remove(cog, ctx: commands.Context, role: discord.Role) -> None:
@@ -2095,19 +2096,19 @@ async def roles_remove(cog, ctx: commands.Context, role: discord.Role) -> None:
         if role.id not in roles:
             raise commands.UserFeedbackCheckFailure(discord_text("honeypot_detection.moderation.that_role_is_not_in_the_whitelist"))
         roles.remove(role.id)
-    await ctx.send(discord_text("honeypot_detection.moderation.removed_from_the_whitelist", role=role.mention))
+    await send_reply(ctx, discord_text("honeypot_detection.moderation.removed_from_the_whitelist", role=role.mention))
 
 
 async def roles_list(cog, ctx: commands.Context) -> None:
     role_ids = await cog.config.guild(ctx.guild).whitelisted_roles()
     if not role_ids:
-        await ctx.send(discord_text("honeypot_detection.moderation.no_whitelisted_roles"))
+        await send_reply(ctx, discord_text("honeypot_detection.moderation.no_whitelisted_roles"))
         return
     roles = [ctx.guild.get_role(rid) for rid in role_ids if ctx.guild.get_role(rid) is not None]
     if not roles:
-        await ctx.send(discord_text("honeypot_detection.moderation.no_valid_roles_found_deleted"))
+        await send_reply(ctx, discord_text("honeypot_detection.moderation.no_valid_roles_found_deleted"))
         return
-    await ctx.send(discord_text("honeypot_detection.moderation.whitelisted_roles", lines="\n".join(f"- {r.mention}" for r in roles)))
+    await send_reply(ctx, discord_text("honeypot_detection.moderation.whitelisted_roles", lines="\n".join(f"- {r.mention}" for r in roles)))
 
 
 async def keywords_add(cog, ctx: commands.Context, *, keyword: str) -> None:
@@ -2118,7 +2119,7 @@ async def keywords_add(cog, ctx: commands.Context, *, keyword: str) -> None:
         if keyword in [kw.lower() for kw in keywords]:
             raise commands.UserFeedbackCheckFailure(discord_text("honeypot_detection.moderation.keyword_already_exists"))
         keywords.append(keyword)
-    await ctx.send(discord_text("honeypot_detection.moderation.keyword_added", keyword=keyword))
+    await send_reply(ctx, discord_text("honeypot_detection.moderation.keyword_added", keyword=keyword))
 
 
 async def keywords_remove(cog, ctx: commands.Context, *, keyword: str) -> None:
@@ -2132,20 +2133,20 @@ async def keywords_remove(cog, ctx: commands.Context, *, keyword: str) -> None:
                 break
     if removed is None:
         raise commands.UserFeedbackCheckFailure(discord_text("honeypot_detection.moderation.keyword_not_found"))
-    await ctx.send(discord_text("honeypot_detection.moderation.keyword_removed", keyword=removed))
+    await send_reply(ctx, discord_text("honeypot_detection.moderation.keyword_removed", keyword=removed))
 
 
 async def keywords_list(cog, ctx: commands.Context) -> None:
     keywords = await cog.config.guild(ctx.guild).scam_keywords()
     if not keywords:
-        await ctx.send(discord_text("honeypot_detection.moderation.no_keywords_configured"))
+        await send_reply(ctx, discord_text("honeypot_detection.moderation.no_keywords_configured"))
         return
-    await ctx.send(discord_text("honeypot_detection.moderation.scam_keywords", lines="\n".join(f"`{i}.` {kw}" for i, kw in enumerate(keywords, 1))))
+    await send_reply(ctx, discord_text("honeypot_detection.moderation.scam_keywords", lines="\n".join(f"`{i}.` {kw}" for i, kw in enumerate(keywords, 1))))
 
 
 async def keywords_reset(cog, ctx: commands.Context) -> None:
     await cog.config.guild(ctx.guild).scam_keywords.set(SCAM_KEYWORDS.copy())
-    await ctx.send(discord_text("honeypot_detection.moderation.keywords_reset_to_defaults"))
+    await send_reply(ctx, discord_text("honeypot_detection.moderation.keywords_reset_to_defaults"))
 
 
 async def keyword_attachments_add(cog, ctx: commands.Context, *, pattern: str) -> None:
@@ -2157,7 +2158,7 @@ async def keyword_attachments_add(cog, ctx: commands.Context, *, pattern: str) -
         if pattern in patterns:
             raise commands.UserFeedbackCheckFailure(discord_text("honeypot_detection.moderation.pattern_already_exists"))
         patterns.append(pattern)
-    await ctx.send(discord_text("honeypot_detection.moderation.attachment_pattern_added", pattern=pattern))
+    await send_reply(ctx, discord_text("honeypot_detection.moderation.attachment_pattern_added", pattern=pattern))
 
 
 async def keyword_attachments_remove(cog, ctx: commands.Context, *, pattern: str) -> None:
@@ -2165,26 +2166,26 @@ async def keyword_attachments_remove(cog, ctx: commands.Context, *, pattern: str
         if pattern not in patterns:
             raise commands.UserFeedbackCheckFailure(discord_text("honeypot_detection.moderation.pattern_not_found"))
         patterns.remove(pattern)
-    await ctx.send(discord_text("honeypot_detection.moderation.attachment_pattern_removed", pattern=pattern))
+    await send_reply(ctx, discord_text("honeypot_detection.moderation.attachment_pattern_removed", pattern=pattern))
 
 
 async def keyword_attachments_list(cog, ctx: commands.Context) -> None:
     patterns = await cog.config.guild(ctx.guild).attachment_patterns()
     if not patterns:
-        await ctx.send(discord_text("honeypot_detection.moderation.no_attachment_patterns_configured"))
+        await send_reply(ctx, discord_text("honeypot_detection.moderation.no_attachment_patterns_configured"))
         return
-    await ctx.send(discord_text("honeypot_detection.moderation.attachment_patterns", lines="\n".join(f"`{i}.` {pattern}" for i, pattern in enumerate(patterns, 1))))
+    await send_reply(ctx, discord_text("honeypot_detection.moderation.attachment_patterns", lines="\n".join(f"`{i}.` {pattern}" for i, pattern in enumerate(patterns, 1))))
 
 
 async def keyword_attachments_reset(cog, ctx: commands.Context) -> None:
     await cog.config.guild(ctx.guild).attachment_patterns.set(DEFAULT_ATTACHMENT_PATTERNS.copy())
-    await ctx.send(discord_text("honeypot_detection.moderation.attachment_patterns_reset_to_defaults"))
+    await send_reply(ctx, discord_text("honeypot_detection.moderation.attachment_patterns_reset_to_defaults"))
 
 
 async def bait_toggle(cog, ctx: commands.Context, value: bool = None) -> None:
     if value is None:
         v = await cog.config.guild(ctx.guild).baitrole_enabled()
-        await ctx.send(
+        await send_reply(ctx,
             discord_text("honeypot_detection.moderation.current_choices",
                 value=str(v).lower(),
                 options=cog._format_options(BOOL_OPTIONS),
@@ -2192,41 +2193,41 @@ async def bait_toggle(cog, ctx: commands.Context, value: bool = None) -> None:
         )
     else:
         await cog.config.guild(ctx.guild).baitrole_enabled.set(value)
-        await ctx.send(discord_text("honeypot_detection.moderation.bait_role_trap_set_to", value=value))
+        await send_reply(ctx, discord_text("honeypot_detection.moderation.bait_role_trap_set_to", value=value))
 
 
 async def role(cog, ctx: commands.Context, role: discord.Role | str | None = None) -> None:
     if isinstance(role, str):
         _require_clear_role_word(role)
         await cog.config.guild(ctx.guild).baitrole_id.set(None)
-        await ctx.send(discord_text("honeypot_detection.moderation.bait_role_cleared"))
+        await send_reply(ctx, discord_text("honeypot_detection.moderation.bait_role_cleared"))
         return
     if role is None:
         if not _role_setting_is_visible(cog, ctx):
-            await ctx.send(discord_text("honeypot_detection.moderation.run_this_command_in_a_private_moderator"))
+            await send_reply(ctx, discord_text("honeypot_detection.moderation.run_this_command_in_a_private_moderator"))
             return
         v = await cog.config.guild(ctx.guild).baitrole_id()
         r = ctx.guild.get_role(v) if v else None
-        await ctx.send(discord_text("honeypot_detection.moderation.bait_role_2", role=r.mention if r else discord_text("honeypot_detection.moderation.not_set")))
+        await send_reply(ctx, discord_text("honeypot_detection.moderation.bait_role_2", role=r.mention if r else discord_text("honeypot_detection.moderation.not_set")))
     else:
         await cog.config.guild(ctx.guild).baitrole_id.set(role.id)
-        await ctx.send(discord_text("honeypot_detection.moderation.bait_role_set_to", role_mention=role.mention))
+        await send_reply(ctx, discord_text("honeypot_detection.moderation.bait_role_set_to", role_mention=role.mention))
 
 
 async def bait_action(cog, ctx: commands.Context, value: str = None) -> None:
     if value is None:
         v = await cog.config.guild(ctx.guild).baitrole_action()
-        await ctx.send(
+        await send_reply(ctx,
             discord_text("honeypot_detection.moderation.current_choices",
                 value=v,
                 options=cog._format_options(BAIT_ACTION_OPTIONS),
             )
         )
     elif value not in BAIT_ACTION_OPTIONS:
-        await ctx.send(discord_text("honeypot_detection.moderation.choose_one_of", options=cog._format_options(BAIT_ACTION_OPTIONS)))
+        await send_reply(ctx, discord_text("honeypot_detection.moderation.choose_one_of", options=cog._format_options(BAIT_ACTION_OPTIONS)))
     else:
         await cog.config.guild(ctx.guild).baitrole_action.set(value)
-        await ctx.send(discord_text("honeypot_detection.moderation.bait_action_set_to", value=value))
+        await send_reply(ctx, discord_text("honeypot_detection.moderation.bait_action_set_to", value=value))
 
 
 async def config_honeypot(cog, ctx: commands.Context) -> None:

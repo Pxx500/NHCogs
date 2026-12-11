@@ -73,6 +73,7 @@ class ReactionPresetTests(unittest.IsolatedAsyncioTestCase):
         channel.permissions_for = permissions_for
         subject = module.NHModeration(_bot(content=content_intent), _operational_support())
         ctx = SimpleNamespace(
+            bot=SimpleNamespace(),
             guild=guild,
             channel=SimpleNamespace(permissions_for=lambda role: SimpleNamespace(view_channel=True)),
             send=mock.AsyncMock(),

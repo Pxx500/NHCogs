@@ -282,6 +282,7 @@ class NHCogsSuiteTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(set(bot.cogs), set())
         self.assertEqual(bot.unloaded, ["OperationalSupport"])
+        self.assertTrue(bot._nh_discord_admission._closed)
 
     async def test_setup_registers_the_complete_nhcogs_suite(self):
         with load_suite_module() as suite:

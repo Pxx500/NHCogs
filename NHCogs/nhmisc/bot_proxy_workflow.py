@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 import discord
 
+from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as discord_text
 
 from .bot_proxy import (
@@ -733,6 +734,7 @@ class BotProxyWorkflowSession:
         self._preview_control: discord.Message | None = None
         self._confirm_view: ConfirmSendingView | None = None
         self._terminal = BotProxySession(
+            bot=manager.bot,
             active=active,
             registry=manager.registry,
             store=manager.store,
@@ -850,7 +852,7 @@ class BotProxyWorkflowSession:
         previous_view = self.view
         self.view = DashboardView(self)
         previous_view.stop()
-        await self.dashboard.edit(
+        await for_bot(self.manager.bot).run(Priority.REPLY, self.dashboard.edit,
             content=None,
             embed=self.render_embed(),
             view=self.view,
@@ -867,7 +869,7 @@ class BotProxyWorkflowSession:
         try:
             permissions = message.channel.permissions_for(message.author)
             if not permissions.manage_messages:
-                await self.thread.send(
+                await for_bot(self.manager.bot).run(Priority.REPLY, self.thread.send,
                     discord_text('nhmisc_bot_proxy.bot_proxy_workflow.you_need_manage_messages_permission'),
                     allowed_mentions=_no_mentions(),
                 )
@@ -888,7 +890,7 @@ class BotProxyWorkflowSession:
             await self._show_input_error(str(error))
         finally:
             try:
-                await message.delete()
+                await for_bot(self.manager.bot).run(Priority.REPLY, message.delete)
             except Exception as error:  # noqa: BLE001
                 await self.manager.report_session_error(
                     self,
@@ -932,7 +934,7 @@ class BotProxyWorkflowSession:
 
     async def _show_input_error(self, content: str) -> None:
         if self._input_interaction is None:
-            await self.thread.send(content, allowed_mentions=_no_mentions())
+            await for_bot(self.manager.bot).run(Priority.REPLY, self.thread.send, content, allowed_mentions=_no_mentions())
             return
         await self._input_interaction.edit_original_response(content=content, view=None)
 
@@ -1005,7 +1007,7 @@ class BotProxyWorkflowSession:
         if destination.message_id is not None:
             self.persistent_messaging = False
         await self.refresh()
-        await self.thread.send(
+        await for_bot(self.manager.bot).run(Priority.REPLY, self.thread.send,
             discord_text('nhmisc_bot_proxy.bot_proxy_workflow.destination_updated', mention=self.moderator.mention),
             allowed_mentions=_moderator_mention(self.moderator),
         )
@@ -1037,7 +1039,7 @@ class BotProxyWorkflowSession:
                     channel=self.thread,
                 )
                 confirm_view = ConfirmSendingView(self)
-                control = await self.thread.send(
+                control = await for_bot(self.manager.bot).run(Priority.REPLY, self.thread.send,
                     discord_text('nhmisc_bot_proxy.bot_proxy_workflow.confirm_this_exact_bot_proxy_message'),
                     view=confirm_view,
                     allowed_mentions=_no_mentions(),
@@ -1045,7 +1047,7 @@ class BotProxyWorkflowSession:
             except Exception as error:  # noqa: BLE001
                 if preview_message is not None:
                     try:
-                        await preview_message.delete()
+                        await for_bot(self.manager.bot).run(Priority.REPLY, preview_message.delete)
                     except Exception as cleanup_error:  # noqa: BLE001
                         await self.manager.report_session_error(
                             self,
@@ -1187,7 +1189,7 @@ class BotProxyWorkflowSession:
             if message is None:
                 continue
             try:
-                await message.delete()
+                await for_bot(self.manager.bot).run(Priority.REPLY, message.delete)
             except discord.NotFound:
                 pass
             except Exception as error:  # noqa: BLE001

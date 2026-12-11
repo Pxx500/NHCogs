@@ -12,6 +12,7 @@ from pathlib import Path
 
 import discord
 
+from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.storage import (
     SQLiteConnectionManager,
     finish_thread,
@@ -194,11 +195,11 @@ async def drain_once(cog) -> int:
             if guild is None:
                 await cog._intent_backlog.retry(pending)
                 continue
-            channel = await cog._fetch_message_channel(guild, pending.channel_id)
+            channel = await cog._fetch_message_channel(guild, pending.channel_id, priority=Priority.BACKGROUND)
             if channel is None:
                 await cog._intent_backlog.retry(pending)
                 continue
-            message = await channel.fetch_message(pending.message_id)
+            message = await for_bot(cog.bot).run(Priority.BACKGROUND, channel.fetch_message, pending.message_id)
             if not available(cog.bot, "message_content"):
                 await cog._intent_backlog.retry(pending)
                 break

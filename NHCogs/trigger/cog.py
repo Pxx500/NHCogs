@@ -9,6 +9,8 @@ import discord
 from redbot.core import Config, commands
 from redbot.core.data_manager import cog_data_path
 
+from NHCogs.command_reply import send_reply
+from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as msg
 from NHCogs.messages import message_doc
 
@@ -54,10 +56,10 @@ def cooldown_lines(catalog):
 async def listing(ctx, lines):
     content = "\n".join(lines)
     if len(content) <= DISCORD_TEXT_LIMIT:
-        await ctx.send(content, allowed_mentions=QUIET)
+        await send_reply(ctx, content, allowed_mentions=QUIET)
     else:
         file = discord.File(io.BytesIO(content.encode()), filename="triggers.txt")
-        await ctx.send(file=file)
+        await send_reply(ctx, file=file)
 
 
 class DeletePrompt(discord.ui.View):
@@ -71,7 +73,7 @@ class DeletePrompt(discord.ui.View):
     async def on_timeout(self):
         if self.message:
             try:
-                await self.message.edit(content=msg("trigger.cog.deletion_cancelled"), view=None)
+                await for_bot(self.cog.bot).run(Priority.BACKGROUND, self.message.edit, content=msg("trigger.cog.deletion_cancelled"), view=None)
             except discord.NotFound:
                 pass
             except discord.HTTPException as error:
@@ -227,7 +229,7 @@ class MessageTriggers(commands.Cog):
     async def resolve(self, ctx, reference):
         rule = self.catalog(ctx.guild).resolve(reference)
         if rule is None:
-            await ctx.send(msg("trigger.cog.not_found"), allowed_mentions=QUIET)
+            await send_reply(ctx, msg("trigger.cog.not_found"), allowed_mentions=QUIET)
         return rule
 
     async def open_editor(self, ctx, draft):
@@ -244,7 +246,7 @@ class MessageTriggers(commands.Cog):
             ctx, msg("trigger.cog.editor_title"), report_cleanup_error=report_cleanup_error
         ) as thread:
             editor = Editor(self, ctx.author.id, thread, draft)
-            editor.message = await thread.send(
+            editor.message = await for_bot(self.bot).run_scoped(Priority.REPLY, ("messages", thread.id), thread.send,
                 embed=editor.dashboard_embed(), view=editor, allowed_mentions=QUIET
             )
         self.editors.add(editor)
@@ -285,8 +287,8 @@ class MessageTriggers(commands.Cog):
     async def remove(self, ctx: commands.Context, reference: str):
         if rule := await self.resolve(ctx, reference):
             prompt = DeletePrompt(self, ctx.author.id, rule)
-            prompt.message = await ctx.send(
-                msg("trigger.cog.delete_prompt", name=rule.name, id=rule.id),
+            prompt.message = await send_reply(
+                ctx, msg("trigger.cog.delete_prompt", name=rule.name, id=rule.id),
                 allowed_mentions=QUIET,
                 view=prompt,
             )
@@ -373,7 +375,7 @@ class MessageTriggers(commands.Cog):
             await self.change(ctx.guild, lambda c: c.change_filter(mode, channel_id, add=add))
         except ValueError as error:
             raise commands.UserFeedbackCheckFailure(str(error)) from error
-        await ctx.send(msg("trigger.cog.filter_saved"), allowed_mentions=QUIET)
+        await send_reply(ctx, msg("trigger.cog.filter_saved"), allowed_mentions=QUIET)
 
     @trigger.command(
         name="cooldown",
@@ -417,8 +419,8 @@ class MessageTriggers(commands.Cog):
         if same_trigger is None:
             raise commands.MissingRequiredArgument(ctx.command.clean_params["same_trigger"])
         await self.change(ctx.guild, lambda c: c.set_cooldowns(any_reply, same_trigger))
-        await ctx.send(
-            msg("trigger.cog.cooldown_saved", any_reply=any_reply, same_trigger=same_trigger),
+        await send_reply(
+            ctx, msg("trigger.cog.cooldown_saved", any_reply=any_reply, same_trigger=same_trigger),
             allowed_mentions=QUIET,
         )
 
@@ -525,8 +527,16 @@ class MessageTriggers(commands.Cog):
                 or now - self.last_sent.get(rule_key, float("-inf")) < catalog.same_trigger
             ):
                 return
-            try:
+            async def publish():
+                if self.catalog(guild).winner(channel.id, message.content) != winner:
+                    return
+                moderation = self.bot.get_cog("NHModeration")
+                if await self.bot.cog_disabled_in_guild(self, guild) or (moderation and moderation.blocks_trigger(message)):
+                    return
                 await channel.send(winner.response, allowed_mentions=QUIET)
+                self.last_sent[shared_key] = self.last_sent[rule_key] = monotonic()
+
+            try:
+                await for_bot(self.bot).run_scoped(Priority.BACKGROUND, ("messages", channel.id), publish)
             except discord.HTTPException:
                 return
-            self.last_sent[shared_key] = self.last_sent[rule_key] = monotonic()

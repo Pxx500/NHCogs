@@ -1,4 +1,5 @@
 import asyncio
+import sqlite3
 import unittest
 from contextlib import ExitStack
 from importlib import import_module
@@ -242,3 +243,49 @@ class MessageEditAuditTests(unittest.IsolatedAsyncioTestCase):
         self.guild.get_channel = {20: self.destination}.get
         await self.dispatch()
         self.destination.send.assert_awaited_once()
+
+    async def test_long_emoji_edits_fit_discords_plain_text_limit(self):
+        await self.set_event(embeds=False)
+        self.before.content = "🐟" * 1500
+        self.after.content = "🦈" * 1500
+        await self.dispatch()
+        content = self.destination.send.await_args.args[0]
+        self.assertLessEqual(len(content.encode("utf-16-le")), 4000)
+        self.assertIn("🐟", content)
+        self.assertIn("🦈", content)
+        self.assertIn(self.after.jump_url, content)
+
+    async def test_color_change_preserves_an_accepted_private_edit(self):
+        await self.set_event(color=0x284456)
+        await self.subject.on_audit_message_edit(self.before, self.after)
+        await self.set_event(color=0)
+        await self.flush()
+        self.destination.send.assert_awaited_once()
+        self.assertEqual(self.destination.send.await_args.kwargs["embed"].color, 0x284456)
+
+    async def test_storage_and_intake_failures_are_counted_without_message_text(self):
+        await self.set_event()
+        audit = self.subject.audit
+        reporter = self.subject.report_operational_error = AsyncMock()
+        with patch.object(audit.outbox, "collect", side_effect=sqlite3.OperationalError("database or disk is full")):
+            await self.subject.on_audit_message_edit(self.before, self.after)
+        self.assertEqual(audit.unaccepted[10], 1)
+        self.assertIn("storage is full", str(reporter.await_args.kwargs["error"]))
+        self.assertNotIn(self.before.content, str(reporter.await_args))
+        with patch("NHCogs.nhmoderation.audit.MAX_INTAKE_HANDLERS", 0):
+            await self.subject.on_audit_message_edit(self.before, self.after)
+        self.assertEqual(audit.unaccepted[10], 2)
+        await self.flush()
+        self.destination.send.assert_not_awaited()
+
+    async def test_embed_permission_lost_before_sending_uses_plain_text_for_a_fitting_post(self):
+        await self.set_event()
+        await self.subject.on_audit_message_edit(self.before, self.after)
+        self.destination = _channel(20, embed_links=False)
+        self.guild.get_channel = {20: self.destination}.get
+        await self.flush()
+        self.destination.send.assert_awaited_once()
+        body = self.destination.send.await_args.args[0]
+        self.assertIn(self.before.content, body)
+        self.assertIn(self.after.content, body)
+        self.assertIn(self.after.jump_url, body)

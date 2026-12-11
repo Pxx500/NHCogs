@@ -41,7 +41,7 @@ class TriggerInteractionTests(unittest.IsolatedAsyncioTestCase):
             patch("NHCogs.trigger.cog.cog_data_path"),
             patch("NHCogs.trigger.cog.resolve_settings_store", return_value=settings_store),
         ):
-            self.cog = MessageTriggers(self.bot, Mock())
+            self.cog = MessageTriggers(self.bot, Mock(bot=self.bot))
         await self.bot.add_cog(self.cog)
         self.guild = Mock()
         self.guild.id = 1
@@ -256,7 +256,7 @@ class TriggerInteractionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("old", str(reply["embed"].to_dict()))
         editor.draft = replace(editor.draft, response="new")
         interaction = SimpleNamespace(
-            guild=self.guild, response=SimpleNamespace(defer=AsyncMock(), is_done=lambda: True),
+            guild=self.guild, client=self.bot, response=SimpleNamespace(defer=AsyncMock(), is_done=lambda: True),
             followup=SimpleNamespace(send=AsyncMock()),
         )
         log_channel = Mock(spec=discord.TextChannel, guild=self.guild)

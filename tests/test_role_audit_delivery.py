@@ -1,136 +1,92 @@
 import asyncio
-import json
+import sqlite3
 import unittest
-from contextlib import ExitStack
-from dataclasses import replace
+from contextlib import ExitStack, closing
 from importlib import import_module
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import time
-from unittest.mock import AsyncMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
+from tests.harness import _operational_support
 from tests.test_nhmoderation_cog import loaded_nhmoderation
 
 
-class RoleAuditDeliveryTests(unittest.IsolatedAsyncioTestCase):
+class RoleQueueTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         stack = ExitStack()
         self.addCleanup(stack.close)
-        cog = stack.enter_context(loaded_nhmoderation())
-        module = import_module("NHCogs.nhmoderation.role_audit_delivery")
-        path = stack.enter_context(TemporaryDirectory())
-        self.path = Path(path) / "moderation.sqlite"
-        await cog.NHModerationHistory(self.path).initialize()
-        self.delivery_type = module.RoleAuditDelivery
-        self.change_type = module.RoleChange
-        self.failures = AsyncMock()
-        self.received_at = time() - 10
-        self.workers = []
-        self.addAsyncCleanup(self.stop_workers)
+        self.module = stack.enter_context(loaded_nhmoderation())
+        self.queue = import_module("NHCogs.nhmoderation.audit_outbox")
+        self.path = Path(stack.enter_context(TemporaryDirectory()))
+        self.clock = 100
+        self.store = self.queue.AuditOutbox(self.path / "audit.sqlite", clock=lambda: self.clock)
+        self.store.open()
+        self.addCleanup(self.store.close)
 
-    async def stop_workers(self):
-        for task in self.workers:
-            task.cancel()
-        await asyncio.gather(*self.workers, return_exceptions=True)
+    def event(self, guild, subject, kind, description):
+        return self.queue.AuditEvent(guild, 30, subject, kind, self.clock, (), True, (True, None, ""),
+                                     {"description": description})
 
-    def role_change(self, audit_id, role_id, *, action="added", guild=10,
-                    channel=20, member=30, actor=40, reason="Review", context=None):
-        return self.change_type(
-            guild_id=guild, channel_id=channel, member_id=member, received_at=self.received_at,
-            entry_id=audit_id, actor_id=actor, reason=reason,
-            changes=[(action, role_id)], context=context or [],
-        )
+    async def test_one_window_for_join_and_roles_with_atomic_receipt(self):
+        nonce = self.store.collect(self.event(10, 20, "user_join", "joined"))
+        for entry, content in ((1, "EV removed"), (2, "IV added"), (3, "IV removed")):
+            event = self.event(10, 20, "user_change", content)
+            self.assertEqual(self.store.collect(event, entry), nonce)
+            self.assertIsNone(self.store.collect(event, entry))
+        self.assertEqual([item["details"]["description"] for item in self.store.inspect(nonce)["events"]],
+                         ["joined", "EV removed", "IV added", "IV removed"])
+        self.assertEqual(self.store.schedule(set(), 2), ([], 10))
+        self.store.close()
+        self.store.open()
+        self.clock += 10
+        self.assertEqual(self.store.schedule(set(), 2)[0], [(10, 30, nonce)])
+        self.assertTrue(self.store.has_recorded(10, 1))
+        self.assertFalse(self.store.has_recorded(11, 1))
 
-    def start(self, delivery):
-        worker = asyncio.create_task(delivery.run())
-        self.workers.append(worker)
-        return worker
+    async def test_pending_previous_role_rows_pause_only_their_guild_on_load(self):
+        db = self.path / "moderation.sqlite"
+        bot = SimpleNamespace(wait_until_red_ready=AsyncMock(), cog_disabled_in_guild=AsyncMock(return_value=False))
+        cog = self.module.NHModeration(bot, _operational_support())
+        cog.history = self.module.NHModerationHistory(db)
+        await cog.history.initialize()
+        with closing(sqlite3.connect(db)) as conn, conn:
+            conn.execute("""INSERT INTO role_audit_batches(guild_id, channel_id, member_id, deadline,
+                         sealed, nonce, changes, context) VALUES (10,30,20,1,1,'original','[]','[]')""")
+        audit = self.module.AuditLog(cog, db)
+        cog.report_operational_error = AsyncMock()
+        await audit.start_delivery()
+        try:
+            self.assertEqual(audit.outbox.blocked_guilds, {10})
+            self.assertIsNone(await audit.event(SimpleNamespace(id=10), "user_change"))
+            nonce = await audit.outbox.io(audit.outbox.append, 10, 30, time(), {})
+            self.assertIsNotNone(await audit.outbox.io(audit.outbox.inspect, nonce))
+            self.assertEqual((await audit.outbox.io(audit.outbox.schedule, set(), 2))[0], [])
+            self.assertEqual(await cog.history.pending_role_batches(), {10: 1})
+            await cog.history.delete_user_data(20, requester="user_strict")
+            self.assertEqual(await cog.history.pending_role_batches(), {})
+        finally:
+            await audit.stop_delivery()
 
-    async def wait_for(self, condition):
-        async def until():
-            while not condition():
-                for worker in self.workers:
-                    if worker.done() and not worker.cancelled():
-                        await worker
-                await asyncio.sleep(0.005)
-        await asyncio.wait_for(until(), timeout=3)
-
-    async def test_preserves_order_and_separates_reasons_actors_guilds_and_channels(self):
-        sends = AsyncMock()
-        delivery = self.delivery_type(self.path, sends, self.failures)
-        for change in (
-            self.role_change(1, 50, action="removed"),
-            self.role_change(2, 51),
-            self.role_change(3, 52, actor=41),
-            self.role_change(4, 53, actor=41, reason="Other reason"),
-            self.role_change(5, 54, actor=41, reason="Other reason", channel=21),
-            self.role_change(6, 55, actor=41, reason="Other reason", channel=21, guild=11),
-            self.role_change(7, 56, actor=None, reason=None),
-            self.role_change(8, 57, actor=None, reason=None),
-            self.role_change(2, 51),
-        ):
-            await delivery.enqueue(change)
-        self.start(delivery)
-        await self.wait_for(lambda: sends.await_count == 7)
-        batches = [call.args[0] for call in sends.await_args_list]
-        rows = [batch for batch in batches if batch["guild_id"] == 10]
-        self.assertEqual(
-            [(row["channel_id"], row["actor_id"], row["reason"], json.loads(row["changes"])) for row in rows],
-            [
-                (20, 40, "Review", [["removed", 50], ["added", 51]]),
-                (20, 41, "Review", [["added", 52]]),
-                (20, 41, "Other reason", [["added", 53]]),
-                (21, 41, "Other reason", [["added", 54]]),
-                (20, None, None, [["added", 56]]),
-                (20, None, None, [["added", 57]]),
-            ],
-        )
-        self.assertEqual(json.loads(next(batch for batch in batches if batch["guild_id"] == 11)["changes"]), [["added", 55]])
-        self.failures.assert_not_awaited()
-
-    async def test_restarts_after_a_retry_with_the_same_nonce(self):
-        original_send = AsyncMock(side_effect=OSError("response was lost"))
-        original = self.delivery_type(self.path, original_send, self.failures)
-        await original.enqueue(self.role_change(1, 51))
-        first_worker = self.start(original)
-        await self.wait_for(lambda: original_send.await_count == 1)
-        first_worker.cancel()
-        await asyncio.gather(first_worker, return_exceptions=True)
-
-        after_restart = AsyncMock()
-        restarted = self.delivery_type(self.path, after_restart, self.failures)
-        await restarted.enqueue(self.role_change(1, 51))
-        self.start(restarted)
-        await self.wait_for(lambda: after_restart.await_count == 1)
-        before, after = original_send.await_args.args[0], after_restart.await_args.args[0]
-        self.assertEqual(after["nonce"], before["nonce"])
-        self.assertEqual(after["changes"], before["changes"])
-        self.assertEqual(after["attempts"], 1)
-        self.failures.assert_not_awaited()
-
-    async def test_splits_large_batches_without_losing_role_changes(self):
-        sends = AsyncMock()
-        delivery = self.delivery_type(self.path, sends, self.failures)
-        change = replace(
-            self.role_change(1, 51, context=[("Before", "Nickname: Synthetic")]),
-            changes=[("added", role_id) for role_id in range(60, 165)],
-        )
-        await delivery.enqueue(change)
-        self.start(delivery)
-        await self.wait_for(lambda: sends.await_count == 4)
-        decoded = [item for call in sends.await_args_list for item in json.loads(call.args[0]["changes"])]
-        self.assertEqual(decoded, [["added", role_id] for role_id in range(60, 165)])
-        contexts = [json.loads(call.args[0]["context"]) for call in sends.await_args_list]
-        self.assertEqual(contexts, [[["Before", "Nickname: Synthetic"]], [], [], []])
-
-    async def test_fixed_window_expires_from_first_change(self):
-        sends = AsyncMock()
-        delivery = self.delivery_type(self.path, sends, self.failures)
-        first = self.role_change(1, 50)
-        await delivery.enqueue(first)
-        await delivery.enqueue(replace(self.role_change(2, 51), received_at=first.received_at + 0.75))
-        await delivery.enqueue(replace(self.role_change(3, 52), received_at=first.received_at + 1.25))
-        self.start(delivery)
-        await self.wait_for(lambda: sends.await_count == 2)
-        batches = [json.loads(call.args[0]["changes"]) for call in sends.await_args_list]
-        self.assertEqual(batches, [[["added", 50], ["added", 51]], [["added", 52]]])
+    async def test_unavailable_audit_database_does_not_prevent_moderation_from_loading(self):
+        db = self.path / "moderation.sqlite"
+        bot = SimpleNamespace(wait_until_red_ready=AsyncMock(), cog_disabled_in_guild=AsyncMock(return_value=False))
+        cog = self.module.NHModeration(bot, _operational_support())
+        cog.history = self.module.NHModerationHistory(db)
+        await cog.history.initialize()
+        audit = self.module.AuditLog(cog, db)
+        initialized = asyncio.Event()
+        async def run():
+            initialized.set()
+        with patch.object(audit.publisher, "run", run):
+            try:
+                with patch.object(audit.outbox, "open", side_effect=sqlite3.OperationalError("sensitive path")):
+                    with self.assertLogs("red.NHModeration.audit", level="WARNING") as messages:
+                        await audit.start_delivery()
+                self.assertTrue(audit._storage_offline)
+                self.assertNotIn("sensitive path", str(messages.output))
+                await asyncio.wait_for(initialized.wait(), 4)
+                self.assertFalse(audit._storage_offline)
+            finally:
+                await audit.stop_delivery()

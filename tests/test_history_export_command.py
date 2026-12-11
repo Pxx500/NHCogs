@@ -39,6 +39,7 @@ class HistoryExportCommandTests(unittest.IsolatedAsyncioTestCase):
                 captured["mentions"] = kwargs["allowed_mentions"]
 
             ctx = SimpleNamespace(
+                bot=SimpleNamespace(),
                 guild=SimpleNamespace(id=10, me=object(), filesize_limit=100000),
                 channel=SimpleNamespace(permissions_for=lambda member: SimpleNamespace(attach_files=True)),
                 send=AsyncMock(side_effect=send),
