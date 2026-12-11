@@ -138,6 +138,25 @@ class AuditAttributionTests(unittest.IsolatedAsyncioTestCase):
         messages = [call.args[0] for call in self.channel.send.await_args_list]
         self.assertEqual(["<@40>" in message for message in messages], [False, True, False, True])
 
+    async def test_public_delete_route_only_copies_public_source_messages(self):
+        await self.set_event("message_delete")
+        self.channel.permissions_for = lambda _: SimpleNamespace(
+            view_channel=True, send_messages=True, embed_links=False, view_audit_log=False,
+        )
+        author = SimpleNamespace(id=30, bot=False, mention="<@30>", display_name="Test member")
+        thread_type = object()
+        with patch.object(self.module.discord, "ChannelType", SimpleNamespace(private_thread=thread_type), create=True):
+            for source_id, visible, kind in ((31, True, None), (32, False, None), (33, True, thread_type)):
+                source = SimpleNamespace(id=source_id, type=kind, mention=f"<#{source_id}>",
+                                         permissions_for=lambda _, allowed=visible: SimpleNamespace(view_channel=allowed))
+                self.guild.get_channel_or_thread = {source_id: source}.get
+                message = SimpleNamespace(author=author, channel=source, content=f"source {source_id}", attachments=[])
+                await self.subject.on_audit_message_delete(SimpleNamespace(
+                    guild_id=10, channel_id=source_id, message_id=200, cached_message=message,
+                ))
+        self.channel.send.assert_awaited_once()
+        self.assertIn("source 31", self.channel.send.await_args.args[0])
+
     async def test_member_and_voice_logs_match_audit_attribute_changes(self):
         await self.set_event("voice_change")
         await self.set_event("user_change")

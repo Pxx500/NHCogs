@@ -1041,7 +1041,7 @@ class NHModeration(commands.Cog):
         if event.get("emoji"):
             label = f"{event['emoji']} {label}"
         row = f"{label}: **{enabled}**"
-        if channel and channel_is_private(guild, channel):
+        if channel and (name != "message_edit" or channel_is_private(guild, channel)):
             row += f" {channel.mention}"
         elif enabled or channel_id is not None:
             row += " " + catalog_text("audit.configuration.unset")
@@ -1091,12 +1091,13 @@ class NHModeration(commands.Cog):
             raise commands.BadArgument(catalog_text("audit.configuration.unknown_event", events=", ".join(sorted(BOT_EVENTS))))
         await self._set_audit_events(ctx, (name,), "bots", enabled)
 
-    async def _set_audit_events(self, ctx: commands.Context, events, key: str, value) -> None:
+    async def _set_audit_events(self, ctx: commands.Context, events, key: str, value, *, public_warning: bool = False) -> None:
         names = tuple(self._audit_event_name(event) for event in events)
         async with self.config.guild(ctx.guild).audit_events() as stored:
             for name in names:
                 stored.setdefault(name, {})[key] = value
-        await ctx.send(catalog_text("audit.configuration.updated"), allowed_mentions=discord.AllowedMentions.none())
+        reply = "audit.configuration.public_warning" if public_warning else "audit.configuration.updated"
+        await ctx.send(catalog_text(reply), allowed_mentions=discord.AllowedMentions.none())
 
     @nhmod_audit.command(
         name="channel", usage="<event> <channel|clear> [events...]",
@@ -1115,16 +1116,18 @@ class NHModeration(commands.Cog):
         if channel is None:
             channel_id = await config.get_raw("audit_events", event, "channel", default=None)
             destination = ctx.guild.get_channel(channel_id) if channel_id is not None else None
-            channel_name = destination.name if destination and channel_is_private(ctx.guild, destination) else catalog_text("audit.configuration.unset")
+            channel_name = destination.name if destination and (event != "message_edit" or channel_is_private(ctx.guild, destination)) else catalog_text("audit.configuration.unset")
             usage = f"{ctx.clean_prefix}{ctx.command.qualified_name} {public_usage(ctx.command)}"
             await ctx.send(
                 catalog_text("audit.configuration.read_channel", channel=channel_name, usage=usage),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
-        if channel != "clear" and not channel_is_private(ctx.guild, channel):
+        names = (event, *(self._audit_event_name(name) for name in additional))
+        public = channel != "clear" and not channel_is_private(ctx.guild, channel)
+        if public and "message_edit" in names:
             raise commands.BadArgument(catalog_text("audit.configuration.private_destination"))
-        await self._set_audit_events(ctx, (event, *additional), "channel", None if channel == "clear" else channel.id)
+        await self._set_audit_events(ctx, names, "channel", None if channel == "clear" else channel.id, public_warning=public)
 
     @nhmod_audit.command(name="colour", usage="<color|default> <events...>")
     @commands.guild_only()
