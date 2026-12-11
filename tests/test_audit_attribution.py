@@ -138,6 +138,23 @@ class AuditAttributionTests(unittest.IsolatedAsyncioTestCase):
         await delete(first, 204)
         messages = [call.args[0] for call in self.channel.send.await_args_list]
         self.assertEqual(["<@40>" in message for message in messages], [False, True, False, True])
+        self.assertEqual(messages[0].count("<@30>"), 1)
+        self.assertIn("(`30`)", messages[0])
+        self.assertNotIn("201", messages[0])
+
+    async def test_uncached_deletion_keeps_the_only_message_identifier(self):
+        await self.subject.config.guild(self.guild).set_raw("audit_events", "message_delete", value={
+            "enabled": True, "channel": self.channel.id, "cached_only": False,
+        })
+        source = SimpleNamespace(id=31, mention="<#31>")
+        self.guild.get_channel_or_thread = {source.id: source}.get
+        await self.subject.on_audit_message_delete(SimpleNamespace(
+            guild_id=10, channel_id=source.id, message_id=201, cached_message=None,
+        ))
+        output = self.channel.send.await_args.args[0]
+        self.assertIn("<#31>", output)
+        self.assertIn("`201`", output)
+        self.assertIn("not cached", output)
 
     async def test_public_delete_route_only_copies_public_source_messages(self):
         await self.set_event("message_delete")

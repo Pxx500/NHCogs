@@ -23,7 +23,8 @@ usage tracking for join records. The emoji command requires Add Reactions and Re
 in the command channel.
 
 The edit log shows the text before and after each cached edit with a link to the message. An empty version is labeled `No text`. Long versions are shortened to fit in one entry. The deletion log
-records cached text and attachment names. Neither log sends attachment files. Public destinations receive deletions only from sources visible to everyone. Private threads are excluded.
+records cached text and attachment names. Both logs show the author mention, user ID and source channel together.
+An uncached deletion shows the message ID when cache-only logging is disabled. Neither log sends attachment files. Public destinations receive deletions only from sources visible to everyone. Private threads are excluded.
 The edit listener writes a console diagnostic if its private destination is unavailable.
 Other listeners report the routing problem through the configured operational error
 reporting path, which limits repeated alerts for the same route. These diagnostics omit message contents.

@@ -991,23 +991,33 @@ def _ignored_author(config: dict, event: dict, author, *, default_bots: bool = F
     return author.id in config["audit_ignored_users"] or (author.bot and not event.get("bots", default_bots))
 
 
+async def _send_message_record(destination: Destination, description: str) -> None:
+    options = {"allowed_mentions": discord.AllowedMentions.none()}
+    if destination.embeds:
+        embed = discord.Embed(description=description, color=destination.event.get("color"))
+        await destination.post(embed=embed, **options)
+    else:
+        await destination.post(description, **options)
+
+
 async def _send_deletion(destination: Destination, source, message_id: int, message, entry) -> None:
-    description = message.content if message is not None else text("audit.message_delete.empty")
-    fields = [
-        (text("audit.message_edit.channel"), source.mention),
-        (text("audit.message_edit.message_id"), str(message_id)),
-    ]
-    if message is not None:
-        fields.append((text("audit.message_edit.author"), f"{message.author.mention} ({message.author.id})"))
-        if message.attachments:
-            names = "\n".join(discord.utils.escape_markdown(item.filename) for item in message.attachments)
-            fields.append((text("audit.message_delete.attachments"), names))
+    limit = EMBED_DESCRIPTION_LIMIT if destination.embeds else MESSAGE_LIMIT
+    if message is None:
+        description = text("audit.message_delete.uncached", channel=source.mention, id=message_id)
+        await _send_message_record(destination, destination.with_emoji(description))
+        return
+    header = text("audit.message_delete.heading", user=message.author.mention,
+                  id=message.author.id, channel=source.mention)
     if entry is not None and entry.user_id is not None:
-        fields.append((text("audit.message_delete.moderator"), f"<@{entry.user_id}> ({entry.user_id})"))
-    await destination.send(
-        text("audit.message_delete.title"), description,
-        fields, author=message.author if message is not None else None,
-    )
+        header += text("audit.message_delete.actor", user=f"<@{entry.user_id}>")
+    header = destination.with_emoji(header)
+    content = message.content or text("audit.message_delete.empty")
+    attachments = ""
+    if message.attachments:
+        names = ", ".join(discord.utils.escape_markdown(item.filename) for item in message.attachments)
+        attachments = "\n" + text("audit.message_delete.files", names=_bounded(names, 1024))
+    description = header + "\n" + _bounded(content, limit - len(header) - len(attachments) - 1) + attachments
+    await _send_message_record(destination, description)
 
 
 def _edit_comparison(before: str, after: str, limit: int) -> str:
@@ -1022,44 +1032,14 @@ def _edit_comparison(before: str, after: str, limit: int) -> str:
 
 
 async def _send_edit(destination: Destination, before, after) -> None:
-    title = text("audit.message_edit.title")
-    link = text("audit.message_edit.link", url=after.jump_url)
-    author = f"{before.author.mention} ({before.author.id})"
-    mentions = discord.AllowedMentions.none()
-    if destination.embeds:
-        prefix = destination.with_emoji("")
-        embed = discord.Embed(
-            description=prefix + _edit_comparison(before.content, after.content, EMBED_DESCRIPTION_LIMIT - len(prefix)),
-            color=destination.event.get("color"),
-        )
-        embed.set_author(
-            name=text("audit.message_edit.author_line", title=title, name=before.author.display_name, id=before.author.id),
-            icon_url=before.author.display_avatar.url,
-        )
-        embed.add_field(name=text("audit.message_edit.source"), value=link, inline=False)
-        embed.add_field(name=text("audit.message_edit.channel"), value=before.channel.mention)
-        if before.reference is not None and isinstance(before.reference.resolved, discord.Message):
-            reply = before.reference.resolved
-            embed.add_field(
-                name=text("audit.message_edit.reply"),
-                value=text("audit.message_edit.reply_link", name=discord.utils.escape_markdown(reply.author.display_name), url=reply.jump_url),
-            )
-        embed.add_field(name=text("audit.message_edit.author"), value=author)
-        embed.add_field(name=text("audit.message_edit.message_id"), value=str(after.id))
-        await destination.post(embed=embed, allowed_mentions=mentions)
-    else:
-        context = text(
-            "audit.message_edit.context",
-            name=discord.utils.escape_markdown(before.author.display_name),
-            user=before.author.id,
-            channel=before.channel.mention,
-            link=link,
-        )
-        heading = f"**{destination.with_emoji(title)}**\n{context}\n\n"
-        await destination.post(
-            heading + _edit_comparison(before.content, after.content, MESSAGE_LIMIT - len(heading)),
-            allowed_mentions=mentions,
-        )
+    header = text("audit.message_edit.heading", url=after.jump_url, user=before.author.mention,
+                  id=before.author.id, channel=before.channel.mention)
+    if before.reference is not None and isinstance(before.reference.resolved, discord.Message):
+        header += text("audit.message_edit.reply_context", url=before.reference.resolved.jump_url)
+    header = destination.with_emoji(header)
+    limit = EMBED_DESCRIPTION_LIMIT if destination.embeds else MESSAGE_LIMIT
+    comparison = _edit_comparison(before.content, after.content, limit - len(header) - 1)
+    await _send_message_record(destination, header + "\n" + comparison)
 
 
 def _bounded(value: str, limit: int) -> str:
