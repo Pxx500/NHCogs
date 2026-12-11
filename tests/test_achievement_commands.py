@@ -1340,9 +1340,9 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
                 }
                 guild = SimpleNamespace(
                     id=1,
-                    get_member=members.get,
+                    get_member={10: members[10], 11: members[11]}.get,
                     get_role=roles.get,
-                    fetch_member=mock.AsyncMock(),
+                    fetch_member=mock.AsyncMock(return_value=members[12]),
                 )
                 store = SimpleNamespace(
                     list_definitions=mock.AsyncMock(return_value=(definition,)),
@@ -1372,11 +1372,14 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
                     render_embed=mock.Mock(return_value=SimpleNamespace()),
                 )
 
-                await cog._confirm_achievement_role_replace(
-                    interaction,
-                    view,
-                    remove_old=remove_old,
-                )
+                gate = nhmisc.for_bot(cog.bot)
+                with mock.patch.object(gate, "run", wraps=gate.run) as admitted:
+                    await cog._confirm_achievement_role_replace(
+                        interaction, view, remove_old=remove_old,
+                    )
+
+                admitted.assert_any_await(nhmisc.Priority.BACKGROUND, guild.fetch_member, 12)
+                guild.fetch_member.assert_awaited_once_with(12)
 
                 store.replace_role.assert_awaited_once_with(
                     1,

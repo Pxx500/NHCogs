@@ -191,6 +191,23 @@ class ManualPunishmentPublicationTests(unittest.IsolatedAsyncioTestCase):
 
                         self.assertEqual(channel.send.await_args.args[0], expected)
 
+    async def test_finalizing_without_an_evidence_channel_stops_before_editing(self):
+        with TemporaryDirectory() as directory:
+            with _isolated_honeypot_modules(Path(directory)):
+                module = import_module("NHCogs.honeypot.manual_punishment")
+                publication = module.publication
+                primary = SimpleNamespace(edit=mock.AsyncMock())
+                audit = publication.PrivateAudit(primary, (), False, ())
+                with self.assertRaisesRegex(RuntimeError, "Private audit channel is unavailable"):
+                    await publication.finalize_private_audit(
+                        SimpleNamespace(), audit, _source_message(guild=SimpleNamespace(get_channel=mock.Mock())),
+                        SimpleNamespace(id=10, display_name="moderator"),
+                        module.PunishmentSelection(member_action=module.MemberAction.BAN),
+                        reason="scam", mute_duration_label=None, role_names=(),
+                        source_deletion="Completed", outcomes=(), notification_result=None,
+                    )
+                primary.edit.assert_not_awaited()
+
     async def test_evidence_stops_if_the_destination_becomes_public_between_sends(self):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)):

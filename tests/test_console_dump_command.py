@@ -157,6 +157,17 @@ class ConsoleDumpCommandTests(unittest.IsolatedAsyncioTestCase):
                 ctx.send.assert_awaited_once()
                 self.assertNotIn("file", ctx.send.await_args.kwargs)
 
+    async def test_channel_deleted_before_upload_skips_the_send(self):
+        with TemporaryDirectory() as directory:
+            with _isolated_console_dump_modules(Path(directory)) as console_dump:
+                ctx = self._context(console_dump)
+                cog = console_dump.ConsoleDump(_Bot(), _operational_support())
+                ctx.guild.get_channel = lambda _: None
+
+                await cog.console_dump(ctx, "bot", "1")
+
+                ctx.send.assert_not_awaited()
+
     async def test_valid_command_sends_one_sanitized_file_using_guild_limit(self):
         with TemporaryDirectory() as directory:
             with _isolated_console_dump_modules(Path(directory)) as console_dump:

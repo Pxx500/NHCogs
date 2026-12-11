@@ -3722,7 +3722,9 @@ class NHMisc(commands.Cog):
             member = interaction.guild.get_member(user_id)
             try:
                 if member is None:
-                    member = await interaction.guild.fetch_member(user_id)
+                    member = await for_bot(self.bot).run(
+                        Priority.BACKGROUND, interaction.guild.fetch_member, user_id,
+                    )
                 await for_bot(self.bot).run(Priority.BACKGROUND, self._edit_achievement_roles,
                     interaction.guild,
                     member,

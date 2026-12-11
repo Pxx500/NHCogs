@@ -102,7 +102,7 @@ async def reached_alert_threshold(bot, message: discord.Message, token: str, thr
     for reaction in message.reactions:
         if emoji_key(str(reaction.emoji)) != key or reaction.count < threshold:
             continue
-        voters = set()
+        voters: set[int] = set()
         for kind, count in ((discord.ReactionType.normal, reaction.normal_count),
                             (discord.ReactionType.burst, reaction.burst_count)):
             if not count:

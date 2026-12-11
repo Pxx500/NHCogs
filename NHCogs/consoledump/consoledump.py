@@ -97,7 +97,9 @@ class ConsoleDump(commands.Cog):
         )
         async def upload():
             current = ctx.guild.get_channel(channel.id)
-            if current is None or current.permissions_for(ctx.guild.default_role).view_channel:
+            if current is None:
+                return None
+            if current.permissions_for(ctx.guild.default_role).view_channel:
                 return await ctx.send(msg("consoledump.consoledump.public_channel"))
             caller = ctx.guild.get_member(ctx.author.id)
             if caller is None or not current.permissions_for(caller).manage_messages:

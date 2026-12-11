@@ -319,6 +319,8 @@ async def finalize_private_audit(
     outcomes: tuple[PunishmentOutcome, ...],
     notification_result: PublicNotificationResult | None,
 ) -> None:
+    if audit.channel is None:
+        raise RuntimeError(discord_text("honeypot_manual_punishment.publication.private_audit_channel_is_unavailable"))
     rendered = _render_private_audit(
             source_message,
             moderator,
@@ -341,8 +343,6 @@ async def finalize_private_audit(
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             continue
-        if audit.channel is None:
-            raise RuntimeError(discord_text("honeypot_manual_punishment.publication.private_audit_channel_is_unavailable"))
         message = await for_bot(bot).run(Priority.REPLY, _write_private, source_message.guild, audit.channel, audit.channel.send,
             content=chunk,
             allowed_mentions=discord.AllowedMentions.none(),
