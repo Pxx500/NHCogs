@@ -28,6 +28,8 @@ Write all project-authored content in English, including code identifiers, comme
 - Require a private channel when the invocation or its required output would disclose protected information. A channel is private when `@everyone` cannot view it.
 - Apply the same visibility rules to a summary as to the values it summarizes. Public help may show command syntax without reading protected values or counts. If only optional details are private, acknowledge the action in the current channel and keep those details private.
 - Keep internal identifiers, diagnostics, raw errors, private evidence and moderator notes out of public replies.
+- When a bot command is used in a public Discord channel or configures the bot to post there, assess what members who can view that channel would learn from the command, its reply, and any resulting posts. Block the operation if it would expose confidential moderation information or make sensitive activity substantially easier to reconstruct. For example, publishing a searchable export of a channel’s messages and authors can pose a substantial privacy risk even when members could read the original messages individually.
+- If the bot would publish only routine information that members of the destination channel could already observe, allow the operation and warn the caller what will be visible there. For example, a public audit log can report a visible role change while omitting the moderator’s private reason. For ongoing posts, give the warning when the destination or the information being logged changes.
 
 ## Discord copy
 
