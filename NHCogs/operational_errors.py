@@ -328,10 +328,11 @@ class OperationalErrorReporter:
             allowed_mentions = discord.AllowedMentions.none()
 
         async def publish():
-            if await guild_config.error_channel() != channel_id:
+            if channel is None and await guild_config.error_channel() != channel_id:
                 return None
-            current = self._configured_error_channel(guild, channel_id) or channel
-            if current is None or current.id != channel_id:
+            destination_id = channel.id if channel is not None else channel_id
+            current = self._configured_error_channel(guild, destination_id) or channel
+            if current is None:
                 self._logger.error("Cannot publish NH operational error because its channel is unavailable")
                 return None
             if _channel_is_public(current, guild):
