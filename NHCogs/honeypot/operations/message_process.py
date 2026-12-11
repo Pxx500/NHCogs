@@ -11,6 +11,8 @@ from typing import TYPE_CHECKING
 
 import discord
 
+from NHCogs.discord_admission import Priority, for_bot
+
 from ...gateway_capabilities import GatewayCapabilityUnavailable
 from .. import detection_runtime
 from ..capture_capability import capture_needs_unavailable_content
@@ -314,7 +316,7 @@ async def _delete_source_message(
             )
         else:
             delete_result = await detection_runtime.delete_message(
-                state.live_message
+                cog.bot, state.live_message, priority=Priority.ENFORCEMENT
             )
         needs_attention = delete_result.status in {
             DeleteStatus.FORBIDDEN,
@@ -583,7 +585,7 @@ async def _process_active_message(
             fetch_message = getattr(channel, "fetch_message", None)
             if callable(fetch_message):
                 try:
-                    live_message = await fetch_message(source.message_id)
+                    live_message = await for_bot(cog.bot).run(Priority.ENFORCEMENT, fetch_message, source.message_id)
                 except discord.NotFound:
                     live_message = None
     if live_message is not None and capture_needs_unavailable_content(

@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import discord
 
 from NHCogs.account_snapshot import account_snapshot
+from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as discord_text
 
 from . import joinwatch_publication, joinwatch_state
@@ -367,7 +368,7 @@ class JoinwatchVerification:
             )
             role = member.guild.get_role(entry["role_id"])
             try:
-                await member.add_roles(role, reason=discord_text("honeypot_joinwatch.verification.automated_account_status_update"))
+                await for_bot(self.cog.bot).run(Priority.ENFORCEMENT, member.add_roles, role, reason=discord_text("honeypot_joinwatch.verification.automated_account_status_update"))
             except discord.HTTPException as error:
                 if getattr(error, "status", None) in (400, 403, 404):
                     await joinwatch_state.delete_pending_assignment(self.cog, member.guild, member.id, outcome="action_failed")
@@ -400,7 +401,7 @@ class JoinwatchVerification:
 
         async with joinwatch_state.member_lock(self.cog, guild.id, user_id):
             try:
-                member = await guild.fetch_member(user_id)
+                member = await for_bot(self.cog.bot).run(Priority.ENFORCEMENT, guild.fetch_member, user_id)
             except discord.HTTPException as error:
                 if getattr(error, "code", None) != UNKNOWN_MEMBER:
                     return "uncertain"
@@ -686,7 +687,7 @@ class JoinwatchVerification:
         if entry is None:
             return VerificationResult("stale")
         try:
-            current = await member.guild.fetch_member(member.id)
+            current = await for_bot(self.cog.bot).run(Priority.ENFORCEMENT, member.guild.fetch_member, member.id)
         except discord.HTTPException:
             return VerificationResult("unavailable")
         if any(role.id == entry["role_id"] for role in current.roles):
@@ -739,7 +740,7 @@ class JoinwatchVerification:
                 await self._infrastructure_failure(member, entry, "release_failed")
                 return self._result("release_pending", entry)
             try:
-                await member.remove_roles(role, reason=discord_text("honeypot_joinwatch.verification.account_verification_completed"))
+                await for_bot(self.cog.bot).run(Priority.ENFORCEMENT, member.remove_roles, role, reason=discord_text("honeypot_joinwatch.verification.account_verification_completed"))
             except discord.HTTPException:
                 await self._infrastructure_failure(member, entry, "release_failed")
                 await self._audit(member, entry, discord_text("honeypot_joinwatch.verification.restriction_release_failed"))
@@ -944,7 +945,7 @@ class JoinwatchVerification:
         if channel is None or channel_id != settings.get("captcha_channel") or message_id is None:
             return discord_text("honeypot_joinwatch.verification.publish_a_verify_panel_in_the_configured")
         try:
-            message = await channel.fetch_message(message_id)
+            message = await for_bot(self.cog.bot).run(Priority.BACKGROUND, channel.fetch_message, message_id)
         except (discord.NotFound, discord.Forbidden, discord.HTTPException):
             return discord_text("honeypot_joinwatch.verification.the_verify_panel_is_unavailable_check_permissions")
         components = [child for row in message.components for child in row.children]
@@ -1082,7 +1083,7 @@ class JoinwatchVerification:
             channel_id = await self.cog.config.guild(guild).get_raw("captcha_log_channel")
             channel = self.cog._get_text_channel_or_thread(guild, channel_id) if channel_id else None
             if channel is not None and self.cog._channel_is_private(guild, channel):
-                await channel.send(
+                await for_bot(self.cog.bot).send_message(Priority.REPLY, channel,
                     discord_text("honeypot_joinwatch.verification.joinwatch_restarted_active_verification_deadline_s_are", count=count, grace_until=grace_until),
                     allowed_mentions=discord.AllowedMentions.none(),
                 )

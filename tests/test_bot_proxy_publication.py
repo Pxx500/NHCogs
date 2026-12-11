@@ -80,9 +80,9 @@ def assert_user_only_mentions(test: unittest.TestCase, mentions: object) -> None
 class BotProxyPublisherTests(unittest.IsolatedAsyncioTestCase):
     async def test_bot_preview_is_exact_untracked_and_suppresses_mentions(self) -> None:
         preview = SimpleNamespace(id=300)
-        channel = SimpleNamespace(send=mock.AsyncMock(return_value=preview))
+        channel = SimpleNamespace(id=200, send=mock.AsyncMock(return_value=preview))
         store = SimpleNamespace(record_message=mock.AsyncMock())
-        publisher = bot_proxy.BotProxyPublisher(store)
+        publisher = bot_proxy.BotProxyPublisher(SimpleNamespace(), store)
         draft = BotProxyDraft(
             destination=ProxyDestination(guild_id=100, channel_id=200),
             content="Hello <@123> @everyone",
@@ -113,7 +113,7 @@ class BotProxyPublisherTests(unittest.IsolatedAsyncioTestCase):
             get_webhook_id=mock.AsyncMock(return_value=900),
             record_message=mock.AsyncMock(),
         )
-        publisher = bot_proxy.BotProxyPublisher(store)
+        publisher = bot_proxy.BotProxyPublisher(SimpleNamespace(), store)
         draft = BotProxyDraft(
             destination=ProxyDestination(guild_id=100, channel_id=400),
             content="Character preview",
@@ -150,7 +150,7 @@ class BotProxyPublisherTests(unittest.IsolatedAsyncioTestCase):
         )
         tracked = object()
         store = SimpleNamespace(record_message=mock.AsyncMock(return_value=tracked))
-        publisher = bot_proxy.BotProxyPublisher(store)
+        publisher = bot_proxy.BotProxyPublisher(SimpleNamespace(), store)
         draft = BotProxyDraft(
             destination=ProxyDestination(guild_id=100, channel_id=200),
             content="Hello <@123> <@&456> @everyone",
@@ -193,7 +193,7 @@ class BotProxyPublisherTests(unittest.IsolatedAsyncioTestCase):
             send=mock.AsyncMock(),
         )
         store = SimpleNamespace(record_message=mock.AsyncMock(return_value=object()))
-        publisher = bot_proxy.BotProxyPublisher(store)
+        publisher = bot_proxy.BotProxyPublisher(SimpleNamespace(), store)
         draft = BotProxyDraft(
             destination=ProxyDestination(
                 guild_id=100,
@@ -237,7 +237,7 @@ class BotProxyPublisherTests(unittest.IsolatedAsyncioTestCase):
         store = SimpleNamespace(
             record_message=mock.AsyncMock(side_effect=tracking_error),
         )
-        publisher = bot_proxy.BotProxyPublisher(store)
+        publisher = bot_proxy.BotProxyPublisher(SimpleNamespace(), store)
         draft = BotProxyDraft(
             destination=ProxyDestination(guild_id=100, channel_id=200),
             content="Published but not tracked",
@@ -277,7 +277,7 @@ class BotProxyPublisherTests(unittest.IsolatedAsyncioTestCase):
             remember_webhook=mock.AsyncMock(),
             record_message=mock.AsyncMock(return_value=object()),
         )
-        publisher = bot_proxy.BotProxyPublisher(store)
+        publisher = bot_proxy.BotProxyPublisher(SimpleNamespace(), store)
         draft = BotProxyDraft(
             destination=ProxyDestination(guild_id=100, channel_id=200),
             content="Spoken as a character",
@@ -331,7 +331,7 @@ class BotProxyPublisherTests(unittest.IsolatedAsyncioTestCase):
             remember_webhook=mock.AsyncMock(),
             record_message=mock.AsyncMock(return_value=object()),
         )
-        publisher = bot_proxy.BotProxyPublisher(store)
+        publisher = bot_proxy.BotProxyPublisher(SimpleNamespace(), store)
         avatar = b"character-avatar"
         draft = BotProxyDraft(
             destination=ProxyDestination(guild_id=100, channel_id=201),
@@ -393,7 +393,7 @@ class BotProxyPublisherTests(unittest.IsolatedAsyncioTestCase):
             remember_webhook=mock.AsyncMock(),
             record_message=mock.AsyncMock(return_value=object()),
         )
-        publisher = bot_proxy.BotProxyPublisher(store)
+        publisher = bot_proxy.BotProxyPublisher(SimpleNamespace(), store)
 
         def draft(name: str, avatar: bytes) -> BotProxyDraft:
             return BotProxyDraft(

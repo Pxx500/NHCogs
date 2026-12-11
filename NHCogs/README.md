@@ -7,6 +7,8 @@ error configuration.
 
 ## Discord REST diagnostics
 
+For new Discord requests, see [Discord request scheduling](discord-scheduling.md) for priorities, code examples and offline tests.
+
 Use `[p]traffic` for traffic history and CSV export commands. Collection starts when the optional [DiscordTraffic subcog](traffic/README.md) loads. ConsoleDump starts earlier and can collect logs even if the traffic monitor fails.
 
 ## Editing Discord messages

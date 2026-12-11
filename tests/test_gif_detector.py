@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import mock
 
-from tests.harness import _Bot, _isolated_honeypot_modules, _operational_support
+from tests.harness import _Bot, _isolated_honeypot_modules, _operational_support, moderator_context
 from tests.test_settings_commands import _OverviewAllowedMentions, _OverviewEmbed
 
 DISCORD_EPOCH_MILLISECONDS = 1_420_070_400_000
@@ -1155,6 +1155,8 @@ class GifDetectorRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 cog._is_protected_member = mock.AsyncMock(return_value=False)
                 debug_record = SimpleNamespace(edit=mock.AsyncMock())
                 debug_channel = SimpleNamespace(
+                    id=99,
+                    bot=SimpleNamespace(),
                     send=mock.AsyncMock(return_value=debug_record)
                 )
                 cog._get_text_channel_or_thread = mock.Mock(
@@ -1298,6 +1300,38 @@ class GifDetectorRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(events[-2:], ["sleep", "warning-delete"])
                 self.assertEqual(cog._gif_detector_animated_guilds, set())
 
+    async def test_delayed_frame_cannot_hold_up_deletion_or_overwrite_the_last_edit(self):
+        with TemporaryDirectory() as directory:
+            with _isolated_honeypot_modules(Path(directory)) as honeypot:
+                detector = import_module("NHCogs.honeypot.gif_detector")
+                cog = honeypot.Honeypot(_Bot(), _operational_support())
+                release = asyncio.Event()
+                deleted = asyncio.Event()
+                edits = []
+
+                async def edit(*, content, allowed_mentions):
+                    if content == "──────────💥":
+                        edits.append("impact")
+                        raise honeypot.discord.NotFound()
+                    await release.wait()
+                    edits.append("frame")
+
+                warning = SimpleNamespace(edit=mock.AsyncMock(side_effect=edit))
+                message = SimpleNamespace(
+                    guild=SimpleNamespace(id=1),
+                    channel=SimpleNamespace(id=10, send=mock.AsyncMock(return_value=warning)),
+                    author=SimpleNamespace(mention="@User"),
+                    delete=mock.AsyncMock(side_effect=deleted.set),
+                )
+                task = asyncio.create_task(detector._run_animated(cog, message, 2))
+                try:
+                    await asyncio.wait_for(deleted.wait(), 4)
+                    self.assertEqual(edits, [])
+                finally:
+                    release.set()
+                    await asyncio.wait_for(task, 2)
+                self.assertEqual(edits, ["frame", "impact"])
+
     async def test_short_animated_retention_impacts_at_source_deadline(self):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
@@ -1317,6 +1351,8 @@ class GifDetectorRuntimeTests(unittest.IsolatedAsyncioTestCase):
                     ),
                 )
                 channel = SimpleNamespace(
+                    id=10,
+                    bot=SimpleNamespace(),
                     send=mock.AsyncMock(
                         side_effect=lambda *args, **kwargs: (
                             events.append("warning-send") or warning
@@ -1376,7 +1412,7 @@ class GifDetectorCommandTests(unittest.IsolatedAsyncioTestCase):
                 cog = SimpleNamespace(
                     config=SimpleNamespace(guild=lambda guild: guild_config),
                 )
-                ctx = SimpleNamespace(guild=SimpleNamespace(id=1), send=mock.AsyncMock())
+                ctx = SimpleNamespace(bot=SimpleNamespace(), guild=SimpleNamespace(id=1), send=mock.AsyncMock())
                 command = getattr(gif_detector, "gif_detector_retention", None)
 
                 self.assertTrue(callable(command), "retention command is not registered")
@@ -1414,7 +1450,7 @@ class GifDetectorCommandTests(unittest.IsolatedAsyncioTestCase):
                 cog = SimpleNamespace(
                     config=SimpleNamespace(guild=lambda guild: guild_config),
                 )
-                ctx = SimpleNamespace(guild=SimpleNamespace(id=1), send=mock.AsyncMock())
+                ctx = SimpleNamespace(bot=SimpleNamespace(), guild=SimpleNamespace(id=1), send=mock.AsyncMock())
 
                 await gif_detector.gif_detector_threshold(cog, ctx, 4)
                 await gif_detector.gif_detector_window(cog, ctx, 90)
@@ -1488,6 +1524,7 @@ class GifDetectorCommandTests(unittest.IsolatedAsyncioTestCase):
                     ],
                 )
                 ctx = SimpleNamespace(
+                    bot=SimpleNamespace(),
                     clean_prefix="?",
                     command=SimpleNamespace(
                         name="gifdetector",
@@ -1618,7 +1655,7 @@ class GifDetectorCommandTests(unittest.IsolatedAsyncioTestCase):
                 private_channel = SimpleNamespace(
                     permissions_for=lambda member: SimpleNamespace(view_channel=False)
                 )
-                ctx = SimpleNamespace(guild=guild, channel=private_channel, send=mock.AsyncMock())
+                ctx = moderator_context(guild=guild, channel=private_channel, send=mock.AsyncMock())
 
                 await cog.honeypot_doctor(ctx)
 
@@ -1661,6 +1698,7 @@ class GifDetectorCommandTests(unittest.IsolatedAsyncioTestCase):
                     mention="#gifs-thread",
                 )
                 ctx = SimpleNamespace(
+                    bot=SimpleNamespace(),
                     guild=SimpleNamespace(id=1),
                     channel=thread,
                     send=mock.AsyncMock(),
@@ -2029,6 +2067,8 @@ class GifDetectorRuntimeEdgeCaseTests(unittest.IsolatedAsyncioTestCase):
                 message = SimpleNamespace(
                     guild=SimpleNamespace(id=1),
                     channel=SimpleNamespace(
+                        id=10,
+                        bot=SimpleNamespace(),
                         send=mock.AsyncMock(return_value=warning)
                     ),
                     author=SimpleNamespace(mention="@User"),
@@ -2043,7 +2083,7 @@ class GifDetectorRuntimeEdgeCaseTests(unittest.IsolatedAsyncioTestCase):
                     task = asyncio.create_task(
                         gif_detector._run_secondary(cog, message, "No gifs!", 60)
                     )
-                    await started.wait()
+                    await asyncio.wait_for(started.wait(), 2)
                     task.cancel()
                     await asyncio.gather(task, return_exceptions=True)
 

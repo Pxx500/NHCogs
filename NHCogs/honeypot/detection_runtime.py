@@ -10,6 +10,7 @@ from uuid import uuid4
 
 import discord
 
+from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as discord_text
 
 from .detection_cases import DeleteStatus
@@ -200,7 +201,10 @@ async def capture_attachment(
 
 
 async def delete_message(
+    bot,
     message: object,
+    *,
+    priority: Priority,
     attempts: int = 3,
     retry_delay: float = 0.25,
     sleep: Callable[[float], Awaitable[object]] = asyncio.sleep,
@@ -212,7 +216,7 @@ async def delete_message(
 
     for attempt in range(1, attempts + 1):
         try:
-            await message.delete()
+            await for_bot(bot).run(priority, message.delete)
             return DeleteResult(DeleteStatus.DELETED, attempt, None)
         except discord.NotFound as error:
             return DeleteResult(DeleteStatus.ALREADY_GONE, attempt, _bounded_error(error))

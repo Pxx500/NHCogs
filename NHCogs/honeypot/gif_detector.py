@@ -16,6 +16,8 @@ from urllib.parse import parse_qsl, urlparse
 import discord
 from redbot.core import commands, modlog
 
+from NHCogs.command_reply import send_reply
+from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as discord_text
 
 from . import settings
@@ -316,7 +318,7 @@ async def _record_http_failure(cog: Any, message: Any, action: str, error: Excep
 
 async def _delete_message(cog: Any, message: Any, action: str) -> str:
     try:
-        await message.delete()
+        await for_bot(cog.bot).run(Priority.ENFORCEMENT, message.delete)
     except discord.NotFound:
         return "already_missing"
     except discord.HTTPException as error:
@@ -347,7 +349,7 @@ class _ShotDiagnostic:
             response_cleanup=response_cleanup,
         )
         try:
-            await self.channel.send(
+            await for_bot(self.cog.bot).send_message(Priority.BACKGROUND, self.channel,
                 content,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
@@ -442,7 +444,7 @@ async def _run_secondary(
     final_state = "completed"
     try:
         try:
-            warning = await message.channel.send(
+            warning = await for_bot(cog.bot).send_message(Priority.REPLY, message.channel,
                 discord_text("honeypot_media.gif.gif_response", author_mention=message.author.mention, text=text),
                 allowed_mentions=_author_mentions(message),
             )
@@ -494,7 +496,8 @@ def _author_mentions(message: Any) -> discord.AllowedMentions:
 
 async def _show_impact(cog: Any, message: Any, warning: Any) -> Any | None:
     try:
-        await warning.edit(
+        await for_bot(cog.bot).run_scoped(
+            Priority.BACKGROUND, ("edit-message", message.channel.id), warning.edit,
             content="──────────💥",
             allowed_mentions=_author_mentions(message),
         )
@@ -548,7 +551,8 @@ async def _animate_warning(
             break
         try:
             await asyncio.wait_for(
-                warning.edit(
+                for_bot(cog.bot).run_scoped(
+                    Priority.BACKGROUND, ("edit-message", message.channel.id), warning.edit,
                     content=render_icbm_frame(
                         message.author.mention,
                         rocket_position=frame_second * 2,
@@ -584,7 +588,7 @@ async def _run_animated(
     impact_deadline = started_at + retention_seconds
     try:
         try:
-            warning = await message.channel.send(
+            warning = await for_bot(cog.bot).send_message(Priority.REPLY, message.channel,
                 render_icbm_frame(message.author.mention, rocket_position=0),
                 allowed_mentions=_author_mentions(message),
             )
@@ -678,7 +682,7 @@ async def _record_mute_failure(cog: Any, guild_id: int, summary: str) -> None:
     await cog._record_operational_failure(guild_id, "gif_detector", summary)
 
 
-async def _resolve_mute_member(guild: Any, author: Any) -> Any:
+async def _resolve_mute_member(bot, guild: Any, author: Any) -> Any:
     get_member = getattr(guild, "get_member", None)
     if not callable(get_member):
         return author
@@ -688,7 +692,7 @@ async def _resolve_mute_member(guild: Any, author: Any) -> Any:
     fetch_member = getattr(guild, "fetch_member", None)
     if not callable(fetch_member):
         return author
-    return await fetch_member(author.id)
+    return await for_bot(bot).run(Priority.ENFORCEMENT, fetch_member, author.id)
 
 
 async def _apply_gif_mute(
@@ -719,7 +723,7 @@ async def _apply_gif_mute(
             await _record_mute_failure(cog, guild.id, discord_text("honeypot_media.gif.bot_member_is_unavailable_for_gif_mute"))
             return
 
-        member = await _resolve_mute_member(guild, message.author)
+        member = await _resolve_mute_member(cog.bot, guild, message.author)
         until = datetime.now(timezone.utc) + timedelta(seconds=duration_seconds)
         reason = discord_text("honeypot_media.gif.gif_defense_system_activated_icbm_launch_privileges")
         response = await mutes.mute_user(
@@ -945,7 +949,7 @@ async def schedule_remote_media_fallback(
                     break
             if animated_candidate is not None:
                 try:
-                    current_message = await message.channel.fetch_message(message.id)
+                    current_message = await for_bot(cog.bot).run(Priority.ENFORCEMENT, message.channel.fetch_message, message.id)
                 except discord.NotFound:
                     return
                 except discord.HTTPException as error:
@@ -1019,8 +1023,8 @@ async def on_raw_message_edit(cog: Any, payload: Any) -> None:
     try:
         channel = cog.bot.get_channel(channel_id)
         if channel is None:
-            channel = await cog.bot.fetch_channel(channel_id)
-        message = await channel.fetch_message(message_id)
+            channel = await for_bot(cog.bot).run(Priority.ENFORCEMENT, cog.bot.fetch_channel, channel_id)
+        message = await for_bot(cog.bot).run(Priority.ENFORCEMENT, channel.fetch_message, message_id)
     except discord.NotFound:
         return
     except discord.HTTPException as error:
@@ -1111,14 +1115,14 @@ async def config_gif_detector(cog: Any, ctx: commands.Context) -> None:
 
 async def gif_detector_toggle(cog: Any, ctx: commands.Context, value: bool) -> None:
     await cog.config.guild(ctx.guild).gif_detector_enabled.set(value)
-    await ctx.send(discord_text("honeypot_media.gif.gif_detector_enabled", value=str(value).lower()))
+    await send_reply(ctx, discord_text("honeypot_media.gif.gif_detector_enabled", value=str(value).lower()))
 
 
 async def gif_detector_debug_toggle(
     cog: Any, ctx: commands.Context, value: bool
 ) -> None:
     await cog.config.guild(ctx.guild).gif_detector_debug_enabled.set(value)
-    await ctx.send(
+    await send_reply(ctx,
         discord_text("honeypot_media.gif.gif_detector_debug_logging_enabled",
             value=str(value).lower()
         )
@@ -1127,7 +1131,7 @@ async def gif_detector_debug_toggle(
 
 async def gif_detector_animation(cog: Any, ctx: commands.Context, value: bool) -> None:
     await cog.config.guild(ctx.guild).gif_detector_animation_enabled.set(value)
-    await ctx.send(discord_text("honeypot_media.gif.gif_detector_animation_enabled", value=str(value).lower()))
+    await send_reply(ctx, discord_text("honeypot_media.gif.gif_detector_animation_enabled", value=str(value).lower()))
 
 
 async def gif_detector_retention(
@@ -1157,7 +1161,7 @@ async def _configure_bounded_integer(
     setting = getattr(cog.config.guild(ctx.guild), key)
     if value is None:
         current = await setting()
-        await ctx.send(discord_text("honeypot_media.gif.overview_setting", label=label, value=current))
+        await send_reply(ctx, discord_text("honeypot_media.gif.overview_setting", label=label, value=current))
         return
     if not minimum <= value <= maximum:
         raise commands.UserFeedbackCheckFailure(
@@ -1167,7 +1171,7 @@ async def _configure_bounded_integer(
             )
         )
     await setting.set(value)
-    await ctx.send(discord_text("honeypot_media.gif.set_to", label=label, value=value))
+    await send_reply(ctx, discord_text("honeypot_media.gif.set_to", label=label, value=value))
 
 
 async def gif_detector_threshold(
@@ -1214,7 +1218,7 @@ async def gif_detector_mute_duration(
 
 async def gif_detector_message_show(cog: Any, ctx: commands.Context) -> None:
     message = await cog.config.guild(ctx.guild).gif_detector_secondary_message()
-    await ctx.send(
+    await send_reply(ctx,
         discord_text("honeypot_media.gif.secondary_gif_warning", message=message),
         allowed_mentions=discord.AllowedMentions.none(),
     )
@@ -1231,10 +1235,10 @@ async def gif_detector_message_set(
             )
         )
     await cog.config.guild(ctx.guild).gif_detector_secondary_message.set(text)
-    await ctx.send(discord_text("honeypot_media.gif.secondary_gif_warning_updated"))
+    await send_reply(ctx, discord_text("honeypot_media.gif.secondary_gif_warning_updated"))
 
 
 async def gif_detector_message_reset(cog: Any, ctx: commands.Context) -> None:
     default = str(settings.DEFAULTS["gif_detector_secondary_message"])
     await cog.config.guild(ctx.guild).gif_detector_secondary_message.set(default)
-    await ctx.send(discord_text("honeypot_media.gif.secondary_gif_warning_reset_to", message=default))
+    await send_reply(ctx, discord_text("honeypot_media.gif.secondary_gif_warning_reset_to", message=default))

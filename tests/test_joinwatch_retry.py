@@ -312,6 +312,7 @@ class JoinwatchRetryTests(unittest.IsolatedAsyncioTestCase):
                 store = honeypot.DetectionCaseStore(Path(directory) / "delayed.sqlite")
                 store.initialize()
                 cog = SimpleNamespace(
+                    bot=SimpleNamespace(),
                     _case_store=store,
                     _get_member_or_fetch=mock.AsyncMock(return_value=member),
                     _is_protected_member=mock.AsyncMock(return_value=False),
@@ -394,6 +395,7 @@ class JoinwatchRetryTests(unittest.IsolatedAsyncioTestCase):
                 assignments = SQLiteLiveMap(store, guild.id, "pending_assignment", assignments)
                 roles = SQLiteLiveMap(store, guild.id, "pending_role", roles)
                 cog = SimpleNamespace(
+                    bot=SimpleNamespace(),
                     _case_store=store,
                     config=SimpleNamespace(guild=mock.Mock(return_value=guild_config)),
                     _get_member_or_fetch=mock.AsyncMock(return_value=member),

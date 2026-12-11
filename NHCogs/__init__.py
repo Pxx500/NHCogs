@@ -5,7 +5,7 @@ from importlib import import_module
 from redbot.core.bot import Red
 from redbot.core.utils import get_end_user_data_statement
 
-from . import loop_lag
+from . import discord_admission, loop_lag
 
 __red_end_user_data_statement__ = get_end_user_data_statement(file=__file__)
 log = logging.getLogger("red.NHCogs")
@@ -143,10 +143,12 @@ async def _cleanup_cancelled_setup(bot: Red, loaded: list) -> None:
 
 
 async def setup(bot: Red) -> None:
+    discord_admission.start_for_bot(bot)
     loaded = []
     try:
         support = await _load_subcog(bot, ".operational_support", "OperationalSupport")
         if support is None:
+            discord_admission.close_for_bot(bot)
             return
         loaded.append(support)
         if consoledump := await _load_subcog(bot, ".consoledump", "ConsoleDump", support):
@@ -171,10 +173,12 @@ async def setup(bot: Red) -> None:
         await loop_lag.note_suite_loaded(bot)
     except asyncio.CancelledError:
         await _cleanup_cancelled_setup(bot, loaded)
+        discord_admission.close_for_bot(bot)
         raise
 
 
 async def teardown(bot: Red) -> None:
+    discord_admission.close_for_bot(bot)
     for name in ("Cleanup", "CustomCommands"):
         cog = bot.get_cog(name)
         if cog is None:

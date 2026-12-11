@@ -281,7 +281,7 @@ Groups: `[p]honeypot debug`, `[p]honeypot debug imagescan`
 
 | Command | What it does |
 |---|---|
-| `[p]honeypot debug imagescan dump` | Export image-review events, sample files, and dates |
+| `[p]honeypot debug imagescan dump` | Export image-review events, sample files, and dates in a private moderator channel |
 | `[p]honeypot debug imagescan importtpzip` | Import TP images from ZIPs attached to the command |
 | `[p]honeypot debug imagescan cleanup_events [confirm]` | Preview event-file cleanup. Supply literal `confirm` to delete, leaving samples intact |
 | `[p]honeypot debug resetstats` | Reset stored Honeypot counters |

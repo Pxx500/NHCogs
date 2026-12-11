@@ -41,7 +41,7 @@ class TriggerInteractionTests(unittest.IsolatedAsyncioTestCase):
             patch("NHCogs.trigger.cog.cog_data_path"),
             patch("NHCogs.trigger.cog.resolve_settings_store", return_value=settings_store),
         ):
-            self.cog = MessageTriggers(self.bot, Mock())
+            self.cog = MessageTriggers(self.bot, Mock(bot=self.bot))
         await self.bot.add_cog(self.cog)
         self.guild = Mock()
         self.guild.id = 1
@@ -256,10 +256,12 @@ class TriggerInteractionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("old", str(reply["embed"].to_dict()))
         editor.draft = replace(editor.draft, response="new")
         interaction = SimpleNamespace(
-            guild=self.guild, response=SimpleNamespace(defer=AsyncMock(), is_done=lambda: True),
+            guild=self.guild, client=self.bot, response=SimpleNamespace(defer=AsyncMock(), is_done=lambda: True),
             followup=SimpleNamespace(send=AsyncMock()),
         )
         log_channel = Mock(spec=discord.TextChannel, guild=self.guild)
+        self.bot.get_guild = Mock(return_value=self.guild)
+        self.guild.unavailable = False
         self.cog.support.require_private_log_channel = AsyncMock(return_value=log_channel)
         denied = discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "denied")
         log_channel.send.side_effect = denied
@@ -318,26 +320,29 @@ class TriggerInteractionTests(unittest.IsolatedAsyncioTestCase):
         thread.send.return_value = dashboard
         self.ctx.message.create_thread.return_value = thread
         loop = asyncio.get_running_loop()
-        now = loop.time()
+        clock = loop.time
+        elapsed = 0
 
         with (
-            patch.object(loop, "time", side_effect=lambda: now),
-            patch("NHCogs.editor_threads.monotonic", side_effect=lambda: now),
+            patch.object(loop, "time", side_effect=lambda: clock() + elapsed),
+            patch("NHCogs.editor_threads.monotonic", side_effect=loop.time),
             patch.object(self.cog, "authorized", new=AsyncMock(return_value=True)),
         ):
             await self.invoke_setting("create")
             view = thread.send.await_args.kwargs["view"]
-            now += 20 * 60
+            elapsed += 20 * 60
             self.assertTrue(await view.interaction_check(SimpleNamespace(user=self.ctx.author)))
 
-            now += 15 * 60
+            elapsed += 15 * 60
             await asyncio.sleep(0)
             await asyncio.sleep(0)
             thread.edit.assert_not_awaited()
 
             release = asyncio.Event()
+            refreshing = asyncio.Event()
 
             async def delayed_edit(**_kwargs):
+                refreshing.set()
                 await release.wait()
 
             thread.edit.side_effect = delayed_edit
@@ -346,16 +351,17 @@ class TriggerInteractionTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(0)
                 self.assertTrue(check.done(), "A delayed archive refresh must not block a button")
                 self.assertTrue(check.result())
-                await asyncio.sleep(0)
+                await asyncio.wait_for(refreshing.wait(), 2)
             finally:
                 release.set()
-                thread.edit.side_effect = None
                 await check
+            await asyncio.wait_for(view.thread_activity.task, 2)
             thread.edit.assert_awaited_once_with(auto_archive_duration=1440)
             thread.edit.reset_mock()
-            now += 31 * 60
-            for _ in range(3):
-                await asyncio.sleep(0)
+            archived = asyncio.Event()
+            thread.edit.side_effect = lambda **kwargs: archived.set()
+            elapsed += 31 * 60
+            await asyncio.wait_for(archived.wait(), 2)
 
         self.assertEqual(dashboard.edit.await_args.kwargs["content"], "Timed out")
         thread.edit.assert_awaited_once_with(archived=True, locked=True)

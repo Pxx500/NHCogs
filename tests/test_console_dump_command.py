@@ -2,6 +2,7 @@
 attachment and the moderator-visible errors it reports.
 """
 
+import asyncio
 import importlib
 import logging
 import unittest
@@ -32,6 +33,7 @@ class ConsoleDumpCommandTests(unittest.IsolatedAsyncioTestCase):
         bot_can_upload=True,
     ):
         class TextChannel:
+            id = 5
             mention = "#private-logs"
 
             def permissions_for(self, target):
@@ -52,16 +54,19 @@ class ConsoleDumpCommandTests(unittest.IsolatedAsyncioTestCase):
 
         console_dump.discord.TextChannel = TextChannel
         console_dump.discord.Thread = ThreadChannel
-        author = object()
+        author = SimpleNamespace(id=12)
         default_role = object()
         bot_member = object()
         channel = TextChannel() if text_channel else ThreadChannel()
         guild = SimpleNamespace(
             default_role=default_role,
+            get_channel=lambda _: channel,
+            get_member=lambda _: author,
             me=bot_member,
             filesize_limit=50 * 1024 * 1024,
         )
         return SimpleNamespace(
+            bot=SimpleNamespace(),
             author=author,
             channel=channel,
             guild=guild,
@@ -121,6 +126,47 @@ class ConsoleDumpCommandTests(unittest.IsolatedAsyncioTestCase):
                         await cog.console_dump(ctx, "bot", "1")
                         self.assertIn(expected, ctx.send.await_args.args[0])
                 cog._console_log_buffer.snapshot.assert_not_called()
+
+    async def test_channel_becoming_public_while_upload_waits_suppresses_the_file(self):
+        with TemporaryDirectory() as directory:
+            with _isolated_console_dump_modules(Path(directory)) as console_dump:
+                ctx = self._context(console_dump)
+                cog = console_dump.ConsoleDump(_Bot(), _operational_support())
+                started, release = asyncio.Event(), asyncio.Event()
+
+                async def hold_channel():
+                    started.set()
+                    await release.wait()
+
+                gate = console_dump.for_bot(ctx.bot)
+                blocker = asyncio.create_task(gate.run_scoped(
+                    console_dump.Priority.REPLY, ("messages", ctx.channel.id), hold_channel,
+                ))
+                await started.wait()
+                upload = asyncio.create_task(cog.console_dump(ctx, "bot", "1"))
+                try:
+                    await asyncio.sleep(0)
+                    ctx.send.assert_not_awaited()
+                    ctx.guild.get_channel = lambda _: SimpleNamespace(
+                        permissions_for=lambda _: SimpleNamespace(view_channel=True),
+                    )
+                finally:
+                    release.set()
+                    await blocker
+                await upload
+                ctx.send.assert_awaited_once()
+                self.assertNotIn("file", ctx.send.await_args.kwargs)
+
+    async def test_channel_deleted_before_upload_skips_the_send(self):
+        with TemporaryDirectory() as directory:
+            with _isolated_console_dump_modules(Path(directory)) as console_dump:
+                ctx = self._context(console_dump)
+                cog = console_dump.ConsoleDump(_Bot(), _operational_support())
+                ctx.guild.get_channel = lambda _: None
+
+                await cog.console_dump(ctx, "bot", "1")
+
+                ctx.send.assert_not_awaited()
 
     async def test_valid_command_sends_one_sanitized_file_using_guild_limit(self):
         with TemporaryDirectory() as directory:

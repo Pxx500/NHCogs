@@ -5,22 +5,11 @@ import typing
 import discord
 from redbot.core import commands
 
+from NHCogs.command_reply import channel_is_private, send_private_reply, send_reply
 from NHCogs.messages import message as discord_text
 
 ConfigurationSender = typing.Callable[[], typing.Awaitable[None]]
 MAX_FIELD_VALUE_LENGTH = 1024
-
-
-def channel_is_private(guild: typing.Any, channel: typing.Any) -> bool:
-    default_role = getattr(guild, "default_role", None)
-    permissions_for = getattr(channel, "permissions_for", None)
-    if default_role is None or not callable(permissions_for):
-        return False
-    try:
-        permissions = permissions_for(default_role)
-    except (AttributeError, TypeError):
-        return False
-    return not bool(getattr(permissions, "view_channel", True))
 
 
 def group_overview_is_private(ctx: commands.Context) -> bool:
@@ -113,6 +102,7 @@ async def send_group_overview(
     title: str | None = None,
     extra_fields: typing.Sequence[tuple[str, str]] = (),
     include_descendants: bool = False,
+    private_fields: bool = False,
 ) -> None:
     private = group_overview_is_private(ctx)
     if private and config_sender is not None:
@@ -177,8 +167,9 @@ async def send_group_overview(
             )
         )
 
+    send = send_private_reply if private_fields else send_reply
     for embed in overview_embeds(overview_title, description, fields):
-        await ctx.send(
-            embed=embed,
+        await send(
+            ctx, embed=embed,
             allowed_mentions=discord.AllowedMentions.none(),
         )

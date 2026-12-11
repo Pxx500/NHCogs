@@ -14,6 +14,8 @@ import discord
 from redbot.core import commands
 from redbot.core.utils.chat_formatting import box, pagify
 
+from NHCogs.command_reply import send_private_reply, send_reply
+from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as discord_text
 
 from ..gateway_capabilities import (
@@ -73,7 +75,7 @@ async def _reschedule_pending_roles(
 async def joinwatch_toggle(cog, ctx: commands.Context, value: bool = None) -> None:
     if value is None:
         current = await cog.config.guild(ctx.guild).joinwatch_enabled()
-        await ctx.send(
+        await send_reply(ctx,
             discord_text("honeypot_joinwatch.commands.current_choices",
                 value=str(current).lower(),
                 options=cog._format_options(BOOL_OPTIONS),
@@ -81,7 +83,7 @@ async def joinwatch_toggle(cog, ctx: commands.Context, value: bool = None) -> No
         )
     else:
         await cog.config.guild(ctx.guild).joinwatch_enabled.set(value)
-        await ctx.send(discord_text("honeypot_joinwatch.commands.joinwatch_enabled_set_to", value=value))
+        await send_reply(ctx, discord_text("honeypot_joinwatch.commands.joinwatch_enabled_set_to", value=value))
 
 
 async def joinwatch_alert_toggle(
@@ -89,7 +91,7 @@ async def joinwatch_alert_toggle(
 ) -> None:
     if value is None:
         current = await cog.config.guild(ctx.guild).joinwatch_alert_enabled()
-        await ctx.send(
+        await send_reply(ctx,
             discord_text("honeypot_joinwatch.commands.current_choices",
                 value=str(current).lower(),
                 options=cog._format_options(BOOL_OPTIONS),
@@ -97,22 +99,22 @@ async def joinwatch_alert_toggle(
         )
     else:
         await cog.config.guild(ctx.guild).joinwatch_alert_enabled.set(value)
-        await ctx.send(discord_text("honeypot_joinwatch.commands.joinwatch_alerts_set_to", value=value))
+        await send_reply(ctx, discord_text("honeypot_joinwatch.commands.joinwatch_alerts_set_to", value=value))
 
 
 async def max_age(cog, ctx: commands.Context, hours: int = None) -> None:
     if hours is None:
         current = await cog.config.guild(ctx.guild).joinwatch_min_age_hours()
-        await ctx.send(discord_text("honeypot_joinwatch.commands.joinwatch_max_age_hours", value=current))
+        await send_reply(ctx, discord_text("honeypot_joinwatch.commands.joinwatch_max_age_hours", value=current))
     elif hours < 1 or hours > JOINWATCH_MAX_ACCOUNT_AGE_HOURS:
-        await ctx.send(
+        await send_reply(ctx,
             discord_text("honeypot_joinwatch.commands.hours_must_be_between_1_and",
                 maximum=JOINWATCH_MAX_ACCOUNT_AGE_HOURS
             )
         )
     else:
         await cog.config.guild(ctx.guild).joinwatch_min_age_hours.set(hours)
-        await ctx.send(discord_text("honeypot_joinwatch.commands.joinwatch_max_age_set_to_hours", value=hours))
+        await send_reply(ctx, discord_text("honeypot_joinwatch.commands.joinwatch_max_age_set_to_hours", value=hours))
 
 
 async def joinwatch_autorole_toggle(
@@ -120,7 +122,7 @@ async def joinwatch_autorole_toggle(
 ) -> None:
     if value is None:
         current = await cog.config.guild(ctx.guild).joinwatch_auto_role_enabled()
-        await ctx.send(
+        await send_reply(ctx,
             discord_text("honeypot_joinwatch.commands.current_choices",
                 value=str(current).lower(),
                 options=cog._format_options(BOOL_OPTIONS),
@@ -128,7 +130,7 @@ async def joinwatch_autorole_toggle(
         )
     else:
         await cog.config.guild(ctx.guild).joinwatch_auto_role_enabled.set(value)
-        await ctx.send(discord_text("honeypot_joinwatch.commands.joinwatch_auto_role_set_to", value=value))
+        await send_reply(ctx, discord_text("honeypot_joinwatch.commands.joinwatch_auto_role_set_to", value=value))
 
 
 async def joinwatch_autorole_role(
@@ -138,15 +140,15 @@ async def joinwatch_autorole_role(
         if role.casefold() != "clear":
             raise commands.UserFeedbackCheckFailure(discord_text("honeypot_joinwatch.commands.provide_a_role_or_use_clear"))
         await cog.config.guild(ctx.guild).joinwatch_auto_role_id.set(None)
-        await ctx.send(discord_text("honeypot_joinwatch.commands.joinwatch_auto_role_cleared"))
+        await send_reply(ctx, discord_text("honeypot_joinwatch.commands.joinwatch_auto_role_cleared"))
         return
     if role is None:
         if not cog._channel_is_private(ctx.guild, ctx.channel):
-            await ctx.send(discord_text("honeypot_joinwatch.commands.run_this_command_in_a_private_moderator"))
+            await send_reply(ctx, discord_text("honeypot_joinwatch.commands.run_this_command_in_a_private_moderator"))
             return
         role_id = await cog.config.guild(ctx.guild).joinwatch_auto_role_id()
         configured_role = ctx.guild.get_role(role_id) if role_id else None
-        await ctx.send(
+        await send_private_reply(ctx,
             discord_text("honeypot_joinwatch.commands.joinwatch_auto_role",
                 role=configured_role.mention if configured_role else discord_text("honeypot_joinwatch.commands.not_set"),
             )
@@ -156,7 +158,7 @@ async def joinwatch_autorole_role(
         if role_permission_error is not None:
             raise commands.UserFeedbackCheckFailure(role_permission_error)
         await cog.config.guild(ctx.guild).joinwatch_auto_role_id.set(role.id)
-        await ctx.send(discord_text("honeypot_joinwatch.commands.joinwatch_auto_role_set_to_2", role_mention=role.mention))
+        await send_reply(ctx, discord_text("honeypot_joinwatch.commands.joinwatch_auto_role_set_to_2", role_mention=role.mention))
 
 
 async def joinwatch_autorole_timer(
@@ -164,11 +166,11 @@ async def joinwatch_autorole_timer(
 ) -> None:
     if minutes is None:
         current = await cog.config.guild(ctx.guild).joinwatch_auto_role_timer_minutes()
-        await ctx.send(
+        await send_reply(ctx,
             discord_text("honeypot_joinwatch.commands.joinwatch_auto_role_timer_minutes", value=current)
         )
     elif minutes < 1 or minutes > JOINWATCH_MAX_TIMER_MINUTES:
-        await ctx.send(discord_text("honeypot_joinwatch.commands.timer_must_be_between_1_and_10080"))
+        await send_reply(ctx, discord_text("honeypot_joinwatch.commands.timer_must_be_between_1_and_10080"))
     else:
         old_minutes = await cog.config.guild(ctx.guild).joinwatch_auto_role_timer_minutes()
         await cog.config.guild(ctx.guild).joinwatch_auto_role_timer_minutes.set(minutes)
@@ -178,7 +180,7 @@ async def joinwatch_autorole_timer(
             old_minutes,
             minutes,
         )
-        await ctx.send(
+        await send_reply(ctx,
             discord_text("honeypot_joinwatch.commands.joinwatch_auto_role_timer_set_to_minutes",
                 value=minutes,
                 count=updated,
@@ -191,28 +193,28 @@ async def joinwatch_autorole_action(
 ) -> None:
     if value is None:
         current = await cog.config.guild(ctx.guild).joinwatch_auto_role_action()
-        await ctx.send(
+        await send_reply(ctx,
             discord_text("honeypot_joinwatch.commands.current_choices",
                 value=current,
                 options=cog._format_options(JOINWATCH_AUTO_ROLE_ACTION_OPTIONS),
             )
         )
     elif value not in JOINWATCH_AUTO_ROLE_ACTION_OPTIONS:
-        await ctx.send(
+        await send_reply(ctx,
             discord_text("honeypot_joinwatch.commands.choose_one_of",
                 options=cog._format_options(JOINWATCH_AUTO_ROLE_ACTION_OPTIONS)
             )
         )
     else:
         await cog.config.guild(ctx.guild).joinwatch_auto_role_action.set(value)
-        await ctx.send(
+        await send_reply(ctx,
             discord_text("honeypot_joinwatch.commands.joinwatch_auto_role_action_set_to", value=value)
         )
 
 
 async def joinwatch_bantimers(cog, ctx: commands.Context) -> None:
     if not cog._group_overview_is_private(ctx):
-        await ctx.send(discord_text("honeypot_joinwatch.commands.use_this_command_in_a_private_moderator"))
+        await send_reply(ctx, discord_text("honeypot_joinwatch.commands.use_this_command_in_a_private_moderator"))
         return
     raw_config = await cog.config.guild(ctx.guild).all()
     guild_settings = GuildSettings.from_mapping(raw_config)
@@ -288,7 +290,7 @@ async def joinwatch_bantimers(cog, ctx: commands.Context) -> None:
         for index, member in enumerate(without_timer, 1)
     )
     for page in pagify("\n".join(lines), page_length=1900):
-        await ctx.send(page, allowed_mentions=discord.AllowedMentions.none())
+        await send_private_reply(ctx, page, allowed_mentions=discord.AllowedMentions.none())
 
 
 async def joinwatch_autorole_randomize_toggle(
@@ -298,7 +300,7 @@ async def joinwatch_autorole_randomize_toggle(
         current = (
             await cog.config.guild(ctx.guild).joinwatch_auto_role_random_delay_enabled()
         )
-        await ctx.send(
+        await send_reply(ctx,
             discord_text("honeypot_joinwatch.commands.current_choices",
                 value=str(current).lower(),
                 options=cog._format_options(BOOL_OPTIONS),
@@ -308,7 +310,7 @@ async def joinwatch_autorole_randomize_toggle(
         await cog.config.guild(ctx.guild).joinwatch_auto_role_random_delay_enabled.set(
             value
         )
-        await ctx.send(
+        await send_reply(ctx,
             discord_text("honeypot_joinwatch.commands.joinwatch_auto_role_randomized_delay_set_to",
                 value=value
             )
@@ -322,13 +324,13 @@ async def joinwatch_autorole_randomize_min_time(
         current = (
             await cog.config.guild(ctx.guild).joinwatch_auto_role_random_delay_min_minutes()
         )
-        await ctx.send(
+        await send_reply(ctx,
             discord_text("honeypot_joinwatch.commands.joinwatch_auto_role_randomized_minimum_minutes",
                 value=current
             )
         )
     elif minutes < 1 or minutes > JOINWATCH_MAX_TIMER_MINUTES:
-        await ctx.send(discord_text("honeypot_joinwatch.commands.minimum_delay_must_be_between_1_and"))
+        await send_reply(ctx, discord_text("honeypot_joinwatch.commands.minimum_delay_must_be_between_1_and"))
     else:
         current_max = (
             await cog.config.guild(ctx.guild).joinwatch_auto_role_random_delay_max_minutes()
@@ -340,11 +342,11 @@ async def joinwatch_autorole_randomize_min_time(
             await cog.config.guild(ctx.guild).joinwatch_auto_role_random_delay_max_minutes.set(
                 minutes
             )
-            await ctx.send(
+            await send_reply(ctx,
                 discord_text("honeypot_joinwatch.commands.joinwatch_randomized_delay_minimum_and_maximum_set", value=minutes)
             )
         else:
-            await ctx.send(
+            await send_reply(ctx,
                 discord_text("honeypot_joinwatch.commands.joinwatch_randomized_delay_minimum_set_to_minutes", value=minutes)
             )
 
@@ -356,26 +358,26 @@ async def joinwatch_autorole_randomize_max_time(
         current = (
             await cog.config.guild(ctx.guild).joinwatch_auto_role_random_delay_max_minutes()
         )
-        await ctx.send(
+        await send_reply(ctx,
             discord_text("honeypot_joinwatch.commands.joinwatch_auto_role_randomized_maximum_minutes",
                 value=current
             )
         )
     elif minutes < 1 or minutes > JOINWATCH_MAX_TIMER_MINUTES:
-        await ctx.send(discord_text("honeypot_joinwatch.commands.maximum_delay_must_be_between_1_and"))
+        await send_reply(ctx, discord_text("honeypot_joinwatch.commands.maximum_delay_must_be_between_1_and"))
     else:
         current_min = (
             await cog.config.guild(ctx.guild).joinwatch_auto_role_random_delay_min_minutes()
         )
         if minutes < current_min:
-            await ctx.send(
+            await send_reply(ctx,
                 discord_text("honeypot_joinwatch.commands.maximum_delay_must_be_greater_than_or", value=current_min)
             )
             return
         await cog.config.guild(ctx.guild).joinwatch_auto_role_random_delay_max_minutes.set(
             minutes
         )
-        await ctx.send(
+        await send_reply(ctx,
             discord_text("honeypot_joinwatch.commands.joinwatch_randomized_delay_maximum_set_to_minutes",
                 value=minutes
             )
@@ -384,7 +386,7 @@ async def joinwatch_autorole_randomize_max_time(
 
 async def config_joinwatch(cog, ctx: commands.Context) -> None:
     if not cog._channel_is_private(ctx.guild, ctx.channel):
-        await ctx.send(discord_text("honeypot_joinwatch.commands.run_this_command_in_a_private_moderator"))
+        await send_reply(ctx, discord_text("honeypot_joinwatch.commands.run_this_command_in_a_private_moderator"))
         return
     raw_config = await cog.config.guild(ctx.guild).all()
     guild_settings = GuildSettings.from_mapping(raw_config)
@@ -411,13 +413,13 @@ async def config_joinwatch(cog, ctx: commands.Context) -> None:
         discord_text("honeypot_joinwatch.commands.raid_join_window_minutes_2", joinwatch_raid_join_window_minutes=guild_settings.joinwatch_raid_join_window_minutes),
         discord_text("honeypot_joinwatch.commands.group_criteria_accounts_minutes_hours", joinwatch_groups_minimum_accounts=guild_settings.joinwatch_groups_minimum_accounts, joinwatch_groups_join_window_minutes=guild_settings.joinwatch_groups_join_window_minutes, joinwatch_groups_creation_distance_hours=guild_settings.joinwatch_groups_creation_distance_hours),
     ]
-    await ctx.send(discord_text("honeypot_joinwatch.commands.joinwatch_config") + box("\n".join(lines)))
+    await send_private_reply(ctx, discord_text("honeypot_joinwatch.commands.joinwatch_config") + box("\n".join(lines)))
 
 
 async def _require_private(cog, ctx) -> bool:
     if cog._channel_is_private(ctx.guild, ctx.channel):
         return True
-    await ctx.send(discord_text("honeypot_joinwatch.commands.run_this_command_in_a_private_moderator"))
+    await send_reply(ctx, discord_text("honeypot_joinwatch.commands.run_this_command_in_a_private_moderator"))
     return False
 
 
@@ -430,7 +432,7 @@ async def captcha_toggle(cog, ctx, value: bool) -> None:
     adopted = 0
     if value:
         adopted = await cog._joinwatch_verification.enable_existing(ctx.guild)
-    await ctx.send(discord_text("honeypot_joinwatch.commands.captcha_for_new_age_based_joinwatch_entries", lower=str(value).lower(), adopted=adopted), allowed_mentions=discord.AllowedMentions.none())
+    await send_private_reply(ctx, discord_text("honeypot_joinwatch.commands.captcha_for_new_age_based_joinwatch_entries", lower=str(value).lower(), adopted=adopted), allowed_mentions=discord.AllowedMentions.none())
 
 
 async def groups_toggle(cog, ctx, value: bool) -> None:
@@ -439,7 +441,7 @@ async def groups_toggle(cog, ctx, value: bool) -> None:
     if value:
         await check_configuration(cog, ctx.guild)
     await cog.config.guild(ctx.guild).joinwatch_groups_enabled.set(value)
-    await ctx.send(discord_text("honeypot_joinwatch.commands.group_rule_for_new_joins_no_historical", lower=str(value).lower()), allowed_mentions=discord.AllowedMentions.none())
+    await send_private_reply(ctx, discord_text("honeypot_joinwatch.commands.group_rule_for_new_joins_no_historical", lower=str(value).lower()), allowed_mentions=discord.AllowedMentions.none())
 
 
 async def raid_threshold(cog, ctx, accounts):
@@ -455,7 +457,7 @@ async def raid_threshold(cog, ctx, accounts):
     message = discord_text("honeypot_joinwatch.commands.raid_start_threshold_matching_accounts", setting=await setting())
     if accounts is None:
         message += f"\n`{ctx.clean_prefix}{ctx.command.qualified_name} {ctx.command.usage}`"
-    await ctx.send(message, allowed_mentions=discord.AllowedMentions.none())
+    await send_private_reply(ctx, message, allowed_mentions=discord.AllowedMentions.none())
 
 
 async def raid_window(cog, ctx, minutes):
@@ -469,7 +471,7 @@ async def raid_window(cog, ctx, minutes):
     message = discord_text("honeypot_joinwatch.commands.raid_join_window_minutes", setting=await setting())
     if minutes is None:
         message += f"\n`{ctx.clean_prefix}{ctx.command.qualified_name} {ctx.command.usage}`"
-    await ctx.send(message, allowed_mentions=discord.AllowedMentions.none())
+    await send_private_reply(ctx, message, allowed_mentions=discord.AllowedMentions.none())
 
 
 async def raid(cog, ctx, enabled):
@@ -490,7 +492,7 @@ async def raid(cog, ctx, enabled):
         message = discord_text("honeypot_joinwatch.commands.raid_verification_is_armed_and_waiting_for")
     if enabled is None:
         message += f"\n`{ctx.clean_prefix}{ctx.command.qualified_name} {ctx.command.usage}`"
-    await ctx.send(message, allowed_mentions=discord.AllowedMentions.none())
+    await send_private_reply(ctx, message, allowed_mentions=discord.AllowedMentions.none())
 
 
 async def config_groups(cog, ctx) -> None:
@@ -572,7 +574,7 @@ def _can_manage(interaction, owner_id, cog) -> bool:
 class ModeratorConfirmationView(discord.ui.View):
     async def on_error(self, interaction, error, item) -> None:
         self.cog._support.schedule_error(source="Honeypot", action="JoinWatch confirmation", error=error)
-        await interaction.followup.send(content=discord_text("honeypot_joinwatch.commands.the_operation_couldn_t_be_completed_check"), ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+        await for_bot(self.cog.bot).run_interaction_reply(interaction.followup.send, content=discord_text("honeypot_joinwatch.commands.the_operation_couldn_t_be_completed_check"), ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
 
 class CriteriaConfirmationView(ModeratorConfirmationView):
@@ -589,20 +591,20 @@ class CriteriaConfirmationView(ModeratorConfirmationView):
             async def callback(interaction, confirmed=confirm):
                 await interaction.response.defer()
                 if not _can_manage(interaction, self.owner_id, self.cog):
-                    await interaction.followup.send(content=discord_text("honeypot_joinwatch.commands.only_the_moderator_who_opened_this_preview"), ephemeral=True)
+                    await for_bot(self.cog.bot).run_interaction_reply(interaction.followup.send, content=discord_text("honeypot_joinwatch.commands.only_the_moderator_who_opened_this_preview"), ephemeral=True)
                     return
                 if self._used:
-                    await interaction.followup.send(content=discord_text("honeypot_joinwatch.commands.this_preview_is_already_closed"), ephemeral=True)
+                    await for_bot(self.cog.bot).run_interaction_reply(interaction.followup.send, content=discord_text("honeypot_joinwatch.commands.this_preview_is_already_closed"), ephemeral=True)
                     return
                 if confirmed:
                     try:
                         await self.cog._joinwatch_groups.confirm_criteria(interaction.guild, self.preview, interaction.user.id, True)
                     except ValueError as error:
-                        await interaction.followup.send(content=str(error), ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+                        await for_bot(self.cog.bot).run_interaction_reply(interaction.followup.send, content=str(error), ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
                         return
                 self._used = True
                 record = {**self.preview, "status": "confirmed" if confirmed else "cancelled"}
-                await interaction.message.edit(embed=wave_embed(record, criteria_change=True), view=None, allowed_mentions=discord.AllowedMentions.none())
+                await for_bot(self.cog.bot).run(Priority.REPLY, interaction.message.edit, embed=wave_embed(record, criteria_change=True), view=None, allowed_mentions=discord.AllowedMentions.none())
 
             button.callback = callback
             self.add_item(button)
@@ -633,7 +635,7 @@ class WaveControlView(ModeratorConfirmationView):
     async def control(self, interaction, action):
         await interaction.response.defer(ephemeral=True, thinking=action == "rollback")
         if not _can_manage(interaction, self.owner_id, self.cog):
-            await interaction.followup.send(content=discord_text("honeypot_joinwatch.commands.only_the_moderator_who_opened_this_wave"), ephemeral=True)
+            await for_bot(self.cog.bot).run_interaction_reply(interaction.followup.send, content=discord_text("honeypot_joinwatch.commands.only_the_moderator_who_opened_this_wave"), ephemeral=True)
             return
         owner = self.cog._joinwatch_waves
         try:
@@ -643,9 +645,9 @@ class WaveControlView(ModeratorConfirmationView):
                 return
             record = await getattr(owner, action)(interaction.guild, self.wave_id, interaction.user.id, True)
         except ValueError as error:
-            await interaction.followup.send(content=str(error), ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+            await for_bot(self.cog.bot).run_interaction_reply(interaction.followup.send, content=str(error), ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
             return
-        await interaction.message.edit(embed=wave_embed(record), view=WaveControlView(self.cog, record), allowed_mentions=discord.AllowedMentions.none())
+        await for_bot(self.cog.bot).run(Priority.REPLY, interaction.message.edit, embed=wave_embed(record), view=WaveControlView(self.cog, record), allowed_mentions=discord.AllowedMentions.none())
 
 
 class WaveRollbackView(ModeratorConfirmationView):
@@ -681,7 +683,7 @@ async def groups_criteria(cog, ctx, minimum_accounts, join_window_minutes, creat
         return
     criteria = _criteria(minimum_accounts, join_window_minutes, creation_distance_hours)
     preview = await cog._joinwatch_groups.criteria_preview(ctx.guild, criteria, ctx.author.id)
-    await ctx.send(embed=wave_embed(preview, criteria_change=True), view=CriteriaConfirmationView(cog, preview, ctx.author.id), allowed_mentions=discord.AllowedMentions.none())
+    await send_private_reply(ctx, embed=wave_embed(preview, criteria_change=True), view=CriteriaConfirmationView(cog, preview, ctx.author.id), allowed_mentions=discord.AllowedMentions.none())
 
 
 async def wave(cog, ctx, minimum_accounts, join_window_minutes, creation_distance_hours):
@@ -690,7 +692,7 @@ async def wave(cog, ctx, minimum_accounts, join_window_minutes, creation_distanc
     criteria = _criteria(minimum_accounts, join_window_minutes, creation_distance_hours)
     preview = await cog._joinwatch_waves.preview(ctx.guild, criteria, ctx.author.id)
     candidates = "\n".join(discord_text("honeypot_joinwatch.commands.wave_candidate_row", uid=uid, getattr=getattr(ctx.guild.get_member(int(uid)), 'display_name', discord_text("honeypot_joinwatch.commands.member_not_cached"))) for uid in preview['targets'])
-    message = await ctx.send(embed=wave_embed(preview), view=WaveControlView(cog, preview), file=discord.File(io.BytesIO(candidates.encode('utf-8')), filename="wave-candidates.txt"), allowed_mentions=discord.AllowedMentions.none())
+    message = await send_private_reply(ctx, embed=wave_embed(preview), view=WaveControlView(cog, preview), file=discord.File(io.BytesIO(candidates.encode('utf-8')), filename="wave-candidates.txt"), allowed_mentions=discord.AllowedMentions.none())
     await cog._joinwatch_waves.attach_message(ctx.guild, preview['id'], ctx.channel.id, message.id)
 
 
@@ -716,7 +718,7 @@ async def history_rebuild(cog, ctx):
         added, known, undated = await cog._joinwatch_groups.rebuild_history(guild, members)
     except ValueError as error:
         raise commands.UserFeedbackCheckFailure(str(error)) from error
-    await ctx.send(
+    await send_private_reply(ctx,
         discord_text("honeypot_joinwatch.commands.joinwatch_history_added_from_current_join_dates", added=added, known=known, undated=undated)
     )
 
@@ -734,7 +736,7 @@ async def history_import(cog, ctx):
         result = await cog._joinwatch_groups.import_history(ctx.guild, payload)
     except (ValueError, TypeError) as error:
         raise commands.UserFeedbackCheckFailure(str(error)) from error
-    await ctx.send(discord_text("honeypot_joinwatch.commands.history_imported_observations_total_no_roles_were", imported=result['imported'], total=result['total']), allowed_mentions=discord.AllowedMentions.none())
+    await send_private_reply(ctx, discord_text("honeypot_joinwatch.commands.history_imported_observations_total_no_roles_were", imported=result['imported'], total=result['total']), allowed_mentions=discord.AllowedMentions.none())
 
 
 async def update_wave_message(cog, guild, record):
@@ -749,6 +751,6 @@ async def update_wave_message(cog, guild, record):
     channel = cog._get_text_channel_or_thread(guild, record.get("channel_id"))
     if channel is None or not cog._channel_is_private(guild, channel):
         return
-    message = await channel.fetch_message(record["message_id"])
-    await message.edit(embed=wave_embed(record), view=WaveControlView(cog, record), allowed_mentions=discord.AllowedMentions.none())
+    message = await for_bot(cog.bot).run(Priority.REPLY, channel.fetch_message, record["message_id"])
+    await for_bot(cog.bot).run(Priority.REPLY, message.edit, embed=wave_embed(record), view=WaveControlView(cog, record), allowed_mentions=discord.AllowedMentions.none())
     cog._wave_render_state[key] = observed, record["status"]

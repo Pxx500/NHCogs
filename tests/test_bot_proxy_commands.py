@@ -5,6 +5,7 @@ import types
 import unittest
 from unittest import mock
 
+from tests.harness import moderator_context
 from tests.test_bot_proxy_avatar import bot_proxy_avatar
 from tests.test_bot_proxy_workflow_manager import manager_module
 from tests.test_chatchart import load_nhmisc_module
@@ -53,7 +54,7 @@ class _Config:
 class BotProxyCommandTests(unittest.IsolatedAsyncioTestCase):
     async def test_toggle_assembles_the_real_manager_with_shared_reporting(self):
         guild = types.SimpleNamespace(id=10, default_role=object())
-        ctx = types.SimpleNamespace(
+        ctx = moderator_context(
             guild=guild,
             channel=types.SimpleNamespace(
                 permissions_for=lambda _role: types.SimpleNamespace(view_channel=False)
@@ -61,6 +62,7 @@ class BotProxyCommandTests(unittest.IsolatedAsyncioTestCase):
             send=mock.AsyncMock(),
         )
         cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = types.SimpleNamespace()
         cog.config = _Config()
         cog._support = make_support(types.SimpleNamespace(), cog.config, module=nhmisc)
         cog._bot_proxy_store = types.SimpleNamespace()
@@ -82,7 +84,7 @@ class BotProxyCommandTests(unittest.IsolatedAsyncioTestCase):
         self,
     ) -> None:
         guild = types.SimpleNamespace(id=10)
-        ctx = types.SimpleNamespace(
+        ctx = moderator_context(
             guild=guild,
             channel=types.SimpleNamespace(id=30),
             send=mock.AsyncMock(),
@@ -92,6 +94,7 @@ class BotProxyCommandTests(unittest.IsolatedAsyncioTestCase):
             set_enabled=mock.AsyncMock(),
         )
         cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = types.SimpleNamespace()
         cog._ensure_bot_proxy = mock.Mock(return_value=manager)
         cog._channel_allows_everyone = mock.Mock(return_value=False)
 
@@ -108,6 +111,7 @@ class BotProxyCommandTests(unittest.IsolatedAsyncioTestCase):
     async def test_toggle_configuration_is_not_read_publicly(self) -> None:
         guild = types.SimpleNamespace(id=10)
         ctx = types.SimpleNamespace(
+            bot=types.SimpleNamespace(),
             guild=guild,
             channel=types.SimpleNamespace(id=30),
             send=mock.AsyncMock(),
@@ -117,6 +121,7 @@ class BotProxyCommandTests(unittest.IsolatedAsyncioTestCase):
             set_enabled=mock.AsyncMock(),
         )
         cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = types.SimpleNamespace()
         cog._ensure_bot_proxy = mock.Mock(return_value=manager)
         cog._channel_allows_everyone = mock.Mock(return_value=True)
 
@@ -128,6 +133,7 @@ class BotProxyCommandTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_public_create_does_not_reveal_disabled_state(self) -> None:
         ctx = types.SimpleNamespace(
+            bot=types.SimpleNamespace(),
             guild=types.SimpleNamespace(id=10),
             channel=types.SimpleNamespace(id=40),
             author=types.SimpleNamespace(id=20),
@@ -140,6 +146,7 @@ class BotProxyCommandTests(unittest.IsolatedAsyncioTestCase):
             create_session=mock.AsyncMock(),
         )
         cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = types.SimpleNamespace()
         cog._ensure_bot_proxy = mock.Mock(return_value=manager)
         cog._channel_allows_everyone = mock.Mock(return_value=True)
 
@@ -154,7 +161,7 @@ class BotProxyCommandTests(unittest.IsolatedAsyncioTestCase):
         self,
     ) -> None:
         guild = types.SimpleNamespace(id=10)
-        ctx = types.SimpleNamespace(
+        ctx = moderator_context(
             guild=guild,
             channel=types.SimpleNamespace(id=30),
             author=types.SimpleNamespace(id=20),
@@ -169,6 +176,7 @@ class BotProxyCommandTests(unittest.IsolatedAsyncioTestCase):
             create_session=mock.AsyncMock(),
         )
         cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = types.SimpleNamespace()
         cog._ensure_bot_proxy = mock.Mock(return_value=manager)
         cog._channel_allows_everyone = mock.Mock(return_value=False)
 
@@ -181,12 +189,13 @@ class BotProxyCommandTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_deleteclosed_configuration_can_be_shown_and_changed(self) -> None:
         config = _Config()
-        ctx = types.SimpleNamespace(
+        ctx = moderator_context(
             guild=types.SimpleNamespace(id=10),
             channel=types.SimpleNamespace(id=20),
             send=mock.AsyncMock(),
         )
         cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = types.SimpleNamespace()
         cog.config = config
         cog._channel_allows_everyone = mock.Mock(return_value=False)
 
@@ -203,6 +212,7 @@ class BotProxyCommandTests(unittest.IsolatedAsyncioTestCase):
         events = []
         delete = mock.AsyncMock(side_effect=lambda: events.append("delete"))
         ctx = types.SimpleNamespace(
+            bot=types.SimpleNamespace(),
             guild=guild,
             channel=channel,
             author=author,
@@ -216,6 +226,7 @@ class BotProxyCommandTests(unittest.IsolatedAsyncioTestCase):
             ),
         )
         cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = types.SimpleNamespace()
         cog._ensure_bot_proxy = mock.Mock(return_value=manager)
         cog._channel_allows_everyone = mock.Mock(return_value=False)
 
@@ -229,7 +240,7 @@ class BotProxyCommandTests(unittest.IsolatedAsyncioTestCase):
         config = _Config()
         guild = types.SimpleNamespace(id=10, me=object(), default_role=object())
         invocation_channel = types.SimpleNamespace(id=30)
-        ctx = types.SimpleNamespace(
+        ctx = moderator_context(
             guild=guild,
             channel=invocation_channel,
             send=mock.AsyncMock(),
@@ -249,6 +260,7 @@ class BotProxyCommandTests(unittest.IsolatedAsyncioTestCase):
             permissions_for=lambda _member: permissions,
         )
         cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = types.SimpleNamespace()
         cog.config = config
         cog._channel_allows_everyone = mock.Mock(return_value=False)
 
@@ -262,11 +274,13 @@ class BotProxyCommandTests(unittest.IsolatedAsyncioTestCase):
         config = _Config()
         guild = types.SimpleNamespace(id=10, me=object(), default_role=object())
         ctx = types.SimpleNamespace(
+            bot=types.SimpleNamespace(),
             guild=guild,
             channel=types.SimpleNamespace(id=99),
             send=mock.AsyncMock(),
         )
         cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = types.SimpleNamespace()
         cog.config = config
         cog._channel_allows_everyone = mock.Mock(return_value=True)
 
@@ -299,6 +313,7 @@ class BotProxyCommandTests(unittest.IsolatedAsyncioTestCase):
         config = _Config()
         config.values["bot_proxy_delete_closed_sessions"] = True
         cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = types.SimpleNamespace()
         cog._bot_proxy_store = store
         cog.config = config
         cog.bot = types.SimpleNamespace(
@@ -336,6 +351,7 @@ class BotProxyCommandTests(unittest.IsolatedAsyncioTestCase):
             remove_active_session=mock.AsyncMock(),
         )
         cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = types.SimpleNamespace()
         cog._bot_proxy_store = store
         cog.config = _Config()
         cog.bot = types.SimpleNamespace(

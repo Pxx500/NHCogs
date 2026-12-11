@@ -6,6 +6,7 @@ from itertools import chain
 
 import discord
 
+from NHCogs.command_reply import send_followup
 from NHCogs.messages import message as msg
 
 from .catalog import PREVIEW_LENGTH
@@ -239,7 +240,7 @@ class CommandResults(discord.ui.LayoutView):
                                   page=page, catalog=self.catalog, ping=self.ping)
             view.message_interaction = interaction
             if self.is_finished():
-                await interaction.followup.send(STALE_PAGE_MESSAGE, ephemeral=True)
+                await send_followup(interaction, STALE_PAGE_MESSAGE, ephemeral=True)
                 return
             # Retire this view before discord.py registers its replacement for the same message
             self.stop()
@@ -247,7 +248,7 @@ class CommandResults(discord.ui.LayoutView):
             try:
                 await interaction.edit_original_response(view=view, allowed_mentions=discord.AllowedMentions.none())
             except discord.NotFound:
-                await interaction.followup.send(STALE_PAGE_MESSAGE, ephemeral=True)
+                await send_followup(interaction, STALE_PAGE_MESSAGE, ephemeral=True)
             except discord.HTTPException:
                 await self.cog.remove_cc_message(interaction)
                 raise
@@ -263,7 +264,8 @@ class CommandResults(discord.ui.LayoutView):
         try:
             command = await self.cog.cc_lookup(interaction, name)
             if command is None:
-                await interaction.followup.send(
+                await send_followup(
+                    interaction,
                     msg("custom_commands.slash.no_match"), ephemeral=True
                 )
             else:

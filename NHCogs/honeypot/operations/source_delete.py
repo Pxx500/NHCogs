@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING
 
 import discord
 
+from NHCogs.discord_admission import Priority, for_bot
+
 from .. import detection_runtime
 from ..detection_cases import DeleteStatus
 from .context import OperationContext, OperationOutcome
@@ -34,13 +36,15 @@ async def source_delete_handler(
         )
     else:
         try:
-            message = await channel.fetch_message(int(message_id))
+            message = await for_bot(cog.bot).run(Priority.ENFORCEMENT, channel.fetch_message, int(message_id))
         except discord.NotFound:
             result = detection_runtime.DeleteResult(
                 DeleteStatus.ALREADY_GONE, 1, None
             )
         else:
-            result = await detection_runtime.delete_message(message)
+            result = await detection_runtime.delete_message(
+                cog.bot, message, priority=Priority.ENFORCEMENT
+            )
     result_value = result.status.value
     # Shared settlement learns partial results from returned outcomes, so keep
     # the observed status for every ordinary failure after it becomes available.

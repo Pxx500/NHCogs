@@ -6,6 +6,7 @@ from typing import Any
 
 import discord
 
+from ..discord_admission import Priority, for_bot
 from .models import Ticket
 from .presentation import (
     automatic_review_notification,
@@ -36,7 +37,8 @@ class DiscordTicketProjection:
     ) -> int:
         channel = self._cached_channel(ticket.channel_id)
         try:
-            message = await channel.send(
+            message = await for_bot(self._bot).run_message(
+                Priority.BACKGROUND, ticket.channel_id, channel.send,
                 self._ticket_content(ticket, reviewer_github=reviewer_github),
                 view=self._ticket_view(ticket),
                 allowed_mentions=discord.AllowedMentions.none(),
@@ -52,11 +54,7 @@ class DiscordTicketProjection:
         if not callable(history):
             raise ProjectionUnavailable("Discord channel history is unavailable")
         prefix = f"githubtickets:{ticket.public_token}:"
-        async for message in history(
-            after=ticket.created_at - RECOVERY_LOOKBACK,
-            oldest_first=True,
-            limit=100,
-        ):
+        for message in await self._recent_messages(history, ticket.channel_id, ticket.created_at):
             if self._is_bot_authored(message) and self._has_custom_id(message, prefix):
                 return int(message.id)
         return None
@@ -66,14 +64,14 @@ class DiscordTicketProjection:
             return None
         channel = await self._recovery_channel(ticket.channel_id)
         try:
-            message = await channel.fetch_message(ticket.message_id)
+            message = await for_bot(self._bot).run(Priority.BACKGROUND, channel.fetch_message, ticket.message_id)
         except discord.NotFound as error:
             raise ProjectionNotFound from error
         thread = getattr(message, "thread", None)
         if thread is not None:
             return int(thread.id)
         try:
-            thread = await self._bot.fetch_channel(ticket.message_id)
+            thread = await for_bot(self._bot).run(Priority.BACKGROUND, self._bot.fetch_channel, ticket.message_id)
         except discord.NotFound:
             return None
         return int(thread.id)
@@ -89,7 +87,10 @@ class DiscordTicketProjection:
                 )
             message = partial_message(message_id)
         try:
-            thread = await message.create_thread(name=thread_name(ticket.pr_title))
+            thread = await for_bot(self._bot).run_scoped(
+                Priority.BACKGROUND, ("threads", ticket.channel_id), message.create_thread,
+                name=thread_name(ticket.pr_title)
+            )
         except discord.NotFound as error:
             raise ProjectionNotFound from error
         self._sent_messages.pop(message_id, None)
@@ -105,7 +106,8 @@ class DiscordTicketProjection:
             raise ProjectionNotFound
         message = self._partial_message(ticket.channel_id, ticket.message_id)
         try:
-            await message.edit(
+            await for_bot(self._bot).run_scoped(
+                Priority.BACKGROUND, ("edit-message", ticket.channel_id), message.edit,
                 content=self._ticket_content(
                     ticket,
                     reviewer_github=reviewer_github,
@@ -139,7 +141,10 @@ class DiscordTicketProjection:
             replied_user=False,
         )
         try:
-            await thread.send(content, allowed_mentions=allowed_mentions)
+            await for_bot(self._bot).run_message(
+                Priority.BACKGROUND if automatic else Priority.REPLY, thread_id,
+                thread.send, content, allowed_mentions=allowed_mentions,
+            )
         except discord.NotFound as error:
             raise ProjectionNotFound from error
 
@@ -161,20 +166,24 @@ class DiscordTicketProjection:
             if automatic
             else direct_review_notification(target_mention)
         )
-        async for message in history(
-            after=reserved_at - RECOVERY_LOOKBACK,
-            oldest_first=True,
-            limit=100,
-        ):
+        for message in await self._recent_messages(history, thread_id, reserved_at):
             if self._is_bot_authored(message) and message.content == expected:
                 return message.created_at
         return None
+
+    async def _recent_messages(self, history, channel_id, since):
+        async def read_page():
+            return [message async for message in history(
+                after=since - RECOVERY_LOOKBACK, oldest_first=True, limit=100,
+            )]
+
+        return await for_bot(self._bot).run_scoped(Priority.BACKGROUND, ("history", channel_id), read_page)
 
     async def delete_message(self, channel_id: int, message_id: int) -> None:
         self._sent_messages.pop(message_id, None)
         message = self._partial_message(channel_id, message_id)
         try:
-            await message.delete()
+            await for_bot(self._bot).run(Priority.BACKGROUND, message.delete)
         except discord.NotFound as error:
             raise ProjectionNotFound from error
 
@@ -182,11 +191,11 @@ class DiscordTicketProjection:
         thread = self._bot.get_channel(thread_id)
         if thread is None:
             try:
-                thread = await self._bot.fetch_channel(thread_id)
+                thread = await for_bot(self._bot).run(Priority.BACKGROUND, self._bot.fetch_channel, thread_id)
             except discord.NotFound as error:
                 raise ProjectionNotFound from error
         try:
-            await thread.delete()
+            await for_bot(self._bot).run(Priority.BACKGROUND, thread.delete)
         except discord.NotFound as error:
             raise ProjectionNotFound from error
 
@@ -208,7 +217,7 @@ class DiscordTicketProjection:
         if channel is not None:
             return channel
         try:
-            return await self._bot.fetch_channel(channel_id)
+            return await for_bot(self._bot).run(Priority.BACKGROUND, self._bot.fetch_channel, channel_id)
         except discord.NotFound as error:
             raise ProjectionNotFound from error
 

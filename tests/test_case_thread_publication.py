@@ -1529,7 +1529,7 @@ class ThreadBackedCasePublicationTests(unittest.IsolatedAsyncioTestCase):
     async def test_archived_case_thread_is_reopened_before_publication(self):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                honeypot.Honeypot(_Bot(), _operational_support())
+                cog = honeypot.Honeypot(_Bot(), _operational_support())
                 thread = SimpleNamespace(
                     archived=True,
                     locked=True,
@@ -1537,7 +1537,7 @@ class ThreadBackedCasePublicationTests(unittest.IsolatedAsyncioTestCase):
                 )
                 thread.edit.return_value = thread
 
-                active = await honeypot.review_publication._activate_detection_case_thread(thread)
+                active = await honeypot.review_publication._activate_detection_case_thread(cog, thread)
 
                 self.assertIs(active, thread)
                 thread.edit.assert_awaited_once_with(
@@ -1549,10 +1549,10 @@ class ThreadBackedCasePublicationTests(unittest.IsolatedAsyncioTestCase):
     async def test_terminal_case_thread_is_locked_and_archived(self):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                honeypot.Honeypot(_Bot(), _operational_support())
+                cog = honeypot.Honeypot(_Bot(), _operational_support())
                 thread = SimpleNamespace(edit=mock.AsyncMock())
 
-                await honeypot.review_publication._finalize_detection_case_thread(thread)
+                await honeypot.review_publication._finalize_detection_case_thread(cog, thread)
 
                 thread.edit.assert_awaited_once_with(
                     archived=True,

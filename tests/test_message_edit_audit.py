@@ -1,5 +1,9 @@
+import asyncio
+import sqlite3
 import unittest
 from contextlib import ExitStack
+from importlib import import_module
+from time import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -22,7 +26,8 @@ def _channel(channel_id, *, private=True, send_messages=True, embed_links=True):
             view_channel=member is _BOT_MEMBER or not private,
             send_messages=send_messages, embed_links=embed_links,
         ),
-        send=AsyncMock(),
+        send=AsyncMock(return_value=SimpleNamespace(id=1, guild=SimpleNamespace(id=10),
+                                                   channel=SimpleNamespace(id=channel_id))),
     )
 
 
@@ -38,8 +43,10 @@ class MessageEditAuditTests(unittest.IsolatedAsyncioTestCase):
             id=10, me=_BOT_MEMBER, default_role=object(),
             get_channel={20: self.destination, 21: self.red_modlog}.get,
         )
-        self.bot = SimpleNamespace(cog_disabled_in_guild=AsyncMock(return_value=False))
+        self.bot = SimpleNamespace(cog_disabled_in_guild=AsyncMock(return_value=False), get_guild={10: self.guild}.get)
         self.subject = self.module.NHModeration(self.bot, _operational_support())
+        self.subject.audit.outbox.open()
+        self.addCleanup(self.subject.audit.outbox.close)
         self.settings = self.subject.config.guild(self.guild)
         self.before = SimpleNamespace(
             author=SimpleNamespace(
@@ -52,6 +59,7 @@ class MessageEditAuditTests(unittest.IsolatedAsyncioTestCase):
         self.after = SimpleNamespace(id=40, content="current content", jump_url=(
             "https://discord.com/channels/10/30/40"
         ))
+        self.guild.get_channel_or_thread = {30: self.before.channel}.get
 
     async def set_event(self, **overrides):
         await self.settings.set_raw(
@@ -60,6 +68,31 @@ class MessageEditAuditTests(unittest.IsolatedAsyncioTestCase):
 
     async def dispatch(self):
         await self.subject.on_audit_message_edit(self.before, self.after)
+        await self.flush()
+
+    async def flush(self):
+        store = self.subject.audit.outbox
+        with patch.object(store, "_clock", return_value=time() + 11):
+            for route in store.schedule(set(), 2)[0]:
+                await self.subject.audit._dispatch_message(*route)
+
+    async def test_two_edits_make_one_post_after_restart_and_keep_both_comparisons(self):
+        await self.set_event()
+        await self.subject.on_audit_message_edit(self.before, self.after)
+        self.before.content = self.after.content
+        self.after.content = "final revision"
+        await self.subject.on_audit_message_edit(self.before, self.after)
+        self.destination.send.assert_not_awaited()
+        self.subject.audit.outbox.close()
+        self.subject = self.module.NHModeration(self.bot, _operational_support())
+        self.subject.audit.outbox.open()
+        self.addCleanup(self.subject.audit.outbox.close)
+        await self.flush()
+        self.destination.send.assert_awaited_once()
+        description = self.destination.send.await_args.kwargs["embed"].description
+        self.assertIn("**Before** previous @everyone content\n**After** current content", description)
+        self.assertIn("**Before** current content\n**After** final revision", description)
+        self.assertEqual(description.count(self.after.jump_url), 2)
 
     async def test_embed_shows_before_after_and_link_without_pings(self):
         await self.set_event(color=0x284456)
@@ -70,13 +103,50 @@ class MessageEditAuditTests(unittest.IsolatedAsyncioTestCase):
         rendered = " ".join((embed.description, *(field.value for field in embed.fields)))
         for expected in (self.before.content, self.after.jump_url, "60", "30"):
             self.assertIn(expected, rendered)
-        self.assertIn(f"**Before**\n{self.before.content}\n\n**After**\n{self.after.content}", rendered)
+        self.assertIn(f"**Before** {self.before.content}\n**After** {self.after.content}", rendered)
         self.assertEqual(embed.color, 0x284456)
-        self.assertEqual(len(embed.fields), 4)
-        self.assertIn("Test member (60)", embed.author.name)
+        self.assertEqual(embed.fields, [])
+        self.assertEqual(rendered.count("<@60>"), 1)
+        self.assertIn("(`60`)", rendered)
+        self.assertEqual(rendered.count("<#30>"), 1)
         mentions = kwargs["allowed_mentions"]
         self.assertFalse(mentions.everyone or mentions.roles or mentions.users)
         self.red_modlog.send.assert_not_awaited()
+
+    async def test_destination_made_public_while_waiting_does_not_receive_queued_edit(self):
+        await self.set_event()
+        admission = import_module("NHCogs.discord_admission")
+        gate = admission.for_bot(self.bot)
+        occupied = asyncio.Event()
+        release = asyncio.Event()
+
+        async def hold():
+            occupied.set()
+            await release.wait()
+
+        blocker = asyncio.create_task(gate.run_scoped(admission.Priority.AUDIT, ("messages", 20), hold))
+        await occupied.wait()
+        ready = asyncio.Event()
+        original = gate.run_scoped
+
+        async def enqueue(*args, **kwargs):
+            ready.set()
+            return await original(*args, **kwargs)
+
+        try:
+            with patch.object(gate, "run_scoped", enqueue):
+                edit = asyncio.create_task(self.dispatch())
+                await asyncio.wait_for(ready.wait(), 2)
+                self.guild.get_channel = {20: _channel(20, private=False)}.get
+                with self.assertLogs("red.NHModeration.audit", "WARNING") as logged:
+                    release.set()
+                    await asyncio.wait_for(edit, 2)
+            self.guild.get_channel(20).send.assert_not_awaited()
+            self.destination.send.assert_not_awaited()
+            self.assertNotIn(self.before.content, str(logged.output))
+        finally:
+            release.set()
+            await blocker
 
     async def test_missing_and_public_routes_do_not_disclose_content(self):
         with patch.object(
@@ -107,7 +177,6 @@ class MessageEditAuditTests(unittest.IsolatedAsyncioTestCase):
         embed = self.destination.send.await_args.kwargs["embed"]
         self.assertEqual(embed.color, 0)
         self.assertIn(emoji, embed.description)
-        self.assertNotIn(emoji, embed.author.name)
 
     async def test_plaintext_keeps_link_and_disables_mentions(self):
         for embeds, embed_permission in ((False, True), (True, False)):
@@ -119,7 +188,7 @@ class MessageEditAuditTests(unittest.IsolatedAsyncioTestCase):
                 content = self.destination.send.await_args.args[0]
                 self.assertIn(self.before.content, content)
                 self.assertIn(self.after.jump_url, content)
-                self.assertIn(f"**After**\n{self.after.content}", content)
+                self.assertIn(f"**After** {self.after.content}", content)
 
     async def test_long_versions_share_space_and_keep_the_link(self):
         for embeds, limit in ((True, 4096), (False, 2000)):
@@ -130,13 +199,13 @@ class MessageEditAuditTests(unittest.IsolatedAsyncioTestCase):
                 sent = self.destination.send.await_args
                 if embeds:
                     body = sent.kwargs["embed"].description
-                    self.assertTrue(any(self.after.jump_url in field.value for field in sent.kwargs["embed"].fields))
+                    self.assertIn(self.after.jump_url, body)
                 else:
                     body = sent.args[0]
                     self.assertIn(self.after.jump_url, body)
                 self.assertLessEqual(len(body), limit)
-                self.assertIn("x" * 700 if before else "**Before**\nNo text", body)
-                self.assertIn("y" * 700 if after else "**After**\nNo text", body)
+                self.assertIn("x" * 700 if before else "**Before** No text", body)
+                self.assertIn("y" * 700 if after else "**After** No text", body)
                 if len(before) + len(after) > limit:
                     self.assertIn("…", body)
                 else:
@@ -174,3 +243,56 @@ class MessageEditAuditTests(unittest.IsolatedAsyncioTestCase):
         self.guild.get_channel = {20: self.destination}.get
         await self.dispatch()
         self.destination.send.assert_awaited_once()
+
+    async def test_long_emoji_edits_fit_discords_plain_text_limit(self):
+        await self.set_event(embeds=False)
+        self.before.content = "🐟" * 1500
+        self.after.content = "🦈" * 1500
+        await self.dispatch()
+        content = self.destination.send.await_args.args[0]
+        self.assertLessEqual(len(content.encode("utf-16-le")), 4000)
+        self.assertIn("🐟", content)
+        self.assertIn("🦈", content)
+        self.assertIn(self.after.jump_url, content)
+
+    async def test_color_change_preserves_an_accepted_private_edit(self):
+        await self.set_event(color=0x284456)
+        await self.subject.on_audit_message_edit(self.before, self.after)
+        await self.set_event(color=0)
+        await self.flush()
+        self.destination.send.assert_awaited_once()
+        self.assertEqual(self.destination.send.await_args.kwargs["embed"].color, 0x284456)
+
+    async def test_storage_and_intake_failures_are_counted_without_message_text(self):
+        await self.set_event()
+        audit = self.subject.audit
+        reporter = self.subject.report_operational_error = AsyncMock()
+        with patch.object(audit.outbox, "collect", side_effect=sqlite3.OperationalError("database or disk is full")):
+            await self.subject.on_audit_message_edit(self.before, self.after)
+        self.assertEqual(audit.unaccepted[10], 1)
+        self.assertIn("storage is full", str(reporter.await_args.kwargs["error"]))
+        self.assertNotIn(self.before.content, str(reporter.await_args))
+        with patch("NHCogs.nhmoderation.audit.MAX_INTAKE_HANDLERS", 0):
+            await self.subject.on_audit_message_edit(self.before, self.after)
+        self.assertEqual(audit.unaccepted[10], 2)
+        await self.flush()
+        self.destination.send.assert_not_awaited()
+
+    async def test_dm_edit_during_storage_outage_skips_guild_diagnostics(self):
+        audit = self.subject.audit
+        audit._storage_offline = True
+        dm = SimpleNamespace(id=123, guild=None)
+        await self.subject.on_audit_message_edit(dm, dm)
+        self.assertEqual(dict(audit.unaccepted), {})
+
+    async def test_embed_permission_lost_before_sending_uses_plain_text_for_a_fitting_post(self):
+        await self.set_event()
+        await self.subject.on_audit_message_edit(self.before, self.after)
+        self.destination = _channel(20, embed_links=False)
+        self.guild.get_channel = {20: self.destination}.get
+        await self.flush()
+        self.destination.send.assert_awaited_once()
+        body = self.destination.send.await_args.args[0]
+        self.assertIn(self.before.content, body)
+        self.assertIn(self.after.content, body)
+        self.assertIn(self.after.jump_url, body)

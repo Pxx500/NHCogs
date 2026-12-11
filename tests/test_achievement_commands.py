@@ -7,6 +7,7 @@ import unittest
 from types import ModuleType, SimpleNamespace
 from unittest import mock
 
+from tests.harness import moderator_context
 from tests.test_forum_autopin import make_support
 from tests.test_gate_proof_flow import _load_achievement_views
 from tests.test_gatecount import nhmisc
@@ -103,6 +104,7 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
     async def test_successful_achievement_create_emits_one_moderation_log(self):
         guild = SimpleNamespace(id=1)
         ctx = SimpleNamespace(
+            bot=SimpleNamespace(),
             guild=guild,
             author=SimpleNamespace(id=99),
             send=mock.AsyncMock(),
@@ -159,6 +161,7 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
             response=SimpleNamespace(defer=mock.AsyncMock(side_effect=defer)),
         )
         cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = SimpleNamespace()
         cog._achievement_store = SimpleNamespace(
             is_bootstrapped=mock.AsyncMock(side_effect=blocked_is_bootstrapped)
         )
@@ -537,6 +540,7 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
         )
         role = SimpleNamespace(id=123, mention="<@&123>")
         ctx = SimpleNamespace(
+            bot=SimpleNamespace(),
             guild=SimpleNamespace(id=1),
             author=SimpleNamespace(id=99),
             send=mock.AsyncMock(return_value=SimpleNamespace()),
@@ -597,6 +601,7 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
         cog = object.__new__(nhmisc.NHMisc)
         cog._achievement_store = store
         ctx = SimpleNamespace(
+            bot=SimpleNamespace(),
             guild=SimpleNamespace(id=1),
             send=mock.AsyncMock(),
         )
@@ -623,7 +628,7 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
         cog._achievement_store = store
         cog._require_private_achievement_channel = mock.Mock()
         cog._send_moderation_log = mock.AsyncMock(return_value=True)
-        ctx = SimpleNamespace(
+        ctx = moderator_context(
             guild=SimpleNamespace(id=1),
             author=SimpleNamespace(id=99),
             send=mock.AsyncMock(),
@@ -667,7 +672,7 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
             list_definitions=mock.AsyncMock(return_value=(unbound, bound)),
         )
         cog._require_private_achievement_channel = mock.Mock()
-        ctx = SimpleNamespace(
+        ctx = moderator_context(
             guild=SimpleNamespace(id=1),
             send=mock.AsyncMock(),
         )
@@ -731,7 +736,7 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
         )
         cog._achievement_store = store
         cog._send_moderation_log = mock.AsyncMock()
-        ctx = SimpleNamespace(guild=guild, channel=channel, send=mock.AsyncMock())
+        ctx = moderator_context(guild=guild, channel=channel, send=mock.AsyncMock())
 
         with mock.patch.object(nhmisc.discord, "File", _CapturedFile, create=True):
             await nhmisc.NHMisc.achievement_missingproofs(cog, ctx)
@@ -799,7 +804,7 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
             is_bootstrapped=mock.AsyncMock(return_value=True),
             list_missing_stargate_proofs=mock.AsyncMock(return_value={999: (1,)}),
         )
-        ctx = SimpleNamespace(guild=guild, channel=channel, send=mock.AsyncMock())
+        ctx = moderator_context(guild=guild, channel=channel, send=mock.AsyncMock())
 
         await nhmisc.NHMisc.achievement_missingproofs(cog, ctx)
 
@@ -833,7 +838,7 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
             _nhcogs_gateway_grants={"members": True},
         )
         cog._achievement_store = store
-        ctx = SimpleNamespace(guild=guild, channel=channel, send=mock.AsyncMock())
+        ctx = SimpleNamespace(bot=SimpleNamespace(), guild=guild, channel=channel, send=mock.AsyncMock())
 
         with self.assertRaisesRegex(
             nhmisc.commands.UserFeedbackCheckFailure,
@@ -877,7 +882,7 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
             _nhcogs_gateway_grants={"members": False},
         )
         cog._achievement_store = store
-        ctx = SimpleNamespace(guild=guild, channel=channel, send=mock.AsyncMock())
+        ctx = moderator_context(guild=guild, channel=channel, send=mock.AsyncMock())
 
         with self.assertRaisesRegex(
             nhmisc.commands.UserFeedbackCheckFailure,
@@ -906,7 +911,7 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
         cog = object.__new__(nhmisc.NHMisc)
         cog._achievement_store = store
         cog._require_private_achievement_export_channel = mock.Mock()
-        ctx = SimpleNamespace(guild=SimpleNamespace(id=1))
+        ctx = SimpleNamespace(bot=SimpleNamespace(), guild=SimpleNamespace(id=1))
 
         with self.assertRaisesRegex(
             nhmisc.commands.UserFeedbackCheckFailure,
@@ -920,6 +925,7 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
         cog = object.__new__(nhmisc.NHMisc)
         cog._channel_is_public = mock.Mock(return_value=True)
         ctx = SimpleNamespace(
+            bot=SimpleNamespace(),
             channel=SimpleNamespace(id=10),
             guild=SimpleNamespace(id=1),
         )
@@ -943,6 +949,7 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
         )
         cog = object.__new__(nhmisc.NHMisc)
         ctx = SimpleNamespace(
+            bot=SimpleNamespace(),
             channel=channel,
             guild=SimpleNamespace(id=1, default_role=default_role, me=bot_member),
         )
@@ -956,7 +963,7 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
     def test_achievement_keys_are_refused_in_public_channels(self):
         cog = object.__new__(nhmisc.NHMisc)
         cog._channel_is_public = mock.Mock(return_value=True)
-        ctx = SimpleNamespace()
+        ctx = SimpleNamespace(bot=SimpleNamespace())
 
         with self.assertRaisesRegex(
             nhmisc.commands.UserFeedbackCheckFailure,
@@ -979,7 +986,7 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
         cog._achievement_store = store
         cog._require_private_achievement_channel = mock.Mock()
         message = object()
-        ctx = SimpleNamespace(
+        ctx = moderator_context(
             guild=SimpleNamespace(id=1),
             author=SimpleNamespace(id=42),
             send=mock.AsyncMock(return_value=message),
@@ -1202,6 +1209,7 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
         cog._send_moderation_log = mock.AsyncMock(return_value=True)
         role = SimpleNamespace(id=123, mention="<@&123>")
         ctx = SimpleNamespace(
+            bot=SimpleNamespace(),
             guild=SimpleNamespace(id=1),
             author=SimpleNamespace(id=99),
             send=mock.AsyncMock(),
@@ -1240,6 +1248,7 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
         )
         message = SimpleNamespace()
         ctx = SimpleNamespace(
+            bot=SimpleNamespace(),
             guild=guild,
             author=author,
             send=mock.AsyncMock(return_value=message),
@@ -1329,9 +1338,9 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
                 }
                 guild = SimpleNamespace(
                     id=1,
-                    get_member=members.get,
+                    get_member={10: members[10], 11: members[11]}.get,
                     get_role=roles.get,
-                    fetch_member=mock.AsyncMock(),
+                    fetch_member=mock.AsyncMock(return_value=members[12]),
                 )
                 store = SimpleNamespace(
                     list_definitions=mock.AsyncMock(return_value=(definition,)),
@@ -1341,6 +1350,7 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
                     ),
                 )
                 cog = object.__new__(nhmisc.NHMisc)
+                cog.bot = SimpleNamespace()
                 cog._achievement_store = store
                 cog._role_analytics_users_with_roles = mock.AsyncMock(
                     return_value=((10, 12), (11,))
@@ -1360,11 +1370,14 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
                     render_embed=mock.Mock(return_value=SimpleNamespace()),
                 )
 
-                await cog._confirm_achievement_role_replace(
-                    interaction,
-                    view,
-                    remove_old=remove_old,
-                )
+                gate = nhmisc.for_bot(cog.bot)
+                with mock.patch.object(gate, "run", wraps=gate.run) as admitted:
+                    await cog._confirm_achievement_role_replace(
+                        interaction, view, remove_old=remove_old,
+                    )
+
+                admitted.assert_any_await(nhmisc.Priority.BACKGROUND, guild.fetch_member, 12)
+                guild.fetch_member.assert_awaited_once_with(12)
 
                 store.replace_role.assert_awaited_once_with(
                     1,
@@ -1556,6 +1569,7 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
             projected_users_for_boolean=mock.AsyncMock(return_value=(10,)),
         )
         cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = SimpleNamespace()
         cog._achievement_store = store
         cog._role_analytics_users_with_roles = mock.AsyncMock(
             return_value=((10,), ())
@@ -1603,6 +1617,7 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
             list_definitions=mock.AsyncMock(return_value=(definition,)),
         )
         ctx = SimpleNamespace(
+            bot=SimpleNamespace(),
             guild=SimpleNamespace(id=1),
             send=mock.AsyncMock(),
         )
@@ -1626,7 +1641,7 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
             bot=False,
             top_role=staff_role,
             roles=[default_role, staff_role],
-            edit=mock.AsyncMock(),
+            add_roles=mock.AsyncMock(),
         )
         guild = SimpleNamespace(
             id=1,
@@ -1687,6 +1702,7 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
             list_definitions=mock.AsyncMock(return_value=definitions),
         )
         cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = SimpleNamespace()
         cog._achievement_store = store
         cog._fetch_gate_increment_source = mock.AsyncMock(return_value=source)
         cog._send_moderation_log = mock.AsyncMock(return_value=True)
@@ -1704,8 +1720,8 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
             ("solo_gater", "all_quests", "speedrun"),
         )
         self.assertEqual(
-            {role.id for role in member.edit.await_args.kwargs["roles"]},
-            {staff_role.id, solo_role.id},
+            member.add_roles.await_args.args,
+            (solo_role,),
         )
         interaction.delete_original_response.assert_awaited_once_with()
         cog._send_moderation_log.assert_awaited_once()
@@ -1724,6 +1740,33 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(allowed_mentions.everyone)
         self.assertFalse(allowed_mentions.replied_user)
 
+    async def test_rollback_of_partial_grant_preserves_existing_award_and_unrelated_roles(self):
+        roles = [SimpleNamespace(id=role_id) for role_id in (51, 52, 53)]
+        definitions = [SimpleNamespace(role_id=role.id, key=str(role.id)) for role in roles]
+        member = SimpleNamespace(
+            id=10, roles=[SimpleNamespace(id=99)],
+            add_roles=mock.AsyncMock(side_effect=[None, None, nhmisc.discord.Forbidden()]),
+            remove_roles=mock.AsyncMock(),
+        )
+        guild = SimpleNamespace(id=1, default_role=SimpleNamespace(id=0),
+                                get_role={role.id: role for role in roles}.get)
+        source = SimpleNamespace(id=3, channel=SimpleNamespace(id=2), guild=guild)
+        cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = SimpleNamespace()
+        cog._achievement_store = SimpleNamespace(
+            grant_boolean=mock.AsyncMock(side_effect=[
+                SimpleNamespace(created=created) for created in (False, True, True)
+            ]),
+            revoke_booleans=mock.AsyncMock(),
+        )
+
+        result = await cog._grant_achievements_to_member(source, member, definitions, roles)
+
+        self.assertEqual(result, ((), 1, True))
+        cog._achievement_store.revoke_booleans.assert_awaited_once_with(1, (10,), ("52", "53"))
+        member.remove_roles.assert_awaited_once()
+        self.assertEqual(member.remove_roles.await_args.args, (roles[1],))
+
     async def test_grant_partial_failure_is_recorded_without_a_ping(self):
         default_role = SimpleNamespace(id=0, position=0)
         solo_role = SimpleNamespace(
@@ -1737,7 +1780,7 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
             bot=False,
             top_role=SimpleNamespace(position=1),
             roles=[default_role],
-            edit=mock.AsyncMock(side_effect=nhmisc.discord.Forbidden()),
+            add_roles=mock.AsyncMock(side_effect=nhmisc.discord.Forbidden()),
         )
         guild = SimpleNamespace(
             id=1,
@@ -1775,6 +1818,7 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
             ),
         )
         cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = SimpleNamespace()
         cog._achievement_store = store
         cog._fetch_gate_increment_source = mock.AsyncMock(return_value=source)
         cog._send_moderation_log = mock.AsyncMock(return_value=True)
@@ -1836,7 +1880,7 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
     async def test_revoke_updates_database_before_removing_projected_role(self):
         effects = []
 
-        async def record_role_edit(**_kwargs):
+        async def record_role_edit(role, **_kwargs):
             effects.append("discord")
 
         async def record_revocation(*_args, **_kwargs):
@@ -1853,7 +1897,7 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
             id=10,
             top_role=SimpleNamespace(position=1),
             roles=[default_role, solo_role],
-            edit=mock.AsyncMock(side_effect=record_role_edit),
+            remove_roles=mock.AsyncMock(side_effect=record_role_edit),
         )
         guild = SimpleNamespace(
             id=1,
@@ -1879,13 +1923,14 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
             render_embed=mock.Mock(),
         )
         cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = SimpleNamespace()
         cog._achievement_store = store
         cog._send_moderation_log = mock.AsyncMock(return_value=True)
         interaction = self._interaction(guild)
 
         await cog._confirm_achievement_revoke(interaction, view)
 
-        self.assertEqual(member.edit.await_args.kwargs["roles"], [])
+        self.assertEqual(member.remove_roles.await_args.args, (solo_role,))
         self.assertEqual(effects, ["database", "discord"])
         store.revoke_booleans.assert_awaited_once_with(
             guild.id,
@@ -1909,7 +1954,7 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
             id=10,
             top_role=SimpleNamespace(position=1),
             roles=[default_role, solo_role],
-            edit=mock.AsyncMock(side_effect=nhmisc.discord.Forbidden()),
+            remove_roles=mock.AsyncMock(side_effect=nhmisc.discord.Forbidden()),
         )
         guild = SimpleNamespace(
             id=1,
@@ -1935,6 +1980,7 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
             render_embed=mock.Mock(),
         )
         cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = SimpleNamespace()
         cog._achievement_store = store
         cog._send_moderation_log = mock.AsyncMock(return_value=True)
         cog._send_error_notice = mock.AsyncMock(return_value=None)
@@ -2032,6 +2078,7 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
             audit_logs=audit_logs,
         )
         cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = SimpleNamespace()
         cog._send_guild_alert = mock.AsyncMock(return_value=True)
         previous_action = getattr(nhmisc.discord, "AuditLogAction", None)
         nhmisc.discord.AuditLogAction = SimpleNamespace(member_role_update=object())
@@ -2054,14 +2101,14 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_guild_alert_enables_only_requested_user_mention(self):
         guild = SimpleNamespace(id=1)
-        channel = SimpleNamespace(id=2)
+        channel = SimpleNamespace(id=2, send=mock.AsyncMock())
         user = SimpleNamespace(id=42)
         config = SimpleNamespace(alert_channel=mock.AsyncMock(return_value=2))
         cog = object.__new__(nhmisc.NHMisc)
         cog.config = SimpleNamespace(guild=mock.Mock(return_value=config))
         cog._support = make_support(SimpleNamespace(), cog.config, module=nhmisc)
+        await cog._support.log_config.guild(guild).alert_channel.set(channel.id)
         cog._support.get_log_channel = mock.Mock(return_value=channel)
-        cog._support.send_log_message = mock.AsyncMock(return_value=object())
 
         delivered = await cog._send_guild_alert(
             guild,
@@ -2070,7 +2117,7 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
         )
 
         self.assertTrue(delivered)
-        allowed_mentions = cog._support.send_log_message.await_args.kwargs[
+        allowed_mentions = channel.send.await_args.kwargs[
             "allowed_mentions"
         ]
         self.assertEqual(allowed_mentions.users, [user])
@@ -2102,6 +2149,7 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
             projected_users_for_boolean=mock.AsyncMock(return_value=()),
         )
         cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = SimpleNamespace()
         cog._achievement_store = store
         cog._authorized_gate_role_edits = {}
         cog._edit_achievement_roles = mock.AsyncMock()

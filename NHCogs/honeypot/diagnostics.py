@@ -14,6 +14,7 @@ import discord
 from redbot.core import commands
 from redbot.core.utils.chat_formatting import box, pagify
 
+from NHCogs.command_reply import send_private_reply, send_reply
 from NHCogs.messages import message as discord_text
 
 from . import channel_routing, joinwatch_state
@@ -132,7 +133,7 @@ async def honeypot_mod_stats(cog, ctx: commands.Context) -> None:
             lines.append("")
         lines.append(f"{section}:")
         lines.extend(f"  {label}: {value}" for label, value in values)
-    await ctx.send(discord_text("honeypot.diagnostics.honeypot_stats") + box("\n".join(lines)))
+    await send_reply(ctx, discord_text("honeypot.diagnostics.honeypot_stats") + box("\n".join(lines)))
 
 
 async def honeypot_stats(cog, ctx: commands.Context) -> None:
@@ -148,13 +149,13 @@ async def honeypot_stats(cog, ctx: commands.Context) -> None:
         discord_text("honeypot.diagnostics.sent_for_review", reviewed=stats['reviewed']),
         discord_text("honeypot.diagnostics.automated_protections", automated_protections=automated_protections),
     ]
-    await ctx.send(discord_text("honeypot.diagnostics.server_safety_stats") + box("\n".join(lines)))
+    await send_reply(ctx, discord_text("honeypot.diagnostics.server_safety_stats") + box("\n".join(lines)))
 
 
 async def honeypot_reset_stats(cog, ctx: commands.Context) -> None:
     """Reset stored honeypot statistics."""
     await cog.config.guild(ctx.guild).stats.set(DEFAULT_STATS.copy())
-    await ctx.send(discord_text("honeypot.diagnostics.stats_reset"))
+    await send_reply(ctx, discord_text("honeypot.diagnostics.stats_reset"))
 
 
 def _verify_detection_case_evidence_directory(cog) -> None:
@@ -692,7 +693,7 @@ def _render_doctor_results(
 async def honeypot_doctor(cog, ctx: commands.Context) -> None:
     """Check honeypot configuration and required permissions."""
     if not cog._channel_is_private(ctx.guild, ctx.channel):
-        await ctx.send(discord_text("honeypot.diagnostics.run_this_command_in_a_private_moderator"))
+        await send_reply(ctx, discord_text("honeypot.diagnostics.run_this_command_in_a_private_moderator"))
         return
     raw_config = await cog.config.guild(ctx.guild).all()
     guild_settings = GuildSettings.from_mapping(raw_config)
@@ -701,7 +702,7 @@ async def honeypot_doctor(cog, ctx: commands.Context) -> None:
     )
     me = ctx.guild.me
     if me is None:
-        await ctx.send(discord_text("honeypot.diagnostics.honeypot_doctor_i_couldn_t_check_my"))
+        await send_reply(ctx, discord_text("honeypot.diagnostics.honeypot_doctor_i_couldn_t_check_my"))
         return
 
     honeypot_channels = tuple(
@@ -729,4 +730,4 @@ async def honeypot_doctor(cog, ctx: commands.Context) -> None:
     ]
     results.extend(await _run_doctor_checks(checks))
     for page in _render_doctor_results(results):
-        await ctx.send(page)
+        await send_private_reply(ctx, page)

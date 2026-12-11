@@ -23,12 +23,19 @@ usage tracking for join records. The emoji command requires Add Reactions and Re
 in the command channel.
 
 The edit log shows the text before and after each cached edit with a link to the message. An empty version is labeled `No text`. Long versions are shortened to fit in one entry. The deletion log
-records cached text and attachment names. Neither log sends attachment files. Public destinations receive deletions only from sources visible to everyone. Private threads are excluded.
-The edit listener writes a console diagnostic if its private destination is unavailable.
-Other listeners report the routing problem through the configured operational error
-reporting path, which limits repeated alerts for the same route. These diagnostics omit message contents.
+records cached text and attachment names. Both logs show the author mention, user ID and source channel together.
+An uncached deletion shows the message ID when cache-only logging is disabled. Neither log sends attachment files. Public destinations receive deletions only from sources visible to everyone. Private threads are excluded.
+If the private edit channel is missing, public or unwritable, the bot skips the edit and writes a console diagnostic without message content.
+For other events, the bot reports a missing destination through the configured error channel. When the destination exists but the bot temporarily lacks permission to send, it queues the event and retries until delivery or expiry.
+
+The first audit entry opens a ten-second window. Later activity does not extend it. A post can group different events for one subject or the same event type for up to three subjects. Each post holds up to five records. A full post, a change of source, destination, audience or display settings, or Discord's message length limit starts a new group. Some events, including invite and image entries, stay separate.
+
+For example, a member who joins and receives three roles can appear in one post when those events share a destination. Role additions and removals appear in order. Each change shows its moderator and private reason when available. If evidence identifying a moderator is ambiguous, their name is omitted.
+
+The publisher checks the configured destination, audience, ignore settings and permissions again before sending. Accepted entries survive a reload. If Discord may have accepted a post, the bot can retry with the same send identifier within 30 seconds of its first attempt. Once the post is held, retries stop and later posts continue automatically. If Discord later shows the bot its own message with the matching identifier in the expected server and channel, the bot removes the saved copy. Otherwise the record expires 24 hours after intake. This process requires no moderator action. `[p]nhmod audit queue` optionally shows counts in a private channel. See the [upgrade and rollback instructions](../../tools/discord-delivery-replay/README.md#upgrade-and-rollback) when switching versions.
+
 Ignoring a category also ignores its channels and threads. Ignoring a moderator suppresses events
-attributed to that moderator. Public command logs show the command name and omit arguments.
+attributed to that moderator. If Discord cannot identify who deleted a message or changed a role, the audit entry shows the change without naming a moderator. Grouped command entries identify each caller. Public command logs show the command name and omit arguments.
 Private destinations can also receive full command text, audit reasons and invite codes.
 
 Event identifiers are case-insensitive:
@@ -43,14 +50,6 @@ Event identifiers are case-insensitive:
 
 Use only one event logger per guild during cutover.
 
-Role changes for the same member are combined within a one-second window when the
-destination, audit actor and reason match. The log shows additions and removals in the
-order they occurred. When Discord does not provide a matching actor, the role change
-gets its own entry. Pending role records survive a restart and are delivered with the
-same Discord nonce on retry. Delivery retries when the guild is temporarily unavailable or the bot
-cannot send to the destination. If the event is disabled or the destination changes while
-a record is waiting, delivery stops and the operational error channel receives a
-diagnostic.
 
 ## Installation
 
@@ -98,6 +97,7 @@ Names are resolved only from the Discord cache. The command does not call `fetch
 | `[p]nhmod` | Show the NHModeration command overview |
 | `[p]nhmod status` | Show private migration, historical coverage, synchronization, and schedule health |
 | `[p]nhmod audit` | Show audit commands and, in private channels, one row per event with its status, destination and format overrides, followed by ignored entries |
+| `[p]nhmod audit queue` | In a private channel, show this server’s waiting and held post counts, oldest age, pending data size, entries rejected since reload and the previous role queue count. If storage is unavailable, show the intake rejection count since reload |
 | `[p]nhmod audit toggle <true\|false> <events...>` | Turn logging for selected events on or off |
 | `[p]nhmod audit all <true\|false>` | Turn logging for all events on or off |
 | `[p]nhmod audit channel <event>` | Show the destination for an event from a private channel |
@@ -266,6 +266,8 @@ operational errors. Public output never includes raw exceptions, audit IDs, case
 source keys, reasons, or database identifiers.
 
 ## Stored data and deletion
+
+Pending audit posts in `audit-delivery.sqlite` can contain message text before and after edits, deleted text and attachment names, command text, reasons and user, moderator, source and destination IDs. The bot stores the event time, target audience, send identifier and retry state with each pending post. Delivery confirmation removes the local copy. Undelivered records expire 24 hours after collection, including records awaiting confirmation. The publisher prunes overdue content on startup and during operation. Guild removal clears that server’s pending posts. Red user-data deletion removes pending records identified with the user as the subject or actor. Discord controls retention of messages already sent.
 
 Gallery channel IDs, the exempt role ID, and the deletion delay are stored per server in the `gallery` table of the shared `NHCogs/settings.sqlite` database. The gallery does not store messages or attachments.
 

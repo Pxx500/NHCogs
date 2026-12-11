@@ -484,7 +484,7 @@ class CleanupCommandAdapterTests(unittest.IsolatedAsyncioTestCase):
                         cleanup_channel=mock.AsyncMock(return_value=result),
                     )
                     cog = managed.Cleanup(object(), SimpleNamespace(), honeypot)
-                    ctx = SimpleNamespace(send=mock.AsyncMock())
+                    ctx = SimpleNamespace(bot=SimpleNamespace(), send=mock.AsyncMock())
 
                     await managed.Cleanup.cleanup_messages.callback(cog, ctx, 25)
 
@@ -503,7 +503,7 @@ class CleanupCommandAdapterTests(unittest.IsolatedAsyncioTestCase):
                         cleanup_user=mock.AsyncMock(return_value=result),
                     )
                     cog = managed.Cleanup(object(), SimpleNamespace(), honeypot)
-                    ctx = SimpleNamespace(send=mock.AsyncMock())
+                    ctx = SimpleNamespace(bot=SimpleNamespace(), send=mock.AsyncMock())
 
                     await managed.Cleanup.cleanup_user.callback(cog, ctx, 123456, 10)
 
@@ -528,6 +528,7 @@ class CleanupCommandAdapterTests(unittest.IsolatedAsyncioTestCase):
                     nhmisc = SimpleNamespace(report_operational_error=mock.AsyncMock())
                     cog = managed.Cleanup(object(), nhmisc, honeypot)
                     ctx = SimpleNamespace(
+                        bot=SimpleNamespace(),
                         guild=SimpleNamespace(id=100),
                         channel=SimpleNamespace(id=200),
                         message=SimpleNamespace(id=300),
@@ -555,6 +556,7 @@ class CleanupCommandAdapterTests(unittest.IsolatedAsyncioTestCase):
                     )
                     cog = managed.Cleanup(object(), SimpleNamespace(), honeypot)
                     ctx = SimpleNamespace(
+                        bot=SimpleNamespace(),
                         message=SimpleNamespace(
                             reference=SimpleNamespace(message_id=12345678901234567)
                         ),
@@ -579,6 +581,7 @@ class CleanupCommandAdapterTests(unittest.IsolatedAsyncioTestCase):
                     )
                     cog = managed.Cleanup(object(), SimpleNamespace(), honeypot)
                     ctx = SimpleNamespace(
+                        bot=SimpleNamespace(),
                         message=SimpleNamespace(
                             reference=SimpleNamespace(message_id=12345678901234567)
                         ),
@@ -604,6 +607,7 @@ class CleanupCommandAdapterTests(unittest.IsolatedAsyncioTestCase):
                     )
                     cog = managed.Cleanup(object(), SimpleNamespace(), honeypot)
                     ctx = SimpleNamespace(
+                        bot=SimpleNamespace(),
                         message=SimpleNamespace(reference=None),
                         send=mock.AsyncMock(),
                     )

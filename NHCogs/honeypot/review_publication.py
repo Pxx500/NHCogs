@@ -22,6 +22,7 @@ from uuid import UUID, uuid4
 import discord
 
 from NHCogs.account_snapshot import account_snapshot
+from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as discord_text
 
 from . import detection_runtime
@@ -260,7 +261,7 @@ async def _delete_detection_case_publications(cog, guild_id: int, case_id: str) 
     summary = None
     if parent is not None and job.summary_message_id is not None:
         try:
-            summary = await parent.fetch_message(job.summary_message_id)
+            summary = await for_bot(cog.bot).run(Priority.BACKGROUND, parent.fetch_message, job.summary_message_id)
         except discord.NotFound:
             summary = None
 
@@ -269,7 +270,7 @@ async def _delete_detection_case_publications(cog, guild_id: int, case_id: str) 
         fetch_thread = getattr(summary, "fetch_thread", None)
         if callable(fetch_thread):
             try:
-                thread = await fetch_thread()
+                thread = await for_bot(cog.bot).run(Priority.BACKGROUND, fetch_thread)
             except discord.NotFound:
                 thread = None
     if thread is None and job.thread_id is not None:
@@ -277,7 +278,7 @@ async def _delete_detection_case_publications(cog, guild_id: int, case_id: str) 
 
     if thread is not None:
         try:
-            await thread.delete(reason=discord_text("honeypot_case_review.publication.honeypot_user_data_deletion"))
+            await for_bot(cog.bot).run(Priority.BACKGROUND, thread.delete, reason=discord_text("honeypot_case_review.publication.honeypot_user_data_deletion"))
         except discord.NotFound:
             pass
     for channel_id, message_id in job.legacy_publications:
@@ -287,13 +288,13 @@ async def _delete_detection_case_publications(cog, guild_id: int, case_id: str) 
         if legacy_channel is None:
             continue
         try:
-            legacy_message = await legacy_channel.fetch_message(message_id)
-            await legacy_message.delete()
+            legacy_message = await for_bot(cog.bot).run(Priority.BACKGROUND, legacy_channel.fetch_message, message_id)
+            await for_bot(cog.bot).run(Priority.BACKGROUND, legacy_message.delete)
         except discord.NotFound:
             pass
     if summary is not None:
         try:
-            await summary.delete()
+            await for_bot(cog.bot).run(Priority.BACKGROUND, summary.delete)
         except discord.NotFound:
             pass
 
@@ -783,7 +784,7 @@ async def _compensate_case_publication(cog, case_id: str, channel_id: int, messa
     delete = getattr(message, "delete", None)
     if callable(delete):
         try:
-            await delete()
+            await for_bot(cog.bot).run(Priority.BACKGROUND, delete)
             return
         except discord.NotFound:
             return
@@ -818,8 +819,8 @@ async def _retry_detection_orphan_publications(cog) -> None:
         if channel is None:
             continue
         try:
-            message = await channel.fetch_message(message_id)
-            await message.delete()
+            message = await for_bot(cog.bot).run(Priority.BACKGROUND, channel.fetch_message, message_id)
+            await for_bot(cog.bot).run(Priority.BACKGROUND, message.delete)
         except discord.NotFound:
             pass
         except discord.HTTPException as error:
@@ -927,7 +928,7 @@ async def _upsert_case_timeline_text(
             )
         try:
             message = thread.get_partial_message(publication.message_id)
-            await message.edit(**edit_kwargs)
+            await for_bot(cog.bot).run(Priority.BACKGROUND, message.edit, **edit_kwargs)
             await asyncio.to_thread(
                 cog._case_store.record_timeline_render,
                 publication.logical_key,
@@ -948,14 +949,14 @@ async def _upsert_case_timeline_text(
             and publication.revision >= evidence_revision
         ):
             return
-        message = await thread.fetch_message(publication.message_id)
+        message = await for_bot(cog.bot).run(Priority.BACKGROUND, thread.fetch_message, publication.message_id)
         if evidence_batch and publication.revision < evidence_revision:
             edit_kwargs["attachments"] = _case_timeline_discord_files(
                 evidence_batch
             )
         else:
             edit_kwargs.pop("attachments", None)
-        await message.edit(**edit_kwargs)
+        await for_bot(cog.bot).run(Priority.BACKGROUND, message.edit, **edit_kwargs)
         await asyncio.to_thread(
             cog._case_store.record_timeline_render,
             publication.logical_key,
@@ -970,7 +971,7 @@ async def _upsert_case_timeline_text(
     if evidence_batch:
         send_kwargs["files"] = _case_timeline_discord_files(evidence_batch)
     try:
-        message = await thread.send(
+        message = await for_bot(cog.bot).send_message(Priority.BACKGROUND, thread,
             content,
             **send_kwargs,
             allowed_mentions=discord.AllowedMentions.none(),
@@ -1010,7 +1011,7 @@ async def _ensure_detection_case_thread(cog, snapshot, summary_message):
     thread = None
     if callable(fetch_thread):
         try:
-            thread = await fetch_thread()
+            thread = await for_bot(cog.bot).run(Priority.REPLY, fetch_thread)
         except discord.NotFound:
             thread = None
     if thread is None:
@@ -1018,7 +1019,7 @@ async def _ensure_detection_case_thread(cog, snapshot, summary_message):
         if not callable(create_thread):
             raise RuntimeError(discord_text("honeypot_case_review.publication.detection_case_summary_cannot_create_a_thread"))
         try:
-            thread = await create_thread(
+            thread = await for_bot(cog.bot).run(Priority.REPLY, create_thread,
                 name=f"case-{snapshot.case.user_id}",
                 auto_archive_duration=1440,
                 reason=discord_text("honeypot_case_review.publication.honeypot_detection_case"),
@@ -1027,7 +1028,7 @@ async def _ensure_detection_case_thread(cog, snapshot, summary_message):
             if not callable(fetch_thread):
                 raise
             try:
-                thread = await fetch_thread()
+                thread = await for_bot(cog.bot).run(Priority.REPLY, fetch_thread)
             except discord.NotFound as fetch_error:
                 raise create_error from fetch_error
     parent = getattr(summary_message, "channel", None)
@@ -1046,27 +1047,27 @@ async def _ensure_detection_case_thread(cog, snapshot, summary_message):
         delete = getattr(thread, "delete", None)
         if callable(delete):
             try:
-                await delete(reason=discord_text("honeypot_case_review.publication.honeypot_user_data_deletion"))
+                await for_bot(cog.bot).run(Priority.BACKGROUND, delete, reason=discord_text("honeypot_case_review.publication.honeypot_user_data_deletion"))
             except discord.NotFound:
                 pass
         raise
     return thread
 
 
-async def _activate_detection_case_thread(thread):
+async def _activate_detection_case_thread(cog, thread):
     if not getattr(thread, "archived", False) and not getattr(
         thread, "locked", False
     ):
         return thread
-    return await thread.edit(
+    return await for_bot(cog.bot).run(Priority.BACKGROUND, thread.edit,
         archived=False,
         locked=False,
         reason=discord_text("honeypot_case_review.publication.honeypot_detection_case_update"),
     )
 
 
-async def _finalize_detection_case_thread(thread) -> None:
-    await thread.edit(
+async def _finalize_detection_case_thread(cog, thread) -> None:
+    await for_bot(cog.bot).run(Priority.BACKGROUND, thread.edit,
         archived=True,
         locked=True,
         reason=discord_text("honeypot_case_review.publication.honeypot_detection_case_resolved"),
@@ -1235,7 +1236,7 @@ async def _publish_case_timeline(
                 ):
                     continue
                 try:
-                    published = await thread.fetch_message(evidence.message_id)
+                    published = await for_bot(cog.bot).run(Priority.BACKGROUND, thread.fetch_message, evidence.message_id)
                     existing_attachments = getattr(
                         published, "attachments", None
                     )
@@ -1245,10 +1246,10 @@ async def _publish_case_timeline(
                         and len(existing_attachments) == len(batch)
                     )
                     if same_batch:
-                        await published.edit(view=view)
+                        await for_bot(cog.bot).run(Priority.BACKGROUND, published.edit, view=view)
                     else:
                         files = _case_timeline_discord_files(batch)
-                        await published.edit(
+                        await for_bot(cog.bot).run(Priority.BACKGROUND, published.edit,
                             content=content,
                             attachments=files,
                             view=view,
@@ -1273,8 +1274,8 @@ async def _publish_case_timeline(
                     and evidence.revision >= evidence_revision
                 ):
                     continue
-                published = await thread.fetch_message(evidence.message_id)
-                await published.edit(view=view)
+                published = await for_bot(cog.bot).run(Priority.BACKGROUND, thread.fetch_message, evidence.message_id)
+                await for_bot(cog.bot).run(Priority.BACKGROUND, published.edit, view=view)
                 await asyncio.to_thread(
                     cog._case_store.record_timeline_render,
                     evidence.logical_key,
@@ -1285,7 +1286,7 @@ async def _publish_case_timeline(
                 continue
             files = _case_timeline_discord_files(batch)
             try:
-                published = await thread.send(
+                published = await for_bot(cog.bot).send_message(Priority.BACKGROUND, thread,
                     content,
                     files=files,
                     view=view,
@@ -1323,10 +1324,10 @@ async def _publish_case_timeline(
             ):
                 continue
             try:
-                published = await thread.fetch_message(obsolete.message_id)
+                published = await for_bot(cog.bot).run(Priority.BACKGROUND, thread.fetch_message, obsolete.message_id)
             except discord.NotFound:
                 continue
-            await published.edit(
+            await for_bot(cog.bot).run(Priority.BACKGROUND, published.edit,
                 content=obsolete_content,
                 attachments=[],
                 view=None,
@@ -1507,7 +1508,7 @@ async def _publish_detection_case_serial(
                     snapshot = await asyncio.to_thread(cog._case_store.get_case, case_id)
     if existing is not None:
         try:
-            await existing.edit(embed=embed, view=view)
+            await for_bot(cog.bot).run(Priority.REPLY, existing.edit, embed=embed, view=view)
         except discord.NotFound:
             cleared = await asyncio.to_thread(
                 cog._case_store.clear_review_message,
@@ -1521,7 +1522,7 @@ async def _publish_detection_case_serial(
                 )
         else:
             thread = await _ensure_detection_case_thread(cog, snapshot, existing)
-            thread = await _activate_detection_case_thread(thread)
+            thread = await _activate_detection_case_thread(cog, thread)
             await _publish_case_timeline(cog,
                 snapshot,
                 thread,
@@ -1529,7 +1530,7 @@ async def _publish_detection_case_serial(
                 message_sequence=message_sequence,
             )
             if resolved:
-                await _finalize_detection_case_thread(thread)
+                await _finalize_detection_case_thread(cog, thread)
             return
     if channel is None:
         raise RuntimeError(
@@ -1544,7 +1545,7 @@ async def _publish_detection_case_serial(
             _renew_case_publication_claim(cog, case_id, "primary", token)
         )
         try:
-            sent = await channel.send(
+            sent = await for_bot(cog.bot).send_message(Priority.REPLY, channel,
                 embed=embed,
                 view=view,
                 nonce=UUID(case_id).int & ((1 << 63) - 1),
@@ -1580,10 +1581,10 @@ async def _publish_detection_case_serial(
                     guild, snapshot.case.review_channel_id
                 )
                 if winner_channel is not None:
-                    winner_message = await winner_channel.fetch_message(
+                    winner_message = await for_bot(cog.bot).run(Priority.REPLY, winner_channel.fetch_message,
                         snapshot.case.review_message_id
                     )
-                    await winner_message.edit(embed=embed, view=view)
+                    await for_bot(cog.bot).run(Priority.REPLY, winner_message.edit, embed=embed, view=view)
                     summary_message = winner_message
                 break
             remaining = deadline - loop.time()
@@ -1596,13 +1597,13 @@ async def _publish_detection_case_serial(
             guild, snapshot.case.review_channel_id
         )
         if destination is not None:
-            summary_message = await destination.fetch_message(
+            summary_message = await for_bot(cog.bot).run(Priority.REPLY, destination.fetch_message,
                 snapshot.case.review_message_id
             )
     if summary_message is None:
         raise RuntimeError(discord_text("honeypot_case_review.publication.detection_case_summary_publication_is_unavailable"))
     thread = await _ensure_detection_case_thread(cog, snapshot, summary_message)
-    thread = await _activate_detection_case_thread(thread)
+    thread = await _activate_detection_case_thread(cog, thread)
     await _publish_case_timeline(cog,
         snapshot,
         thread,
@@ -1610,7 +1611,7 @@ async def _publish_detection_case_serial(
         message_sequence=message_sequence,
     )
     if resolved:
-        await _finalize_detection_case_thread(thread)
+        await _finalize_detection_case_thread(cog, thread)
 
 
 async def _renew_case_publication_claim(cog, case_id: str, slot: str, token: str) -> None:
@@ -1666,12 +1667,12 @@ async def _dismiss_case_review_prompt(cog, interaction: discord.Interaction) -> 
         )
 
 
-async def _case_review_error(interaction: discord.Interaction, message: str) -> None:
+async def _case_review_error(cog, interaction: discord.Interaction, message: str) -> None:
     response = interaction.response
     if not response.is_done():
         await response.send_message(message, ephemeral=True)
     else:
-        await interaction.followup.send(message, ephemeral=True)
+        await for_bot(cog.bot).run_interaction_reply(interaction.followup.send, message, ephemeral=True)
 
 
 async def _case_review_rerender(cog, case_id: str) -> None:
@@ -1813,14 +1814,14 @@ async def _case_review_bulk_interaction(
     feedback_items: tuple[CaseFeedbackItem, ...] = (),
 ) -> bool:
     if not _case_review_has_permission(interaction):
-        await _case_review_error(interaction, discord_text("honeypot_case_review.publication.you_do_not_have_permission_to_review"))
+        await _case_review_error(cog, interaction, discord_text("honeypot_case_review.publication.you_do_not_have_permission_to_review"))
         return False
     if action in {"tp", "fp"} and not confirmed:
         pending_feedback = _pending_feedback_items(feedback_items)
         try:
             validate_image_review_action(pending_feedback, action)
         except ValueError as error:
-            await _case_review_error(interaction, str(error))
+            await _case_review_error(cog, interaction, str(error))
             return False
         await interaction.response.send_message(
             discord_text("honeypot_case_review.publication.confirm_this_bulk_image_decision"),
@@ -1852,7 +1853,7 @@ async def _case_review_bulk_interaction(
         cog._schedule_case_review_followup(case_id)
         return True
     except (KeyError, ValueError) as error:
-        await _case_review_error(interaction, str(error))
+        await _case_review_error(cog, interaction, str(error))
         return False
 
 
@@ -1869,6 +1870,7 @@ async def _case_review_message_bulk_interaction(
 ) -> bool:
     if not _case_review_has_permission(interaction):
         await _case_review_error(
+            cog,
             interaction, discord_text("honeypot_case_review.publication.you_do_not_have_permission_to_review")
         )
         return False
@@ -1877,7 +1879,7 @@ async def _case_review_message_bulk_interaction(
         try:
             validate_image_review_action(pending_feedback, action)
         except ValueError as error:
-            await _case_review_error(interaction, str(error))
+            await _case_review_error(cog, interaction, str(error))
             return False
         await interaction.response.send_message(
             discord_text("honeypot_case_review.publication.confirm_this_message_s_image_decision"),
@@ -1911,7 +1913,7 @@ async def _case_review_message_bulk_interaction(
         cog._schedule_case_review_followup(case_id)
         return True
     except (KeyError, ValueError) as error:
-        await _case_review_error(interaction, str(error))
+        await _case_review_error(cog, interaction, str(error))
         return False
 
 
@@ -1923,6 +1925,7 @@ async def _case_review_moderation_interaction(
 ) -> bool:
     if not _case_review_has_action_permission(interaction, action):
         await _case_review_error(
+            cog,
             interaction, discord_text("honeypot_case_review.publication.you_do_not_have_permission_to_review")
         )
         return False
@@ -1980,7 +1983,7 @@ async def _case_review_moderation_interaction(
             raise ValueError(discord_text("honeypot_case_review.publication.moderator_action_failed"))
         return True
     except (KeyError, ValueError) as error:
-        await _case_review_error(interaction, str(error))
+        await _case_review_error(cog, interaction, str(error))
         return False
 
 
@@ -1988,7 +1991,7 @@ async def _case_review_attachment_interaction(
     cog, interaction: discord.Interaction, key: AttachmentKey, action: str
 ) -> None:
     if not _case_review_has_permission(interaction):
-        await _case_review_error(interaction, discord_text("honeypot_case_review.publication.you_do_not_have_permission_to_review"))
+        await _case_review_error(cog, interaction, discord_text("honeypot_case_review.publication.you_do_not_have_permission_to_review"))
         return
     await _case_review_defer(interaction)
     try:
@@ -2000,7 +2003,7 @@ async def _case_review_attachment_interaction(
         )
         cog._schedule_case_review_followup(key.case_id)
     except (KeyError, ValueError) as error:
-        await _case_review_error(interaction, str(error))
+        await _case_review_error(cog, interaction, str(error))
 
 
 async def _case_review_individual_prompt(
@@ -2011,7 +2014,7 @@ async def _case_review_individual_prompt(
     message_sequence: int | None = None,
 ) -> None:
     if not _case_review_has_permission(interaction):
-        await _case_review_error(interaction, discord_text("honeypot_case_review.publication.you_do_not_have_permission_to_review"))
+        await _case_review_error(cog, interaction, discord_text("honeypot_case_review.publication.you_do_not_have_permission_to_review"))
         return
     await interaction.response.defer(ephemeral=True, thinking=True)
     snapshot = await asyncio.to_thread(cog._case_store.get_case, case_id)

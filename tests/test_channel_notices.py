@@ -15,7 +15,7 @@ def world(module):
     guild.get_channel = lambda channel_id: channel if channel_id == channel.id else None
     channel.permissions_for = lambda _: SimpleNamespace(manage_messages=True, view_channel=True,
                                                          send_messages=True, read_message_history=True)
-    ctx = SimpleNamespace(guild=guild, author=member, message=SimpleNamespace(reply=mock.AsyncMock()),
+    ctx = SimpleNamespace(bot=SimpleNamespace(), guild=guild, author=member, message=SimpleNamespace(channel=channel, reply=mock.AsyncMock()),
                           send=mock.AsyncMock())
     subject = module.NHModeration(SimpleNamespace(user=SimpleNamespace(id=50)), _operational_support())
     interaction = SimpleNamespace(user=member, response=SimpleNamespace(defer=mock.AsyncMock(),
@@ -52,7 +52,7 @@ class ChannelNoticeTests(unittest.IsolatedAsyncioTestCase):
             for call in channel.send.await_args_list:
                 self.assertFalse(call.kwargs["allowed_mentions"].everyone or call.kwargs["allowed_mentions"].roles)
             channel.get_partial_message.assert_called_once_with(100)
-            reloaded = module.ChannelNotices(cog.config)
+            reloaded = module.ChannelNotices(cog.bot, cog.config)
             reloaded.load(await cog.config.all_guilds())
             self.assertEqual(reloaded.active[channel.id]["text"], body)
             await reloaded.clear(channel)
@@ -88,7 +88,7 @@ class ChannelNoticeTests(unittest.IsolatedAsyncioTestCase):
             for args in ((1,), (0, 3), (3, 0)):
                 with self.assertRaises(module.commands.UserFeedbackCheckFailure):
                     await update(cog, ctx, channel, *args)
-            reloaded = module.ChannelNotices(cog.config)
+            reloaded = module.ChannelNotices(cog.bot, cog.config)
             self.assertEqual(await reloaded.refresh_settings(other), (30, 5))
             self.assertEqual(await reloaded.refresh_settings(channel), (1, 2))
             channel.send.side_effect = [SimpleNamespace(id=n) for n in (100, 110, 120, 130)]

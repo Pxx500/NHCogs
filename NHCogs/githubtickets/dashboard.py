@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 
 import discord
 
+from NHCogs.command_reply import send_followup
 from NHCogs.messages import message as catalog_text
 
 from . import presentation
@@ -63,7 +64,8 @@ async def _send_interaction_failure(
     }
     try:
         if interaction.response.is_done():
-            await interaction.followup.send(
+            await send_followup(
+                interaction,
                 presentation.COULD_NOT_COMPLETE_ACTION,
                 **kwargs,
             )
@@ -488,7 +490,7 @@ async def _create_ticket_request(
     result = await create_ticket(request, actor_factory(interaction))
     if result.success:
         return True
-    await interaction.followup.send(result.response, ephemeral=True)
+    await send_followup(interaction, result.response, ephemeral=True)
     return False
 
 
@@ -968,7 +970,8 @@ class GitHubTicketsDashboard(_DashboardView):
         await interaction.response.defer()
         categories = await self._store.list_categories(self._guild_id)
         if not categories:
-            await interaction.followup.send(
+            await send_followup(
+                interaction,
                 presentation.NO_CATEGORIES_CONFIGURED,
                 ephemeral=True,
                 allowed_mentions=discord.AllowedMentions.none(),

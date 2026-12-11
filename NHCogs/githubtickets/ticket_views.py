@@ -6,6 +6,8 @@ from typing import TYPE_CHECKING
 
 import discord
 
+from NHCogs.command_reply import send_followup
+
 from . import presentation
 
 log = logging.getLogger(__name__)
@@ -70,14 +72,15 @@ class TicketControls(discord.ui.View):
                         message_id=getattr(getattr(interaction, "message", None), "id", None),
                     )
                     log.exception("GitHub Tickets control callback failed")
-                    await interaction.followup.send(
+                    await send_followup(
+                        interaction,
                         presentation.COULD_NOT_COMPLETE_ACTION,
                         ephemeral=True,
                     )
                     return
                 if result.success:
                     return
-                await interaction.followup.send(result.response, ephemeral=True)
+                await send_followup(interaction, result.response, ephemeral=True)
 
             button.callback = callback
             self.add_item(button)

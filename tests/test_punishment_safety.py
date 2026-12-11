@@ -631,7 +631,7 @@ class JoinwatchDryRunTests(unittest.IsolatedAsyncioTestCase):
                     joinwatch_pending_roles=lambda: _Store(pending_roles),
                     stats=lambda: _Store(stats),
                 )
-                moderator_channel = SimpleNamespace(send=mock.AsyncMock())
+                moderator_channel = SimpleNamespace(id=500, send=mock.AsyncMock())
                 bot = _Bot()
                 bot.guilds = [guild]
                 bot.owner_ids = ()

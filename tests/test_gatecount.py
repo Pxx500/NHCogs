@@ -234,7 +234,7 @@ class RoleAnalyticsCommandTestCase(unittest.IsolatedAsyncioTestCase):
 
         cog = object.__new__(nhmisc.NHMisc)
         cog._role_analytics_store = store
-        ctx = SimpleNamespace(guild=guild, send=mock.AsyncMock())
+        ctx = SimpleNamespace(bot=SimpleNamespace(), guild=guild, send=mock.AsyncMock())
         await command(cog, ctx)
         return ctx
 
@@ -284,7 +284,7 @@ class GatecountCommandTests(RoleAnalyticsCommandTestCase):
         await store.initialize()
         cog = object.__new__(nhmisc.NHMisc)
         cog._role_analytics_store = store
-        ctx = SimpleNamespace(guild=guild, send=mock.AsyncMock())
+        ctx = SimpleNamespace(bot=SimpleNamespace(), guild=guild, send=mock.AsyncMock())
 
         with self.assertRaisesRegex(
             commands.UserFeedbackCheckFailure,
@@ -299,7 +299,7 @@ class GatecountCommandTests(RoleAnalyticsCommandTestCase):
         counts[nhmisc.SINGLEPLAYER_GATE_COMPLETED_ROLE_ID] = 0
         missing_role_id = nhmisc.GATE_TIER_ROLE_IDS[1]
         del counts[missing_role_id]
-        ctx = SimpleNamespace(guild=_Guild(counts), send=mock.AsyncMock())
+        ctx = SimpleNamespace(bot=SimpleNamespace(), guild=_Guild(counts), send=mock.AsyncMock())
         cog = object.__new__(nhmisc.NHMisc)
 
         with self.assertRaisesRegex(
@@ -374,7 +374,7 @@ class TierDistributionCommandTests(RoleAnalyticsCommandTestCase):
         counts = dict.fromkeys(ALL_DISTRIBUTION_ROLE_IDS, 0)
         missing_role_id = nhmisc.GATE_TIER_ROLE_IDS[1]
         del counts[missing_role_id]
-        ctx = SimpleNamespace(guild=_Guild(counts), send=mock.AsyncMock())
+        ctx = SimpleNamespace(bot=SimpleNamespace(), guild=_Guild(counts), send=mock.AsyncMock())
         cog = object.__new__(nhmisc.NHMisc)
 
         with self.assertRaisesRegex(

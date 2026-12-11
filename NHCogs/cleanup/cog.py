@@ -8,6 +8,7 @@ from redbot.core import commands
 from redbot.core.commands import RawUserIdConverter
 
 from NHCogs.command_overview import send_group_overview
+from NHCogs.command_reply import send_reply
 from NHCogs.honeypot.cleanup import CleanupResult
 from NHCogs.messages import message as msg
 from NHCogs.messages import message_doc
@@ -220,9 +221,9 @@ class Cleanup(commands.Cog):
                 channel_id=ctx.channel.id,
                 message_id=ctx.message.id,
             )
-            await ctx.send(msg("cleanup.cog.failed"))
+            await send_reply(ctx, msg("cleanup.cog.failed"))
             return
-        await ctx.send(
+        await send_reply(ctx,
             result.public_message,
             delete_after=RESULT_TTL_SECONDS,
         )

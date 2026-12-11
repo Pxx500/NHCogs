@@ -347,6 +347,7 @@ class OperationalErrorReporterTests(unittest.IsolatedAsyncioTestCase):
             cog = object.__new__(nhmisc.NHMisc)
             cog._support = support
             ctx = SimpleNamespace(
+                bot=bot,
                 guild=guild,
                 channel=SimpleNamespace(id=200),
                 message=SimpleNamespace(id=300),

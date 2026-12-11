@@ -550,6 +550,10 @@ class GateIncrementStoreTests(unittest.IsolatedAsyncioTestCase):
             gate_increment_store.RecoveryAction.RETRY,
         )
         self.assertEqual(
+            gate_increment_store.classify_member_recovery(member, (5000, 5001, 5002)),
+            gate_increment_store.RecoveryAction.RETRY,
+        )
+        self.assertEqual(
             gate_increment_store.classify_member_recovery(member, (5001, 5002)),
             gate_increment_store.RecoveryAction.CONFLICT,
         )

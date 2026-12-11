@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from NHCogs.discord_admission import Priority
+
 from .. import detection_runtime
 from ..detection_cases import (
     OPERATION_RESULT_CHANNEL_UNAVAILABLE,
@@ -38,7 +40,7 @@ async def cached_purge_handler(
             error=RuntimeError("cached purge channel cannot resolve messages"),
         )
     result = await detection_runtime.delete_message(
-        get_partial_message(int(message_id))
+        cog.bot, get_partial_message(int(message_id)), priority=Priority.BACKGROUND
     )
     if result.status not in (
         DeleteStatus.DELETED,

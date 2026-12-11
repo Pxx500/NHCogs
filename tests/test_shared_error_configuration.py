@@ -68,16 +68,18 @@ def context(module, *, public=False):
         id=20, name="maintainer-errors", mention="<#20>", guild=guild,
         permissions_for=lambda role: SimpleNamespace(
             view_channel=public if role is default_role else True,
-            send_messages=True, attach_files=True,
+            send_messages=True, attach_files=True, manage_messages=role is member,
         ),
         send=mock.AsyncMock(),
     )
     guild.get_channel = lambda channel_id: channel if channel_id == channel.id else None
+    guild.unavailable = False
+    guild.get_channel_or_thread = guild.get_channel
     guild.get_member = lambda user_id: member if user_id == member.id else None
     bot = SimpleNamespace(get_guild=lambda _id: guild, get_channel=guild.get_channel)
     ctx = SimpleNamespace(
         guild=guild, bot=bot, channel=channel, send=mock.AsyncMock(), clean_prefix="!",
-        author=SimpleNamespace(guild_permissions=SimpleNamespace(manage_messages=True)),
+        author=SimpleNamespace(id=member.id, guild_permissions=SimpleNamespace(manage_messages=True)),
         command=module.OperationalSupport.errors,
     )
     return ctx, member

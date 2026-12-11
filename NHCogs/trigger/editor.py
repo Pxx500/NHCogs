@@ -6,6 +6,8 @@ from dataclasses import asdict, replace
 import discord
 from redbot.core import commands
 
+from NHCogs.command_reply import send_interaction_reply
+from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as msg
 
 from ..editor_threads import (
@@ -31,12 +33,7 @@ def channel_list(guild, channels):
 
 
 async def notice(interaction, text):
-    sender = (
-        interaction.followup.send
-        if interaction.response.is_done()
-        else interaction.response.send_message
-    )
-    await sender(text, ephemeral=True, allowed_mentions=QUIET)
+    await send_interaction_reply(interaction, text, ephemeral=True, allowed_mentions=QUIET)
 
 
 def rule_embed(guild, rule):
@@ -92,7 +89,7 @@ class Editor(discord.ui.View):
         self.draft = draft
         self.original = asdict(draft) if draft.id else None
         self.message = None
-        self.thread_activity = EditorThreadActivity()
+        self.thread_activity = EditorThreadActivity(cog.bot)
         self.closed = False
         self.submitting = False
         self.deadline = None
@@ -195,6 +192,7 @@ class Editor(discord.ui.View):
                 msg("trigger.editor.saved_subject", subject=subject, id=saved.id),
                 self.owner,
                 saved.revision,
+                support=self.cog.support,
             )
             if retained:
                 await self._archive(retained)
@@ -210,7 +208,7 @@ class Editor(discord.ui.View):
         try:
             await interaction.response.defer()
             self._close()
-            if not await delete_editor_thread(self.thread, msg("trigger.editor.cancel_reason")):
+            if not await delete_editor_thread(self.cog.bot, self.thread, msg("trigger.editor.cancel_reason")):
                 await self._archive(msg("trigger.editor.archive_error"))
         finally:
             self.submitting = False
@@ -232,11 +230,11 @@ class Editor(discord.ui.View):
     async def _archive(self, result):
         try:
             if self.message:
-                await self.message.edit(
+                await for_bot(self.cog.bot).run(Priority.REPLY, self.message.edit,
                     content=result, embed=None, view=None, allowed_mentions=QUIET
                 )
         finally:
-            await self.thread.edit(archived=True, locked=True)
+            await for_bot(self.cog.bot).run(Priority.BACKGROUND, self.thread.edit, archived=True, locked=True)
 
     def touch(self):
         if self.closed:

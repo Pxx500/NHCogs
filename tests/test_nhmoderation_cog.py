@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import mock
 
-from tests.harness import _isolated_honeypot_modules, _operational_support
+from tests.harness import _isolated_honeypot_modules, _operational_support, moderator_context
 
 
 class _OverviewEmbed:
@@ -49,13 +49,32 @@ def loaded_nhmoderation():
 
 
 class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
+    async def test_history_sync_releases_admission_between_pages(self):
+        with loaded_nhmoderation() as module:
+            guild = SimpleNamespace(id=20)
+            subject = module.NHModeration(SimpleNamespace(), _operational_support())
+
+            async def entries():
+                for index in range(7):
+                    yield index
+
+            gate = module.for_bot(subject.bot)
+            with (mock.patch.object(module, "AUDIT_BATCH_SIZE", 3),
+                  mock.patch.object(gate, "run_scoped", wraps=gate.run_scoped) as run):
+                pages = [page async for page in subject._history_pages(guild, "audit-log", entries())]
+            self.assertEqual(pages, [[0, 1, 2], [3, 4, 5], [6]])
+            self.assertEqual([call.args[:2] for call in run.await_args_list],
+                             [(module.Priority.BACKGROUND, ("audit-log", guild.id))] * 3)
+
     async def test_data_deletion_forwards_red_requester_without_erasing_semantics(self):
         with loaded_nhmoderation() as module:
             subject = object.__new__(module.NHModeration)
             subject.history = SimpleNamespace(delete_user_data=mock.AsyncMock())
+            subject.audit = SimpleNamespace(outbox=SimpleNamespace(io=mock.AsyncMock(), forget_user=mock.Mock()))
             for requester in ("user", "user_strict", "owner", "discord_deleted_user"):
                 await subject.red_delete_data_for_user(requester=requester, user_id=100)
                 subject.history.delete_user_data.assert_awaited_with(100, requester=requester)
+                subject.audit.outbox.io.assert_awaited_with(subject.audit.outbox.forget_user, 100)
 
     async def test_gateway_ban_retains_profile_and_available_activity(self):
         with loaded_nhmoderation() as module:
@@ -147,6 +166,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
             subject._require_private_channel = mock.Mock()
             subject._mark_operational_recovered = mock.AsyncMock()
             ctx = SimpleNamespace(
+                bot=SimpleNamespace(),
                 guild=SimpleNamespace(id=10),
                 send=mock.AsyncMock(),
                 clean_prefix="!",
@@ -178,7 +198,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
             subject = module.NHModeration(SimpleNamespace(), _operational_support())
             channel = SimpleNamespace(mention="<#20>", permissions_for=lambda _: SimpleNamespace(view_channel=False))
             guild = SimpleNamespace(id=10, name="Test Guild", default_role=object(), get_channel={20: channel}.get)
-            ctx = SimpleNamespace(guild=guild, channel=channel, command=module.NHModeration.nhmod_audit,
+            ctx = moderator_context(guild=guild, channel=channel, command=module.NHModeration.nhmod_audit,
                                   clean_prefix="!", send=mock.AsyncMock())
             discord = module.overview_embeds.__globals__["discord"]
             with (
@@ -214,7 +234,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
             subject._require_private_channel = mock.Mock()
             subject._mark_operational_recovered = mock.AsyncMock()
             guild = SimpleNamespace(id=10)
-            ctx = SimpleNamespace(guild=guild, send=mock.AsyncMock())
+            ctx = moderator_context(guild=guild, send=mock.AsyncMock())
             with mock.patch.object(module, "overview_embeds", return_value=[object()]):
                 await module.NHModeration.nhmod_filter_create.callback(subject, ctx, "default")
 
@@ -289,7 +309,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
             subject._message_filter_groups = {10: {"default": {"phrases": ["blocked phrase"], "mode": "all", "channels": []}}}
             subject._require_private_channel = mock.Mock()
             subject._mark_operational_recovered = mock.AsyncMock()
-            ctx = SimpleNamespace(
+            ctx = moderator_context(
                 guild=SimpleNamespace(id=10),
                 send=mock.AsyncMock(),
             )
@@ -324,7 +344,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
             subject = module.NHModeration(SimpleNamespace(), _operational_support())
             await subject._settings_store.initialize()
             guild = SimpleNamespace(id=10)
-            ctx = SimpleNamespace(guild=guild, clean_prefix="?", send=mock.AsyncMock())
+            ctx = SimpleNamespace(bot=SimpleNamespace(), guild=guild, clean_prefix="?", send=mock.AsyncMock())
             role = SimpleNamespace(id=42, mention="<@&42>", guild=guild)
             command = subject.nhmod_gallery_role.callback
             await command(subject, ctx, role=role)
@@ -347,6 +367,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
             )
             guild.get_channel = lambda channel_id: gallery if channel_id == gallery.id else None
             ctx = SimpleNamespace(
+                bot=SimpleNamespace(),
                 guild=guild,
                 channel=SimpleNamespace(permissions_for=lambda role: SimpleNamespace(view_channel=True)),
                 send=mock.AsyncMock(),
@@ -424,7 +445,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
     async def test_gallery_settings_survive_reload_and_cleanup_is_scoped_to_the_guild(self):
         with loaded_nhmoderation() as module:
             guild = SimpleNamespace(id=10)
-            ctx = SimpleNamespace(guild=guild, send=mock.AsyncMock())
+            ctx = SimpleNamespace(bot=SimpleNamespace(), guild=guild, send=mock.AsyncMock())
             subject = module.NHModeration(SimpleNamespace(), _operational_support())
             await subject._settings_store.initialize()
             await asyncio.gather(
@@ -434,7 +455,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
             )
             await subject._set_gallery_channel(SimpleNamespace(id=11), 21, enabled=True)
 
-            restarted = module.NHModeration(SimpleNamespace(), _operational_support())
+            restarted = module.NHModeration(SimpleNamespace(wait_until_red_ready=asyncio.Event().wait), _operational_support())
             restarted._weekly_scheduler = mock.AsyncMock()
             restarted._startup_catchup = mock.AsyncMock()
             await restarted.cog_load()
@@ -453,6 +474,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
 
             flags = SimpleNamespace(gateway_message_content=True)
             bot = SimpleNamespace(
+                wait_until_red_ready=asyncio.Event().wait,
                 user=SimpleNamespace(id=50),
                 intents=SimpleNamespace(message_content=True),
                 application_flags=flags,
@@ -461,6 +483,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
             await subject._settings_store.initialize()
             await subject._settings_store.save_gallery(10, module.GallerySettings(frozenset({20})))
             subject.history.initialize = mock.AsyncMock()
+            subject.history.pending_role_batches = mock.AsyncMock(return_value={})
             subject._weekly_scheduler = mock.AsyncMock()
             subject._startup_catchup = mock.AsyncMock()
             subject._mark_operational_recovered = mock.AsyncMock()
@@ -527,7 +550,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
     async def test_gallery_delay_rejects_out_of_range_values_without_changing_settings(self):
         with loaded_nhmoderation() as module:
             subject = module.NHModeration(SimpleNamespace(), _operational_support())
-            ctx = SimpleNamespace(guild=SimpleNamespace(id=10), send=mock.AsyncMock())
+            ctx = SimpleNamespace(bot=SimpleNamespace(), guild=SimpleNamespace(id=10), send=mock.AsyncMock())
             await subject._settings_store.initialize()
             for seconds in (0, 3600):
                 await subject.nhmod_gallery_time.callback(subject, ctx, seconds)
@@ -587,7 +610,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
             guild = SimpleNamespace(id=10)
             await subject._settings_store.initialize()
             await subject._set_gallery_channel(guild, 20, enabled=True)
-            ctx = SimpleNamespace(guild=guild, send=mock.AsyncMock())
+            ctx = SimpleNamespace(bot=SimpleNamespace(), guild=guild, send=mock.AsyncMock())
             await subject.nhmod_gallery_role.callback(subject, ctx, role=SimpleNamespace(id=80, guild=guild, mention="<@&80>"))
             subject._message_filter_groups = {10: {"default": {"phrases": ["blocked"], "mode": "all", "channels": []}}}
             channel = SimpleNamespace(id=20, permissions_for=lambda author: SimpleNamespace(manage_messages=author.id == 60))
@@ -805,7 +828,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
             subject._require_private_channel = mock.Mock()
             subject._mark_operational_recovered = mock.AsyncMock()
             guild = SimpleNamespace(id=10)
-            ctx = SimpleNamespace(guild=guild, send=mock.AsyncMock())
+            ctx = moderator_context(guild=guild, send=mock.AsyncMock())
             def render_confirmation(title, description, fields):
                 return [
                     SimpleNamespace(
@@ -923,12 +946,13 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_message_filter_cache_is_restored_during_cog_load(self):
         with loaded_nhmoderation() as module:
-            subject = module.NHModeration(SimpleNamespace(), _operational_support())
+            subject = module.NHModeration(SimpleNamespace(wait_until_red_ready=asyncio.Event().wait), _operational_support())
             await subject.config.guild_from_id(10).set_raw(
                 "message_filter_phrases",
                 value=["first phrase", "second phrase"],
             )
             subject.history.initialize = mock.AsyncMock()
+            subject.history.pending_role_batches = mock.AsyncMock(return_value={})
             subject._weekly_scheduler = mock.AsyncMock()
             subject._startup_catchup = mock.AsyncMock()
 
@@ -974,7 +998,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
                 "phrases": phrases, "mode": "blacklist", "channels": [20],
             }}}
             guild = SimpleNamespace(id=10, get_channel_or_thread=lambda _: SimpleNamespace(name="trade"))
-            ctx = SimpleNamespace(guild=guild, send=mock.AsyncMock())
+            ctx = moderator_context(guild=guild, send=mock.AsyncMock())
             overview_discord = module.overview_embeds.__globals__["discord"]
             with mock.patch.object(overview_discord, "Embed", _OverviewEmbed):
                 await subject.nhmod_filter_show.callback(subject, ctx, "ads")
@@ -1066,7 +1090,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
                 name="Test guild",
                 get_member=lambda user_id: SimpleNamespace(display_name="Moderator"),
             )
-            ctx = SimpleNamespace(guild=guild, channel=object(), send=mock.AsyncMock())
+            ctx = SimpleNamespace(bot=SimpleNamespace(), guild=guild, channel=object(), send=mock.AsyncMock())
             chart = object()
 
             with mock.patch.object(
@@ -1120,6 +1144,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
                         ),
                     )
                     ctx = SimpleNamespace(
+                        bot=SimpleNamespace(),
                         guild=SimpleNamespace(id=10, name="Test guild"),
                         channel=object(),
                         clean_prefix="!",
@@ -1156,7 +1181,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
                     )
                 ),
             )
-            ctx = SimpleNamespace(guild=guild, send=mock.AsyncMock())
+            ctx = moderator_context(guild=guild, send=mock.AsyncMock())
 
             with mock.patch.object(module.modlog, "get_all_cases", None, create=True):
                 await module.NHModeration.nhmod_migrate_plan.callback(subject, ctx)
@@ -1190,7 +1215,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
                 )
             )
             subject._run_sync = mock.AsyncMock()
-            ctx = SimpleNamespace(
+            ctx = moderator_context(
                 guild=SimpleNamespace(id=10),
                 send=mock.AsyncMock(),
             )
@@ -1226,7 +1251,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
                 return SimpleNamespace(inserted_observations=4)
 
             subject._run_sync = mock.AsyncMock(side_effect=run_sync)
-            ctx = SimpleNamespace(
+            ctx = moderator_context(
                 guild=SimpleNamespace(id=10),
                 send=mock.AsyncMock(),
             )
@@ -1267,7 +1292,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
                     )
                 )
             )
-            ctx = SimpleNamespace(
+            ctx = moderator_context(
                 guild=SimpleNamespace(id=10),
                 send=mock.AsyncMock(),
             )
@@ -1305,7 +1330,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
                     return_value=SimpleNamespace(migration_state="pending")
                 )
             )
-            ctx = SimpleNamespace(
+            ctx = moderator_context(
                 guild=SimpleNamespace(id=10),
                 clean_prefix="!",
                 send=mock.AsyncMock(),
@@ -1333,6 +1358,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
             subject = object.__new__(module.NHModeration)
             subject.report_operational_error = mock.AsyncMock()
             ctx = SimpleNamespace(
+                bot=SimpleNamespace(),
                 guild=SimpleNamespace(id=10),
                 channel=SimpleNamespace(id=20),
                 message=SimpleNamespace(id=30),
@@ -1358,6 +1384,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
             subject = object.__new__(module.NHModeration)
             subject.report_operational_error = mock.AsyncMock()
             ctx = SimpleNamespace(
+                bot=SimpleNamespace(),
                 guild=SimpleNamespace(id=10),
                 channel=SimpleNamespace(id=20),
                 message=SimpleNamespace(id=30),
@@ -1464,7 +1491,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
                 mark_action_recovered=mock.AsyncMock(return_value=1)
             )
 
-            subject.notices = module.ChannelNotices(None)
+            subject.notices = module.ChannelNotices(subject.bot, None)
             await module.NHModeration._startup_catchup(subject)
 
             subject._operational_errors.mark_action_recovered.assert_awaited_once_with(
@@ -1506,7 +1533,9 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
     async def test_cog_unload_cancels_and_awaits_every_owned_task(self):
         with loaded_nhmoderation() as module:
             subject = object.__new__(module.NHModeration)
-            subject.notices = module.ChannelNotices(None)
+            subject.audit = SimpleNamespace(stop_delivery=mock.AsyncMock())
+            subject.bot = SimpleNamespace()
+            subject.notices = module.ChannelNotices(subject.bot, None)
             started = asyncio.Event()
             finished = asyncio.Event()
 
@@ -1521,14 +1550,12 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
             startup = asyncio.create_task(work())
             gateway_catchup = asyncio.create_task(work())
             invite_refresh = asyncio.create_task(work())
-            role_delivery = asyncio.create_task(work())
             sync = asyncio.create_task(work())
             await started.wait()
             subject._scheduler_task = scheduler
             subject._startup_task = startup
             subject._gateway_catchup_task = gateway_catchup
             subject._audit_invites_task = invite_refresh
-            subject._audit_role_delivery_task = role_delivery
             subject._sync_tasks = {10: sync}
             subject._gallery_waiters = {asyncio.create_task(work())}
 
@@ -1538,7 +1565,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(
                 all(
                     task.done()
-                    for task in (scheduler, startup, gateway_catchup, invite_refresh, role_delivery, sync)
+                    for task in (scheduler, startup, gateway_catchup, invite_refresh, sync)
                 )
             )
             self.assertEqual(subject._sync_tasks, {})
@@ -1547,15 +1574,15 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(subject._startup_task)
             self.assertIsNone(subject._gateway_catchup_task)
             self.assertIsNone(subject._audit_invites_task)
-            self.assertIsNone(subject._audit_role_delivery_task)
 
     async def test_shared_operational_errors_used_and_guild_scoped(self):
         with loaded_nhmoderation() as module:
             support = _operational_support()
-            subject = module.NHModeration(SimpleNamespace(), support)
+            subject = module.NHModeration(SimpleNamespace(wait_until_red_ready=asyncio.Event().wait), support)
 
             self.assertIs(subject._operational_errors, support.operational_errors)
             subject.history.initialize = mock.AsyncMock()
+            subject.history.pending_role_batches = mock.AsyncMock(return_value={})
             subject.history.delete_guild_data = mock.AsyncMock()
             subject._weekly_scheduler = mock.AsyncMock()
             subject._startup_catchup = mock.AsyncMock()

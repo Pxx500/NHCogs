@@ -8,6 +8,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
+from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.gateway_capabilities import (
     GatewayCapabilityUnavailable,
     complete_guild_members,
@@ -24,6 +25,7 @@ from .role_analytics_store import (
 )
 
 CHUNK_TIMEOUT_SECONDS = 30.0
+MEMBER_PAGE_SIZE = 1000
 REST_FETCH_TIMEOUT_SECONDS = 300.0
 CHUNK_FAILURE_ALERT_COOLDOWN_SECONDS = 3600.0
 MAX_ERROR_REASON_LENGTH = 300
@@ -611,20 +613,35 @@ class RoleAnalyticsService:
             generation=generation,
         )
 
+        async def read_page(after):
+            members = []
+            async for member in fetch_members(limit=MEMBER_PAGE_SIZE, after=after):
+                members.append(member)
+                if len(members) == MEMBER_PAGE_SIZE:
+                    break
+            return members
+
         async def collect_rest() -> list[Any]:
             fetched: list[Any] = []
-            async for member in fetch_members(limit=None):
-                fetched.append(member)
-                if len(fetched) % 1000 == 0:
-                    self._set_sync_stage(
-                        guild_id,
-                        "fetching_members_rest",
-                        started_at=started,
-                        manual=manual,
-                        generation=generation,
-                        member_count=len(fetched),
-                        stage_started_at=rest_started,
-                    )
+            after = None
+            while True:
+                page = await for_bot(self._bot).run_scoped(
+                    Priority.BACKGROUND, ("members", guild_id), read_page, after
+                )
+                fetched.extend(page)
+                if len(page) < MEMBER_PAGE_SIZE:
+                    break
+                # discord.py yields each REST page in reverse order
+                after = max(page, key=lambda member: member.id)
+                self._set_sync_stage(
+                    guild_id,
+                    "fetching_members_rest",
+                    started_at=started,
+                    manual=manual,
+                    generation=generation,
+                    member_count=len(fetched),
+                    stage_started_at=rest_started,
+                )
             return fetched
 
         try:

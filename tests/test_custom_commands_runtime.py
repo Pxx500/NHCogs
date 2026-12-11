@@ -166,7 +166,7 @@ class CustomCommandRuntimeTests(unittest.TestCase):
                 logger=mock.Mock(),
             )
             followup = mock.AsyncMock()
-            ctx = SimpleNamespace(interaction=SimpleNamespace(type=3,
+            ctx = SimpleNamespace(bot=SimpleNamespace(), interaction=SimpleNamespace(client=SimpleNamespace(), type=3,
                                                               followup=followup, is_expired=lambda: False))
             for delay, expected in ((0.1, "Try again in 1 second"), (14.1, "Try again in 15 seconds")):
                 await engine._send_cooldown_feedback(ctx, delay)
@@ -350,7 +350,7 @@ class CustomCommandInvocationTests(unittest.IsolatedAsyncioTestCase):
     async def test_direct_command_replies_to_the_interaction_and_denials_are_private(self):
         ctx, _ = self.invocation_context()
         edit = mock.AsyncMock()
-        ctx.interaction = SimpleNamespace(type=2, edit_original_response=edit, followup=mock.AsyncMock(), is_expired=lambda: False)
+        ctx.interaction = SimpleNamespace(client=SimpleNamespace(), type=2, edit_original_response=edit, followup=mock.AsyncMock(), is_expired=lambda: False)
         engine = runtime.CustomCommandRuntime
         await engine._send_slash_response(ctx, "boom", "boom!", None)
         edit.assert_awaited_once_with(content="boom!")
@@ -500,8 +500,9 @@ class CustomCommandInvocationTests(unittest.IsolatedAsyncioTestCase):
         author_id=300,
     ):
         ctx = SimpleNamespace(
+            bot=SimpleNamespace(),
             prefix="!",
-            interaction=SimpleNamespace(type=3),
+            interaction=SimpleNamespace(client=SimpleNamespace(), type=3, is_expired=lambda: True),
             invoked_with=command_name,
             guild=SimpleNamespace(id=100),
             channel=SimpleNamespace(id=channel_id, send=mock.AsyncMock()),
@@ -550,7 +551,7 @@ class CustomCommandInvocationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_uppercase_invocation_does_not_match_lowercase_custom_command(self):
         store = SimpleNamespace(get=mock.AsyncMock())
-        ctx = SimpleNamespace(prefix="!", invoked_with="Weighted")
+        ctx = SimpleNamespace(bot=SimpleNamespace(), prefix="!", invoked_with="Weighted")
         bot = SimpleNamespace(get_context=mock.AsyncMock(return_value=ctx))
         engine = runtime.CustomCommandRuntime(
             bot,

@@ -73,20 +73,25 @@ def _leaf_command_names(command):
 
 class FakeContext:
     def __init__(self, guild_id=42, *, manage_messages=True, private=True):
+        self.bot = SimpleNamespace()
         default_role = object()
         self.guild = (
-            SimpleNamespace(id=guild_id, default_role=default_role)
+            SimpleNamespace(id=guild_id, default_role=default_role, unavailable=False)
             if guild_id is not None
             else None
         )
-        self.author = SimpleNamespace()
+        self.author = SimpleNamespace(id=20)
 
         def permissions_for(target):
             if target is default_role:
                 return SimpleNamespace(view_channel=not private)
             return SimpleNamespace(manage_messages=manage_messages)
 
-        self.channel = SimpleNamespace(permissions_for=permissions_for)
+        self.channel = SimpleNamespace(id=30, permissions_for=permissions_for)
+        self.bot.get_guild = lambda _id: self.guild
+        if self.guild is not None:
+            self.guild.get_channel_or_thread = {self.channel.id: self.channel}.get
+            self.guild.get_member = {self.author.id: self.author}.get
         self.clean_prefix = "??"
         self.command = None
         self.send = mock.AsyncMock()

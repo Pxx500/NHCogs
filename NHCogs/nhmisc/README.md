@@ -212,7 +212,7 @@ Use the completion message's Apps menu to review a one-tier Gate increment for i
 author and explicitly mentioned members. The review supports up to 25 eligible users
 and lets the moderator remove accidental mentions before confirming. Additional custom
 achievements can be selected for every chosen user and start unselected. When exactly
-one user remains selected, the moderator can grant `Solo Gater` in the same role update.
+one user remains selected, the moderator can grant `Solo Gater` in the same action.
 The public congratulations message includes the Gate and every new achievement in one
 result. The selector supports up to 25 custom achievements. A selection that would not
 fit in one Discord message is rejected before any roles or awards change. Gate 6 users

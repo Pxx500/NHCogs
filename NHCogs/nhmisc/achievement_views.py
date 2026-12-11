@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING, Any
 
 import discord
 
+from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as discord_text
 
 if TYPE_CHECKING:
@@ -51,7 +52,7 @@ class AchievementProfileView(discord.ui.View):
         button.disabled = True
         await interaction.response.edit_message(view=self)
         try:
-            await interaction.channel.send(
+            await for_bot(interaction.client).send_message(Priority.REPLY, interaction.channel,
                 content=(
                     discord_text(
                         'nhmisc_achievements.achievement_views.used',
@@ -151,7 +152,7 @@ class AchievementGrantView(discord.ui.View):
         self._disable_controls()
         if self.message is not None:
             try:
-                await self.message.edit(view=self)
+                await for_bot(self.cog.bot).run(Priority.REPLY, self.message.edit, view=self)
             except discord.HTTPException:
                 pass
 
@@ -317,7 +318,7 @@ class AchievementRevokeView(discord.ui.View):
         if self.message is None:
             return
         try:
-            await self.message.delete()
+            await for_bot(self.cog.bot).run(Priority.REPLY, self.message.delete)
         except discord.HTTPException:
             pass
 
@@ -366,7 +367,7 @@ class AchievementRevokeView(discord.ui.View):
         await interaction.response.defer()
         if self.message is not None:
             try:
-                await self.message.delete()
+                await for_bot(self.cog.bot).run(Priority.REPLY, self.message.delete)
             except discord.HTTPException:
                 pass
 
@@ -423,7 +424,7 @@ class GateRevokeView(discord.ui.View):
             child.disabled = True
         if self.message is not None:
             try:
-                await self.message.edit(view=self)
+                await for_bot(self.cog.bot).run(Priority.REPLY, self.message.edit, view=self)
             except discord.HTTPException:
                 pass
 
@@ -585,7 +586,7 @@ class AchievementRoleBindView(discord.ui.View):
         self.cancel.disabled = True
         if self.message is not None:
             try:
-                await self.message.edit(view=self)
+                await for_bot(self.cog.bot).run(Priority.REPLY, self.message.edit, view=self)
             except discord.HTTPException:
                 pass
     @discord.ui.select(placeholder=discord_text('nhmisc_achievements.achievement_views.select_achievement'), min_values=1, max_values=1)
@@ -616,7 +617,7 @@ class AchievementRoleBindView(discord.ui.View):
         await interaction.response.defer()
         if self.message is not None:
             try:
-                await self.message.delete()
+                await for_bot(self.cog.bot).run(Priority.REPLY, self.message.delete)
             except discord.HTTPException:
                 pass
 
@@ -702,7 +703,7 @@ class AchievementRoleReplaceView(discord.ui.View):
         self.cancel.disabled = True
         if self.message is not None:
             try:
-                await self.message.edit(view=self)
+                await for_bot(self.cog.bot).run(Priority.REPLY, self.message.edit, view=self)
             except discord.HTTPException:
                 pass
 
@@ -802,7 +803,7 @@ class AchievementDeleteView(discord.ui.View):
         self.cancel.disabled = True
         if self.message is not None:
             try:
-                await self.message.edit(view=self)
+                await for_bot(self.cog.bot).run(Priority.REPLY, self.message.edit, view=self)
             except discord.HTTPException:
                 pass
 
@@ -992,7 +993,7 @@ class GateProofView(discord.ui.View):
             child.disabled = True
         if self.message is not None:
             try:
-                await self.message.edit(view=self)
+                await for_bot(self.cog.bot).run(Priority.REPLY, self.message.edit, view=self)
             except discord.HTTPException:
                 pass
 
@@ -1129,7 +1130,7 @@ class GateProofBatchFallbackView(discord.ui.View):
             child.disabled = True
         if self.message is not None:
             try:
-                await self.message.edit(view=self)
+                await for_bot(self.cog.bot).run(Priority.REPLY, self.message.edit, view=self)
             except discord.HTTPException:
                 pass
 
@@ -1259,7 +1260,7 @@ class GateProofBatchView(discord.ui.View):
             child.disabled = True
         if self.message is not None:
             try:
-                await self.message.edit(view=self)
+                await for_bot(self.cog.bot).run(Priority.REPLY, self.message.edit, view=self)
             except discord.HTTPException:
                 pass
 

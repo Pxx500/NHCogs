@@ -32,6 +32,9 @@ class NHModerationHistory:
         ):
             await self.rebuild(guild_id)
 
+    async def pending_role_batches(self) -> dict[int, int]:
+        return await self._store.pending_role_batches()
+
     async def start_initial_migration(
         self, guild_id: int, run_id: str, started_at: datetime
     ) -> MigrationRun:

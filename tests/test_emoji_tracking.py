@@ -130,7 +130,7 @@ class EmojiTrackingTests(unittest.IsolatedAsyncioTestCase):
     async def test_chart_requires_manage_messages(self):
         command = nhmisc.NHMisc.nhmisc_emojichart
         for allowed in (False, True):
-            ctx = SimpleNamespace(author=SimpleNamespace(
+            ctx = SimpleNamespace(bot=SimpleNamespace(), author=SimpleNamespace(
                 guild_permissions=SimpleNamespace(manage_messages=allowed)))
             self.assertEqual(await command.can_run(ctx), allowed)
 
@@ -214,7 +214,7 @@ class EmojiTrackingTests(unittest.IsolatedAsyncioTestCase):
                 emojis=(emoji,),
             )
             guild = SimpleNamespace(id=1, name="Test", member_count=100, emojis=[])
-            report_channel = SimpleNamespace(send=mock.AsyncMock())
+            report_channel = SimpleNamespace(id=300, send=mock.AsyncMock())
             cog = object.__new__(nhmisc.NHMisc)
             cog.bot = SimpleNamespace(get_guild=lambda _guild_id: guild)
             cog._activity_store = store

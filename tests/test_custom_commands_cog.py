@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from tests.harness import moderator_context
 from tests.storage_loader import load_shared_storage
 
 PACKAGE_PATH = Path(__file__).parents[1] / "NHCogs" / "custom_commands"
@@ -512,10 +513,10 @@ class CommandUsageChartTests(unittest.IsolatedAsyncioTestCase):
                 view_channel=member != "everyone" or not private,
             ),
         )
-        return types.SimpleNamespace(
+        return moderator_context(
             guild=types.SimpleNamespace(id=1, name="Guild", default_role="everyone",
                                         get_channel_or_thread=lambda _: channel),
-            channel=channel, author="moderator", send=mock.AsyncMock(),
+            channel=channel, author=types.SimpleNamespace(id=99), send=mock.AsyncMock(),
             send_help=mock.AsyncMock(), command=cog.CustomCommands.comchart,
         )
 
@@ -906,6 +907,7 @@ class CustomCommandSlashTests(unittest.IsolatedAsyncioTestCase):
         self.subject.runtime = types.SimpleNamespace(can_use=mock.Mock(return_value=False))
         self.subject.bot = types.SimpleNamespace(get_context=mock.AsyncMock())
         click = types.SimpleNamespace(
+            client=types.SimpleNamespace(),
             guild_id=1, guild=object(), user=object(), channel=object(),
             response=mock.AsyncMock(),
             followup=types.SimpleNamespace(send=mock.AsyncMock()),
@@ -978,7 +980,7 @@ class CustomCommandsCommandErrorTests(unittest.IsolatedAsyncioTestCase):
         handler = cog.CustomCommands.cog_command_error
         subject = object.__new__(cog.CustomCommands)
         subject.support = types.SimpleNamespace(handle_command_error=mock.AsyncMock())
-        ctx = types.SimpleNamespace()
+        ctx = types.SimpleNamespace(bot=types.SimpleNamespace())
         error = cog.commands.UserFeedbackCheckFailure("expected")
 
         await handler(subject, ctx, error)
@@ -1006,6 +1008,7 @@ class CustomCommandsCopyTests(unittest.IsolatedAsyncioTestCase):
                 subject.bot = types.SimpleNamespace(all_commands={})
                 subject.workflows = types.SimpleNamespace(open=mock.AsyncMock())
                 ctx = types.SimpleNamespace(
+                    bot=types.SimpleNamespace(),
                     guild=types.SimpleNamespace(id=100, default_role=object()),
                     channel=types.SimpleNamespace(
                         permissions_for=lambda _, public=view_channel: types.SimpleNamespace(
@@ -1031,6 +1034,7 @@ class CustomCommandsCopyTests(unittest.IsolatedAsyncioTestCase):
         subject = object.__new__(cog.CustomCommands)
         subject.catalog = types.SimpleNamespace(get=mock.AsyncMock(return_value=command))
         ctx = types.SimpleNamespace(
+            bot=types.SimpleNamespace(),
             guild=types.SimpleNamespace(id=100),
             author=types.SimpleNamespace(id=200, roles=[]),
             channel=types.SimpleNamespace(id=10),
@@ -1059,6 +1063,7 @@ class CustomCommandsCopyTests(unittest.IsolatedAsyncioTestCase):
         subject = object.__new__(cog.CustomCommands)
         subject.catalog = types.SimpleNamespace(get=mock.AsyncMock(return_value=command))
         ctx = types.SimpleNamespace(
+            bot=types.SimpleNamespace(),
             guild=types.SimpleNamespace(
                 id=100,
                 get_member=lambda _user_id: None,
@@ -1086,6 +1091,7 @@ class CustomCommandsCopyTests(unittest.IsolatedAsyncioTestCase):
         )
         subject.workflows = types.SimpleNamespace(open=mock.AsyncMock())
         ctx = types.SimpleNamespace(
+            bot=types.SimpleNamespace(),
             guild=types.SimpleNamespace(id=100, default_role=object()),
             channel=types.SimpleNamespace(
                 permissions_for=lambda _: types.SimpleNamespace(view_channel=False),
@@ -1157,6 +1163,7 @@ class CustomCommandsListTests(unittest.IsolatedAsyncioTestCase):
                 for index in range(command_count)
             )
         subject = object.__new__(cog.CustomCommands)
+        subject.bot = types.SimpleNamespace()
         subject.catalog = types.SimpleNamespace(
             list_commands=mock.AsyncMock(return_value=stored)
         )
@@ -1165,6 +1172,7 @@ class CustomCommandsListTests(unittest.IsolatedAsyncioTestCase):
             delete=mock.AsyncMock(),
         )
         ctx = types.SimpleNamespace(
+            bot=types.SimpleNamespace(),
             guild=types.SimpleNamespace(id=100),
             author=types.SimpleNamespace(id=200),
             channel=types.SimpleNamespace(id=10),
@@ -1259,6 +1267,7 @@ class CustomCommandsListTests(unittest.IsolatedAsyncioTestCase):
             send_message=mock.AsyncMock(),
         )
         interaction = types.SimpleNamespace(
+            client=types.SimpleNamespace(),
             guild=types.SimpleNamespace(id=100),
             channel=types.SimpleNamespace(id=10),
             response=failed,
@@ -1424,6 +1433,7 @@ class CustomCommandsListTests(unittest.IsolatedAsyncioTestCase):
         view = ctx.send.await_args.kwargs["view"]
         missing = _not_found(10008)
         interaction = types.SimpleNamespace(
+            client=types.SimpleNamespace(),
             guild=types.SimpleNamespace(id=100),
             channel=types.SimpleNamespace(id=10),
             response=types.SimpleNamespace(
@@ -1628,6 +1638,7 @@ class CustomCommandsRawTests(unittest.IsolatedAsyncioTestCase):
             get=mock.AsyncMock(return_value=stored)
         )
         ctx = types.SimpleNamespace(
+            bot=types.SimpleNamespace(),
             guild=types.SimpleNamespace(id=100),
             author=types.SimpleNamespace(id=200),
             channel=types.SimpleNamespace(id=10),
@@ -1660,6 +1671,7 @@ class CustomCommandsRawTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_raw_timeout_reports_a_failed_message_edit(self):
         subject = object.__new__(cog.CustomCommands)
+        subject.bot = types.SimpleNamespace()
         subject.support = types.SimpleNamespace(
             report_operational_error=mock.AsyncMock()
         )
@@ -1699,6 +1711,7 @@ class CustomCommandsRawTests(unittest.IsolatedAsyncioTestCase):
         )
         failure = RuntimeError("page failed")
         interaction = types.SimpleNamespace(
+            client=types.SimpleNamespace(),
             guild=types.SimpleNamespace(id=100),
             channel=types.SimpleNamespace(id=200),
             response=types.SimpleNamespace(
@@ -1731,6 +1744,7 @@ class CustomCommandsRawTests(unittest.IsolatedAsyncioTestCase):
         previous, next_button = view.children
         expired = _not_found(10062)
         interaction = types.SimpleNamespace(
+            client=types.SimpleNamespace(),
             guild=types.SimpleNamespace(id=100),
             channel=types.SimpleNamespace(id=200),
             response=types.SimpleNamespace(
@@ -1768,6 +1782,7 @@ class CustomCommandsRawTests(unittest.IsolatedAsyncioTestCase):
             get=mock.AsyncMock(return_value=stored)
         )
         ctx = types.SimpleNamespace(
+            bot=types.SimpleNamespace(),
             guild=types.SimpleNamespace(id=100),
             author=types.SimpleNamespace(id=200),
             channel=types.SimpleNamespace(id=10),
@@ -1789,6 +1804,7 @@ class CustomCommandsRawTests(unittest.IsolatedAsyncioTestCase):
 class CustomCommandsDeleteViewTests(unittest.IsolatedAsyncioTestCase):
     async def test_confirmed_delete_replaces_prompt_with_compact_result(self):
         subject = object.__new__(cog.CustomCommands)
+        subject.bot = types.SimpleNamespace()
         subject.catalog = types.SimpleNamespace(delete=mock.AsyncMock())
         subject._log_moderation_action = mock.AsyncMock()
         command = types.SimpleNamespace(
@@ -1816,7 +1832,7 @@ class CustomCommandsDeleteViewTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(status=status):
                 command = types.SimpleNamespace(name="spoodie")
                 view = cog.DeleteConfirmationView(
-                    object(),
+                    types.SimpleNamespace(bot=types.SimpleNamespace()),
                     command=command,
                     opener_id=200,
                 )
@@ -1839,6 +1855,7 @@ class CustomCommandsDeleteViewTests(unittest.IsolatedAsyncioTestCase):
 class CustomCommandsDeleteTimeoutTests(unittest.IsolatedAsyncioTestCase):
     async def test_delete_timeout_reports_a_failed_message_edit(self):
         subject = object.__new__(cog.CustomCommands)
+        subject.bot = types.SimpleNamespace()
         subject.support = types.SimpleNamespace(
             report_operational_error=mock.AsyncMock()
         )

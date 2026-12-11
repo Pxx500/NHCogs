@@ -13,7 +13,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import mock
 
-from tests.harness import _Bot, _isolated_honeypot_modules, _operational_support
+from tests.harness import _Bot, _isolated_honeypot_modules, _operational_support, moderator_context
 
 
 class _OverviewEmbed:
@@ -136,6 +136,7 @@ class RoleNtSettingsFlowTests(unittest.IsolatedAsyncioTestCase):
                     SimpleNamespace(id=101, name="french-help"),
                 ]
                 ctx = SimpleNamespace(
+                    bot=SimpleNamespace(),
                     guild=SimpleNamespace(id=1),
                     send=mock.AsyncMock(),
                 )
@@ -188,7 +189,7 @@ class RoleNtSettingsFlowTests(unittest.IsolatedAsyncioTestCase):
                         else None
                     ),
                 )
-                ctx = SimpleNamespace(guild=guild, send=mock.AsyncMock())
+                ctx = SimpleNamespace(bot=SimpleNamespace(), guild=guild, send=mock.AsyncMock())
 
                 await cog.punishment_role_nt_list(ctx)
 
@@ -221,6 +222,7 @@ class ImageScanSettingsFlowTests(unittest.IsolatedAsyncioTestCase):
                     }
                 )
                 ctx = SimpleNamespace(
+                    bot=SimpleNamespace(),
                     guild=SimpleNamespace(id=100),
                     send=mock.AsyncMock(),
                 )
@@ -273,7 +275,7 @@ class DiagnosticSettingsFlowTests(unittest.IsolatedAsyncioTestCase):
                         )
                     )
                 )
-                ctx = SimpleNamespace(
+                ctx = moderator_context(
                     guild=SimpleNamespace(id=100),
                     send=mock.AsyncMock(),
                 )
@@ -299,6 +301,7 @@ class SettingCommandSettingsFlowTests(unittest.IsolatedAsyncioTestCase):
                     )
                 )
                 ctx = SimpleNamespace(
+                    bot=SimpleNamespace(),
                     guild=SimpleNamespace(id=100),
                     send=mock.AsyncMock(),
                 )
@@ -327,7 +330,7 @@ class JoinwatchSettingsFlowTests(unittest.IsolatedAsyncioTestCase):
                 }
                 await cog.config.guild_from_id(100).set_raw(value=config)
                 cog._case_store.initialize()
-                alert_channel = SimpleNamespace(send=mock.AsyncMock())
+                alert_channel = SimpleNamespace(bot=SimpleNamespace(), send=mock.AsyncMock())
                 cog._get_text_channel_or_thread = mock.Mock(
                     return_value=alert_channel
                 )
@@ -381,6 +384,7 @@ class JoinwatchCommandTests(unittest.IsolatedAsyncioTestCase):
                 cog = object.__new__(honeypot.Honeypot)
                 cog.config = mock.Mock()
                 ctx = SimpleNamespace(
+                    bot=SimpleNamespace(),
                     guild=SimpleNamespace(default_role=object()),
                     channel=SimpleNamespace(permissions_for=lambda role: SimpleNamespace(view_channel=True)),
                     send=mock.AsyncMock(),
@@ -422,7 +426,7 @@ class JoinwatchCommandTests(unittest.IsolatedAsyncioTestCase):
                             return_value=SimpleNamespace(all=mock.AsyncMock(return_value=config))
                         ))
                         cog._get_member_or_fetch = mock.AsyncMock(return_value=automatic)
-                        ctx = SimpleNamespace(
+                        ctx = moderator_context(
                             guild=guild, send=mock.AsyncMock(),
                             channel=SimpleNamespace(permissions_for=lambda role: SimpleNamespace(view_channel=False)),
                         )
@@ -453,7 +457,7 @@ class JoinwatchCommandTests(unittest.IsolatedAsyncioTestCase):
                         return_value=SimpleNamespace(joinwatch_min_age_hours=setting)
                     )
                 )
-                ctx = SimpleNamespace(guild=object(), send=mock.AsyncMock())
+                ctx = SimpleNamespace(bot=SimpleNamespace(), guild=object(), send=mock.AsyncMock())
 
                 await honeypot.Honeypot.max_age.callback(cog, ctx, 1_000_000)
 
@@ -479,7 +483,7 @@ class JoinwatchCommandTests(unittest.IsolatedAsyncioTestCase):
                         return_value=SimpleNamespace(joinwatch_min_age_hours=setting)
                     )
                 )
-                ctx = SimpleNamespace(guild=object(), send=mock.AsyncMock())
+                ctx = SimpleNamespace(bot=SimpleNamespace(), guild=object(), send=mock.AsyncMock())
 
                 await honeypot.Honeypot.max_age.callback(cog, ctx, 0)
 
@@ -516,6 +520,7 @@ class GroupOverviewTests(unittest.IsolatedAsyncioTestCase):
                     cog, honeypot.Honeypot
                 )
                 ctx = SimpleNamespace(
+                    bot=SimpleNamespace(),
                     guild=SimpleNamespace(default_role=object()),
                     clean_prefix="??",
                     command=_registered_command_tree(
@@ -577,6 +582,7 @@ class GroupOverviewTests(unittest.IsolatedAsyncioTestCase):
                     mention="<#77>",
                 )
                 guild = SimpleNamespace(
+                    id=10,
                     default_role=object(),
                     get_channel=mock.Mock(
                         side_effect=lambda channel_id: (
@@ -598,7 +604,7 @@ class GroupOverviewTests(unittest.IsolatedAsyncioTestCase):
                 cog._send_group_overview = honeypot.Honeypot._send_group_overview.__get__(
                     cog, honeypot.Honeypot
                 )
-                ctx = SimpleNamespace(
+                ctx = moderator_context(
                     guild=guild,
                     clean_prefix="!",
                     command=_registered_command_tree(
@@ -660,6 +666,7 @@ class GroupOverviewTests(unittest.IsolatedAsyncioTestCase):
                     mention="#thread",
                 )
                 ctx = SimpleNamespace(
+                    bot=SimpleNamespace(),
                     guild=object(),
                     channel=target,
                     send=mock.AsyncMock(),
@@ -735,6 +742,7 @@ class GroupOverviewTests(unittest.IsolatedAsyncioTestCase):
                     ],
                 )
                 ctx = SimpleNamespace(
+                    bot=SimpleNamespace(),
                     clean_prefix="??",
                     command=SimpleNamespace(
                         name="spam",
@@ -777,6 +785,7 @@ class GroupOverviewTests(unittest.IsolatedAsyncioTestCase):
                 configure = mock.AsyncMock()
                 honeypot.joinwatch_commands.config_joinwatch = configure
                 ctx = SimpleNamespace(
+                    bot=SimpleNamespace(),
                     clean_prefix="!",
                     command=SimpleNamespace(
                         name="autorole",
@@ -828,6 +837,7 @@ class GroupOverviewTests(unittest.IsolatedAsyncioTestCase):
                     for index in range(100)
                 ]
                 ctx = SimpleNamespace(
+                    bot=SimpleNamespace(),
                     clean_prefix="!",
                     command=SimpleNamespace(
                         name="section",
@@ -877,6 +887,7 @@ class GroupOverviewTests(unittest.IsolatedAsyncioTestCase):
                     honeypot.Honeypot.honeypot,
                 )
                 ctx = SimpleNamespace(
+                    bot=SimpleNamespace(),
                     clean_prefix="!",
                     command=command,
                     guild=SimpleNamespace(default_role=object()),
@@ -944,7 +955,7 @@ class GroupOverviewTests(unittest.IsolatedAsyncioTestCase):
                         })
                     )
                 )
-                ctx = SimpleNamespace(guild=object(), send=mock.AsyncMock())
+                ctx = SimpleNamespace(bot=SimpleNamespace(), guild=object(), send=mock.AsyncMock())
 
                 await honeypot.Honeypot.honeypot_stats.callback(cog, ctx)
 
@@ -979,6 +990,7 @@ class GroupOverviewTests(unittest.IsolatedAsyncioTestCase):
                     for group in groups:
                         with self.subTest(group=group.qualified_name):
                             ctx = SimpleNamespace(
+                                bot=SimpleNamespace(),
                                 clean_prefix="!",
                                 command=SimpleNamespace(
                                     name=group.name,

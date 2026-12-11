@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING, Any
 
 import discord
 
+from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as discord_text
 
 if TYPE_CHECKING:
@@ -179,13 +180,13 @@ class GateIncrementReviewView(discord.ui.View):
             return
         if not self.ephemeral:
             try:
-                await self.message.delete()
+                await for_bot(self.cog.bot).run(Priority.REPLY, self.message.delete)
                 return
             except discord.HTTPException:
                 pass
         self._disable_controls()
         try:
-            await self.message.edit(view=self)
+            await for_bot(self.cog.bot).run(Priority.REPLY, self.message.edit, view=self)
         except discord.HTTPException:
             pass
 
@@ -305,7 +306,7 @@ class GateIncrementReviewView(discord.ui.View):
         await interaction.response.defer()
         if self.message is not None:
             try:
-                await self.message.delete()
+                await for_bot(self.cog.bot).run(Priority.REPLY, self.message.delete)
             except discord.HTTPException:
                 pass
 

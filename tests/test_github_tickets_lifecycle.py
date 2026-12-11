@@ -118,6 +118,8 @@ class CachedThread:
 
 
 class CachedLogChannel:
+    id = 60
+
     def __init__(self, *, error=None):
         self.send_calls = []
         self.error = error

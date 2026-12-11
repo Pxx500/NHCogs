@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 
 import discord
 
+from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as discord_text
 
 from .message_registry import MESSAGE_REGISTRY_RETENTION_DAYS, MessageRecord
@@ -63,7 +64,9 @@ async def _delete_individually(cog, messages) -> tuple[int, int, int]:
     deleted = missing = failed = 0
     for record, partial in messages:
         try:
-            await partial.delete()
+            await for_bot(cog.bot).run_scoped(
+                Priority.BACKGROUND, ("delete-message", record.channel_id), partial.delete
+            )
         except discord.NotFound:
             missing += 1
             await cog._message_registry.forget(record.message_id)
@@ -95,7 +98,8 @@ async def _delete_channel_records(
         batch = records[offset : offset + BULK_DELETE_LIMIT]
         messages = tuple((record, get_partial_message(record.message_id)) for record in batch)
         try:
-            await delete_messages(
+            await for_bot(cog.bot).run_scoped(
+                Priority.BACKGROUND, ("bulk-delete", channel.id), delete_messages,
                 tuple(partial for _, partial in messages),
                 reason=DELETE_REASON,
             )
@@ -120,7 +124,7 @@ async def _delete_channel_records(
 
 async def _delete_invocation(cog, message) -> None:
     try:
-        await message.delete()
+        await for_bot(cog.bot).run(Priority.BACKGROUND, message.delete)
     except discord.NotFound:
         await cog._message_registry.forget(message.id)
     except (discord.Forbidden, discord.HTTPException):

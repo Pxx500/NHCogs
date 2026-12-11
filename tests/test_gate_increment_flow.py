@@ -221,6 +221,7 @@ class GateIncrementDatabasePlanningTests(unittest.IsolatedAsyncioTestCase):
         guild = SimpleNamespace(id=1, fetch_member=mock.AsyncMock(return_value=member))
         source = SimpleNamespace(id=50, guild=guild, webhook_id=99, raw_mentions=(10,))
         cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = SimpleNamespace()
         cog._achievement_store = SimpleNamespace(get_active_stargates=mock.AsyncMock(
             return_value=(SimpleNamespace(ordinal=1, source_message_id=50),)
         ))
@@ -243,6 +244,7 @@ class GateIncrementDatabasePlanningTests(unittest.IsolatedAsyncioTestCase):
             raw_mentions=(10,),
         )
         cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = SimpleNamespace()
         cog._achievement_store = SimpleNamespace(
             get_active_stargates=mock.AsyncMock(return_value=awards)
         )
@@ -266,9 +268,13 @@ class _EditableMember:
         self.top_role = top_role
         self.edits = []
 
-    async def edit(self, *, roles, reason):
-        self.edits.append((tuple(roles), reason))
-        self.roles = list(roles)
+    async def add_roles(self, role, *, reason):
+        self.edits.append(("add", role.id))
+        self.roles.append(role)
+
+    async def remove_roles(self, role, *, reason):
+        self.edits.append(("remove", role.id))
+        self.roles.remove(role)
 
 
 class GateIncrementExecutionTests(unittest.IsolatedAsyncioTestCase):
@@ -309,7 +315,7 @@ class GateIncrementExecutionTests(unittest.IsolatedAsyncioTestCase):
         finally:
             connection.close()
 
-    async def test_higher_ranked_member_is_edited_once_with_fixed_gate_target(self):
+    async def test_higher_ranked_member_gets_only_the_fixed_gate_changes(self):
         role_by_id = {
             role_id: SimpleNamespace(id=role_id, managed=False, position=position)
             for position, role_id in enumerate(nhmisc.GATE_TIER_ROLE_IDS, start=1)
@@ -354,6 +360,7 @@ class GateIncrementExecutionTests(unittest.IsolatedAsyncioTestCase):
             channel=SimpleNamespace(id=90),
         )
         cog = object.__new__(nhmisc.NHMisc)
+        cog._authorized_gate_role_edits = {}
         cog._gate_increment_store = self.store
         cog.bot = SimpleNamespace(intents=SimpleNamespace(members=False, presences=False))
         key = cog._gate_increment_key(source)
@@ -374,15 +381,13 @@ class GateIncrementExecutionTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(first.operation.state, nhmisc.OperationState.COMPLETED)
         self.assertEqual(second.operation.state, nhmisc.OperationState.COMPLETED)
-        self.assertEqual(len(member.edits), 1)
-        edited_role_ids = tuple(role.id for role in member.edits[0][0])
+        self.assertEqual(member.edits, [
+            ("add", nhmisc.GATE_TIER_ROLE_IDS[1]),
+            ("remove", nhmisc.GATE_TIER_ROLE_IDS[0]),
+        ])
         self.assertEqual(
-            edited_role_ids,
-            (
-                unrelated_role.id,
-                solo_role.id,
-                nhmisc.GATE_TIER_ROLE_IDS[1],
-            ),
+            {role.id for role in member.roles},
+            {default_role.id, unrelated_role.id, solo_role.id, nhmisc.GATE_TIER_ROLE_IDS[1]},
         )
 
         member.edits.clear()
@@ -420,7 +425,54 @@ class GateIncrementExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(recovered.operation.state, nhmisc.OperationState.COMPLETED)
         self.assertEqual(member.edits, [])
 
-    async def test_solo_selection_adds_solo_role_in_same_member_edit(self):
+    async def test_retry_finishes_interrupted_gate_swap_and_ignores_its_intermediate_event(self):
+        roles = {
+            role_id: SimpleNamespace(id=role_id, managed=False, position=position)
+            for position, role_id in enumerate(nhmisc.GATE_TIER_ROLE_IDS, start=1)
+        }
+        original, target = tuple(roles.values())[:2]
+        member = _EditableMember(60, [original], top_role=original)
+        guild = member.guild = SimpleNamespace(
+            id=70, default_role=SimpleNamespace(id=0), get_role=roles.get,
+            me=SimpleNamespace(guild_permissions=SimpleNamespace(manage_roles=True),
+                               top_role=SimpleNamespace(position=100)),
+            fetch_member=mock.AsyncMock(return_value=member),
+        )
+        source = SimpleNamespace(id=80, guild=guild, channel=SimpleNamespace(id=90))
+        cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = SimpleNamespace()
+        cog._authorized_gate_role_edits = {}
+        cog._gate_increment_store = self.store
+        cog._achievement_store = SimpleNamespace(
+            is_bootstrapped=mock.AsyncMock(return_value=True),
+            list_definitions=mock.AsyncMock(return_value=()),
+            get_gate_projection=mock.AsyncMock(return_value=2),
+        )
+        key = cog._gate_increment_key(source)
+        await self.store.claim(
+            key, 100, (nhmisc.GateIncrementMemberPlan(member.id, (original.id,), target.id),)
+        )
+        add = member.add_roles
+
+        async def add_and_dispatch(role, *, reason):
+            before = SimpleNamespace(roles=tuple(member.roles))
+            await add(role, reason=reason)
+            await cog.on_achievement_member_update(before, member)
+
+        member.add_roles = add_and_dispatch
+        with mock.patch.object(member, "remove_roles", side_effect=nhmisc.discord.Forbidden()):
+            first = await cog._execute_gate_increment_operation(source, 100)
+        self.assertEqual(first.operation.state, nhmisc.OperationState.PARTIAL)
+        self.assertEqual(member.roles, [original, target])
+        cog._achievement_store.get_gate_projection.assert_not_awaited()
+        self.assertEqual(cog._authorized_gate_role_edits, {})
+
+        second = await cog._execute_gate_increment_operation(source, 100)
+        self.assertEqual(second.operation.state, nhmisc.OperationState.COMPLETED)
+        self.assertEqual(member.roles, [target])
+        self.assertEqual(member.edits, [("add", target.id), ("remove", original.id)])
+
+    async def test_solo_selection_adds_solo_role_alongside_gate(self):
         default_role = SimpleNamespace(id=0, position=0)
         unrelated_role = SimpleNamespace(id=50, position=1)
         gate_role = SimpleNamespace(id=nhmisc.GATE_TIER_ROLE_IDS[0], position=2)
@@ -438,12 +490,15 @@ class GateIncrementExecutionTests(unittest.IsolatedAsyncioTestCase):
             top_role=unrelated_role,
         )
         guild = SimpleNamespace(
+            id=70,
             me=SimpleNamespace(top_role=SimpleNamespace(position=100)),
             default_role=default_role,
             get_role=roles.get,
         )
 
-        failure = await nhmisc.NHMisc._apply_fixed_gate_target(
+        cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = SimpleNamespace()
+        failure = await cog._apply_fixed_gate_target(
             guild,
             member,
             gate_role.id,
@@ -453,11 +508,7 @@ class GateIncrementExecutionTests(unittest.IsolatedAsyncioTestCase):
         )
 
         self.assertIsNone(failure)
-        self.assertEqual(len(member.edits), 1)
-        self.assertEqual(
-            {role.id for role in member.edits[0][0]},
-            {unrelated_role.id, gate_role.id, solo_role.id},
-        )
+        self.assertEqual(member.edits, [("add", gate_role.id), ("add", solo_role.id)])
 
     async def test_custom_achievement_roles_are_applied_in_the_gate_edit(self):
         default_role = SimpleNamespace(id=0, position=0, managed=False)
@@ -501,6 +552,8 @@ class GateIncrementExecutionTests(unittest.IsolatedAsyncioTestCase):
             channel=SimpleNamespace(id=90),
         )
         cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = SimpleNamespace()
+        cog._authorized_gate_role_edits = {}
         cog._gate_increment_store = self.store
         key = cog._gate_increment_key(source)
         await self.store.claim(
@@ -518,11 +571,7 @@ class GateIncrementExecutionTests(unittest.IsolatedAsyncioTestCase):
         result = await cog._execute_gate_increment_operation(source, 100)
 
         self.assertEqual(result.operation.state, nhmisc.OperationState.COMPLETED)
-        self.assertEqual(len(member.edits), 1)
-        self.assertEqual(
-            {role.id for role in member.edits[0][0]},
-            {unrelated_role.id, gate_role.id, achievement_role.id},
-        )
+        self.assertEqual(member.edits, [("add", gate_role.id), ("add", achievement_role.id)])
         self.assertEqual(
             result.members[0].custom_achievement_keys,
             ("garden_of_grind", "flawless"),
@@ -555,7 +604,10 @@ class GateIncrementExecutionTests(unittest.IsolatedAsyncioTestCase):
             get_role=role_by_id.get,
         )
 
-        restored = await nhmisc.NHMisc._restore_gate_projection(
+        cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = SimpleNamespace()
+        cog._authorized_gate_role_edits = {}
+        restored = await cog._restore_gate_projection(
             guild,
             member,
             1,
@@ -564,8 +616,8 @@ class GateIncrementExecutionTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(restored)
         self.assertEqual(
-            {role.id for role in member.edits[0][0]},
-            {unrelated_role.id, nhmisc.GATE_TIER_ROLE_IDS[0]},
+            member.edits,
+            [("add", nhmisc.GATE_TIER_ROLE_IDS[0]), ("remove", nhmisc.GATE_TIER_ROLE_IDS[2])],
         )
 
     async def test_congratulations_ping_users_but_not_roles_or_reply_author(self):
@@ -600,9 +652,11 @@ class GateIncrementExecutionTests(unittest.IsolatedAsyncioTestCase):
         result = SimpleNamespace(id=125, channel=SimpleNamespace(id=121))
         source = SimpleNamespace(
             id=122,
+            channel=result.channel,
             reply=mock.AsyncMock(return_value=result),
         )
         cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = SimpleNamespace()
         cog._gate_increment_store = self.store
 
         with mock.patch.object(
@@ -668,6 +722,7 @@ class GateIncrementExecutionTests(unittest.IsolatedAsyncioTestCase):
             reply=mock.AsyncMock(return_value=result),
         )
         cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = SimpleNamespace()
         cog._gate_increment_store = self.store
 
         with mock.patch.object(
@@ -1229,6 +1284,7 @@ class GateIncrementReviewOutcomeTests(unittest.IsolatedAsyncioTestCase):
                 await store.mark_member_failed(key, position, "forbidden")
         await store.finalize_operation(key)
         cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = SimpleNamespace()
         cog._gate_increment_store = store
         cog._achievement_store = SimpleNamespace(
             get_active_stargates=awards.get_active_stargates,
@@ -1343,6 +1399,7 @@ class GateIncrementReviewOutcomeTests(unittest.IsolatedAsyncioTestCase):
         guild = _manageable_gate_guild()
         guild.fetch_member = fetch_member
         cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = SimpleNamespace()
         cog._achievement_store = SimpleNamespace(
             list_definitions=mock.AsyncMock(return_value=()),
             get_active_stargates=mock.AsyncMock(return_value=()),
@@ -1537,6 +1594,7 @@ class GateIncrementReviewOutcomeTests(unittest.IsolatedAsyncioTestCase):
             ),
         )
         cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = SimpleNamespace()
         cog._achievement_store = SimpleNamespace(
             list_definitions=mock.AsyncMock(return_value=definitions),
             get_active_stargates=mock.AsyncMock(return_value=()),

@@ -24,6 +24,33 @@ PACKAGE_DIR = Path(__file__).resolve().parents[1] / "NHCogs" / "honeypot"
 _MISSING = object()
 
 
+def moderator_context(*, guild, channel=None, author=None, **options):
+    """Provide an invocation and a separate live cache for queued moderator replies."""
+    if channel is None:
+        channel = SimpleNamespace(id=20)
+    elif not hasattr(channel, "id"):
+        channel.id = 20
+    if author is None:
+        author = SimpleNamespace(id=30)
+    elif not hasattr(author, "id"):
+        author.id = 30
+    role = object()
+    destination = SimpleNamespace(
+        id=channel.id,
+        permissions_for=lambda target: SimpleNamespace(
+            view_channel=target is not role, manage_messages=target is author
+        ),
+    )
+    live = SimpleNamespace(
+        unavailable=False,
+        default_role=role,
+        get_channel_or_thread={channel.id: destination}.get,
+        get_member={author.id: author}.get,
+    )
+    bot = SimpleNamespace(get_guild={guild.id: live}.get)
+    return SimpleNamespace(bot=bot, guild=guild, channel=channel, author=author, **options)
+
+
 def _operational_support():
     """External reporting dependency for isolated cog behavior tests."""
     return SimpleNamespace(
@@ -608,6 +635,7 @@ def _isolated_honeypot_modules(data_path: Path):
         def __init__(self, fp, *, filename):
             self.fp = fp
             self.filename = filename
+            self.close = mock.Mock()
 
     discord.File = _File
 

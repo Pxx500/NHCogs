@@ -12,6 +12,7 @@ from redbot.core import modlog
 from redbot.core.utils.chat_formatting import box
 
 from NHCogs.account_snapshot import account_snapshot
+from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as discord_text
 
 from . import joinwatch_publication, joinwatch_state
@@ -181,7 +182,7 @@ async def _execute_joinwatch_action(
                     return await cog._create_kick_fail_warning(guild, member_id)
                 return (discord_text("honeypot_joinwatch.activity.the_member_is_no_longer_in_the"), None)
             try:
-                await member.kick(reason=reason)
+                await for_bot(cog.bot).run(Priority.ENFORCEMENT, member.kick, reason=reason)
             except discord.NotFound:
                 if cog._automated_kick_fail_warning_enabled(settings.automated_kick_fail_warning):
                     return await cog._create_kick_fail_warning(guild, member_id)
@@ -189,7 +190,8 @@ async def _execute_joinwatch_action(
             await finish("timer_kicked", retain_pending=True)
         elif action == "ban":
             target = member if member is not None else await cog._get_user_or_object(member_id)
-            await guild.ban(
+            await for_bot(cog.bot).run(
+                Priority.ENFORCEMENT, guild.ban,
                 target,
                 reason=reason,
                 delete_message_seconds=cog._ban_delete_message_seconds(),
@@ -393,7 +395,7 @@ async def _apply_joinwatch_assignment_actions_locked(
                 )
                 continue
             try:
-                await member.add_roles(role, reason=discord_text("honeypot_joinwatch.activity.automated_account_status_update"))
+                await for_bot(cog.bot).run(Priority.ENFORCEMENT, member.add_roles, role, reason=discord_text("honeypot_joinwatch.activity.automated_account_status_update"))
                 if not data.get("test") and not data.get("restore_incident"):
                     await cog._record_daily_stat(guild, datetime.now(timezone.utc), "shadowbans")
                     await cog._increment_stat(guild, "joinwatch_auto_roles")
@@ -498,7 +500,7 @@ async def _apply_joinwatch_role_actions_locked(
         role_id = typing.cast(int, selected_action.role_id)
         if data.get("source") == "raid" and guild.get_member(member_id) is None:
             try:
-                member = await guild.fetch_member(member_id)
+                member = await for_bot(cog.bot).run(Priority.ENFORCEMENT, guild.fetch_member, member_id)
             except discord.HTTPException as error:
                 if getattr(error, "code", None) != UNKNOWN_MEMBER:
                     await _reschedule_joinwatch_role_retry(cog, guild, member_id_str, data, now,
@@ -883,7 +885,7 @@ async def _on_member_join_locked(cog, member: discord.Member, *, raid_join=False
                     )
                 else:
                     try:
-                        await member.add_roles(role, reason=discord_text("honeypot_joinwatch.activity.automated_account_status_update"))
+                        await for_bot(cog.bot).run(Priority.ENFORCEMENT, member.add_roles, role, reason=discord_text("honeypot_joinwatch.activity.automated_account_status_update"))
                         if not incident.get("test") and not incident.get("restore_incident"):
                             await cog._record_daily_stat(member.guild, datetime.now(timezone.utc), "shadowbans")
                             await cog._increment_stat(member.guild, "joinwatch_auto_roles")
@@ -1023,7 +1025,7 @@ async def _on_member_update_locked(cog, before: discord.Member, after: discord.M
             )
             embed.set_thumbnail(url=after.display_avatar)
             try:
-                await bait_channel.send(
+                await for_bot(cog.bot).send_message(Priority.BACKGROUND, bait_channel,
                     embed=embed,
                     allowed_mentions=discord.AllowedMentions.none(),
                 )

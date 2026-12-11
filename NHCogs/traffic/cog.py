@@ -16,6 +16,7 @@ from redbot.core.data_manager import cog_data_path
 
 from NHCogs.command_feedback import respond_to_command_error, send_command_feedback
 from NHCogs.command_overview import channel_is_private, send_group_overview
+from NHCogs.command_reply import send_private_reply
 from NHCogs.messages import message as msg
 from NHCogs.messages import message_doc
 
@@ -195,8 +196,8 @@ class DiscordTraffic(commands.Cog):
         )
         unavailable = msg("traffic.unavailable")
         installed = self._installed_at
-        await ctx.send(
-            msg(
+        await send_private_reply(
+            ctx, msg(
                 "traffic.status",
                 storage=HEALTH.get(self._history.health, unavailable),
                 coverage=COVERAGE.get(self._observer.coverage, unavailable),
@@ -270,7 +271,7 @@ class DiscordTraffic(commands.Cog):
                     attachment = discord.File(path)
                     cleanup.callback(attachment.close)
                     files.append(attachment)
-                await ctx.send(files=files, allowed_mentions=discord.AllowedMentions.none())
+                await send_private_reply(ctx, files=files, allowed_mentions=discord.AllowedMentions.none())
 
     def _require_export_destination(self, ctx: commands.Context) -> None:
         self._require_private_text_channel(ctx)

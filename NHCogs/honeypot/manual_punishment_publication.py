@@ -8,6 +8,8 @@ from typing import Any
 
 import discord
 
+from NHCogs.command_overview import channel_is_private
+from NHCogs.discord_admission import DiscordAdmission, Priority, for_bot
 from NHCogs.messages import message as discord_text
 
 DISCORD_MESSAGE_LIMIT = 2_000
@@ -199,7 +201,15 @@ def _render_private_audit(
     return "\n".join(lines)
 
 
+async def _write_private(guild, channel, write, **kwargs):
+    current = guild.get_channel(channel.id)
+    if current is None or not channel_is_private(guild, current):
+        raise PermissionError("The evidence channel is no longer private or available")
+    return await write(**kwargs)
+
+
 async def create_private_audit(
+    admission: DiscordAdmission,
     evidence_channel: Any,
     source_message: Any,
     moderator: Any,
@@ -247,13 +257,15 @@ async def create_private_audit(
     attachment_failures = []
     try:
         rendered_chunks = _content_chunks(rendered)
-        primary = await evidence_channel.send(
+        primary = await admission.run(
+            Priority.ENFORCEMENT, _write_private, source_message.guild, evidence_channel, evidence_channel.send,
             content=rendered_chunks[0],
             allowed_mentions=discord.AllowedMentions.none(),
         )
         published.append(primary)
         for chunk in rendered_chunks[1:]:
-            part = await evidence_channel.send(
+            part = await admission.run(
+                Priority.ENFORCEMENT, _write_private, source_message.guild, evidence_channel, evidence_channel.send,
                 content=chunk,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
@@ -268,7 +280,8 @@ async def create_private_audit(
                         getattr(attachment, "filename", discord_text("honeypot_manual_punishment.publication.unknown_attachment"))
                     )
         for start in range(0, len(files), 10):
-            part = await evidence_channel.send(
+            part = await admission.run(
+                Priority.ENFORCEMENT, _write_private, source_message.guild, evidence_channel, evidence_channel.send,
                 content=discord_text("honeypot_manual_punishment.publication.evidence_files_for_source_message", source_message_id=source_message.id),
                 files=files[start : start + 10],
                 allowed_mentions=discord.AllowedMentions.none(),
@@ -278,7 +291,7 @@ async def create_private_audit(
     except (discord.HTTPException, OSError):
         for message in reversed(published):
             try:
-                await message.delete()
+                await admission.run(Priority.ENFORCEMENT, message.delete)
             except discord.HTTPException:
                 pass
         raise
@@ -293,6 +306,7 @@ async def create_private_audit(
 
 
 async def finalize_private_audit(
+    bot,
     audit: PrivateAudit,
     source_message: Any,
     moderator: Any,
@@ -305,6 +319,8 @@ async def finalize_private_audit(
     outcomes: tuple[PunishmentOutcome, ...],
     notification_result: PublicNotificationResult | None,
 ) -> None:
+    if audit.channel is None:
+        raise RuntimeError(discord_text("honeypot_manual_punishment.publication.private_audit_channel_is_unavailable"))
     rendered = _render_private_audit(
             source_message,
             moderator,
@@ -322,20 +338,18 @@ async def finalize_private_audit(
     messages = [audit.primary, *audit.text_parts]
     for index, chunk in enumerate(chunks):
         if index < len(messages):
-            await messages[index].edit(
+            await for_bot(bot).run(Priority.REPLY, _write_private, source_message.guild, audit.channel, messages[index].edit,
                 content=chunk,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             continue
-        if audit.channel is None:
-            raise RuntimeError(discord_text("honeypot_manual_punishment.publication.private_audit_channel_is_unavailable"))
-        message = await audit.channel.send(
+        message = await for_bot(bot).run(Priority.REPLY, _write_private, source_message.guild, audit.channel, audit.channel.send,
             content=chunk,
             allowed_mentions=discord.AllowedMentions.none(),
         )
         messages.append(message)
     for message in messages[len(chunks) :]:
-        await message.delete()
+        await for_bot(bot).run(Priority.REPLY, message.delete)
     audit.text_parts = tuple(messages[1 : len(chunks)])
 
 
@@ -423,6 +437,7 @@ async def publish_public_result(
     moderator: Any,
     outcomes: tuple[PunishmentOutcome, ...],
     *,
+    bot,
     reason: str,
 ) -> PublicNotificationResult | None:
     content = _public_content(target, moderator, outcomes, reason)
@@ -437,7 +452,7 @@ async def publish_public_result(
             discord_text("honeypot_manual_punishment.publication.failed_because_the_configured_channel_is_unavailable"),
         )
     try:
-        await destination.send(
+        await for_bot(bot).send_message(Priority.REPLY, destination,
             content,
             allowed_mentions=discord.AllowedMentions(
                 everyone=False,
