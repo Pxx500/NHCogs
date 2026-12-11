@@ -1897,7 +1897,8 @@ async def create(cog, ctx: commands.Context) -> None:
     me = ctx.guild.me
     if me is None:
         raise commands.UserFeedbackCheckFailure(discord_text("honeypot_detection.moderation.i_couldn_t_set_up_my_access"))
-    honeypot_channel = await ctx.guild.create_text_channel(
+    honeypot_channel = await for_bot(cog.bot).run(
+        Priority.REPLY, ctx.guild.create_text_channel,
         name="honeypot",
         position=0,
         overwrites={

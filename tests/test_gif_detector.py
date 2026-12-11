@@ -1300,6 +1300,38 @@ class GifDetectorRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(events[-2:], ["sleep", "warning-delete"])
                 self.assertEqual(cog._gif_detector_animated_guilds, set())
 
+    async def test_delayed_frame_cannot_hold_up_deletion_or_overwrite_the_last_edit(self):
+        with TemporaryDirectory() as directory:
+            with _isolated_honeypot_modules(Path(directory)) as honeypot:
+                detector = import_module("NHCogs.honeypot.gif_detector")
+                cog = honeypot.Honeypot(_Bot(), _operational_support())
+                release = asyncio.Event()
+                deleted = asyncio.Event()
+                edits = []
+
+                async def edit(*, content, allowed_mentions):
+                    if content == "──────────💥":
+                        edits.append("impact")
+                        raise honeypot.discord.NotFound()
+                    await release.wait()
+                    edits.append("frame")
+
+                warning = SimpleNamespace(edit=mock.AsyncMock(side_effect=edit))
+                message = SimpleNamespace(
+                    guild=SimpleNamespace(id=1),
+                    channel=SimpleNamespace(id=10, send=mock.AsyncMock(return_value=warning)),
+                    author=SimpleNamespace(mention="@User"),
+                    delete=mock.AsyncMock(side_effect=deleted.set),
+                )
+                task = asyncio.create_task(detector._run_animated(cog, message, 2))
+                try:
+                    await asyncio.wait_for(deleted.wait(), 4)
+                    self.assertEqual(edits, [])
+                finally:
+                    release.set()
+                    await asyncio.wait_for(task, 2)
+                self.assertEqual(edits, ["frame", "impact"])
+
     async def test_short_animated_retention_impacts_at_source_deadline(self):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:

@@ -31,6 +31,18 @@ Write all project-authored content in English, including code identifiers, comme
 - When a bot command is used in a public Discord channel or configures the bot to post there, assess what members who can view that channel would learn from the command, its reply, and any resulting posts. Block the operation if it would expose confidential moderation information or make sensitive activity substantially easier to reconstruct. For example, publishing a searchable export of a channel’s messages and authors can pose a substantial privacy risk even when members could read the original messages individually.
 - If the bot would publish only routine information that members of the destination channel could already observe, allow the operation and warn the caller what will be visible there. For example, a public audit log can report a visible role change while omitting the moderator’s private reason. For ongoing posts, give the warning when the destination or the information being logged changes.
 
+## Discord request scheduling
+
+- Use the shared scheduler in `NHCogs/discord_admission.py` for outgoing Discord REST requests across all cogs.
+- Assign priorities to individual operations based on their purpose. A single command or event may produce requests with different priorities.
+  - P0 — Enforcement. Actions required to execute a moderation decision.
+  - P1 — Interactive. Command replies, confirmations and time-sensitive staff alerts.
+  - P2 — Background. Routine automation, synchronization, maintenance and bulk operations.
+  - P3 — Audit. Audit log delivery and optional audit lookups.
+- Use the shared reply and message helpers where applicable. Keep initial interaction responses and deferrals on Discord's interaction transport.
+- Split bulk operations into independently scheduled requests. Recheck permissions and destination visibility before publishing protected information.
+- Consult [Discord request scheduling](NHCogs/discord-scheduling.md) when adding or changing Discord operations.
+
 ## Discord copy
 
 - Store all project-authored text that a cog displays in Discord in the English language files. This includes public and moderator messages, DMs, notifications, command help and errors, embed text, and labels and prompts for interactive components.

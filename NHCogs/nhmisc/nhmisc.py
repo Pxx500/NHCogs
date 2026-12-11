@@ -2859,7 +2859,7 @@ class NHMisc(commands.Cog):
                 ),
                 log_failure=False,
             )
-        congratulations_published = await for_bot(self.bot).run(Priority.REPLY, self._publish_achievement_grant_result,
+        congratulations_published = await self._publish_achievement_grant_result(
             source_message,
             tuple(created_grants),
             current_definitions,
@@ -3386,8 +3386,8 @@ class NHMisc(commands.Cog):
             return (), already_count, True
         return tuple(created_keys), already_count, False
 
-    @staticmethod
     async def _publish_achievement_grant_result(
+        self,
         source_message: discord.Message,
         created_grants: tuple[tuple[int, tuple[str, ...]], ...],
         definitions: dict[str, AchievementDefinition],
@@ -3406,7 +3406,8 @@ class NHMisc(commands.Cog):
         if not lines:
             return True
         try:
-            await source_message.reply(
+            await for_bot(self.bot).run_message(
+                Priority.REPLY, source_message.channel.id, source_message.reply,
                 discord_text('nhmisc_achievements.congratulations') + "\n".join(lines),
                 allowed_mentions=discord.AllowedMentions(
                     users=True,

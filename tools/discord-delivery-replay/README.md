@@ -34,7 +34,9 @@ Set `--burst-size 75` for 150 role updates. Use the same size, environment and o
 
 Use `--require-confirmation` to fail a run that drains its queue with an unconfirmed send. At the baseline revision `eb04474`, a real TCP disconnect after message creation triggers this failure in `lost-response`. The server's accepted-message count, the serialized nonce and the reported operational error distinguish an unconfirmed send from a successful retry.
 
-See [the operation inventory](inventory.md) for the other workflows and their intended priorities.
+See [Discord request scheduling](../../NHCogs/discord-scheduling.md) for the scheduler API, examples and [operations by cog](../../NHCogs/discord-scheduling.md#operations-by-cog).
+
+The replay compares these operations with repository revision `eb04474`, which used a dedicated one-second role queue. The [historical operation inventory](https://github.com/Pxx500/NHCogs/blob/39a75f2f28c9ad1547dd3ee1c6505e32d5d1c9a6/tools/discord-delivery-replay/inventory.md) records the call sites at that revision.
 
 Run `python tools/discord-delivery-replay/recovery.py` to exercise the durable publisher separately. The loopback server accepts the first post and closes its connection before returning a response. A fresh publisher discovers the pending part in SQLite and resends it with the original nonce. The replay checks both HTTP attempts, the single accepted message and the empty queue. It also restarts after the safe retry window, confirms that a later message proceeds while the ambiguous one is held, and expires the held payload at 24 hours.
 

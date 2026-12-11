@@ -496,7 +496,8 @@ def _author_mentions(message: Any) -> discord.AllowedMentions:
 
 async def _show_impact(cog: Any, message: Any, warning: Any) -> Any | None:
     try:
-        await for_bot(cog.bot).run(Priority.BACKGROUND, warning.edit,
+        await for_bot(cog.bot).run_scoped(
+            Priority.BACKGROUND, ("edit-message", message.channel.id), warning.edit,
             content="──────────💥",
             allowed_mentions=_author_mentions(message),
         )
@@ -550,7 +551,8 @@ async def _animate_warning(
             break
         try:
             await asyncio.wait_for(
-                warning.edit(
+                for_bot(cog.bot).run_scoped(
+                    Priority.BACKGROUND, ("edit-message", message.channel.id), warning.edit,
                     content=render_icbm_frame(
                         message.author.mention,
                         rocket_position=frame_second * 2,
