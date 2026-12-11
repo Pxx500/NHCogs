@@ -34,7 +34,7 @@ The publisher checks the configured destination, audience, ignore settings and p
 Other listeners report the routing problem through the configured operational error
 reporting path, which limits repeated alerts for the same route. These diagnostics omit message contents.
 Ignoring a category also ignores its channels and threads. Ignoring a moderator suppresses events
-attributed to that moderator. Public command logs show the command name and omit arguments.
+attributed to that moderator. If Discord cannot identify who deleted a message or changed a role, the audit entry shows the change without naming a moderator. Public command logs show the command name and omit arguments.
 Private destinations can also receive full command text, audit reasons and invite codes.
 
 Event identifiers are case-insensitive:
@@ -96,7 +96,7 @@ Names are resolved only from the Discord cache. The command does not call `fetch
 | `[p]nhmod` | Show the NHModeration command overview |
 | `[p]nhmod status` | Show private migration, historical coverage, synchronization, and schedule health |
 | `[p]nhmod audit` | Show audit commands and, in private channels, one row per event with its status, destination and format overrides, followed by ignored entries |
-| `[p]nhmod audit queue` | In a private channel, show this server’s waiting and held post counts, oldest age, pending data size, entries rejected since reload and the previous role queue count |
+| `[p]nhmod audit queue` | In a private channel, show this server’s waiting and held post counts, oldest age, pending data size, entries rejected since reload and the previous role queue count. If storage is unavailable, show the intake rejection count since reload |
 | `[p]nhmod audit toggle <true\|false> <events...>` | Turn logging for selected events on or off |
 | `[p]nhmod audit all <true\|false>` | Turn logging for all events on or off |
 | `[p]nhmod audit channel <event>` | Show the destination for an event from a private channel |

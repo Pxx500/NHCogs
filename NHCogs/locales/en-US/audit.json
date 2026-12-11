@@ -14,6 +14,7 @@
   "bulk.count": "Messages deleted",
   "help.audit": "Configure private Discord event logs",
   "help.queue": "Show waiting audit posts, uncertain deliveries and storage use for this server",
+  "queue.unavailable": "Audit queue storage is unavailable\nEvents not accepted since reload: {refused}",
   "queue.status": "Waiting posts: {pending}\nAwaiting delivery confirmation: {held}\nOldest pending post: {age} seconds\nStored content: {kib} KiB\nEvents not accepted since reload: {refused}\nPosts in the previous role queue: {previous}",
   "help.toggle": "Turn logging for an event on or off",
   "help.embeds": "Choose whether an event uses embeds",

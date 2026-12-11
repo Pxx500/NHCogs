@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import sqlite3
 import tempfile
 from collections.abc import Awaitable, Callable, Sequence
 from copy import deepcopy
@@ -348,7 +349,7 @@ class NHModeration(commands.Cog):
         try:
             while self._reaction_presets.get(guild.id) == settings:
                 self._pending_reaction_checks[payload.message_id] = False
-                await self._check_reaction_alert(guild, payload, settings)
+                await self._check_reaction_alert(guild, payload, settings, settings.alert_emoji)
                 if not self._pending_reaction_checks[payload.message_id]:
                     break
         except discord.NotFound:
@@ -362,13 +363,13 @@ class NHModeration(commands.Cog):
             self._pending_reaction_checks.pop(payload.message_id, None)
 
     async def _check_reaction_alert(
-        self, guild: discord.Guild, payload: discord.RawReactionActionEvent, settings: ReactionPresetSettings
+        self, guild: discord.Guild, payload: discord.RawReactionActionEvent, settings: ReactionPresetSettings, emoji: str
     ) -> None:
         channel = guild.get_channel(payload.channel_id)
         if channel is None or await self._settings_store.has_reaction_alert(guild.id, payload.message_id):
             return
         message = await for_bot(self.bot).run(Priority.REPLY, channel.fetch_message, payload.message_id)
-        if not await reached_alert_threshold(self.bot, message, settings.alert_emoji, settings.alert_threshold):
+        if not await reached_alert_threshold(self.bot, message, emoji, settings.alert_threshold):
             return
         await for_bot(self.bot).run_scoped(
             Priority.REPLY, ("messages", settings.alert_channel), self._publish_reaction_alert,
@@ -1029,11 +1030,21 @@ class NHModeration(commands.Cog):
     @message_doc("audit.help.queue")
     async def nhmod_audit_queue(self, ctx: commands.Context) -> None:
         self._require_private_channel(ctx)
-        pending, held, age, size = await self.audit.outbox.io(self.audit.outbox.guild_status, ctx.guild.id)
-        await send_reply(ctx, catalog_text("audit.queue.status", pending=pending, held=held, age=age,
-                                          kib=(size + 1023) // 1024, refused=self.audit.unaccepted.get(ctx.guild.id, 0),
-                                          previous=self.audit._old_role_batches.get(ctx.guild.id, 0)),
-                         allowed_mentions=discord.AllowedMentions.none())
+        refused = self.audit.unaccepted.get(ctx.guild.id, 0)
+        status = None
+        if not self.audit._storage_offline:
+            try:
+                status = await self.audit.outbox.io(self.audit.outbox.guild_status, ctx.guild.id)
+            except (sqlite3.Error, OSError, RuntimeError):
+                pass
+        if status is None:
+            reply = catalog_text("audit.queue.unavailable", refused=refused)
+        else:
+            pending, held, age, size = status
+            reply = catalog_text("audit.queue.status", pending=pending, held=held, age=age,
+                                 kib=(size + 1023) // 1024, refused=refused,
+                                 previous=self.audit._old_role_batches.get(ctx.guild.id, 0))
+        await send_reply(ctx, reply, allowed_mentions=discord.AllowedMentions.none())
 
     async def _send_audit_configuration(self, ctx: commands.Context) -> None:
         config = await self.config.guild(ctx.guild).all()

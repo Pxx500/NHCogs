@@ -135,15 +135,15 @@ class Destination:
             )
             return {"actor": actor, "fields": fields + additions}, suppress
 
+        avatar_url = getattr(getattr(author, "display_avatar", None), "url", None)
         await self.audit._collect_message(
             self, description, author, actor_id, received_at=self.received_at if received_at is None else received_at,
             subject_id=subject_id, batchable=batchable and not image_url, entry_id=entry_id,
             card={"title": self.with_emoji(title), "fields": fields, "image": str(image_url) if image_url else None,
                   "author_name": getattr(author, "display_name", None), "member_label": member_label,
-                  "author_icon": str(author.display_avatar.url) if getattr(getattr(author, "display_avatar", None), "url", None) else None,
+                  "author_icon": str(avatar_url) if avatar_url else None,
                   **(extra or {})},
             enrich=enrich if lookup else None, reserve=(280 if join_invite else 1120 if self.private else 80),
-            requires_actor=bool(ignored_moderators),
         )
 
 
@@ -189,14 +189,13 @@ class AuditLog:
         self._invite_locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
         self._active_errors: dict[tuple[int, str], float] = {}
         self._member_locks = tuple(asyncio.Lock() for _ in range(MEMBER_LOCK_STRIPES))
-        self._old_role_batches = {}
+        self._old_role_batches: dict[int, int] = {}
         self.outbox = AuditOutbox(database_path.with_name("audit-delivery.sqlite"))
         self.publisher = AuditPublisher(self.outbox, self._dispatch_message, self._report_delivery)
         self._publishing: asyncio.Task | None = None
         self._ready_wait: asyncio.Task | None = None
-        self._intake = set()
-        self._lookups = 0
-        self.unaccepted = defaultdict(int)
+        self._intake: set[asyncio.Task] = set()
+        self.unaccepted: defaultdict[int, int] = defaultdict(int)
         self._closing = False
         self._storage_offline = False
         self._stop_requested = asyncio.Event()
@@ -255,7 +254,10 @@ class AuditLog:
 
     async def _reject_intake(self, args, reason):
         source = next((arg for arg in args if hasattr(arg, "guild") or hasattr(arg, "guild_id") or hasattr(arg, "id")), None)
-        guild_id = getattr(getattr(source, "guild", None), "id", None) or getattr(source, "guild_id", None) or getattr(source, "id", None)
+        if hasattr(source, "guild"):
+            guild_id = getattr(source.guild, "id", None)
+        else:
+            guild_id = getattr(source, "guild_id", getattr(source, "id", None))
         if guild_id is None:
             return
         self.unaccepted[guild_id] += 1
@@ -264,16 +266,24 @@ class AuditLog:
             await self._report_audit_error(guild, "accept audit events", f"{reason}; {self.unaccepted[guild_id]} unaccepted since load")
 
     async def _dispatch_message(self, guild_id, channel_id, nonce):
-        await self._resolve_role_records(guild_id, channel_id, nonce)
+        payload = await self.outbox.io(self.outbox.inspect, nonce)
+        if payload is None:
+            return
+        # A full batch can become ready while its listener still has a lookup
+        # in flight. Let it commit its result before acquiring a Discord send slot.
+        for record in payload["events"]:
+            pending = self.outbox.active_lookups.get(record["id"])
+            if pending is not None:
+                await pending.wait()
+        await self._resolve_role_records(guild_id, channel_id, nonce, payload)
         if self._closing:
             return
         await for_bot(self.cog.bot).run_scoped(
             Priority.AUDIT, ("messages", channel_id), self._publish_message, guild_id, channel_id, nonce
         )
 
-    async def _resolve_role_records(self, guild_id, channel_id, nonce):
-        payload = await self.outbox.io(self.outbox.inspect, nonce)
-        records = [record for record in (payload or {}).get("events", ()) if record["details"].get("role_lookup")]
+    async def _resolve_role_records(self, guild_id, channel_id, nonce, payload):
+        records = [record for record in payload["events"] if record["details"].get("role_lookup")]
         if not records:
             return
         guild = self.cog.bot.get_guild(guild_id)
@@ -307,13 +317,12 @@ class AuditLog:
             resolved = await self.outbox.io(self.outbox.resolve_record, nonce, record["id"],
                                  {"fields": details["fields"] + fields, "actor": getattr(entry, "user_id", None),
                                   "role_lookup": None, "lookup_reserve": 0},
-                                 _ignored_moderator(config, entry) or (entry is None and bool(config["audit_ignored_moderators"])),
+                                 _ignored_moderator(config, entry),
                                  getattr(entry, "id", None))
             if not resolved and entry is not None:
                 # A concurrent record may have claimed this attribution first.
                 await self.outbox.io(self.outbox.resolve_record, nonce, record["id"],
-                                     {"role_lookup": None, "lookup_reserve": 0},
-                                     bool(config["audit_ignored_moderators"]))
+                                     {"role_lookup": None, "lookup_reserve": 0})
 
     async def _publish_message(self, guild_id, channel_id, nonce):
         payload = await self.outbox.io(self.outbox.inspect, nonce)
@@ -345,7 +354,7 @@ class AuditLog:
                 details = record["details"]
                 if (permits_sources(payload, record) and _policy_matches(record, event)
                         and event.get("enabled") and event.get("channel") == channel_id
-                        and not (record["kind"] != "user_join" and details.get("awaiting_lookup")
+                        and not (details.get("lookup_closed")
                                  and (details.get("requires_actor") or config["audit_ignored_moderators"]))
                         and record["subject"] not in config["audit_ignored_users"]
                         and details.get("actor") not in config["audit_ignored_moderators"]
@@ -487,8 +496,7 @@ class AuditLog:
                                         before.author, None, received_at=received_at)
 
     async def _collect_message(self, destination, description, author, actor_id, *, received_at,
-                               subject_id=None, batchable=True, card=None, entry_id=None, enrich=None, reserve=0,
-                               requires_actor=False):
+                               subject_id=None, batchable=True, card=None, entry_id=None, enrich=None, reserve=0):
         source_ids = [value for source in destination.sources for value in (
                       source.id, getattr(source, "category_id", None), getattr(source, "parent_id", None),
                       getattr(getattr(source, "parent", None), "category_id", None))
@@ -498,30 +506,38 @@ class AuditLog:
         details = {"description": description, "bot": getattr(author, "bot", False), "settings": event,
                    "actor": actor_id, "source_ids": source_ids, **(card or {})}
         if enrich:
-            details.update(awaiting_lookup=True, requires_actor=requires_actor, lookup_reserve=reserve)
+            details["lookup_reserve"] = reserve
         record = AuditEvent(destination.guild.id, destination.channel.id, author.id if author is not None else subject_id,
                             destination.name, received_at,
                             tuple((s.id, _source_is_public(destination.guild, s)) for s in destination.sources),
                             destination.private, (destination.embeds, event.get("color"), event.get("emoji") or ""),
                             details, batchable, record_id)
+        pending = None
+        if record_id is not None and len(self.outbox.active_lookups) < MAX_OPTIONAL_LOOKUPS:
+            pending = self.outbox.active_lookups[record_id] = asyncio.Event()
         try:
-            nonce = await self.outbox.io(self.outbox.collect, record, entry_id, _intake_token.get())
-        except (sqlite3.Error, OSError) as error:
-            reason = "audit storage is full" if "full" in str(error).lower() else "audit storage unavailable"
-            await self._reject_intake((destination.guild,), reason)
-            return
-        self.publisher.wake()
-        if not nonce or enrich is None or self._lookups >= MAX_OPTIONAL_LOOKUPS or time() - received_at >= AUDIT_RECENCY.total_seconds():
-            return
-        self._lookups += 1
-        try:
-            updates, suppress = await enrich()
-            updates.update(awaiting_lookup=False, lookup_reserve=0)
+            try:
+                nonce = await self.outbox.io(self.outbox.collect, record, entry_id, _intake_token.get())
+            except (sqlite3.Error, OSError) as error:
+                reason = "audit storage is full" if "full" in str(error).lower() else "audit storage unavailable"
+                await self._reject_intake((destination.guild,), reason)
+                return
+            self.publisher.wake()
+            remaining = AUDIT_RECENCY.total_seconds() - max(0, time() - received_at)
+            if not nonce or pending is None or remaining <= 0:
+                return
+            updates, suppress = await asyncio.wait_for(enrich(), timeout=remaining)
+            updates["lookup_reserve"] = 0
             await self.outbox.io(partial(self.outbox.resolve_record, intake=_intake_token.get()), nonce, record_id, updates, suppress)
-        except (discord.HTTPException, OSError, sqlite3.Error) as exc:
-            await self._report_audit_error(destination.guild, "read optional audit details", type(exc).__name__)
+        except (discord.HTTPException, OSError, sqlite3.Error, asyncio.TimeoutError) as exc:
+            failure = type(exc).__name__
+        else:
+            return
         finally:
-            self._lookups -= 1
+            if pending is not None:
+                self.outbox.active_lookups.pop(record_id)
+                pending.set()
+        await self._report_audit_error(destination.guild, "read optional audit details", failure)
 
     async def _ignore_delete(self, config: dict, event: dict, message: discord.Message) -> bool:
         if _ignored_author(config, event, message.author):
@@ -663,7 +679,7 @@ class AuditLog:
             entry = await self._match_role_entry(candidates, guild.id, after.id, received_at, delta)
             if entry is not None and _ignored_moderator(config, entry):
                 await self.outbox.io(self.outbox.remember_role, guild.id, entry.id)
-            elif may_attribute or not config["audit_ignored_moderators"]:
+            else:
                 sections = _role_descriptions(after.id, delta)
                 extra = {"role_sections": sections} if len(sections) > 1 else {}
                 if entry is None and may_attribute:
@@ -1236,8 +1252,8 @@ async def _send_deletion(destination: Destination, source, message_id: int, mess
                          ignored_moderators=(), bulk=False) -> None:
     limit = EMBED_DESCRIPTION_LIMIT if destination.embeds else MESSAGE_LIMIT
     if message is None:
-        description = text("audit.message_delete.uncached", channel=source.mention, id=message_id)
-        await destination.audit._collect_message(destination, destination.with_emoji(description),
+        uncached = text("audit.message_delete.uncached", channel=source.mention, id=message_id)
+        await destination.audit._collect_message(destination, destination.with_emoji(uncached),
                                                  None, None, received_at=received_at)
         return
     header = text("audit.message_delete.heading", user=message.author.mention,
@@ -1258,7 +1274,7 @@ async def _send_deletion(destination: Destination, source, message_id: int, mess
 
     await destination.audit._collect_message(destination, description(), message.author, None, received_at=received_at,
                                              card={"bulk_item": True} if bulk else None,
-                                             enrich=enrich if lookup else None, reserve=45, requires_actor=bool(ignored_moderators))
+                                             enrich=enrich if lookup else None, reserve=45)
 
 
 def _edit_comparison(before: str, after: str, limit: int) -> str:

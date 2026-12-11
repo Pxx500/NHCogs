@@ -7,7 +7,7 @@ from importlib import import_module
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from tests.test_nhmoderation_cog import loaded_nhmoderation
 
@@ -136,6 +136,67 @@ class AuditOutboxTests(unittest.IsolatedAsyncioTestCase):
         fields = {"guild_id": 1, "channel_id": 2, "subject_id": member, "kind": kind, "received_at": self.now,
                   "sources": ((90, True),), "private": False, "presentation": (True, None, ""), "details": {"description": value}}
         return self.module.AuditEvent(**(fields | changes))
+
+    def test_collect_preserves_input_details_when_indexing_mentioned_users(self):
+        details = {"fields": [["Owner", "<@123>"]], "description": "change"}
+        nonce = self.store.collect(self.event(5, "change", "", details=details))
+        self.assertNotIn("user_refs", details)
+        self.assertEqual(self.store.inspect(nonce)["events"][0]["details"]["user_refs"], [123])
+
+    async def test_late_erasure_queued_during_close_finishes_on_the_retiring_writer(self):
+        nonce = self.store.collect(self.event(5, "change", "private content"))
+        closing = threading.Event()
+        release = threading.Event()
+        close_db = self.store._database.close
+
+        def delayed_close():
+            closing.set()
+            if not release.wait(5):
+                raise TimeoutError("Test did not release close")
+            close_db()
+
+        with patch.object(self.store._database, "close", delayed_close):
+            shutdown = asyncio.create_task(self.store.io(self.store.close))
+            try:
+                self.assertTrue(await asyncio.to_thread(closing.wait, 5))
+                erase = asyncio.create_task(self.store.io(self.store.forget_user, 5))
+                await asyncio.sleep(0)
+            finally:
+                release.set()
+            await asyncio.gather(shutdown, erase)
+        self.assertIsNone(self.store._writer)
+        self.assertIsNone(self.store.inspect(nonce))
+
+    async def test_failed_migration_releases_database_and_writer(self):
+        self.store.close()
+        with closing(sqlite3.connect(self.path)) as conn:
+            conn.execute("PRAGMA user_version = 9999")
+        with self.assertRaisesRegex(ValueError, "newer than supported"):
+            await self.store.io(self.store.open)
+        self.assertFalse(self.store._database.is_persistent)
+        self.assertIsNone(self.store._database._connection)
+        self.assertIsNone(self.store._writer)
+
+    async def test_erasure_without_a_running_publisher_uses_secure_short_lived_connections(self):
+        def insecure_default(*args, **kwargs):
+            conn = sqlite3.connect(*args, **kwargs)
+            conn.execute("PRAGMA secure_delete = OFF")
+            return conn
+
+        for guild_id, operation in enumerate(("forget_user", "forget_guild"), start=10):
+            marker = (operation + "-private-content-") * 160
+            self.store.collect(self.event(5, "change", marker, guild_id=guild_id))
+            self.assertIn(marker.encode()[:512], self.path.read_bytes())
+            inactive = self.module.AuditOutbox(self.path)
+            if operation == "forget_guild":
+                await inactive.io(inactive.open)
+                await inactive.io(inactive.close)
+            inactive._database.connection_factory = insecure_default
+            key = 5 if operation == "forget_user" else guild_id
+            await inactive.io(getattr(inactive, operation), key)
+            self.assertIsNone(inactive._writer)
+            for db_file in self.path.parent.glob("audit.sqlite*"):
+                self.assertNotIn(marker.encode()[:512], db_file.read_bytes())
 
     def test_fixed_window_survives_restart_and_seals_at_exact_boundary(self):
         first = self.store.collect(self.event(5, "join", "welcome"))

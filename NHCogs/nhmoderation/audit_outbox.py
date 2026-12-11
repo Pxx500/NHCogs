@@ -20,7 +20,7 @@ from time import time
 from ..storage import (
     SQLiteConnectionManager,
     apply_migrations,
-    finish_thread,
+    finish_worker,
     get_path_coordination,
 )
 
@@ -142,17 +142,27 @@ def _add_failure_count(conn):
     conn.execute("UPDATE audit_parts SET attempts = 1 WHERE first_attempt IS NOT NULL")
 
 
+def _configure_audit_connection(conn):
+    # Clear removed content from both the database and rollback journal on commit,
+    # including privacy requests that open a temporary connection after unload.
+    if conn.execute("PRAGMA journal_mode = TRUNCATE").fetchone()[0] != "truncate":
+        raise RuntimeError("Cannot initialize the audit queue journal")
+    conn.execute("PRAGMA secure_delete = ON")
+
+
 class AuditOutbox:
     """SQLite operations run on the audit writer, with one sender per destination."""
 
     def __init__(self, path: Path, *, clock=time):
-        self._database = SQLiteConnectionManager(path, persistent=True, enable_wal=False)
+        self._database = SQLiteConnectionManager(path, enable_wal=False, configure=_configure_audit_connection)
         self._coordination = get_path_coordination(path)
         self._sends = vars(self._coordination).setdefault("audit_inflight_claims", {})
         self._intakes = vars(self._coordination).setdefault("audit_active_intakes", set())
+        self.active_lookups: dict[str, asyncio.Event] = vars(self._coordination).setdefault("audit_active_lookups", {})
         self._clock = clock
-        self.blocked_guilds = frozenset()
-        self._writer = None
+        self.blocked_guilds: frozenset[int] = frozenset()
+        self._writer_lock = threading.Lock()
+        self._writer: ThreadPoolExecutor | None = None
 
     @contextmanager
     def track_intake(self):
@@ -166,25 +176,29 @@ class AuditOutbox:
                 self._intakes.discard(token)
 
     async def io(self, callback, *args):
-        if self._writer is None:
-            self._writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="nh-audit-storage")
-        return await finish_thread(callback, *args, executor=self._writer)
+        # Submit before close can detach and shut down the same executor.
+        with self._writer_lock:
+            worker = asyncio.get_running_loop().run_in_executor(self._writer, callback, *args)
+        return await finish_worker(worker)
 
     def open(self):
         self._database.open()
-        with self._database.connection() as conn:
-            # A confirmed post must disappear from the queue's SQLite files even
-            # on a quiet server where no later writes would recycle old WAL pages.
-            if conn.execute("PRAGMA journal_mode = TRUNCATE").fetchone()[0] != "truncate":
-                raise RuntimeError("Cannot initialize the audit queue journal")
-            conn.execute("PRAGMA secure_delete = ON")
-            apply_migrations(conn, (_create_parts, _create_role_receipts, _add_failure_count), label="audit outbox")
+        try:
+            with self._database.connection() as conn:
+                apply_migrations(conn, (_create_parts, _create_role_receipts, _add_failure_count), label="audit outbox")
+        except BaseException:
+            self.close()
+            raise
+        with self._writer_lock:
+            if self._writer is None:
+                self._writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="nh-audit-storage")
 
     def close(self):
         self._database.close()
-        if self._writer is not None:
-            self._writer.shutdown(wait=False)
-            self._writer = None
+        with self._writer_lock:
+            writer, self._writer = self._writer, None
+        if writer is not None:
+            writer.shutdown(wait=False)
 
     @staticmethod
     def _insert(conn, guild_id, channel_id, received_at, payload, *, ready_at, group_key):
@@ -276,7 +290,8 @@ class AuditOutbox:
         with self._database.connection() as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             if "fields" in event.details:
-                event.details["user_refs"] = self._field_users(event.details["fields"])
+                refs = self._field_users(event.details["fields"])
+                event = replace(event, details={**event.details, "user_refs": refs})
             if intake is not None:
                 # The SQLite write transaction orders an overlapping deletion with this intake,
                 # including intake still running in a cog that was reloaded.
@@ -619,7 +634,7 @@ class AuditOutbox:
         with self._database.connection() as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             now = self._clock()
-            counts = {}
+            counts: dict[int, int] = {}
             rows = conn.execute("SELECT * FROM audit_parts WHERE expires_at <= ?", (now,)).fetchall()
             for row in rows:
                 payload = json.loads(row["payload"])

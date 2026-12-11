@@ -1,5 +1,6 @@
 import asyncio
 import re
+import sqlite3
 import unittest
 from contextlib import ExitStack
 from datetime import datetime, timezone
@@ -162,6 +163,153 @@ class AuditAttributionTests(unittest.IsolatedAsyncioTestCase):
         await self.flush_messages()
         self.channel.send.assert_not_awaited()
         self.assertEqual(self.subject.audit.outbox.schedule(set(), 2), ([], None))
+
+    async def test_unknown_role_actor_keeps_change_with_an_ignore_list(self):
+        await self.set_event("user_change")
+        await self.subject.config.guild(self.guild).set_raw("audit_ignored_moderators", value=[777])
+        before = SimpleNamespace(id=30, guild=self.guild, bot=False, roles=[])
+        after = SimpleNamespace(**(vars(before) | {"roles": [SimpleNamespace(id=70)]}))
+        for permitted in (False, True):
+            with self.subTest(view_audit_log=permitted):
+                self.bot_member.guild_permissions.view_audit_log = permitted
+                await self.subject.on_audit_member_update(before, after)
+                await self.flush_messages()
+                self.channel.send.assert_awaited_once()
+                self.assertIn("Added: <@&70>", self.channel.send.await_args.args[0])
+                self.channel.send.reset_mock()
+
+    async def test_sealed_deletions_wait_for_their_active_moderator_lookups(self):
+        await self.set_event("message_delete")
+        author = SimpleNamespace(id=30, bot=False, mention="<@30>", display_name="Test member")
+        source = SimpleNamespace(id=31, mention="<#31>")
+        self.guild.get_channel_or_thread = {source.id: source}.get
+        for ignored in ([], [777], [40]):
+            with self.subTest(ignored=ignored):
+                await self.subject.config.guild(self.guild).set_raw("audit_ignored_moderators", value=ignored)
+                count = 0
+                started = asyncio.Event()
+                release = asyncio.Event()
+
+                async def slow_lookup(*args, started=started, release=release):
+                    nonlocal count
+                    count += 1
+                    if count == 5:
+                        started.set()
+                    await release.wait()
+                    return SimpleNamespace(user_id=40)
+
+                audit = self.subject.audit
+                with patch.object(audit, "deletion_entry", slow_lookup):
+                    listeners = [asyncio.create_task(self.subject.on_audit_message_delete(SimpleNamespace(
+                        guild_id=10, channel_id=source.id, message_id=200+i,
+                        cached_message=SimpleNamespace(author=author, channel=source, content=f"deleted {i}", attachments=[]),
+                    ))) for i in range(5)]
+                    try:
+                        await asyncio.wait_for(started.wait(), 2)
+                        route, = audit.outbox.schedule(set(), 2)[0]
+                        dispatch = asyncio.create_task(audit._dispatch_message(*route))
+                        done, _ = await asyncio.wait({dispatch}, timeout=0.1)
+                    finally:
+                        release.set()
+                        await asyncio.gather(*listeners)
+                    await dispatch
+                    self.assertFalse(done, "publish raced a pending attribution")
+                    if 40 in ignored:
+                        self.channel.send.assert_not_awaited()
+                    else:
+                        self.channel.send.assert_awaited_once()
+                        self.assertEqual(self.channel.send.await_args.args[0].count("<@40>"), 5)
+                    self.channel.send.reset_mock()
+
+    async def test_lookup_timeout_releases_pending_post(self):
+        await self.set_event("message_delete")
+        author = SimpleNamespace(id=30, bot=False, mention="<@30>", display_name="Test member")
+        source = SimpleNamespace(id=31, mention="<#31>")
+        self.guild.get_channel_or_thread = {source.id: source}.get
+        cached = SimpleNamespace(author=author, channel=source, content="ordinary deletion", attachments=[])
+        await self.subject.config.guild(self.guild).set_raw("audit_ignored_moderators", value=[777])
+        lookup = AsyncMock(side_effect=asyncio.TimeoutError)
+        with patch.object(self.subject.audit, "deletion_entry", lookup):
+            await self.subject.on_audit_message_delete(SimpleNamespace(
+                guild_id=10, channel_id=source.id, message_id=200, cached_message=cached,
+            ))
+        lookup.assert_awaited_once()
+        self.assertFalse(self.subject.audit.outbox.active_lookups)
+        await self.flush_messages()
+        self.assertIn("ordinary deletion", self.channel.send.await_args.args[0])
+
+    async def test_busy_optional_lookup_slots_keep_the_ninth_deletion(self):
+        await self.set_event("message_delete")
+        await self.subject.config.guild(self.guild).set_raw("audit_ignored_moderators", value=[777])
+        author = SimpleNamespace(id=30, bot=False, mention="<@30>", display_name="Test member")
+        source = SimpleNamespace(id=31, mention="<#31>")
+        self.guild.get_channel_or_thread = {source.id: source}.get
+        started = asyncio.Event()
+        release = asyncio.Event()
+        active = 0
+
+        async def hold_lookup(*args):
+            nonlocal active
+            active += 1
+            if active == 8:
+                started.set()
+            await release.wait()
+            return SimpleNamespace(user_id=40)
+
+        async def delete(index):
+            message = SimpleNamespace(author=author, channel=source, content=f"deletion {index}", attachments=[])
+            await self.subject.on_audit_message_delete(SimpleNamespace(
+                guild_id=10, channel_id=source.id, message_id=200 + index, cached_message=message,
+            ))
+
+        with patch.object(self.subject.audit, "deletion_entry", hold_lookup):
+            listeners = [asyncio.create_task(delete(i)) for i in range(8)]
+            try:
+                await asyncio.wait_for(started.wait(), 2)
+                await asyncio.wait_for(delete(8), 2)
+            finally:
+                release.set()
+                await asyncio.gather(*listeners)
+        await self.flush_messages()
+        await self.flush_messages()
+        output = "\n".join(call.args[0] for call in self.channel.send.await_args_list)
+        self.assertIn("deletion 8", output)
+        self.assertEqual(output.count("<@40>"), 8)
+        self.assertEqual(active, 8)
+
+    async def test_restart_after_collecting_deletion_preserves_unknown_actor(self):
+        await self.set_event("message_delete")
+        await self.subject.config.guild(self.guild).set_raw("audit_ignored_moderators", value=[777])
+        author = SimpleNamespace(id=30, bot=False, mention="<@30>", display_name="Test member")
+        source = SimpleNamespace(id=31, mention="<#31>")
+        self.guild.get_channel_or_thread = {source.id: source}.get
+        cached = SimpleNamespace(author=author, channel=source, content="ordinary deletion", attachments=[])
+        started = asyncio.Event()
+
+        async def hold_lookup(*args):
+            started.set()
+            await asyncio.Event().wait()
+
+        with patch.object(self.subject.audit, "deletion_entry", hold_lookup):
+            listener = asyncio.create_task(self.subject.on_audit_message_delete(SimpleNamespace(
+                guild_id=10, channel_id=source.id, message_id=200, cached_message=cached,
+            )))
+            try:
+                await asyncio.wait_for(started.wait(), 2)
+            finally:
+                listener.cancel()
+                await asyncio.gather(listener, return_exceptions=True)
+        audit = self.subject.audit
+        fresh = type(audit)(self.subject, audit.outbox._database.path.with_name("moderation.sqlite"))
+        fresh.outbox.open()
+        try:
+            with patch.object(fresh.outbox, "_clock", return_value=time() + 11):
+                route, = fresh.outbox.schedule(set(), 2)[0]
+                await fresh._dispatch_message(*route)
+        finally:
+            fresh.outbox.close()
+        self.assertIn("ordinary deletion", self.channel.send.await_args.args[0])
+        self.assertNotIn("Deleted by", self.channel.send.await_args.args[0])
 
     async def test_delete_uses_only_the_matching_source_and_a_fresh_audit_count(self):
         await self.set_event("message_delete")
@@ -352,6 +500,9 @@ class AuditAttributionTests(unittest.IsolatedAsyncioTestCase):
         try:
             await asyncio.wait_for(entered.wait(), 2)
             store = self.subject.audit.outbox
+            listener.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await listener
             restarted = type(store)(store._database.path, clock=lambda: time() + 11)
             try:
                 restarted.open()
@@ -366,7 +517,23 @@ class AuditAttributionTests(unittest.IsolatedAsyncioTestCase):
                 restarted.close()
         finally:
             release.set()
-            await listener
+            await asyncio.gather(listener, return_exceptions=True)
+
+    async def test_queue_overview_reports_intake_count_while_storage_is_unavailable(self):
+        audit = self.subject.audit
+        audit.unaccepted[self.guild.id] = 3
+        ctx = SimpleNamespace(bot=self.subject.bot, guild=self.guild, channel=self.channel, send=AsyncMock())
+        for offline in (True, False):
+            with self.subTest(startup_failure=offline), patch.object(audit, "_storage_offline", offline), patch.object(
+                audit.outbox, "guild_status", side_effect=sqlite3.OperationalError("private diagnostic")
+            ) as query:
+                await self.subject.nhmod_audit_queue.callback(self.subject, ctx)
+                self.assertEqual(query.call_count, int(not offline))
+                reply = ctx.send.await_args.args[0]
+                self.assertIn("storage is unavailable", reply)
+                self.assertIn("Events not accepted since reload: 3", reply)
+                self.assertNotIn("Waiting posts: 0", reply)
+                self.assertNotIn("private diagnostic", reply)
 
     async def test_queue_overview_is_private_guild_scoped_and_contains_counts_only(self):
         store = self.subject.audit.outbox

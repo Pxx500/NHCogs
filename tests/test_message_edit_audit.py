@@ -278,6 +278,13 @@ class MessageEditAuditTests(unittest.IsolatedAsyncioTestCase):
         await self.flush()
         self.destination.send.assert_not_awaited()
 
+    async def test_dm_edit_during_storage_outage_skips_guild_diagnostics(self):
+        audit = self.subject.audit
+        audit._storage_offline = True
+        dm = SimpleNamespace(id=123, guild=None)
+        await self.subject.on_audit_message_edit(dm, dm)
+        self.assertEqual(dict(audit.unaccepted), {})
+
     async def test_embed_permission_lost_before_sending_uses_plain_text_for_a_fitting_post(self):
         await self.set_event()
         await self.subject.on_audit_message_edit(self.before, self.after)
