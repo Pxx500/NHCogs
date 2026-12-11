@@ -7,6 +7,7 @@ from collections import OrderedDict, defaultdict, deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from functools import wraps
 from itertools import groupby
 from pathlib import Path
 from time import monotonic, time
@@ -18,6 +19,7 @@ from NHCogs.messages import message as text
 
 from ..command_overview import channel_is_private
 from ..discord_admission import Priority, for_bot
+from .audit_outbox import AuditEvent, AuditOutbox, AuditPublisher, render_descriptions
 from .role_audit_delivery import RoleAuditDelivery, RoleChange
 
 log = logging.getLogger("red.NHModeration.audit")
@@ -79,10 +81,7 @@ class Destination:
     def allows_source(self, guild, source) -> bool:
         if self.private:
             return True
-        if source is None or getattr(source, "type", None) == discord.ChannelType.private_thread:
-            return False
-        permissions_for = getattr(source, "permissions_for", None)
-        return bool(permissions_for and permissions_for(guild.default_role).view_channel)
+        return _source_is_public(guild, source)
 
     @property
     def embeds(self) -> bool:
@@ -156,6 +155,21 @@ class Destination:
             await self.post(_bounded(rendered, MESSAGE_LIMIT), allowed_mentions=mentions, **options)
 
 
+def _track_intake(handler):
+    @wraps(handler)
+    async def tracked(self, *args, **kwargs):
+        if self._closing:
+            return
+        task = asyncio.current_task()
+        self._intake.add(task)
+        try:
+            await handler(self, *args, **kwargs)
+        finally:
+            self._intake.discard(task)
+
+    return tracked
+
+
 class AuditLog:
     def __init__(self, cog, database_path: Path) -> None:
         self.cog = cog
@@ -168,6 +182,106 @@ class AuditLog:
         self._active_errors: dict[tuple[int, str], float] = {}
         self._member_locks = tuple(asyncio.Lock() for _ in range(MEMBER_LOCK_STRIPES))
         self.role_delivery = RoleAuditDelivery(database_path, self._send_role_batch, self._report_role_failure)
+        self.outbox = AuditOutbox(database_path.with_name("audit-delivery.sqlite"))
+        self.publisher = AuditPublisher(self.outbox, self._dispatch_message, self._report_delivery)
+        self._publishing: asyncio.Task | None = None
+        self._ready_wait: asyncio.Task | None = None
+        self._intake = set()
+        self._closing = False
+
+    async def start_delivery(self):
+        await self.outbox.io(self.outbox.open)
+        self._ready_wait = asyncio.create_task(self.cog.bot.wait_until_red_ready())
+        self._publishing = asyncio.create_task(self._run_delivery(), name="nhmoderation-audit-outbox")
+
+    async def _run_delivery(self):
+        try:
+            await self._ready_wait
+            await self.publisher.run()
+        finally:
+            if self._intake:
+                await asyncio.wait(self._intake.copy())
+            await self.outbox.io(self.outbox.close)
+
+    async def stop_delivery(self):
+        self._closing = True
+        if self._ready_wait is not None and not self._ready_wait.done():
+            self._ready_wait.cancel()
+        self.publisher.stop()
+        if self._publishing is not None:
+            # A request already handed to discord.py can settle after cog unload.
+            # A replacement publisher shares its route reservation.
+            await asyncio.wait({self._publishing}, timeout=2)
+
+    async def _report_delivery(self, guild_id, detail):
+        await self.cog.report_operational_error(guild_id=guild_id, action="deliver audit posts", error=RuntimeError(detail))
+
+    async def _dispatch_message(self, guild_id, channel_id, nonce):
+        await for_bot(self.cog.bot).run_scoped(
+            Priority.AUDIT, ("messages", channel_id), self._publish_message, guild_id, channel_id, nonce
+        )
+
+    async def _publish_message(self, guild_id, channel_id, nonce):
+        payload = await self.outbox.io(self.outbox.inspect, nonce)
+        if payload is None:
+            return
+        guild = self.cog.bot.get_guild(guild_id)
+        if guild is None or getattr(guild, "unavailable", False):
+            raise ConnectionError("Audit guild temporarily unavailable")
+        channel = guild.get_channel(channel_id)
+        config = await self.cog.config.guild(guild).all()
+        enabled = not await self.cog.bot.cog_disabled_in_guild(self.cog, guild)
+        eligible = set()
+        def permits_sources(data):
+            for source_id, public_at_intake in data["sources"]:
+                source = guild.get_channel_or_thread(source_id)
+                if source is not None and _ignored_source(config, source):
+                    return False
+                if not data["private"] and not (public_at_intake and _source_is_public(guild, source)):
+                    return False
+            return True
+
+        audience_matches = channel is not None and channel_is_private(guild, channel) == payload["private"]
+        if enabled and audience_matches and permits_sources(payload):
+            for record in payload["events"]:
+                event = config["audit_events"].get(record["kind"], {})
+                details = record["details"]
+                if (event == details["settings"] and event.get("enabled") and event.get("channel") == channel_id
+                        and record["subject"] not in config["audit_ignored_users"]
+                        and details.get("actor") not in config["audit_ignored_moderators"]
+                        and not (details["bot"] and not event.get("bots", False))
+                        and not set(details["source_ids"]).intersection(config["audit_ignored_channels"])):
+                    eligible.add(record["id"])
+        if len(eligible) != len(payload["events"]):
+            await self.outbox.io(self.outbox.restrict, nonce, eligible)
+            log.warning("Skipped restricted audit content in guild %s for destination %s", guild_id, channel_id)
+            if not eligible:
+                return
+        permissions = channel.permissions_for(guild.me) if guild.me is not None else None
+        if not permissions or not permissions.view_channel or not permissions.send_messages or (
+            payload["presentation"][0] and not permissions.embed_links
+        ):
+            raise PermissionError("The audit destination is unavailable")
+
+        async def send(part):
+            live = guild.get_channel(channel_id)
+            if live is None or channel_is_private(guild, live) != part.payload["private"]:
+                raise PermissionError("Audit destination visibility changed")
+            if not permits_sources(part.payload):
+                raise PermissionError("The audit source visibility changed")
+            permissions = live.permissions_for(guild.me) if guild.me is not None else None
+            embeds, color, _emoji = part.payload["presentation"]
+            if not permissions or not permissions.view_channel or not permissions.send_messages or (
+                embeds and not permissions.embed_links
+            ):
+                raise PermissionError("The audit destination is unavailable")
+            description = render_descriptions(part.payload["events"])
+            options = {"allowed_mentions": discord.AllowedMentions.none(), "nonce": part.nonce}
+            if embeds:
+                return await live.send(embed=discord.Embed(description=description, color=color), **options)
+            return await live.send(description, **options)
+
+        await self.outbox.deliver(nonce, send)
 
     async def deliver_roles(self) -> None:
         await self.cog.bot.wait_until_red_ready()
@@ -285,7 +399,9 @@ class AuditLog:
         if self._active_errors.pop((guild.id, action), None) is not None:
             await self.cog._mark_operational_recovered(guild, action)
 
+    @_track_intake
     async def message_edit(self, before: discord.Message, after: discord.Message) -> None:
+        received_at = time()
         guild = before.guild
         if guild is None or before.content == after.content:
             return
@@ -297,7 +413,21 @@ class AuditLog:
             return
         destination = await self.destination(guild, "message_edit", event, before.channel)
         if destination is not None:
-            await _send_edit(destination, before, after)
+            await self._collect_message(destination, before.channel, _edit_description(destination, before, after),
+                                        before.author, None, received_at=received_at)
+
+    async def _collect_message(self, destination, source, description, author, actor_id, *, received_at):
+        source_ids = [value for value in (source.id, getattr(source, "category_id", None),
+                      getattr(source, "parent_id", None), getattr(getattr(source, "parent", None), "category_id", None))
+                      if value is not None]
+        event = destination.event
+        record = AuditEvent(destination.guild.id, destination.channel.id, author.id if author is not None else None,
+                            destination.name, received_at, ((source.id, _source_is_public(destination.guild, source)),),
+                            destination.private, (destination.embeds, event.get("color"), event.get("emoji") or ""),
+                            {"description": description, "bot": bool(author and author.bot), "settings": event,
+                             "actor": actor_id, "source_ids": source_ids})
+        await self.outbox.io(self.outbox.collect, record)
+        self.publisher.wake()
 
     async def _ignore_delete(self, config: dict, event: dict, message: discord.Message) -> bool:
         if _ignored_author(config, event, message.author):
@@ -306,7 +436,9 @@ class AuditLog:
             await self.cog.bot.get_context(message)
         ).valid
 
+    @_track_intake
     async def message_delete(self, payload: discord.RawMessageDeleteEvent) -> None:
+        received_at = time()
         guild = self.cog.bot.get_guild(payload.guild_id) if payload.guild_id is not None else None
         if guild is None or (settings := await self.event(guild, "message_delete")) is None:
             return
@@ -325,9 +457,11 @@ class AuditLog:
         entry = await self.deletion_entry(guild, destination, message) if message is not None else None
         if _ignored_moderator(config, entry):
             return
-        await _send_deletion(destination, source, payload.message_id, message, entry)
+        await _send_deletion(destination, source, payload.message_id, message, entry, received_at=received_at)
 
+    @_track_intake
     async def bulk_delete(self, payload: discord.RawBulkMessageDeleteEvent) -> None:
+        received_at = time()
         guild = self.cog.bot.get_guild(payload.guild_id) if payload.guild_id is not None else None
         if guild is None or (settings := await self.event(guild, "message_delete")) is None:
             return
@@ -348,7 +482,7 @@ class AuditLog:
         if event.get("individual"):
             for message in payload.cached_messages:
                 if not await self._ignore_delete(config, event, message):
-                    await _send_deletion(destination, source, message.id, message, None)
+                    await _send_deletion(destination, source, message.id, message, None, received_at=received_at)
 
     async def deletion_entry(self, guild, destination: Destination, message) -> discord.AuditLogEntry | None:
         action = discord.AuditLogAction.message_delete
@@ -991,20 +1125,19 @@ def _ignored_author(config: dict, event: dict, author, *, default_bots: bool = F
     return author.id in config["audit_ignored_users"] or (author.bot and not event.get("bots", default_bots))
 
 
-async def _send_message_record(destination: Destination, description: str) -> None:
-    options = {"allowed_mentions": discord.AllowedMentions.none()}
-    if destination.embeds:
-        embed = discord.Embed(description=description, color=destination.event.get("color"))
-        await destination.post(embed=embed, **options)
-    else:
-        await destination.post(description, **options)
+def _source_is_public(guild, source):
+    permissions_for = getattr(source, "permissions_for", None)
+    if not permissions_for:
+        return False
+    return getattr(source, "type", None) != discord.ChannelType.private_thread and permissions_for(guild.default_role).view_channel
 
 
-async def _send_deletion(destination: Destination, source, message_id: int, message, entry) -> None:
+async def _send_deletion(destination: Destination, source, message_id: int, message, entry, *, received_at) -> None:
     limit = EMBED_DESCRIPTION_LIMIT if destination.embeds else MESSAGE_LIMIT
     if message is None:
         description = text("audit.message_delete.uncached", channel=source.mention, id=message_id)
-        await _send_message_record(destination, destination.with_emoji(description))
+        await destination.audit._collect_message(destination, source, destination.with_emoji(description),
+                                                 None, None, received_at=received_at)
         return
     header = text("audit.message_delete.heading", user=message.author.mention,
                   id=message.author.id, channel=source.mention)
@@ -1017,7 +1150,8 @@ async def _send_deletion(destination: Destination, source, message_id: int, mess
         names = ", ".join(discord.utils.escape_markdown(item.filename) for item in message.attachments)
         attachments = "\n" + text("audit.message_delete.files", names=_bounded(names, 1024))
     description = header + "\n" + _bounded(content, limit - len(header) - len(attachments) - 1) + attachments
-    await _send_message_record(destination, description)
+    await destination.audit._collect_message(destination, source, description, message.author,
+                                             entry.user_id if entry is not None else None, received_at=received_at)
 
 
 def _edit_comparison(before: str, after: str, limit: int) -> str:
@@ -1031,7 +1165,7 @@ def _edit_comparison(before: str, after: str, limit: int) -> str:
     return text(template, before=previous, after=_bounded(current, available - len(previous)))
 
 
-async def _send_edit(destination: Destination, before, after) -> None:
+def _edit_description(destination: Destination, before, after) -> str:
     header = text("audit.message_edit.heading", url=after.jump_url, user=before.author.mention,
                   id=before.author.id, channel=before.channel.mention)
     if before.reference is not None and isinstance(before.reference.resolved, discord.Message):
@@ -1039,7 +1173,7 @@ async def _send_edit(destination: Destination, before, after) -> None:
     header = destination.with_emoji(header)
     limit = EMBED_DESCRIPTION_LIMIT if destination.embeds else MESSAGE_LIMIT
     comparison = _edit_comparison(before.content, after.content, limit - len(header) - 1)
-    await _send_message_record(destination, header + "\n" + comparison)
+    return header + "\n" + comparison
 
 
 def _bounded(value: str, limit: int) -> str:

@@ -40,6 +40,7 @@ class _Message:
 
 def _bot(*, content=True, user_id=50):
     return SimpleNamespace(
+        wait_until_red_ready=asyncio.Event().wait,
         user=SimpleNamespace(id=user_id),
         intents=SimpleNamespace(message_content=content),
         application_flags=SimpleNamespace(gateway_message_content=content),

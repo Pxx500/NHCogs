@@ -26,6 +26,10 @@ The edit log shows the text before and after each cached edit with a link to the
 records cached text and attachment names. Both logs show the author mention, user ID and source channel together.
 An uncached deletion shows the message ID when cache-only logging is disabled. Neither log sends attachment files. Public destinations receive deletions only from sources visible to everyone. Private threads are excluded.
 The edit listener writes a console diagnostic if its private destination is unavailable.
+Edits and individual deletions wait up to ten seconds for compatible entries in the same source and destination.
+Each post holds up to five records and three subjects. A batch closes earlier if the next entry is incompatible or would exceed the message limit.
+Pending posts survive a reload. The publisher checks the current destination and source permissions again when it sends.
+Unconfirmed posts expire 24 hours after intake. A recent retry uses the original nonce. If an earlier send can no longer be retried safely, later posts can proceed while the original awaits confirmation.
 Other listeners report the routing problem through the configured operational error
 reporting path, which limits repeated alerts for the same route. These diagnostics omit message contents.
 Ignoring a category also ignores its channels and threads. Ignoring a moderator suppresses events

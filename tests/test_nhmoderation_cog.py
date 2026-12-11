@@ -53,9 +53,11 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
         with loaded_nhmoderation() as module:
             subject = object.__new__(module.NHModeration)
             subject.history = SimpleNamespace(delete_user_data=mock.AsyncMock())
+            subject.audit = SimpleNamespace(outbox=SimpleNamespace(forget_user=mock.Mock()))
             for requester in ("user", "user_strict", "owner", "discord_deleted_user"):
                 await subject.red_delete_data_for_user(requester=requester, user_id=100)
                 subject.history.delete_user_data.assert_awaited_with(100, requester=requester)
+                subject.audit.outbox.forget_user.assert_called_with(100)
 
     async def test_gateway_ban_retains_profile_and_available_activity(self):
         with loaded_nhmoderation() as module:
@@ -434,7 +436,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
             )
             await subject._set_gallery_channel(SimpleNamespace(id=11), 21, enabled=True)
 
-            restarted = module.NHModeration(SimpleNamespace(), _operational_support())
+            restarted = module.NHModeration(SimpleNamespace(wait_until_red_ready=asyncio.Event().wait), _operational_support())
             restarted._weekly_scheduler = mock.AsyncMock()
             restarted._startup_catchup = mock.AsyncMock()
             await restarted.cog_load()
@@ -453,6 +455,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
 
             flags = SimpleNamespace(gateway_message_content=True)
             bot = SimpleNamespace(
+                wait_until_red_ready=asyncio.Event().wait,
                 user=SimpleNamespace(id=50),
                 intents=SimpleNamespace(message_content=True),
                 application_flags=flags,
@@ -923,7 +926,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_message_filter_cache_is_restored_during_cog_load(self):
         with loaded_nhmoderation() as module:
-            subject = module.NHModeration(SimpleNamespace(), _operational_support())
+            subject = module.NHModeration(SimpleNamespace(wait_until_red_ready=asyncio.Event().wait), _operational_support())
             await subject.config.guild_from_id(10).set_raw(
                 "message_filter_phrases",
                 value=["first phrase", "second phrase"],
@@ -1506,6 +1509,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
     async def test_cog_unload_cancels_and_awaits_every_owned_task(self):
         with loaded_nhmoderation() as module:
             subject = object.__new__(module.NHModeration)
+            subject.audit = SimpleNamespace(stop_delivery=mock.AsyncMock())
             subject.notices = module.ChannelNotices(None)
             started = asyncio.Event()
             finished = asyncio.Event()
@@ -1552,7 +1556,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
     async def test_shared_operational_errors_used_and_guild_scoped(self):
         with loaded_nhmoderation() as module:
             support = _operational_support()
-            subject = module.NHModeration(SimpleNamespace(), support)
+            subject = module.NHModeration(SimpleNamespace(wait_until_red_ready=asyncio.Event().wait), support)
 
             self.assertIs(subject._operational_errors, support.operational_errors)
             subject.history.initialize = mock.AsyncMock()

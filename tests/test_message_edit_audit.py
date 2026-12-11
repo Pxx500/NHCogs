@@ -2,6 +2,7 @@ import asyncio
 import unittest
 from contextlib import ExitStack
 from importlib import import_module
+from time import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -24,7 +25,8 @@ def _channel(channel_id, *, private=True, send_messages=True, embed_links=True):
             view_channel=member is _BOT_MEMBER or not private,
             send_messages=send_messages, embed_links=embed_links,
         ),
-        send=AsyncMock(),
+        send=AsyncMock(return_value=SimpleNamespace(id=1, guild=SimpleNamespace(id=10),
+                                                   channel=SimpleNamespace(id=channel_id))),
     )
 
 
@@ -40,8 +42,10 @@ class MessageEditAuditTests(unittest.IsolatedAsyncioTestCase):
             id=10, me=_BOT_MEMBER, default_role=object(),
             get_channel={20: self.destination, 21: self.red_modlog}.get,
         )
-        self.bot = SimpleNamespace(cog_disabled_in_guild=AsyncMock(return_value=False))
+        self.bot = SimpleNamespace(cog_disabled_in_guild=AsyncMock(return_value=False), get_guild={10: self.guild}.get)
         self.subject = self.module.NHModeration(self.bot, _operational_support())
+        self.subject.audit.outbox.open()
+        self.addCleanup(self.subject.audit.outbox.close)
         self.settings = self.subject.config.guild(self.guild)
         self.before = SimpleNamespace(
             author=SimpleNamespace(
@@ -54,6 +58,7 @@ class MessageEditAuditTests(unittest.IsolatedAsyncioTestCase):
         self.after = SimpleNamespace(id=40, content="current content", jump_url=(
             "https://discord.com/channels/10/30/40"
         ))
+        self.guild.get_channel_or_thread = {30: self.before.channel}.get
 
     async def set_event(self, **overrides):
         await self.settings.set_raw(
@@ -62,6 +67,31 @@ class MessageEditAuditTests(unittest.IsolatedAsyncioTestCase):
 
     async def dispatch(self):
         await self.subject.on_audit_message_edit(self.before, self.after)
+        await self.flush()
+
+    async def flush(self):
+        store = self.subject.audit.outbox
+        with patch.object(store, "_clock", return_value=time() + 11):
+            for route in store.schedule(set(), 2)[0]:
+                await self.subject.audit._dispatch_message(*route)
+
+    async def test_two_edits_make_one_post_after_restart_and_keep_both_comparisons(self):
+        await self.set_event()
+        await self.subject.on_audit_message_edit(self.before, self.after)
+        self.before.content = self.after.content
+        self.after.content = "final revision"
+        await self.subject.on_audit_message_edit(self.before, self.after)
+        self.destination.send.assert_not_awaited()
+        self.subject.audit.outbox.close()
+        self.subject = self.module.NHModeration(self.bot, _operational_support())
+        self.subject.audit.outbox.open()
+        self.addCleanup(self.subject.audit.outbox.close)
+        await self.flush()
+        self.destination.send.assert_awaited_once()
+        description = self.destination.send.await_args.kwargs["embed"].description
+        self.assertIn("**Before** previous @everyone content\n**After** current content", description)
+        self.assertIn("**Before** current content\n**After** final revision", description)
+        self.assertEqual(description.count(self.after.jump_url), 2)
 
     async def test_embed_shows_before_after_and_link_without_pings(self):
         await self.set_event(color=0x284456)

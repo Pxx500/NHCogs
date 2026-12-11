@@ -10,6 +10,7 @@ import threading
 import types
 import weakref
 from collections.abc import Callable, Iterator, Sequence
+from concurrent.futures import Executor
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TypeAlias, TypeVar
@@ -94,9 +95,9 @@ def get_path_coordination(path: str | Path) -> types.SimpleNamespace:
         return entry
 
 
-async def finish_thread(callback: Callable[..., _T], *args: object) -> _T:
+async def finish_thread(callback: Callable[..., _T], *args: object, executor: Executor | None = None) -> _T:
     """Keep the caller's locks until a worker thread finishes, even after cancellation."""
-    worker = asyncio.get_running_loop().run_in_executor(None, callback, *args)
+    worker = asyncio.get_running_loop().run_in_executor(executor, callback, *args)
     cancellation: asyncio.CancelledError | None = None
     while True:
         try:
@@ -205,10 +206,12 @@ class SQLiteConnectionManager:
         connection_factory: ConnectionFactory = sqlite3.connect,
         persistent: bool = False,
         timeout: float = 5,
+        enable_wal: bool = True,
     ) -> None:
         self.path = Path(path)
         self._connection_factory = connection_factory
         self._timeout = timeout
+        self._enable_wal = enable_wal
         self._lock = threading.RLock()
         self._persistent = persistent and connection_factory is sqlite3.connect
         self._connection: sqlite3.Connection | None = None
@@ -262,7 +265,7 @@ class SQLiteConnectionManager:
             self._connection = connect(
                 self.path,
                 connection_factory=self._connection_factory,
-                enable_wal=True,
+                enable_wal=self._enable_wal,
                 check_same_thread=False,
                 timeout=self._timeout,
             )
@@ -278,7 +281,7 @@ class SQLiteConnectionManager:
         connection = connect(
             self.path,
             connection_factory=self._connection_factory,
-            enable_wal=need_wal,
+            enable_wal=self._enable_wal and need_wal,
             timeout=self._timeout,
         )
         if need_wal and self._connection_factory is sqlite3.connect:

@@ -31,3 +31,5 @@ Set `--burst-size 75` for 150 role updates. Use the same size, environment and o
 Use `--require-confirmation` to fail a run that drains its queue with an unconfirmed send. At the baseline revision `eb04474`, a real TCP disconnect after message creation triggers this failure in `lost-response`. The server's accepted-message count, the serialized nonce and the reported operational error distinguish an unconfirmed send from a successful retry.
 
 See [the operation inventory](inventory.md) for the other workflows and their intended priorities.
+
+Run `python tools/discord-delivery-replay/recovery.py` to exercise the durable publisher separately. The loopback server accepts the first post and closes its connection before returning a response. A fresh publisher discovers the pending part in SQLite and resends it with the original nonce. The replay checks both HTTP attempts, the single accepted message and the empty queue.

@@ -199,8 +199,10 @@ class NHModeration(commands.Cog):
         self._audit_role_delivery_task = asyncio.create_task(
             self.audit.deliver_roles(), name="nhmoderation-audit-role-delivery"
         )
+        await self.audit.start_delivery()
 
     async def cog_unload(self) -> None:
+        await self.audit.stop_delivery()
         self.notices.cancel_pending()
         tasks = [
             task
@@ -228,10 +230,17 @@ class NHModeration(commands.Cog):
 
     async def red_delete_data_for_user(self, *, requester: str, user_id: int) -> None:
         await self.history.delete_user_data(user_id, requester=requester)
+        await asyncio.to_thread(self.audit.outbox.forget_user, user_id)
+
+    @commands.Cog.listener("on_message")
+    async def on_audit_delivery_receipt(self, message: discord.Message) -> None:
+        if self.bot.user and await self.audit.outbox.confirm_message(message, self.bot.user.id):
+            self.audit.publisher.wake()
 
     @commands.Cog.listener()
     async def on_guild_remove(self, guild: discord.Guild) -> None:
         self.audit.forget_guild(guild.id)
+        await asyncio.to_thread(self.audit.outbox.forget_guild, guild.id)
         await self.history.delete_guild_data(guild.id)
         await self._operational_errors.delete_guild(guild.id, source="NHModeration")
         self.notices.forget_guild(guild.id)

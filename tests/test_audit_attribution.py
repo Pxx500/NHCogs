@@ -54,6 +54,15 @@ class AuditAttributionTests(unittest.IsolatedAsyncioTestCase):
             cog_disabled_in_guild=AsyncMock(return_value=False), get_guild={10: self.guild}.get,
         ), _operational_support())
         await self.subject.history.initialize()
+        self.subject.audit.outbox.open()
+        self.addCleanup(self.subject.audit.outbox.close)
+        self.channel.send.return_value = SimpleNamespace(id=99, channel=self.channel, guild=self.guild)
+
+    async def flush_messages(self):
+        store = self.subject.audit.outbox
+        with patch.object(store, "_clock", return_value=time() + 11):
+            for route in store.schedule(set(), 2)[0]:
+                await self.subject.audit._dispatch_message(*route)
 
     @staticmethod
     def now():
@@ -130,6 +139,7 @@ class AuditAttributionTests(unittest.IsolatedAsyncioTestCase):
             await self.subject.on_audit_message_delete(SimpleNamespace(
                 guild_id=10, channel_id=source.id, message_id=message_id, cached_message=cached,
             ))
+            await self.flush_messages()
 
         await delete(second, 201)
         await delete(first, 202)
@@ -151,6 +161,7 @@ class AuditAttributionTests(unittest.IsolatedAsyncioTestCase):
         await self.subject.on_audit_message_delete(SimpleNamespace(
             guild_id=10, channel_id=source.id, message_id=201, cached_message=None,
         ))
+        await self.flush_messages()
         output = self.channel.send.await_args.args[0]
         self.assertIn("<#31>", output)
         self.assertIn("`201`", output)
@@ -172,6 +183,7 @@ class AuditAttributionTests(unittest.IsolatedAsyncioTestCase):
                 await self.subject.on_audit_message_delete(SimpleNamespace(
                     guild_id=10, channel_id=source_id, message_id=200, cached_message=message,
                 ))
+                await self.flush_messages()
         self.channel.send.assert_awaited_once()
         self.assertIn("source 31", self.channel.send.await_args.args[0])
 
