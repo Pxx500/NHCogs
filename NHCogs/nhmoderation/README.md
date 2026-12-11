@@ -7,7 +7,7 @@ Version 1 does not replace ban, unban, mute, warn, or softban commands.
 ## Audit logs
 
 All audit events are disabled by default. Configure a text channel for each event you enable. Message edits require a private destination.
-For other events, selecting a destination visible to `@everyone` saves it and returns a warning. Configuration commands require Manage Messages. Run the overview,
+For other events, selecting a destination visible to `@everyone` saves it and returns a warning. Changing which events an active public log records also gives a warning. Configuration commands require Manage Messages. Run the overview,
 destination commands and ignore list changes in a private channel.
 
 The private overview shows the server and its Red ModLog channel, then each event's status and configured destination on a separate line.
@@ -29,7 +29,7 @@ Other listeners report the routing problem through the configured operational er
 reporting path, which limits repeated alerts for the same route. These diagnostics omit message contents.
 Ignoring a category also ignores its channels and threads. Ignoring a moderator suppresses events
 attributed to that moderator. Public command logs show the command name and omit arguments.
-Private destinations can also receive full command text, audit reasons and join invite details.
+Private destinations can also receive full command text, audit reasons and invite codes.
 
 Event identifiers are case-insensitive:
 

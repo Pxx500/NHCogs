@@ -605,8 +605,8 @@ class AuditLog:
         destination = await self.destination(guild, name, settings[1])
         if destination is None or not destination.allows_source(guild, source):
             return
-        fields = [(text("audit.invite.code"), invite.code),
-                  (text("audit.message_edit.channel"), source.mention if source else text("audit.configuration.unset")),
+        channel_label = source.mention if source else text("audit.configuration.unset")
+        fields = [(text("audit.message_edit.channel"), channel_label),
                   (text("audit.invite.inviter"), f"<@{invite.inviter.id}> ({invite.inviter.id})" if invite.inviter else text("audit.configuration.unset"))]
         if action == "deleted":
             entry = await self.audit_entry(guild, destination, discord.AuditLogAction.invite_delete, invite.code)
@@ -617,7 +617,9 @@ class AuditLog:
                 fields.append((text("audit.resource.actor"), text("audit.configuration.unset")))
         elif invite.inviter is not None and invite.inviter.id in settings[0]["audit_ignored_moderators"]:
             return
-        await destination.send(text(f"audit.{name}.title"), invite.code, fields)
+        if destination.private:
+            fields.insert(0, (text("audit.invite.code"), invite.code))
+        await destination.send(text(f"audit.{name}.title"), invite.code if destination.private else channel_label, fields)
 
     async def voice(self, member: discord.Member, before: discord.VoiceState, after: discord.VoiceState) -> None:
         guild = member.guild

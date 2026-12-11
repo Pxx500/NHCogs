@@ -1065,21 +1065,21 @@ class NHModeration(commands.Cog):
     @commands.has_permissions(manage_messages=True)
     @message_doc("audit.help.toggle")
     async def nhmod_audit_toggle(self, ctx: commands.Context, enabled: bool, event: str, *additional: str) -> None:
-        await self._set_audit_events(ctx, (event, *additional), "enabled", enabled)
+        await self._set_audit_events(ctx, (event, *additional), enabled=enabled)
 
     @nhmod_audit.command(name="all", usage="<true|false>")
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
     @message_doc("audit.help.all")
     async def nhmod_audit_all(self, ctx: commands.Context, enabled: bool) -> None:
-        await self._set_audit_events(ctx, EVENT_NAMES, "enabled", enabled)
+        await self._set_audit_events(ctx, EVENT_NAMES, enabled=enabled)
 
     @nhmod_audit.command(name="embeds", usage="<true|false> <events...>")
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
     @message_doc("audit.help.embeds")
     async def nhmod_audit_embeds(self, ctx: commands.Context, enabled: bool, event: str, *additional: str) -> None:
-        await self._set_audit_events(ctx, (event, *additional), "embeds", enabled)
+        await self._set_audit_events(ctx, (event, *additional), embeds=enabled)
 
     @nhmod_audit.command(name="bots", usage="<event> <true|false>")
     @commands.guild_only()
@@ -1089,14 +1089,31 @@ class NHModeration(commands.Cog):
         name = self._audit_event_name(event)
         if name not in BOT_EVENTS:
             raise commands.BadArgument(catalog_text("audit.configuration.unknown_event", events=", ".join(sorted(BOT_EVENTS))))
-        await self._set_audit_events(ctx, (name,), "bots", enabled)
+        await self._set_audit_events(ctx, (name,), bots=enabled)
 
-    async def _set_audit_events(self, ctx: commands.Context, events, key: str, value, *, public_warning: bool = False) -> None:
+    @staticmethod
+    def _active_public_audit(guild, event: dict) -> bool:
+        channel_id = event.get("channel")
+        channel = guild.get_channel(channel_id) if channel_id is not None else None
+        return bool(event.get("enabled") and channel and not channel_is_private(guild, channel))
+
+    async def _set_audit_events(self, ctx: commands.Context, events, **changes) -> None:
         names = tuple(self._audit_event_name(event) for event in events)
+        reply = "audit.configuration.updated"
         async with self.config.guild(ctx.guild).audit_events() as stored:
             for name in names:
-                stored.setdefault(name, {})[key] = value
-        reply = "audit.configuration.public_warning" if public_warning else "audit.configuration.updated"
+                event = stored.setdefault(name, {})
+                changed = any(event.get(key) != value for key, value in changes.items())
+                event.update(changes)
+                if not changed:
+                    continue
+                if "channel" in changes:
+                    channel = ctx.guild.get_channel(changes["channel"]) if changes["channel"] is not None else None
+                    if channel and not channel_is_private(ctx.guild, channel):
+                        reply = "audit.configuration.public_warning"
+                elif (name != "message_edit" and changes.keys() - {"embeds", "emoji", "color"}
+                      and self._active_public_audit(ctx.guild, event)):
+                    reply = "audit.configuration.scope_warning"
         await ctx.send(catalog_text(reply), allowed_mentions=discord.AllowedMentions.none())
 
     @nhmod_audit.command(
@@ -1127,7 +1144,7 @@ class NHModeration(commands.Cog):
         public = channel != "clear" and not channel_is_private(ctx.guild, channel)
         if public and "message_edit" in names:
             raise commands.BadArgument(catalog_text("audit.configuration.private_destination"))
-        await self._set_audit_events(ctx, names, "channel", None if channel == "clear" else channel.id, public_warning=public)
+        await self._set_audit_events(ctx, names, channel=None if channel == "clear" else channel.id)
 
     @nhmod_audit.command(name="colour", usage="<color|default> <events...>")
     @commands.guild_only()
@@ -1136,7 +1153,7 @@ class NHModeration(commands.Cog):
     async def nhmod_audit_colour(
         self, ctx: commands.Context, color: Literal["default"] | discord.Colour, event: str, *additional: str,
     ) -> None:
-        await self._set_audit_events(ctx, (event, *additional), "color", None if color == "default" else color.value)
+        await self._set_audit_events(ctx, (event, *additional), color=None if color == "default" else color.value)
 
     @nhmod_audit.command(name="emoji", usage="<emoji|clear> <events...>")
     @commands.guild_only()
@@ -1155,7 +1172,7 @@ class NHModeration(commands.Cog):
                 if error.code == UNKNOWN_EMOJI_ERROR or error.status in (HTTPStatus.BAD_REQUEST, HTTPStatus.FORBIDDEN):
                     raise commands.BadArgument(catalog_text("audit.configuration.invalid_emoji")) from error
                 raise
-        await self._set_audit_events(ctx, events, "emoji", None if emoji == "clear" else emoji)
+        await self._set_audit_events(ctx, events, emoji=None if emoji == "clear" else emoji)
 
     @nhmod_audit.command(name="commandlevel", usage="<levels...>")
     @commands.guild_only()
@@ -1166,7 +1183,7 @@ class NHModeration(commands.Cog):
         levels = list(dict.fromkeys(value.upper() for value in (level, *additional)))
         if any(value not in allowed for value in levels):
             raise commands.BadArgument(catalog_text("audit.configuration.invalid_level", levels=", ".join(allowed)))
-        await self._set_audit_events(ctx, ("commands_used",), "levels", levels)
+        await self._set_audit_events(ctx, ("commands_used",), levels=levels)
 
     async def _send_audit_options(self, ctx: commands.Context, name: str, options: dict) -> None:
         values = await self.config.guild(ctx.guild).get_raw("audit_events", name, default={})
@@ -1194,86 +1211,84 @@ class NHModeration(commands.Cog):
     @commands.has_permissions(manage_messages=True)
     @message_doc("audit.help.member_all")
     async def nhmod_audit_member_all(self, ctx: commands.Context, enabled: bool) -> None:
-        async with self.config.guild(ctx.guild).audit_events() as stored:
-            stored.setdefault("user_change", {}).update(dict.fromkeys(MEMBER_OPTIONS, enabled))
-        await ctx.send(catalog_text("audit.configuration.updated"), allowed_mentions=discord.AllowedMentions.none())
+        await self._set_audit_events(ctx, ("user_change",), **dict.fromkeys(MEMBER_OPTIONS, enabled))
 
     @nhmod_audit_delete.command(name="cachedonly", usage="<true|false>")
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
     @message_doc("audit.help.delete_cachedonly")
     async def nhmod_audit_delete_cachedonly(self, ctx: commands.Context, enabled: bool) -> None:
-        await self._set_audit_events(ctx, ("message_delete",), "cached_only", enabled)
+        await self._set_audit_events(ctx, ("message_delete",), cached_only=enabled)
 
     @nhmod_audit_delete.command(name="bulk", usage="<true|false>")
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
     @message_doc("audit.help.delete_bulk")
     async def nhmod_audit_delete_bulk(self, ctx: commands.Context, enabled: bool) -> None:
-        await self._set_audit_events(ctx, ("message_delete",), "bulk", enabled)
+        await self._set_audit_events(ctx, ("message_delete",), bulk=enabled)
 
     @nhmod_audit_delete.command(name="individual", usage="<true|false>")
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
     @message_doc("audit.help.delete_individual")
     async def nhmod_audit_delete_individual(self, ctx: commands.Context, enabled: bool) -> None:
-        await self._set_audit_events(ctx, ("message_delete",), "individual", enabled)
+        await self._set_audit_events(ctx, ("message_delete",), individual=enabled)
 
     @nhmod_audit_delete.command(name="ignorecommands", usage="<true|false>")
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
     @message_doc("audit.help.delete_ignorecommands")
     async def nhmod_audit_delete_ignorecommands(self, ctx: commands.Context, enabled: bool) -> None:
-        await self._set_audit_events(ctx, ("message_delete",), "ignore_commands", enabled)
+        await self._set_audit_events(ctx, ("message_delete",), ignore_commands=enabled)
 
     @nhmod_audit_member.command(name="nickname", usage="<true|false>")
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
     @message_doc("audit.help.member_nickname")
     async def nhmod_audit_member_nickname(self, ctx: commands.Context, enabled: bool) -> None:
-        await self._set_audit_events(ctx, ("user_change",), "nickname", enabled)
+        await self._set_audit_events(ctx, ("user_change",), nickname=enabled)
 
     @nhmod_audit_member.command(name="flags", usage="<true|false>")
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
     @message_doc("audit.help.member_flags")
     async def nhmod_audit_member_flags(self, ctx: commands.Context, enabled: bool) -> None:
-        await self._set_audit_events(ctx, ("user_change",), "flags", enabled)
+        await self._set_audit_events(ctx, ("user_change",), flags=enabled)
 
     @nhmod_audit_member.command(name="timeout", usage="<true|false>")
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
     @message_doc("audit.help.member_timeout")
     async def nhmod_audit_member_timeout(self, ctx: commands.Context, enabled: bool) -> None:
-        await self._set_audit_events(ctx, ("user_change",), "timeout", enabled)
+        await self._set_audit_events(ctx, ("user_change",), timeout=enabled)
 
     @nhmod_audit_member.command(name="pending", usage="<true|false>")
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
     @message_doc("audit.help.member_pending")
     async def nhmod_audit_member_pending(self, ctx: commands.Context, enabled: bool) -> None:
-        await self._set_audit_events(ctx, ("user_change",), "pending", enabled)
+        await self._set_audit_events(ctx, ("user_change",), pending=enabled)
 
     @nhmod_audit_member.command(name="avatar", usage="<true|false>")
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
     @message_doc("audit.help.member_avatar")
     async def nhmod_audit_member_avatar(self, ctx: commands.Context, enabled: bool) -> None:
-        await self._set_audit_events(ctx, ("user_change",), "avatar", enabled)
+        await self._set_audit_events(ctx, ("user_change",), avatar=enabled)
 
     @nhmod_audit_member.command(name="boost", usage="<true|false>")
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
     @message_doc("audit.help.member_boost")
     async def nhmod_audit_member_boost(self, ctx: commands.Context, enabled: bool) -> None:
-        await self._set_audit_events(ctx, ("user_change",), "boost", enabled)
+        await self._set_audit_events(ctx, ("user_change",), boost=enabled)
 
     @nhmod_audit_member.command(name="roles", usage="<true|false>")
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
     @message_doc("audit.help.member_roles")
     async def nhmod_audit_member_roles(self, ctx: commands.Context, enabled: bool) -> None:
-        await self._set_audit_events(ctx, ("user_change",), "roles", enabled)
+        await self._set_audit_events(ctx, ("user_change",), roles=enabled)
 
     @nhmod_audit.group(name="ignore", invoke_without_command=True)
     @commands.guild_only()
@@ -1316,11 +1331,17 @@ class NHModeration(commands.Cog):
             raise commands.BadArgument(catalog_text("audit.ignored.unknown_channel"))
         scope = self.config.guild(ctx.guild)
         async with getattr(scope, f"audit_ignored_{name}")() as values:
+            changed = (entry in values) != add
             if add and entry not in values:
                 values.append(entry)
             if not add and entry in values:
                 values.remove(entry)
-        await ctx.send(catalog_text("audit.configuration.updated"), allowed_mentions=discord.AllowedMentions.none())
+        reply = "audit.configuration.updated"
+        if changed:
+            events = await scope.get_raw("audit_events")
+            if any(self._active_public_audit(ctx.guild, event) for key, event in events.items() if key != "message_edit"):
+                reply = "audit.configuration.scope_warning"
+        await ctx.send(catalog_text(reply), allowed_mentions=discord.AllowedMentions.none())
 
     @nhmod_audit_ignore.group(name="channels", invoke_without_command=True)
     @commands.guild_only()

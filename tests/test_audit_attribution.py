@@ -157,6 +157,36 @@ class AuditAttributionTests(unittest.IsolatedAsyncioTestCase):
         self.channel.send.assert_awaited_once()
         self.assertIn("source 31", self.channel.send.await_args.args[0])
 
+    async def test_public_log_warns_when_its_scope_changes(self):
+        self.channel.permissions_for = lambda _: SimpleNamespace(view_channel=True)
+        ctx = SimpleNamespace(guild=self.guild, send=AsyncMock())
+        await self.subject.config.guild(self.guild).set_raw("audit_events", "message_delete", value={"channel": 20})
+        for command, args, warned in (
+            (self.subject.nhmod_audit_toggle, (True, "message_delete"), True),
+            (self.subject.nhmod_audit_delete_bulk, (True,), True),
+            (self.subject.nhmod_audit_delete_bulk, (True,), False),
+            (self.subject.nhmod_audit_embeds, (False, "message_delete"), False),
+            (self.subject.nhmod_audit_toggle, (False, "message_delete"), False),
+            (self.subject.nhmod_audit_delete_bulk, (False,), False),
+        ):
+            with self.subTest(command=command.name, args=args):
+                await command.callback(self.subject, ctx, *args)
+                self.assertEqual("public log" in ctx.send.await_args.args[0], warned)
+
+    async def test_invite_code_only_appears_in_private_logs(self):
+        await self.set_event("invite_created")
+        invite = SimpleNamespace(guild=self.guild, channel=self.channel, code="synthetic-code", inviter=None)
+        with (patch.object(self.module.discord, "Guild", type(self.guild), create=True),
+              patch.object(self.module.discord, "ChannelType", SimpleNamespace(private_thread=object()), create=True)):
+            for public in (True, False):
+                self.channel.permissions_for = lambda member, visible=public: SimpleNamespace(
+                    view_channel=visible or member is self.bot_member, send_messages=True, embed_links=False,
+                )
+                await self.subject.on_audit_invite_create(invite)
+                output = self.channel.send.await_args.args[0]
+                self.assertIn(self.channel.mention, output)
+                self.assertEqual(invite.code in output, not public)
+
     async def test_member_and_voice_logs_match_audit_attribute_changes(self):
         await self.set_event("voice_change")
         await self.set_event("user_change")
