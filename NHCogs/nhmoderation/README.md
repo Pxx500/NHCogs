@@ -22,7 +22,7 @@ gateway intents. View Audit Log allows moderator attribution. Manage Guild allow
 usage tracking for join records. The emoji command requires Add Reactions and Read Message History
 in the command channel.
 
-The edit log shows the text before and after each cached edit with a link to the message. An empty version is labeled `No text`. Long versions are shortened to fit in one entry. The deletion log
+The edit log shows the text before and after each cached edit. Click the channel name to jump to the edited message. An empty version is labeled `No text`. Long versions are shortened to fit in one entry. The deletion log
 records cached text and attachment names. Both logs show the author mention, user ID and source channel together.
 An uncached deletion shows the message ID when cache-only logging is disabled. Neither log sends attachment files. Public destinations receive deletions only from sources visible to everyone. Private threads are excluded.
 If the private edit channel is missing, public or unwritable, the bot skips the edit and writes a console diagnostic without message content.

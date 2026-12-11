@@ -1305,8 +1305,10 @@ def _edit_comparison(before: str, after: str, limit: int) -> str:
 
 
 def _edit_description(destination: Destination, before, after) -> str:
+    channel = getattr(before.channel, "name", str(before.channel.id))
+    label = channel.replace("\\", r"\\").replace("[", r"\[").replace("]", r"\]")
     header = text("audit.message_edit.heading", url=after.jump_url, user=before.author.mention,
-                  id=before.author.id, channel=before.channel.mention)
+                  id=before.author.id, channel=label)
     if before.reference is not None and isinstance(before.reference.resolved, discord.Message):
         header += text("audit.message_edit.reply_context", url=before.reference.resolved.jump_url)
     header = destination.with_emoji(header)
