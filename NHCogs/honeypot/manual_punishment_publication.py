@@ -8,6 +8,7 @@ from typing import Any
 
 import discord
 
+from NHCogs.discord_admission import DiscordAdmission, Priority
 from NHCogs.messages import message as discord_text
 
 DISCORD_MESSAGE_LIMIT = 2_000
@@ -200,6 +201,7 @@ def _render_private_audit(
 
 
 async def create_private_audit(
+    admission: DiscordAdmission,
     evidence_channel: Any,
     source_message: Any,
     moderator: Any,
@@ -247,13 +249,15 @@ async def create_private_audit(
     attachment_failures = []
     try:
         rendered_chunks = _content_chunks(rendered)
-        primary = await evidence_channel.send(
+        primary = await admission.run(
+            Priority.ENFORCEMENT, evidence_channel.send,
             content=rendered_chunks[0],
             allowed_mentions=discord.AllowedMentions.none(),
         )
         published.append(primary)
         for chunk in rendered_chunks[1:]:
-            part = await evidence_channel.send(
+            part = await admission.run(
+                Priority.ENFORCEMENT, evidence_channel.send,
                 content=chunk,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
@@ -268,7 +272,8 @@ async def create_private_audit(
                         getattr(attachment, "filename", discord_text("honeypot_manual_punishment.publication.unknown_attachment"))
                     )
         for start in range(0, len(files), 10):
-            part = await evidence_channel.send(
+            part = await admission.run(
+                Priority.ENFORCEMENT, evidence_channel.send,
                 content=discord_text("honeypot_manual_punishment.publication.evidence_files_for_source_message", source_message_id=source_message.id),
                 files=files[start : start + 10],
                 allowed_mentions=discord.AllowedMentions.none(),
@@ -278,7 +283,7 @@ async def create_private_audit(
     except (discord.HTTPException, OSError):
         for message in reversed(published):
             try:
-                await message.delete()
+                await admission.run(Priority.ENFORCEMENT, message.delete)
             except discord.HTTPException:
                 pass
         raise

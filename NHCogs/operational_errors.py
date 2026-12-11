@@ -12,6 +12,7 @@ from typing import Any
 
 import discord
 
+from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as discord_text
 from NHCogs.storage import SQLiteConnectionManager, apply_migrations
 
@@ -307,16 +308,9 @@ class OperationalErrorReporter:
         guild_config = self._config.guild_from_id(guild_id)
         channel_id = await guild_config.error_channel()
         maintainer_id = await guild_config.error_maintainer_id()
-        if channel is None:
-            channel = self._configured_error_channel(guild, channel_id)
-        if channel is None:
+        if channel is None and channel_id is None:
             self._logger.error(
                 "Cannot publish NH operational error because its channel is not configured"
-            )
-            return None
-        if _channel_is_public(channel, guild):
-            self._logger.error(
-                "Cannot publish NH operational error because channel %s is public", channel.id
             )
             return None
         if ping and maintainer_id is not None:
@@ -332,7 +326,22 @@ class OperationalErrorReporter:
             )
         else:
             allowed_mentions = discord.AllowedMentions.none()
-        return await channel.send(content, file=file, allowed_mentions=allowed_mentions)
+
+        async def publish():
+            if await guild_config.error_channel() != channel_id:
+                return None
+            current = self._configured_error_channel(guild, channel_id) or channel
+            if current is None or current.id != channel_id:
+                self._logger.error("Cannot publish NH operational error because its channel is unavailable")
+                return None
+            if _channel_is_public(current, guild):
+                self._logger.error(
+                    "Cannot publish NH operational error because channel %s is public", current.id
+                )
+                return None
+            return await current.send(content, file=file, allowed_mentions=allowed_mentions)
+
+        return await for_bot(self._bot).run_scoped(Priority.REPLY, ("staff-alert", guild_id), publish)
 
     @staticmethod
     def _format_context(failure: OperationalFailure) -> str | None:

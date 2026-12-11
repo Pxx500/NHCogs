@@ -12,6 +12,7 @@ from redbot.core import modlog
 from redbot.core.utils.chat_formatting import box
 
 from NHCogs.account_snapshot import account_snapshot
+from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as discord_text
 
 from . import joinwatch_publication, joinwatch_state
@@ -181,7 +182,7 @@ async def _execute_joinwatch_action(
                     return await cog._create_kick_fail_warning(guild, member_id)
                 return (discord_text("honeypot_joinwatch.activity.the_member_is_no_longer_in_the"), None)
             try:
-                await member.kick(reason=reason)
+                await for_bot(cog.bot).run(Priority.ENFORCEMENT, member.kick, reason=reason)
             except discord.NotFound:
                 if cog._automated_kick_fail_warning_enabled(settings.automated_kick_fail_warning):
                     return await cog._create_kick_fail_warning(guild, member_id)
@@ -189,7 +190,8 @@ async def _execute_joinwatch_action(
             await finish("timer_kicked", retain_pending=True)
         elif action == "ban":
             target = member if member is not None else await cog._get_user_or_object(member_id)
-            await guild.ban(
+            await for_bot(cog.bot).run(
+                Priority.ENFORCEMENT, guild.ban,
                 target,
                 reason=reason,
                 delete_message_seconds=cog._ban_delete_message_seconds(),

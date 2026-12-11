@@ -45,7 +45,8 @@ class AuditAttributionTests(unittest.IsolatedAsyncioTestCase):
         )
         self.guild = SimpleNamespace(
             id=10, me=self.bot_member, default_role=object(),
-            get_channel={20: self.channel}.get, get_member=lambda _: None, audit_logs=self.audit_logs,
+            get_channel={20: self.channel}.get, get_channel_or_thread={20: self.channel}.get,
+            get_member=lambda _: None, audit_logs=self.audit_logs,
         )
         self.entries = []
         self.lookups = []

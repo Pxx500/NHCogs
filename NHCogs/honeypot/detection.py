@@ -25,6 +25,7 @@ from redbot.core.utils.chat_formatting import box
 
 from NHCogs.messages import message as discord_text
 
+from ..discord_admission import Priority, for_bot
 from ..gateway_capabilities import GatewayCapabilityUnavailable, available
 from . import detection_runtime, imagescan, joinwatch_state, review_publication
 from .capture_capability import capture_needs_unavailable_content
@@ -1646,7 +1647,7 @@ async def _execute_action(
                 settings.purge_forward_seconds,
             )
             try:
-                await member.kick(reason=reason)
+                await for_bot(cog.bot).run(Priority.ENFORCEMENT, member.kick, reason=reason)
             except discord.NotFound:
                 if cog._automated_kick_fail_warning_enabled(
                     settings.automated_kick_fail_warning
@@ -1673,12 +1674,12 @@ async def _execute_action(
             delete_message_seconds = cog._ban_delete_message_seconds()
             member_ban = getattr(member, "ban", None)
             if callable(member_ban):
-                await member_ban(
+                await for_bot(cog.bot).run(Priority.ENFORCEMENT, member_ban,
                     reason=reason,
                     delete_message_seconds=delete_message_seconds,
                 )
             else:
-                await guild.ban(
+                await for_bot(cog.bot).run(Priority.ENFORCEMENT, guild.ban,
                     member,
                     reason=reason,
                     delete_message_seconds=delete_message_seconds,

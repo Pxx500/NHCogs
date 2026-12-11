@@ -197,6 +197,7 @@ class ManualPunishmentPublicationTests(unittest.IsolatedAsyncioTestCase):
                 )
 
                 audit = await publication.create_private_audit(
+                    publication.DiscordAdmission(),
                     channel,
                     source,
                     SimpleNamespace(id=10, display_name="moderator"),
@@ -233,6 +234,7 @@ class ManualPunishmentPublicationTests(unittest.IsolatedAsyncioTestCase):
                 )
 
                 audit = await publication.create_private_audit(
+                    publication.DiscordAdmission(),
                     channel,
                     source,
                     SimpleNamespace(id=10, display_name="moderator"),
@@ -316,6 +318,7 @@ class ManualPunishmentPublicationTests(unittest.IsolatedAsyncioTestCase):
                 )
                 moderator = SimpleNamespace(id=10, display_name="moderator")
                 audit = await publication.create_private_audit(
+                    publication.DiscordAdmission(),
                     evidence_channel,
                     source,
                     moderator,

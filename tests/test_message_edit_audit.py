@@ -1,5 +1,7 @@
+import asyncio
 import unittest
 from contextlib import ExitStack
+from importlib import import_module
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -77,6 +79,41 @@ class MessageEditAuditTests(unittest.IsolatedAsyncioTestCase):
         mentions = kwargs["allowed_mentions"]
         self.assertFalse(mentions.everyone or mentions.roles or mentions.users)
         self.red_modlog.send.assert_not_awaited()
+
+    async def test_destination_made_public_while_waiting_does_not_receive_queued_edit(self):
+        await self.set_event()
+        admission = import_module("NHCogs.discord_admission")
+        gate = admission.for_bot(self.bot)
+        occupied = asyncio.Event()
+        release = asyncio.Event()
+
+        async def hold():
+            occupied.set()
+            await release.wait()
+
+        blocker = asyncio.create_task(gate.run_scoped(admission.Priority.AUDIT, ("messages", 20), hold))
+        await occupied.wait()
+        ready = asyncio.Event()
+        original = gate.run_scoped
+
+        async def enqueue(*args, **kwargs):
+            ready.set()
+            return await original(*args, **kwargs)
+
+        try:
+            with patch.object(gate, "run_scoped", enqueue):
+                edit = asyncio.create_task(self.dispatch())
+                await asyncio.wait_for(ready.wait(), 2)
+                self.guild.get_channel = {20: _channel(20, private=False)}.get
+                with self.assertLogs("red.NHModeration.audit", "WARNING") as logged:
+                    release.set()
+                    await asyncio.wait_for(edit, 2)
+            self.guild.get_channel(20).send.assert_not_awaited()
+            self.destination.send.assert_not_awaited()
+            self.assertNotIn(self.before.content, str(logged.output))
+        finally:
+            release.set()
+            await blocker
 
     async def test_missing_and_public_routes_do_not_disclose_content(self):
         with patch.object(

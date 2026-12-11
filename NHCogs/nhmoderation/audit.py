@@ -17,6 +17,7 @@ import discord
 from NHCogs.messages import message as text
 
 from ..command_overview import channel_is_private
+from ..discord_admission import Priority, for_bot
 from .role_audit_delivery import RoleAuditDelivery, RoleChange
 
 log = logging.getLogger("red.NHModeration.audit")
@@ -70,6 +71,10 @@ class Destination:
     permissions: discord.Permissions
     event: dict
     private: bool
+    audit: AuditLog
+    guild: discord.Guild
+    name: str
+    sources: tuple
 
     def allows_source(self, guild, source) -> bool:
         if self.private:
@@ -86,6 +91,41 @@ class Destination:
     def with_emoji(self, value: str) -> str:
         emoji = self.event.get("emoji")
         return f"{emoji} {value}" if emoji else value
+
+    async def post(self, *args, **kwargs):
+        sent = await for_bot(self.audit.cog.bot).run_scoped(
+            Priority.AUDIT, ("messages", self.channel.id), self._publish_if_allowed, *args, **kwargs
+        )
+        if not sent:
+            if self.name == "message_edit":
+                log.warning("Skipped queued message edit in guild %s: routing or permissions changed", self.guild.id)
+            else:
+                await self.audit._report_audit_error(
+                    self.guild, f"route {self.name} audit", "Queued audit routing or permissions changed",
+                    channel_id=self.channel.id,
+                )
+
+    async def _publish_if_allowed(self, *args, **kwargs):
+        settings = await self.audit.event(self.guild, self.name)
+        if settings is None or settings[1] != self.event:
+            return False
+        channel = self.guild.get_channel(self.channel.id)
+        if channel is None or self.guild.me is None or channel_is_private(self.guild, channel) != self.private:
+            return False
+        permissions = channel.permissions_for(self.guild.me)
+        if not permissions.view_channel or not permissions.send_messages or ("embed" in kwargs and not permissions.embed_links):
+            return False
+        for source in self.sources:
+            if _ignored_source(settings[0], source):
+                return False
+            if not self.private:
+                live = self.guild.get_channel_or_thread(source.id)
+                if live is None and self.name == "channel_delete":
+                    live = source
+                if not self.allows_source(self.guild, live):
+                    return False
+        await channel.send(*args, **kwargs)
+        return True
 
     async def send(self, title: str, description: str, fields: list[tuple[str, str]], *,
                    author: discord.abc.User | None = None, image_url: str | None = None,
@@ -110,10 +150,10 @@ class Destination:
             )
             for name, value in fields:
                 embed.add_field(name=name, value=_bounded(value, min(1024, allowance)), inline=False)
-            await self.channel.send(embed=embed, allowed_mentions=mentions, **options)
+            await self.post(embed=embed, allowed_mentions=mentions, **options)
         else:
             rendered = "\n".join((f"**{self.with_emoji(title)}**", description, *(f"{name}: {value}" for name, value in fields)))
-            await self.channel.send(_bounded(rendered, MESSAGE_LIMIT), allowed_mentions=mentions, **options)
+            await self.post(_bounded(rendered, MESSAGE_LIMIT), allowed_mentions=mentions, **options)
 
 
 class AuditLog:
@@ -209,7 +249,7 @@ class AuditLog:
             return None
         return config, event
 
-    async def destination(self, guild, name: str, event: dict, *, pending_role: bool = False) -> Destination | None:
+    async def destination(self, guild, name: str, event: dict, *sources, pending_role: bool = False) -> Destination | None:
         channel_id = event.get("channel")
         channel = guild.get_channel(channel_id) if channel_id is not None else None
         action = f"route {name} audit"
@@ -229,7 +269,7 @@ class AuditLog:
                 raise PermissionError("The bot cannot send to the audit destination")
             return None
         await self._recover_audit_error(guild, action)
-        return Destination(channel, permissions, event, private)
+        return Destination(channel, permissions, event, private, self, guild, name, tuple(s for s in sources if s is not None))
 
     async def _report_audit_error(self, guild, action: str, message: str, *, channel_id: int | None = None) -> None:
         key = (guild.id, action)
@@ -255,7 +295,7 @@ class AuditLog:
         config, event = settings
         if _ignored_source(config, before.channel) or _ignored_author(config, event, before.author):
             return
-        destination = await self.destination(guild, "message_edit", event)
+        destination = await self.destination(guild, "message_edit", event, before.channel)
         if destination is not None:
             await _send_edit(destination, before, after)
 
@@ -279,7 +319,7 @@ class AuditLog:
             return
         if message is not None and await self._ignore_delete(config, event, message):
             return
-        destination = await self.destination(guild, "message_delete", event)
+        destination = await self.destination(guild, "message_delete", event, source)
         if destination is None or not destination.allows_source(guild, source):
             return
         entry = await self.deletion_entry(guild, destination, message) if message is not None else None
@@ -297,7 +337,7 @@ class AuditLog:
         source = guild.get_channel_or_thread(payload.channel_id)
         if source is None or _ignored_source(config, source):
             return
-        destination = await self.destination(guild, "message_delete", event)
+        destination = await self.destination(guild, "message_delete", event, source)
         if destination is None or not destination.allows_source(guild, source):
             return
         await destination.send(
@@ -362,7 +402,12 @@ class AuditLog:
                 if not matched_role or not await self.role_delivery.has_recorded(guild.id, cached.id):
                     return cached
                 latest_recorded_id = cached.id
-        async for entry in guild.audit_logs(action=action, limit=AUDIT_PAGE_SIZE):
+        async def read_page():
+            return [entry async for entry in guild.audit_logs(action=action, limit=AUDIT_PAGE_SIZE)]
+
+        for entry in await for_bot(self.cog.bot).run_scoped(
+            Priority.AUDIT, ("audit-log", guild.id), read_page,
+        ):
             if matches(entry):
                 if matched_role and (
                     entry.id <= latest_recorded_id or await self.role_delivery.has_recorded(guild.id, entry.id)
@@ -453,7 +498,7 @@ class AuditLog:
         settings = await self.event(channel.guild, name)
         if settings is None or _ignored_source(settings[0], channel):
             return
-        destination = await self.destination(channel.guild, name, settings[1])
+        destination = await self.destination(channel.guild, name, settings[1], channel)
         if destination is None or not destination.allows_source(channel.guild, channel):
             return
         if before is not None and not destination.allows_source(channel.guild, before):
@@ -498,8 +543,12 @@ class AuditLog:
     async def _read_invites(self, guild) -> list[discord.Invite] | None:
         action = "read audit invite counts"
         try:
-            invites = await guild.invites()
-            if "VANITY_URL" in guild.features and (vanity := await guild.vanity_invite()) is not None:
+            invites = await for_bot(self.cog.bot).run_scoped(
+                Priority.AUDIT, ("invites", guild.id), guild.invites,
+            )
+            if "VANITY_URL" in guild.features and (
+                vanity := await for_bot(self.cog.bot).run_scoped(Priority.AUDIT, ("vanity", guild.id), guild.vanity_invite)
+            ) is not None:
                 invites.append(vanity)
         except Exception as error:
             self._invites.pop(guild.id, None)
@@ -602,7 +651,7 @@ class AuditLog:
         source = invite.channel
         if source is not None and _ignored_source(settings[0], source):
             return
-        destination = await self.destination(guild, name, settings[1])
+        destination = await self.destination(guild, name, settings[1], source)
         if destination is None or not destination.allows_source(guild, source):
             return
         channel_label = source.mention if source else text("audit.configuration.unset")
@@ -631,7 +680,7 @@ class AuditLog:
             _ignored_source(config, channel) for channel in (before.channel, after.channel) if channel is not None
         ):
             return
-        destination = await self.destination(guild, "voice_change", event)
+        destination = await self.destination(guild, "voice_change", event, before.channel, after.channel)
         if destination is not None and all(
             destination.allows_source(guild, source) for source in (before.channel, after.channel) if source is not None
         ):
@@ -652,7 +701,7 @@ class AuditLog:
         settings = await self.event(thread.guild, name)
         if settings is None or _ignored_source(settings[0], thread):
             return
-        destination = await self.destination(thread.guild, name, settings[1])
+        destination = await self.destination(thread.guild, name, settings[1], thread)
         if destination is None or not destination.allows_source(thread.guild, thread):
             return
         action_name = "thread_update" if action == "change" else name
@@ -678,7 +727,7 @@ class AuditLog:
             parent is not None and _ignored_source(settings[0], parent)
         ):
             return
-        destination = await self.destination(guild, "thread_delete", settings[1])
+        destination = await self.destination(guild, "thread_delete", settings[1], parent)
         if destination is None or not destination.allows_source(guild, parent):
             return
         if not destination.private and payload.thread_type == discord.ChannelType.private_thread:
@@ -739,7 +788,7 @@ class AuditLog:
         level = ctx.command.requires.privilege_level.name
         if level not in event.get("levels", DEFAULT_COMMAND_LEVELS):
             return
-        destination = await self.destination(ctx.guild, "commands_used", event)
+        destination = await self.destination(ctx.guild, "commands_used", event, ctx.channel)
         if destination is not None and destination.allows_source(ctx.guild, ctx.channel):
             invocation = ctx.message.content if destination.private else ctx.command.qualified_name
             await destination.send(text("audit.command.title"), invocation, [
@@ -997,7 +1046,7 @@ async def _send_edit(destination: Destination, before, after) -> None:
             )
         embed.add_field(name=text("audit.message_edit.author"), value=author)
         embed.add_field(name=text("audit.message_edit.message_id"), value=str(after.id))
-        await destination.channel.send(embed=embed, allowed_mentions=mentions)
+        await destination.post(embed=embed, allowed_mentions=mentions)
     else:
         context = text(
             "audit.message_edit.context",
@@ -1007,7 +1056,7 @@ async def _send_edit(destination: Destination, before, after) -> None:
             link=link,
         )
         heading = f"**{destination.with_emoji(title)}**\n{context}\n\n"
-        await destination.channel.send(
+        await destination.post(
             heading + _edit_comparison(before.content, after.content, MESSAGE_LIMIT - len(heading)),
             allowed_mentions=mentions,
         )

@@ -6,6 +6,7 @@ from typing import Any
 
 import discord
 
+from ..discord_admission import Priority, for_bot
 from .models import Ticket
 from .presentation import (
     automatic_review_notification,
@@ -36,7 +37,8 @@ class DiscordTicketProjection:
     ) -> int:
         channel = self._cached_channel(ticket.channel_id)
         try:
-            message = await channel.send(
+            message = await for_bot(self._bot).run_scoped(
+                Priority.BACKGROUND, ("messages", ticket.channel_id), channel.send,
                 self._ticket_content(ticket, reviewer_github=reviewer_github),
                 view=self._ticket_view(ticket),
                 allowed_mentions=discord.AllowedMentions.none(),
@@ -89,7 +91,10 @@ class DiscordTicketProjection:
                 )
             message = partial_message(message_id)
         try:
-            thread = await message.create_thread(name=thread_name(ticket.pr_title))
+            thread = await for_bot(self._bot).run_scoped(
+                Priority.BACKGROUND, ("threads", ticket.channel_id), message.create_thread,
+                name=thread_name(ticket.pr_title)
+            )
         except discord.NotFound as error:
             raise ProjectionNotFound from error
         self._sent_messages.pop(message_id, None)
@@ -105,7 +110,8 @@ class DiscordTicketProjection:
             raise ProjectionNotFound
         message = self._partial_message(ticket.channel_id, ticket.message_id)
         try:
-            await message.edit(
+            await for_bot(self._bot).run_scoped(
+                Priority.BACKGROUND, ("edit-message", ticket.channel_id), message.edit,
                 content=self._ticket_content(
                     ticket,
                     reviewer_github=reviewer_github,

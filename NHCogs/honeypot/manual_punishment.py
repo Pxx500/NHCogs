@@ -14,6 +14,7 @@ import discord
 from redbot.core import commands, modlog
 from redbot.core.utils.chat_formatting import pagify
 
+from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as discord_text
 
 from . import joinwatch_state
@@ -510,7 +511,7 @@ class ManualPunishmentController:
 
         member = None
         if selection.has_punishment:
-            member = await _resolve_source_member(guild, source_message.author)
+            member = await _resolve_source_member(self.cog.bot, guild, source_message.author)
             if member is None:
                 await interaction.followup.send(
                     discord_text("honeypot_manual_punishment.commands_and_controls.the_source_author_is_no_longer_available"),
@@ -576,6 +577,7 @@ class ManualPunishmentController:
         role_names = tuple(role.name for role, _entry in prepared.roles)
         try:
             audit = await publication.create_private_audit(
+                for_bot(self.cog.bot),
                 prepared.evidence_channel,
                 source_message,
                 interaction.user,
@@ -592,7 +594,7 @@ class ManualPunishmentController:
             return
 
         try:
-            await source_message.delete()
+            await for_bot(self.cog.bot).run(Priority.ENFORCEMENT, source_message.delete)
         except discord.HTTPException:
             await self._finalize_audit(
                 source_message,
@@ -669,7 +671,8 @@ class ManualPunishmentController:
             summary = discord_text("honeypot_manual_punishment.commands_and_controls.evidence_saved_and_the_source_message_was")
         if result_lines:
             summary += "\n" + "\n".join(result_lines)
-        await interaction.followup.send(
+        await for_bot(self.cog.bot).run(
+            Priority.REPLY, interaction.followup.send,
             discord_text("honeypot_manual_punishment.commands_and_controls.notification_with_evidence_link", summary=summary, primary_jump_url=audit.primary.jump_url),
             ephemeral=True,
         )
@@ -941,7 +944,7 @@ class ManualPunishmentController:
             await record(guild_id, source, summary)
 
 
-async def _resolve_source_member(guild: Any, author: Any) -> Any | None:
+async def _resolve_source_member(bot: Any, guild: Any, author: Any) -> Any | None:
     get_member = getattr(guild, "get_member", None)
     member = get_member(author.id) if callable(get_member) else None
     if member is not None:
@@ -950,7 +953,7 @@ async def _resolve_source_member(guild: Any, author: Any) -> Any | None:
     if not callable(fetch_member):
         return None
     try:
-        return await fetch_member(author.id)
+        return await for_bot(bot).run(Priority.ENFORCEMENT, fetch_member, author.id)
     except (discord.NotFound, discord.HTTPException):
         return None
 
