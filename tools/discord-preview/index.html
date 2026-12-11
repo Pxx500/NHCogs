@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self' file:; style-src 'self' file: 'unsafe-inline'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'"
+    />
+    <title>Discord message preview · NHCogs</title>
+    <link rel="stylesheet" href="style.css" />
+    <script defer src="renderer.js"></script>
+    <script defer src="preview.js"></script>
+  </head>
+  <body>
+    <main>
+      <header>
+        <h1>Discord message preview</h1>
+        <label><input id="narrow" type="checkbox" /> Narrow width</label>
+      </header>
+      <p>Paste a message or load a JSON capture on either side.</p>
+      <label id="scenario-picker" hidden
+        >Scenario
+        <select id="scenario"></select
+      ></label>
+      <div class="pair">
+        <section>
+          <h2>Previous</h2>
+          <label
+            >Message JSON<textarea id="previous" spellcheck="false">
+{"content":"Role added: Workshop member"}</textarea
+            >
+          </label>
+          <label
+            >Load JSON
+            <input
+              type="file"
+              accept=".json,application/json"
+              id="previous-file"
+          /></label>
+          <p role="alert" id="previous-error"></p>
+          <div class="stage" id="previous-output"></div>
+        </section>
+        <section>
+          <h2>Proposed</h2>
+          <label
+            >Message JSON<textarea id="proposed" spellcheck="false">
+{"embeds":[{"title":"Role added","color":5793266,"fields":[{"name":"Member","value":"Mira","inline":true},{"name":"Role","value":"Workshop member","inline":true}]}]}</textarea
+            >
+          </label>
+          <label
+            >Load JSON
+            <input
+              type="file"
+              accept=".json,application/json"
+              id="proposed-file"
+          /></label>
+          <p role="alert" id="proposed-error"></p>
+          <div class="stage" id="proposed-output"></div>
+        </section>
+      </div>
+    </main>
+  </body>
+</html>
