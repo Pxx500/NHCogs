@@ -67,6 +67,8 @@ The new queue spreads audit delivery over a longer interval. During that interva
 
 Five fresh alternating pairs rechecked the quiet case with DiscordTraffic enabled, again with 128 modals per process. Baseline confirmation p99 ranged from 34.5 to 44.0 ms (median 39.8 ms). The new implementation ranged from 35.5 to 64.9 ms (median 48.2 ms). This exceeds the measured baseline spread; end-to-end rollout verification remains open even though the foreground admission budget passed.
 
+A separate diagnostic varied the scheduler between adjacent bans in the same process, in random order. Across two disk-backed runs the median confirmation changed by +0.082 ms and −0.026 ms. Even on the old version, the p99 time Red spent waiting for file synchronization varied from 8.4 to 22.8 ms between runs. With temporary data in RAM, both versions confirmed bans in about 22–23 ms at p99. Before deployment, repeat the quiet, observer-enabled comparison on an isolated test instance with storage comparable to the bot host and retain the disk-backed results.
+
 ## Upgrade and rollback
 
 The offline `python tools/discord-delivery-replay/admission.py` rehearsal loads the NHCogs suite into Red and unloads DiscordTraffic or NHModeration first. It checks queued cancellation, in-flight completion across extension replacement and restoration of the HTTP client. A separate local-server scenario in the same script returns actual bucket headers to discord.py with observation enabled and disabled, then verifies that another channel sends while the exhausted channel waits.
