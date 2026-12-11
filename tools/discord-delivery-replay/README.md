@@ -42,7 +42,7 @@ Run `python tools/discord-delivery-replay/recovery.py` to exercise the durable p
 
 Run `python tools/discord-delivery-replay/foreground_trials.py /path/to/empty/output` on an idle host. Each trial runs a real discord.py ban and a separate bot-token channel reply through loopback. The baseline enters the client directly. The other arm gives the same operation to the shared scheduler. Both arms use the same audit publisher, SQLite store, request spacing and response delays. This comparison measures the added foreground cost; compare the punishment replay at the pinned baseline and treatment commits for end-to-end effects.
 
-The runner alternates arm order between trials and starts a fresh process for each combination. It varies empty and parked queues, active delivery, concurrent ban and reply, new SQLite writes, scoped and global limits, and restart into a backlog, with DiscordTraffic enabled and disabled. A known global wait is included in completion latency. The HTTP-entry clock stops at entry into the client before any time it spends waiting for Discord. It measures the real operation preparation and scheduler overhead together. Each JSON capture includes raw samples, CPU time, event-loop lag and server request counts. The observer must report traced coverage, and the HTTP-entry clock includes its work before the client receives each request. The comparison pairs submission indices that were eligible in both arms. It prints the per-trial change in the 99th percentile for each priority, the median change across trials and sample counts. The command fails if any matched trial adds at least one millisecond.
+The runner alternates arm order between trials and starts a fresh process for each combination. It varies empty and parked queues, active delivery, concurrent ban and reply, new SQLite writes, scoped and global limits, restart into a backlog, a staff reply sharing the audit channel, and simultaneous maintenance and audit work, with DiscordTraffic enabled and disabled. A known global wait is included in completion latency. The HTTP-entry clock stops at entry into the client before any time it spends waiting for Discord. It measures the real operation preparation and scheduler overhead together. Each JSON capture includes raw samples, CPU time, event-loop lag and server request counts. The observer must report traced coverage, and the HTTP-entry clock includes its work before the client receives each request. The comparison pairs submission indices that were eligible in both arms. It prints the per-trial change in the 99th percentile for each priority, the median change across trials and sample counts. The command fails if any matched trial adds at least one millisecond.
 
 Use `--compare-only` to recheck captured data. For a single case, run `python tools/discord-delivery-replay/foreground.py global-limit --observer` and add `--direct` for the other arm. These local runs use synthetic delays and do not estimate Discord production latency.
 
@@ -52,18 +52,20 @@ On the synthetic two-wave workload, 150 role changes produced 150 audit posts an
 
 Run `python tools/discord-delivery-replay/foreground.py shared-route --observer` to place the staff reply and the audit post in the same channel. The server rate-limits the audit post. The check verifies the ban reaches a different route before the staff reply is sent.
 
-On the local test host, the largest added 99th-percentile time from eligible submission to entering the Discord client was 0.041 ms for bans and 0.048 ms for bot-token replies. This used 96 fresh processes, alternating direct and scheduled foreground calls over eight workloads, with DiscordTraffic on and off. The paired comparisons covered 6,138 eligible bans and 6,144 replies per arm.
+On the local test host, the largest added 99th-percentile time from eligible submission to entering the Discord client was 0.081 ms for bans and 0.064 ms for bot-token replies. This used 120 fresh processes, alternating direct and scheduled foreground calls over ten workloads, with DiscordTraffic on and off. The paired comparisons covered 7,674 eligible bans and 7,424 replies per arm.
 
 The full modal benchmark made 128 submissions per process. Each number below is the median of three trial p99s, in milliseconds from submitting the modal to the actual HTTP request seen by the local server. The values in each cell are baseline / new.
 
 | Competing traffic | DiscordTraffic | Ban request | Moderator confirmation |
 | --- | --- | ---: | ---: |
-| Quiet | off | 6.0 / 6.0 | 122.9 / 104.3 |
-| 150 role changes | off | 7.2 / 6.4 | 105.7 / 95.8 |
-| Quiet | on | 8.6 / 7.2 | 83.2 / 72.4 |
-| 150 role changes | on | 7.7 / 6.7 | 98.5 / 57.5 |
+| Quiet | off | 5.6 / 5.5 | 63.5 / 52.5 |
+| 150 role changes | off | 7.0 / 6.0 | 52.9 / 69.2 |
+| Quiet | on | 7.5 / 6.2 | 50.6 / 56.2 |
+| 150 role changes | on | 7.4 / 6.3 | 60.8 / 45.7 |
 
-A single trial can vary substantially, especially between the ban and the later case update or confirmation. For example, one quiet trial with the observer on recorded a 214 ms confirmation p99. Keep the individual traces and recheck end-to-end times on the deployment hardware.
+Completion times varied especially between the ban and the later case update. In the busy runs without the observer, median confirmation p95 rose from 38.1 ms to 64.8 ms. The queue emptied within a second on the baseline, while all 128 submissions overlapped audit delivery on the new implementation. The foreground admission budget passed, but these runs alone do not establish an end-to-end latency improvement.
+
+Five further alternating pairs repeated the busy case without DiscordTraffic, with 128 modal submissions per process. Median confirmation p95 was 41.0 ms at baseline and 43.8 ms with the queue. Median confirmation p99 was 52.7 ms and 46.5 ms respectively. The treatment's individual p95s (38.7–51.0 ms) and p99s (40.2–56.0 ms) were within the corresponding baseline spreads (36.1–61.7 ms and 47.0–121.6 ms). In each pair the median moderator confirmation took 2.1–2.9 ms longer during paced delivery. These are local loopback measurements with synthetic network delays and real SQLite writes; they do not establish production latency.
 
 ## Upgrade and rollback
 

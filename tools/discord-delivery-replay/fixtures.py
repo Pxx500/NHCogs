@@ -91,7 +91,7 @@ def message(uid, channel, author, content=""):
     }
 
 
-async def role_sequences(cog, guild, *, first, stop):
+async def role_sequences(cog, guild, *, first, stop, mark):
     clock = discord.utils.time_snowflake(discord.utils.utcnow())
     for i, (subject, old, new, action, changed) in enumerate(
         (
@@ -126,6 +126,8 @@ async def role_sequences(cog, guild, *, first, stop):
             discord.Member(data=member(subject, roles), state=guild._state, guild=guild)
             for roles in (old, new)
         )
+        mark("role-change-input", subject=subject, action=action, role=changed,
+             wall_time=discord.utils.utcnow().timestamp())
         await cog.on_audit_member_update(before, after)
 
 

@@ -155,9 +155,9 @@ async def first_wave(audit, guild, wire, size):
         await audit.config.guild(guild).set_raw("audit_events", "user_join", value={"enabled": True, "channel": AUDIT})
         joined = discord.Member(data=member(GUILD + 101), state=guild._state, guild=guild)
         await audit.on_audit_member_join(joined)
-        await role_sequences(audit, guild, first=2, stop=5)
+        await role_sequences(audit, guild, first=2, stop=5, mark=wire.mark)
     elif wire.scenario.endswith("role-sequences"):
-        await role_sequences(audit, guild, first=0, stop=2)
+        await role_sequences(audit, guild, first=0, stop=2, mark=wire.mark)
     else:
         await intake(audit, guild, 0, size)
 
@@ -190,7 +190,7 @@ async def exercise(bot, wire, size):
         if wire.scenario.endswith("role-sequences"):
             # The observed examples are separated by twenty minutes. Once the first
             # window has closed, the second is independent without a 20-minute test.
-            await role_sequences(audit, guild, first=2, stop=5)
+            await role_sequences(audit, guild, first=2, stop=5, mark=wire.mark)
         if wire.scenario == "restart-inflight":
             await audit.audit.stop_delivery()
             audit = NHModeration(bot, support)
@@ -238,7 +238,8 @@ def check_role_examples(wire):
     for post, roles, verbs in zip(wire.audit_bodies, expected_roles, actions, strict=True):
         description = post["embeds"][0]["description"]
         if any(f"{verb}: <@&{role}>" not in description for verb, role in zip(verbs, roles, strict=True)):
-            raise AssertionError(f"Incorrect role change direction in {description}")
+            inputs = [event for event in wire.events if event["name"] == "role-change-input"]
+            raise AssertionError(f"Incorrect role changes in {wire.audit_bodies}; synthetic inputs: {inputs}")
         has_reason = "Synthetic role update" in description
         if f"<@{MOD}>" not in description or has_reason != (wire.scenario == "role-sequences"):
             raise AssertionError(f"Incorrect role attribution in synthetic post: {post}")
