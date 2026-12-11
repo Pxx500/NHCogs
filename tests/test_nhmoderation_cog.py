@@ -203,6 +203,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
                 await ctx.command.callback(subject, ctx)
                 rows = ctx.send.await_args_list[0].kwargs["embed"].description.splitlines()
                 self.assertIn("Member joins: **True** <#20>", rows)
+                self.assertIn("Member left: **False**", rows)
                 self.assertIn("Message edits: **False** <#20> (plain text, includes bots, #000000)", rows)
                 self.assertIn("Message deletions: **False** <#20>", rows)
                 self.assertEqual(rows[-1], "Ignored channels: <#31>, <#32>")

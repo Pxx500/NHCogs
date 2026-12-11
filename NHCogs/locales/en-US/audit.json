@@ -39,7 +39,7 @@
   "event.channel_change": "Channel updates",
   "event.channel_delete": "Channel deletion",
   "event.user_join": "Member joins",
-  "event.user_left": "Member departures",
+  "event.user_left": "Member left",
   "event.invite_created": "Invite creation",
   "event.invite_deleted": "Invite deletion",
   "event.emoji_change": "Emoji updates",
