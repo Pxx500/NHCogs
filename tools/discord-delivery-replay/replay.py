@@ -99,8 +99,12 @@ async def prepare(bot, public=False):
     audit = NHModeration(bot, support)
     honeypot = Honeypot(bot, support)
     await audit.history.initialize()
-    await asyncio.to_thread(honeypot._case_store.initialize)
+    # Match the production cog's connection lifetime on both measured revisions.
+    # Opening and checkpointing a fresh SQLite connection per ban changes latency.
+    honeypot._message_registry.open(flush_interval=1.0)
     await honeypot._message_registry.initialize()
+    honeypot._case_store.open()
+    await asyncio.to_thread(honeypot._case_store.initialize, startup=True)
     await honeypot.config.guild(guild).manual_evidence_channel.set(EVIDENCE)
     await audit.config.guild(guild).audit_events.set(
         {"user_change": {"enabled": True, "channel": AUDIT}}

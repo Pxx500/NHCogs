@@ -54,18 +54,18 @@ Run `python tools/discord-delivery-replay/foreground.py shared-route --observer`
 
 On the local test host, the largest added 99th-percentile time from eligible submission to entering the Discord client was 0.081 ms for bans and 0.064 ms for bot-token replies. This used 120 fresh processes, alternating direct and scheduled foreground calls over ten workloads, with DiscordTraffic on and off. The paired comparisons covered 7,674 eligible bans and 7,424 replies per arm.
 
-The full modal benchmark made 128 submissions per process. Each number below is the median of three trial p99s, in milliseconds from submitting the modal to the actual HTTP request seen by the local server. The values in each cell are baseline / new.
+The full modal benchmark ran 128 actual submissions per process. Both revisions open the Honeypot message registry and case-store connections at startup and close them on unload, as the cog does. Each number below is the median of three trial p99s, in milliseconds from submitting the modal to the actual HTTP request seen by the local server. The values in each cell are baseline / new.
 
 | Competing traffic | DiscordTraffic | Ban request | Moderator confirmation |
 | --- | --- | ---: | ---: |
-| Quiet | off | 5.6 / 5.5 | 63.5 / 52.5 |
-| 150 role changes | off | 7.0 / 6.0 | 52.9 / 69.2 |
-| Quiet | on | 7.5 / 6.2 | 50.6 / 56.2 |
-| 150 role changes | on | 7.4 / 6.3 | 60.8 / 45.7 |
+| Quiet | off | 5.2 / 5.7 | 35.3 / 35.2 |
+| 150 role changes | off | 6.6 / 5.9 | 41.2 / 40.3 |
+| Quiet | on | 5.7 / 5.6 | 35.8 / 55.6 |
+| 150 role changes | on | 7.0 / 6.4 | 42.2 / 38.2 |
 
-Completion times varied especially between the ban and the later case update. In the busy runs without the observer, median confirmation p95 rose from 38.1 ms to 64.8 ms. The queue emptied within a second on the baseline, while all 128 submissions overlapped audit delivery on the new implementation. The foreground admission budget passed, but these runs alone do not establish an end-to-end latency improvement.
+The new queue spreads audit delivery over a longer interval. During that interval the moderator can still ban a member, but the full confirmation also waits for Red to publish its moderation case and for evidence updates. Without traffic observation, median confirmation p95 during the role workload was 32.9 ms at baseline and 36.8 ms with the new queue. With traffic observation on a quiet server, each of the three runs recorded a higher confirmation p99. These measurements use synthetic network delays and real SQLite writes on one host. The foreground admission budget passed; the end-to-end comparison does not imply a general improvement in confirmation times.
 
-Five further alternating pairs repeated the busy case without DiscordTraffic, with 128 modal submissions per process. Median confirmation p95 was 41.0 ms at baseline and 43.8 ms with the queue. Median confirmation p99 was 52.7 ms and 46.5 ms respectively. The treatment's individual p95s (38.7–51.0 ms) and p99s (40.2–56.0 ms) were within the corresponding baseline spreads (36.1–61.7 ms and 47.0–121.6 ms). In each pair the median moderator confirmation took 2.1–2.9 ms longer during paced delivery. These are local loopback measurements with synthetic network delays and real SQLite writes; they do not establish production latency.
+Five fresh alternating pairs rechecked the quiet case with DiscordTraffic enabled, again with 128 modals per process. Baseline confirmation p99 ranged from 34.5 to 44.0 ms (median 39.8 ms). The new implementation ranged from 35.5 to 64.9 ms (median 48.2 ms). This exceeds the measured baseline spread; end-to-end rollout verification remains open even though the foreground admission budget passed.
 
 ## Upgrade and rollback
 
