@@ -29,10 +29,12 @@ INVITE_REFRESH_SECONDS = 300
 AUDIT_ERROR_INTERVAL = 300
 MEMBER_LOCK_STRIPES = 64
 BAN_EVENT_GRACE_SECONDS = 0.25
-EVENT_NAMES = ("message_edit", "message_delete", "user_change", "role_create", "role_change", "role_delete",
-               "channel_create", "channel_change", "channel_delete", "user_join", "user_left",
-               "invite_created", "invite_deleted", "emoji_change", "stickers_change", "voice_change",
-               "thread_create", "thread_change", "thread_delete", "guild_change", "commands_used")
+EVENT_NAMES = (
+    "message_edit", "message_delete", "user_change", "role_change", "role_create", "role_delete",
+    "voice_change", "user_join", "user_left", "channel_change", "channel_create", "channel_delete",
+    "guild_change", "emoji_change", "stickers_change", "commands_used", "invite_created",
+    "invite_deleted", "thread_create", "thread_delete", "thread_change",
+)
 BOT_EVENTS = {"message_edit", "message_delete", "user_change", "voice_change"}
 DEFAULT_COMMAND_LEVELS = ("MOD", "ADMIN", "BOT_OWNER", "GUILD_OWNER")
 MEMBER_OPTIONS = {

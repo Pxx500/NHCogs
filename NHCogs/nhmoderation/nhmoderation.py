@@ -999,48 +999,55 @@ class NHModeration(commands.Cog):
 
     async def _send_audit_configuration(self, ctx: commands.Context) -> None:
         config = await self.config.guild(ctx.guild).all()
-        groups = {}
+        try:
+            modlog_channel = await modlog.get_modlog_channel(ctx.guild)
+        except RuntimeError:
+            modlog_channel = None
+        lines = [
+            catalog_text("audit.configuration.server", guild=discord.utils.escape_markdown(ctx.guild.name)),
+            catalog_text("audit.configuration.modlog", channel=(
+                modlog_channel.mention if modlog_channel else catalog_text("audit.configuration.unset")
+            )),
+            "",
+        ]
         for name in EVENT_NAMES:
             event = config["audit_events"].get(name, {})
-            channel_id = event.get("channel")
-            channel = ctx.guild.get_channel(channel_id) if channel_id is not None else None
-            route = channel.mention if channel and channel_is_private(ctx.guild, channel) else catalog_text("audit.configuration.unset")
-            enabled = event.get("enabled", False)
-            label = catalog_text(f"audit.event.{name}")
-            options = []
-            if not event.get("embeds", True):
-                options.append(catalog_text("audit.configuration.plain"))
-            if name in BOT_EVENTS and "bots" in event and event["bots"] != (name == "user_change"):
-                key = "audit.configuration.include_bots" if event["bots"] else "audit.configuration.exclude_bots"
-                options.append(catalog_text(key))
-            if event.get("color") is not None:
-                options.append(f"#{event['color']:06x}")
-            if event.get("emoji"):
-                label = f"{event['emoji']} {label}"
-            if options:
-                label += f" ({', '.join(options)})"
-            groups.setdefault((enabled, route), []).append(label)
+            lines.append(self._audit_event_row(ctx.guild, name, event))
+            if name == "commands_used":
+                lines.append(", ".join(event.get("levels", DEFAULT_COMMAND_LEVELS)))
+        for collection in ("channels", "users", "moderators"):
+            ids = config[f"audit_ignored_{collection}"]
+            if ids or collection == "channels":
+                mentions = ", ".join(f"<#{item}>" if collection == "channels" else f"<@{item}>" for item in ids)
+                lines.append(f"{catalog_text(f'audit.ignored.{collection}')}: {mentions or catalog_text('audit.field.empty')}")
 
-        fields = []
-        for (enabled, route), labels in sorted(groups.items(), key=lambda item: not item[0][0]):
-            heading = f"{self._audit_switch_label(enabled)} · {route}"
-            line = ""
-            for label in labels:
-                if line and len(line) + 2 + len(label) > MAX_FIELD_VALUE_LENGTH:
-                    fields.append((heading, line))
-                    line = ""
-                line = f"{line}, {label}" if line else label
-            fields.append((heading, line))
-        fields.append((catalog_text("audit.configuration.ignored"), catalog_text(
-            "audit.configuration.counts", channels=len(config["audit_ignored_channels"]),
-            users=len(config["audit_ignored_users"]), moderators=len(config["audit_ignored_moderators"]),
-        )))
-        commands_used = config["audit_events"].get("commands_used", {})
-        if commands_used.get("enabled") or "levels" in commands_used:
-            levels = commands_used.get("levels", DEFAULT_COMMAND_LEVELS)
-            fields.append((catalog_text("audit.command.levels"), ", ".join(levels)))
-        for embed in overview_embeds(catalog_text("audit.configuration.title"), "", fields):
-            await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+        for page in pagify("\n".join(lines), delims=["\n", " "], page_length=4096, shorten_by=0):
+            await ctx.send(embed=discord.Embed(description=page), allowed_mentions=discord.AllowedMentions.none())
+
+    @staticmethod
+    def _audit_event_row(guild: discord.Guild, name: str, event: dict) -> str:
+        channel_id = event.get("channel")
+        channel = guild.get_channel(channel_id) if channel_id is not None else None
+        enabled = event.get("enabled", False)
+        label = catalog_text(f"audit.event.{name}")
+        options = []
+        if not event.get("embeds", True):
+            options.append(catalog_text("audit.configuration.plain"))
+        if name in BOT_EVENTS and "bots" in event and event["bots"] != (name == "user_change"):
+            key = "audit.configuration.include_bots" if event["bots"] else "audit.configuration.exclude_bots"
+            options.append(catalog_text(key))
+        if event.get("color") is not None:
+            options.append(f"#{event['color']:06x}")
+        if event.get("emoji"):
+            label = f"{event['emoji']} {label}"
+        row = f"{label}: **{enabled}**"
+        if channel and channel_is_private(guild, channel):
+            row += f" {channel.mention}"
+        elif enabled or channel_id is not None:
+            row += " " + catalog_text("audit.configuration.unset")
+        if options:
+            row += f" ({', '.join(options)})"
+        return row
 
     @staticmethod
     def _audit_switch_label(value: bool) -> str:
