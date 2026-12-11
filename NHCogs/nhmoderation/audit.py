@@ -961,15 +961,26 @@ async def _send_deletion(destination: Destination, source, message_id: int, mess
     )
 
 
+def _edit_comparison(before: str, after: str, limit: int) -> str:
+    previous = before or text("audit.message_edit.empty")
+    current = after or text("audit.message_edit.empty")
+    template = "audit.message_edit.comparison"
+    available = limit - len(text(template, before="", after=""))
+    # Share space between long versions and let either use the other's spare room
+    previous_limit = max(available // 2, available - len(current))
+    previous = _bounded(previous, previous_limit)
+    return text(template, before=previous, after=_bounded(current, available - len(previous)))
+
+
 async def _send_edit(destination: Destination, before, after) -> None:
     title = text("audit.message_edit.title")
     link = text("audit.message_edit.link", url=after.jump_url)
     author = f"{before.author.mention} ({before.author.id})"
-    previous = before.content or text("audit.message_edit.empty")
     mentions = discord.AllowedMentions.none()
     if destination.embeds:
+        prefix = destination.with_emoji("")
         embed = discord.Embed(
-            description=_bounded(destination.with_emoji(previous), EMBED_DESCRIPTION_LIMIT),
+            description=prefix + _edit_comparison(before.content, after.content, EMBED_DESCRIPTION_LIMIT - len(prefix)),
             color=destination.event.get("color"),
         )
         embed.set_author(
@@ -997,7 +1008,7 @@ async def _send_edit(destination: Destination, before, after) -> None:
         )
         heading = f"**{destination.with_emoji(title)}**\n{context}\n\n"
         await destination.channel.send(
-            heading + _bounded(previous, MESSAGE_LIMIT - len(heading)),
+            heading + _edit_comparison(before.content, after.content, MESSAGE_LIMIT - len(heading)),
             allowed_mentions=mentions,
         )
 

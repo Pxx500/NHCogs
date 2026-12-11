@@ -22,7 +22,7 @@ gateway intents. View Audit Log allows moderator attribution. Manage Guild allow
 usage tracking for join records. The emoji command requires Add Reactions and Read Message History
 in the command channel.
 
-The edit log records the previous text and a link to the current message. The deletion log
+The edit log shows the text before and after each cached edit with a link to the message. An empty version is labeled `No text`. Long versions are shortened to fit in one entry. The deletion log
 records cached text and attachment names. Neither log sends attachment files. Public destinations receive deletions only from sources visible to everyone. Private threads are excluded.
 The edit listener writes a console diagnostic if its private destination is unavailable.
 Other listeners report the routing problem through the configured operational error
