@@ -1,5 +1,5 @@
 {
-  "message_edit.heading": "[Message edited]({url}) · {user} (`{id}`) · {channel}",
+  "message_edit.heading": "Message edited · {user} (`{id}`) · [#{channel}]({url})",
   "message_edit.reply_context": " · [In reply to]({url})",
   "message_delete.heading": "**Message deleted** · {user} (`{id}`) · {channel}",
   "message_delete.uncached": "**Message deleted** · {channel} · ID `{id}`\nMessage was not cached",

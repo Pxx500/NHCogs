@@ -22,7 +22,7 @@ gateway intents. View Audit Log allows moderator attribution. Manage Guild allow
 usage tracking for join records. The emoji command requires Add Reactions and Read Message History
 in the command channel.
 
-The edit log shows the text before and after each cached edit with a link to the message. An empty version is labeled `No text`. Long versions are shortened to fit in one entry. The deletion log
+The edit log shows the text before and after each cached edit. Click the channel name to jump to the edited message. An empty version is labeled `No text`. Long versions are shortened to fit in one entry. The deletion log
 records cached text and attachment names. Both logs show the author mention, user ID and source channel together.
 An uncached deletion shows the message ID when cache-only logging is disabled. Neither log sends attachment files. Public destinations receive deletions only from sources visible to everyone. Private threads are excluded.
 If the private edit channel is missing, public or unwritable, the bot skips the edit and writes a console diagnostic without message content.
@@ -30,7 +30,9 @@ For other events, the bot reports a missing destination through the configured e
 
 The first audit entry opens a ten-second window. Later activity does not extend it. A post can group different events for one subject or the same event type for up to three subjects. Each post holds up to five records. A full post, a change of source, destination, audience or display settings, or Discord's message length limit starts a new group. Some events, including invite and image entries, stay separate.
 
-For example, a member who joins and receives three roles can appear in one post when those events share a destination. Role additions and removals appear in order. Each change shows its moderator and private reason when available. If evidence identifying a moderator is ambiguous, their name is omitted.
+For example, a member who joins and receives three roles can appear in one post when those events share a destination. Consecutive updates to the same member share one heading and time range. Role additions and removals appear in order. Each change shows its moderator and private reason when available. If evidence identifying a moderator is ambiguous, their name is omitted.
+
+Consecutive flag updates such as onboarding steps show the first and last states. Separate steps stay visible when a flag changes twice, the states do not line up, or the moderator or displayed reason changes.
 
 The publisher checks the configured destination, audience, ignore settings and permissions again before sending. Accepted entries survive a reload. If Discord may have accepted a post, the bot can retry with the same send identifier within 30 seconds of its first attempt. Once the post is held, retries stop and later posts continue automatically. If Discord later shows the bot its own message with the matching identifier in the expected server and channel, the bot removes the saved copy. Otherwise the record expires 24 hours after intake. This process requires no moderator action. `[p]nhmod audit queue` optionally shows counts in a private channel. See the [upgrade and rollback instructions](../../tools/discord-delivery-replay/README.md#upgrade-and-rollback) when switching versions.
 

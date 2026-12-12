@@ -53,7 +53,7 @@ class MessageEditAuditTests(unittest.IsolatedAsyncioTestCase):
                 bot=False, id=60, mention="<@60>", display_name="Test member",
                 display_avatar=SimpleNamespace(url="https://example.test/avatar"),
             ),
-            channel=SimpleNamespace(id=30, mention="<#30>", parent_id=31),
+            channel=SimpleNamespace(id=30, name="italian-general", mention="<#30>", parent_id=31),
             guild=self.guild, content="previous @everyone content", reference=None,
         )
         self.after = SimpleNamespace(id=40, content="current content", jump_url=(
@@ -92,7 +92,7 @@ class MessageEditAuditTests(unittest.IsolatedAsyncioTestCase):
         description = self.destination.send.await_args.kwargs["embed"].description
         self.assertIn("**Before** previous @everyone content\n**After** current content", description)
         self.assertIn("**Before** current content\n**After** final revision", description)
-        self.assertEqual(description.count(self.after.jump_url), 2)
+        self.assertEqual(description.count(f"[#italian-general]({self.after.jump_url})"), 2)
 
     async def test_embed_shows_before_after_and_link_without_pings(self):
         await self.set_event(color=0x284456)
@@ -108,10 +108,20 @@ class MessageEditAuditTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(embed.fields, [])
         self.assertEqual(rendered.count("<@60>"), 1)
         self.assertIn("(`60`)", rendered)
-        self.assertEqual(rendered.count("<#30>"), 1)
+        self.assertEqual(
+            embed.description.splitlines()[0],
+            f"Message edited · <@60> (`60`) · [#italian-general]({self.after.jump_url})",
+        )
         mentions = kwargs["allowed_mentions"]
         self.assertFalse(mentions.everyone or mentions.roles or mentions.users)
         self.red_modlog.send.assert_not_awaited()
+
+    async def test_thread_name_cannot_close_the_message_link_early(self):
+        self.before.channel.name = "builds [EU](test)"
+        await self.set_event()
+        await self.dispatch()
+        header = self.destination.send.await_args.kwargs["embed"].description.splitlines()[0]
+        self.assertTrue(header.endswith(r"[#builds \[EU\](test)](" + self.after.jump_url + ")"))
 
     async def test_destination_made_public_while_waiting_does_not_receive_queued_edit(self):
         await self.set_event()
@@ -187,7 +197,7 @@ class MessageEditAuditTests(unittest.IsolatedAsyncioTestCase):
                 await self.dispatch()
                 content = self.destination.send.await_args.args[0]
                 self.assertIn(self.before.content, content)
-                self.assertIn(self.after.jump_url, content)
+                self.assertIn(f"[#italian-general]({self.after.jump_url})", content)
                 self.assertIn(f"**After** {self.after.content}", content)
 
     async def test_long_versions_share_space_and_keep_the_link(self):
