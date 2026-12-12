@@ -33,6 +33,27 @@ class AuditOutboxTests(unittest.IsolatedAsyncioTestCase):
     def append(self, *, guild=1, channel=2, content="private edit"):
         return self.store.append(guild, channel, self.now, {"description": content})
 
+    def test_member_flags_keep_reversals_gaps_and_attribution_boundaries(self):
+        def change(before, after, *, subject=30, actor=40, reason="review"):
+            member = f"<@{subject}> ({subject})"
+            return {"kind": "user_change", "subject": subject, "at": self.now, "details": {
+                "title": "Member updated", "member_label": member, "description": member,
+                "flag_transition": [before, after],
+                "fields": [("Before", str(before)), ("After", str(after)),
+                           ("Changed by", f"<@{actor}>"), ("Reason", reason)],
+            }}
+
+        first = change(0, 1)
+        for following in (change(1, 2), change(4, 6), change(1, 3, actor=41), change(1, 3, reason="second")):
+            with self.subTest(following=following):
+                body = self.module.render_descriptions([first, following])
+                self.assertEqual(body.count("Before:"), 2)
+                self.assertEqual(body.count("Changed by:"), 2)
+                self.assertEqual(body.count("Reason:"), 2)
+        separate = self.module.render_descriptions([first, change(1, 3, subject=31), change(3, 7)])
+        self.assertEqual(separate.count("Member updated"), 3)
+        self.assertEqual(separate.count("Before:"), 3)
+
     def test_lost_reply_and_restart_reuse_original_nonce(self):
         nonce = self.append()
         first = self.store.begin_attempt(nonce)

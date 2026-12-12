@@ -84,27 +84,70 @@ class AuditPart:
     attempt_deadline: float
 
 
-def render_descriptions(events: list[dict]) -> str:
+def _display_groups(events, compact_members):
+    group = []
+    for item in events:
+        if group and not (
+            compact_members and item["kind"] == group[0]["kind"] == "user_change"
+            and item["subject"] == group[0]["subject"] and item["details"].get("member_label")
+            and group[-1]["at"] <= item["at"]
+        ):
+            yield group
+            group = []
+        group.append(item)
+    if group:
+        yield group
+
+
+def _member_sections(group):
+    sections = []
+    for item in group:
+        data = item["details"]
+        previous = sections[-1] if sections else {}
+        if previous.get("flag_transition") and data.get("flag_transition"):
+            start, middle = previous["flag_transition"]
+            before, end = data["flag_transition"]
+            # Keep each step if a flag changed twice or the attribution changed.
+            changed_twice = (start ^ middle) & (before ^ end)
+            if (middle == before and not changed_twice
+                    and previous["fields"][2:] == data["fields"][2:]):
+                sections[-1] = {**data, "flag_transition": (start, end),
+                                "fields": [previous["fields"][0], *data["fields"][1:]]}
+                continue
+        sections.append(data)
+    return sections
+
+
+def render_descriptions(events: list[dict], *, compact_members=True) -> str:
     grouped = len(events) > 1
 
-    def description(item):
-        data = item["details"]
+    def description(data, *, show_title=True):
         body = data["description"]
         if "title" not in data:
             return body
         if grouped and data.get("member_label"):
             body = body.partition("\n")[2]
-        return "\n".join(filter(None, (f"**{data['title']}**", body,
-                                       *(f"{name}: {value}" for name, value in data["fields"]))))
+        title = f"**{data['title']}**" if show_title else None
+        return "\n".join(filter(None, (title, body, *(f"{name}: {value}" for name, value in data["fields"]))))
 
     rows = []
     previous_member = None
-    for item in events:
-        row = description(item)
+    for group in _display_groups(events, compact_members):
+        item = group[0]
+        data = item["details"]
+        if len(group) > 1:
+            row = "\n".join(description(section, show_title=index == 0)
+                            for index, section in enumerate(_member_sections(group)))
+        else:
+            row = description(data)
         member = None
         if grouped:
-            row = f"<t:{int(item['at'])}:T> · {row}"
-            member = item["details"].get("member_label")
+            start, end = int(item["at"]), int(group[-1]["at"])
+            timestamp = f"<t:{start}:T>"
+            if end != start:
+                timestamp += f"–<t:{end}:T>"
+            row = f"{timestamp} · {row}"
+            member = data.get("member_label")
         if item["kind"] == "commands_used":
             member = text("audit.command.caller", id=item["subject"])
         if member and member != previous_member:
@@ -370,7 +413,9 @@ class AuditOutbox:
                 events.append(record)
                 limit = 4096 if event.presentation[0] else 2000
                 reserve = sum(item["details"].get("lookup_reserve", 0) for item in events)
-                if len(render_descriptions(events).encode("utf-16-le")) <= 2 * (limit - reserve):
+                # Reserve the full size until lookups and ignore rules settle each record.
+                expanded = render_descriptions(events, compact_members=False)
+                if len(expanded.encode("utf-16-le")) <= 2 * (limit - reserve):
                     conn.execute("""
                         UPDATE audit_parts SET payload = ?, ready_at = ?, expires_at = MIN(expires_at, ?)
                         WHERE nonce = ?

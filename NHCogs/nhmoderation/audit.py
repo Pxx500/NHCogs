@@ -707,8 +707,11 @@ class AuditLog:
             async def lookup():
                 return await self.audit_entry(guild, destination, discord.AuditLogAction.member_update, after.id,
                                               matches_change=lambda candidate: _diff_matches(candidate, facets))
+            extra = {}
+            if len(facets) == 1 and facets[0].attribute == "flags":
+                extra["flag_transition"] = (before.flags.value, after.flags.value)
             await destination.send(text("audit.member.updated"), after.mention, _before_after(facets), author=after,
-                                   received_at=received_at, lookup=lookup,
+                                   received_at=received_at, lookup=lookup, extra=extra,
                                    ignored_moderators=config["audit_ignored_moderators"])
 
     async def _match_role_entry(self, candidates, guild_id, member_id, received_at, delta):

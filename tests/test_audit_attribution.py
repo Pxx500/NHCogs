@@ -106,6 +106,45 @@ class AuditAttributionTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(output.index("Added:"), output.index("Removed:"))
         self.assertLess(output.index("Removed:"), output.rindex("Added:"))
 
+    async def test_roles_and_onboarding_share_one_member_update_after_reload(self):
+        await self.set_event("user_change")
+        self.embed_links = True
+
+        class Flags(self.module.discord.MemberFlags):
+            def __init__(self, value):
+                self.value = value
+
+            def __iter__(self):
+                for bit, name in ((2, "completed_onboarding"), (8, "started_onboarding"), (32, "started_home_actions")):
+                    yield name, bool(self.value & bit)
+
+        def member(flags, *roles):
+            return SimpleNamespace(id=30, guild=self.guild, bot=False, mention="<@30>", flags=Flags(flags),
+                                   roles=[SimpleNamespace(id=role) for role in roles])
+
+        before, joined, final = member(8), member(10, 70, 71), member(42, 70, 71)
+        await self.subject.on_audit_observed_entry(SimpleNamespace(
+            guild=self.guild, id=100, action=self.actions.member_role_update, created_at=self.now(),
+            target=before, user_id=30, reason=None, before=before, after=joined,
+        ))
+        start = int(time())
+        with patch("NHCogs.nhmoderation.audit.time", return_value=start) as clock:
+            await self.subject.on_audit_member_update(before, joined)
+            clock.return_value += 1
+            await self.subject.on_audit_member_update(joined, final)
+        self.subject.audit.outbox.close()
+        self.subject.audit.outbox.open()
+        await self.flush_messages()
+        self.channel.send.assert_awaited_once()
+        self.assertEqual(self.channel.send.await_args.kwargs["embed"].description.splitlines(), [
+            "<@30> (30)",
+            f"<t:{start}:T>–<t:{start + 1}:T> · **Member updated**",
+            "Added: <@&70>, <@&71>",
+            "Changed by: <@30> (30)",
+            "Before: Flags: started onboarding",
+            "After: Flags: completed onboarding, started onboarding, started home actions",
+        ])
+
     async def test_join_and_distinct_moderators_keep_one_member_heading_and_ordered_reasons(self):
         for kind in ("user_join", "user_change"):
             await self.set_event(kind)
@@ -125,6 +164,7 @@ class AuditAttributionTests(unittest.IsolatedAsyncioTestCase):
         self.channel.send.assert_awaited_once()
         body = self.channel.send.await_args.args[0]
         self.assertEqual(body.count("<@30>"), 1)
+        self.assertEqual(body.count("Member updated"), 1)
         expected = ("Member joined", "Added: <@&70>", "<@40>", "reason-0", "Removed: <@&70>", "<@41>", "reason-1")
         positions = [body.index(label) for label in expected]
         self.assertEqual(positions, sorted(positions))
