@@ -26,6 +26,7 @@ from .audit_outbox import (
     AuditOutbox,
     AuditPreflightError,
     AuditPublisher,
+    display_fields,
     render_descriptions,
 )
 
@@ -1349,7 +1350,7 @@ def _post_options(part):
             embed.set_author(name=name, icon_url=single["author_icon"])
             if single["image"]:
                 embed.set_image(url=single["image"])
-            fields = single["fields"]
+            fields = display_fields(records[0], single)
             if fields:
                 used = _units(embed.description or "") + _units(name) + sum(_units(key) for key, _ in fields)
                 allowance = max(1, (6000 - used) // len(fields))

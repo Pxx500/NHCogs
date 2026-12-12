@@ -140,10 +140,29 @@ class AuditAttributionTests(unittest.IsolatedAsyncioTestCase):
             "<@30> (30)",
             f"<t:{start}:T>–<t:{start + 1}:T> · **Member updated**",
             "Added: <@&70>, <@&71>",
-            "Changed by: <@30> (30)",
             "Before: Flags: started onboarding",
             "After: Flags: completed onboarding, started onboarding, started home actions",
         ])
+
+    async def test_member_edit_omits_self_attribution_but_keeps_reason_and_other_actors(self):
+        await self.set_event("user_change")
+        self.embed_links = True
+        member = SimpleNamespace(id=30, guild=self.guild, bot=False, roles=[], mention="<@30>", nick="Mira")
+        for actor, nick in ((30, "Mira 2"), (40, "Mira 3")):
+            after = SimpleNamespace(**(vars(member) | {"nick": nick}))
+            self.entries = [SimpleNamespace(
+                guild=self.guild, id=100 + actor, action=self.actions.member_update, target=member,
+                created_at=self.now(), user_id=actor, reason="Rename", before=member, after=after,
+            )]
+            await self.subject.on_audit_member_update(member, after)
+            await self.flush_messages()
+            embed = self.channel.send.await_args.kwargs["embed"]
+            self.assertEqual(embed.description, "<@30> (30)")
+            expected = {"Before": f"Nickname: {member.nick}", "After": f"Nickname: {nick}", "Reason": "Rename"}
+            if actor != member.id:
+                expected["Changed by"] = "<@40> (40)"
+            self.assertEqual({field.name: field.value for field in embed.fields}, expected)
+            member = after
 
     async def test_join_and_distinct_moderators_keep_one_member_heading_and_ordered_reasons(self):
         for kind in ("user_join", "user_change"):

@@ -30,7 +30,7 @@ For other events, the bot reports a missing destination through the configured e
 
 The first audit entry opens a ten-second window. Later activity does not extend it. A post can group different events for one subject or the same event type for up to three subjects. Each post holds up to five records. A full post, a change of source, destination, audience or display settings, or Discord's message length limit starts a new group. Some events, including invite and image entries, stay separate.
 
-For example, a member who joins and receives three roles can appear in one post when those events share a destination. Consecutive updates to the same member share one heading and time range. Role additions and removals appear in order. Each change shows its moderator and private reason when available. If evidence identifying a moderator is ambiguous, their name is omitted.
+For example, a member who joins and receives three roles can appear in one post when those events share a destination. Consecutive updates to the same member share one heading and time range. Role additions and removals appear in order. `Changed by` appears only when Discord identifies someone else as the person who made the change. Private logs include the reason when available.
 
 Consecutive flag updates such as onboarding steps show the first and last states. Separate steps stay visible when a flag changes twice, the states do not line up, or the moderator or displayed reason changes.
 
