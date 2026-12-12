@@ -118,17 +118,26 @@ def _member_sections(group):
     return sections
 
 
+def display_fields(record: dict, details: dict) -> list:
+    fields = details["fields"]
+    if record["kind"] == "user_change" and record["subject"] is not None and details.get("actor") == record["subject"]:
+        actor_label = text("audit.resource.actor")
+        return [field for field in fields if field[0] != actor_label]
+    return fields
+
+
 def render_descriptions(events: list[dict], *, compact_members=True) -> str:
     grouped = len(events) > 1
 
-    def description(data, *, show_title=True):
+    def description(record, data, *, show_title=True):
         body = data["description"]
         if "title" not in data:
             return body
         if grouped and data.get("member_label"):
             body = body.partition("\n")[2]
         title = f"**{data['title']}**" if show_title else None
-        return "\n".join(filter(None, (title, body, *(f"{name}: {value}" for name, value in data["fields"]))))
+        fields = display_fields(record, data)
+        return "\n".join(filter(None, (title, body, *(f"{name}: {value}" for name, value in fields))))
 
     rows = []
     previous_member = None
@@ -136,10 +145,10 @@ def render_descriptions(events: list[dict], *, compact_members=True) -> str:
         item = group[0]
         data = item["details"]
         if len(group) > 1:
-            row = "\n".join(description(section, show_title=index == 0)
+            row = "\n".join(description(item, section, show_title=index == 0)
                             for index, section in enumerate(_member_sections(group)))
         else:
-            row = description(data)
+            row = description(item, data)
         member = None
         if grouped:
             start, end = int(item["at"]), int(group[-1]["at"])
