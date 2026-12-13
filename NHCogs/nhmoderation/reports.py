@@ -78,6 +78,15 @@ def report_channel_private(guild, channel):
         # A second role's deny can remove Manage Messages unless a role grants it in this channel
         if role_denies_manage and channel.overwrites_for(role).manage_messages is not True:
             return False
+    # Only member overwrites and timeouts can remove the guarantees checked for roles above
+    bot_member = guild.me
+
+    def safe_member(member):
+        if member == bot_member:
+            return True
+        permissions = channel.permissions_for(member)
+        return not permissions.view_channel or permissions.manage_messages
+
     for target, overwrite in overwrites.items():
         if isinstance(target, discord.Object) and (
             target.type is discord.Role
@@ -85,12 +94,9 @@ def report_channel_private(guild, channel):
             or overwrite.manage_messages is False
         ):
             return False
-    return all(
-        member == guild.me
-        or not (permissions := channel.permissions_for(member)).view_channel
-        or permissions.manage_messages
-        for member in guild.members
-    )
+        if isinstance(target, discord.Member) and not safe_member(target):
+            return False
+    return all(safe_member(member) for member in guild.members if member.timed_out_until is not None)
 
 
 def report_channel_ready(guild, channel):

@@ -104,13 +104,15 @@ class ReportsTests(unittest.IsolatedAsyncioTestCase):
         self.bot_member = SimpleNamespace(id=5, bot=True)
         self.default_role = object()
         self.mod_role = object()
-        self.reporter = SimpleNamespace(id=42, bot=False)
+        self.reporter = MagicMock(spec=self.discord.Member, id=42, bot=False)
         self.staff = SimpleNamespace(id=21, display_name="A Moderator", bot=False)
         self.other_staff = SimpleNamespace(id=31, display_name="Second Moderator", bot=False)
         self.members = {
             person.id: person
             for person in (self.reporter, self.staff, self.other_staff, self.bot_member)
         }
+        for member in self.members.values():
+            member.timed_out_until = None
         self.dm_posts = []
         self.staff_posts = []
         self.destination_posts = []
@@ -420,6 +422,23 @@ class ReportsTests(unittest.IsolatedAsyncioTestCase):
         self.received.append({**kwargs, "message": message})
         return message
 
+    async def test_destination_checks_member_exceptions_without_resolving_every_member(self):
+        permissions = Mock(side_effect=self.permissions_for)
+        self.channel.permissions_for = permissions
+        self.guild.members.extend(SimpleNamespace(timed_out_until=None) for _ in range(1000))
+        self.assertIs(await self.reports.destination(self.guild), self.channel)
+        self.assertLess(permissions.call_count, 10)
+        self.staff.timed_out_until = self.now + 60
+
+        def timed_out(member):
+            result = self.permissions_for(member)
+            if member is self.staff:
+                result.manage_messages = False
+            return result
+
+        self.channel.permissions_for = timed_out
+        self.assertIsNone(await self.reports.destination(self.guild))
+
     async def test_destination_visibility_at_admission_and_concurrent_submission(self):
         admission = import_module("NHCogs.discord_admission")
         gate = admission.for_bot(self.bot)
@@ -457,7 +476,9 @@ class ReportsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.eligibility(7, 42, self.now).state, "ready")
         self.public = False
         self.mixed_audience = True
+        self.channel.overwrites = {self.reporter: self.discord.PermissionOverwrite(view_channel=True)}
         self.assertIsNone(await self.reports.destination(self.guild))
+        self.channel.overwrites.clear()
         self.mixed_audience = False
         accepted = await self.reports.submit(session, parts)
         self.assertEqual((accepted[1]["number"], accepted[2]), (1, True))
