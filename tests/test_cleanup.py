@@ -1,6 +1,5 @@
 import importlib.util
 import sys
-import types
 import unittest
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -10,36 +9,25 @@ from types import SimpleNamespace
 from unittest import mock
 
 from tests.harness import _Bot, _isolated_honeypot_modules, _operational_support
+from tests.test_nhmoderation_cog import loaded_nhmoderation
 
-CLEANUP_PACKAGE_PATH = Path(__file__).parents[1] / "NHCogs" / "cleanup"
+CLEANUP_PATH = Path(__file__).parents[1] / "NHCogs" / "nhmoderation" / "cleanup.py"
 
 
 @contextmanager
-def loaded_managed_cleanup():
-    names = ("NHCogs.cleanup", "NHCogs.cleanup.converters", "NHCogs.cleanup.cog")
-    previous = {name: sys.modules.get(name) for name in names}
-    package = types.ModuleType("NHCogs.cleanup")
-    package.__path__ = [str(CLEANUP_PACKAGE_PATH)]
-    sys.modules["NHCogs.cleanup"] = package
-    try:
-        for leaf in ("converters", "cog"):
-            name = f"NHCogs.cleanup.{leaf}"
-            spec = importlib.util.spec_from_file_location(
-                name,
-                CLEANUP_PACKAGE_PATH / f"{leaf}.py",
-            )
-            assert spec is not None
-            assert spec.loader is not None
-            module = importlib.util.module_from_spec(spec)
-            sys.modules[name] = module
-            spec.loader.exec_module(module)
-        yield sys.modules["NHCogs.cleanup.cog"]
-    finally:
-        for name, module in previous.items():
-            if module is None:
-                sys.modules.pop(name, None)
-            else:
-                sys.modules[name] = module
+def loaded_cleanup(data_path):
+    with _isolated_honeypot_modules(data_path) as honeypot:
+        name = "cleanup_test_subject"
+        spec = importlib.util.spec_from_file_location(name, CLEANUP_PATH)
+        assert spec is not None
+        assert spec.loader is not None
+        cleanup = importlib.util.module_from_spec(spec)
+        sys.modules[name] = cleanup
+        try:
+            spec.loader.exec_module(cleanup)
+            yield honeypot, cleanup
+        finally:
+            sys.modules.pop(name)
 
 
 class CleanupOrchestrationTests(unittest.IsolatedAsyncioTestCase):
@@ -66,11 +54,11 @@ class CleanupOrchestrationTests(unittest.IsolatedAsyncioTestCase):
             view_channel=True,
             manage_messages=True,
         )
-        return SimpleNamespace(guild=guild, channel=channel, message=invocation)
+        return SimpleNamespace(guild=guild, channel=channel, message=invocation, bot=_Bot())
 
     async def test_channel_cleanup_uses_registry_and_bulk_delete_without_history_fetch(self):
         with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
+            with loaded_cleanup(Path(directory)) as (honeypot, cleanup):
                 cog = honeypot.Honeypot(_Bot(), _operational_support())
                 records = (self.record(honeypot, 101), self.record(honeypot, 102))
                 cog._message_registry.recent_in_channel = mock.AsyncMock(return_value=records)
@@ -86,7 +74,7 @@ class CleanupOrchestrationTests(unittest.IsolatedAsyncioTestCase):
                 )
                 ctx = self.context(channel)
 
-                result = await honeypot.cleanup.cleanup_channel(cog, ctx, 2)
+                result = await cleanup.cleanup_channel(cog.message_registry, ctx, 2)
 
                 cog._message_registry.recent_in_channel.assert_awaited_once_with(
                     10,
@@ -111,7 +99,7 @@ class CleanupOrchestrationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_channel_cleanup_with_no_candidates_only_removes_invocation(self):
         with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
+            with loaded_cleanup(Path(directory)) as (honeypot, cleanup):
                 cog = honeypot.Honeypot(_Bot(), _operational_support())
                 cog._message_registry.recent_in_channel = mock.AsyncMock(return_value=())
                 cog._message_registry.forget = mock.AsyncMock()
@@ -121,7 +109,7 @@ class CleanupOrchestrationTests(unittest.IsolatedAsyncioTestCase):
                 )
                 ctx = self.context(channel)
 
-                result = await honeypot.cleanup.cleanup_channel(cog, ctx, 10)
+                result = await cleanup.cleanup_channel(cog.message_registry, ctx, 10)
 
                 channel.delete_messages.assert_not_awaited()
                 ctx.message.delete.assert_awaited_once()
@@ -134,7 +122,7 @@ class CleanupOrchestrationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_permission_failure_retains_candidates_and_reports_aggregate(self):
         with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
+            with loaded_cleanup(Path(directory)) as (honeypot, cleanup):
                 cog = honeypot.Honeypot(_Bot(), _operational_support())
                 records = (self.record(honeypot, 101), self.record(honeypot, 102))
                 cog._message_registry.recent_in_channel = mock.AsyncMock(return_value=records)
@@ -151,7 +139,7 @@ class CleanupOrchestrationTests(unittest.IsolatedAsyncioTestCase):
                     manage_messages=False,
                 )
 
-                result = await honeypot.cleanup.cleanup_channel(cog, ctx, 2)
+                result = await cleanup.cleanup_channel(cog.message_registry, ctx, 2)
 
                 channel.delete_messages.assert_not_awaited()
                 cog._message_registry.forget_many.assert_not_awaited()
@@ -159,7 +147,7 @@ class CleanupOrchestrationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_stale_bulk_batch_falls_back_to_individual_outcomes(self):
         with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
+            with loaded_cleanup(Path(directory)) as (honeypot, cleanup):
                 cog = honeypot.Honeypot(_Bot(), _operational_support())
                 records = (self.record(honeypot, 101), self.record(honeypot, 102))
                 cog._message_registry.recent_in_channel = mock.AsyncMock(return_value=records)
@@ -178,7 +166,7 @@ class CleanupOrchestrationTests(unittest.IsolatedAsyncioTestCase):
                 )
                 ctx = self.context(channel)
 
-                result = await honeypot.cleanup.cleanup_channel(cog, ctx, 2)
+                result = await cleanup.cleanup_channel(cog.message_registry, ctx, 2)
 
                 partials[101].delete.assert_awaited_once()
                 partials[102].delete.assert_awaited_once()
@@ -193,7 +181,7 @@ class CleanupOrchestrationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_bulk_not_found_is_terminal_without_individual_retry(self):
         with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
+            with loaded_cleanup(Path(directory)) as (honeypot, cleanup):
                 cog = honeypot.Honeypot(_Bot(), _operational_support())
                 records = (self.record(honeypot, 101), self.record(honeypot, 102))
                 cog._message_registry.recent_in_channel = mock.AsyncMock(return_value=records)
@@ -214,7 +202,7 @@ class CleanupOrchestrationTests(unittest.IsolatedAsyncioTestCase):
                 )
                 ctx = self.context(channel)
 
-                result = await honeypot.cleanup.cleanup_channel(cog, ctx, 2)
+                result = await cleanup.cleanup_channel(cog.message_registry, ctx, 2)
 
                 for partial in partials.values():
                     partial.delete.assert_not_awaited()
@@ -226,7 +214,7 @@ class CleanupOrchestrationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_user_cleanup_groups_channels_and_reports_unavailable_candidates(self):
         with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
+            with loaded_cleanup(Path(directory)) as (honeypot, cleanup):
                 cog = honeypot.Honeypot(_Bot(), _operational_support())
                 records = (
                     self.record(honeypot, 101, channel_id=20),
@@ -245,7 +233,7 @@ class CleanupOrchestrationTests(unittest.IsolatedAsyncioTestCase):
                 ctx.guild.get_channel = lambda channel_id: available if channel_id == 20 else None
                 ctx.guild.get_thread = lambda channel_id: None
 
-                result = await honeypot.cleanup.cleanup_user(cog, ctx, 30, 2)
+                result = await cleanup.cleanup_user(cog.message_registry, ctx, 30, 2)
 
                 cog._message_registry.recent_by_author.assert_awaited_once_with(
                     10,
@@ -260,7 +248,7 @@ class CleanupOrchestrationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_after_cleanup_validates_boundary_and_uses_registry_range(self):
         with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
+            with loaded_cleanup(Path(directory)) as (honeypot, cleanup):
                 cog = honeypot.Honeypot(_Bot(), _operational_support())
                 boundary = self.record(honeypot, 100)
                 records = (self.record(honeypot, 200), self.record(honeypot, 300))
@@ -279,7 +267,7 @@ class CleanupOrchestrationTests(unittest.IsolatedAsyncioTestCase):
                 )
                 ctx = self.context(channel)
 
-                result = await honeypot.cleanup.cleanup_after(cog, ctx, 100)
+                result = await cleanup.cleanup_after(cog.message_registry, ctx, 100)
 
                 cog._message_registry.get_in_channel.assert_awaited_once_with(
                     10,
@@ -301,7 +289,7 @@ class CleanupOrchestrationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_range_over_one_thousand_is_rejected_before_deletion(self):
         with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
+            with loaded_cleanup(Path(directory)) as (honeypot, cleanup):
                 cog = honeypot.Honeypot(_Bot(), _operational_support())
                 cog._message_registry.get_in_channel = mock.AsyncMock(
                     return_value=self.record(honeypot, 100)
@@ -318,14 +306,14 @@ class CleanupOrchestrationTests(unittest.IsolatedAsyncioTestCase):
                 ctx = self.context(channel)
 
                 with self.assertRaisesRegex(ValueError, "more than 1000"):
-                    await honeypot.cleanup.cleanup_after(cog, ctx, 100)
+                    await cleanup.cleanup_after(cog.message_registry, ctx, 100)
 
                 channel.delete_messages.assert_not_awaited()
                 ctx.message.delete.assert_not_awaited()
 
     async def test_before_cleanup_uses_exclusive_boundary_and_can_include_pins(self):
         with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
+            with loaded_cleanup(Path(directory)) as (honeypot, cleanup):
                 cog = honeypot.Honeypot(_Bot(), _operational_support())
                 cog._message_registry.get_in_channel = mock.AsyncMock(
                     return_value=self.record(honeypot, 500)
@@ -343,8 +331,8 @@ class CleanupOrchestrationTests(unittest.IsolatedAsyncioTestCase):
                 )
                 ctx = self.context(channel)
 
-                result = await honeypot.cleanup.cleanup_before(
-                    cog,
+                result = await cleanup.cleanup_before(
+                    cog.message_registry,
                     ctx,
                     500,
                     2,
@@ -363,7 +351,7 @@ class CleanupOrchestrationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_between_cleanup_rejects_reversed_boundaries_without_deleting(self):
         with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
+            with loaded_cleanup(Path(directory)) as (honeypot, cleanup):
                 cog = honeypot.Honeypot(_Bot(), _operational_support())
                 cog._message_registry.get_in_channel = mock.AsyncMock()
                 cog._message_registry.recent_in_channel = mock.AsyncMock()
@@ -374,7 +362,7 @@ class CleanupOrchestrationTests(unittest.IsolatedAsyncioTestCase):
                 ctx = self.context(channel)
 
                 with self.assertRaisesRegex(ValueError, "older boundary must precede"):
-                    await honeypot.cleanup.cleanup_between(cog, ctx, 500, 400)
+                    await cleanup.cleanup_between(cog.message_registry, ctx, 500, 400)
 
                 cog._message_registry.get_in_channel.assert_not_awaited()
                 cog._message_registry.recent_in_channel.assert_not_awaited()
@@ -382,21 +370,21 @@ class CleanupOrchestrationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_missing_or_cross_channel_boundary_is_rejected_before_selection(self):
         with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
+            with loaded_cleanup(Path(directory)) as (honeypot, cleanup):
                 cog = honeypot.Honeypot(_Bot(), _operational_support())
                 cog._message_registry.get_in_channel = mock.AsyncMock(return_value=None)
                 cog._message_registry.recent_in_channel = mock.AsyncMock()
                 ctx = self.context(SimpleNamespace())
 
                 with self.assertRaisesRegex(ValueError, "not retained in this channel"):
-                    await honeypot.cleanup.cleanup_after(cog, ctx, 500)
+                    await cleanup.cleanup_after(cog.message_registry, ctx, 500)
 
                 cog._message_registry.recent_in_channel.assert_not_awaited()
                 ctx.message.delete.assert_not_awaited()
 
     async def test_exactly_one_thousand_records_use_ten_bulk_batches(self):
         with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
+            with loaded_cleanup(Path(directory)) as (honeypot, cleanup):
                 cog = honeypot.Honeypot(_Bot(), _operational_support())
                 cog._message_registry.get_in_channel = mock.AsyncMock(
                     return_value=self.record(honeypot, 100)
@@ -413,7 +401,7 @@ class CleanupOrchestrationTests(unittest.IsolatedAsyncioTestCase):
                 )
                 ctx = self.context(channel)
 
-                result = await honeypot.cleanup.cleanup_after(cog, ctx, 100)
+                result = await cleanup.cleanup_after(cog.message_registry, ctx, 100)
 
                 self.assertEqual(channel.delete_messages.await_count, 10)
                 self.assertTrue(
@@ -426,205 +414,49 @@ class CleanupOrchestrationTests(unittest.IsolatedAsyncioTestCase):
 
 class CleanupCommandAdapterTests(unittest.IsolatedAsyncioTestCase):
     async def test_cleanup_commands_reject_members_without_manage_messages(self):
-        denied = SimpleNamespace(
-            is_red_mod=False,
-            is_red_admin=False,
-            author=SimpleNamespace(
-                guild_permissions=SimpleNamespace(
-                    manage_messages=False,
-                    administrator=False,
-                )
-            ),
-        )
-        allowed = SimpleNamespace(
-            is_red_mod=False,
-            is_red_admin=False,
-            author=SimpleNamespace(
-                guild_permissions=SimpleNamespace(
-                    manage_messages=True,
-                    administrator=False,
-                )
-            ),
-        )
-        with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)):
-                with loaded_managed_cleanup() as managed:
-                    root = managed.Cleanup.cleanup
-                    commands = (root, *root.commands)
-                    for command in commands:
-                        self.assertFalse(await command.can_run(denied))
-                        self.assertTrue(await command.can_run(allowed))
-                    before = next(command for command in root.commands if command.name == "before")
-                    self.assertEqual(
-                        before.usage,
-                        "[message_id] <count> [delete_pinned]",
-                    )
+        def moderator_context(manage_messages):
+            return SimpleNamespace(
+                is_red_mod=False,
+                is_red_admin=False,
+                author=SimpleNamespace(guild_permissions=SimpleNamespace(
+                    manage_messages=manage_messages, administrator=False,
+                )),
+            )
 
-    async def test_bare_cleanup_group_renders_registered_command_overview(self):
-        with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)):
-                with loaded_managed_cleanup() as managed:
-                    cog = managed.Cleanup(object(), SimpleNamespace(), SimpleNamespace())
-                    ctx = SimpleNamespace()
-                    managed.send_group_overview = mock.AsyncMock()
+        with loaded_nhmoderation() as module:
+            root = module.NHModeration.cleanup
+            for command in (root, *root.commands):
+                self.assertFalse(await command.can_run(moderator_context(False)))
+                self.assertTrue(await command.can_run(moderator_context(True)))
+            before = next(command for command in root.commands if command.name == "before")
+            self.assertEqual(before.usage, "[message_id] <count> [delete_pinned]")
 
-                    await managed.Cleanup.cleanup.callback(cog, ctx)
+    async def test_cleanup_commands_use_the_honeypot_registry(self):
+        with loaded_nhmoderation() as module:
+            registry = object()
+            bot = SimpleNamespace(get_cog=lambda name: SimpleNamespace(message_registry=registry))
+            cog = module.NHModeration(bot, _operational_support())
+            ctx = SimpleNamespace(
+                bot=bot, send=mock.AsyncMock(),
+                message=SimpleNamespace(reference=SimpleNamespace(message_id=12345678901234567)),
+            )
+            result = SimpleNamespace(public_message="sanitized result")
+            with mock.patch.object(module.cleanup_operations, "cleanup_user", return_value=result) as operation:
+                await module.NHModeration.cleanup_user.callback(cog, ctx, 123456, 10)
+                operation.assert_awaited_once_with(registry, ctx, 123456, 10)
+            self.assertEqual(ctx.send.await_args.args, ("sanitized result",))
+            self.assertEqual(ctx.send.await_args.kwargs["delete_after"], 10)
 
-                    managed.send_group_overview.assert_awaited_once_with(
-                        ctx,
-                        title="Cleanup",
-                    )
-
-    async def test_channel_command_delegates_to_loaded_honeypot(self):
-        with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)):
-                with loaded_managed_cleanup() as managed:
-                    result = SimpleNamespace(public_message="sanitized result")
-                    honeypot = SimpleNamespace(
-                        cleanup_channel=mock.AsyncMock(return_value=result),
-                    )
-                    cog = managed.Cleanup(object(), SimpleNamespace(), honeypot)
-                    ctx = SimpleNamespace(bot=SimpleNamespace(), send=mock.AsyncMock())
-
-                    await managed.Cleanup.cleanup_messages.callback(cog, ctx, 25)
-
-                    honeypot.cleanup_channel.assert_awaited_once_with(ctx, 25)
-                    ctx.send.assert_awaited_once_with(
-                        "sanitized result",
-                        delete_after=10,
-                    )
-
-    async def test_user_command_accepts_raw_id_and_delegates(self):
-        with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)):
-                with loaded_managed_cleanup() as managed:
-                    result = SimpleNamespace(public_message="sanitized result")
-                    honeypot = SimpleNamespace(
-                        cleanup_user=mock.AsyncMock(return_value=result),
-                    )
-                    cog = managed.Cleanup(object(), SimpleNamespace(), honeypot)
-                    ctx = SimpleNamespace(bot=SimpleNamespace(), send=mock.AsyncMock())
-
-                    await managed.Cleanup.cleanup_user.callback(cog, ctx, 123456, 10)
-
-                    honeypot.cleanup_user.assert_awaited_once_with(ctx, 123456, 10)
+            with mock.patch.object(module.cleanup_operations, "cleanup_after", return_value=result) as operation:
+                await module.NHModeration.cleanup_after.callback(cog, ctx)
+                operation.assert_awaited_once_with(registry, ctx, 12345678901234567, delete_pinned=False)
+            with mock.patch.object(module.cleanup_operations, "cleanup_before", return_value=result) as operation:
+                await module.NHModeration.cleanup_before.callback(cog, ctx, arguments="25")
+                operation.assert_awaited_once_with(registry, ctx, 12345678901234567, 25, delete_pinned=False)
 
     async def test_cleanup_rejects_out_of_range_count(self):
         with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot_module:
-                cog = honeypot_module.Honeypot(_Bot(), _operational_support())
-                ctx = SimpleNamespace()
+            with loaded_cleanup(Path(directory)) as (honeypot, cleanup):
+                cog = honeypot.Honeypot(_Bot(), _operational_support())
                 with self.assertRaisesRegex(ValueError, "between 1 and 1000"):
-                    await honeypot_module.cleanup.cleanup_channel(cog, ctx, 1001)
-
-    async def test_cleanup_operational_failure_reaches_private_reporter(self):
-        with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)):
-                with loaded_managed_cleanup() as managed:
-                    failure = RuntimeError("cleanup failed")
-                    honeypot = SimpleNamespace(
-                        cleanup_channel=mock.AsyncMock(side_effect=failure),
-                    )
-                    nhmisc = SimpleNamespace(report_operational_error=mock.AsyncMock())
-                    cog = managed.Cleanup(object(), nhmisc, honeypot)
-                    ctx = SimpleNamespace(
-                        bot=SimpleNamespace(),
-                        guild=SimpleNamespace(id=100),
-                        channel=SimpleNamespace(id=200),
-                        message=SimpleNamespace(id=300),
-                        send=mock.AsyncMock(),
-                    )
-
-                    await managed.Cleanup.cleanup_messages.callback(cog, ctx, 10)
-
-                    nhmisc.report_operational_error.assert_awaited_once_with(
-                        guild_id=100,
-                        source="Cleanup",
-                        action="clean up observed channel messages",
-                        error=failure,
-                        channel_id=200,
-                        message_id=300,
-                    )
-
-    async def test_reply_supplies_after_boundary_without_fetching(self):
-        with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)):
-                with loaded_managed_cleanup() as managed:
-                    result = SimpleNamespace(public_message="sanitized result")
-                    honeypot = SimpleNamespace(
-                        cleanup_after=mock.AsyncMock(return_value=result),
-                    )
-                    cog = managed.Cleanup(object(), SimpleNamespace(), honeypot)
-                    ctx = SimpleNamespace(
-                        bot=SimpleNamespace(),
-                        message=SimpleNamespace(
-                            reference=SimpleNamespace(message_id=12345678901234567)
-                        ),
-                        send=mock.AsyncMock(),
-                    )
-
-                    await managed.Cleanup.cleanup_after.callback(cog, ctx)
-
-                    honeypot.cleanup_after.assert_awaited_once_with(
-                        ctx,
-                        12345678901234567,
-                        delete_pinned=False,
-                    )
-
-    async def test_reply_supplies_before_boundary_with_count_only_syntax(self):
-        with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)):
-                with loaded_managed_cleanup() as managed:
-                    result = SimpleNamespace(public_message="sanitized result")
-                    honeypot = SimpleNamespace(
-                        cleanup_before=mock.AsyncMock(return_value=result),
-                    )
-                    cog = managed.Cleanup(object(), SimpleNamespace(), honeypot)
-                    ctx = SimpleNamespace(
-                        bot=SimpleNamespace(),
-                        message=SimpleNamespace(
-                            reference=SimpleNamespace(message_id=12345678901234567)
-                        ),
-                        send=mock.AsyncMock(),
-                    )
-
-                    await managed.Cleanup.cleanup_before.callback(cog, ctx, arguments="25")
-
-                    honeypot.cleanup_before.assert_awaited_once_with(
-                        ctx,
-                        12345678901234567,
-                        25,
-                        delete_pinned=False,
-                    )
-
-    async def test_before_accepts_explicit_boundary_count_and_pin_flag(self):
-        with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)):
-                with loaded_managed_cleanup() as managed:
-                    result = SimpleNamespace(public_message="sanitized result")
-                    honeypot = SimpleNamespace(
-                        cleanup_before=mock.AsyncMock(return_value=result),
-                    )
-                    cog = managed.Cleanup(object(), SimpleNamespace(), honeypot)
-                    ctx = SimpleNamespace(
-                        bot=SimpleNamespace(),
-                        message=SimpleNamespace(reference=None),
-                        send=mock.AsyncMock(),
-                    )
-
-                    await managed.Cleanup.cleanup_before.callback(
-                        cog,
-                        ctx,
-                        arguments="12345678901234567 25 true",
-                    )
-
-                    honeypot.cleanup_before.assert_awaited_once_with(
-                        ctx,
-                        12345678901234567,
-                        25,
-                        delete_pinned=True,
-                    )
-
-
-if __name__ == "__main__":
-    unittest.main()
+                    await cleanup.cleanup_channel(cog.message_registry, SimpleNamespace(), 1001)

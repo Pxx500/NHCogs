@@ -14,19 +14,6 @@ def load_lifecycle_module():
     package.__path__ = [str(CLEANUP_PATH)]
     sys.modules[package_name] = package
 
-    cog = types.ModuleType(f"{package_name}.cog")
-
-    class Cleanup:
-        qualified_name = "Cleanup"
-
-        def __init__(self, bot, support, honeypot):
-            self.bot = bot
-            self.support = support
-            self.honeypot = honeypot
-
-    cog.Cleanup = Cleanup
-    sys.modules[cog.__name__] = cog
-
     name = f"{package_name}.lifecycle"
     spec = importlib.util.spec_from_file_location(name, CLEANUP_PATH / "lifecycle.py")
     assert spec is not None
@@ -34,10 +21,21 @@ def load_lifecycle_module():
     lifecycle = importlib.util.module_from_spec(spec)
     sys.modules[name] = lifecycle
     spec.loader.exec_module(lifecycle)
-    return cog, lifecycle
+    return lifecycle
 
 
-cog, lifecycle = load_lifecycle_module()
+lifecycle = load_lifecycle_module()
+
+
+class ModerationCog:
+    qualified_name = "NHModeration"
+
+
+async def activate(bot, runtime):
+    async def add_cog():
+        await bot.add_cog(runtime)
+        return True
+    return await lifecycle.register_cleanup_owner(bot, runtime, add_cog)
 
 
 class PackageConfig:
@@ -106,15 +104,10 @@ class Bot:
 class CleanupReplacementTests(unittest.IsolatedAsyncioTestCase):
     async def test_activation_removes_official_package_before_registering_replacement(self):
         bot = Bot()
-        runtime = await lifecycle.ReplacementActivator(
-            bot,
-            object(),
-            object(),
-        ).activate()
-
-        self.assertIsInstance(runtime, cog.Cleanup)
+        runtime = ModerationCog()
+        self.assertTrue(await activate(bot, runtime))
         self.assertNotIn("cleanup", bot.packages)
-        self.assertIs(bot.get_cog("Cleanup"), runtime)
+        self.assertIs(bot.get_cog("NHModeration"), runtime)
         self.assertIs(bot.get_command("cleanup").cog, runtime)
         self.assertEqual(
             bot.events,
@@ -122,19 +115,16 @@ class CleanupReplacementTests(unittest.IsolatedAsyncioTestCase):
                 ("add package", "NHCogs"),
                 ("remove package", "cleanup"),
                 ("unload", "cleanup"),
-                ("add cog", "Cleanup"),
+                ("add cog", "NHModeration"),
             ],
         )
 
     async def test_activation_is_idempotent_for_the_managed_owner(self):
         bot = Bot()
-        activator = lifecycle.ReplacementActivator(bot, object(), object())
-
-        first = await activator.activate()
-        second = await activator.activate()
-
-        self.assertIs(second, first)
-        self.assertIs(bot.get_command("cleanup").cog, first)
+        runtime = ModerationCog()
+        self.assertTrue(await activate(bot, runtime))
+        self.assertTrue(await activate(bot, runtime))
+        self.assertIs(bot.get_command("cleanup").cog, runtime)
 
     async def test_unknown_cleanup_owner_is_never_removed(self):
         bot = Bot()
@@ -147,7 +137,7 @@ class CleanupReplacementTests(unittest.IsolatedAsyncioTestCase):
             lifecycle.CleanupReplacementError,
             "Another cog owns the Cleanup name",
         ):
-            await lifecycle.ReplacementActivator(bot, object(), object()).activate()
+            await activate(bot, ModerationCog())
 
         self.assertIs(bot.get_cog("Cleanup"), unknown)
         self.assertEqual(bot.events, [])
@@ -164,7 +154,7 @@ class CleanupReplacementTests(unittest.IsolatedAsyncioTestCase):
             lifecycle.CleanupReplacementError,
             "Replacement does not own the cleanup command",
         ):
-            await lifecycle.ReplacementActivator(bot, object(), object()).activate()
+            await activate(bot, ModerationCog())
 
         self.assertEqual(
             type(bot.get_cog("Cleanup")).__module__,
@@ -182,7 +172,7 @@ class CleanupReplacementTests(unittest.IsolatedAsyncioTestCase):
         bot.add_cog = fail_registration
 
         with self.assertRaisesRegex(RuntimeError, "registration failed"):
-            await lifecycle.ReplacementActivator(bot, object(), object()).activate()
+            await activate(bot, ModerationCog())
 
         self.assertIn("cleanup", bot.packages)
         self.assertIn("cleanup", bot.extensions)
