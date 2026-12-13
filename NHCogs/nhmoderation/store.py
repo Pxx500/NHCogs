@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ..storage import apply_migrations, connect
-from .case_ledger import migrate_actions, queue_revision
+from .case_ledger import migrate_actions, migrate_recovery, queue_revision
 from .models import (
     MigrationRun,
     ProjectedAction,
@@ -266,7 +266,7 @@ def _migration_7(connection: sqlite3.Connection) -> None:
 
 MIGRATIONS = (
     _migration_1, _migration_2, _migration_3, _migration_4, _migration_5, _migration_6, _migration_7,
-    migrate_actions, profile_settings_migration, migrate_reports,
+    migrate_actions, profile_settings_migration, migrate_reports, migrate_recovery,
 )
 
 
@@ -626,6 +626,7 @@ class ModerationStore:
         return [
             StoredObservation(
                 observation_id=row["observation_id"],
+                anonymous_group=row["anonymous_group"],
                 guild_id=row["guild_id"],
                 source_kind=row["source_kind"],
                 source_key=row["source_key"],
@@ -1003,12 +1004,14 @@ class ModerationStore:
             self._clear_case_names(connection, user_id)
             connection.execute(
                 """UPDATE moderation_operations SET actor_id = NULLIF(actor_id, :user),
+                   joined_at = CASE WHEN target_id = :user THEN NULL ELSE joined_at END,
                    request_id = CASE WHEN target_id = :user THEN 'deleted:' || rowid ELSE request_id END,
                    target_id = NULLIF(target_id, :user), reason = NULL
                    WHERE target_id = :user OR actor_id = :user""", {"user": user_id},
             )
             connection.execute(
                 '''UPDATE moderation_cases SET
+                   joined_at = CASE WHEN target_id = :user THEN NULL ELSE joined_at END,
                    target_id = NULLIF(target_id, :user),
                    moderator_id = NULLIF(moderator_id, :user),
                    registry_actor_id = NULLIF(registry_actor_id, :user),
@@ -1038,6 +1041,14 @@ class ModerationStore:
                     (user_id, user_id, user_id),
                 )
             }
+            # Keep each event's evidence together after removing the subject identifier
+            connection.execute(
+                """UPDATE moderation_observations AS o SET anonymous_group = (
+                       SELECT MIN(sibling.observation_id) FROM moderation_action_observations link
+                       JOIN moderation_action_observations sibling USING (action_id)
+                       WHERE link.observation_id = o.observation_id)
+                   WHERE target_user_id = ?""", (user_id,),
+            )
             connection.execute(
                 """UPDATE moderation_observations SET
                      source_key = CASE

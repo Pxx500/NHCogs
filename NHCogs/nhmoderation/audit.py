@@ -459,7 +459,10 @@ class AuditLog:
     async def _share_sanction_attribution(self, entry):
         events = getattr(getattr(self.cog, "sanctions", None), "events", None)
         if entry is not None and events is not None:
-            await events.observe_entry(entry)
+            try:
+                await events.observe_entry(entry)
+            except Exception as error:
+                await self.cog._report_background_error(entry.guild, "attribute moderation event", error)
         return entry
 
     async def event(self, guild, name: str) -> tuple[dict, dict] | None:
@@ -1050,7 +1053,7 @@ class AuditLog:
 
     @_track_intake
     async def command(self, ctx) -> None:
-        if ctx.guild is None or ctx.command is None:
+        if ctx.guild is None or ctx.command is None or ctx.command.qualified_name == "report":
             return
         settings = await self.event(ctx.guild, "commands_used")
         if settings is None:
