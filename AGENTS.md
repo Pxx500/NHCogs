@@ -51,6 +51,14 @@ Write all project-authored content in English, including code identifiers, comme
 - Write conversationally. Join closely related thoughts when they read naturally as one sentence.
 - Review the text as it appears in Discord, including button labels, inserted values, errors and empty states.
 
+## SQLite performance and durability
+
+- Keep SQLite work off the Discord event loop. Reuse connections across runtime operations with `SQLiteConnectionManager` in `NHCogs/storage.py` or a dedicated long-lived database worker. Open them on load or first use and close them on unload and failed startup.
+- Serialize access to each shared connection. Keep transactions short and release them before waiting for Discord or other network I/O.
+- Batch frequent, delay-tolerant writes in memory with limits on both batch size and wait time. Flush pending writes before dependent reads and shutdown. Handle write failures without silently losing or duplicating records.
+- Commit critical state immediately, including moderation decisions, pending operations and delivery records. Preserve transaction boundaries and restart recovery.
+- When changing a hot path, measure connection opens, commits and latency under repeated calls and bursts before and after the change. Verify reuse after warm-up, failed writes, unload and restart. Add regression coverage for repeated connection churn.
+
 ## Documentation and verification
 
 - Each cog README covers its purpose, setup, permissions, configuration and every user-invocable text command, application command and context menu. Document complete invocation forms, relevant aliases and what each bare group displays. Update the README in the same change as the command.
