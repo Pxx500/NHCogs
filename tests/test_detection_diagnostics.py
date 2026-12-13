@@ -14,7 +14,7 @@ from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import get_ident
+from threading import Event, get_ident
 from types import SimpleNamespace
 from unittest import mock
 
@@ -87,6 +87,36 @@ class DetectionDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
                 ctx.send.assert_awaited_once()
                 attachment.close.assert_called_once()
                 self.assertFalse(await asyncio.to_thread(folder.exists))
+
+    async def test_imagescan_dump_waits_for_cancelled_zip_then_cleans_up(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
+            cog = honeypot.Honeypot(_Bot(), _operational_support())
+            cog._imagescan_store.initialize()
+            loop = asyncio.get_running_loop()
+            started = loop.create_future()
+            release = Event()
+            loop_thread = get_ident()
+
+            def pack(data_root, zip_root, limit):
+                self.assertNotEqual(get_ident(), loop_thread)
+                loop.call_soon_threadsafe(started.set_result, data_root.parent)
+                self.assertTrue(release.wait(timeout=5))
+                self.assertTrue(data_root.exists())
+                return []
+
+            with mock.patch.object(honeypot.imagescan, "_imagescan_zip_chunks", pack):
+                task = asyncio.create_task(honeypot.imagescan._imagescan_create_dump_archives(cog, 10))
+                root = await asyncio.wait_for(started, timeout=5)
+                try:
+                    task.cancel()
+                    await asyncio.sleep(0)
+                    self.assertFalse(task.done())
+                    self.assertTrue(root.exists())
+                finally:
+                    release.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+                self.assertFalse(root.exists())
 
     async def test_imagescan_dump_isolates_guild_and_includes_uncheckpointed_wal_rows(self):
         with TemporaryDirectory() as directory:
@@ -628,6 +658,23 @@ class DetectionDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
                            WHERE case_id LIKE 'healthcheck:%'"""
                     ).fetchall()
                 self.assertEqual(persistent_probes, [])
+
+    async def test_repeated_zip_upload_preserves_the_original_sample_file(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
+            cog = honeypot.Honeypot(_Bot(), _operational_support())
+            cog._imagescan_store.initialize()
+            data = base64.b64decode(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwC"
+                "AAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+            )
+            upload = honeypot.imagescan._imagescan_add_bytes_sample
+            args = (cog, 10, data, "same.png", "sample.zip#same.png")
+            status, sample = await upload(*args, "true_positive", 99)
+            self.assertEqual(status, "inserted")
+            for decision, expected in (("true_positive", "duplicate"), ("false_positive", "conflict")):
+                status, _ = await upload(*args, decision, 99)
+                self.assertEqual(status, expected)
+                self.assertEqual(Path(sample["file_path"]).read_bytes(), data)
 
     async def test_duplicate_file_sample_keeps_existing_record_and_canonical_file(self):
         with TemporaryDirectory(ignore_cleanup_errors=True) as directory:
