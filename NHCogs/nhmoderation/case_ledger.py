@@ -43,6 +43,44 @@ def migrate_recovery(db: sqlite3.Connection) -> None:
     db.execute("CREATE INDEX moderation_operations_pending ON moderation_operations(guild_id, target_id) WHERE state = 'pending'")
 
 
+def migrate_transparency_posts(db: sqlite3.Connection) -> None:
+    """Keep existing deliveries intact and allow a separate post for a reversal."""
+    db.execute("ALTER TABLE moderation_publications RENAME TO previous_publications")
+    db.execute("""CREATE TABLE moderation_publications (
+        guild_id INTEGER NOT NULL,
+        number INTEGER NOT NULL,
+        kind TEXT NOT NULL DEFAULT 'original',
+        channel_id INTEGER,
+        message_id INTEGER,
+        state TEXT NOT NULL,
+        desired_revision INTEGER,
+        delivered_revision INTEGER,
+        nonce TEXT,
+        sending_revision INTEGER,
+        PRIMARY KEY (guild_id, number, kind),
+        FOREIGN KEY (guild_id, number)
+            REFERENCES moderation_case_numbers(guild_id, number) ON DELETE CASCADE
+    )""")
+    db.execute("""INSERT INTO moderation_publications
+        (guild_id, number, channel_id, message_id, state, desired_revision,
+         delivered_revision, nonce, sending_revision)
+        SELECT guild_id, number, channel_id, message_id, state, desired_revision,
+               delivered_revision, nonce, sending_revision FROM previous_publications""")
+    db.execute("DROP TABLE previous_publications")
+    db.execute("CREATE UNIQUE INDEX moderation_publication_nonce ON moderation_publications(nonce)")
+    db.execute("CREATE INDEX moderation_publications_state ON moderation_publications(state)")
+    db.execute("ALTER TABLE moderation_cases ADD COLUMN pre_rejoin_expiry REAL")
+    # Recover the last scheduled deadline when a recorded rejoin already cleared it
+    db.execute("""UPDATE moderation_cases AS c SET pre_rejoin_expiry = (
+        SELECT CASE WHEN e.event_type = 'rejoined' THEN e.previous_expiry ELSE e.expires_at END
+        FROM moderation_case_events e
+        WHERE e.guild_id = c.guild_id AND e.number = c.case_number
+          AND e.event_type IN ('smute', 'duration', 'rejoined')
+          AND e.occurred_at <= c.joined_at
+        ORDER BY e.event_id DESC LIMIT 1)
+        WHERE c.action = 'smute' AND c.joined_at > c.started_at AND c.expires_at IS NULL""")
+
+
 @dataclass(frozen=True)
 class Decision:
     guild_id: int
@@ -64,17 +102,18 @@ class CaseConflict(Exception):
     """The operation no longer matches the state observed by its caller."""
 
 
-def queue_revision(db, guild_id, number):
+def queue_revision(db, guild_id, number, kind="original"):
     db.execute(
         """UPDATE moderation_publications
-           SET desired_revision = (SELECT revision FROM moderation_cases
-                                   WHERE guild_id = ? AND case_number = ?),
+           SET desired_revision = CASE WHEN kind = 'original' THEN
+                 (SELECT revision FROM moderation_cases WHERE guild_id = ? AND case_number = ?)
+                 ELSE desired_revision + 1 END,
                state = CASE
                  WHEN state IN ('creating','sending','uncertain','paused') THEN state
                  WHEN message_id IS NULL OR channel_id IS NULL THEN 'missing'
                  ELSE 'editing' END
-           WHERE guild_id = ? AND number = ?""",
-        (guild_id, number, guild_id, number),
+           WHERE guild_id = ? AND number = ? AND kind = ?""",
+        (guild_id, number, guild_id, number, kind),
     )
 
 
@@ -96,7 +135,7 @@ def _reserve(db, decision):
         raise CaseConflict("duplicate")
 
 
-def _new_case(db, decision, channel_id):
+def _new_case(db, decision):
     guild = decision.guild_id
     counter = db.execute(
         "SELECT last_number FROM moderation_case_imports WHERE guild_id = ?", (guild,),
@@ -122,11 +161,6 @@ def _new_case(db, decision, channel_id):
          "completed" if decision.action == "kick" else "active", decision.role_id, decision.joined_at),
     )
     db.execute("INSERT INTO moderation_case_numbers VALUES (?, ?, ?, 'original')", (guild, number, number))
-    db.execute(
-        """INSERT INTO moderation_publications(guild_id, number, channel_id, state, desired_revision)
-           VALUES (?, ?, ?, ?, 1)""",
-        (guild, number, channel_id, "creating" if channel_id else "paused"),
-    )
     return number
 
 
@@ -220,7 +254,8 @@ class CaseLedger:
                 """UPDATE moderation_publications AS p SET desired_revision = (
                        SELECT c.revision FROM moderation_cases c
                        WHERE c.guild_id = p.guild_id AND c.case_number = p.number)
-                   WHERE p.guild_id = ? AND p.state IN ('creating','editing','sending','uncertain')
+                   WHERE p.guild_id = ? AND p.kind = 'original'
+                     AND p.state IN ('creating','editing','sending','uncertain')
                      AND EXISTS (SELECT 1 FROM moderation_cases c WHERE c.guild_id = p.guild_id
                                  AND c.case_number = p.number AND c.revision > p.desired_revision)""",
                 (guild_id,),
@@ -274,7 +309,15 @@ class CaseLedger:
             if number is not None or decision.action == "duration":
                 previous = _change_case(db, decision)
             else:
-                number = _new_case(db, decision, channel_id)
+                number = _new_case(db, decision)
+            if decision.action in LIFTS or decision.case_number is None:
+                kind = decision.action if decision.action in LIFTS else "original"
+                db.execute(
+                    """INSERT INTO moderation_publications
+                       (guild_id, number, kind, channel_id, state, desired_revision)
+                       VALUES (?, ?, ?, ?, ?, 1)""",
+                    (decision.guild_id, number, kind, channel_id, "creating" if channel_id else "paused"),
+                )
             event = db.execute(
                 """INSERT INTO moderation_case_events
                    (guild_id, number, event_type, occurred_at, target_id, actor_id, reason,
@@ -325,7 +368,14 @@ class CaseLedger:
                    WHERE guild_id = ? AND request_id = ?""",
                 (actor_id, reason, operation["guild_id"], operation["request_id"]),
             )
-            if operation["action"] in LIFTS or operation["action"] == "duration":
+            if operation["action"] in LIFTS:
+                if not db.execute(
+                    "SELECT 1 FROM moderation_cases WHERE guild_id = ? AND case_number = ? AND deleted_at IS NOT NULL",
+                    key,
+                ).fetchone():
+                    queue_revision(db, *key, operation["action"])
+                return
+            if operation["action"] == "duration":
                 return
             db.execute(
                 """UPDATE moderation_cases SET moderator_id = ?, reason = COALESCE(reason, ?),
@@ -372,7 +422,8 @@ class CaseLedger:
                         )
                         continue
                     db.execute(
-                        """UPDATE moderation_cases SET departed_at = NULL, expires_at = NULL, joined_at = ?, revision = revision + 1
+                        """UPDATE moderation_cases SET departed_at = NULL, pre_rejoin_expiry = expires_at,
+                               expires_at = NULL, joined_at = ?, revision = revision + 1
                            WHERE guild_id = ? AND case_number = ?""", (joined_at, *key),
                     )
                     queue_revision(db, *key)
@@ -386,7 +437,7 @@ class CaseLedger:
             return bool(db.execute(
                 """UPDATE moderation_publications SET state = 'sending', nonce = :nonce,
                        sending_revision = desired_revision
-                   WHERE guild_id = :guild_id AND number = :number AND channel_id = :channel_id
+                   WHERE guild_id = :guild_id AND number = :number AND kind = :kind AND channel_id = :channel_id
                      AND desired_revision = :desired_revision AND state = 'creating'""",
                 dict(post, nonce=nonce),
             ).rowcount)

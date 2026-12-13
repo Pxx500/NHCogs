@@ -149,9 +149,20 @@ class CasePublications:
         ):
             self.wake()
 
-    async def _create(self, guild, post):
+    async def _current_case(self, guild, post):
         case = await self.cog.history.case_detail(guild.id, post["number"])
-        if not case or case["revision"] != post["desired_revision"]:
+        if not case:
+            return None
+        for current in case["publications"]:
+            if (current["number"] == post["number"] and current["kind"] == post["kind"]
+                    and current["state"] == post["state"]
+                    and current["desired_revision"] == post["desired_revision"]):
+                return case
+        return None
+
+    async def _create(self, guild, post):
+        case = await self._current_case(guild, post)
+        if not case:
             return "paused"
         channel_id = post["channel_id"]
         if await self.cog.transparency_channel_id(guild) != channel_id:
@@ -159,7 +170,7 @@ class CasePublications:
         channel = guild.get_channel(channel_id)
         if not channel or channel.guild.id != guild.id:
             return "post_failed"
-        payload = transparency_payload(self.cog.bot, guild, case)
+        payload = transparency_payload(self.cog.bot, guild, case, post)
         if payload is None:
             return "post_failed"
         nonce = "nhc-" + secrets.token_hex(10)
@@ -202,8 +213,8 @@ class CasePublications:
         return permissions.view_channel and permissions.send_messages and permissions.embed_links
 
     async def _edit(self, guild, post) -> str:
-        case = await self.cog.history.case_detail(guild.id, post["number"])
-        if not case or case["revision"] != post["desired_revision"]:
+        case = await self._current_case(guild, post)
+        if not case:
             return "paused"
         if await self.cog.transparency_channel_id(guild) != post["channel_id"]:
             return "paused"
@@ -212,7 +223,7 @@ class CasePublications:
             return "edit_failed"
         if not self._can_publish(guild, channel):
             return "edit_failed"
-        payload = transparency_payload(self.cog.bot, guild, case)
+        payload = transparency_payload(self.cog.bot, guild, case, post)
         if payload is None:
             return "edit_failed"
         message = channel.get_partial_message(post["message_id"])

@@ -131,15 +131,19 @@ The commands below require Manage Messages in a channel hidden from `@everyone`.
 | `[p]read <user> [action]` | Accept a user mention or numeric ID. Show the newest cases first with complete reasons. Optionally filter by `warn`, `mute`, `ban` or `kick`. Long histories use consecutive text messages |
 | `[p]delcase <case_id> [reason]` | Preview a completed, lifted or inactive case and its linked events. The invoking moderator has 60 seconds to confirm permanent removal from ordinary history and statistics |
 
-Choose the original transparency channel with `[p]nhmod transparency <channel>`. The bot needs View Channel, Send Messages and Embed Links there. Publication starts paused. A correction updates SQLite immediately and queues the current reason for the original post. The public post includes the sanction and its current reason. Long reasons can span multiple embeds in one message. If the full post exceeds Discord's message limits, publication fails and the full reason remains available in the private case view. An interrupted initial send waits for a matching Discord receipt to avoid posting twice. Correction history and linked events stay in the private case view.
+Choose the original transparency channel with `[p]nhmod transparency <channel>`. The bot needs View Channel, Send Messages and Embed Links there. Publication starts paused. A correction updates SQLite immediately and queues the current reason for the original post. The public post includes the sanction and its current reason. Long reasons can span multiple embeds in one message. If the full post exceeds Discord's message limits, publication fails and the full reason remains available in the private case view. An interrupted initial send waits for a matching Discord receipt to avoid posting twice. The private case view includes correction history and linked events.
 
-Pending edits resume after a restart or when the configured channel matches the recorded channel again. Network errors, rate limits and server errors trigger retries. If the message is missing or belongs to a different bot, check the status in `[p]case`. The bot only edits the recorded message and never creates a replacement. Deleting a case supersedes pending edits.
+Pending edits resume after a restart or when the configured channel matches the recorded channel again. Network errors, rate limits and server errors trigger retries. If the message is missing or belongs to a different bot, check the status in `[p]case`. A failed edit leaves the original message reference in place. Deleting a case supersedes pending edits.
 
 Deletion preserves the case numbers, records the moderator, time and optional reason, and queues removal of the linked transparency posts. Active and uncertain sanctions are protected. The bot needs access to the original channels and Manage Messages to remove another author's posts. Pending removals survive restart. Inspect individual outcomes with `[p]nhmod history deleted <case_id>`. A missing address or a failed Discord removal leaves the case deleted locally. Historical evidence remains in the private export.
 
 ## Sanctions
 
-A successful action reserves a case number above every imported number. Lifting a sanction adds an event to the original case. The ledger stores execution attempts and the intended revision before an external action. A confirmed success commits the event and the publication request together. If Discord may have accepted an action before the response was lost, verify it in the server audit log before trying again. A lost post confirmation leaves delivery unconfirmed until a matching receipt arrives.
+Each new sanction reserves a case number above every imported number. Lifting a sanction adds an event to the original case. The bot marks the original transparency post as lifted and sends a new post for the unban, unmute, voice unban, warning removal or expiry. Both posts share the case number.
+
+The new post shows the moderator, time and any reason for lifting the sanction. Its title links to the original post when available in the same channel. Each delivery tracks its own confirmation, so a failed edit does not prevent the new post. Reason and duration corrections update only the original. Deleting the case queues both posts for removal.
+
+The ledger stores execution attempts and the intended revision before an external action. A confirmed success commits the event and the publication request together. If Discord may have accepted an action before the response was lost, verify it in the server audit log before trying again. A lost post confirmation leaves delivery unconfirmed until a matching receipt arrives.
 
 ### Warnings and deadlines
 
@@ -152,7 +156,7 @@ A successful action reserves a case number above every imported number. Lifting 
 
 Anyone can use `[p]mywarnings`. The other commands require Manage Messages. Enter `7d` for seven days from the original start, `+7d` or `-7d` to adjust the existing deadline, or `permanent` to cancel expiry. For an indefinite sanction, a positive adjustment starts from now. The command rejects deadlines in the past.
 
-Expiry checks the current case revision. A member who leaves with a server mute keeps the case. On return the mute becomes indefinite and the original transparency post reflects the new duration. Restoring a role keeps the original moderator and reason, with no additional case or announcement. Native Discord timeouts appear in case history separately. Manual actions use matching Discord audit entries for attribution. If the evidence is ambiguous, the actor stays unknown.
+Expiry checks the current case revision. A member who leaves with a server mute keeps the case. On return the mute becomes indefinite. Both the original transparency post and `[p]case` show the previous deadline and duration alongside the current status. Restoring a role keeps the original moderator and reason, with no additional case or announcement. Native Discord timeouts appear in case history separately. Manual actions use matching Discord audit entries for attribution. If the evidence is ambiguous, the actor stays unknown.
 
 ### Kicks and bans
 

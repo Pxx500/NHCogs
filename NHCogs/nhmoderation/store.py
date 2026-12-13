@@ -9,7 +9,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ..storage import apply_migrations, connect
-from .case_ledger import migrate_actions, migrate_recovery, queue_revision
+from .case_ledger import (
+    migrate_actions,
+    migrate_recovery,
+    migrate_transparency_posts,
+    queue_revision,
+)
 from .models import (
     MigrationRun,
     ProjectedAction,
@@ -266,7 +271,7 @@ def _migration_7(connection: sqlite3.Connection) -> None:
 
 MIGRATIONS = (
     _migration_1, _migration_2, _migration_3, _migration_4, _migration_5, _migration_6, _migration_7,
-    migrate_actions, profile_settings_migration, migrate_reports, migrate_recovery,
+    migrate_actions, profile_settings_migration, migrate_reports, migrate_recovery, migrate_transparency_posts,
 )
 
 
@@ -758,7 +763,10 @@ class ModerationStore:
                        FROM moderation_case_events WHERE guild_id = ? AND number = ?""",
                     (guild_id, number),
                 ).fetchone()
-                return dict(event, events=[], publications=[]) if event else None
+                posts = db.execute(
+                    "SELECT * FROM moderation_publications WHERE guild_id = ? AND number = ?", (guild_id, number),
+                ).fetchall()
+                return dict(event, events=[], publications=posts) if event else None
             key = (guild_id, row["original"])
             events = db.execute(
                 """SELECT e.*, n.match_kind FROM moderation_case_numbers n
@@ -769,7 +777,7 @@ class ModerationStore:
             publications = db.execute(
                 """SELECT p.* FROM moderation_case_numbers n
                    JOIN moderation_publications p USING (guild_id, number)
-                   WHERE n.guild_id = ? AND n.case_number = ? ORDER BY p.number""", key,
+                   WHERE n.guild_id = ? AND n.case_number = ? ORDER BY p.number, p.kind""", key,
             ).fetchall()
             return dict(row, events=events, publications=publications)
 
@@ -834,7 +842,7 @@ class ModerationStore:
         with closing(self._connect()) as db:
             return db.execute(
                 """SELECT * FROM moderation_publications WHERE state IN ('removing', 'editing', 'creating')
-                   ORDER BY state DESC, guild_id, number"""
+                   ORDER BY state DESC, guild_id, number, kind"""
             ).fetchall()
 
     def finish_publication(self, post: sqlite3.Row, state: str) -> None:
@@ -843,7 +851,7 @@ class ModerationStore:
                 """UPDATE moderation_publications SET state = :result,
                        delivered_revision = CASE WHEN :result = 'updated' THEN desired_revision
                                                  ELSE delivered_revision END
-                   WHERE guild_id = :guild_id AND number = :number
+                   WHERE guild_id = :guild_id AND number = :number AND kind = :kind
                      AND channel_id = :channel_id AND message_id IS :message_id
                      AND state = :state AND desired_revision IS :desired_revision""",
                 dict(post, result=state),

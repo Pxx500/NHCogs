@@ -133,6 +133,32 @@ class ModerationHistoryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(after["observations"], before["observations"])
             self.assertEqual(after["actions"], before["actions"])
 
+    async def test_upgrade_preserves_original_posts_and_rejoined_mute_deadlines(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "moderation.sqlite"
+            with mock.patch.object(store_module, "MIGRATIONS", store_module.MIGRATIONS[:11]):
+                await ModerationStore(path).initialize()
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute("""INSERT INTO moderation_cases
+                    (guild_id, case_number, action, target_id, started_at, joined_at, status)
+                    VALUES (1, 42, 'smute', 7, 100, 300, 'active')""")
+                db.execute("INSERT INTO moderation_case_numbers VALUES (1, 42, 42, 'original')")
+                db.execute("""INSERT INTO moderation_case_events
+                    (guild_id, number, event_type, occurred_at, expires_at)
+                    VALUES (1, 42, 'smute', 100, 500), (1, 42, 'duration', 200, 900)""")
+                db.execute("""INSERT INTO moderation_publications
+                    (guild_id, number, channel_id, state, nonce, sending_revision, desired_revision)
+                    VALUES (1, 42, 51, 'uncertain', 'nhc-1', 1, 2)""")
+            history = NHModerationHistory(path)
+            await history.initialize()
+            self.assertTrue(history.ledger.post_result(1, 51, "nhc-1", 999))
+            post, = await history.pending_publications()
+            self.assertEqual((post["kind"], post["message_id"], post["state"]), ("original", 999, "editing"))
+            case = await history.case_detail(1, 42)
+            self.assertEqual(case["pre_rejoin_expiry"], 900)
+            self.assertIsNone(case["expires_at"])
+            self.assertFalse(history.ledger.due(1000))
+
     async def test_existing_database_upgrade_preserves_history_with_unknown_snapshots(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "moderation.sqlite"
