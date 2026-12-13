@@ -11,7 +11,7 @@ from enum import Enum
 from typing import Any
 
 import discord
-from redbot.core import commands, modlog
+from redbot.core import commands
 from redbot.core.utils.chat_formatting import pagify
 
 from NHCogs.command_reply import send_private_reply, send_reply
@@ -21,7 +21,7 @@ from NHCogs.messages import message as discord_text
 from . import joinwatch_state
 from . import manual_punishment_publication as publication
 from .channel_routing import channel_scope_id
-from .effects import EffectStatus, ModerationOrigin
+from .effects import EffectStatus, ModerationOrigin, resolve_member
 from .settings import (
     MAX_MANUAL_PUNISHMENT_ROLES_PER_CHANNEL,
     GuildSettings,
@@ -510,22 +510,21 @@ class ManualPunishmentController:
             await for_bot(self.cog.bot).run_interaction_reply(interaction.followup.send, missing, ephemeral=True)
             return None
 
-        member = None
-        if selection.has_punishment:
-            member = await _resolve_source_member(self.cog.bot, guild, source_message.author)
-            if member is None:
-                await for_bot(self.cog.bot).run_interaction_reply(interaction.followup.send,
-                    discord_text("honeypot_manual_punishment.commands_and_controls.the_source_author_is_no_longer_available"),
-                    ephemeral=True,
+        needs_sanctions = selection.mute or selection.member_action in (MemberAction.KICK, MemberAction.BAN)
+        if needs_sanctions and not settings.dry_run:
+            sanctions = self.cog.sanctions
+            if sanctions is None or not sanctions.enabled(guild.id):
+                await for_bot(self.cog.bot).run_interaction_reply(
+                    interaction.followup.send, discord_text("honeypot.sanctions_unavailable"), ephemeral=True,
                 )
                 return None
-            protected_check = getattr(self.cog, "_is_protected_member", None)
-            if callable(protected_check) and await protected_check(member, guild):
-                await for_bot(self.cog.bot).run_interaction_reply(interaction.followup.send,
-                    discord_text("honeypot_manual_punishment.commands_and_controls.the_source_author_is_protected_from_moderation"),
-                    ephemeral=True,
-                )
-                return None
+
+        member, unavailable = await self._prepare_member(source_message, selection, settings)
+        if unavailable is not None:
+            await for_bot(self.cog.bot).run_interaction_reply(
+                interaction.followup.send, unavailable, ephemeral=True,
+            )
+            return None
 
         applicable_roles = self._applicable_roles(guild, source_message.channel, settings)
         applicable = {role.id: (role, entry) for role, entry in applicable_roles}
@@ -554,6 +553,21 @@ class ManualPunishmentController:
             member=member,
             roles=selected_roles,
         )
+
+    async def _prepare_member(self, source_message, selection, settings):
+        if not selection.has_punishment:
+            return None, None
+        guild = source_message.guild
+        try:
+            member = await resolve_member(self.cog.bot, guild, source_message.author.id)
+        except discord.HTTPException:
+            return None, discord_text("honeypot.sanction_membership_unconfirmed")
+        can_warn = selection.member_action is MemberAction.KICK and settings.automated_kick_fail_warning
+        if member is None and not can_warn:
+            return None, discord_text("honeypot_manual_punishment.commands_and_controls.the_source_author_is_no_longer_available")
+        if member is not None and await self.cog._is_protected_member(member, guild):
+            return None, discord_text("honeypot_manual_punishment.commands_and_controls.the_source_author_is_protected_from_moderation")
+        return member, None
 
     async def execute(
         self,
@@ -694,24 +708,20 @@ class ManualPunishmentController:
             return ()
         assert reason is not None
         if selection.member_action in (MemberAction.KICK, MemberAction.BAN):
+            kind = selection.member_action.value
+            target = prepared.member or discord.Object(id=source_message.author.id)
             effect = await self.cog._execute_action(
                 source_message.guild,
-                prepared.member or source_message.author,
-                source_message.created_at,
+                target,
                 prepared.settings,
+                request_id=f"honeypot:manual:{source_message.id}:{kind}:{target.id}",
                 reason=reason,
                 origin=ModerationOrigin.MANUAL,
                 action=selection.member_action.value,
                 moderator=moderator,
+                confirmed_absent=prepared.member is None,
             )
-            kind = selection.member_action.value
             if effect.status is EffectStatus.SUCCEEDED:
-                if getattr(effect, "modlog_failed", False):
-                    await self._record_failure(
-                        source_message.guild.id,
-                        "manual_punishment_modlog",
-                        discord_text("honeypot_manual_punishment.commands_and_controls.modlog_failed_after_manual", kind=kind),
-                    )
                 return (
                     publication.PunishmentOutcome.succeeded_action(
                         kind,
@@ -728,7 +738,7 @@ class ManualPunishmentController:
             return (
                 publication.PunishmentOutcome.failed(
                     kind,
-                    effect.label or discord_text("honeypot_manual_punishment.commands_and_controls.failed", title=kind.title()),
+                    effect.label or effect.failed_message or discord_text("honeypot_manual_punishment.commands_and_controls.failed", title=kind.title()),
                 ),
             )
 
@@ -858,52 +868,20 @@ class ManualPunishmentController:
         duration_seconds: int,
         reason: str,
     ) -> publication.PunishmentOutcome:
-        mutes = self.cog.bot.get_cog("Mutes")
-        if mutes is None:
+        sanctions = self.cog.sanctions
+        if sanctions is None or not sanctions.enabled(source_message.guild.id):
             return publication.PunishmentOutcome.failed(
-                "mute", discord_text("honeypot_manual_punishment.commands_and_controls.mute_failed_because_the_mutes_cog_is")
-            )
-        mute_config = getattr(mutes, "config", None)
-        if mute_config is None:
-            return publication.PunishmentOutcome.failed(
-                "mute", discord_text("honeypot_manual_punishment.commands_and_controls.mute_failed_because_its_role_is_not")
-            )
-        role_id = await mute_config.guild(source_message.guild).mute_role()
-        if not role_id or source_message.guild.get_role(role_id) is None:
-            return publication.PunishmentOutcome.failed(
-                "mute", discord_text("honeypot_manual_punishment.commands_and_controls.mute_failed_because_its_role_is_not")
+                "mute", discord_text("honeypot.sanctions_unavailable")
             )
         until = datetime.now(timezone.utc) + timedelta(seconds=duration_seconds)
         try:
-            response = await mutes.mute_user(
-                source_message.guild,
-                moderator,
-                member,
-                until=until,
-                reason=reason,
+            await sanctions.execute(
+                guild=source_message.guild, target=member, actor=moderator, action="smute",
+                expires_at=until.timestamp(), reason=reason,
+                request_id=f"honeypot:manual:{source_message.id}:smute:{member.id}",
             )
-        except discord.HTTPException:
-            return publication.PunishmentOutcome.failed("mute", discord_text("honeypot_manual_punishment.commands_and_controls.mute_failed"))
-        if not getattr(response, "success", False):
-            return publication.PunishmentOutcome.failed("mute", discord_text("honeypot_manual_punishment.commands_and_controls.mute_rejected_by_the_mutes_cog"))
-        try:
-            await modlog.create_case(
-                self.cog.bot,
-                source_message.guild,
-                source_message.created_at,
-                "smute",
-                member,
-                moderator,
-                reason,
-                until=until,
-                channel=None,
-            )
-        except Exception:
-            await self._record_failure(
-                source_message.guild.id,
-                "manual_punishment_modlog",
-                discord_text("honeypot_manual_punishment.commands_and_controls.modlog_failed_after_manual_mute"),
-            )
+        except commands.UserFeedbackCheckFailure as error:
+            return publication.PunishmentOutcome.failed("mute", str(error))
         return publication.PunishmentOutcome.mute_succeeded(duration_label)
 
     async def _finalize_audit(
@@ -945,20 +923,6 @@ class ManualPunishmentController:
         record = getattr(self.cog, "_record_operational_failure", None)
         if callable(record):
             await record(guild_id, source, summary)
-
-
-async def _resolve_source_member(bot: Any, guild: Any, author: Any) -> Any | None:
-    get_member = getattr(guild, "get_member", None)
-    member = get_member(author.id) if callable(get_member) else None
-    if member is not None:
-        return member
-    fetch_member = getattr(guild, "fetch_member", None)
-    if not callable(fetch_member):
-        return None
-    try:
-        return await for_bot(bot).run(Priority.ENFORCEMENT, fetch_member, author.id)
-    except (discord.NotFound, discord.HTTPException):
-        return None
 
 
 def _role_nt_payload(

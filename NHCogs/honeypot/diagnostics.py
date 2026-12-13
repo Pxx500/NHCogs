@@ -352,6 +352,30 @@ def _doctor_gif_detector_checks(
     return tuple(results)
 
 
+async def _doctor_sanction_checks(cog, guild, settings: GuildSettings) -> tuple[DoctorResult, ...]:
+    has_mute_feature = settings.gif_detector_enabled or settings.manual_evidence_channel is not None
+    if not any((has_mute_feature, settings.enabled, settings.spam_enabled, settings.imagescan_detector_enabled,
+                settings.joinwatch_auto_role_enabled, settings.joinwatch_captcha_enabled, settings.baitrole_enabled)):
+        return ()
+    moderation = cog.bot.get_cog("NHModeration")
+    sanctions = getattr(moderation, "sanctions", None)
+    if sanctions is None or not sanctions.enabled(guild.id):
+        return (DoctorResult(
+            discord_text("honeypot.sanctions_unavailable"), "warning",
+            discord_text("honeypot.diagnostics.activate_nhmoderation_cases"),
+        ),)
+    if not has_mute_feature:
+        return ()
+    role_id = await moderation.config.guild(guild).get_raw("mute_role_id", default=None)
+    role = guild.get_role(role_id) if role_id else None
+    if role is None or not role.is_assignable():
+        return (DoctorResult(
+            discord_text("honeypot.diagnostics.nhmoderation_mute_role_unavailable"), "warning",
+            discord_text("honeypot.diagnostics.configure_nhmoderation_mute_role"),
+        ),)
+    return ()
+
+
 async def _doctor_configuration_checks(
     cog,
     guild,
@@ -457,17 +481,7 @@ async def _doctor_configuration_checks(
                     discord_text("honeypot.diagnostics.keep_at_most_25_role_n_t"),
                 )
             )
-    if (
-        guild_settings.manual_evidence_channel is not None
-        and cog.bot.get_cog("Mutes") is None
-    ):
-        results.append(
-            DoctorResult(
-                discord_text("honeypot.diagnostics.mutes_cog_is_unavailable_for_manual_punishments"),
-                "warning",
-                discord_text("honeypot.diagnostics.load_and_configure_the_core_mutes_cog"),
-            )
-        )
+    results.extend(await _doctor_sanction_checks(cog, guild, guild_settings))
     if guild_settings.joinwatch_auto_role_enabled:
         auto_role_id = guild_settings.joinwatch_auto_role_id
         auto_role = guild.get_role(auto_role_id) if auto_role_id else None

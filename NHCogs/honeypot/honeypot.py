@@ -7,7 +7,7 @@ from pathlib import Path
 
 import discord
 from discord.ext import tasks
-from redbot.core import Config, commands, modlog
+from redbot.core import Config, commands
 from redbot.core.bot import Red
 from redbot.core.data_manager import cog_data_path
 
@@ -22,7 +22,6 @@ from ..settings_store import resolve_settings_store
 from . import (
     captcha_commands,
     channel_routing,
-    cleanup,
     daily_stats,
     detection,
     detection_runtime,
@@ -44,7 +43,6 @@ from .case_review import (
     render_case,
     render_timeline,  # noqa: F401 - public module re-export
 )
-from .cleanup import CleanupResult
 from .detection_cases import (
     ActionIntent,
     AttachmentKey,
@@ -57,7 +55,13 @@ from .detection_cases import (
     OperationStatus,  # noqa: F401 - public module re-export
     OperationType,
 )
-from .effects import ModerationEffectResult, ModerationOrigin, punitive_effect_allowed
+from .effects import (
+    EffectRetryDisposition,
+    EffectStatus,
+    ModerationEffectResult,
+    ModerationOrigin,
+    punitive_effect_allowed,
+)
 from .image_detector import ImageSample
 from .imagescan_store import ImageScanStore
 from .joinwatch_groups import JoinwatchGroups
@@ -334,61 +338,9 @@ class Honeypot(commands.Cog):
     async def on_guild_role_delete(self, role: typing.Any) -> None:
         await manual_punishment.clear_deleted_role(self, role)
 
-    async def cleanup_channel(
-        self, ctx: commands.Context, count: int
-    ) -> CleanupResult:
-        return await cleanup.cleanup_channel(self, ctx, count)
-
-    async def cleanup_user(
-        self, ctx: commands.Context, user_id: int, count: int
-    ) -> CleanupResult:
-        return await cleanup.cleanup_user(self, ctx, user_id, count)
-
-    async def cleanup_after(
-        self,
-        ctx: commands.Context,
-        boundary_id: int,
-        *,
-        delete_pinned: bool = False,
-    ) -> CleanupResult:
-        return await cleanup.cleanup_after(
-            self,
-            ctx,
-            boundary_id,
-            delete_pinned=delete_pinned,
-        )
-
-    async def cleanup_before(
-        self,
-        ctx: commands.Context,
-        boundary_id: int,
-        count: int,
-        *,
-        delete_pinned: bool = False,
-    ) -> CleanupResult:
-        return await cleanup.cleanup_before(
-            self,
-            ctx,
-            boundary_id,
-            count,
-            delete_pinned=delete_pinned,
-        )
-
-    async def cleanup_between(
-        self,
-        ctx: commands.Context,
-        older_id: int,
-        newer_id: int,
-        *,
-        delete_pinned: bool = False,
-    ) -> CleanupResult:
-        return await cleanup.cleanup_between(
-            self,
-            ctx,
-            older_id,
-            newer_id,
-            delete_pinned=delete_pinned,
-        )
+    @property
+    def message_registry(self) -> MessageRegistry:
+        return self._message_registry
 
     async def _increment_stat(self, guild: discord.Guild, key: str, amount: int = 1) -> None:
         guild_config = getattr(self.config, "guild", None)
@@ -425,7 +377,6 @@ class Honeypot(commands.Cog):
     # `self`, so the cog keeps a one-line delegation while the implementation
     # lives in `detection.py`. The four static re-exports below were
     # `@staticmethod`s that never touched `self`, so their twins take no cog.
-    _ban_delete_message_seconds = staticmethod(detection._ban_delete_message_seconds)
     _persisted_capture_results = staticmethod(detection._persisted_capture_results)
     _signal_action = staticmethod(detection._signal_action)
     _public_moderation_reason = staticmethod(detection._public_moderation_reason)
@@ -614,28 +565,34 @@ class Honeypot(commands.Cog):
     async def _punitive_effect_allowed(self, guild: discord.Guild) -> bool:
         return await punitive_effect_allowed(self, guild)
 
+    @property
+    def sanctions(self):
+        return getattr(self.bot.get_cog("NHModeration"), "sanctions", None)
+
     async def _execute_action(
         self,
         guild: discord.Guild,
         member: discord.Member | discord.User | discord.Object,
-        created_at: datetime,
         settings: GuildSettings,
         *,
+        request_id: str,
         reason: str,
         origin: ModerationOrigin,
         action: str | None = None,
         moderator: discord.Member | discord.User | discord.Object | None = None,
+        confirmed_absent: bool = False,
     ) -> ModerationEffectResult:
         return await detection._execute_action(
             self,
             guild,
             member,
-            created_at,
             settings,
+            request_id=request_id,
             reason=reason,
             origin=origin,
             action=action,
             moderator=moderator,
+            confirmed_absent=confirmed_absent,
         )
 
     # Imagescan seam: `detection.py` and its tests reach these through `self`,
@@ -691,40 +648,38 @@ class Honeypot(commands.Cog):
         except (discord.HTTPException, discord.NotFound, discord.Forbidden):
             return None
 
-    async def _get_user_or_object(self, user_id: int) -> discord.User | discord.Object:
-        try:
-            return await for_bot(self.bot).run(Priority.ENFORCEMENT, self.bot.fetch_user, user_id)
-        except (discord.HTTPException, discord.NotFound, discord.Forbidden):
-            return discord.Object(id=user_id)
-
-    def _automated_kick_fail_warning_enabled(self, enabled: bool) -> bool:
-        return enabled
-
     async def _create_kick_fail_warning(
         self,
         guild: discord.Guild,
         user_id: int,
         *,
+        request_id: str,
         moderator: typing.Any = None,
-    ) -> tuple[str | None, str | None]:
-        user = await self._get_user_or_object(user_id)
+    ) -> ModerationEffectResult:
+        sanctions = self.sanctions
+        if sanctions is None or not sanctions.enabled(guild.id):
+            return ModerationEffectResult(None, discord_text("honeypot.sanctions_unavailable"), EffectStatus.FAILED)
         try:
-            await modlog.create_case(
-                self.bot,
-                guild,
-                datetime.now(timezone.utc),
-                action_type="warning",
-                user=user,
-                moderator=moderator or guild.me,
-                reason=KICK_FAIL_WARNING_REASON,
+            number = await sanctions.execute(
+                guild=guild, target=discord.Object(id=user_id), actor=moderator or guild.me,
+                action="warning", points=0, reason=KICK_FAIL_WARNING_REASON,
+                request_id=f"{request_id}:kick-avoidance",
             )
         except Exception as error:
             log.exception("Failed to create kick-fail warning case for user %s in guild %s", user_id, guild.id)
             await self._support.report_operational_error(
                 guild_id=guild.id, source="Honeypot", action="record kick-fail warning", error=error
             )
-            return (None, discord_text("honeypot.i_couldn_t_create_a_warning_case"))
-        return (discord_text("honeypot.warning_applied_suspicious_kick_avoidance"), None)
+            return ModerationEffectResult(
+                None, discord_text("honeypot.i_couldn_t_create_a_warning_case"), EffectStatus.FAILED,
+                retry_disposition=(EffectRetryDisposition.TERMINAL if isinstance(error, sanctions.Unconfirmed)
+                                   else EffectRetryDisposition.RETRYABLE),
+            )
+        return ModerationEffectResult(
+            discord_text("honeypot.warning_applied_suspicious_kick_avoidance"),
+            None, EffectStatus.FAILED, retry_disposition=EffectRetryDisposition.TERMINAL,
+            case_number=number,
+        )
 
     def _format_options(self, options: tuple[str, ...]) -> str:
         return ", ".join(f"`{option}`" for option in options)
