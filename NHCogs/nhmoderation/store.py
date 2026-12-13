@@ -1003,6 +1003,7 @@ class ModerationStore:
             self._clear_case_names(connection, user_id)
             connection.execute(
                 """UPDATE moderation_operations SET actor_id = NULLIF(actor_id, :user),
+                   request_id = CASE WHEN target_id = :user THEN 'deleted:' || rowid ELSE request_id END,
                    target_id = NULLIF(target_id, :user), reason = NULL
                    WHERE target_id = :user OR actor_id = :user""", {"user": user_id},
             )

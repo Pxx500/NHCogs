@@ -662,6 +662,10 @@ class ModerationHistoryTests(unittest.IsolatedAsyncioTestCase):
             )
 
         items = [
+            # Discord can timestamp its confirmation before the member event reaches the bot
+            stored(18, "ban", 60, source_kind="discord_audit", dt_sec=0, mod=60),
+            stored(19, "ban", 60, source_kind="discord_gateway", dt_sec=1, mod=None, attr=None),
+            stored(20, "ban", 60, source_kind="nhmoderation", dt_sec=2, mod=61),
             # ban -> unban -> ban within 5 minutes
             stored(1, "ban", 10, source_kind="discord_gateway", dt_sec=0, mod=None, attr=None),
             stored(2, "ban", 10, source_kind="discord_audit", dt_sec=2, mod=51),
@@ -688,6 +692,7 @@ class ModerationHistoryTests(unittest.IsolatedAsyncioTestCase):
         actions = project_actions(items)
         by_ids = {action.observation_ids: action for action in actions}
 
+        self.assertEqual(by_ids[(18, 19, 20)].moderator_user_id, 61)
         self.assertEqual(by_ids[(1, 2)].current_state, "ended")
         self.assertEqual(by_ids[(4,)].current_state, "active")
         self.assertEqual(by_ids[(5, 6, 7)].action_kind, "softban")

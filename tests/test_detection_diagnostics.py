@@ -794,6 +794,27 @@ class DetectionDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("Failed containment cases: 0", report)
                 self.assertNotIn("Outstanding durable operations", report)
 
+    async def test_doctor_checks_shared_moderation_and_mute_role_without_red_mutes(self):
+        with TemporaryDirectory() as directory:
+            with _isolated_honeypot_modules(Path(directory)) as honeypot:
+                cog = honeypot.Honeypot(_Bot(), _operational_support())
+                settings = SimpleNamespace(gif_detector_enabled=True, enabled=False, spam_enabled=False,
+                                           imagescan_detector_enabled=False, joinwatch_auto_role_enabled=False,
+                                           joinwatch_captcha_enabled=False, baitrole_enabled=False)
+                guild = SimpleNamespace(id=10, get_role=mock.Mock(return_value=None))
+                cog.bot.get_cog = mock.Mock(return_value=None)
+                check = honeypot.diagnostics._doctor_sanction_checks
+                self.assertEqual(len(await check(cog, guild, settings)), 1)
+                cog.bot.get_cog.assert_called_once_with("NHModeration")
+                moderation = mock.Mock()
+                moderation.sanctions.enabled.return_value = True
+                moderation.config.guild.return_value.get_raw = mock.AsyncMock(return_value=52)
+                cog.bot.get_cog.return_value = moderation
+                self.assertEqual(len(await check(cog, guild, settings)), 1)
+                guild.get_role.assert_called_once_with(52)
+                guild.get_role.return_value = SimpleNamespace(is_assignable=lambda: True)
+                self.assertEqual(await check(cog, guild, settings), ())
+
     async def test_doctor_checks_evidence_directory_off_event_loop_thread(self):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:

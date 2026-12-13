@@ -232,6 +232,13 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("Message edits: **False** <#20> (plain text, includes bots, #000000)", rows)
                 self.assertIn("Message deletions: **False** <#20>", rows)
                 self.assertEqual(rows[-1], "Ignored channels: <#31>, <#32>")
+                subject.history.imported_guilds.add(guild.id)
+                await subject.config.guild(guild).set_raw("transparency_channel_id", value=20)
+                ctx.send.reset_mock()
+                module.modlog.get_modlog_channel.reset_mock()
+                await ctx.command.callback(subject, ctx)
+                self.assertIn("Transparency channel: <#20>", ctx.send.await_args_list[0].kwargs["embed"].description)
+                module.modlog.get_modlog_channel.assert_not_awaited()
 
     async def test_filter_commands_normalize_persist_list_and_remove_phrases(self):
         with loaded_nhmoderation() as module:

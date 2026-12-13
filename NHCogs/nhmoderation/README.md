@@ -184,7 +184,7 @@ The following settings require Manage Messages and a private channel.
 | `[p]nhmod dm showmoderator` | Show whether sanction DMs name the initiating moderator (enabled by default) |
 | `[p]nhmod dm showmoderator <true\|false>` | Set whether sanction DMs name the initiating moderator |
 
-These settings are stored per guild. The sanction command handlers currently apply the action and record the result without sending a DM.
+These settings are stored per guild for the upcoming sanction notification feature. Members can already request their active warnings by DM with `[p]mywarnings`.
 
 ### Server role mutes and voice bans
 

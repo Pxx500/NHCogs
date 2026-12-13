@@ -28,6 +28,7 @@
   "cases.action.vunmute": "Voice Unmute",
   "cases.action.warning": "Warning",
   "cases.active": "End this sanction before deleting its case",
+  "cases.active_voiceban": "Lift this voice ban with `{prefix}voiceunban` before deleting the case",
   "cases.active_mute": "Lift this mute with `{prefix}unmute` before deleting the case",
   "cases.active_ban": "Lift this ban with `{prefix}unban` before deleting the case",
   "cases.active_warning": "Revoke this warning with `{prefix}unwarn` before deleting the case",

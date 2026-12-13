@@ -360,6 +360,43 @@ class ReportsTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertNotIn(self.reporter.id, self.reports.intake.sessions)
 
+    async def test_abandoned_form_and_closed_report_cannot_send_a_late_reply(self):
+        report = await self.publish_report()
+        contact = self.interaction(self.staff, self.channel, self.saved_summary)
+        competing = self.interaction(self.other_staff, self.channel, self.saved_summary)
+        with patch.object(self.service, "tell", new=AsyncMock()):
+            await self.reports.begin_staff_reply(contact)
+            view = contact.response.send_message.await_args.kwargs["view"]
+            await self.click(view, "reply_as_self", contact)
+            expired = contact.response.send_modal.await_args.args[0]
+            self.reports._reply_lock(report).deadline = 0
+            await self.reports.begin_staff_reply(competing)
+            view = competing.response.send_message.await_args.kwargs["view"]
+            await self.click(view, "reply_as_team", competing)
+            live = competing.response.send_modal.await_args.args[0]
+            await self.reports.send_staff_reply(contact, report, expired.token, expired.sender, "Too late")
+            self.assertEqual(self.reports._reply_lock(report).token, live.token)
+            self.dm.send.assert_not_awaited()
+            await self.reports.close_report(contact, report, "", "")
+            await self.reports.send_staff_reply(competing, report, live.token, live.sender, "Already closed")
+        self.dm.send.assert_awaited_once()
+        self.assertEqual(self.store.report(7, 1)["state"], "closed")
+
+    async def test_consecutive_successful_replies_choose_signatures_independently(self):
+        report = await self.publish_report()
+        for choice in ("reply_as_self", "reply_as_team"):
+            contact = self.interaction(self.staff, self.channel, self.saved_summary)
+            await self.reports.begin_staff_reply(contact)
+            view = contact.response.send_message.await_args.kwargs["view"]
+            await self.click(view, choice, contact)
+            form = contact.response.send_modal.await_args.args[0]
+            with patch.object(self.service, "tell", new=AsyncMock()):
+                await self.reports.send_staff_reply(contact, report, form.token, form.sender, "Answer")
+            self.assertIsNone(self.reports._reply_lock(report))
+        self.assertIn("A Moderator", self.dm_posts[0].embed.description)
+        self.assertIn("Moderation team", self.dm_posts[1].embed.description)
+        self.assertNotIn("A Moderator", self.dm_posts[1].embed.description)
+
     async def delayed_dm(self, content, **kwargs):
         self.dm_started.set()
         await self.dm_release.wait()

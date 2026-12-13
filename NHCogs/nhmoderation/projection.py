@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from .models import ProjectedAction, StoredObservation
 
 CORRELATION_WINDOW = timedelta(minutes=5)
-PROJECTION_VERSION = 3
+PROJECTION_VERSION = 4
 BAN_ACTIONS = {"ban", "hackban", "tempban"}
 ATTRIBUTION_SOURCE_PRIORITY = {
     "nhmoderation": 4,
@@ -283,7 +283,7 @@ def project_actions(observations: list[StoredObservation]) -> list[ProjectedActi
             and _same_transition(anchor, item, opposite_keys)
         ]
         evidence = []
-        for source_kind in ("red_modlog", "discord_audit", "discord_gateway", "discord_ban_snapshot"):
+        for source_kind in ("nhmoderation", "red_modlog", "discord_audit", "discord_gateway", "discord_ban_snapshot"):
             source_candidates = [item for item in candidates if item.source_kind == source_kind]
             if source_candidates:
                 if source_kind in {"discord_gateway", "discord_ban_snapshot"}:

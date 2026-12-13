@@ -725,6 +725,9 @@ class NHModeration(commands.Cog):
                  or command.qualified_name in CASE_COMMANDS or command.qualified_name == "nhmod mute makerole")
             and isinstance(error, commands.MissingRequiredArgument)
         ):
+            if command.qualified_name == "cleanup before":
+                await send_command_feedback(ctx, catalog_text("cleanup.cog.before_usage", prefix=ctx.clean_prefix))
+                return
             prefix = f"{ctx.clean_prefix}{command.qualified_name}"
             usage = f"{prefix} {public_usage(command)}"
             read_usage = getattr(command, "extras", {}).get("read_usage")
@@ -2687,7 +2690,8 @@ class NHModeration(commands.Cog):
         if detail["status"] == "active":
             key = {
                 "warning": "active_warning", "smute": "active_mute",
-                "ban": "active_ban", "tempban": "active_ban",
+                "ban": "active_ban", "tempban": "active_ban", "hackban": "active_ban",
+                "voiceban": "active_voiceban",
             }.get(detail["action"], "active")
             raise commands.UserFeedbackCheckFailure(case_text(key, prefix=ctx.clean_prefix))
         if detail["status"] not in {"completed", "lifted", "inactive"}:

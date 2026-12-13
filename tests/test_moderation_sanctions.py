@@ -288,3 +288,59 @@ class SanctionTests(IsolatedAsyncioTestCase):
         self.assertEqual(await restart.completed_case(10, "lost", 42), 9439)
         self.guild.kick.assert_awaited_once()
         self.cog._report_background_error.assert_not_awaited()
+
+    async def test_unavailable_source_guild_defers_publication_and_recovers_after_restart(self):
+        number = await self.execute("warning", "absent")
+        post, = await self.history.pending_publications()
+        self.bot.get_guild = lambda _: None
+        self.assertIsNone(await self.cog.case_publications.deliver(post))
+        reopened = self.module.NHModerationHistory(self.path)
+        await reopened.initialize()
+        pending, = await reopened.pending_publications()
+        self.assertEqual((pending["state"], pending["number"]), ("creating", number))
+        self.assertTrue(reopened.ledger.claim_post(pending, "nhc-lost"))
+        self.assertFalse(await reopened.delete_case(await reopened.case_detail(10, number), 21, "test"))
+        self.assertTrue(reopened.ledger.post_result(10, 51, "nhc-lost", 123))
+        self.assertFalse(await reopened.pending_publications())
+
+    async def test_voice_role_changes_without_voice_connection_use_one_case(self):
+        self.target.voice = None
+        unrelated = NS(id=53)
+        self.target.roles.append(unrelated)
+        number = await self.execute("voiceban", "voice")
+        self.target.add_roles.assert_awaited_once_with(self.role, reason=None)
+        self.target.roles.append(self.role)
+        with self.assertRaises(self.module.commands.UserFeedbackCheckFailure):
+            await self.execute("voiceban", "again")
+        with self.assertRaises(self.module.commands.UserFeedbackCheckFailure):
+            await self.service.amend(self.ctx, number, "duration", None, "1d")
+        await self.service.observe(
+            self.guild, target_id=42, action="voiceunban", request_id="manual", occurred_at=time(),
+            actor_id=21, role_id=52,
+        )
+        self.assertEqual((await self.history.case_detail(10, number))["status"], "lifted")
+        self.assertEqual(len(await self.history.member_cases(10, 42, "mute")), 1)
+        self.target.remove_roles.assert_not_awaited()
+
+    async def test_rejected_role_change_has_no_case_or_post(self):
+        denied = self.module.discord.HTTPException()
+        denied.status = 403
+        self.target.add_roles.side_effect = denied
+        with self.assertRaises(self.module.commands.UserFeedbackCheckFailure):
+            await self.execute("smute", "forbidden")
+        self.assertFalse(await self.history.member_cases(10, 42, "mute"))
+        self.assertFalse(await self.history.pending_publications())
+
+    async def test_owner_deletion_redacts_subject_in_operation_keys(self):
+        for key in ("command:123:42", "honeypot:bait:42:123:date:warning"):
+            await self.execute("warning", key, reason="Private details")
+        await self.history.delete_user_data(42, requester="user")
+        self.assertEqual(await self.service.completed_case(10, "command:123:42", 42), 9439)
+        await self.history.delete_user_data(42, requester="owner")
+        with closing(sqlite3.connect(self.path)) as db:
+            rows = db.execute("SELECT request_id, target_id, reason FROM moderation_operations").fetchall()
+        self.assertEqual(len(rows), 2)
+        for key, target_id, reason in rows:
+            self.assertTrue(key.startswith("deleted:"))
+            self.assertIsNone(target_id)
+            self.assertIsNone(reason)
