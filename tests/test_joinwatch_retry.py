@@ -12,10 +12,10 @@ from unittest import mock
 
 from tests.harness import (
     SQLiteLiveMap,
-    _Bot,
     _isolated_honeypot_modules,
     _operational_support,
 )
+from tests.honeypot_sanction_fakes import SanctionBot
 from tests.test_joinwatch_rejoin import _RawGuildConfig
 
 
@@ -181,7 +181,7 @@ class JoinwatchRetryTests(unittest.IsolatedAsyncioTestCase):
                     ),
                     stats=lambda: self._Store(stats),
                 )
-                bot = _Bot()
+                bot = SanctionBot()
                 bot.guilds, bot.owner_ids = [guild], ()
                 bot.is_mod = mock.AsyncMock(return_value=False)
                 bot.is_admin = mock.AsyncMock(return_value=False)
@@ -208,12 +208,6 @@ class JoinwatchRetryTests(unittest.IsolatedAsyncioTestCase):
                         honeypot.discord,
                         "Embed",
                         FakeEmbed,
-                    ),
-                    mock.patch.object(
-                        honeypot.modlog,
-                        "create_case",
-                        new=mock.AsyncMock(return_value=None),
-                        create=True,
                     ),
                 ):
                     await cog.joinwatch_auto_role_loop.function(cog)
@@ -249,7 +243,7 @@ class JoinwatchRetryTests(unittest.IsolatedAsyncioTestCase):
     async def test_successful_joinwatch_ban_records_daily_ban(self):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                cog = honeypot.Honeypot(_Bot(), _operational_support())
+                cog = honeypot.Honeypot(SanctionBot(), _operational_support())
                 current_config = SimpleNamespace(
                     all=mock.AsyncMock(return_value={"dry_run": False})
                 )
@@ -258,6 +252,7 @@ class JoinwatchRetryTests(unittest.IsolatedAsyncioTestCase):
                 cog._record_daily_stat = mock.AsyncMock()
                 cog._missing_action_permission = mock.Mock(return_value=None)
                 cog._schedule_post_ban_sweep = mock.Mock()
+                cog._case_store.initialize()
                 guild = SimpleNamespace(
                     id=100,
                     me=SimpleNamespace(id=101),
@@ -271,23 +266,20 @@ class JoinwatchRetryTests(unittest.IsolatedAsyncioTestCase):
                     }
                 )
 
-                with mock.patch.object(
-                    honeypot.modlog,
-                    "create_case",
-                    new=mock.AsyncMock(),
-                    create=True,
-                ):
-                    label, failed = await honeypot.joinwatch._execute_joinwatch_action(
-                        cog,
-                        guild,
-                        member,
-                        member.id,
-                        settings,
-                        reason="Suspicious Account",
-                    )
+                incident = {"incident_id": "daily-stat-test"}
+                label, failed = await honeypot.joinwatch._execute_joinwatch_action(
+                    cog,
+                    guild,
+                    member,
+                    member.id,
+                    settings,
+                    reason="Suspicious Account",
+                    incident=incident,
+                )
 
                 self.assertIsNotNone(label)
                 self.assertIsNone(failed)
+                self.assertEqual(incident["modlog_case_number"], 1)
                 guild.ban.assert_awaited_once()
                 cog._record_daily_stat.assert_awaited_once_with(
                     guild,
@@ -308,6 +300,7 @@ class JoinwatchRetryTests(unittest.IsolatedAsyncioTestCase):
                 guild = SimpleNamespace(
                     id=100,
                     get_role=mock.Mock(return_value=role),
+                    get_member=lambda _: member,
                 )
                 store = honeypot.DetectionCaseStore(Path(directory) / "delayed.sqlite")
                 store.initialize()
@@ -371,6 +364,7 @@ class JoinwatchRetryTests(unittest.IsolatedAsyncioTestCase):
                     get_role=mock.Mock(return_value=role),
                 )
                 member.guild = guild
+                guild.get_member = lambda _: member
                 assignments = {
                     str(member.id): {
                         "role_id": role.id,
@@ -450,7 +444,7 @@ class JoinwatchRetryTests(unittest.IsolatedAsyncioTestCase):
     async def test_assignment_and_role_retries_are_scheduled_one_minute_later(self):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                cog = honeypot.Honeypot(_Bot(), _operational_support())
+                cog = honeypot.Honeypot(SanctionBot(), _operational_support())
                 cog._case_store = honeypot.DetectionCaseStore(Path(directory) / "joinwatch.sqlite")
                 await asyncio.to_thread(cog._case_store.initialize)
                 guild = SimpleNamespace(id=100)
@@ -506,7 +500,7 @@ class JoinwatchRetryTests(unittest.IsolatedAsyncioTestCase):
     async def test_fifth_retry_is_the_last_and_a_sixth_is_not_scheduled(self):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                cog = honeypot.Honeypot(_Bot(), _operational_support())
+                cog = honeypot.Honeypot(SanctionBot(), _operational_support())
                 cog._case_store = honeypot.DetectionCaseStore(Path(directory) / "joinwatch.sqlite")
                 await asyncio.to_thread(cog._case_store.initialize)
                 guild = SimpleNamespace(id=100)

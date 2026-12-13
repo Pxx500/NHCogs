@@ -8,16 +8,20 @@ import typing
 from datetime import datetime, timedelta, timezone
 
 import discord
-from redbot.core import modlog
-from redbot.core.utils.chat_formatting import box
+from redbot.core import commands
 
 from NHCogs.account_snapshot import account_snapshot
 from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as discord_text
 
 from . import joinwatch_publication, joinwatch_state
-from .effects import EffectStatus, ModerationOrigin
-from .joinwatch_verification import UNKNOWN_MEMBER
+from .effects import (
+    EffectRetryDisposition,
+    EffectStatus,
+    ModerationOrigin,
+    member_is_absent,
+    resolve_member,
+)
 from .settings import (
     JOINWATCH_SETTING_KEYS,
     GuildSettings,
@@ -141,96 +145,120 @@ async def _execute_joinwatch_action(
     settings: GuildSettings,
     *,
     reason: str,
-    incident: dict | None = None,
+    incident: dict,
     store_name: str = "joinwatch_pending_roles",
 ) -> tuple[str | None, str | None]:
     action = _expiry_action(settings, incident).value
-    if incident and incident.get("source") in ("manual", "raid"):
+    started = incident.get("punishment_started_at")
+    warning_started = False
+    if started:
+        action = incident["pre_action"]["action"]
+        warning_started = action == "warning"
+        if warning_started:
+            action = "kick"
+    if incident.get("source") in ("manual", "raid"):
         reason = discord_text("honeypot_joinwatch.activity.captcha_verification_deadline_expired")
-    owner = getattr(cog, "_joinwatch_verification", None)
-    async def finish(outcome, *, retain_pending=False):
-        if owner is not None and incident is not None:
-            await owner.finish(guild, member_id, incident, outcome, store_name=store_name, retain_pending=retain_pending)
+    owner = cog._joinwatch_verification
+
+    async def finish(outcome):
+        await owner.finish(guild, member_id, incident, outcome, store_name=store_name)
 
     if action not in ("kick", "ban"):
         await finish("no_action")
         return (discord_text("honeypot_joinwatch.activity.no_joinwatch_punishment_configured"), None)
-    if not await cog._punitive_effect_allowed(guild):
-        await finish("dry_run")
-        return (cog._dry_run_label(action), None)
-    if incident is not None and incident.get("punishment_started_at"):
+    sanctions = cog.sanctions
+    finished = "timer_kicked" if action == "kick" else "timer_banned"
+    key = "kicked" if action == "kick" else "the_member_has_been_banned"
+    label = discord_text(f"honeypot_joinwatch.activity.{key}")
+    if started and sanctions is not None:
+        request_id = _sanction_request_id(incident, member_id, action)
+        if warning_started:
+            request_id = f"{request_id}:kick-avoidance"
+        number = await sanctions.completed_case(guild.id, request_id, member_id)
+        if number is not None:
+            incident["modlog_case_number"] = number
+            if warning_started:
+                await finish("member_absent")
+                return (discord_text("honeypot.warning_applied_suspicious_kick_avoidance"), None)
+            await finish(finished)
+            return (label, None)
         await finish(incident.get("history_terminal", "action_uncertain"))
         return (discord_text("honeypot_joinwatch.activity.action_outcome_needs_moderator_review"), None)
+    if not started and not await cog._punitive_effect_allowed(guild):
+        await finish("dry_run")
+        return (cog._dry_run_label(action), None)
+    if sanctions is None or not sanctions.enabled(guild.id):
+        return (None, discord_text("honeypot.sanctions_unavailable"))
+    if action == "kick" and member is None:
+        return await _settle_absent_kick(cog, guild, member_id, settings, incident, store_name=store_name)
     missing_permission = cog._missing_action_permission(guild, action)
     if missing_permission is not None:
         await cog._increment_stat(guild, "failed_actions")
         return (None, missing_permission)
+    incident["punishment_started_at"] = datetime.now(timezone.utc).isoformat()
+    incident["pre_action"] = {
+        "captured_at": incident["punishment_started_at"],
+        "profile": account_snapshot(member if member is not None else member_id),
+        "action": action, "reason": reason, "executor_id": str(guild.me.id),
+    }
+    owner.event(incident, "action_started")
+    await owner.persist_history(guild, member_id, incident, store_name=store_name)
+    request_id = _sanction_request_id(incident, member_id, action)
     try:
-        if owner is not None and incident is not None and (action == "ban" or member is not None):
-            incident["punishment_started_at"] = datetime.now(timezone.utc).isoformat()
-            incident["pre_action"] = {
-                "captured_at": incident["punishment_started_at"],
-                "profile": account_snapshot(member if member is not None else member_id),
-                "action": action, "reason": reason, "executor_id": str(guild.me.id),
-            }
-            owner.event(incident, "action_started")
-            await owner.persist_history(guild, member_id, incident, store_name=store_name)
-        if action == "kick":
-            if member is None:
-                await finish("member_absent")
-                if cog._automated_kick_fail_warning_enabled(settings.automated_kick_fail_warning):
-                    return await cog._create_kick_fail_warning(guild, member_id)
-                return (discord_text("honeypot_joinwatch.activity.the_member_is_no_longer_in_the"), None)
-            try:
-                await for_bot(cog.bot).run(Priority.ENFORCEMENT, member.kick, reason=reason)
-            except discord.NotFound:
-                if cog._automated_kick_fail_warning_enabled(settings.automated_kick_fail_warning):
-                    return await cog._create_kick_fail_warning(guild, member_id)
-                raise
-            await finish("timer_kicked", retain_pending=True)
-        elif action == "ban":
-            target = member if member is not None else await cog._get_user_or_object(member_id)
-            await for_bot(cog.bot).run(
-                Priority.ENFORCEMENT, guild.ban,
-                target,
-                reason=reason,
-                delete_message_seconds=cog._ban_delete_message_seconds(),
-            )
-            await finish("timer_banned", retain_pending=True)
-            cog._schedule_post_ban_sweep(guild, target.id)
-            await cog._record_daily_stat(
-                guild,
-                datetime.now(timezone.utc),
-                "joinwatch_bans",
-            )
-        await cog._increment_stat(guild, "joinwatch_auto_role_punishments")
-    except discord.HTTPException as exc:
-        if owner is not None and incident is not None:
+        number = await sanctions.execute(
+            guild=guild, target=member if member is not None else discord.Object(id=member_id),
+            actor=guild.me, action=action, reason=reason, request_id=request_id,
+        )
+    except sanctions.Unconfirmed:
+        await finish("action_uncertain")
+        return (discord_text("honeypot_joinwatch.activity.action_outcome_needs_moderator_review"), None)
+    except commands.UserFeedbackCheckFailure as error:
+        incident.pop("punishment_started_at", None)
+        if action == "kick" and member_is_absent(error):
+            return await _settle_absent_kick(cog, guild, member_id, settings, incident, store_name=store_name)
+        owner.event(incident, "action_failed")
+        await owner.persist_history(guild, member_id, incident, store_name=store_name)
+        await cog._increment_stat(guild, "failed_actions")
+        return (None, str(error))
+    incident["modlog_case_number"] = number
+    await finish(finished)
+    if action == "ban":
+        cog._schedule_post_ban_sweep(guild, member_id)
+        await cog._record_daily_stat(guild, datetime.now(timezone.utc), "joinwatch_bans")
+    await cog._increment_stat(guild, "joinwatch_auto_role_punishments")
+    return (label, None)
+
+
+def _sanction_request_id(incident, member_id, action):
+    return f"honeypot:joinwatch:{incident['incident_id']}:{member_id}:{action}"
+
+
+async def _settle_absent_kick(cog, guild, member_id, settings, incident, *, store_name):
+    owner = cog._joinwatch_verification
+    label = discord_text("honeypot_joinwatch.activity.the_member_is_no_longer_in_the")
+    if settings.automated_kick_fail_warning:
+        incident["punishment_started_at"] = datetime.now(timezone.utc).isoformat()
+        incident["pre_action"] = {
+            "captured_at": incident["punishment_started_at"], "profile": account_snapshot(member_id),
+            "action": "warning", "executor_id": str(guild.me.id),
+            "reason": discord_text("honeypot.suspicious_activity_target_left_before_the_kick"),
+        }
+        owner.event(incident, "kick_target_absent")
+        await owner.persist_history(guild, member_id, incident, store_name=store_name)
+        warning = await cog._create_kick_fail_warning(
+            guild, member_id, request_id=_sanction_request_id(incident, member_id, "kick"),
+        )
+        if warning.failed_message is not None:
+            if warning.retry_disposition is EffectRetryDisposition.TERMINAL:
+                await owner.finish(guild, member_id, incident, "action_uncertain", store_name=store_name)
+                return (discord_text("honeypot_joinwatch.activity.action_outcome_needs_moderator_review"), None)
             incident.pop("punishment_started_at", None)
             owner.event(incident, "action_failed")
             await owner.persist_history(guild, member_id, incident, store_name=store_name)
-        await cog._increment_stat(guild, "failed_actions")
-        return (None, discord_text("honeypot_joinwatch.activity.action_failed") + box(str(exc), lang="py"))
-    user = member if member is not None else await cog._get_user_or_object(member_id)
-    try:
-        case = await modlog.create_case(
-            cog.bot,
-            guild,
-            datetime.now(timezone.utc),
-            action_type=action,
-            user=user,
-            moderator=guild.me,
-            reason=reason,
-        )
-        if incident is not None and case is not None:
-            incident["modlog_case_number"] = case.case_number
-    except Exception as error:
-        log.exception("Failed to create modlog case in _execute_joinwatch_action")
-        await cog._support.report_operational_error(
-            guild_id=guild.id, source="Honeypot", action="create joinwatch log case", error=error
-        )
-    await finish("timer_kicked" if action == "kick" else "timer_banned")
-    label = discord_text("honeypot_joinwatch.activity.kicked") if action == "kick" else discord_text("honeypot_joinwatch.activity.the_member_has_been_banned")
+            return (None, warning.failed_message)
+        incident["modlog_case_number"] = warning.case_number
+        label = warning.label
+    await owner.finish(guild, member_id, incident, "member_absent", store_name=store_name)
     return (label, None)
 
 
@@ -294,7 +322,14 @@ async def _apply_joinwatch_assignment_actions_locked(
         role_id = typing.cast(int, selected_action.role_id)
         if data.get("source") == "group" and not await cog._joinwatch_verification.check_scheduled_group_assignment(guild, member_id, data):
             continue
-        member = await cog._get_member_or_fetch(guild, member_id)
+        try:
+            member = await resolve_member(cog.bot, guild, member_id)
+        except discord.HTTPException:
+            await _reschedule_joinwatch_assignment_retry(
+                cog, guild, member_id_str, data, now,
+                failure=discord_text("honeypot.sanction_membership_unconfirmed"),
+            )
+            continue
         role = guild.get_role(role_id)
         if member is None:
             # The active manual timer owns the deadline, including after a rejoin
@@ -326,7 +361,9 @@ async def _apply_joinwatch_assignment_actions_locked(
                     failure=failed,
                 )
                 continue
-            if _expiry_action(guild_settings, data) is JoinwatchAutoRoleActionOption.BAN:
+            if data.get("history_terminal") == "action_uncertain":
+                status = action_label
+            elif _expiry_action(guild_settings, data) is JoinwatchAutoRoleActionOption.BAN:
                 status = discord_text("honeypot_joinwatch.activity.banned")
             elif _expiry_action(guild_settings, data) is JoinwatchAutoRoleActionOption.KICK:
                 status = action_label or discord_text("honeypot_joinwatch.activity.left_server")
@@ -498,17 +535,14 @@ async def _apply_joinwatch_role_actions_locked(
         data = typing.cast(dict, selected_action.data)
         member_id = typing.cast(int, selected_action.member_id)
         role_id = typing.cast(int, selected_action.role_id)
-        if data.get("source") == "raid" and guild.get_member(member_id) is None:
-            try:
-                member = await for_bot(cog.bot).run(Priority.ENFORCEMENT, guild.fetch_member, member_id)
-            except discord.HTTPException as error:
-                if getattr(error, "code", None) != UNKNOWN_MEMBER:
-                    await _reschedule_joinwatch_role_retry(cog, guild, member_id_str, data, now,
-                                                          failure=discord_text("honeypot_joinwatch.activity.could_not_confirm_membership_at_the_raid"))
-                    continue
-                member = None
-        else:
-            member = await cog._get_member_or_fetch(guild, member_id)
+        try:
+            member = None if data.get("punishment_started_at") else await resolve_member(cog.bot, guild, member_id)
+        except discord.HTTPException:
+            await _reschedule_joinwatch_role_retry(
+                cog, guild, member_id_str, data, now,
+                failure=discord_text("honeypot.sanction_membership_unconfirmed"),
+            )
+            continue
         role = guild.get_role(role_id)
         if member is None:
             action_label, failed = await _execute_joinwatch_action(
@@ -530,7 +564,9 @@ async def _apply_joinwatch_role_actions_locked(
                     failure=failed,
                 )
             else:
-                if _expiry_action(guild_settings, data) is JoinwatchAutoRoleActionOption.BAN:
+                if data.get("history_terminal") == "action_uncertain":
+                    status = action_label
+                elif _expiry_action(guild_settings, data) is JoinwatchAutoRoleActionOption.BAN:
                     status = discord_text("honeypot_joinwatch.activity.banned")
                 elif (
                     _expiry_action(guild_settings, data) is JoinwatchAutoRoleActionOption.KICK
@@ -596,7 +632,9 @@ async def _apply_joinwatch_role_actions_locked(
                 failure=failed,
             )
         else:
-            if _expiry_action(guild_settings, data) is JoinwatchAutoRoleActionOption.BAN:
+            if data.get("history_terminal") == "action_uncertain":
+                status = action_label
+            elif _expiry_action(guild_settings, data) is JoinwatchAutoRoleActionOption.BAN:
                 status = discord_text("honeypot_joinwatch.activity.banned")
             elif _expiry_action(guild_settings, data) is JoinwatchAutoRoleActionOption.KICK:
                 status = action_label or discord_text("honeypot_joinwatch.activity.kicked")
@@ -973,8 +1011,8 @@ async def _on_member_update_locked(cog, before: discord.Member, after: discord.M
         effect = await cog._execute_action(
             after.guild,
             after,
-            datetime.now(timezone.utc),
             guild_settings,
+            request_id=f"honeypot:bait:{after.id}:{bait_role.id}:{getattr(after, 'joined_at', None)}:{action}",
             reason=reason,
             origin=ModerationOrigin.AUTOMATIC,
             action=action,
@@ -990,19 +1028,6 @@ async def _on_member_update_locked(cog, before: discord.Member, after: discord.M
                 terminal=True,
             )
             description = discord_text("honeypot_joinwatch.activity.took_the_bait_role_but_the_configured", mention=after.mention, id=after.id)
-        elif effect.status is EffectStatus.SUCCEEDED and effect.modlog_failed:
-            await cog._record_operational_failure(
-                after.guild.id,
-                "bait_role_modlog",
-                discord_text("honeypot_joinwatch.activity.could_not_create_the_modlog_case_after", action=action, after_id=after.id),
-                terminal=True,
-            )
-            action_past = discord_text("honeypot_joinwatch.activity.banned_2") if action == "ban" else discord_text("honeypot_joinwatch.activity.kicked_2")
-            description = discord_text("honeypot_joinwatch.activity.took_the_bait_role_and_was_but",
-                mention=after.mention,
-                id=after.id,
-                action=action_past,
-            )
         elif effect.status is EffectStatus.SUCCEEDED:
             action_past = discord_text("honeypot_joinwatch.activity.banned_2") if action == "ban" else discord_text("honeypot_joinwatch.activity.kicked_2")
             description = discord_text("honeypot_joinwatch.activity.took_the_bait_role_and_was",

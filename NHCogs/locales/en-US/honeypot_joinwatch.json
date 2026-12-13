@@ -11,7 +11,6 @@
   "activity.could_not_apply_auto_role_to_user": "Could not apply auto-role to user {member_id}: {exc}",
   "activity.could_not_bait_role_target": "Could not {action} bait-role target {after_id}: {value}",
   "activity.could_not_confirm_membership_at_the_raid": "Could not confirm membership at the raid verification deadline",
-  "activity.could_not_create_the_modlog_case_after": "Could not create the modlog case after the {action} action for bait-role target {after_id}",
   "activity.could_not_observe_a_joinwatch_cohort": "Could not observe a JoinWatch cohort: {error}",
   "activity.could_not_process_joinwatch_timers": "Could not process joinwatch timers: {exc}",
   "activity.could_not_publish_bait_role_alert_for": "Could not publish bait-role alert for user {after_id}: {exc}",
