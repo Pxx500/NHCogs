@@ -905,7 +905,7 @@ async def _upsert_case_timeline_text(
     view: object = _TIMELINE_VIEW_UNSET,
     evidence_batch: tuple = (),
 ) -> None:
-    edit_kwargs = {"content": content}
+    edit_kwargs: dict[str, object] = {"content": content}
     if view is not _TIMELINE_VIEW_UNSET:
         edit_kwargs["view"] = view
     # Revision 1 is text-only; later revisions record the uploaded file count.
@@ -923,8 +923,8 @@ async def _upsert_case_timeline_text(
         ):
             return
         if attach_evidence:
-            edit_kwargs["attachments"] = _case_timeline_discord_files(
-                evidence_batch
+            edit_kwargs["attachments"] = await asyncio.to_thread(
+                _case_timeline_discord_files, evidence_batch
             )
         try:
             message = thread.get_partial_message(publication.message_id)
@@ -951,8 +951,8 @@ async def _upsert_case_timeline_text(
             return
         message = await for_bot(cog.bot).run(Priority.BACKGROUND, thread.fetch_message, publication.message_id)
         if evidence_batch and publication.revision < evidence_revision:
-            edit_kwargs["attachments"] = _case_timeline_discord_files(
-                evidence_batch
+            edit_kwargs["attachments"] = await asyncio.to_thread(
+                _case_timeline_discord_files, evidence_batch
             )
         else:
             edit_kwargs.pop("attachments", None)
@@ -969,7 +969,7 @@ async def _upsert_case_timeline_text(
     if view is not _TIMELINE_VIEW_UNSET:
         send_kwargs["view"] = view
     if evidence_batch:
-        send_kwargs["files"] = _case_timeline_discord_files(evidence_batch)
+        send_kwargs["files"] = await asyncio.to_thread(_case_timeline_discord_files, evidence_batch)
     try:
         message = await for_bot(cog.bot).send_message(Priority.BACKGROUND, thread,
             content,
@@ -1129,9 +1129,13 @@ async def _publish_case_timeline(
             )
         )
     for message in messages:
-        batches, oversized, upload_limit = _case_timeline_evidence_batches(
-            message, thread
-        )
+        upload_limit = _case_timeline_upload_limit(thread)
+        if message.attachments:
+            batches, oversized = await asyncio.to_thread(
+                _case_timeline_evidence_batches, message, upload_limit
+            )
+        else:
+            batches, oversized = (), ()
         pending_message_feedback = _pending_feedback_items(
             feedback_items, message.sequence
         )
@@ -1248,7 +1252,7 @@ async def _publish_case_timeline(
                     if same_batch:
                         await for_bot(cog.bot).run(Priority.BACKGROUND, published.edit, view=view)
                     else:
-                        files = _case_timeline_discord_files(batch)
+                        files = await asyncio.to_thread(_case_timeline_discord_files, batch)
                         await for_bot(cog.bot).run(Priority.BACKGROUND, published.edit,
                             content=content,
                             attachments=files,
@@ -1284,7 +1288,7 @@ async def _publish_case_timeline(
                     render_fingerprint=render_fingerprint,
                 )
                 continue
-            files = _case_timeline_discord_files(batch)
+            files = await asyncio.to_thread(_case_timeline_discord_files, batch)
             try:
                 published = await for_bot(cog.bot).send_message(Priority.BACKGROUND, thread,
                     content,
@@ -1341,12 +1345,16 @@ async def _publish_case_timeline(
             )
 
 
-def _case_timeline_evidence_batches(message, thread):
+def _case_timeline_upload_limit(thread):
     upload_limit = getattr(thread, "filesize_limit", None)
     if not isinstance(upload_limit, int) or upload_limit <= 0:
         upload_limit = getattr(getattr(thread, "guild", None), "filesize_limit", None)
     if not isinstance(upload_limit, int) or upload_limit <= 0:
-        upload_limit = math.inf
+        return math.inf
+    return upload_limit
+
+
+def _case_timeline_evidence_batches(message, upload_limit):
     terminal_statuses = {
         status.value for status in detection_runtime.CaptureStatus
     }
@@ -1354,7 +1362,7 @@ def _case_timeline_evidence_batches(message, thread):
         attachment.capture_status not in terminal_statuses
         for attachment in message.attachments
     ):
-        return (), (), upload_limit
+        return (), ()
     batches = []
     batch = []
     oversized = []
@@ -1375,7 +1383,7 @@ def _case_timeline_evidence_batches(message, thread):
         batch.append(attachment)
     if batch:
         batches.append(tuple(batch))
-    return tuple(batches), tuple(oversized), upload_limit
+    return tuple(batches), tuple(oversized)
 
 
 async def _publish_detection_case(

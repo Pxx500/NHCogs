@@ -811,13 +811,8 @@ class ThreadBackedCasePublicationTests(unittest.IsolatedAsyncioTestCase):
                     attachments=message_attachments,
                     sequence=message.sequence,
                 )
-                thread = SimpleNamespace(
-                    filesize_limit=8 * 1024 * 1024,
-                    guild=SimpleNamespace(filesize_limit=8 * 1024 * 1024),
-                )
-
-                batches, oversized, _limit = honeypot.review_publication._case_timeline_evidence_batches(
-                    projected_message, thread
+                batches, oversized = honeypot.review_publication._case_timeline_evidence_batches(
+                    projected_message, 8 * 1024 * 1024
                 )
 
                 self.assertEqual(batches, ())
