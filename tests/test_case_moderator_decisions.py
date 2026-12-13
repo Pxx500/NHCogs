@@ -12,11 +12,11 @@ from unittest import mock
 from tests.detection_case_fixtures import capture_attachment, publish_primary
 from tests.harness import (
     CaseExpiryTestCase,
-    _Bot,
     _isolated_honeypot_modules,
     _operational_support,
     drain_background_work,
 )
+from tests.honeypot_sanction_fakes import SanctionBot, unknown_member
 
 
 def _effect_result(honeypot, label, failed_message=None):
@@ -33,7 +33,7 @@ class CaseModeratorDecisionTests(CaseExpiryTestCase):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
                 now = datetime.now(timezone.utc)
-                cog = honeypot.Honeypot(_Bot(), _operational_support())
+                cog = honeypot.Honeypot(SanctionBot(), _operational_support())
                 cog._case_store.initialize()
                 appended = cog._case_store.append_message(
                     honeypot.NewMessage(
@@ -74,7 +74,7 @@ class CaseModeratorDecisionTests(CaseExpiryTestCase):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
                 now = datetime.now(timezone.utc)
-                cog = honeypot.Honeypot(_Bot(), _operational_support())
+                cog = honeypot.Honeypot(SanctionBot(), _operational_support())
                 appended = self._append_case(honeypot, cog, now)
                 self._complete_case_operation(
                     cog, appended.case.case_id, "planned_ban", now
@@ -95,7 +95,7 @@ class CaseModeratorDecisionTests(CaseExpiryTestCase):
     async def test_case_ignore_control_resolves_without_image_decisions(self):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                cog = honeypot.Honeypot(_Bot(), _operational_support())
+                cog = honeypot.Honeypot(SanctionBot(), _operational_support())
                 cog.config = self._config({})
                 guild = SimpleNamespace(id=10)
                 cog.bot.get_guild = lambda guild_id: guild
@@ -160,7 +160,7 @@ class CaseModeratorDecisionTests(CaseExpiryTestCase):
     async def test_case_ignore_keeps_captured_image_review_open(self):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                cog = honeypot.Honeypot(_Bot(), _operational_support())
+                cog = honeypot.Honeypot(SanctionBot(), _operational_support())
                 cog.config = self._config({})
                 cog._case_store.initialize()
                 appended = cog._case_store.append_message(
@@ -234,7 +234,7 @@ class CaseModeratorDecisionTests(CaseExpiryTestCase):
                 self.assertTrue(any(":resolve:" in item for item in custom_ids))
                 self.assertTrue(any(":images:" in item for item in custom_ids))
 
-                restarted = honeypot.Honeypot(_Bot(), _operational_support())
+                restarted = honeypot.Honeypot(SanctionBot(), _operational_support())
                 restarted.config = self._config({})
                 restarted._execute_detection_case_operation = mock.AsyncMock()
 
@@ -269,7 +269,7 @@ class CaseModeratorDecisionTests(CaseExpiryTestCase):
                     get_role=lambda role_id: role,
                 )
                 member.guild = guild
-                bot = _Bot()
+                bot = SanctionBot()
                 bot.get_guild = lambda guild_id: guild
                 cog = honeypot.Honeypot(bot, _operational_support())
                 cog.config = self._config({"mute_role": role.id})
@@ -371,7 +371,7 @@ class CaseModeratorDecisionTests(CaseExpiryTestCase):
     async def test_ignore_records_moderation_while_attachment_capture_finishes(self):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                cog = honeypot.Honeypot(_Bot(), _operational_support())
+                cog = honeypot.Honeypot(SanctionBot(), _operational_support())
                 cog._case_store.initialize()
                 now = datetime.now(timezone.utc)
                 appended = cog._case_store.append_message(
@@ -430,7 +430,7 @@ class CaseModeratorDecisionTests(CaseExpiryTestCase):
                     me=SimpleNamespace(id=1),
                     get_member=lambda user_id: member,
                 )
-                bot = _Bot()
+                bot = SanctionBot()
                 bot.get_guild = lambda guild_id: guild
                 bot.loop = asyncio.get_running_loop()
                 cog = honeypot.Honeypot(bot, _operational_support())
@@ -440,13 +440,12 @@ class CaseModeratorDecisionTests(CaseExpiryTestCase):
                     all=mock.AsyncMock(return_value=config)
                 )
                 cog._missing_action_permission = mock.Mock(return_value=None)
-                cog._ban_delete_message_seconds = mock.Mock(return_value=0)
                 cog._increment_stat = mock.AsyncMock()
                 cog._cached_purge_user_messages = mock.AsyncMock(return_value=0)
                 cog._run_detection_reconciliation = mock.AsyncMock(
                     side_effect=AssertionError("a case button must not reconcile other cases")
                 )
-                honeypot.modlog.create_case = mock.AsyncMock()
+
                 honeypot.detection.POST_BAN_SWEEP_DELAY_SECONDS = 0
                 appended = self._append_case(
                     honeypot, cog, datetime.now(timezone.utc)
@@ -485,7 +484,7 @@ class CaseModeratorDecisionTests(CaseExpiryTestCase):
                     honeypot.GuildSettings.from_mapping(config),
                 )
                 cog._increment_stat.assert_any_await(guild, "banned")
-                honeypot.modlog.create_case.assert_awaited_once()
+                cog.sanctions.execute.assert_awaited_once()
                 self.assertEqual(operation.status.value, "succeeded")
                 self.assertEqual(operation.result, "ban")
                 self.assertEqual(operation.attempts, 1)
@@ -498,7 +497,7 @@ class CaseModeratorDecisionTests(CaseExpiryTestCase):
     async def test_automatic_ban_does_not_inherit_image_reviewer_attribution(self):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                cog = honeypot.Honeypot(_Bot(), _operational_support())
+                cog = honeypot.Honeypot(SanctionBot(), _operational_support())
                 cog._case_store.initialize()
                 now = datetime.now(timezone.utc)
                 appended = cog._case_store.append_message(
@@ -602,7 +601,7 @@ class CaseModeratorDecisionTests(CaseExpiryTestCase):
                     me=SimpleNamespace(id=1),
                     get_member=lambda user_id: member,
                 )
-                bot = _Bot()
+                bot = SanctionBot()
                 bot.get_guild = lambda guild_id: guild
                 cog = honeypot.Honeypot(bot, _operational_support())
                 cog.config = self._config({"dry_run": True})
@@ -650,25 +649,26 @@ class CaseModeratorDecisionTests(CaseExpiryTestCase):
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
                 target = SimpleNamespace(id=20)
                 actor = SimpleNamespace(id=99)
+                async def fetch_member(user_id):
+                    if user_id == actor.id:
+                        return actor
+                    raise unknown_member(honeypot.discord)
                 guild = SimpleNamespace(
                     id=10,
                     me=SimpleNamespace(id=1),
                     get_member=lambda user_id: None,
+                    fetch_member=mock.AsyncMock(side_effect=fetch_member),
                     ban=mock.AsyncMock(),
                 )
-                bot = _Bot()
+                bot = SanctionBot()
                 bot.get_guild = lambda guild_id: guild
-                bot.fetch_user = mock.AsyncMock(
-                    side_effect=lambda user_id: target if user_id == 20 else actor
-                )
                 cog = honeypot.Honeypot(bot, _operational_support())
                 cog.config = self._config({"dry_run": False})
                 cog.config.guild = lambda guild: cog.config.guild_from_id(guild.id)
                 cog._missing_action_permission = mock.Mock(return_value=None)
-                cog._ban_delete_message_seconds = mock.Mock(return_value=0)
                 cog._schedule_post_ban_sweep = mock.Mock()
                 cog._increment_stat = mock.AsyncMock()
-                honeypot.modlog.create_case = mock.AsyncMock()
+
                 appended = self._append_case(
                     honeypot, cog, datetime.now(timezone.utc)
                 )
@@ -692,9 +692,9 @@ class CaseModeratorDecisionTests(CaseExpiryTestCase):
                 )
 
                 guild.ban.assert_awaited_once()
-                self.assertIs(guild.ban.await_args.args[0], target)
+                self.assertEqual(guild.ban.await_args.args[0].id, target.id)
                 self.assertEqual(
-                    honeypot.modlog.create_case.await_args.kwargs["moderator"].id,
+                    cog.sanctions.execute.await_args.kwargs["actor"].id,
                     actor.id,
                 )
                 snapshot = cog._case_store.get_case(appended.case.case_id)
@@ -718,10 +718,10 @@ class CaseModeratorDecisionTests(CaseExpiryTestCase):
                     me=SimpleNamespace(id=1),
                     get_member=lambda user_id: None,
                     fetch_member=mock.AsyncMock(
-                        side_effect=honeypot.discord.NotFound("member left")
+                        side_effect=unknown_member(honeypot.discord)
                     ),
                 )
-                bot = _Bot()
+                bot = SanctionBot()
                 bot.get_guild = lambda guild_id: guild
                 cog = honeypot.Honeypot(bot, _operational_support())
                 cog.config = self._config({"dry_run": False})
@@ -786,7 +786,7 @@ class CaseModeratorDecisionTests(CaseExpiryTestCase):
                         side_effect=honeypot.discord.NotFound("not banned")
                     ),
                 )
-                bot = _Bot()
+                bot = SanctionBot()
                 bot.get_guild = lambda guild_id: guild
                 cog = honeypot.Honeypot(bot, _operational_support())
                 cog.config = self._config({"dry_run": False})
@@ -867,17 +867,16 @@ class CaseModeratorDecisionTests(CaseExpiryTestCase):
                     me=SimpleNamespace(id=1),
                     get_member=lambda user_id: member,
                 )
-                bot = _Bot()
+                bot = SanctionBot()
                 bot.get_guild = lambda guild_id: guild
                 cog = honeypot.Honeypot(bot, _operational_support())
                 cog.config = self._config({"dry_run": False})
                 cog.config.guild = lambda guild: cog.config.guild_from_id(guild.id)
                 cog._missing_action_permission = mock.Mock(return_value=None)
-                cog._ban_delete_message_seconds = mock.Mock(return_value=0)
                 cog._schedule_post_ban_sweep = mock.Mock()
                 cog._increment_stat = mock.AsyncMock()
                 cog._case_review_rerender = mock.AsyncMock()
-                honeypot.modlog.create_case = mock.AsyncMock()
+
                 appended = self._append_case(
                     honeypot, cog, datetime.now(timezone.utc)
                 )
@@ -936,7 +935,7 @@ class CaseModeratorDecisionTests(CaseExpiryTestCase):
                         side_effect=honeypot.discord.NotFound("not banned")
                     ),
                 )
-                bot = _Bot()
+                bot = SanctionBot()
                 bot.get_guild = lambda guild_id: guild
                 cog = honeypot.Honeypot(bot, _operational_support())
                 cog.config = self._config({"dry_run": False})
@@ -1053,7 +1052,7 @@ class CaseModeratorDecisionTests(CaseExpiryTestCase):
                     me=SimpleNamespace(id=1),
                     get_member=lambda user_id: member,
                 )
-                bot = _Bot()
+                bot = SanctionBot()
                 bot.get_guild = lambda guild_id: guild
                 cog = honeypot.Honeypot(bot, _operational_support())
                 cog.config = self._config({"dry_run": False})
@@ -1147,7 +1146,7 @@ class CaseModeratorDecisionTests(CaseExpiryTestCase):
                     me=SimpleNamespace(id=1),
                     get_member=lambda user_id: member,
                 )
-                bot = _Bot()
+                bot = SanctionBot()
                 bot.get_guild = lambda guild_id: guild
                 bot.loop = asyncio.get_running_loop()
                 cog = honeypot.Honeypot(bot, _operational_support())
@@ -1225,7 +1224,7 @@ class CaseModeratorDecisionTests(CaseExpiryTestCase):
                         return_value=SimpleNamespace(user=member)
                     ),
                 )
-                bot = _Bot()
+                bot = SanctionBot()
                 bot.get_guild = lambda guild_id: guild
                 first = honeypot.Honeypot(bot, _operational_support())
                 appended = self._append_case(honeypot, first, old)
@@ -1240,6 +1239,8 @@ class CaseModeratorDecisionTests(CaseExpiryTestCase):
                         claimed.operation_id, claimed.claim_token, old
                     )
                 )
+                bot.test_sanctions.completed_case.side_effect = None
+                bot.test_sanctions.completed_case.return_value = 41
 
                 restarted = honeypot.Honeypot(bot, _operational_support())
                 restarted.config = self._config({"dry_run": False})
@@ -1255,8 +1256,10 @@ class CaseModeratorDecisionTests(CaseExpiryTestCase):
                     for item in resolved.operations
                     if item.operation_id == operation.operation_id
                 )
-                guild.fetch_ban.assert_awaited_once()
-                self.assertEqual(guild.fetch_ban.await_args.args[0].id, member.id)
+                guild.fetch_ban.assert_not_awaited()
+                bot.test_sanctions.completed_case.assert_awaited_once_with(
+                    guild.id, f"honeypot:decision:{operation.operation_id}:{member.id}", member.id,
+                )
                 restarted._execute_action.assert_not_awaited()
                 member.ban.assert_not_awaited()
                 self.assertEqual(persisted.status.value, "succeeded")
@@ -1271,8 +1274,8 @@ class CaseModeratorDecisionTests(CaseExpiryTestCase):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
                 now = datetime.now(timezone.utc)
-                first = honeypot.Honeypot(_Bot(), _operational_support())
-                second = honeypot.Honeypot(_Bot(), _operational_support())
+                first = honeypot.Honeypot(SanctionBot(), _operational_support())
+                second = honeypot.Honeypot(SanctionBot(), _operational_support())
                 appended = self._append_case(honeypot, first, now)
                 operation = first._case_store.claim_moderator_action(
                     appended.case.case_id, "ban", 99, now

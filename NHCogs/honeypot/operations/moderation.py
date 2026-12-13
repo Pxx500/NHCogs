@@ -9,8 +9,6 @@ from typing import TYPE_CHECKING
 
 import discord
 
-from NHCogs.discord_admission import Priority, for_bot
-
 from ..detection_cases import (
     OPERATION_RESULT_KICK_MISSING,
     OPERATION_RESULT_KICK_OUTCOME_UNKNOWN,
@@ -18,7 +16,7 @@ from ..detection_cases import (
     ActionIntent,
     effective_action,
 )
-from ..effects import EffectRetryDisposition, EffectStatus, ModerationOrigin
+from ..effects import EffectRetryDisposition, EffectStatus, ModerationOrigin, resolve_member
 from ..settings import GuildSettings
 from .context import OperationContext, OperationOutcome
 
@@ -26,26 +24,6 @@ if TYPE_CHECKING:
     from ..honeypot import Honeypot
 
 log = logging.getLogger("red.Honeypot")
-
-
-async def _moderation_target(
-    cog: Honeypot,
-    guild: discord.Guild,
-    user_id: int,
-    action: ActionIntent,
-) -> discord.Member | discord.User | discord.Object | None:
-    """Resolve who to action, or None when a kick target already left the guild."""
-    member = guild.get_member(user_id)
-    if member is None and action is ActionIntent.BAN:
-        member = await cog._get_user_or_object(user_id)
-    if member is None and action is ActionIntent.KICK:
-        try:
-            member = await for_bot(cog.bot).run(Priority.ENFORCEMENT, guild.fetch_member, user_id)
-        except discord.NotFound:
-            return None
-    if member is None:
-        raise RuntimeError("detection case member is unavailable")
-    return member
 
 
 async def moderation_action_handler(
@@ -71,14 +49,21 @@ async def moderation_action_handler(
         raise RuntimeError(
             "detection case moderation action is no longer applicable"
         )
+    user_id = context.snapshot.case.user_id
+    guild_id = context.snapshot.case.guild_id
+    operation_id = context.operation.operation_id
+    request_id = f"honeypot:detection:{operation_id}:{user_id}"
     effect_started = await asyncio.to_thread(
         cog._case_store.operation_effect_started,
-        context.operation.operation_id,
+        operation_id,
     )
+    sanctions = cog.sanctions
+    if effect_started and sanctions is not None and await sanctions.completed_case(guild_id, request_id, user_id):
+        return OperationOutcome(result=action.value)
     if effect_started and action is ActionIntent.KICK:
-        guild = cog.bot.get_guild(context.snapshot.case.guild_id)
+        guild = cog.bot.get_guild(guild_id)
         member = (
-            guild.get_member(context.snapshot.case.user_id)
+            guild.get_member(user_id)
             if guild is not None
             else None
         )
@@ -103,20 +88,8 @@ async def moderation_action_handler(
     guild = cog.bot.get_guild(context.snapshot.case.guild_id)
     if guild is None:
         raise RuntimeError("detection case guild is unavailable")
-    if effect_started and action is ActionIntent.BAN:
-        target = guild.get_member(context.snapshot.case.user_id)
-        if target is None:
-            target = await cog._get_user_or_object(context.snapshot.case.user_id)
-        try:
-            await for_bot(cog.bot).run(Priority.ENFORCEMENT, guild.fetch_ban, target)
-        except discord.NotFound:
-            pass
-        else:
-            return OperationOutcome(result=action.value)
-    member = await _moderation_target(
-        cog, guild, context.snapshot.case.user_id, action
-    )
-    if member is None:
+    member = await resolve_member(cog.bot, guild, user_id)
+    if member is None and action is ActionIntent.KICK and not guild_settings.automated_kick_fail_warning:
         return OperationOutcome(result=OPERATION_RESULT_KICK_MISSING)
     public_reason = cog._public_moderation_reason(signals, action)
     started = await asyncio.to_thread(
@@ -129,12 +102,13 @@ async def moderation_action_handler(
         raise RuntimeError("moderation action operation lease was lost")
     result = await cog._execute_action(
         guild,
-        member,
-        source.created_at,
+        member if member is not None else discord.Object(id=user_id),
         guild_settings,
+        request_id=request_id,
         reason=public_reason,
         origin=ModerationOrigin.AUTOMATIC,
         action=action.value,
+        confirmed_absent=member is None,
     )
     if result.status is EffectStatus.FAILED:
         return OperationOutcome(

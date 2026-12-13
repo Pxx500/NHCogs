@@ -14,7 +14,7 @@ from typing import Any
 from urllib.parse import parse_qsl, urlparse
 
 import discord
-from redbot.core import commands, modlog
+from redbot.core import commands
 
 from NHCogs.command_reply import send_reply
 from NHCogs.discord_admission import Priority, for_bot
@@ -22,6 +22,7 @@ from NHCogs.messages import message as discord_text
 
 from . import settings
 from .channel_routing import channel_scope_id
+from .effects import resolve_member
 from .settings import GuildSettings
 
 log = logging.getLogger("red.Honeypot")
@@ -682,19 +683,6 @@ async def _record_mute_failure(cog: Any, guild_id: int, summary: str) -> None:
     await cog._record_operational_failure(guild_id, "gif_detector", summary)
 
 
-async def _resolve_mute_member(bot, guild: Any, author: Any) -> Any:
-    get_member = getattr(guild, "get_member", None)
-    if not callable(get_member):
-        return author
-    member = get_member(author.id)
-    if member is not None:
-        return member
-    fetch_member = getattr(guild, "fetch_member", None)
-    if not callable(fetch_member):
-        return author
-    return await for_bot(bot).run(Priority.ENFORCEMENT, fetch_member, author.id)
-
-
 async def _apply_gif_mute(
     cog: Any,
     message: Any,
@@ -703,19 +691,9 @@ async def _apply_gif_mute(
 ) -> None:
     guild = message.guild
     try:
-        mutes = cog.bot.get_cog("Mutes")
-        if mutes is None:
-            await _record_mute_failure(cog, guild.id, discord_text("honeypot_media.gif.core_mutes_cog_is_unavailable"))
-            return
-
-        mute_config = getattr(mutes, "config", None)
-        if mute_config is None:
-            await _record_mute_failure(cog, guild.id, discord_text("honeypot_media.gif.core_mutes_configuration_is_unavailable"))
-            return
-        role_id = await mute_config.guild(guild).mute_role()
-        role = guild.get_role(role_id) if role_id else None
-        if role is None:
-            await _record_mute_failure(cog, guild.id, discord_text("honeypot_media.gif.core_mutes_role_is_not_configured"))
+        sanctions = cog.sanctions
+        if sanctions is None or not sanctions.enabled(guild.id):
+            await _record_mute_failure(cog, guild.id, discord_text("honeypot.sanctions_unavailable"))
             return
 
         author = getattr(guild, "me", None)
@@ -723,55 +701,24 @@ async def _apply_gif_mute(
             await _record_mute_failure(cog, guild.id, discord_text("honeypot_media.gif.bot_member_is_unavailable_for_gif_mute"))
             return
 
-        member = await _resolve_mute_member(cog.bot, guild, message.author)
+        member = await resolve_member(cog.bot, guild, message.author.id)
+        if member is None:
+            return
         until = datetime.now(timezone.utc) + timedelta(seconds=duration_seconds)
         reason = discord_text("honeypot_media.gif.gif_defense_system_activated_icbm_launch_privileges")
-        response = await mutes.mute_user(
-            guild,
-            author,
-            member,
-            until=until,
-            reason=reason,
+        await sanctions.execute(
+            guild=guild, target=member, actor=author, action="smute", expires_at=until.timestamp(),
+            reason=reason, request_id=f"honeypot:gif:{message.id}:{member.id}",
         )
-        if not getattr(response, "success", False):
-            rejection_reason = (
-                getattr(response, "reason", None) or discord_text("honeypot_media.gif.core_mutes_rejected_gif_mute")
-            )
-            await _record_mute_failure(cog, guild.id, str(rejection_reason))
-            return
-
         async with cog._gif_detector_rate_lock:
             cog._gif_detector_active_mutes[key] = time.monotonic() + duration_seconds
-
-        try:
-            await modlog.create_case(
-                cog.bot,
-                guild,
-                message.created_at,
-                "smute",
-                member,
-                author,
-                reason,
-                until=until,
-                channel=None,
-            )
-        except Exception as error:
-            await _record_mute_failure(
-                cog,
-                guild.id,
-                discord_text("honeypot_media.gif.gif_mute_was_applied_but_its_modlog", name=type(error).__name__, error=error),
-            )
-    except discord.HTTPException as error:
-        await _record_mute_failure(
-            cog,
-            guild.id,
-            discord_text("honeypot_media.gif.could_not_apply_gif_mute", name=type(error).__name__, error=error),
-        )
+    except commands.UserFeedbackCheckFailure as error:
+        await _record_mute_failure(cog, guild.id, str(error))
     except Exception as error:
         await _record_mute_failure(
             cog,
             guild.id,
-            discord_text("honeypot_media.gif.core_mutes_integration_failed", name=type(error).__name__, error=error),
+            discord_text("honeypot_media.gif.could_not_apply_gif_mute", name=type(error).__name__, error=error),
         )
     finally:
         async with cog._gif_detector_rate_lock:

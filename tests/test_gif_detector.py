@@ -835,25 +835,16 @@ class GifDetectorRuntimeTests(unittest.IsolatedAsyncioTestCase):
                     get_role=mock.Mock(return_value=mute_role),
                 )
                 author = SimpleNamespace(id=20, mention="@User", bot=False)
+                guild.get_member = lambda member_id: author if member_id == author.id else None
                 warning = SimpleNamespace(delete=mock.AsyncMock())
                 channel = SimpleNamespace(
                     id=10,
                     parent_id=None,
                     send=mock.AsyncMock(return_value=warning),
                 )
-                mute_role_value = mock.AsyncMock(return_value=99)
-                mutes = SimpleNamespace(
-                    config=SimpleNamespace(
-                        guild=mock.Mock(
-                            return_value=SimpleNamespace(mute_role=mute_role_value)
-                        )
-                    ),
-                    mute_user=mock.AsyncMock(
-                        return_value=SimpleNamespace(success=True, reason=None)
-                    ),
-                )
+                sanctions = SimpleNamespace(enabled=lambda _: True, execute=mock.AsyncMock(return_value=16))
                 cog.bot.get_cog = mock.Mock(
-                    side_effect=lambda name: mutes if name == "Mutes" else None
+                    side_effect=lambda name: SimpleNamespace(sanctions=sanctions) if name == "NHModeration" else None
                 )
 
                 def source(message_id):
@@ -884,13 +875,13 @@ class GifDetectorRuntimeTests(unittest.IsolatedAsyncioTestCase):
                     before = datetime.now(timezone.utc)
                     await cog.on_message(source(30))
                     await cog.on_message(source(31))
-                    self.assertEqual(mutes.mute_user.await_count, 0)
+                    self.assertEqual(sanctions.execute.await_count, 0)
                     await cog.on_message(source(32))
                     await asyncio.gather(*tuple(cog._gif_detector_tasks))
                     for message_id in (33, 34, 35):
                         await cog.on_message(source(message_id))
                     await asyncio.gather(*tuple(cog._gif_detector_tasks))
-                    self.assertEqual(mutes.mute_user.await_count, 1)
+                    self.assertEqual(sanctions.execute.await_count, 1)
 
                     cog._gif_detector_active_mutes[(guild.id, author.id)] = 0
                     await asyncio.gather(
@@ -898,20 +889,18 @@ class GifDetectorRuntimeTests(unittest.IsolatedAsyncioTestCase):
                     )
                     await asyncio.gather(*tuple(cog._gif_detector_tasks))
 
-                self.assertEqual(mutes.mute_user.await_count, 2)
-                first_call = mutes.mute_user.await_args_list[0]
-                args = first_call.args
-                self.assertEqual(args[:3], (guild, guild.me, author))
-                until = first_call.kwargs["until"]
-                self.assertIsNotNone(until.tzinfo)
-                self.assertGreaterEqual((until - before).total_seconds(), 3599)
-                self.assertLessEqual((until - before).total_seconds(), 3601)
+                self.assertEqual(sanctions.execute.await_count, 2)
+                first_call = sanctions.execute.await_args_list[0].kwargs
+                self.assertEqual((first_call["guild"], first_call["actor"], first_call["target"]), (guild, guild.me, author))
+                expiry = first_call["expires_at"] - before.timestamp()
+                self.assertGreaterEqual(expiry, 3599)
+                self.assertLessEqual(expiry, 3601)
                 self.assertEqual(
-                    first_call.kwargs["reason"],
+                    first_call["reason"],
                     "GIF defense system activated, ICBM launch privileges revoked",
                 )
 
-    async def test_missing_core_mute_role_records_failure_without_calling_mute_service(self):
+    async def test_inactive_moderation_records_failure_without_calling_mute_service(self):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
                 gif_detector = import_module("NHCogs.honeypot.gif_detector")
@@ -924,27 +913,18 @@ class GifDetectorRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 )
                 member = SimpleNamespace(id=20)
                 message = SimpleNamespace(guild=guild, author=member)
-                mutes = SimpleNamespace(
-                    config=SimpleNamespace(
-                        guild=mock.Mock(
-                            return_value=SimpleNamespace(
-                                mute_role=mock.AsyncMock(return_value=None)
-                            )
-                        )
-                    ),
-                    mute_user=mock.AsyncMock(),
-                )
-                cog.bot.get_cog = mock.Mock(return_value=mutes)
+                sanctions = SimpleNamespace(enabled=lambda _: False, execute=mock.AsyncMock())
+                cog.bot.get_cog = mock.Mock(return_value=SimpleNamespace(sanctions=sanctions))
                 key = (guild.id, member.id)
                 cog._gif_detector_mutes_in_flight.add(key)
 
                 await gif_detector._apply_gif_mute(cog, message, key, 3600)
 
-                mutes.mute_user.assert_not_awaited()
+                sanctions.execute.assert_not_awaited()
                 cog._record_operational_failure.assert_awaited_once()
                 self.assertNotIn(key, cog._gif_detector_mutes_in_flight)
 
-    async def test_successful_core_mute_resolves_member_and_creates_modlog_case(self):
+    async def test_successful_mute_resolves_member_and_delegates_to_moderation(self):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
                 gif_detector = import_module("NHCogs.honeypot.gif_detector")
@@ -966,48 +946,28 @@ class GifDetectorRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 )
                 created_at = datetime(2026, 8, 7, 12, 0, tzinfo=timezone.utc)
                 message = SimpleNamespace(
+                    id=21,
                     guild=guild,
                     author=user,
                     created_at=created_at,
                 )
-                mutes = SimpleNamespace(
-                    config=SimpleNamespace(
-                        guild=mock.Mock(
-                            return_value=SimpleNamespace(
-                                mute_role=mock.AsyncMock(return_value=role.id)
-                            )
-                        )
-                    ),
-                    mute_user=mock.AsyncMock(
-                        return_value=SimpleNamespace(success=True, reason=None)
-                    ),
-                )
-                gif_detector.modlog.create_case = mock.AsyncMock()
-                cog.bot.get_cog = mock.Mock(return_value=mutes)
+                sanctions = SimpleNamespace(enabled=lambda _: True, execute=mock.AsyncMock(return_value=16))
+                cog.bot.get_cog = mock.Mock(return_value=SimpleNamespace(sanctions=sanctions))
                 key = (guild.id, user.id)
                 cog._gif_detector_mutes_in_flight.add(key)
 
                 await gif_detector._apply_gif_mute(cog, message, key, 3600)
 
                 guild.fetch_member.assert_awaited_once_with(user.id)
-                self.assertIs(mutes.mute_user.await_args.args[2], member)
                 reason = "GIF defense system activated, ICBM launch privileges revoked"
-                until = mutes.mute_user.await_args.kwargs["until"]
-                gif_detector.modlog.create_case.assert_awaited_once_with(
-                    cog.bot,
-                    guild,
-                    created_at,
-                    "smute",
-                    member,
-                    guild.me,
-                    reason,
-                    until=until,
-                    channel=None,
+                sanctions.execute.assert_awaited_once_with(
+                    guild=guild, target=member, actor=guild.me, action="smute", reason=reason,
+                    expires_at=mock.ANY, request_id="honeypot:gif:21:20",
                 )
                 self.assertIn(key, cog._gif_detector_active_mutes)
                 self.assertNotIn(key, cog._gif_detector_mutes_in_flight)
 
-    async def test_modlog_failure_keeps_successful_mute_tracked_and_reports_failure(self):
+    async def test_mute_rejection_does_not_track_a_successful_mute(self):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
                 gif_detector = import_module("NHCogs.honeypot.gif_detector")
@@ -1027,36 +987,26 @@ class GifDetectorRuntimeTests(unittest.IsolatedAsyncioTestCase):
                     get_member=mock.Mock(return_value=member),
                 )
                 message = SimpleNamespace(
+                    id=21,
                     guild=guild,
                     author=user,
                     created_at=datetime(2026, 8, 7, 12, 0, tzinfo=timezone.utc),
                 )
-                mutes = SimpleNamespace(
-                    config=SimpleNamespace(
-                        guild=mock.Mock(
-                            return_value=SimpleNamespace(
-                                mute_role=mock.AsyncMock(return_value=role.id)
-                            )
-                        )
-                    ),
-                    mute_user=mock.AsyncMock(
-                        return_value=SimpleNamespace(success=True, reason=None)
-                    ),
+                sanctions = SimpleNamespace(
+                    enabled=lambda _: True,
+                    execute=mock.AsyncMock(side_effect=gif_detector.commands.UserFeedbackCheckFailure("Mute role is unavailable")),
                 )
-                gif_detector.modlog.create_case = mock.AsyncMock(
-                    side_effect=RuntimeError("modlog unavailable")
-                )
-                cog.bot.get_cog = mock.Mock(return_value=mutes)
+                cog.bot.get_cog = mock.Mock(return_value=SimpleNamespace(sanctions=sanctions))
                 key = (guild.id, user.id)
                 cog._gif_detector_mutes_in_flight.add(key)
 
                 await gif_detector._apply_gif_mute(cog, message, key, 3600)
 
-                self.assertIn(key, cog._gif_detector_active_mutes)
+                self.assertNotIn(key, cog._gif_detector_active_mutes)
                 self.assertNotIn(key, cog._gif_detector_mutes_in_flight)
                 cog._record_operational_failure.assert_awaited_once()
                 self.assertIn(
-                    "modlog case could not be created",
+                    "Mute role is unavailable",
                     cog._record_operational_failure.await_args.args[2],
                 )
 

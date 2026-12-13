@@ -7,7 +7,8 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import mock
 
-from tests.harness import _Bot, _isolated_honeypot_modules, _operational_support
+from tests.harness import _isolated_honeypot_modules, _operational_support
+from tests.honeypot_sanction_fakes import SanctionBot, unknown_member
 
 
 class _GuildConfig:
@@ -101,7 +102,7 @@ class ModeratorDecisionHandlerTests(unittest.IsolatedAsyncioTestCase):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
                 now = datetime.now(timezone.utc)
-                cog = honeypot.Honeypot(_Bot(), _operational_support())
+                cog = honeypot.Honeypot(SanctionBot(), _operational_support())
                 cog.config = _Config({"dry_run": True})
                 appended = self._append_case(honeypot, cog, now)
                 claimed = self._claim_moderator_action(
@@ -136,7 +137,7 @@ class ModeratorDecisionHandlerTests(unittest.IsolatedAsyncioTestCase):
                     id=10,
                     get_member=lambda user_id: member,
                 )
-                bot = _Bot()
+                bot = SanctionBot()
                 bot.get_guild = lambda guild_id: guild
                 cog = honeypot.Honeypot(bot, _operational_support())
                 cog.config = _Config(
@@ -170,7 +171,7 @@ class ModeratorDecisionHandlerTests(unittest.IsolatedAsyncioTestCase):
                 member = SimpleNamespace(
                     id=20,
                     kick=mock.AsyncMock(
-                        side_effect=honeypot.discord.NotFound("kick target missing")
+                        side_effect=unknown_member(honeypot.discord)
                     ),
                 )
                 guild = SimpleNamespace(
@@ -183,7 +184,7 @@ class ModeratorDecisionHandlerTests(unittest.IsolatedAsyncioTestCase):
                     ),
                     get_member=lambda user_id: member,
                 )
-                bot = _Bot()
+                bot = SanctionBot()
                 bot.get_guild = lambda guild_id: guild
                 cog = honeypot.Honeypot(bot, _operational_support())
                 cog.config = _Config(
@@ -192,19 +193,12 @@ class ModeratorDecisionHandlerTests(unittest.IsolatedAsyncioTestCase):
                         "dry_run": False,
                     }
                 )
-                cog._get_user_or_object = mock.AsyncMock(return_value=member)
                 appended = self._append_case(honeypot, cog, now)
                 claimed = self._claim_moderator_action(
                     honeypot, cog, appended, "kick", 777, now
                 )
 
-                with mock.patch.object(
-                    honeypot.modlog,
-                    "create_case",
-                    new=mock.AsyncMock(),
-                    create=True,
-                ):
-                    await cog._execute_detection_case_operation(claimed, now)
+                await cog._execute_detection_case_operation(claimed, now)
 
                 due = cog._case_store.claim_due_operations(
                     now + timedelta(days=1)
@@ -229,7 +223,7 @@ class ModeratorIgnoreTests(unittest.IsolatedAsyncioTestCase):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
                 now = datetime.now(timezone.utc)
-                cog = honeypot.Honeypot(_Bot(), _operational_support())
+                cog = honeypot.Honeypot(SanctionBot(), _operational_support())
                 cog.config = _Config({})
                 appended = ModeratorDecisionHandlerTests._append_case(
                     honeypot, cog, now, pending_attachment=True

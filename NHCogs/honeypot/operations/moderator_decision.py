@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING
 
 import discord
 
-from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as discord_text
 
 from ..detection_cases import (
@@ -23,6 +22,7 @@ from ..effects import (
     EffectStatus,
     ModerationEffectResult,
     ModerationOrigin,
+    resolve_member,
 )
 from ..settings import GuildSettings
 from .context import OperationContext, OperationOutcome
@@ -60,55 +60,24 @@ async def apply_moderator_ignore(
     await cog._case_review_rerender_if_open(case_id)
 
 
-async def _ban_already_applied(
-    cog: Honeypot, guild: discord.Guild, user_id: int
-) -> bool:
-    """Report whether the guild already carries the ban this operation would place."""
-    target = guild.get_member(user_id)
-    if target is None:
-        target = await cog._get_user_or_object(user_id)
-    try:
-        await for_bot(cog.bot).run(Priority.ENFORCEMENT, guild.fetch_ban, target)
-    except discord.NotFound:
-        return False
-    else:
-        return True
-
-
-async def _decision_target(
-    cog: Honeypot,
-    guild: discord.Guild,
-    user_id: int,
-    action: ActionIntent,
-) -> discord.Member | discord.User | discord.Object | None:
-    """Resolve who to action, or None when a kick target already left the guild."""
-    member = guild.get_member(user_id)
-    if member is None and action is ActionIntent.BAN:
-        member = await cog._get_user_or_object(user_id)
-    if member is None and action is ActionIntent.KICK:
-        try:
-            member = await for_bot(cog.bot).run(Priority.ENFORCEMENT, guild.fetch_member, user_id)
-        except discord.NotFound:
-            return None
-    if member is None:
-        raise RuntimeError("detection case member is unavailable")
-    return member
-
-
 async def _execute_moderator_action(
     cog: Honeypot,
     context: OperationContext,
     guild: discord.Guild,
-    member: discord.Member | discord.User | discord.Object,
+    member: discord.Member | None,
     *,
     action: ActionIntent,
     guild_settings: GuildSettings,
+    request_id: str,
 ) -> ModerationEffectResult:
     """Take the moderator's lease and carry the decision out on Discord."""
     operation = context.operation
-    moderator = guild.get_member(operation.actor_id)
+    moderator = await resolve_member(cog.bot, guild, operation.actor_id)
     if moderator is None:
-        moderator = await cog._get_user_or_object(operation.actor_id)
+        return ModerationEffectResult(
+            None, discord_text("honeypot.sanction_moderator_absent"), EffectStatus.FAILED,
+            retry_disposition=EffectRetryDisposition.TERMINAL,
+        )
     effect_started_at = datetime.now(timezone.utc)
     started = await asyncio.to_thread(
         cog._case_store.start_operation_effect,
@@ -120,13 +89,14 @@ async def _execute_moderator_action(
         raise RuntimeError("moderator action operation lease was lost")
     return await cog._execute_action(
         guild,
-        member,
-        effect_started_at,
+        member if member is not None else discord.Object(id=context.snapshot.case.user_id),
         guild_settings,
+        request_id=request_id,
         reason=discord_text("honeypot_case_review.moderator_decision.honeypot_review", title=action.value.title()),
         origin=ModerationOrigin.MANUAL,
         action=action.value,
         moderator=moderator,
+        confirmed_absent=member is None,
     )
 
 
@@ -135,23 +105,16 @@ async def _apply_moderator_decision(
     context: OperationContext,
     *,
     action: ActionIntent,
-    effect_started: bool,
     guild_settings: GuildSettings,
+    request_id: str,
 ) -> OperationOutcome:
     """Apply a live (non dry-run) moderator decision and report its result."""
     snapshot = context.snapshot
     guild = cog.bot.get_guild(snapshot.case.guild_id)
     if guild is None:
         raise RuntimeError("detection case guild is unavailable")
-    if (
-        effect_started
-        and action is ActionIntent.BAN
-        and await _ban_already_applied(cog, guild, snapshot.case.user_id)
-    ):
-        await cog._wait_for_detection_admission(guild.id, snapshot.case.user_id)
-        return OperationOutcome(result=action.value)
-    member = await _decision_target(cog, guild, snapshot.case.user_id, action)
-    if member is None:
+    member = await resolve_member(cog.bot, guild, snapshot.case.user_id)
+    if member is None and action is ActionIntent.KICK and not guild_settings.automated_kick_fail_warning:
         return OperationOutcome(result=OPERATION_RESULT_KICK_MISSING)
     result = await _execute_moderator_action(
         cog,
@@ -160,6 +123,7 @@ async def _apply_moderator_decision(
         member,
         action=action,
         guild_settings=guild_settings,
+        request_id=request_id,
     )
     if result.status is EffectStatus.SUCCEEDED:
         await cog._wait_for_detection_admission(guild.id, snapshot.case.user_id)
@@ -186,6 +150,13 @@ async def moderator_decision_handler(
     effect_started = await asyncio.to_thread(
         cog._case_store.operation_effect_started, operation.operation_id
     )
+    request_id = f"honeypot:decision:{operation.operation_id}:{snapshot.case.user_id}"
+    sanctions = cog.sanctions
+    if effect_started and sanctions is not None and await sanctions.completed_case(
+        snapshot.case.guild_id, request_id, snapshot.case.user_id,
+    ):
+        await cog._wait_for_detection_admission(snapshot.case.guild_id, snapshot.case.user_id)
+        return OperationOutcome(result=action.value)
     if effect_started and action is ActionIntent.KICK:
         guild = cog.bot.get_guild(snapshot.case.guild_id)
         member = guild.get_member(snapshot.case.user_id) if guild is not None else None
@@ -209,6 +180,6 @@ async def moderator_decision_handler(
         cog,
         context,
         action=action,
-        effect_started=effect_started,
         guild_settings=guild_settings,
+        request_id=request_id,
     )
