@@ -212,39 +212,72 @@ class CleanupOrchestrationTests(unittest.IsolatedAsyncioTestCase):
                     (0, 2, 0),
                 )
 
-    async def test_user_cleanup_groups_channels_and_reports_unavailable_candidates(self):
+    def user_context(self):
+        channels = {
+            channel_id: SimpleNamespace(
+                id=channel_id, is_private=lambda: False,
+                get_partial_message=lambda message_id: SimpleNamespace(id=message_id),
+                delete_messages=mock.AsyncMock(),
+            )
+            for channel_id in (20, 21, 22)
+        }
+        ctx = self.context(channels[20])
+        ctx.author = SimpleNamespace(id=42)
+        ctx.guild.default_role = object()
+        ctx.guild.channels = list(channels.values())
+        ctx.guild.threads = []
+        ctx.guild.get_member = lambda member_id: ctx.author
+        ctx.guild.get_channel_or_thread = channels.get
+        for channel in channels.values():
+            channel.guild = ctx.guild
+            channel.permissions_for = lambda member, channel_id=channel.id: SimpleNamespace(
+                view_channel=member is not ctx.guild.default_role or channel_id != 21,
+                manage_messages=member is not ctx.author or channel_id != 22,
+            )
+        return ctx, channels
+
+    async def test_user_cleanup_filters_private_and_unauthorized_channels_before_count(self):
         with TemporaryDirectory() as directory:
             with loaded_cleanup(Path(directory)) as (honeypot, cleanup):
                 cog = honeypot.Honeypot(_Bot(), _operational_support())
-                records = (
-                    self.record(honeypot, 101, channel_id=20),
-                    self.record(honeypot, 102, channel_id=21),
+                registry = cog.message_registry
+                await registry.initialize()
+                for message_id, channel_id in ((100, 20), (200, 21), (300, 22)):
+                    await registry.observe(self.record(honeypot, message_id, channel_id=channel_id))
+                await registry.flush()
+                ctx, channels = self.user_context()
+                result = await cleanup.cleanup_user(registry, ctx, 30, 1)
+                self.assertEqual((result.selected, result.deleted, result.failed), (1, 1, 0))
+                self.assertEqual(channels[20].delete_messages.await_args.args[0][0].id, 100)
+                channels[21].delete_messages.assert_not_awaited()
+                channels[22].delete_messages.assert_not_awaited()
+                self.assertEqual(
+                    tuple(record.message_id for record in await registry.recent_by_author(10, 30)),
+                    (300, 200),
                 )
-                cog._message_registry.recent_by_author = mock.AsyncMock(return_value=records)
-                cog._message_registry.forget_many = mock.AsyncMock()
-                cog._message_registry.forget = mock.AsyncMock()
-                partial = SimpleNamespace(id=101)
-                available = SimpleNamespace(
-                    id=20,
-                    get_partial_message=lambda message_id: partial,
-                    delete_messages=mock.AsyncMock(),
-                )
-                ctx = self.context(available)
-                ctx.guild.get_channel = lambda channel_id: available if channel_id == 20 else None
-                ctx.guild.get_thread = lambda channel_id: None
+                self.assertEqual(await registry.recent_by_author(10, 30, channel_ids=()), ())
 
-                result = await cleanup.cleanup_user(cog.message_registry, ctx, 30, 2)
+    async def test_user_cleanup_rechecks_access_at_discord_admission(self):
+        with TemporaryDirectory() as directory:
+            with loaded_cleanup(Path(directory)) as (honeypot, cleanup):
+                cog = honeypot.Honeypot(_Bot(), _operational_support())
+                registry = cog.message_registry
+                await registry.initialize()
+                await registry.observe(self.record(honeypot, 100))
+                await registry.flush()
+                ctx, channels = self.user_context()
+                gate = cleanup.for_bot(ctx.bot)
 
-                cog._message_registry.recent_by_author.assert_awaited_once_with(
-                    10,
-                    30,
-                    limit=2,
-                    since_utc=mock.ANY,
-                    before_message_id=999,
-                )
-                available.delete_messages.assert_awaited_once()
-                self.assertEqual((result.deleted, result.failed), (1, 1))
-                self.assertNotIn("21", result.public_message)
+                async def revoke_and_run(priority, scope, request, *args, **kwargs):
+                    channels[20].permissions_for = lambda member: SimpleNamespace(
+                        view_channel=True, manage_messages=member is not ctx.author,
+                    )
+                    return await request(*args, **kwargs)
+
+                with mock.patch.object(gate, "run_scoped", side_effect=revoke_and_run):
+                    result = await cleanup.cleanup_user(registry, ctx, 30, 1)
+                self.assertEqual((result.selected, result.deleted, result.failed), (0, 0, 0))
+                channels[20].delete_messages.assert_not_awaited()
 
     async def test_after_cleanup_validates_boundary_and_uses_registry_range(self):
         with TemporaryDirectory() as directory:
@@ -453,6 +486,20 @@ class CleanupCommandAdapterTests(unittest.IsolatedAsyncioTestCase):
             with mock.patch.object(module.cleanup_operations, "cleanup_before", return_value=result) as operation:
                 await module.NHModeration.cleanup_before.callback(cog, ctx, arguments="25")
                 operation.assert_awaited_once_with(registry, ctx, 12345678901234567, 25, delete_pinned=False)
+
+    def test_reply_boundaries_do_not_turn_numeric_tokens_into_pin_flags(self):
+        with loaded_nhmoderation() as module:
+            ctx = SimpleNamespace(
+                message=SimpleNamespace(reference=SimpleNamespace(message_id=12345678901234567)),
+                clean_prefix="!",
+            )
+            explicit = 23456789012345678
+            self.assertEqual(module.parse_before_arguments(ctx, f"{explicit} 1"), (explicit, 1, False))
+            self.assertEqual(module.parse_after_arguments(ctx, "true"),
+                             (12345678901234567, True))
+            self.assertEqual(module.parse_after_arguments(ctx, f"{explicit} 1"), (explicit, True))
+            with self.assertRaisesRegex(module.commands.UserFeedbackCheckFailure, "valid message ID"):
+                module.parse_after_arguments(ctx, "1")
 
     async def test_cleanup_rejects_out_of_range_count(self):
         with TemporaryDirectory() as directory:

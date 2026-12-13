@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
+from importlib.machinery import ModuleSpec
 from typing import Any
 
 from NHCogs.messages import message as msg
@@ -10,6 +11,10 @@ OFFICIAL_COG_MODULE = "redbot.cogs.cleanup.cleanup"
 
 
 class CleanupReplacementError(RuntimeError):
+    pass
+
+
+class CleanupRollbackError(CleanupReplacementError):
     pass
 
 
@@ -39,37 +44,56 @@ async def register_cleanup_owner(
         _verify_command(bot, runtime)
         return True
 
-    package_was_loaded = "cleanup" in await bot._config.packages()
-    extension_was_loaded = bot.extensions.get("cleanup") is not None
+    packages = await bot._config.packages()
+    extension = bot.extensions.get("cleanup")
+    spec = None
+    if extension is not None:
+        spec = getattr(extension, "__spec__", None)
+        if spec is None:
+            spec = await bot._cog_mgr.find_cog("cleanup")
+        if not isinstance(spec, ModuleSpec) or spec.name != OFFICIAL_EXTENSION_MODULE:
+            raise CleanupReplacementError(msg("cleanup.lifecycle.missing_spec"))
+
     try:
-        await bot.add_loaded_package("NHCogs")
-        await bot.remove_loaded_package("cleanup")
-        if "cleanup" in await bot._config.packages():
-            raise CleanupReplacementError(msg("cleanup.lifecycle.package_still_loaded"))
-        if extension_was_loaded:
+        if "cleanup" in packages:
+            await bot.remove_loaded_package("cleanup")
+            if "cleanup" in await bot._config.packages():
+                raise CleanupReplacementError(msg("cleanup.lifecycle.package_still_loaded"))
+        if spec is not None:
             await bot.unload_extension("cleanup")
             if bot.extensions.get("cleanup") is not None:
                 raise CleanupReplacementError(msg("cleanup.lifecycle.unload_failed"))
         if await add_cog():
             _verify_command(bot, runtime)
+            if "NHCogs" not in packages:
+                await bot.add_loaded_package("NHCogs")
             return True
     except BaseException:
-        await _rollback(bot, runtime, package_was_loaded, extension_was_loaded)
+        await _rollback(bot, runtime, packages, spec)
         raise
-    await _rollback(bot, runtime, package_was_loaded, extension_was_loaded)
+    await _rollback(bot, runtime, packages, spec)
     return False
 
 
-async def _rollback(bot, runtime, package_was_loaded, extension_was_loaded) -> None:
+async def _rollback(bot, runtime, packages, spec) -> None:
+    failure = None
     try:
         if bot.get_cog(runtime.qualified_name) is runtime:
             await bot.remove_cog(runtime.qualified_name)
-        if extension_was_loaded and bot.extensions.get("cleanup") is None:
-            await bot.load_extension("cleanup")
-        if package_was_loaded and "cleanup" not in await bot._config.packages():
-            await bot.add_loaded_package("cleanup")
+        if spec is not None and bot.extensions.get("cleanup") is None:
+            await bot.load_extension(spec)
     except Exception as error:
-        raise CleanupReplacementError(msg("cleanup.lifecycle.rollback_failed")) from error
+        failure = error
+    try:
+        current = await bot._config.packages()
+        if "cleanup" in packages and "cleanup" not in current:
+            await bot.add_loaded_package("cleanup")
+        if "NHCogs" not in packages and "NHCogs" in current:
+            await bot.remove_loaded_package("NHCogs")
+    except Exception as error:
+        failure = failure or error
+    if failure is not None:
+        raise CleanupRollbackError(msg("cleanup.lifecycle.rollback_failed")) from failure
 
 
 def _verify_command(bot, runtime) -> None:

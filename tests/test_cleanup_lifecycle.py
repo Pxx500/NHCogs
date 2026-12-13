@@ -2,6 +2,7 @@ import importlib.util
 import sys
 import types
 import unittest
+from importlib.machinery import ModuleSpec
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -49,6 +50,7 @@ class PackageConfig:
 class Bot:
     def __init__(self):
         official_extension = types.ModuleType("redbot.cogs.cleanup")
+        official_extension.__spec__ = ModuleSpec(official_extension.__name__, None)
         official_type = type("OfficialCleanup", (), {})
         official_type.__module__ = "redbot.cogs.cleanup.cleanup"
         official = official_type()
@@ -75,9 +77,11 @@ class Bot:
         self.cogs.pop("Cleanup", None)
         self.commands.pop("cleanup", None)
 
-    async def load_extension(self, name):
+    async def load_extension(self, spec):
+        name = spec.name.split(".")[-1]
         self.events.append(("load", name))
-        official_extension = types.ModuleType("redbot.cogs.cleanup")
+        official_extension = types.ModuleType(spec.name)
+        official_extension.__spec__ = spec
         official_type = type("OfficialCleanup", (), {})
         official_type.__module__ = "redbot.cogs.cleanup.cleanup"
         official = official_type()
@@ -112,7 +116,6 @@ class CleanupReplacementTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             bot.events,
             [
-                ("add package", "NHCogs"),
                 ("remove package", "cleanup"),
                 ("unload", "cleanup"),
                 ("add cog", "NHModeration"),
@@ -181,6 +184,24 @@ class CleanupReplacementTests(unittest.IsolatedAsyncioTestCase):
             "redbot.cogs.cleanup.cleanup",
         )
         self.assertIs(bot.get_command("cleanup").cog, bot.get_cog("Cleanup"))
+
+    async def test_autoload_returns_even_if_restoring_runtime_fails(self):
+        bot = Bot()
+        bot.packages.remove("NHCogs")
+
+        async def fail_registration(runtime):
+            raise RuntimeError("registration failed")
+
+        async def fail_restore(spec):
+            self.assertEqual(spec.name, "redbot.cogs.cleanup")
+            raise RuntimeError("runtime restore failed")
+
+        bot.add_cog = fail_registration
+        bot.load_extension = fail_restore
+        with self.assertRaises(lifecycle.CleanupRollbackError):
+            await activate(bot, ModerationCog())
+        self.assertIn("cleanup", bot.packages)
+        self.assertNotIn("NHCogs", bot.packages)
 
 
 if __name__ == "__main__":

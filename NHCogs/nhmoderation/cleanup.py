@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
@@ -59,13 +59,22 @@ def _is_stale_batch_error(error: discord.HTTPException) -> bool:
     return getattr(error, "status", None) == HTTP_BAD_REQUEST
 
 
-async def _delete_individually(bot, registry, messages) -> tuple[int, int, int]:
+async def _delete_if_allowed(allowed, operation, /, *args, **kwargs) -> bool:
+    if allowed is not None and not allowed():
+        return False
+    await operation(*args, **kwargs)
+    return True
+
+
+async def _delete_individually(bot, registry, messages, allowed) -> tuple[int, int, int]:
     deleted = missing = failed = 0
     for record, partial in messages:
         try:
-            await for_bot(bot).run_scoped(
-                Priority.BACKGROUND, ("delete-message", record.channel_id), partial.delete
-            )
+            if not await for_bot(bot).run_scoped(
+                Priority.BACKGROUND, ("delete-message", record.channel_id),
+                _delete_if_allowed, allowed, partial.delete,
+            ):
+                break
         except discord.NotFound:
             missing += 1
             await registry.forget(record.message_id)
@@ -82,9 +91,11 @@ async def _delete_channel_records(
     registry,
     channel,
     records: Iterable[MessageRecord],
+    *,
+    allowed: Callable[[], bool] | None = None,
 ) -> tuple[int, int, int]:
     records = tuple(records)
-    if not records:
+    if not records or (allowed is not None and not allowed()):
         return 0, 0, 0
     if not _can_delete(channel, channel.guild):
         return 0, 0, len(records)
@@ -98,11 +109,12 @@ async def _delete_channel_records(
         batch = records[offset : offset + BULK_DELETE_LIMIT]
         messages = tuple((record, get_partial_message(record.message_id)) for record in batch)
         try:
-            await for_bot(bot).run_scoped(
-                Priority.BACKGROUND, ("bulk-delete", channel.id), delete_messages,
-                tuple(partial for _, partial in messages),
-                reason=DELETE_REASON,
-            )
+            if not await for_bot(bot).run_scoped(
+                Priority.BACKGROUND, ("bulk-delete", channel.id),
+                _delete_if_allowed, allowed, delete_messages,
+                tuple(partial for _, partial in messages), reason=DELETE_REASON,
+            ):
+                break
         except discord.NotFound:
             await registry.forget_many(tuple(record.message_id for record in batch))
             outcomes = (0, len(batch), 0)
@@ -110,7 +122,7 @@ async def _delete_channel_records(
             outcomes = (0, 0, len(batch))
         except discord.HTTPException as error:
             outcomes = (
-                await _delete_individually(bot, registry, messages)
+                await _delete_individually(bot, registry, messages, allowed)
                 if _is_stale_batch_error(error)
                 else (0, 0, len(batch))
             )
@@ -189,14 +201,56 @@ async def cleanup_channel(registry, ctx, count: int) -> CleanupResult:
     return await _finish_channel_cleanup(registry, ctx, records, count)
 
 
+def _public_channel(guild, channel, *, when_unknown: bool = False) -> bool:
+    if channel is None:
+        return when_unknown
+    if isinstance(channel, discord.Thread) and channel.is_private():
+        return False
+    try:
+        return channel.permissions_for(guild.default_role).view_channel
+    except discord.ClientException:
+        return when_unknown
+
+
+def _can_clean_user_in_channel(ctx, channel, *, public_only: bool) -> bool:
+    if channel is None:
+        return False
+    guild = ctx.guild
+    author = guild.get_member(ctx.author.id)
+    if author is None:
+        return False
+    try:
+        permissions = channel.permissions_for(author)
+    except discord.ClientException:
+        return False
+    if not permissions.view_channel or not permissions.manage_messages:
+        return False
+    if (
+        isinstance(channel, discord.Thread)
+        and channel.is_private()
+        and not permissions.manage_threads
+        and not any(member.id == author.id for member in channel.members)
+    ):
+        return False
+    return not public_only or _public_channel(guild, channel)
+
+
 async def cleanup_user(registry, ctx, user_id: int, count: int) -> CleanupResult:
     _validate_count(count)
+    guild = ctx.guild
+    public_only = _public_channel(guild, ctx.channel, when_unknown=True)
+    channel_ids = tuple(
+        channel.id
+        for channel in (*guild.channels, *guild.threads)
+        if _can_clean_user_in_channel(ctx, channel, public_only=public_only)
+    )
     records = await registry.recent_by_author(
-        ctx.guild.id,
+        guild.id,
         user_id,
         limit=count,
         since_utc=_retention_cutoff(),
         before_message_id=ctx.message.id,
+        channel_ids=channel_ids,
     )
     by_channel: dict[int, list[MessageRecord]] = defaultdict(list)
     for record in records:
@@ -204,16 +258,23 @@ async def cleanup_user(registry, ctx, user_id: int, count: int) -> CleanupResult
 
     deleted = missing = failed = 0
     for channel_id, channel_records in by_channel.items():
-        channel = ctx.guild.get_channel(channel_id) or ctx.guild.get_thread(channel_id)
-        if channel is None:
-            failed += len(channel_records)
-            continue
-        outcomes = await _delete_channel_records(ctx.bot, registry, channel, channel_records)
+        channel = guild.get_channel_or_thread(channel_id)
+
+        def allowed(channel_id=channel_id):
+            current_invocation = guild.get_channel_or_thread(ctx.channel.id)
+            public_result = public_only or _public_channel(guild, current_invocation, when_unknown=True)
+            return current_invocation is not None and _can_clean_user_in_channel(
+                ctx, guild.get_channel_or_thread(channel_id), public_only=public_result,
+            )
+
+        outcomes = await _delete_channel_records(
+            ctx.bot, registry, channel, channel_records, allowed=allowed,
+        )
         deleted += outcomes[0]
         missing += outcomes[1]
         failed += outcomes[2]
     await _delete_invocation(ctx.bot, registry, ctx.message)
-    return _result(count, len(records), deleted, missing, failed)
+    return _result(count, deleted + missing + failed, deleted, missing, failed)
 
 
 async def cleanup_after(

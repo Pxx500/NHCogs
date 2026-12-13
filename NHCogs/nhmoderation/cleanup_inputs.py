@@ -13,15 +13,31 @@ TRUE_VALUES = frozenset({"1", "yes", "y", "true", "t", "on", "enable", "enabled"
 FALSE_VALUES = frozenset({"0", "no", "n", "false", "f", "off", "disable", "disabled"})
 
 
-def parse_raw_message_id(argument: str) -> int:
-    if (
+def _is_message_id(argument: str) -> bool:
+    return (
         argument.isascii()
         and argument.isdigit()
         and MIN_SNOWFLAKE_DIGITS <= len(argument) <= MAX_SNOWFLAKE_DIGITS
-        and int(argument) < SNOWFLAKE_THRESHOLD
-    ):
+        and 0 < int(argument) < SNOWFLAKE_THRESHOLD
+    )
+
+
+def parse_raw_message_id(argument: str) -> int:
+    if _is_message_id(argument):
         return int(argument)
     raise ValueError(msg("cleanup.converters.invalid_message_id", argument=argument))
+
+
+def parse_after_arguments(ctx: commands.Context, arguments: str) -> tuple[int, bool]:
+    parts = arguments.split()
+    if not parts:
+        return resolve_boundary_id(ctx, None), False
+    if len(parts) == 1 and parts[0].casefold() in (TRUE_VALUES | FALSE_VALUES) - {"0", "1"}:
+        return resolve_boundary_id(ctx, None), _parse_bool(parts[0])
+    if len(parts) > BOUNDARY_AND_COUNT_ARGUMENTS:
+        raise commands.UserFeedbackCheckFailure(msg("cleanup.cog.after_usage", prefix=ctx.clean_prefix))
+    boundary = _parse_boundary(parts[0])
+    return boundary, _parse_bool(parts[1]) if len(parts) == BOUNDARY_AND_COUNT_ARGUMENTS else False
 
 
 class RawMessageId(commands.Converter):
@@ -43,6 +59,7 @@ def parse_before_arguments(
     if (
         has_reply
         and len(parts) == BOUNDARY_AND_COUNT_ARGUMENTS
+        and not _is_message_id(parts[0])
         and parts[1].casefold() in TRUE_VALUES | FALSE_VALUES
     ):
         return (
@@ -55,15 +72,18 @@ def parse_before_arguments(
         BOUNDARY_COUNT_AND_FLAG_ARGUMENTS,
     }:
         raise commands.UserFeedbackCheckFailure(msg("cleanup.cog.before_usage", prefix=ctx.clean_prefix))
-    try:
-        boundary_id = parse_raw_message_id(parts[0])
-    except ValueError as error:
-        raise commands.UserFeedbackCheckFailure(str(error)) from error
     return (
-        boundary_id,
+        _parse_boundary(parts[0]),
         _parse_count(parts[1]),
         _parse_bool(parts[2]) if len(parts) == BOUNDARY_COUNT_AND_FLAG_ARGUMENTS else False,
     )
+
+
+def _parse_boundary(argument: str) -> int:
+    try:
+        return parse_raw_message_id(argument)
+    except ValueError as error:
+        raise commands.UserFeedbackCheckFailure(str(error)) from error
 
 
 def _parse_count(argument: str) -> int:
