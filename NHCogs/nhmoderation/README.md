@@ -92,6 +92,20 @@ The importer reads the ModLog, Warnings, Mutes and Mod settings files. It stores
 
 The import runs offline. It records historical data and rebuilds BanChart without sending messages or applying sanctions. Repeating the same snapshot preserves local edits and deleted cases. For a different snapshot, start from a fresh database copy. Review unresolved reversal numbers in `moderation_case_numbers` where `match_kind = 'unresolved'`. The original events remain available in `moderation_case_events` under the same guild and number.
 
+## Case history
+
+The case commands use the imported SQLite ledger. They require Manage Messages in a channel hidden from `@everyone`. Run the offline case import before activation. At cutover, unload the previous owners of `[p]case` and `[p]read` (ModLog and CaseReader), then reload NHCogs. If the import is absent or a case command name is already taken, NHModeration skips all three top-level case commands so its other features can load.
+
+| Command | Behavior |
+| --- | --- |
+| `[p]case <case_id>` | Show the original sanction, moderator, dates and linked events. A linked reversal number opens the original case. An unresolved reversal shows its own record |
+| `[p]read <user> [action]` | Accept a user mention or numeric ID. Show the newest cases first with complete reasons. Optionally filter by `warn`, `mute`, `ban` or `kick`. Long histories use consecutive text messages |
+| `[p]delcase <case_id> [reason]` | Preview a completed, lifted or inactive case and its linked events. The invoking moderator has 60 seconds to confirm permanent removal from ordinary history and statistics |
+
+Deletion preserves the case numbers, records the moderator, time and optional reason, and queues removal of the linked transparency posts. Active and uncertain sanctions are protected. The bot needs access to the original channels and Manage Messages to remove another author's posts. Pending removals survive restart. Inspect individual outcomes with `[p]nhmod history deleted <case_id>`. A missing address or a failed Discord removal leaves the case deleted locally. Historical evidence remains in the private export.
+
+The ledger reflects the imported snapshot. BanChart continues to reconcile live ban observations independently. The offline import does not enable live creation of additional cases.
+
 ## BanChart
 
 ```ini
@@ -145,7 +159,9 @@ Names are resolved only from the Discord cache. The command does not call `fetch
 | `[p]nhmod audit ignore moderators` | List ignored moderators in a private channel |
 | `[p]nhmod audit ignore moderators add <user>` | Ignore a moderator by mention or ID |
 | `[p]nhmod audit ignore moderators remove <user>` | Stop ignoring a moderator |
-| `[p]nhmod history` | Show the stored-history export command |
+| `[p]nhmod history` | Show private history and export commands |
+| `[p]nhmod history deleted` | List deleted cases, newest deletion first, including the deleting moderator and reason |
+| `[p]nhmod history deleted <case_id>` | Review a deleted case by its original or linked number, including removal status for each post |
 | `[p]nhmod history export` | Export stored ban, detection, JoinWatch and retained join records as a private ZIP |
 | `[p]nhmod filter` | Show all filter commands and configured groups |
 | `[p]nhmod filter create <group>` | Create an empty group in all-channel mode |

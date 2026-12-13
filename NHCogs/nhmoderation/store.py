@@ -701,6 +701,117 @@ class ModerationStore:
                 (guild_id, checkpoint, projection_version),
             )
 
+    def has_case_import(self) -> bool:
+        with closing(self._connect()) as db:
+            return db.execute("SELECT 1 FROM moderation_case_imports LIMIT 1").fetchone() is not None
+
+    def member_cases(self, guild_id: int, target_id: int) -> list[sqlite3.Row]:
+        with closing(self._connect()) as db:
+            return db.execute(
+                """SELECT case_number, started_at, action, status, reason
+                   FROM moderation_cases
+                   WHERE guild_id = ? AND target_id = ? AND deleted_at IS NULL
+                   ORDER BY started_at DESC, case_number DESC""",
+                (guild_id, target_id),
+            ).fetchall()
+
+    def deleted_cases(self, guild_id: int) -> list[sqlite3.Row]:
+        with closing(self._connect()) as db:
+            return db.execute(
+                """SELECT c.case_number, c.action, c.target_id, c.deleted_at,
+                          e.actor_id, e.reason
+                   FROM moderation_cases c JOIN moderation_case_events e
+                     ON e.guild_id = c.guild_id AND e.number = c.case_number
+                   WHERE c.guild_id = ? AND c.deleted_at IS NOT NULL AND e.event_type = 'deleted'
+                   ORDER BY c.deleted_at DESC, c.case_number DESC""",
+                (guild_id,),
+            ).fetchall()
+
+    def case_detail(self, guild_id: int, number: int, deleted: bool) -> dict | None:
+        with closing(self._connect()) as db:
+            db.execute("BEGIN")
+            row = db.execute(
+                """SELECT n.match_kind, n.case_number AS original, c.*
+                   FROM moderation_case_numbers n LEFT JOIN moderation_cases c
+                     ON c.guild_id = n.guild_id AND c.case_number = n.case_number
+                   WHERE n.guild_id = ? AND n.number = ? AND (c.deleted_at IS NOT NULL) = ?""",
+                (guild_id, number, deleted),
+            ).fetchone()
+            if row is None:
+                return None
+            if row["original"] is None:
+                # An unresolved reversal has its own public number and no parent sanction
+                event = db.execute(
+                    """SELECT *, number AS case_number, event_type AS action,
+                              occurred_at AS started_at, actor_id AS moderator_id,
+                              'unresolved' AS status
+                       FROM moderation_case_events WHERE guild_id = ? AND number = ?""",
+                    (guild_id, number),
+                ).fetchone()
+                return dict(event, events=[], publications=[]) if event else None
+            key = (guild_id, row["original"])
+            events = db.execute(
+                """SELECT e.*, n.match_kind FROM moderation_case_numbers n
+                   JOIN moderation_case_events e USING (guild_id, number)
+                   WHERE n.guild_id = ? AND n.case_number = ?
+                   ORDER BY e.occurred_at, e.event_id""", key,
+            ).fetchall()
+            publications = db.execute(
+                """SELECT p.* FROM moderation_case_numbers n
+                   JOIN moderation_publications p USING (guild_id, number)
+                   WHERE n.guild_id = ? AND n.case_number = ? ORDER BY p.number""", key,
+            ).fetchall()
+            return dict(row, events=events, publications=publications)
+
+    def delete_case(
+        self, guild_id: int, number: int, revision: int, actor: int, reason: str | None,
+    ) -> bool:
+        now = datetime.now(timezone.utc).timestamp()
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            changed = db.execute(
+                """UPDATE moderation_cases SET deleted_at = ?, revision = revision + 1
+                   WHERE guild_id = ? AND case_number = ? AND revision = ?
+                     AND status IN ('completed', 'lifted', 'inactive') AND deleted_at IS NULL""",
+                (now, guild_id, number, revision),
+            )
+            if not changed.rowcount:
+                return False
+            db.execute(
+                """INSERT INTO moderation_case_events
+                     (guild_id, number, event_type, occurred_at, target_id, actor_id, reason)
+                   SELECT guild_id, case_number, 'deleted', ?, target_id, ?, ?
+                   FROM moderation_cases WHERE guild_id = ? AND case_number = ?""",
+                (now, actor, reason, guild_id, number),
+            )
+            db.execute(
+                """UPDATE moderation_publications SET state = CASE
+                       WHEN message_id IS NULL OR channel_id IS NULL THEN 'missing'
+                       ELSE 'removing' END
+                   WHERE guild_id = ? AND number IN (
+                       SELECT number FROM moderation_case_numbers
+                       WHERE guild_id = ? AND case_number = ?
+                   )""",
+                (guild_id, guild_id, number),
+            )
+            return True
+
+    def pending_removals(self) -> list[sqlite3.Row]:
+        with closing(self._connect()) as db:
+            return db.execute(
+                """SELECT guild_id, number, channel_id, message_id
+                   FROM moderation_publications WHERE state = 'removing'"""
+            ).fetchall()
+
+    def finish_removal(self, post: sqlite3.Row, state: str) -> None:
+        with closing(self._connect()) as db, db:
+            db.execute(
+                """UPDATE moderation_publications SET state = ?
+                   WHERE guild_id = ? AND number = ? AND channel_id = ? AND message_id = ?
+                     AND state = 'removing'""",
+                (state, post["guild_id"], post["number"], post["channel_id"], post["message_id"]),
+            )
+
     async def chart_rows(
         self, guild_id: int, since: datetime | None, include_automation: bool
     ) -> list[sqlite3.Row]:
@@ -715,6 +826,16 @@ class ModerationStore:
             "guild_id = ?",
             "action_kind IN ('ban', 'tempban')",
             "occurred_at IS NOT NULL",
+            # Look up the indexed integer key and require a canonical Red case number
+            """NOT EXISTS (
+                SELECT 1 FROM moderation_action_observations link
+                JOIN moderation_observations o USING (observation_id)
+                JOIN moderation_cases c ON c.guild_id = o.guild_id
+                    AND c.case_number = CAST(o.source_key AS INTEGER)
+                    AND CAST(c.case_number AS TEXT) = o.source_key
+                WHERE link.action_id = moderation_actions.action_id
+                    AND o.source_kind = 'red_modlog' AND c.deleted_at IS NOT NULL
+            )""",
         ]
         params: list[object] = [guild_id]
         if since is not None:

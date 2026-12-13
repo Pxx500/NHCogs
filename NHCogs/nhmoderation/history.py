@@ -16,17 +16,26 @@ from .models import (
     StoredObservation,
     SynchronizationState,
 )
-from .projection import PROJECTION_VERSION, project_actions
+from .projection import BAN_ACTIONS, PROJECTION_VERSION, project_actions
 from .store import ModerationStore
+
+CASE_FILTERS = {
+    "warn": {"warning"},
+    "kick": {"kick"},
+    "ban": BAN_ACTIONS | {"softban"},
+    "mute": {"smute", "cmute", "vmute", "voiceban", "timeout"},
+}
 
 
 class NHModerationHistory:
     def __init__(self, database_path: Path):
         self._store = ModerationStore(database_path)
+        self.cases_imported = False
         self._guild_locks: defaultdict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
 
     async def initialize(self) -> None:
         await self._store.initialize()
+        self.cases_imported = await asyncio.to_thread(self._store.has_case_import)
         for guild_id in await self._store.guilds_needing_projection(
             PROJECTION_VERSION
         ):
@@ -132,6 +141,31 @@ class NHModerationHistory:
         observations = await self._store.observations(guild_id)
         actions = await asyncio.to_thread(project_actions, observations)
         await self._store.replace_projection(guild_id, actions, PROJECTION_VERSION)
+
+    async def member_cases(self, guild_id: int, target_id: int, action: str | None):
+        rows = await asyncio.to_thread(self._store.member_cases, guild_id, target_id)
+        if action is None:
+            return rows
+        return [row for row in rows if row["action"] in CASE_FILTERS[action]]
+
+    async def case_detail(self, guild_id: int, number: int, *, deleted: bool = False):
+        return await asyncio.to_thread(self._store.case_detail, guild_id, number, deleted)
+
+    async def deleted_cases(self, guild_id: int):
+        return await asyncio.to_thread(self._store.deleted_cases, guild_id)
+
+    async def delete_case(self, case: dict, moderator_id: int, reason: str | None) -> bool:
+        async with self._guild_locks[case["guild_id"]]:
+            return await asyncio.to_thread(
+                self._store.delete_case, case["guild_id"], case["case_number"],
+                case["revision"], moderator_id, reason,
+            )
+
+    async def pending_removals(self):
+        return await asyncio.to_thread(self._store.pending_removals)
+
+    async def finish_removal(self, post, state: str) -> None:
+        await asyncio.to_thread(self._store.finish_removal, post, state)
 
     async def get_ban_chart(self, query: BanChartQuery) -> BanChartData:
         rows = await self._store.chart_rows(

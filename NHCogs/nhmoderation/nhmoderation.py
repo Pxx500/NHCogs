@@ -35,8 +35,10 @@ from ..command_overview import (
 )
 from ..gateway_capabilities import available
 from ..operational_errors import OperationalFailure
+from ..operational_support import stored_user_id
 from ..ranked_donut_chart import render_ranked_donut_chart
 from ..settings_store import GallerySettings, ReactionPresetSettings, resolve_settings_store
+from . import case_messages
 from .audit import (
     BOT_EVENTS,
     DEFAULT_COMMAND_LEVELS,
@@ -45,8 +47,10 @@ from .audit import (
     MEMBER_OPTIONS,
     AuditLog,
 )
+from .case_deletion import CaseRemovals, DeleteCaseView
+from .case_messages import text as case_text
 from .command_inputs import parse_banchart_arguments
-from .history import NHModerationHistory
+from .history import CASE_FILTERS, NHModerationHistory
 from .history_export import write_archive
 from .models import BanChartQuery, ModerationObservation
 from .notices import MAX_NOTICE_LENGTH, ChannelNotices, NoticePreview, require_notice_permissions
@@ -67,6 +71,8 @@ from .synchronization import (
 
 log = logging.getLogger("red.NHModeration")
 SQLITE_INTEGER_BITS = 63
+MAX_MENTION_LENGTH = 24
+CASE_COMMANDS = {"case", "read", "delcase"}
 UNKNOWN_EMOJI_ERROR = 10014
 AUDIT_BATCH_SIZE = 100
 # The phrase filter uses this exact title to exempt the bot's configuration output
@@ -103,6 +109,14 @@ def gallery_message_text(message: discord.Message, bot_user: discord.ClientUser 
     if not content and len(message.components) == 1 and isinstance(message.components[0], discord.TextDisplay):
         return message.components[0].content
     return content
+
+
+def _case_number(token: str) -> int:
+    if token.isascii() and token.isdigit() and len(token) <= MAX_MENTION_LENGTH:
+        number = int(token)
+        if 0 < number < 1 << SQLITE_INTEGER_BITS:
+            return number
+    raise commands.BadArgument(case_text("invalid_number"))
 
 
 def _require_private_audit_channel(ctx: commands.Context) -> bool:
@@ -144,6 +158,9 @@ class NHModeration(commands.Cog):
         )
         database_path = cog_data_path(self) / "moderation.sqlite"
         self.history = NHModerationHistory(database_path)
+        self._registered_commands = self.__cog_commands__
+        self.case_removals = CaseRemovals(self)
+        self._removal_task: asyncio.Task | None = None
         self.audit = AuditLog(self, database_path)
         self._operational_errors = support.operational_errors
         self._synchronizer: ModerationSynchronizer | None = None
@@ -166,6 +183,15 @@ class NHModeration(commands.Cog):
 
     async def cog_load(self) -> None:
         await self.history.initialize()
+        # Red binds prefix commands after cog_load. Keep case activation atomic at cutover.
+        imported = self.history.cases_imported
+        self.__cog_commands__ = self._registered_commands
+        if not imported or any(self.bot.get_command(name) for name in CASE_COMMANDS):
+            if imported:
+                log.warning("Case commands unavailable until conflicting commands are unloaded and NHCogs reloads")
+            self.__cog_commands__ = tuple(
+                cmd for cmd in self.__cog_commands__ if cmd.qualified_name not in CASE_COMMANDS
+            )
         await self._settings_store.initialize()
         await self.config.migrate_from_red_config(self._legacy_config)
         self._galleries = await self._settings_store.load_galleries()
@@ -199,6 +225,10 @@ class NHModeration(commands.Cog):
             self.audit.refresh_invites(), name="nhmoderation-audit-invites"
         )
         await self.audit.start_delivery()
+        if imported:
+            self._removal_task = asyncio.create_task(
+                self.case_removals.run(), name="nhmoderation-case-removals"
+            )
 
     async def cog_unload(self) -> None:
         await self.audit.stop_delivery()
@@ -207,6 +237,7 @@ class NHModeration(commands.Cog):
             task
             for task in (
                 self._scheduler_task,
+                getattr(self, "_removal_task", None),
                 self._startup_task,
                 self._gateway_catchup_task,
                 self._audit_invites_task,
@@ -220,6 +251,7 @@ class NHModeration(commands.Cog):
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._scheduler_task = None
+        self._removal_task = None
         self._startup_task = None
         self._gateway_catchup_task = None
         self._audit_invites_task = None
@@ -614,12 +646,12 @@ class NHModeration(commands.Cog):
         command = ctx.command
         if (
             command is not None
-            and command.qualified_name.startswith("nhmod audit ")
+            and (command.qualified_name.startswith("nhmod audit ") or command.qualified_name in CASE_COMMANDS)
             and isinstance(error, commands.MissingRequiredArgument)
         ):
             prefix = f"{ctx.clean_prefix}{command.qualified_name}"
             usage = f"{prefix} {public_usage(command)}"
-            read_usage = command.extras.get("read_usage")
+            read_usage = getattr(command, "extras", {}).get("read_usage")
             template = "shared.command_overview.invocation"
             replies = [catalog_text(template, usage=usage, description=command.short_doc)]
             if read_usage:
@@ -1801,12 +1833,98 @@ class NHModeration(commands.Cog):
             else:
                 self._reaction_presets[guild_id] = updated
 
+    @commands.command(name="case", usage="<case_id>")
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("nhmoderation.help.case")
+    async def case(self, ctx: commands.Context, *, case_id: str) -> None:
+        self._require_private_channel(ctx)
+        await self._show_case(ctx, case_id, deleted=False)
+
+    async def _show_case(self, ctx, case_id: str, *, deleted: bool) -> None:
+        detail = await self.history.case_detail(ctx.guild.id, _case_number(case_id), deleted=deleted)
+        if not detail:
+            raise commands.UserFeedbackCheckFailure(case_text("no_match" if deleted else "not_found"))
+        for embed in case_messages.case_embeds(ctx, detail):
+            await send_private_reply(ctx, embed=embed, allowed_mentions=discord.AllowedMentions.none())
+
+    @commands.command(name="read", usage="<user> [action]")
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("nhmoderation.help.read")
+    async def read(self, ctx: commands.Context, user: str, *, action: str = "") -> None:
+        self._require_private_channel(ctx)
+        if not user.isascii() or len(user) > MAX_MENTION_LENGTH:
+            raise commands.BadArgument(catalog_text("shared.operational_support.invalid_user"))
+        user_id = stored_user_id(user)
+        if not 0 < user_id < 1 << SQLITE_INTEGER_BITS:
+            raise commands.BadArgument(catalog_text("shared.operational_support.invalid_user"))
+        action = action.strip().casefold()
+        if action and action not in CASE_FILTERS:
+            raise commands.BadArgument(case_text("invalid_filter"))
+        rows = await self.history.member_cases(ctx.guild.id, user_id, action or None)
+        lines = case_messages.history_lines(rows) if rows else [case_text("empty")]
+        await self._send_case_lines(ctx, lines)
+
+    @staticmethod
+    async def _send_case_lines(ctx: commands.Context, lines) -> None:
+        for page in case_messages.pack(lines):
+            await send_private_reply(
+                ctx, page, suppress_embeds=True, allowed_mentions=discord.AllowedMentions.none()
+            )
+
+    @commands.command(name="delcase", usage="<case_id> [reason]")
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("nhmoderation.help.delcase")
+    async def delcase(self, ctx: commands.Context, case_id: str, *, reason: str = "") -> None:
+        self._require_private_channel(ctx)
+        detail = await self.history.case_detail(ctx.guild.id, _case_number(case_id))
+        if not detail:
+            raise commands.UserFeedbackCheckFailure(case_text("not_found"))
+        if detail["status"] == "active":
+            key = {
+                "warning": "active_warning", "smute": "active_mute",
+                "ban": "active_ban", "tempban": "active_ban",
+            }.get(detail["action"], "active")
+            raise commands.UserFeedbackCheckFailure(case_text(key, prefix=ctx.clean_prefix))
+        if detail["status"] not in {"completed", "lifted", "inactive"}:
+            raise commands.UserFeedbackCheckFailure(case_text("unsafe"))
+        prompt = case_text("confirm", number=detail["case_number"])
+        if reason:
+            prompt += "\n" + case_text("confirm_reason", reason=reason)
+        view = DeleteCaseView(self, ctx, detail, reason or None)
+        previews = list(case_messages.case_embeds(ctx, detail))
+        if len(prompt) > case_messages.MESSAGE_LIMIT:
+            previews.append(discord.Embed(description=prompt))
+            prompt = None
+        for embed in previews[:-1]:
+            await send_private_reply(ctx, embed=embed, allowed_mentions=discord.AllowedMentions.none())
+        view.prompt = await send_private_reply(
+            ctx, prompt, embed=previews[-1], view=view, allowed_mentions=discord.AllowedMentions.none(),
+        )
+
     @nhmod.group(name="history", invoke_without_command=True)
     @commands.has_permissions(manage_messages=True)
     @message_doc("nhmoderation.help.nhmod_history")
     async def nhmod_history(self, ctx: commands.Context) -> None:
         self._require_private_channel(ctx)
         await send_group_overview(ctx)
+
+    @nhmod_history.command(
+        name="deleted", usage="[case_id]",
+    )
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("nhmoderation.help.history_deleted")
+    async def nhmod_history_deleted(self, ctx: commands.Context, *, case_id: str = "") -> None:
+        self._require_private_channel(ctx)
+        if case_id:
+            await self._show_case(ctx, case_id, deleted=True)
+            return
+        rows = await self.history.deleted_cases(ctx.guild.id)
+        lines = case_messages.deleted_lines(ctx, rows) if rows else [case_text("none_deleted")]
+        await self._send_case_lines(ctx, lines)
 
     @nhmod_history.command(name="export")
     @message_doc("nhmoderation.help.nhmod_history_export")
