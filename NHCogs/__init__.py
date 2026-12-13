@@ -112,7 +112,7 @@ async def _load_custom_commands(bot: Red, support):
     return custom_commands
 
 
-async def _load_nhmoderation(bot: Red, support, honeypot):
+async def _load_nhmoderation(bot: Red, support):
     try:
         module = import_module(".nhmoderation", __name__)
         runtime = module.NHModeration(bot, support)
@@ -124,24 +124,18 @@ async def _load_nhmoderation(bot: Red, support, honeypot):
     async def add_cog() -> bool:
         return await _add_subcog(bot, runtime, "NHModeration")
 
-    if honeypot is None:
-        runtime.disable_cleanup_commands()
-        return runtime if await add_cog() else None
-
     cleanup = import_module(".cleanup", __name__)
     try:
-        cleanup.assert_safe_to_replace(bot, runtime)
-    except cleanup.CleanupReplacementError as error:
+        return runtime if await cleanup.register_cleanup_owner(bot, runtime, add_cog) else None
+    except cleanup.CleanupRollbackError as error:
+        log.exception("NHCogs could not restore official Cleanup after replacement failed")
+        await _report_suite_failure(bot, "Cleanup", "restore official Cleanup", error)
+        return None
+    except Exception as error:
         log.warning("NHCogs cannot register Cleanup commands: %s", error)
-        await _report_suite_failure(bot, "Cleanup", "check command ownership", error)
+        await _report_suite_failure(bot, "Cleanup", "replace official Cleanup", error)
         runtime.disable_cleanup_commands()
         return runtime if await add_cog() else None
-    try:
-        return runtime if await cleanup.register_cleanup_owner(bot, runtime, add_cog) else None
-    except Exception as error:
-        log.exception("NHCogs subcog NHModeration failed to replace official Cleanup")
-        await _report_suite_failure(bot, "NHModeration", "replace official Cleanup", error)
-        return None
 
 
 async def _cleanup_cancelled_setup(bot: Red, loaded: list) -> None:
@@ -169,13 +163,13 @@ async def setup(bot: Red) -> None:
             loaded.append(traffic)
         if nhmisc := await _load_subcog(bot, ".nhmisc", "NHMisc", support):
             loaded.append(nhmisc)
+        if nhmoderation := await _load_nhmoderation(bot, support):
+            loaded.append(nhmoderation)
         honeypot = await _load_subcog(bot, ".honeypot", "Honeypot", support)
         if honeypot is not None:
             loaded.append(honeypot)
         if githubtickets := await _load_subcog(bot, ".githubtickets", "GitHubTickets", support):
             loaded.append(githubtickets)
-        if nhmoderation := await _load_nhmoderation(bot, support, honeypot):
-            loaded.append(nhmoderation)
         if triggers := await _load_subcog(bot, ".trigger", "MessageTriggers", support):
             loaded.append(triggers)
         if custom_commands := await _load_custom_commands(bot, support):

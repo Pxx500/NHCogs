@@ -904,9 +904,6 @@ this data to keep bound achievement roles and Gate progression consistent. It do
 store message content or usernames. Deleting an achievement permanently removes its
 definition and all associated award records.
 
-The cleanup commands do not add an NHMisc database. They delegate to Honeypot,
-which owns its 14-day Gateway-observed message registry and its privacy deletion.
-
 Operational error records store the guild, source, action, bounded error summary,
 exception type, first and last occurrence times, occurrence count, failure fingerprint,
 recovery state, and optional channel, thread, and message IDs. Tracebacks are attached to

@@ -148,20 +148,19 @@ def load_suite_module():
     honeypot = _stub_module("NHCogs.honeypot", Honeypot=StubHoneypot)
     cleanup = types.ModuleType("NHCogs.cleanup")
 
-    async def register_cleanup_owner(_bot, _runtime, add_cog):
-        return await add_cog()
-
-    class CleanupReplacementError(RuntimeError):
+    class CleanupRollbackError(RuntimeError):
         pass
 
-    def assert_cleanup_safe_to_replace(bot, _runtime):
+    async def register_cleanup_owner(bot, _runtime, add_cog):
         bot.cleanup_preflight_calls += 1
         if bot.failure == ("cleanup_preflight", "before"):
-            raise CleanupReplacementError("cleanup ownership conflict")
+            raise RuntimeError("cleanup ownership conflict")
+        if bot.failure == ("cleanup_unload", "before"):
+            raise RuntimeError("could not unload cleanup")
+        return await add_cog()
 
     cleanup.register_cleanup_owner = register_cleanup_owner
-    cleanup.assert_safe_to_replace = assert_cleanup_safe_to_replace
-    cleanup.CleanupReplacementError = CleanupReplacementError
+    cleanup.CleanupRollbackError = CleanupRollbackError
     githubtickets = _stub_module("NHCogs.githubtickets", GitHubTickets=StubGitHubTickets)
     nhmoderation = types.ModuleType("NHCogs.nhmoderation")
     nhmoderation.NHModeration = StubNHModeration
@@ -293,9 +292,9 @@ class NHCogsSuiteTests(unittest.IsolatedAsyncioTestCase):
                 "ConsoleDump",
                 "DiscordTraffic",
                 "NHMisc",
+                "NHModeration",
                 "Honeypot",
                 "GitHubTickets",
-                "NHModeration",
                 "MessageTriggers",
                 "CustomCommands",
             ],
@@ -369,6 +368,17 @@ class NHCogsSuiteTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("cleanup ownership conflict", "\n".join(captured.output))
         self.assertTrue(bot.cogs["NHModeration"].cleanup_disabled)
         self.assertEqual(bot.removed, [])
+
+    async def test_cleanup_replacement_failure_leaves_moderation_available(self):
+        with load_suite_module() as suite:
+            bot = FakeBot(("cleanup_unload", "before"))
+
+            with self.assertLogs("red.NHCogs", level="WARNING") as captured:
+                await suite.setup(bot)
+
+        self.assertIn("could not unload cleanup", "\n".join(captured.output))
+        self.assertTrue(bot.cogs["NHModeration"].cleanup_disabled)
+        self.assertIn("Honeypot", bot.cogs)
 
     async def test_each_subcog_add_failure_is_isolated_and_logged(self):
         failures = (
@@ -502,8 +512,8 @@ class NHCogsSuiteTests(unittest.IsolatedAsyncioTestCase):
                 await suite.setup(bot)
 
         self.assertEqual(bot.cogs, {})
-        self.assertEqual(bot.removed, ["NHMisc", "DiscordTraffic", "ConsoleDump", "OperationalSupport"])
-        self.assertEqual(bot.unloaded, ["Honeypot", "NHMisc", "DiscordTraffic", "ConsoleDump", "OperationalSupport"])
+        self.assertEqual(bot.removed, ["NHModeration", "NHMisc", "DiscordTraffic", "ConsoleDump", "OperationalSupport"])
+        self.assertEqual(bot.unloaded, ["Honeypot", "NHModeration", "NHMisc", "DiscordTraffic", "ConsoleDump", "OperationalSupport"])
 
     async def test_framework_cleanup_is_not_repeated_by_supervisor(self):
         with load_suite_module() as suite:

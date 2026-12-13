@@ -2,7 +2,7 @@
 
 NHModeration manages sanctions, case history, reports, member profiles, cleanup, audit logs, message rules and reactions. Its SQLite ledger stores case history independently of Discord posts. BanChart uses local evidence from the ledger, gateway and audit log.
 
-Activate each server before enabling enforcement. The test server can start with an empty ledger. For an existing server, import a fresh frozen copy of Red data during the cutover. Honeypot uses this same service for enforcement and requires an active ledger. Configure both moderation roles and check the bot's permissions before switching over.
+Activate each server before enabling enforcement. The test server can start with an empty ledger. For an existing server, first let pending Honeypot enforcement finish and resolve any uncertain actions. The new ledger can only reconcile requests recorded after activation. Freeze writes and import a fresh copy of Red data during the cutover. Honeypot uses this same service for enforcement and requires an active ledger. Configure both moderation roles and check the bot's permissions before switching over.
 
 ## Audit logs
 
@@ -110,7 +110,7 @@ Start from an offline backup of the bot's data and frozen Red settings from the 
 python -m tools.import_moderation --cogs <snapshot/cogs> --database <working/moderation.sqlite> --guild <original_guild_id> --bot-id <original_bot_id> --settings-dir <working/NHCogs>
 ```
 
-The settings import copies Red's mute role, positive default mute duration, and message cleanup days. A Red mute duration of zero leaves the current NHModeration default in place. Both sanction DM flags default to true. Explicit NHModeration settings already saved for the guild take precedence. Imported active mutes record the original role ID for later unmute and expiry.
+The settings import copies Red's mute role, positive default mute duration, and message cleanup days. A missing or zero Red mute duration leaves the current NHModeration default in place. Both sanction DM flags default to true. Explicit NHModeration settings already saved for the guild take precedence. Imported active mutes record the original role ID for later unmute and expiry.
 
 To import the Red ModLog destination, verify the channel ID, server, audience and the bot's View Channel, Read Message History, Send Messages and Embed Links permissions. Append `--verified-transparency-channel <channel_id>` only when that ID matches the frozen Red ModLog destination and publication is approved there. Without this option, existing NHModeration transparency settings still apply. When there is no existing destination, publication stays paused. The command performs no Discord permission checks. Each original message reference remains subject to NHModeration's verification.
 
@@ -131,7 +131,7 @@ The commands below require Manage Messages in a channel hidden from `@everyone`.
 | `[p]read <user> [action]` | Accept a user mention or numeric ID. Show the newest cases first with complete reasons. Optionally filter by `warn`, `mute`, `ban` or `kick`. Long histories use consecutive text messages |
 | `[p]delcase <case_id> [reason]` | Preview a completed, lifted or inactive case and its linked events. The invoking moderator has 60 seconds to confirm permanent removal from ordinary history and statistics |
 
-Choose the original transparency channel with `[p]nhmod transparency <channel>`. The bot needs View Channel, Send Messages and Embed Links there. Publication starts paused. A correction updates SQLite immediately and queues the current reason for the original post. The public embed includes the sanction and its current reason. Correction history and linked events stay in the private case view.
+Choose the original transparency channel with `[p]nhmod transparency <channel>`. The bot needs View Channel, Send Messages and Embed Links there. Publication starts paused. A correction updates SQLite immediately and queues the current reason for the original post. The public post includes the sanction and its current reason. Long reasons can span multiple embeds in one message. If the full post exceeds Discord's message limits, publication fails and the full reason remains available in the private case view. An interrupted initial send waits for a matching Discord receipt to avoid posting twice. Correction history and linked events stay in the private case view.
 
 Pending edits resume after a restart or when the configured channel matches the recorded channel again. Network errors, rate limits and server errors trigger retries. If the message is missing or belongs to a different bot, check the status in `[p]case`. The bot only edits the recorded message and never creates a replacement. Deleting a case supersedes pending edits.
 
@@ -188,7 +188,7 @@ These settings are stored per guild for the upcoming sanction notification featu
 
 ### Server role mutes and voice bans
 
-These commands require Manage Messages. They use the configured server mute and voice ban roles.
+These commands require Manage Messages. They use the configured server mute and voice ban roles. For `[p]mute` and `[p]unmute`, the first member can be a name, mention or ID. Use mentions or numeric IDs for additional members so words in the reason cannot select another member.
 
 | Invocation | What it does |
 | --- | --- |
@@ -234,7 +234,7 @@ Each history keeps up to 20 distinct previous values in recency order. Username 
 | `[p]cleanup before [message_id] <count> [delete_pinned]` | Deletes up to the requested count of observed messages before a retained message in this channel. |
 | `[p]cleanup between <older_id> <newer_id> [delete_pinned]` | Deletes observed messages between two retained messages in this channel. |
 
-All cleanup commands require Manage Messages. Counts range from 1 to 1,000 messages. Boundary IDs must be in the current channel. Reply to a retained message to omit the ID for `after` or `before`. Range cleanup skips pins unless `delete_pinned` is true. Ranges over 1,000 matching messages are rejected.
+All cleanup commands require Manage Messages. Counts range from 1 to 1,000 messages. Boundary IDs must be in the current channel. Reply to a retained message to omit the ID for `after` or `before`. Range cleanup skips pins unless `delete_pinned` is true. When replying with `[p]cleanup after`, spell out `true` or `false` for that option. For `[p]cleanup user`, the moderator must be able to view and manage messages in each source channel. Running the command in a public channel limits it to channels visible to `@everyone`. The bot checks access before counting messages and again before deletion. Ranges over 1,000 matching messages are rejected.
 
 Cleanup uses Honeypot's registry of messages observed in the last 14 days while the bot was online. The bot needs View Channel and Manage Messages in affected channels. Startup removes official Red Cleanup from autoload when NHModeration takes ownership of `[p]cleanup`. When another extension owns the command, it retains ownership. Cleanup failures use the shared operational error configuration.
 
@@ -451,7 +451,7 @@ operational errors. Public error replies omit raw exceptions, audit IDs, case nu
 
 ## Stored data and deletion
 
-The moderation ledger stores sanctions, reasons and edits, moderator and subject IDs, deadlines, request identifiers and publication addresses. Report history includes confirmed submissions, attachments, delivery records, staff replies, internal notes and blocks. The settings database stores per-server channels, roles, cleanup days, mute duration, return URL and notification options. Report numbering starts at 1 for each server.
+The moderation ledger stores sanctions, reasons and edits, moderator and subject IDs, deadlines, request identifiers and publication addresses. Report history includes confirmed submissions, attachments, delivery records, staff replies, internal notes and blocks. The settings database stores per-server channels, roles, cleanup days, mute duration, return URL and notification options. Report numbering starts at 1 for each server. Ordinary user and strict-user deletion requests erase the user's submitted content and attachments and anonymize staff attribution. Report state, reply routing, rate limits and blocks survive. Owner and deleted-account requests also remove the user's reports and blocks against them.
 
 Pending audit posts in `audit-delivery.sqlite` can contain message text before and after edits, deleted text and attachment names, command text, reasons and user, moderator, source and destination IDs. The bot stores the event time, target audience, send identifier and retry state with each pending post. Delivery confirmation removes the local copy. Undelivered records expire 24 hours after collection, including records awaiting confirmation. The publisher prunes overdue content on startup and during operation. Guild removal clears that server’s pending posts. Red user-data deletion removes pending records identified with the user as the subject or actor. Discord controls retention of messages already sent.
 
@@ -469,4 +469,4 @@ Existing SQLite databases upgrade transactionally. Old observations remain valid
 
 `NHModerationHistory.export_history(guild_id)` reads observations, canonical actions and synchronization coverage in one local read transaction. Discord IDs are decimal strings and times are UTC ISO 8601. Canonical action IDs are export-local because rebuilding can replace database IDs. Supporting observation IDs preserve the evidence links. The read does not query Discord or claim complete lifetime coverage.
 
-Red user-data deletion anonymizes matching identities and reasons, removes the subject's account and activity snapshots, then rebuilds affected actions. Guild removal deletes the guild's history, synchronization state, migration state, failures, and configuration. Retained history otherwise survives unbans and member departure. Exported copies cannot be retroactively scrubbed after download or publication.
+Ordinary user and strict-user deletion requests remove optional account and activity snapshots. Owner and deleted-account requests also anonymize matching identities and reasons, clear ignored user and moderator IDs, then rebuild affected actions. Guild removal deletes the guild's history, synchronization state, migration state, failures, and configuration. Retained history otherwise survives unbans and member departure. Exported copies cannot be retroactively scrubbed after download or publication.

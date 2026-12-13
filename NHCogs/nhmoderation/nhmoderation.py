@@ -50,7 +50,7 @@ from .audit import (
 )
 from .case_messages import text as case_text
 from .case_publications import CasePublications, DeleteCaseView
-from .cleanup_inputs import RawMessageId, parse_before_arguments, resolve_boundary_id
+from .cleanup_inputs import RawMessageId, parse_after_arguments, parse_before_arguments
 from .command_inputs import parse_banchart_arguments
 from .history import CASE_FILTERS, NHModerationHistory
 from .history_export import write_archive
@@ -218,7 +218,7 @@ class NHModeration(commands.Cog):
             cmd for cmd in self._registered_commands if cmd.qualified_name not in hidden
         )
         await self._settings_store.initialize()
-        await self.config.migrate_from_red_config(self._legacy_config)
+        await self.config.migrate_from_red_config(self._legacy_config, merge_existing=True)
         self._galleries = await self._settings_store.load_galleries()
         self._reaction_presets = await self._settings_store.load_reaction_presets()
         guild_configs = await self.config.all_guilds()
@@ -292,12 +292,19 @@ class NHModeration(commands.Cog):
 
     async def red_delete_data_for_user(self, *, requester: str, user_id: int) -> None:
         await self.history.delete_user_data(user_id, requester=requester)
-        await self.reports.delete_user(user_id)
+        await self.reports.delete_user(user_id, requester=requester)
         await self.audit.outbox.io(self.audit.outbox.forget_user, user_id)
+        if requester in {"owner", "discord_deleted_user"}:
+            for guild_id, settings in (await self.config.all_guilds()).items():
+                for key in ("audit_ignored_users", "audit_ignored_moderators"):
+                    if user_id in settings.get(key, ()):
+                        scope = self.config.guild_from_id(int(guild_id))
+                        async with getattr(scope, key)() as values:
+                            values[:] = [item for item in values if item != user_id]
 
     @commands.Cog.listener("on_message")
     async def on_audit_delivery_receipt(self, message: discord.Message) -> None:
-        if (self.cases_active and message.guild and message.author.id == self.bot.user.id
+        if (self.cases_active and message.guild and self.bot.user and message.author.id == self.bot.user.id
                 and str(message.nonce).startswith("nhc-")):
             await self.case_publications.receipt(message.guild.id, message.channel.id, str(message.nonce), message.id)
         if self.bot.user and await self.audit.outbox.confirm_message(message, self.bot.user.id):
@@ -1993,7 +2000,7 @@ class NHModeration(commands.Cog):
     @commands.Cog.listener()
     async def on_user_update(self, before: discord.User, after: discord.User) -> None:
         if not self.cases_active or (
-            before.name == after.name and before.display_name == after.display_name
+            before.name == after.name and before.global_name == after.global_name
         ):
             return
         for guild in getattr(after, "mutual_guilds", ()):
@@ -2036,10 +2043,8 @@ class NHModeration(commands.Cog):
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
     @message_doc("cleanup.help.cleanup_after")
-    async def cleanup_after(
-        self, ctx: commands.Context, message_id: RawMessageId | None = None, delete_pinned: bool = False
-    ) -> None:
-        boundary = resolve_boundary_id(ctx, message_id)
+    async def cleanup_after(self, ctx: commands.Context, *, arguments: str = "") -> None:
+        boundary, delete_pinned = parse_after_arguments(ctx, arguments)
         await self._run_cleanup(ctx, cleanup_operations.cleanup_after, boundary, delete_pinned=delete_pinned)
 
     @cleanup.command(name="before", usage="[message_id] <count> [delete_pinned]", ignore_extra=False)
@@ -2077,11 +2082,9 @@ class NHModeration(commands.Cog):
     @message_doc("nhmoderation_reports.help.report")
     async def report_shortcut(self, ctx: commands.Context) -> None:
         try:
-            await self.reports.shortcut(ctx)
+            feedback = report_text(await self.reports.shortcut(ctx))
         except (discord.HTTPException, OSError, TimeoutError):
             feedback = report_text("dm_closed")
-        else:
-            feedback = report_text("use_dm")
         await send_reply(ctx, feedback, allowed_mentions=discord.AllowedMentions.none())
 
     def _report_settings_channel(self, guild, channel, member):
@@ -2310,9 +2313,9 @@ class NHModeration(commands.Cog):
     @commands.has_permissions(manage_messages=True)
     @message_doc("nhmoderation_mutes.help.mute")
     async def mute(
-        self, ctx: commands.Context, users: commands.Greedy[mute_commands.MuteTarget], *, time_and_reason: str = "",
+        self, ctx: commands.Context, first: mute_commands.MuteTarget,
+        additional: commands.Greedy[commands.RawUserIdConverter], *, time_and_reason: str = "",
     ) -> None:
-        self._require_mute_users(ctx, users)
         try:
             duration, reason = mute_commands.parse_mute_arguments(time_and_reason)
             if duration is None:
@@ -2321,19 +2324,19 @@ class NHModeration(commands.Cog):
                 )
                 duration = timedelta(seconds=seconds)
             expires_at = (ctx.message.created_at + duration).timestamp()
-        except (ValueError, OverflowError) as error:
+        except (ValueError, OverflowError, OSError) as error:
             raise commands.BadArgument(mute_commands.text("invalid_duration")) from error
-        await self._execute_role_sanctions(ctx, users, "smute", reason=reason, expires_at=expires_at)
+        await self._execute_role_sanctions(ctx, [first, *additional], "smute", reason=reason, expires_at=expires_at)
 
     @commands.command(name="unmute", usage="<users...> [reason]")
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
     @message_doc("nhmoderation_mutes.help.unmute")
     async def unmute(
-        self, ctx: commands.Context, users: commands.Greedy[mute_commands.MuteTarget], *, reason: str = "",
+        self, ctx: commands.Context, first: mute_commands.MuteTarget,
+        additional: commands.Greedy[commands.RawUserIdConverter], *, reason: str = "",
     ) -> None:
-        self._require_mute_users(ctx, users)
-        await self._execute_role_sanctions(ctx, users, "sunmute", reason=reason or None)
+        await self._execute_role_sanctions(ctx, [first, *additional], "sunmute", reason=reason or None)
 
     @commands.command(name="voiceban", usage="<member> [reason]")
     @commands.guild_only()
@@ -2349,25 +2352,23 @@ class NHModeration(commands.Cog):
     async def voiceunban(self, ctx: commands.Context, member: mute_commands.MuteTarget, *, reason: str = "") -> None:
         await self._execute_role_sanctions(ctx, [member], "voiceunban", reason=reason or None)
 
-    @staticmethod
-    def _require_mute_users(ctx, users) -> None:
-        if not users:
-            raise commands.MissingRequiredArgument(ctx.command.clean_params["users"])
-
     async def _execute_role_sanctions(self, ctx, users, action, *, reason, expires_at=None) -> None:
         private = channel_is_private(ctx.guild, ctx.channel)
-        targets = {member.id: member for member in users}
+        targets = {}
+        for target in users:
+            targets.setdefault(target if isinstance(target, int) else target.id, target)
         details = []
         succeeded = 0
-        for member in targets.values():
+        for target_id, target in targets.items():
             try:
+                member = await mute_commands.resolve_mute_target(ctx, target_id) if isinstance(target, int) else target
                 case_number = await self.sanctions.execute(
                     guild=ctx.guild, target=member, actor=ctx.author, action=action, reason=reason,
                     expires_at=expires_at, request_id=f"command:{ctx.message.id}:{member.id}",
                 )
             except commands.UserFeedbackCheckFailure as error:
                 if private:
-                    details.append(mute_commands.text("target_failed", target=member, reason=str(error)))
+                    details.append(mute_commands.text("target_failed", target=target, reason=str(error)))
                 continue
             succeeded += 1
             if private:
