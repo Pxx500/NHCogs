@@ -116,10 +116,10 @@ class ReplyLock:
 
 
 class Reports:
-    def __init__(self, cog, database_path):
+    def __init__(self, cog, database):
         self.cog = cog
         self.bot = cog.bot
-        self.store = ReportStore(database_path)
+        self.store = ReportStore(database)
         self._intake = None
         self._views = ()
         self._worker = None

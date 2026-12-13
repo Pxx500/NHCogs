@@ -30,6 +30,8 @@ class SanctionTests(IsolatedAsyncioTestCase):
             cases={}, log_settings={"mod_log": 51, "latest_case_number": 9438},
             warnings={}, mutes={}, mod={},
         ))
+        self.history.database.open()
+        self.addCleanup(self.history.database.close)
         await self.history.initialize()
         self.actor = NS(id=21, top_role=5)
         self.target = NS(id=42, top_role=3, roles=[], add_roles=AsyncMock(), remove_roles=AsyncMock())
@@ -61,6 +63,29 @@ class SanctionTests(IsolatedAsyncioTestCase):
         return await self.service.execute(
             guild=self.guild, target=self.target, actor=self.actor, action=action, request_id=key, **options,
         )
+
+    async def test_warm_case_commands_share_the_ledger_and_ignore_unrestricted_joins(self):
+        statements = []
+        with self.history.database.connection() as connection:
+            connection.set_trace_callback(statements.append)
+        for _ in range(3):
+            await self.service.presence(self.target, joined=True)
+        self.assertFalse(any(query.startswith("BEGIN") for query in statements))
+        self.assertFalse(self.cog.case_publications._wake.is_set())
+        number = await self.execute("warning", "test")
+        for _ in range(3):
+            self.assertEqual(len(await self.history.member_cases(10, 42, None)), 1)
+            self.assertIsNotNone(await self.history.case_detail(10, number))
+        self.assertEqual(statements.count("COMMIT"), 1)
+        self.assertEqual(sum("FROM moderation_cases" in query for query in statements), 6)
+        self.assertEqual(sum("LEFT JOIN moderation_cases" in query for query in statements), 3)
+        with self.history.database.connection() as reused:
+            self.assertIs(connection, reused)
+        self.history.database.close()
+        with self.assertRaises(sqlite3.ProgrammingError):
+            connection.execute("SELECT 1")
+        self.history.database.open()
+        self.assertIsNotNone(await self.history.case_detail(10, number))
 
     async def test_warnings_reserve_numbers_and_lift_once(self):
         first, retry, second = await asyncio.gather(

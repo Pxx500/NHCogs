@@ -49,6 +49,30 @@ def loaded_nhmoderation():
 
 
 class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
+    async def test_runtime_shares_and_releases_the_case_database(self):
+        with loaded_nhmoderation() as module:
+            bot = SimpleNamespace(wait_until_red_ready=asyncio.Event().wait)
+            cog = module.NHModeration(bot, _operational_support())
+            cog._weekly_scheduler = mock.AsyncMock()
+            cog._startup_catchup = mock.AsyncMock()
+            database = cog.history.database
+            for _ in range(2):
+                await cog.cog_load()
+                try:
+                    self.assertTrue(database.is_persistent)
+                    self.assertIs(cog.history.ledger.database, database)
+                    self.assertIs(cog.profiles.database, database)
+                    self.assertIs(cog.reports.store.database, database)
+                    with database.connection() as connection:
+                        pass
+                    await cog.history.pending_publications()
+                    with database.connection() as current:
+                        self.assertIs(connection, current)
+                finally:
+                    await cog.cog_unload()
+                with self.assertRaises(sqlite3.ProgrammingError):
+                    connection.execute("SELECT 1")
+
     async def test_history_sync_releases_admission_between_pages(self):
         with loaded_nhmoderation() as module:
             guild = SimpleNamespace(id=20)
@@ -1548,6 +1572,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
     async def test_cog_unload_cancels_and_awaits_every_owned_task(self):
         with loaded_nhmoderation() as module:
             subject = object.__new__(module.NHModeration)
+            subject.history = mock.Mock()
             subject.audit = SimpleNamespace(stop_delivery=mock.AsyncMock())
             subject.reports = mock.AsyncMock()
             subject.sanctions = mock.Mock()

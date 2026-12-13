@@ -17,7 +17,7 @@ class ProfileStoreTests(unittest.IsolatedAsyncioTestCase):
             database = Path(directory) / "moderation.sqlite"
             history = cog.NHModerationHistory(database)
             await history.initialize()
-            profile = store.ProfileStore(database)
+            profile = store.ProfileStore(store.SQLiteConnectionManager(database))
             after = SimpleNamespace(id=42, name="Current user", global_name="Current display")
             for number in range(1, 23):
                 before = SimpleNamespace(name=f"user-{number}", global_name=f"display-{number}")
@@ -31,7 +31,7 @@ class ProfileStoreTests(unittest.IsolatedAsyncioTestCase):
             await profile.record_member_update(SimpleNamespace(nick="other guild"), second)
             await profile.record_member_update(SimpleNamespace(nick=None), first)
 
-            reopened = store.ProfileStore(database)
+            reopened = store.ProfileStore(store.SQLiteConnectionManager(database))
             histories = await reopened.histories(10, 42)
             self.assertEqual(histories[store.USERNAME], [f"user-{n}" for n in range(4, 23)] + ["user-3"])
             self.assertEqual(
@@ -48,7 +48,7 @@ class ProfileStoreTests(unittest.IsolatedAsyncioTestCase):
             store = importlib.import_module("NHCogs.nhmoderation.profile_store")
             database = Path(directory) / "moderation.sqlite"
             await cog.NHModerationHistory(database).initialize()
-            profile = store.ProfileStore(database)
+            profile = store.ProfileStore(store.SQLiteConnectionManager(database))
             await profile.record_user_update(
                 SimpleNamespace(name="old", global_name=None, display_name="old"),
                 SimpleNamespace(id=42, name="new", global_name=None, display_name="new"),
@@ -66,7 +66,7 @@ class ProfileStoreTests(unittest.IsolatedAsyncioTestCase):
             store = importlib.import_module("NHCogs.nhmoderation.profile_store")
             database = Path(directory) / "moderation.sqlite"
             await cog.NHModerationHistory(database).initialize()
-            profile = store.ProfileStore(database)
+            profile = store.ProfileStore(store.SQLiteConnectionManager(database))
             with closing(sqlite3.connect(database)) as connection, connection:
                 store.import_tracking_settings(connection, 10, {"GLOBAL": {"track_all_names": False}})
             after = SimpleNamespace(id=42, name="new", global_name="new", nick="new", guild=SimpleNamespace(id=10))

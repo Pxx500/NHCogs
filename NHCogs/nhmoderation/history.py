@@ -31,7 +31,8 @@ CASE_FILTERS = {
 class NHModerationHistory:
     def __init__(self, database_path: Path):
         self._store = ModerationStore(database_path)
-        self.ledger = CaseLedger(database_path, self._store._insert_observation)
+        self.database = self._store.database
+        self.ledger = CaseLedger(self.database, self._store._insert_observation)
         self.imported_guilds: set[int] = set()
         self._guild_locks: defaultdict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
 
@@ -96,12 +97,11 @@ class NHModerationHistory:
         inserted_count = 0
         for guild_id, guild_items in by_guild.items():
             async with self._guild_locks[guild_id]:
-                changed = False
-                for item in guild_items:
-                    inserted = await self._store.append(StoredObservation(**item.__dict__))
-                    inserted_count += int(inserted)
-                    changed = changed or inserted
-                if changed:
+                inserted = await self._store.append_batch(
+                    [StoredObservation(**item.__dict__) for item in guild_items]
+                )
+                inserted_count += inserted
+                if inserted:
                     await self._rebuild_unlocked(guild_id)
         return inserted_count
 

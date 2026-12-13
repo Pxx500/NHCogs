@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import sqlite3
-from contextlib import closing
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from time import time
 
-from ..storage import connect
+from ..storage import SQLiteConnectionManager
 from .models import StoredObservation
 from .projection import BAN_ACTIONS
 
@@ -233,12 +232,12 @@ def _change_case(db, decision):
 
 
 class CaseLedger:
-    def __init__(self, path, insert_observation):
-        self.path = path
+    def __init__(self, database: SQLiteConnectionManager, insert_observation):
+        self.database = database
         self._insert_observation = insert_observation
 
     def guilds(self):
-        with closing(connect(self.path)) as db:
+        with self.database.connection() as db:
             return {r[0] for r in db.execute("SELECT guild_id FROM moderation_case_imports")}
 
     def active(self, guild_id, action, target_id=None):
@@ -248,7 +247,7 @@ class CaseLedger:
         if target_id is not None:
             condition = "AND target_id = ?"
             params.append(target_id)
-        with closing(connect(self.path)) as db:
+        with self.database.connection() as db:
             return [dict(row) for row in db.execute(
                 f"""SELECT c.*, (SELECT last_known_username FROM moderation_case_events e
                                     WHERE e.guild_id = c.guild_id AND e.number = c.case_number
@@ -260,7 +259,7 @@ class CaseLedger:
             )]
 
     def pending_operations(self, guild_id, target_id=None):
-        with closing(connect(self.path)) as db:
+        with self.database.connection() as db:
             return [Decision(**{key: row[key] for key in Decision.__dataclass_fields__})
                     for row in db.execute(
                         """SELECT * FROM moderation_operations WHERE guild_id = ?
@@ -270,7 +269,7 @@ class CaseLedger:
 
     def confirm_bans(self, guild_id, ids):
         """Activate only a unique outstanding permanent ban confirmed by a complete guild snapshot."""
-        with closing(connect(self.path)) as db, db:
+        with self.database.transaction() as db:
             db.execute("BEGIN IMMEDIATE")
             rows = db.execute(
                 """SELECT c.target_id, MAX(c.case_number) AS number
@@ -304,20 +303,20 @@ class CaseLedger:
             )
 
     def operation(self, guild_id, request_id):
-        with closing(connect(self.path)) as db:
+        with self.database.connection() as db:
             return db.execute(
                 "SELECT * FROM moderation_operations WHERE guild_id = ? AND request_id = ?",
                 (guild_id, request_id),
             ).fetchone()
 
     def begin(self, decision):
-        with closing(connect(self.path)) as db, db:
+        with self.database.transaction() as db:
             db.execute("BEGIN IMMEDIATE")
             _reserve(db, decision)
 
     def link_existing_ban(self, decision, case):
         """Keep a confirmed automatic request idempotent even after the ban is lifted."""
-        with closing(connect(self.path)) as db, db:
+        with self.database.transaction() as db:
             db.execute("BEGIN IMMEDIATE")
             _reserve(db, decision)
             linked = db.execute(
@@ -334,7 +333,7 @@ class CaseLedger:
             return case["case_number"]
 
     def rejected(self, decision):
-        with closing(connect(self.path)) as db, db:
+        with self.database.transaction() as db:
             db.execute(
                 """UPDATE moderation_operations SET state = 'failed'
                    WHERE guild_id = ? AND request_id = ? AND state = 'pending'""",
@@ -342,7 +341,7 @@ class CaseLedger:
             )
 
     def apply(self, decision: Decision, channel_id, bot_id, *, reserved=False) -> int:
-        with closing(connect(self.path)) as db, db:
+        with self.database.transaction() as db:
             db.execute("BEGIN IMMEDIATE")
             if not reserved:
                 _reserve(db, decision)
@@ -389,7 +388,7 @@ class CaseLedger:
 
     def attribute(self, operation, actor_id, reason, occurred_at):
         """Fill only unknown authors and preserve reasons corrected since the event."""
-        with closing(connect(self.path)) as db, db:
+        with self.database.transaction() as db:
             db.execute("BEGIN IMMEDIATE")
             changed = db.execute(
                 """UPDATE moderation_case_events SET actor_id = ?, reason = COALESCE(reason, ?), occurred_at = ?
@@ -431,14 +430,19 @@ class CaseLedger:
                 )
 
     def member_presence(self, guild_id, target_id, joined, now, *, joined_at=None, role_ids=(), channel_id=None):
-        with closing(connect(self.path)) as db, db:
+        with self.database.transaction() as db:
+            member = guild_id, target_id
+            active = """FROM moderation_cases WHERE guild_id = ? AND target_id = ? AND status = 'active'
+                        AND action IN ('smute', 'voiceban') AND deleted_at IS NULL"""
+            if not db.execute(f"SELECT 1 {active} LIMIT 1", member).fetchone():
+                return False
+            # Recheck under the write lock in case the sanction changed during the initial lookup
             db.execute("BEGIN IMMEDIATE")
             rows = db.execute(
-                """SELECT case_number, action, role_id, departed_at, started_at, joined_at, restore_pending
-                   FROM moderation_cases WHERE guild_id = ? AND target_id = ? AND status = 'active'
-                     AND action IN ('smute', 'voiceban') AND deleted_at IS NULL""",
-                (guild_id, target_id),
+                f"SELECT case_number, action, role_id, departed_at, started_at, joined_at, restore_pending {active}",
+                member,
             ).fetchall()
+            queued = False
             for row in rows:
                 key = guild_id, row["case_number"]
                 if not joined:
@@ -468,16 +472,18 @@ class CaseLedger:
                        VALUES (?, ?, ?, ?, ?)""", (*key, kind, joined_at or now, target_id),
                 )
                 _queue_post(db, *key, event.lastrowid, kind=kind, channel_id=channel_id)
+                queued = True
                 db.execute(
                     "UPDATE moderation_cases SET restore_pending = 0 WHERE guild_id = ? AND case_number = ?", key,
                 )
+            return queued
 
     def recover_posts(self):
-        with closing(connect(self.path)) as db, db:
+        with self.database.transaction() as db:
             db.execute("UPDATE moderation_publications SET state = 'uncertain' WHERE state = 'sending'")
 
     def claim_post(self, post, nonce):
-        with closing(connect(self.path)) as db, db:
+        with self.database.transaction() as db:
             return bool(db.execute(
                 """UPDATE moderation_publications SET state = 'sending', nonce = :nonce,
                        sending_revision = desired_revision
@@ -487,7 +493,7 @@ class CaseLedger:
             ).rowcount)
 
     def post_result(self, guild_id, channel_id, nonce, message_id=None, *, failure=None):
-        with closing(connect(self.path)) as db, db:
+        with self.database.transaction() as db:
             if failure:
                 db.execute(
                     """UPDATE moderation_publications SET state = ?
@@ -510,7 +516,7 @@ class CaseLedger:
             ).rowcount)
 
     def due(self, now=None):
-        with closing(connect(self.path)) as db:
+        with self.database.connection() as db:
             return [dict(row) for row in db.execute(
                 """SELECT * FROM moderation_cases WHERE status = 'active' AND deleted_at IS NULL
                    AND expires_at <= ? AND departed_at IS NULL

@@ -91,9 +91,8 @@ def migrate_reports(connection: sqlite3.Connection) -> None:
 
 
 class ReportStore:
-    def __init__(self, path):
-        # ModerationStore initializes WAL for this shared file
-        self.database = SQLiteConnectionManager(path, enable_wal=False)
+    def __init__(self, database: SQLiteConnectionManager):
+        self.database = database
 
     async def io(self, operation, *args, **kwargs):
         return await finish_thread(partial(operation, **kwargs), *args)

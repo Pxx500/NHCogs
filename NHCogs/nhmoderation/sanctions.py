@@ -125,11 +125,12 @@ class Sanctions:
         if restored_role_id is not None:
             roles.add(restored_role_id)
         channel_id = await self.cog.transparency_channel_id(member.guild)
-        await asyncio.to_thread(
+        queued = await asyncio.to_thread(
             self.ledger.member_presence, member.guild.id, member.id, True, time(),
             joined_at=_joined_at(member), role_ids=roles, channel_id=channel_id,
         )
-        self.cog.case_publications.wake()
+        if queued:
+            self.cog.case_publications.wake()
 
     async def _matching_pending(self, guild_id, target_id, action, role_id, occurred_at):
         pending = await asyncio.to_thread(self.ledger.pending_operations, guild_id, target_id)

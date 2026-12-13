@@ -4,10 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
-from contextlib import closing
-from pathlib import Path
 
-from NHCogs.storage import connect, finish_thread
+from NHCogs.storage import SQLiteConnectionManager, finish_thread
 
 GLOBAL_SCOPE = 0
 USERNAME = "past_names"
@@ -42,8 +40,8 @@ def import_tracking_settings(
 
 
 class ProfileStore:
-    def __init__(self, path: Path) -> None:
-        self._path = path
+    def __init__(self, database: SQLiteConnectionManager) -> None:
+        self.database = database
         self._write_lock = asyncio.Lock()
 
     async def record_user_update(self, before, after) -> None:
@@ -71,7 +69,7 @@ class ProfileStore:
     def _remember(
         self, scope: int, user_id: int, changes: tuple[tuple[str, str], ...]
     ) -> None:
-        with closing(connect(self._path)) as db, db:
+        with self.database.transaction() as db:
             db.execute("BEGIN IMMEDIATE")
             if db.execute(
                 "SELECT 1 FROM moderation_name_tracking WHERE guild_id IN (0, ?) AND enabled = 0",
@@ -104,7 +102,7 @@ class ProfileStore:
 
     def _histories(self, guild_id: int, user_id: int) -> dict[str, list[str]]:
         groups = {USERNAME: [], DISPLAY_NAME: [], NICKNAME: []}
-        with closing(connect(self._path)) as db:
+        with self.database.connection() as db:
             for category, name in db.execute(
                 """SELECT category, name FROM moderation_name_history
                    WHERE user_id = ? AND name IS NOT NULL AND name != ''

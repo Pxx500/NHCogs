@@ -31,7 +31,7 @@ class ReportsTests(unittest.IsolatedAsyncioTestCase):
         connect = import_module("NHCogs.storage").connect
         with closing(connect(self.path)) as con, con:
             self.store_module.migrate_reports(con)
-        self.store = self.store_module.ReportStore(self.path)
+        self.store = self.store_module.ReportStore(self.store_module.SQLiteConnectionManager(self.path))
         self.now = 1800000000
         self.ids = iter(range(100, 1000))
 
@@ -48,7 +48,7 @@ class ReportsTests(unittest.IsolatedAsyncioTestCase):
         self.assertCountEqual([row.state for row in first], ["reserved", "pending"])
         self.assertEqual(first[0].number, 1)
         self.assertTrue(self.store.accept(guild, 1, self.now))
-        restarted = self.store_module.ReportStore(self.path)
+        restarted = self.store_module.ReportStore(self.store_module.SQLiteConnectionManager(self.path))
         self.assertEqual(restarted.eligibility(guild, reporter, self.now).state, "open")
         self.assertIsNotNone(restarted.close((guild, 1), 21, self.now, outgoing="", note=""))
         self.assertEqual(
@@ -79,7 +79,7 @@ class ReportsTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertFalse(self.store.accept(7, reservation.number, self.now))
         self.store.abandon(7, reservation.number)
-        restarted = self.store_module.ReportStore(self.path)
+        restarted = self.store_module.ReportStore(self.store_module.SQLiteConnectionManager(self.path))
         self.assertEqual(restarted.eligibility(7, 42, self.now).state, "blocked")
         self.assertEqual(restarted.eligibility(8, 42, self.now).state, "ready")
         self.assertEqual(restarted.blocked(7)[0]["reason"], "private reason")
@@ -197,7 +197,7 @@ class ReportsTests(unittest.IsolatedAsyncioTestCase):
             bot=self.bot,
             config=SimpleNamespace(guild=lambda _: SimpleNamespace(report_channel_id=self.setting)),
         )
-        self.reports = self.service.Reports(cog, self.path)
+        self.reports = self.service.Reports(cog, self.store.database)
         self.reports._running = True
         self.dm_router = object()
         self.bot.get_cog = lambda name: (
@@ -476,7 +476,7 @@ class ReportsTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("A Moderator", invitation.embed.description)
         await self.reports.stop()
         self.reports = self.service.Reports(
-            SimpleNamespace(bot=self.bot, config=self.reports.cog.config), self.path
+            SimpleNamespace(bot=self.bot, config=self.reports.cog.config), self.store.database
         )
         self.addAsyncCleanup(self.reports.stop)
         await self.reports.start()
@@ -549,7 +549,7 @@ class ReportsTests(unittest.IsolatedAsyncioTestCase):
         self.thread.send.side_effect = mirror_side_effect
         await self.reports.stop()
         self.reports = self.service.Reports(
-            SimpleNamespace(bot=self.bot, config=self.reports.cog.config), self.path
+            SimpleNamespace(bot=self.bot, config=self.reports.cog.config), self.store.database
         )
         self.addAsyncCleanup(self.reports.stop)
         await self.reports.start()

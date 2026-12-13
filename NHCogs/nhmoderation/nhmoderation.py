@@ -23,6 +23,7 @@ from NHCogs.command_reply import send_private_reply, send_reply
 from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as catalog_text
 from NHCogs.messages import message_doc
+from NHCogs.storage import close_sqlite_async
 
 from ..account_snapshot import account_snapshot
 from ..command_feedback import respond_to_command_error, send_command_feedback
@@ -178,8 +179,8 @@ class NHModeration(commands.Cog):
         self.case_publications = CasePublications(self)
         self.cases_active = False
         self.sanctions = Sanctions(self)
-        self.profiles = ProfileStore(database_path)
-        self.reports = Reports(self, database_path)
+        self.profiles = ProfileStore(self.history.database)
+        self.reports = Reports(self, self.history.database)
         self._mute_role_locks: dict[int, asyncio.Lock] = {}
         self._expiry_task: asyncio.Task | None = None
         self._publication_task: asyncio.Task | None = None
@@ -204,6 +205,7 @@ class NHModeration(commands.Cog):
         self._history_export_lock = asyncio.Lock()
 
     async def cog_load(self) -> None:
+        self.history.database.open()
         await self.history.initialize()
         # Red binds prefix commands after cog_load. Keep case activation atomic at cutover.
         imported = bool(self.history.imported_guilds)
@@ -259,6 +261,12 @@ class NHModeration(commands.Cog):
             )
 
     async def cog_unload(self) -> None:
+        try:
+            await self._stop_workers()
+        finally:
+            await close_sqlite_async(self.history.database.close)
+
+    async def _stop_workers(self) -> None:
         self.cases_active = False
         self.sanctions.events.clear()
         await self.reports.stop()

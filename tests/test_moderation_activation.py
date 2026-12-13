@@ -59,7 +59,7 @@ class ModerationActivationTests(unittest.IsolatedAsyncioTestCase):
 
     def case(self):
         ledger = importlib.import_module("NHCogs.nhmoderation.case_ledger")
-        cases = ledger.CaseLedger(self.database, lambda *args: None)
+        cases = ledger.CaseLedger(ledger.SQLiteConnectionManager(self.database), lambda *args: None)
         decision = ledger.Decision(
             guild_id=GUILD, request_id="offline-command", target_id=34,
             actor_id=88, action="warning", started_at=1_900_000_000, points=1,

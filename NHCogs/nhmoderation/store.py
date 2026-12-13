@@ -3,12 +3,11 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
-from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from ..storage import apply_migrations, connect
+from ..storage import SQLiteConnectionManager, apply_migrations
 from .case_ledger import (
     migrate_actions,
     migrate_event_posts,
@@ -280,22 +279,20 @@ MIGRATIONS = (
 class ModerationStore:
     def __init__(self, path: Path):
         self._path = Path(path)
-
-    def _connect(self) -> sqlite3.Connection:
-        return connect(self._path)
+        self.database = SQLiteConnectionManager(self._path)
 
     async def initialize(self) -> None:
         await asyncio.to_thread(self._initialize_sync)
 
     def _initialize_sync(self) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        with closing(self._connect()) as connection:
+        with self.database.connection() as connection:
             apply_migrations(connection, MIGRATIONS, label="NHModeration")
 
     def import_red_cases(self, snapshot: RedSnapshot) -> bool:
         """Load a frozen Red snapshot in one transaction on the offline importer thread."""
         self._initialize_sync()
-        with closing(self._connect()) as connection, connection:
+        with self.database.transaction() as connection:
             connection.execute("BEGIN IMMEDIATE")
             imported = snapshot.write(connection)
             if imported:
@@ -307,7 +304,7 @@ class ModerationStore:
         return await asyncio.to_thread(self._pending_role_batches)
 
     def _pending_role_batches(self) -> dict[int, int]:
-        with closing(self._connect()) as connection:
+        with self.database.connection() as connection:
             return dict(connection.execute("SELECT guild_id, COUNT(*) FROM role_audit_batches GROUP BY guild_id"))
 
     async def guilds_needing_projection(self, projection_version: int) -> tuple[int, ...]:
@@ -319,7 +316,7 @@ class ModerationStore:
     def _guilds_needing_projection_sync(
         self, projection_version: int
     ) -> tuple[int, ...]:
-        with closing(self._connect()) as connection:
+        with self.database.connection() as connection:
             rows = connection.execute(
                 """SELECT observations.guild_id
                    FROM moderation_observations AS observations
@@ -343,7 +340,7 @@ class ModerationStore:
     def _start_migration_sync(
         self, guild_id: int, run_id: str, started_at: datetime
     ) -> MigrationRun:
-        with closing(self._connect()) as connection, connection:
+        with self.database.transaction() as connection:
             connection.execute(
                 """INSERT OR IGNORE INTO moderation_migration_runs
                    (run_id, guild_id, state, started_at)
@@ -369,7 +366,7 @@ class ModerationStore:
         return await asyncio.to_thread(self._migration_run_sync, guild_id)
 
     def _migration_run_sync(self, guild_id: int) -> MigrationRun | None:
-        with closing(self._connect()) as connection:
+        with self.database.connection() as connection:
             row = connection.execute(
                 "SELECT * FROM moderation_migration_runs WHERE guild_id = ?",
                 (guild_id,),
@@ -406,7 +403,7 @@ class ModerationStore:
         column = MIGRATION_STEP_COLUMNS.get(step)
         if column is None:
             raise ValueError(f"Unknown migration step: {step}")
-        with closing(self._connect()) as connection, connection:
+        with self.database.transaction() as connection:
             cursor = connection.execute(
                 f"UPDATE moderation_migration_runs SET {column} = 1 "
                 "WHERE guild_id = ? AND run_id = ? AND state = 'running'",
@@ -445,7 +442,7 @@ class ModerationStore:
         report: str,
         historical_gap: bool,
     ) -> None:
-        with closing(self._connect()) as connection, connection:
+        with self.database.transaction() as connection:
             cursor = connection.execute(
                 """UPDATE moderation_migration_runs
                    SET state = 'complete', completed_at = ?, report = ?
@@ -476,7 +473,7 @@ class ModerationStore:
         return await asyncio.to_thread(self._append_sync, item)
 
     def _append_sync(self, item: StoredObservation) -> bool:
-        with closing(self._connect()) as connection, connection:
+        with self.database.transaction() as connection:
             return self._insert_observation(connection, item)
 
     @staticmethod
@@ -515,7 +512,7 @@ class ModerationStore:
         items: list[StoredObservation],
     ) -> int:
         inserted = 0
-        with closing(self._connect()) as connection, connection:
+        with self.database.transaction() as connection:
             connection.execute("BEGIN IMMEDIATE")
             for item in items:
                 inserted += int(self._insert_observation(connection, item))
@@ -558,7 +555,7 @@ class ModerationStore:
         historical_gap: bool | None,
     ) -> None:
         timestamp = _timestamp(completed_at)
-        with closing(self._connect()) as connection, connection:
+        with self.database.transaction() as connection:
             connection.execute(
                 """INSERT INTO moderation_sync_state
                    (guild_id, audit_ban_cursor, audit_unban_cursor, red_modlog_cursor,
@@ -616,7 +613,7 @@ class ModerationStore:
         )
 
     def _observation_count_for_batch_sync(self, guild_id: int, batch_id: str) -> int:
-        with closing(self._connect()) as connection:
+        with self.database.connection() as connection:
             row = connection.execute(
                 """SELECT COUNT(*) AS count FROM moderation_observations
                    WHERE guild_id = ? AND import_batch_id = ?""",
@@ -625,7 +622,7 @@ class ModerationStore:
         return int(row["count"]) if row is not None else 0
 
     def _observations_sync(self, guild_id: int) -> list[StoredObservation]:
-        with closing(self._connect()) as connection:
+        with self.database.connection() as connection:
             rows = connection.execute(
                 "SELECT * FROM moderation_observations WHERE guild_id = ? ORDER BY observation_id",
                 (guild_id,),
@@ -665,7 +662,7 @@ class ModerationStore:
     def _replace_projection_sync(
         self, guild_id: int, actions: list[ProjectedAction], projection_version: int
     ) -> None:
-        with closing(self._connect()) as connection, connection:
+        with self.database.transaction() as connection:
             connection.execute("BEGIN IMMEDIATE")
             connection.execute(
                 """DELETE FROM moderation_action_observations
@@ -723,7 +720,7 @@ class ModerationStore:
             )
 
     def member_cases(self, guild_id: int, target_id: int) -> list[sqlite3.Row]:
-        with closing(self._connect()) as db:
+        with self.database.connection() as db:
             return db.execute(
                 """SELECT case_number, started_at, action, status, reason
                    FROM moderation_cases
@@ -733,7 +730,7 @@ class ModerationStore:
             ).fetchall()
 
     def deleted_cases(self, guild_id: int) -> list[sqlite3.Row]:
-        with closing(self._connect()) as db:
+        with self.database.connection() as db:
             return db.execute(
                 """SELECT c.case_number, c.action, c.target_id, c.deleted_at,
                           e.actor_id, e.reason
@@ -745,7 +742,7 @@ class ModerationStore:
             ).fetchall()
 
     def case_detail(self, guild_id: int, number: int, deleted: bool) -> dict | None:
-        with closing(self._connect()) as db:
+        with self.database.connection() as db:
             db.execute("BEGIN")
             row = db.execute(
                 """SELECT n.match_kind, n.case_number AS original, c.*
@@ -786,7 +783,7 @@ class ModerationStore:
     def correct_reason(
         self, guild_id: int, number: int, revision: int, actor: int, reason: str,
     ) -> bool:
-        with closing(self._connect()) as db, db:
+        with self.database.transaction() as db:
             db.execute("BEGIN IMMEDIATE")
             recorded = db.execute(
                 """INSERT INTO moderation_case_events
@@ -811,7 +808,7 @@ class ModerationStore:
         self, guild_id: int, number: int, revision: int, actor: int, reason: str | None,
     ) -> bool:
         now = datetime.now(timezone.utc).timestamp()
-        with closing(self._connect()) as db, db:
+        with self.database.transaction() as db:
             db.execute("BEGIN IMMEDIATE")
             changed = db.execute(
                 """UPDATE moderation_cases SET deleted_at = ?, revision = revision + 1
@@ -841,14 +838,14 @@ class ModerationStore:
             return True
 
     def pending_publications(self) -> list[sqlite3.Row]:
-        with closing(self._connect()) as db:
+        with self.database.connection() as db:
             return db.execute(
                 """SELECT * FROM moderation_publications WHERE state IN ('removing', 'editing', 'creating')
                    ORDER BY state DESC, event_id"""
             ).fetchall()
 
     def finish_publication(self, post: sqlite3.Row, state: str) -> None:
-        with closing(self._connect()) as db, db:
+        with self.database.transaction() as db:
             db.execute(
                 """UPDATE moderation_publications SET state = :result,
                        delivered_revision = CASE WHEN :result = 'updated' THEN desired_revision
@@ -890,7 +887,7 @@ class ModerationStore:
             params.append(_timestamp(since))
         if not include_automation:
             clauses.append("attribution_kind != 'automation'")
-        with closing(self._connect()) as connection:
+        with self.database.connection() as connection:
             return connection.execute(
                 f"""SELECT credited_moderator_id, attribution_kind, COUNT(*) AS count
                     FROM moderation_actions WHERE {' AND '.join(clauses)}
@@ -914,7 +911,7 @@ class ModerationStore:
         )
 
     def _minimize_user_sync(self, user_id: int) -> set[int]:
-        with closing(self._connect()) as connection, connection:
+        with self.database.transaction() as connection:
             self._clear_case_names(connection, user_id)
             guild_ids = {
                 row[0] for row in connection.execute(
@@ -937,7 +934,7 @@ class ModerationStore:
         return await asyncio.to_thread(self._export_history_sync, guild_id)
 
     def _export_history_sync(self, guild_id: int) -> dict:
-        with closing(self._connect()) as connection, connection:
+        with self.database.transaction() as connection:
             connection.execute("BEGIN")
             observations = [dict(row) for row in connection.execute(
                 "SELECT * FROM moderation_observations WHERE guild_id = ? ORDER BY observation_id",
@@ -1010,7 +1007,7 @@ class ModerationStore:
         }
 
     def _delete_user_sync(self, user_id: int) -> set[int]:
-        with closing(self._connect()) as connection, connection:
+        with self.database.transaction() as connection:
             self._clear_case_names(connection, user_id)
             connection.execute(
                 """UPDATE moderation_operations SET actor_id = NULLIF(actor_id, :user),
@@ -1099,7 +1096,7 @@ class ModerationStore:
         await asyncio.to_thread(self._delete_guild_sync, guild_id)
 
     def _delete_guild_sync(self, guild_id: int) -> None:
-        with closing(self._connect()) as connection, connection:
+        with self.database.transaction() as connection:
             connection.execute("DELETE FROM moderation_operations WHERE guild_id = ?", (guild_id,))
             connection.execute("DELETE FROM moderation_name_tracking WHERE guild_id = ?", (guild_id,))
             connection.execute("DELETE FROM moderation_case_numbers WHERE guild_id = ?", (guild_id,))
@@ -1117,7 +1114,7 @@ class ModerationStore:
         return await asyncio.to_thread(self._sync_state_sync, guild_id)
 
     def _sync_state_sync(self, guild_id: int) -> SynchronizationState:
-        with closing(self._connect()) as connection, connection:
+        with self.database.transaction() as connection:
             connection.execute(
                 "INSERT OR IGNORE INTO moderation_sync_state(guild_id) VALUES (?)",
                 (guild_id,),
