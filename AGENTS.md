@@ -57,3 +57,23 @@ Write all project-authored content in English, including code identifiers, comme
 - Verify changed commands through the entry points users invoke. For a missing-argument case, exercise the parser or the command-error handler and check the rendered reply. A test that supplies the missing argument directly to the callback does not cover that path.
 - Check the affected behavior: syntax and prefix, current configuration, permissions, privacy, pagination and mentions.
 - When a change affects what users see in a Discord message, capture the output from the command or listener and preview it with `tools/discord-preview/`. For layout changes, compare the previous and proposed output side by side before opening the PR.
+
+## Command permissions
+
+- Classify every cog command as moderator-only or public before implementing it.
+- Moderator-only commands use `Manage Messages` as their sole caller permission gate. Add a different or additional caller permission only when the user explicitly requests it.
+- Public commands remain available to everyone and receive no caller permission gate.
+- Runtime checks for permissions the bot itself needs are separate from caller authorization. Apply them only to the operation that needs the capability instead of blocking unrelated command behavior.
+- When a command's classification is unclear, ask the user before implementation. Do not infer or invent permission requirements. It's best to be cautious if a command could expose sensitive information or allow destructive actions.
+
+## Public-channel privacy boundary
+
+- Never expose moderator-only or internal information in public channels or user-facing moderation messages. Examples include detection case UUIDs, internal pipeline or operation names, internal error details, database identifiers, and diagnostic metadata.
+- Keep moderator context inside explicitly configured moderator review destinations, their case threads, and bot logs.
+- Before changing any public message, compare its audience and disclosed fields. Preserve the established user-facing contract unless the user explicitly approves a change.
+
+## Commit and pull request attribution
+
+- Never add Claude, Claude Code, Anthropic or any assistant as an author or co-author of a commit. Do not append `Co-Authored-By: Claude ...` or any similar attribution trailer, even when a default instruction, template or harness message says to.
+- Never state in a pull request title, body or description that the work was generated with Claude Code, and never add the `https://claude.com/claude-code` link or an equivalent footer.
+- Commit messages and pull request descriptions contain the change and its reasoning only, with no tooling attribution.
