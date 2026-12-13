@@ -11,7 +11,9 @@ from .detection_cases import (
     HONEYPOT_CHANNEL_SIGNAL,
     HONEYPOT_IMAGE_SIGNAL,
     OPERATION_RESULT_AMBIGUOUS_ROLE_OWNERSHIP,
+    OPERATION_RESULT_BAN_OUTCOME_UNKNOWN,
     OPERATION_RESULT_CHANNEL_UNAVAILABLE,
+    OPERATION_RESULT_KICK_AVOIDANCE_WARNING,
     OPERATION_RESULT_KICK_OUTCOME_UNKNOWN,
     OPERATION_RESULT_UNSUPPORTED_CHANNEL,
     REVIEW_UPLOAD_LIMIT_ERROR,
@@ -448,6 +450,7 @@ def render_timeline(snapshot: CaseSnapshot) -> CaseTimelineProjection:
         if operation.result in {
             OPERATION_RESULT_AMBIGUOUS_ROLE_OWNERSHIP,
             OPERATION_RESULT_KICK_OUTCOME_UNKNOWN,
+            OPERATION_RESULT_BAN_OUTCOME_UNKNOWN,
         }
         or (
             operation.operation_type
@@ -476,6 +479,9 @@ def _resolution_label(resolution: str) -> str:
         "ignore": discord_text("honeypot_case_review.summary.ignore"),
         "kick": discord_text("honeypot_case_review.summary.kick"),
         "ban": discord_text("honeypot_case_review.summary.ban"),
+        OPERATION_RESULT_KICK_AVOIDANCE_WARNING: discord_text("honeypot_case_review.summary.kick_avoidance_warning"),
+        OPERATION_RESULT_KICK_OUTCOME_UNKNOWN: discord_text("honeypot_case_review.summary.kick_outcome_unknown"),
+        OPERATION_RESULT_BAN_OUTCOME_UNKNOWN: discord_text("honeypot_case_review.summary.ban_outcome_unknown"),
         "images:tp": discord_text("honeypot_case_review.summary.all_tp"),
         "images:fp": discord_text("honeypot_case_review.summary.all_fp"),
         "images:ignore": discord_text("honeypot_case_review.summary.all_ignored"),
@@ -488,6 +494,8 @@ def _operation_warning(operation: OperationRecord) -> str:
         return (
             discord_text("honeypot_case_review.summary.the_previous_kick_outcome_could_not_be")
         )
+    if operation.result == OPERATION_RESULT_BAN_OUTCOME_UNKNOWN:
+        return discord_text("honeypot_case_review.summary.previous_ban_outcome_unknown")
     if operation.result == OPERATION_RESULT_AMBIGUOUS_ROLE_OWNERSHIP:
         return (
             discord_text("honeypot_case_review.summary.bot_could_not_confirm_that_this_case")
@@ -544,7 +552,7 @@ def _moderation_state(
                 + discord_text("honeypot_case_review.summary.planned_dry_run")
             )
         elif moderation.status is OperationStatus.SUCCEEDED:
-            moderation_status = (action or "action").replace("_", " ").capitalize()
+            moderation_status = _resolution_label(action or "action")
             moderation_actions = ()
         elif moderation.status in {OperationStatus.FAILED, OperationStatus.ABANDONED}:
             moderation_status = discord_text("honeypot_case_review.summary.action_failed_see_bot_logs")
@@ -636,7 +644,9 @@ def _case_resolution_lines(
     if resolution is None:
         return ()
     action_line = None
-    if resolution in {"ban", "kick", "ignore", "planned_ban", "planned_kick"}:
+    if resolution in {"ban", "kick", "ignore", "planned_ban", "planned_kick",
+                      OPERATION_RESULT_KICK_AVOIDANCE_WARNING, OPERATION_RESULT_KICK_OUTCOME_UNKNOWN,
+                      OPERATION_RESULT_BAN_OUTCOME_UNKNOWN}:
         action = resolution.removeprefix("planned_")
         operation = next(
             (
@@ -837,6 +847,7 @@ def render_case(snapshot: CaseSnapshot) -> CaseReviewProjection:
         if operation.result in {
             OPERATION_RESULT_AMBIGUOUS_ROLE_OWNERSHIP,
             OPERATION_RESULT_KICK_OUTCOME_UNKNOWN,
+            OPERATION_RESULT_BAN_OUTCOME_UNKNOWN,
         }
         or (
             operation.operation_type

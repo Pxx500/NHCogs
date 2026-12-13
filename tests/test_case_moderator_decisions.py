@@ -1239,8 +1239,8 @@ class CaseModeratorDecisionTests(CaseExpiryTestCase):
                         claimed.operation_id, claimed.claim_token, old
                     )
                 )
-                bot.test_sanctions.completed_case.side_effect = None
-                bot.test_sanctions.completed_case.return_value = 41
+                bot.test_sanctions.operation_state.side_effect = None
+                bot.test_sanctions.operation_state.return_value = "done"
 
                 restarted = honeypot.Honeypot(bot, _operational_support())
                 restarted.config = self._config({"dry_run": False})
@@ -1257,7 +1257,7 @@ class CaseModeratorDecisionTests(CaseExpiryTestCase):
                     if item.operation_id == operation.operation_id
                 )
                 guild.fetch_ban.assert_not_awaited()
-                bot.test_sanctions.completed_case.assert_awaited_once_with(
+                bot.test_sanctions.operation_state.assert_awaited_once_with(
                     guild.id, f"honeypot:decision:{operation.operation_id}:{member.id}", member.id,
                 )
                 restarted._execute_action.assert_not_awaited()

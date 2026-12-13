@@ -316,8 +316,8 @@ class ModerationActionHandlerTests(unittest.IsolatedAsyncioTestCase):
                         now,
                     )
                 )
-                bot.test_sanctions.completed_case.return_value = 41
-                bot.test_sanctions.completed_case.side_effect = None
+                bot.test_sanctions.operation_state.return_value = "done"
+                bot.test_sanctions.operation_state.side_effect = None
 
                 await cog._execute_detection_case_operation(claimed, now)
 
@@ -333,7 +333,7 @@ class ModerationActionHandlerTests(unittest.IsolatedAsyncioTestCase):
                 )
                 member.ban.assert_not_awaited()
                 guild.fetch_ban.assert_not_awaited()
-                bot.test_sanctions.completed_case.assert_awaited_once_with(
+                bot.test_sanctions.operation_state.assert_awaited_once_with(
                     appended.case.guild_id, f"honeypot:detection:{operation.operation_id}:{appended.case.user_id}",
                     appended.case.user_id,
                 )
@@ -413,7 +413,7 @@ class ModerationActionHandlerTests(unittest.IsolatedAsyncioTestCase):
                     (honeypot.OperationStatus.SUCCEEDED, "planned_kick"),
                 )
 
-    async def test_kick_not_found_with_warning_persists_automatic_effect_as_failed(
+    async def test_kick_not_found_with_warning_records_automatic_warning_outcome(
         self,
     ):
         with TemporaryDirectory() as directory:
@@ -467,7 +467,7 @@ class ModerationActionHandlerTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(
                     (persisted.status, persisted.result, persisted.retry_at),
-                    (honeypot.OperationStatus.FAILED, None, None),
+                    (honeypot.OperationStatus.SUCCEEDED, "kick_avoidance_warning", None),
                 )
 
     async def test_live_kick_uses_public_reason_and_persists_exact_result(self):

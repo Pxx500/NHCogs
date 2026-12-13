@@ -19,6 +19,7 @@ from tests.harness import (
     _operational_support,
     active_case,
 )
+from tests.honeypot_sanction_fakes import SanctionBot
 
 
 class DetectionAdmissionTests(DetectionPipelineTestCase):
@@ -879,13 +880,10 @@ class DetectionAdmissionTests(DetectionPipelineTestCase):
     async def test_redelivery_resumes_durable_moderation_action_once(self):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                cog = honeypot.Honeypot(_Bot(), _operational_support())
+                cog = honeypot.Honeypot(SanctionBot(), _operational_support())
                 await asyncio.to_thread(cog._case_store.initialize)
                 message = self._message(honeypot, attachment_count=1)
                 message.guild.get_member = lambda user_id: message.author
-                message.guild.fetch_ban = mock.AsyncMock(
-                    side_effect=honeypot.discord.NotFound("not banned")
-                )
                 cog.bot.get_guild = lambda guild_id: message.guild
                 enforced = mock.AsyncMock()
                 attempts = 0
@@ -937,6 +935,9 @@ class DetectionAdmissionTests(DetectionPipelineTestCase):
                 self.assertEqual(operation.status.value, "succeeded")
                 self.assertEqual(operation.attempts, 2)
                 self.assertEqual(operation.result, "ban")
+                cog.bot.test_sanctions.operation_state.assert_awaited_once_with(
+                    message.guild.id, f"honeypot:detection:{operation.operation_id}:{message.author.id}", message.author.id
+                )
                 enforced.assert_awaited_once()
                 message.attachments[0].read.assert_awaited_once()
                 cog._scan_all_case_message_images.assert_awaited_once()

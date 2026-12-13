@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
@@ -13,7 +12,6 @@ from NHCogs.messages import message as discord_text
 
 from ..detection_cases import (
     OPERATION_RESULT_KICK_MISSING,
-    OPERATION_RESULT_KICK_OUTCOME_UNKNOWN,
     PLANNED_PREFIX,
     ActionIntent,
 )
@@ -26,12 +24,10 @@ from ..effects import (
 )
 from ..settings import GuildSettings
 from .context import OperationContext, OperationOutcome
+from .moderation import effect_outcome, recover_effect
 
 if TYPE_CHECKING:
     from ..honeypot import Honeypot
-
-log = logging.getLogger("red.Honeypot")
-
 
 async def apply_moderator_ignore(
     cog: Honeypot,
@@ -125,18 +121,9 @@ async def _apply_moderator_decision(
         guild_settings=guild_settings,
         request_id=request_id,
     )
-    if result.status is EffectStatus.SUCCEEDED:
+    if result.status in (EffectStatus.SUCCEEDED, EffectStatus.KICK_AVOIDANCE_WARNING, EffectStatus.UNCONFIRMED):
         await cog._wait_for_detection_admission(guild.id, snapshot.case.user_id)
-    if result.status is EffectStatus.PLANNED:
-        return OperationOutcome(result=f"{PLANNED_PREFIX}{action.value}")
-    if result.status is EffectStatus.FAILED:
-        return OperationOutcome(
-            error=RuntimeError(result.failed_message or result.label),
-            terminal_failure=(
-                result.retry_disposition is EffectRetryDisposition.TERMINAL
-            ),
-        )
-    return OperationOutcome(result=action.value)
+    return await effect_outcome(cog, context, action, result, moderator_owned=True)
 
 
 async def moderator_decision_handler(
@@ -147,31 +134,11 @@ async def moderator_decision_handler(
     action = ActionIntent(
         operation.operation_type.value.removeprefix("moderator_")
     )
-    effect_started = await asyncio.to_thread(
-        cog._case_store.operation_effect_started, operation.operation_id
-    )
     request_id = f"honeypot:decision:{operation.operation_id}:{snapshot.case.user_id}"
-    sanctions = cog.sanctions
-    if effect_started and sanctions is not None and await sanctions.completed_case(
-        snapshot.case.guild_id, request_id, snapshot.case.user_id,
-    ):
+    recovered = await recover_effect(cog, context, action, request_id)
+    if recovered is not None:
         await cog._wait_for_detection_admission(snapshot.case.guild_id, snapshot.case.user_id)
-        return OperationOutcome(result=action.value)
-    if effect_started and action is ActionIntent.KICK:
-        guild = cog.bot.get_guild(snapshot.case.guild_id)
-        member = guild.get_member(snapshot.case.user_id) if guild is not None else None
-        await asyncio.to_thread(
-            cog._case_store.mark_case_needs_attention,
-            snapshot.case.case_id,
-        )
-        log.warning(
-            "Detection case moderator kick outcome is unknown; operation will not "
-            "be retried (case_id=%s, operation_id=%s, member_joined_at=%s)",
-            snapshot.case.case_id,
-            operation.operation_id,
-            getattr(member, "joined_at", None),
-        )
-        return OperationOutcome(result=OPERATION_RESULT_KICK_OUTCOME_UNKNOWN)
+        return recovered
     raw_config = await cog.config.guild_from_id(snapshot.case.guild_id).all()
     guild_settings = GuildSettings.from_mapping(raw_config)
     if guild_settings.dry_run:

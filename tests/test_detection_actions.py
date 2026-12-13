@@ -645,8 +645,8 @@ class DetectionActionTests(DetectionPipelineTestCase):
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
                 now = datetime.now(timezone.utc)
                 async def execute_action(*args, **kwargs):
-                    bot.test_sanctions.completed_case.side_effect = None
-                    bot.test_sanctions.completed_case.return_value = 41
+                    bot.test_sanctions.operation_state.side_effect = None
+                    bot.test_sanctions.operation_state.return_value = "done"
                     return _effect_result(honeypot, "banned")
 
                 member = SimpleNamespace(id=20)
@@ -719,7 +719,7 @@ class DetectionActionTests(DetectionPipelineTestCase):
                 )
                 self.assertEqual(execute.await_count, 1)
                 guild.fetch_ban.assert_not_awaited()
-                bot.test_sanctions.completed_case.assert_awaited_once_with(
+                bot.test_sanctions.operation_state.assert_awaited_once_with(
                     guild.id, f"honeypot:detection:{operation.operation_id}:{member.id}", member.id,
                 )
                 self.assertEqual(completed.status.value, "succeeded")

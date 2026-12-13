@@ -138,6 +138,8 @@ OPERATION_RESULT_ROLE_ALREADY_OWNED = "role_already_owned"
 OPERATION_RESULT_PREEXISTING_ROLE = "preexisting_role"
 OPERATION_RESULT_KICK_MISSING = "kick_missing"
 OPERATION_RESULT_KICK_OUTCOME_UNKNOWN = "kick_outcome_unknown"
+OPERATION_RESULT_KICK_AVOIDANCE_WARNING = "kick_avoidance_warning"
+OPERATION_RESULT_BAN_OUTCOME_UNKNOWN = "ban_outcome_unknown"
 OPERATION_RESULT_CHANNEL_UNAVAILABLE = "channel_unavailable"
 OPERATION_RESULT_UNSUPPORTED_CHANNEL = "unsupported_channel"
 OPERATION_RESULT_OWNERSHIP_TRANSFERRED = "ownership_transferred"
@@ -158,6 +160,9 @@ MODERATION_SUPERSEDING_RESULTS = frozenset(
         "ban",
         "kick",
         OPERATION_RESULT_KICK_MISSING,
+        OPERATION_RESULT_KICK_AVOIDANCE_WARNING,
+        OPERATION_RESULT_KICK_OUTCOME_UNKNOWN,
+        OPERATION_RESULT_BAN_OUTCOME_UNKNOWN,
         "ignore",
         "planned_ban",
         "planned_kick",
@@ -4244,7 +4249,11 @@ class DetectionCaseStore:
                    WHERE case_id = ? AND status = 'resolving' AND resolving_token = ?""",
                 (
                     operation["result"]
-                    if operation["result"].startswith("planned_")
+                    if operation["result"].startswith("planned_") or operation["result"] in {
+                        OPERATION_RESULT_KICK_AVOIDANCE_WARNING,
+                        OPERATION_RESULT_KICK_OUTCOME_UNKNOWN,
+                        OPERATION_RESULT_BAN_OUTCOME_UNKNOWN,
+                    }
                     else operation["operation_type"].removeprefix("moderator_"),
                     operation["actor_id"],
                     now_value,
@@ -4741,18 +4750,19 @@ class DetectionCaseStore:
     def fail_operation(
         self, operation_id: str, token: str, error: str, now: datetime,
         retry_at: datetime | None, *, result: str | None = None,
-        terminal_failure: bool = False,
+        terminal_failure: bool = False, reopen_moderator_case: bool = False,
     ) -> bool:
         status = (
             OperationStatus.FAILED
-            if retry_at is not None or terminal_failure
+            if not reopen_moderator_case and (retry_at is not None or terminal_failure)
             else OperationStatus.ABANDONED
         )
         with self._transaction() as connection:
             result = connection.execute(
                 """UPDATE detection_operations
                    SET status = ?, updated_at = ?, retry_at = ?, last_error = ?,
-                       result = ?, claim_token = NULL, claimed_at = NULL
+                       result = ?, claim_token = NULL, claimed_at = NULL,
+                       effect_started_at = CASE WHEN ? THEN NULL ELSE effect_started_at END
                    WHERE operation_id = ? AND status = 'running' AND claim_token = ?""",
                 (
                     status.value,
@@ -4760,10 +4770,18 @@ class DetectionCaseStore:
                     _to_timestamp(retry_at) if retry_at is not None else None,
                     error[:1000],
                     result,
+                    reopen_moderator_case,
                     operation_id,
                     token,
                 ),
             )
+            if result.rowcount == 1 and reopen_moderator_case:
+                connection.execute(
+                    """UPDATE detection_cases
+                       SET status = 'pending', resolving_since = NULL, resolving_token = NULL
+                       WHERE status = 'resolving' AND resolving_token = ?""",
+                    (operation_id,),
+                )
             return result.rowcount == 1
 
     def record_operational_failure(

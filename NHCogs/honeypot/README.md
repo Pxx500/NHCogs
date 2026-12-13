@@ -248,7 +248,7 @@ Groups: `[p]honeypot gifdetector`, `[p]honeypot gifdetector channel`, `[p]honeyp
 
 Monitors configured channels and their threads. Recognizes GIF uploads and links, Discord GIF embeds, supported Tenor/Giphy transcodes, and verified animated WebP, PNG/APNG, and AVIF images. Ordinary MP4 files are allowed. Bots, webhooks, and protected moderators are ignored. Historical message edits older than 30 days are ignored.
 
-Only one animation runs per server. Other interceptions use the static warning and the same retention. Zero retention deletes the source immediately. Animated impact deletes the source and leaves an explosion for three seconds. Static warnings last at least five seconds and never disappear before the source. Burst counters reset on reload. GIF mutes use core `Mutes`, without switching to another punishment on failure.
+Only one animation runs per server. Other interceptions use the static warning and the same retention. Zero retention deletes the source immediately. Animated impact deletes the source and leaves an explosion for three seconds. Static warnings last at least five seconds and never disappear before the source. Burst counters reset on reload. NHModeration applies GIF mutes using the configured server mute role. A failed mute ends the attempt.
 
 ### Statistics and configuration
 

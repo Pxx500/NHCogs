@@ -162,7 +162,7 @@ class ModeratorDecisionHandlerTests(unittest.IsolatedAsyncioTestCase):
                     (honeypot.OperationStatus.SUCCEEDED, "planned_kick"),
                 )
 
-    async def test_kick_not_found_with_warning_keeps_moderator_effect_terminal_failed(
+    async def test_kick_not_found_with_warning_completes_moderator_decision(
         self,
     ):
         with TemporaryDirectory() as directory:
@@ -215,8 +215,57 @@ class ModeratorDecisionHandlerTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(
                     (persisted.status, persisted.result, persisted.retry_at),
-                    (honeypot.OperationStatus.FAILED, None, None),
+                    (honeypot.OperationStatus.SUCCEEDED, "kick_avoidance_warning", None),
                 )
+                self.assertEqual(snapshot.case.resolution, "kick_avoidance_warning")
+
+    async def test_departed_moderator_releases_case_for_another_decision(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
+            now = datetime.now(timezone.utc)
+            target = SimpleNamespace(id=20)
+            guild = SimpleNamespace(
+                id=10, get_member={20: target}.get,
+                fetch_member=mock.AsyncMock(side_effect=unknown_member(honeypot.discord)),
+            )
+            bot = SanctionBot()
+            bot.get_guild = lambda _: guild
+            cog = honeypot.Honeypot(bot, _operational_support())
+            cog.config = _Config({"dry_run": False})
+            appended = self._append_case(honeypot, cog, now)
+            claimed = self._claim_moderator_action(honeypot, cog, appended, "kick", 777, now)
+
+            await cog._execute_detection_case_operation(claimed, now)
+
+            snapshot = cog._case_store.get_case(appended.case.case_id)
+            self.assertEqual(snapshot.case.status.value, "pending")
+            persisted = next(item for item in snapshot.operations if item.operation_id == claimed.operation_id)
+            self.assertEqual(persisted.status, honeypot.OperationStatus.ABANDONED)
+            bot.test_sanctions.execute.assert_not_awaited()
+            replacement = cog._case_store.claim_moderator_action(snapshot.case.case_id, "ban", 999, now)
+            self.assertEqual(replacement.actor_id, 999)
+            self.assertNotEqual(replacement.operation_id, claimed.operation_id)
+
+    async def test_unconfirmed_moderator_ban_closes_with_attention_and_no_success_claim(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
+            now = datetime.now(timezone.utc)
+            guild = SimpleNamespace(
+                id=10, get_member=lambda user_id: SimpleNamespace(id=user_id),
+                me=SimpleNamespace(guild_permissions=SimpleNamespace(ban_members=True)),
+            )
+            bot = SanctionBot()
+            bot.get_guild = lambda _: guild
+            bot.test_sanctions.execute.side_effect = bot.test_sanctions.Unconfirmed("Action outcome is unknown")
+            cog = honeypot.Honeypot(bot, _operational_support())
+            cog.config = _Config({"dry_run": False})
+            appended = self._append_case(honeypot, cog, now)
+            claimed = self._claim_moderator_action(honeypot, cog, appended, "ban", 777, now)
+
+            await cog._execute_detection_case_operation(claimed, now)
+
+            result = cog._case_store.get_case(appended.case.case_id).case
+            self.assertEqual((result.status.value, result.resolution), ("resolved", "ban_outcome_unknown"))
+            self.assertTrue(result.needs_attention)
+            bot.test_sanctions.execute.assert_awaited_once()
 
 class ModeratorIgnoreTests(unittest.IsolatedAsyncioTestCase):
     async def test_ignore_is_succeeded_without_a_dispatch_claim(self):

@@ -625,6 +625,7 @@ async def _settle_detection_operation_failure(
         retry_at,
         result=outcome.result,
         terminal_failure=outcome.terminal_failure,
+        reopen_moderator_case=outcome.reopen_moderator_case,
     )
     if failure and snapshot is not None:
         await cog._record_operational_failure(
@@ -636,7 +637,7 @@ async def _settle_detection_operation_failure(
             attempts=operation.attempts,
             terminal=retry_at is None,
         )
-    if operation.operation_type == OperationType.ROLE_APPLY:
+    if operation.operation_type == OperationType.ROLE_APPLY or failure and outcome.reopen_moderator_case:
         await review_publication._case_review_rerender_safely(cog, operation.case_id)
     if operation.operation_type == OperationType.ROLE_APPLY and snapshot is not None:
         failed_guild = cog.bot.get_guild(snapshot.case.guild_id)
@@ -1653,11 +1654,11 @@ async def _execute_action(
         if action == "kick" and member_is_absent(error):
             return await _kick_avoidance(cog, guild, member.id, settings, request_id=request_id, moderator=moderator)
         await cog._increment_stat(guild, "failed_actions")
-        return ModerationEffectResult(
-            None, str(error), EffectStatus.FAILED,
-            retry_disposition=(EffectRetryDisposition.TERMINAL if isinstance(error, sanctions.Unconfirmed)
-                               else EffectRetryDisposition.RETRYABLE),
-        )
+        if isinstance(error, sanctions.Unconfirmed):
+            return ModerationEffectResult(None, str(error), EffectStatus.UNCONFIRMED)
+        retry = (EffectRetryDisposition.TERMINAL if isinstance(error, sanctions.Rejected)
+                 else EffectRetryDisposition.RETRYABLE)
+        return ModerationEffectResult(None, str(error), EffectStatus.FAILED, retry_disposition=retry)
     except Exception:
         cog._deactivate_forward_purge(guild.id, member.id)
         raise
@@ -1677,12 +1678,11 @@ async def _execute_action(
 
 async def _kick_avoidance(cog, guild, user_id, settings, *, request_id, moderator) -> ModerationEffectResult:
     if settings.automated_kick_fail_warning:
-        return replace(await cog._create_kick_fail_warning(
+        return await cog._create_kick_fail_warning(
             guild, user_id, request_id=request_id, moderator=moderator,
-        ), retry_disposition=EffectRetryDisposition.TERMINAL)
+        )
     return ModerationEffectResult(
-        None, discord_text("honeypot.sanction_member_absent"), EffectStatus.FAILED,
-        retry_disposition=EffectRetryDisposition.TERMINAL,
+        discord_text("honeypot.sanction_member_absent"), None, EffectStatus.KICK_MISSING,
     )
 
 

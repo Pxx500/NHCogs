@@ -364,7 +364,10 @@ class MessageRegistry:
         exclude_message_id: int | None = None,
         before_message_id: int | None = None,
         exclude_pinned: bool = True,
+        channel_ids: Collection[int] | None = None,
     ) -> tuple[MessageRecord, ...]:
+        if channel_ids is not None and not channel_ids:
+            return ()
         return await self._run_sync(
             self._recent_by_author_sync,
             guild_id,
@@ -374,6 +377,7 @@ class MessageRegistry:
             exclude_message_id,
             before_message_id,
             exclude_pinned,
+            tuple(channel_ids) if channel_ids is not None else None,
         )
 
     def _recent_by_author_sync(  # noqa: PLR0917 - mirrors the public query contract
@@ -385,9 +389,14 @@ class MessageRegistry:
         exclude_message_id: int | None,
         before_message_id: int | None,
         exclude_pinned: bool,
+        channel_ids: tuple[int, ...] | None,
     ) -> tuple[MessageRecord, ...]:
         conditions = ["guild_id = ?", "author_id = ?"]
         parameters: list[int] = [guild_id, author_id]
+        if channel_ids is not None:
+            placeholders = ", ".join("?" for _ in channel_ids)
+            conditions.append(f"channel_id IN ({placeholders})")
+            parameters.extend(channel_ids)
         if since_utc is not None:
             conditions.append("created_at_utc >= ?")
             parameters.append(_to_timestamp(since_utc))

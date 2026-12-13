@@ -29,7 +29,7 @@ REVIEWED = {
     "editor_threads.py:_send_record_part.publish:channel.send": 1,
     "editor_threads.py:_edit_record.update:receipt.edit": 1,
     "nhmoderation/audit.py:AuditLog._publish_message.send:live.send": 2,
-    "nhmoderation/case_publications.py:CasePublications._create:channel.send": 1,
+    "nhmoderation/case_publications.py:CasePublications._send_claimed:channel.send": 1,
     "nhmoderation/case_publications.py:CasePublications._edit:message.edit": 1,
     "nhmoderation/profiles.py:deliver_names.publish:dm.send": 1,
     "nhmoderation/reports.py:Reports._publish_new.publish:destination.send": 1,
