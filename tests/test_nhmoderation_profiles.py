@@ -18,12 +18,12 @@ class ProfileStoreTests(unittest.IsolatedAsyncioTestCase):
             history = cog.NHModerationHistory(database)
             await history.initialize()
             profile = store.ProfileStore(database)
-            after = SimpleNamespace(id=42, name="Current user", display_name="Current display")
+            after = SimpleNamespace(id=42, name="Current user", global_name="Current display")
             for number in range(1, 23):
-                before = SimpleNamespace(name=f"user-{number}", display_name=f"display-{number}")
+                before = SimpleNamespace(name=f"user-{number}", global_name=f"display-{number}")
                 await profile.record_user_update(before, after)
             await profile.record_user_update(
-                SimpleNamespace(name="user-3", display_name="display-3"), after
+                SimpleNamespace(name="user-3", global_name="display-3"), after
             )
             first = SimpleNamespace(id=42, guild=SimpleNamespace(id=10), nick="new nick")
             second = SimpleNamespace(id=42, guild=SimpleNamespace(id=20), nick=None)
@@ -43,6 +43,24 @@ class ProfileStoreTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(any((await reopened.histories(10, 42)).values()))
             self.assertFalse(any((await reopened.histories(20, 42)).values()))
 
+    async def test_username_fallback_does_not_create_global_name_history(self):
+        with loaded_nhmoderation() as cog, TemporaryDirectory() as directory:
+            store = importlib.import_module("NHCogs.nhmoderation.profile_store")
+            database = Path(directory) / "moderation.sqlite"
+            await cog.NHModerationHistory(database).initialize()
+            profile = store.ProfileStore(database)
+            await profile.record_user_update(
+                SimpleNamespace(name="old", global_name=None, display_name="old"),
+                SimpleNamespace(id=42, name="new", global_name=None, display_name="new"),
+            )
+            await profile.record_user_update(
+                SimpleNamespace(name="new", global_name=None, display_name="new"),
+                SimpleNamespace(id=42, name="new", global_name="first", display_name="first"),
+            )
+            self.assertEqual(await profile.histories(10, 42), {
+                store.USERNAME: ["old"], store.DISPLAY_NAME: [], store.NICKNAME: [],
+            })
+
     async def test_snapshot_flags_respect_global_and_per_guild_tracking(self):
         with loaded_nhmoderation() as cog, TemporaryDirectory() as directory:
             store = importlib.import_module("NHCogs.nhmoderation.profile_store")
@@ -51,8 +69,8 @@ class ProfileStoreTests(unittest.IsolatedAsyncioTestCase):
             profile = store.ProfileStore(database)
             with closing(sqlite3.connect(database)) as connection, connection:
                 store.import_tracking_settings(connection, 10, {"GLOBAL": {"track_all_names": False}})
-            after = SimpleNamespace(id=42, name="new", display_name="new", nick="new", guild=SimpleNamespace(id=10))
-            previous = SimpleNamespace(name="old", display_name="old", nick="old")
+            after = SimpleNamespace(id=42, name="new", global_name="new", nick="new", guild=SimpleNamespace(id=10))
+            previous = SimpleNamespace(name="old", global_name="old", nick="old")
             await profile.record_user_update(previous, after)
             await profile.record_member_update(previous, after)
             self.assertFalse(any((await profile.histories(10, 42)).values()))

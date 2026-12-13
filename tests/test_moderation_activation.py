@@ -5,6 +5,7 @@ import unittest
 from contextlib import ExitStack, closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest import mock
 
 from tests.harness import _isolated_honeypot_modules
@@ -52,9 +53,9 @@ class ModerationActivationTests(unittest.IsolatedAsyncioTestCase):
 
     async def scope(self):
         module = importlib.import_module("NHCogs.settings_store")
-        result = module.SettingsStore(self.settings).namespace("NHModeration").guild_from_id(GUILD)
-        await result.all()
-        return result
+        namespace = module.SettingsStore(self.settings).namespace("NHModeration")
+        await namespace.migrate_from_red_config(SimpleNamespace())
+        return namespace.guild_from_id(GUILD)
 
     def case(self):
         ledger = importlib.import_module("NHCogs.nhmoderation.case_ledger")
@@ -93,6 +94,7 @@ class ModerationActivationTests(unittest.IsolatedAsyncioTestCase):
         source = self.source()
         scope = await self.scope()
         await scope.set_raw("audit_ignored_channels", value=[9])
+        await scope.set_raw("transparency_channel_id", value=None)
         with self.assertRaisesRegex(ValueError, "does not match"):
             await self.module.import_snapshot(
                 source, self.database, GUILD, BOT, settings_directory=self.settings, verified_channel=999,
@@ -128,7 +130,8 @@ class ModerationActivationTests(unittest.IsolatedAsyncioTestCase):
                          [(1, 75), (SOURCE_LAST_NUMBER + 1, None)])
 
     async def test_settings_cutover_can_resume_after_ledger_commit(self):
-        source = self.source(duration=0)
+        source = self.source(duration=None)
+        await self.scope()
         await self.module.import_snapshot(source, self.database, GUILD, BOT)
         result = await self.module.import_snapshot(
             source, self.database, GUILD, BOT, settings_directory=self.settings,
@@ -138,6 +141,40 @@ class ModerationActivationTests(unittest.IsolatedAsyncioTestCase):
         scope = await self.scope()
         self.assertIsNone(await scope.get_raw("transparency_channel_id", default=None))
         self.assertIsNone(await scope.get_raw("mute_duration_seconds", default=None))
+
+    async def test_cutover_before_red_config_migration_preserves_both_stores(self):
+        await self.module.import_snapshot(
+            self.source(), self.database, GUILD, BOT, settings_directory=self.settings,
+        )
+        store = importlib.import_module("NHCogs.settings_store").SettingsStore(self.settings)
+        namespace = store.namespace("NHModeration")
+        scope = namespace.guild_from_id(GUILD)
+        await scope.set_raw("message_filter_groups", value=None)
+        legacy = SimpleNamespace(all_guilds=mock.AsyncMock(return_value={
+            GUILD: {"message_filter_phrases": ["old phrase"], "message_filter_groups": {"obsolete": {}}},
+        }))
+        self.assertTrue(await namespace.migrate_from_red_config(legacy, merge_existing=True))
+        self.assertEqual(await scope.get_raw("message_filter_phrases"), ["old phrase"])
+        self.assertIsNone(await scope.get_raw("message_filter_groups"))
+        self.assertEqual(await scope.get_raw("mute_duration_seconds"), 3600)
+        scope_reloaded = store.__class__(self.settings).namespace("NHModeration").guild_from_id(GUILD)
+        self.assertEqual(await scope_reloaded.all(), await scope.all())
+
+    async def test_cutover_rejects_conflicting_roles_and_current_channel(self):
+        source = self.source()
+        scope = await self.scope()
+        await scope.set_raw("voice_role_id", value=75)
+        with self.assertRaisesRegex(ValueError, "roles must be different"):
+            await self.module.import_snapshot(
+                source, self.database, GUILD, BOT, settings_directory=self.settings,
+            )
+        await scope.set_raw("voice_role_id", value=76)
+        await scope.set_raw("transparency_channel_id", value=52)
+        with self.assertRaisesRegex(ValueError, "current NHModeration transparency channel"):
+            await self.module.import_snapshot(
+                source, self.database, GUILD, BOT, settings_directory=self.settings, verified_channel=51,
+            )
+        self.assertFalse(self.database.exists())
 
     def test_conflicting_cli_options_are_rejected(self):
         with mock.patch("sys.stderr"), self.assertRaises(SystemExit) as failure:

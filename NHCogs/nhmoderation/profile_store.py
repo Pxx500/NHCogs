@@ -51,7 +51,7 @@ class ProfileStore:
             (category, previous)
             for category, previous, current in (
                 (USERNAME, before.name, after.name),
-                (DISPLAY_NAME, before.display_name, after.display_name),
+                (DISPLAY_NAME, before.global_name, after.global_name),
             )
             if previous and previous != current
         )

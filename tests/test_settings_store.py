@@ -318,10 +318,10 @@ class SettingsStoreTests(unittest.IsolatedAsyncioTestCase):
         release = threading.Event()
         original_commit = store._commit_migration_sync
 
-        def slow_commit(namespace, scopes, outcome):
+        def slow_commit(namespace, scopes, outcome, merge_existing):
             entered.set()
             release.wait(timeout=5)
-            original_commit(namespace, scopes, outcome)
+            original_commit(namespace, scopes, outcome, merge_existing)
 
         store._commit_migration_sync = slow_commit  # type: ignore[method-assign]
         legacy = _FakeLegacyConfig(guilds={10: {"x": 42}})

@@ -25,7 +25,9 @@ def snapshot_settings(snapshot: RedSnapshot, verified_channel: int | None) -> di
     if mute_role_id is not None:
         values["mute_role_id"] = mute_role_id
 
-    duration = snapshot.mute_settings.get("default_time", 0)
+    duration = snapshot.mute_settings.get("default_time")
+    if duration is None:
+        duration = 0
     if (
         type(duration) not in (int, float)
         or not 0 <= duration < RED_MUTE_DURATION_LIMIT
@@ -48,7 +50,7 @@ class SettingsCutover:
     namespace: SettingsNamespace
     guild_id: int
     digest: str
-    updates: dict
+    payload: dict | None
 
     @classmethod
     async def prepare(
@@ -58,17 +60,26 @@ class SettingsCutover:
         store = SettingsStore(settings_directory)
         namespace = store.namespace("NHModeration")
         scope = namespace.guild_from_id(snapshot.guild_id)
-        marker = await scope.get_raw(CUTOVER_MARKER, default=None)
-        if marker is not None and marker != snapshot.digest:
+        stored = await scope.all()
+        marker = stored.get(CUTOVER_MARKER)
+        if marker is not None:
+            if marker == snapshot.digest:
+                return cls(namespace, snapshot.guild_id, snapshot.digest, None)
             raise ValueError("Moderation settings have already been imported from a different snapshot")
-        return cls(namespace, snapshot.guild_id, snapshot.digest, updates)
+        payload = {**updates, **stored}
+        if verified_channel is not None:
+            configured_channel = stored.get("transparency_channel_id")
+            if configured_channel is not None and configured_channel != verified_channel:
+                raise ValueError("The verified channel differs from the current NHModeration transparency channel")
+            payload["transparency_channel_id"] = verified_channel
+        mute_role = payload.get("mute_role_id")
+        if mute_role is not None and mute_role == payload.get("voice_role_id"):
+            raise ValueError("The mute and voice mute roles must be different")
+        return cls(namespace, snapshot.guild_id, snapshot.digest, payload)
 
     async def apply(self) -> bool:
+        if self.payload is None:
+            return False
         scope = self.namespace.guild_from_id(self.guild_id)
-        stored = await scope.all()
-        if CUTOVER_MARKER in stored:
-            if stored[CUTOVER_MARKER] == self.digest:
-                return False
-            raise ValueError("Moderation settings have already been imported from a different snapshot")
-        await scope.set_raw(value={**self.updates, **stored, CUTOVER_MARKER: self.digest})
+        await scope.set_raw(value={**self.payload, CUTOVER_MARKER: self.digest})
         return True
