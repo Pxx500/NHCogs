@@ -118,7 +118,7 @@ class ConfigurationStatusTests(unittest.IsolatedAsyncioTestCase):
             send_help=mock.AsyncMock(),
         )
         self.cog = object.__new__(nhmisc.NHMisc)
-        self.cog.bot = types.SimpleNamespace(is_admin=mock.AsyncMock(return_value=False))
+        self.cog.bot = types.SimpleNamespace(is_admin=mock.AsyncMock(return_value=False), get_cog=lambda name: None)
         self.cog._support = make_support(self.cog.bot, FakeConfig({}), module=nhmisc)
 
     async def test_runtime_health_reports_a_stopped_required_task(self):
@@ -430,6 +430,56 @@ class ConfigurationStatusTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("(`100`)", current)
         self.assertNotIn("(`200`)", current)
         self.ctx.send_help.assert_not_awaited()
+
+    async def test_moderation_roles_stay_out_of_manual_commands_and_scans(self):
+        self.ctx.author.guild_permissions.manage_guild = True
+        self.guild.roles = [types.SimpleNamespace(id=i, mention=f"<@&{i}>") for i in (10, 20, 30)]
+        self.guild.get_role = {role.id: role for role in self.guild.roles}.get
+        moderation = types.SimpleNamespace(sticky_role_ids=mock.AsyncMock(return_value={20, 30}))
+        self.cog.bot.get_cog = {"NHModeration": moderation}.get
+        self.cog._sticky_roles = types.SimpleNamespace(
+            get_sticky_roles=mock.AsyncMock(return_value={10, 20}),
+            get_orphaned_roles=mock.AsyncMock(return_value=[(30, False, 2)]),
+        )
+        await self.cog.nhmisc_stickyroles.callback(self.cog, self.ctx)
+        current = field_map(configuration_embed(self.ctx))["Current configuration"]
+        self.assertIn("Configured roles: 1", current)
+        self.assertNotIn("<@&20>", current)
+        await self.cog.nhmisc_stickyroles_list.callback(self.cog, self.ctx)
+        self.assertIn("<@&10>", self.ctx.send.await_args.args[0])
+        self.assertNotIn("<@&20>", self.ctx.send.await_args.args[0])
+        await self.cog.nhmisc_stickyroles_scan.callback(self.cog, self.ctx)
+        self.assertIn("No sticky role DB entries", self.ctx.send.await_args.args[0])
+        for command in (self.cog.nhmisc_stickyroles_add, self.cog.nhmisc_stickyroles_remove):
+            with self.assertRaisesRegex(nhmisc.commands.UserFeedbackCheckFailure, "NHModeration"):
+                await command.callback(self.cog, self.ctx, "30")
+
+    async def test_restoring_overlapping_moderation_roles_only_grants_each_missing_role_once(self):
+        roles = {i: types.SimpleNamespace(id=i, mention=f"<@&{i}>") for i in (10, 20, 30, 40)}
+        self.guild.get_role = roles.get
+        events = mock.MagicMock()
+        moderation = types.SimpleNamespace(
+            sticky_role_ids=mock.AsyncMock(return_value={20, 30}),
+            sanctions=types.SimpleNamespace(events=events),
+        )
+        self.cog.bot.get_cog = {"NHModeration": moderation}.get
+        self.cog.bot.cog_disabled_in_guild = mock.AsyncMock(return_value=False)
+        self.cog._sticky_roles = types.SimpleNamespace(
+            get_sticky_roles=mock.AsyncMock(return_value={10, 20, 40}),
+            get_member_roles=mock.AsyncMock(return_value=set(roles)),
+            replace_member_roles=mock.AsyncMock(),
+        )
+        self.cog._send_sticky_debug_log = mock.AsyncMock()
+        self.cog._can_restore_role = mock.Mock(return_value=True)
+        member = types.SimpleNamespace(
+            id=90, guild=self.guild, mention="<@90>", roles=list(roles.values()), add_roles=mock.AsyncMock(),
+        )
+        await self.cog.on_member_remove(member)
+        self.cog._sticky_roles.replace_member_roles.assert_awaited_once_with(self.guild.id, member.id, set(roles))
+        member.roles = [roles[40]]
+        await self.cog.on_member_join(member)
+        self.assertEqual([call.args[0].id for call in member.add_roles.await_args_list], [20, 30, 10])
+        self.assertEqual(events.sticky_restore.call_args_list, [mock.call(member, 20), mock.call(member, 30)])
 
     async def test_stickyroles_group_hides_a_missing_role_id(self):
         self.ctx.author.guild_permissions.manage_guild = True

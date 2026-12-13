@@ -53,6 +53,7 @@
   "configured_role_is_missing": "Configured role is missing",
   "and_more_3": "...and {role_ids_count} more",
   "sticky_roles": "Sticky roles",
+  "sticky_role_managed": "NHModeration already restores this role when members rejoin",
   "that_role_does_not_exist_on_this": "That role does not exist on this server",
   "i_cannot_restore_that_role_check_manage": "I cannot restore that role. Check Manage Roles and role hierarchy",
   "is_now_sticky": "{discord_role_mention} is now sticky",

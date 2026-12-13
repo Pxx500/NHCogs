@@ -375,11 +375,6 @@ class CaseLedger:
                         """UPDATE moderation_cases SET departed_at = NULL, expires_at = NULL, joined_at = ?, revision = revision + 1
                            WHERE guild_id = ? AND case_number = ?""", (joined_at, *key),
                     )
-                    db.execute(
-                        """INSERT INTO moderation_case_events
-                           (guild_id, number, event_type, occurred_at, target_id, previous_expiry)
-                           VALUES (?, ?, 'rejoined', ?, ?, ?)""", (*key, now, target_id, row["expires_at"]),
-                    )
                     queue_revision(db, *key)
 
     def recover_posts(self):

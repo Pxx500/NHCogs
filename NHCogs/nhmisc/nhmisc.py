@@ -8,6 +8,7 @@ import math
 import re
 import time
 from collections.abc import Awaitable
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from datetime import time as datetime_time
@@ -960,6 +961,23 @@ class NHMisc(commands.Cog):
 
     async def configured_sticky_role_ids(self, guild_id: int) -> frozenset[int]:
         return frozenset(await self._sticky_roles.get_sticky_roles(guild_id))
+
+    async def release_sticky_role(self, guild_id: int, role_id: int) -> bool:
+        """Transfer configuration to NHModeration while retaining member snapshots."""
+        moved = await self._sticky_roles.unconfigure_sticky_role(guild_id, role_id)
+        if moved:
+            log.info("Moved sticky role %s in guild %s from NHMisc to NHModeration", role_id, guild_id)
+        return moved
+
+    async def _moderation_sticky_roles(self, guild: discord.Guild) -> set[int]:
+        moderation = self.bot.get_cog("NHModeration")
+        if moderation is None:
+            return set()
+        return await moderation.sticky_role_ids(guild)
+
+    async def _manual_sticky_roles(self, guild: discord.Guild) -> set[int]:
+        configured = await self._sticky_roles.get_sticky_roles(guild.id)
+        return configured - await self._moderation_sticky_roles(guild)
 
     @staticmethod
     async def _resolve_guild_members(
@@ -6307,7 +6325,7 @@ class NHMisc(commands.Cog):
     @message_doc('nhmisc.help.nhmisc_stickyroles')
     async def nhmisc_stickyroles(self, ctx: commands.Context) -> None:
         await self._require_manage_guild(ctx)
-        role_ids = sorted(await self._sticky_roles.get_sticky_roles(ctx.guild.id))
+        role_ids = sorted(await self._manual_sticky_roles(ctx.guild))
         role_lines = [discord_text('nhmisc.configured_roles', role_ids_count=len(role_ids))]
         for role_id in role_ids[:10]:
             role = ctx.guild.get_role(role_id)
@@ -6329,6 +6347,8 @@ class NHMisc(commands.Cog):
     async def nhmisc_stickyroles_add(self, ctx: commands.Context, role: str) -> None:
         await self._require_manage_guild(ctx)
         role_id = self._parse_role_id(role)
+        if role_id in await self._moderation_sticky_roles(ctx.guild):
+            raise commands.UserFeedbackCheckFailure(discord_text('nhmisc.sticky_role_managed'))
         discord_role = ctx.guild.get_role(role_id)
         if discord_role is None:
             raise commands.UserFeedbackCheckFailure(discord_text('nhmisc.that_role_does_not_exist_on_this'))
@@ -6354,6 +6374,8 @@ class NHMisc(commands.Cog):
     async def nhmisc_stickyroles_remove(self, ctx: commands.Context, role: str) -> None:
         await self._require_manage_guild(ctx)
         role_id = self._parse_role_id(role)
+        if role_id in await self._moderation_sticky_roles(ctx.guild):
+            raise commands.UserFeedbackCheckFailure(discord_text('nhmisc.sticky_role_managed'))
         config_exists, saved_rows = await self._sticky_roles.get_role_state(
             ctx.guild.id, role_id
         )
@@ -6382,7 +6404,7 @@ class NHMisc(commands.Cog):
     @message_doc('nhmisc.help.nhmisc_stickyroles_list')
     async def nhmisc_stickyroles_list(self, ctx: commands.Context) -> None:
         await self._require_manage_guild(ctx)
-        role_ids = await self._sticky_roles.get_sticky_roles(ctx.guild.id)
+        role_ids = await self._manual_sticky_roles(ctx.guild)
         if not role_ids:
             await send_reply(ctx, discord_text('nhmisc.no_sticky_roles_are_configured_on_this'))
             return
@@ -6400,6 +6422,8 @@ class NHMisc(commands.Cog):
         orphaned_roles = await self._sticky_roles.get_orphaned_roles(
             ctx.guild.id, existing_role_ids
         )
+        managed = await self._moderation_sticky_roles(ctx.guild)
+        orphaned_roles = [row for row in orphaned_roles if row[0] not in managed]
         if not orphaned_roles:
             await send_reply(ctx, discord_text('nhmisc.no_sticky_role_db_entries_need_review'))
             return
@@ -7079,6 +7103,7 @@ class NHMisc(commands.Cog):
     async def on_member_remove(self, member: discord.Member) -> None:
         """Snapshot configured sticky roles when a member leaves."""
         configured_roles = await self._sticky_roles.get_sticky_roles(member.guild.id)
+        configured_roles = configured_roles | await self._moderation_sticky_roles(member.guild)
         if not configured_roles:
             await self._send_sticky_debug_log(
                 member.guild,
@@ -7128,9 +7153,12 @@ class NHMisc(commands.Cog):
             )
             return
 
-        configured_role_ids = await self._sticky_roles.get_sticky_roles(member.guild.id)
+        configured = await self._sticky_roles.get_sticky_roles(member.guild.id)
+        managed = await self._moderation_sticky_roles(member.guild)
+        current_role_ids = {role.id for role in member.roles}
+        pending = (saved_role_ids & (configured | managed)) - current_role_ids
         roles: list[discord.Role] = []
-        for role_id in sorted(saved_role_ids & configured_role_ids):
+        for role_id in sorted(pending, key=lambda rid: (rid not in managed, rid)):
             role = member.guild.get_role(role_id)
             if role is not None and self._can_restore_role(member.guild, role):
                 roles.append(role)
@@ -7153,25 +7181,17 @@ class NHMisc(commands.Cog):
             return
 
         result = "restored"
-        try:
-            for role in roles:
-                await for_bot(self.bot).run(
-                    Priority.BACKGROUND, member.add_roles, role, reason=discord_text('nhmisc.restoring_sticky_roles'),
-                )
-        except discord.Forbidden:
-            result = discord_text('nhmisc.failed_missing_permissions')
-            log.warning(
-                "Missing permissions to restore sticky roles for member %s in guild %s",
-                member.id,
-                member.guild.id,
-            )
-        except discord.HTTPException:
-            result = discord_text('nhmisc.failed_discord_api_error')
-            log.exception(
-                "Failed to restore sticky roles for member %s in guild %s",
-                member.id,
-                member.guild.id,
-            )
+        for role in roles:
+            try:
+                await self._restore_sticky_role(member, role, managed=role.id in managed)
+            except discord.Forbidden:
+                result = discord_text('nhmisc.failed_missing_permissions')
+                log.warning("Missing permissions to restore role %s for member %s in guild %s",
+                            role.id, member.id, member.guild.id)
+            except discord.HTTPException:
+                result = discord_text('nhmisc.failed_discord_api_error')
+                log.exception("Failed to restore role %s for member %s in guild %s",
+                              role.id, member.id, member.guild.id)
         await self._send_sticky_debug_log(
             member.guild,
             (
@@ -7186,6 +7206,19 @@ class NHMisc(commands.Cog):
                 )
             ),
         )
+
+    async def _restore_sticky_role(self, member: discord.Member, role: discord.Role, *, managed: bool) -> None:
+        restore = nullcontext()
+        if managed:
+            moderation = self.bot.get_cog("NHModeration")
+            if moderation is None or await self.bot.cog_disabled_in_guild(moderation, member.guild):
+                return
+            restore = moderation.sanctions.events.sticky_restore(member, role.id)
+        with restore:
+            await for_bot(self.bot).run(
+                Priority.ENFORCEMENT if managed else Priority.BACKGROUND,
+                member.add_roles, role, reason=discord_text('nhmisc.restoring_sticky_roles'),
+            )
 
     @commands.Cog.listener()
     async def on_guild_role_delete(self, role: discord.Role) -> None:
@@ -7217,6 +7250,8 @@ class NHMisc(commands.Cog):
             role.guild.id, role.id
         )
         if not config_exists and saved_rows == 0:
+            return
+        if role.id in await self._moderation_sticky_roles(role.guild):
             return
 
         channel = await self._private_error_channel(role.guild)
@@ -8271,6 +8306,9 @@ class NHMisc(commands.Cog):
                 continue
 
             command, _, argument = _parse_sticky_db_decision(message.content)
+            if role_id in await self._moderation_sticky_roles(guild):
+                await for_bot(self.bot).send_message(Priority.REPLY, channel, discord_text('nhmisc.sticky_role_managed'))
+                break
             if command == "remove" and not argument:
                 config_removed, rows_removed = await self._sticky_roles.remove_sticky_role(
                     guild.id, role_id
@@ -8348,6 +8386,9 @@ class NHMisc(commands.Cog):
             await for_bot(self.bot).send_message(Priority.REPLY, channel, discord_text('nhmisc.replacement_role_has_the_same_id_no'))
             return
 
+        if new_role_id in await self._moderation_sticky_roles(guild):
+            await for_bot(self.bot).send_message(Priority.REPLY, channel, discord_text('nhmisc.sticky_role_managed'))
+            return
         new_role = guild.get_role(new_role_id)
         if new_role is None:
             await for_bot(self.bot).send_message(Priority.REPLY, channel, discord_text('nhmisc.replacement_role_does_not_exist_on_this'))

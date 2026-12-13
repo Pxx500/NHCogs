@@ -114,8 +114,6 @@ class Sanctions:
     async def presence(self, member, *, joined):
         if not self.enabled(member.guild.id) or await self.cog.bot.cog_disabled_in_guild(self.cog, member.guild):
             return
-        if joined:
-            self.events.member_join(member)
         async with self.lock(member.guild.id, member.id):
             await asyncio.to_thread(
                 self.ledger.member_presence, member.guild.id, member.id, joined, time(), _joined_at(member),

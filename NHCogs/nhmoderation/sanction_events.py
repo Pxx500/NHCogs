@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict, deque
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from time import time
@@ -68,7 +69,7 @@ class _Observation:
 class _MemberEvents:
     entries: deque = field(default_factory=lambda: deque(maxlen=_EVENT_LIMIT))
     observations: deque[_Observation] = field(default_factory=lambda: deque(maxlen=_EVENT_LIMIT))
-    joined_at: float | None = None
+    restoring_roles: dict[int, float] = field(default_factory=dict)
 
 
 class SanctionEvents:
@@ -105,9 +106,21 @@ class SanctionEvents:
             and not await self.cog.bot.cog_disabled_in_guild(self.cog, guild)
         )
 
-    def member_join(self, member: discord.Member) -> None:
-        if self.sanctions.enabled(member.guild.id):
-            self._state(member.guild.id, member.id).joined_at = time()
+    @contextmanager
+    def sticky_restore(self, member: discord.Member, role_id: int):
+        """Match a role update during the request or shortly after Discord accepts it."""
+        if not self.sanctions.enabled(member.guild.id):
+            yield
+            return
+        restoring = self._state(member.guild.id, member.id).restoring_roles
+        restoring[role_id] = float("inf")
+        try:
+            yield
+        except BaseException:
+            restoring.pop(role_id, None)
+            raise
+        if role_id in restoring:
+            restoring[role_id] = time() + _WINDOW
 
     async def member_ban(self, guild, user) -> None:
         await self._member_ban_change(guild, user, discord.AuditLogAction.ban, "ban")
@@ -155,14 +168,15 @@ class SanctionEvents:
         )
         if not actions:
             return
-        joined_at = self._state(guild.id, target_id).joined_at
-        restore = joined_at is not None and 0 <= received_at - joined_at <= _WINDOW
+        restoring = self._state(guild.id, target_id).restoring_roles
         for action in actions:
+            deadline = restoring.pop(action.role_id, None)
+            restore = deadline is not None and received_at <= deadline and action.name in _ROLE_GRANTS
             await self._record(
                 guild, target_id,
                 _Observation(
                     discord.AuditLogAction.member_role_update, received_at, action,
-                    role_delta=delta, sticky_restore=restore and action.name in _ROLE_GRANTS,
+                    role_delta=delta, sticky_restore=restore,
                 ),
             )
 

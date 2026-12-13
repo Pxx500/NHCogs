@@ -152,7 +152,7 @@ A successful action reserves a case number above every imported number. Lifting 
 
 Anyone can use `[p]mywarnings`. The other commands require Manage Messages. Enter `7d` for seven days from the original start, `+7d` or `-7d` to adjust the existing deadline, or `permanent` to cancel expiry. For an indefinite sanction, a positive adjustment starts from now. The command rejects deadlines in the past.
 
-Expiry checks the current case revision. A member who leaves with a server mute keeps the case. On return the mute becomes indefinite and the configured StickyRoles restoration remains responsible for reapplying the role. Native Discord timeouts appear in case history separately. Manual actions use matching Discord audit entries for attribution. If the evidence is ambiguous, the actor stays unknown.
+Expiry checks the current case revision. A member who leaves with a server mute keeps the case. On return the mute becomes indefinite and the original transparency post reflects the new duration. Restoring a role keeps the original moderator and reason, with no additional case or announcement. Native Discord timeouts appear in case history separately. Manual actions use matching Discord audit entries for attribution. If the evidence is ambiguous, the actor stays unknown.
 
 ### Kicks and bans
 
@@ -197,6 +197,8 @@ These commands require Manage Messages. They use the configured server mute and 
 | `[p]mutes` | In a private channel, show the count, case number, expiry, member and reason for active server role mutes, including absent members. Timed mutes come first by expiry, then indefinite mutes |
 | `[p]voiceban <member> [reason]` | Apply the voice ban role, including to a member who is disconnected from voice. The role stays until it is removed |
 | `[p]voiceunban <member> [reason]` | Remove the voice ban role |
+
+NHMisc Sticky Roles automatically saves and restores the server mute and voice ban roles selected here. Keep NHMisc loaded. If either role is already on the manual sticky list, setting it moves it to NHModeration and confirms the move in the command reply. Existing member snapshots survive the move. On startup, imported settings with the same overlap trigger a quiet notice in the private operational channel and an entry in the console.
 
 Use the mute settings in a private channel. The bot needs Manage Roles to create the role and edit channel permission overrides. Put the server mute and voice ban roles below the bot's highest role.
 

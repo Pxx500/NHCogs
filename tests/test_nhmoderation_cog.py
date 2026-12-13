@@ -1494,6 +1494,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
             subject.bot = SimpleNamespace(
                 wait_until_red_ready=mock.AsyncMock(),
                 guilds=(guild,),
+                get_cog=lambda name: None,
             )
             subject.history = SimpleNamespace(
                 status=mock.AsyncMock(

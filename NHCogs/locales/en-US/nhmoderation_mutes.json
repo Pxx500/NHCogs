@@ -37,6 +37,8 @@
   "role_name_length": "Use a role name between 1 and {maximum} characters",
   "setting_changed": "{label} · {value}",
   "setting_read": "{label} · {value}\nSet with `{usage}`",
+  "sticky_moved": "Moved {role} from NHMisc Sticky Roles to NHModeration",
+  "sticky_unavailable": "NHMisc is offline, load it to restore this role when members rejoin",
   "sync_audit": "Apply server mute channel permissions",
   "sync_failed": "Could not configure {channel}",
   "sync_total": "Updated permission overrides in {updated} channels · Failed {failed}",

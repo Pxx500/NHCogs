@@ -874,6 +874,10 @@ class NHModeration(commands.Cog):
                                                         error=error, channel_id=channel_id)
         for guild in getattr(self.bot, "guilds", ()):
             try:
+                await self._claim_sticky_roles(guild)
+            except Exception as error:
+                await self._report_background_error(guild, "transfer sticky roles", error)
+            try:
                 state = await self.history.status(guild.id)
                 if state.migration_state != "complete":
                     continue
@@ -2429,8 +2433,29 @@ class NHModeration(commands.Cog):
         self._require_private_channel(ctx)
         await self._mute_role_setting(ctx, "voice_role_id", "mute_role_id", "voice_role", role)
 
+    async def sticky_role_ids(self, guild: discord.Guild) -> set[int]:
+        """Roles managed through moderation settings and restored by NHMisc."""
+        config = self.config.guild(guild)
+        mute = await config.get_raw("mute_role_id", default=None)
+        voice = await config.get_raw("voice_role_id", default=None)
+        return {role_id for role_id in (mute, voice) if role_id is not None}
+
+    async def _claim_sticky_roles(self, guild: discord.Guild) -> None:
+        """Reconcile settings loaded from an offline import or an interrupted change."""
+        misc = self.bot.get_cog("NHMisc")
+        if misc is None or guild.unavailable or await self.bot.cog_disabled_in_guild(self, guild):
+            return
+        async with self._mute_role_locks.setdefault(guild.id, asyncio.Lock()):
+            overlap = await self.sticky_role_ids(guild) & await misc.configured_sticky_role_ids(guild.id)
+            moved = [role_id for role_id in sorted(overlap) if await misc.release_sticky_role(guild.id, role_id)]
+        for role_id in moved:
+            role = guild.get_role(role_id)
+            name = discord.utils.escape_markdown(role.name) if role else str(role_id)
+            await self._support.send_error_notice(guild.id, mute_commands.text("sticky_moved", role=name))
+
     async def _mute_role_setting(self, ctx, key, other_key, label, role) -> None:
         config = self.config.guild(ctx.guild)
+        notice = None
         if role is None:
             value = self._mute_role_name(ctx.guild, await config.get_raw(key, default=None))
         else:
@@ -2441,8 +2466,14 @@ class NHModeration(commands.Cog):
                 if role_id is not None and role_id == await config.get_raw(other_key, default=None):
                     raise commands.UserFeedbackCheckFailure(mute_commands.text("role_conflict"))
                 await config.set_raw(key, value=role_id)
-            value = self._mute_role_name(ctx.guild, role_id)
-        await self._reply_mute_setting(ctx, label, value, changed=role is not None)
+                value = self._mute_role_name(ctx.guild, role_id)
+                if role_id is not None:
+                    misc = self.bot.get_cog("NHMisc")
+                    if misc is None:
+                        notice = mute_commands.text("sticky_unavailable")
+                    elif await misc.release_sticky_role(ctx.guild.id, role_id):
+                        notice = mute_commands.text("sticky_moved", role=value)
+        await self._reply_mute_setting(ctx, label, value, changed=role is not None, notice=notice)
 
     @staticmethod
     def _mute_role_name(guild, role_id: int | None) -> str:
@@ -2476,15 +2507,15 @@ class NHModeration(commands.Cog):
         await self._reply_mute_setting(ctx, "duration", mute_commands.duration_label(seconds), changed=bool(duration))
 
     @staticmethod
-    async def _reply_mute_setting(ctx, label, value, *, changed) -> None:
+    async def _reply_mute_setting(ctx, label, value, *, changed, notice=None) -> None:
         usage = f"{ctx.clean_prefix}{ctx.command.qualified_name} {public_usage(ctx.command)}"
-        await send_private_reply(
-            ctx, mute_commands.text(
-                "setting_changed" if changed else "setting_read",
-                label=mute_commands.text(label), value=value, usage=usage,
-            ),
-            allowed_mentions=discord.AllowedMentions.none(),
+        content = mute_commands.text(
+            "setting_changed" if changed else "setting_read",
+            label=mute_commands.text(label), value=value, usage=usage,
         )
+        if notice:
+            content += f"\n{notice}"
+        await send_private_reply(ctx, content, allowed_mentions=discord.AllowedMentions.none())
 
     @nhmod_mute.command(name="makerole", usage="<name>")
     @commands.guild_only()

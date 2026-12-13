@@ -11,6 +11,7 @@ from types import SimpleNamespace as NS
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
+from tests.storage_loader import load_nhmisc_module
 from tests.test_nhmoderation_case_import import RedSnapshot
 from tests.test_nhmoderation_cog import loaded_nhmoderation
 
@@ -96,13 +97,54 @@ class SanctionTests(IsolatedAsyncioTestCase):
             await self.execute("sunmute", "c")
         self.assertEqual(len(await self.history.member_cases(10, 42, "mute")), 1)
 
+    async def test_sticky_transfer_is_announced_only_when_the_role_moves(self):
+        misc = NS(release_sticky_role=AsyncMock(side_effect=[True, False]))
+        self.bot.get_cog = {"NHMisc": misc}.get
+        self.cog._mute_role_locks = {}
+        self.cog._require_private_channel = Mock()
+        config = NS(get_raw=AsyncMock(return_value=None), set_raw=AsyncMock())
+        self.cog.config = NS(guild=lambda guild: config)
+        self.ctx.command = NS(qualified_name="nhmod mute role", usage="<role>")
+        self.role.name = "Muted"
+        with patch.object(self.module, "send_private_reply", new_callable=AsyncMock) as reply:
+            for _ in range(2):
+                await self.cog.nhmod_mute_role.callback(self.cog, self.ctx, self.role)
+        config.set_raw.assert_awaited_with("mute_role_id", value=52)
+        misc.release_sticky_role.assert_awaited_with(10, 52)
+        first, second = reply.await_args_list
+        self.assertIn("Moved Muted from NHMisc Sticky Roles to NHModeration", first.args[1])
+        self.assertNotIn("Moved", second.args[1])
+
+    async def test_imported_roles_move_once_and_keep_snapshots(self):
+        store = load_nhmisc_module("sticky_roles").StickyRoleStore(self.path.with_name("sticky.sqlite"))
+        await store.initialize()
+        await store.add_sticky_role(10, 52)
+        await store.add_sticky_role(10, 53)
+        await store.replace_member_roles(10, 42, {52, 53})
+        misc = NS(configured_sticky_role_ids=store.get_sticky_roles, release_sticky_role=store.unconfigure_sticky_role)
+        self.bot.get_cog = {"NHMisc": misc}.get
+        self.cog._mute_role_locks = {}
+        self.cog._support = NS(send_error_notice=AsyncMock())
+        self.role.name = "Muted"
+        await self.cog._claim_sticky_roles(self.guild)
+        await self.cog._claim_sticky_roles(self.guild)
+        self.assertEqual(await store.get_sticky_roles(10), {53})
+        self.assertEqual(await store.get_member_roles(10, 42), {52, 53})
+        self.cog._support.send_error_notice.assert_awaited_once_with(
+            10, "Moved Muted from NHMisc Sticky Roles to NHModeration",
+        )
+
     async def test_sticky_rejoin_cancels_the_old_deadline(self):
         number = await self.execute("smute", "a", expires_at=time() + 30)
         original = await self.history.case_detail(10, number)
         await self.service.presence(self.target, joined=False)
         self.assertEqual(self.service.ledger.due(time() + 60), [])
         await self.service.presence(self.target, joined=True)
-        self.assertIsNone((await self.history.case_detail(10, number))["expires_at"])
+        restored = await self.history.case_detail(10, number)
+        self.assertIsNone(restored["expires_at"])
+        self.assertEqual(restored["events"], original["events"])
+        self.assertEqual(restored["moderator_id"], self.actor.id)
+        self.assertEqual(len(await self.history.member_cases(10, 42, "mute")), 1)
         await self.service.expire(self.guild, original)
         self.target.remove_roles.assert_not_awaited()
 

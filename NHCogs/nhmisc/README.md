@@ -394,6 +394,11 @@ member.
 Sticky roles remember selected roles when a member leaves and restore them when the
 member rejoins. Roles are stored by Discord role ID, so role name changes do not matter.
 
+NHModeration manages its server mute and voice ban roles through `[p]nhmod mute`.
+NHMisc saves and restores them automatically, once per role, before ordinary sticky roles.
+The manual list, count and database scan exclude those roles. Selecting an existing sticky role
+in NHModeration removes its manual configuration and preserves saved member assignments.
+
 ```ini
 [p]nhmisc stickyroles add @Role
 [p]nhmisc stickyroles add 123456789012345678

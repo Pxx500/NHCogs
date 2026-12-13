@@ -141,8 +141,10 @@ class SanctionEventTests(unittest.IsolatedAsyncioTestCase):
             events = fixture.events
             member = fixture.member()
             muted = fixture.member([MUTE_ROLE, VOICE_ROLE])
-            events.member_join(member)
-            await events.member_update(member, muted)
+            with events.sticky_restore(member, MUTE_ROLE):
+                with events.sticky_restore(member, VOICE_ROLE):
+                    pass
+                await events.member_update(member, muted)
             fixture.sanctions.observe.assert_not_called()
             fixture.sanctions.active_case.assert_not_called()
             own_entry = fixture.role_entry(1, BOT_ID, added=[VOICE_ROLE, MUTE_ROLE])
@@ -159,14 +161,23 @@ class SanctionEventTests(unittest.IsolatedAsyncioTestCase):
                 [(row["action"], row["actor_id"]) for row in fixture.observed()],
                 [("sunmute", 21), ("voiceunban", 21)],
             )
-            # A confirmed moderator can mute a member even during the rejoin window
-            await events.member_update(member, muted)
-            self.assertEqual(len(fixture.observed()), 2)
+            # New manual grants still count after both sticky restores have been consumed
             await events.observe_entry(fixture.role_entry(3, 22, added=[VOICE_ROLE, MUTE_ROLE]))
+            await events.member_update(member, muted)
             self.assertEqual(
                 [(row["action"], row["actor_id"]) for row in fixture.observed()[2:]],
                 [("smute", 22), ("voiceban", 22)],
             )
+
+    async def test_failed_sticky_restore_does_not_hide_a_manual_grant(self):
+        with _event_fixture() as fixture:
+            member = fixture.member()
+            with self.assertRaises(PermissionError):
+                with fixture.events.sticky_restore(member, MUTE_ROLE):
+                    raise PermissionError
+            await fixture.events.member_update(member, fixture.member([MUTE_ROLE]))
+            observed, = fixture.observed()
+            self.assertEqual(observed["action"], "smute")
 
     async def test_old_role_removal_closes_the_case_for_that_role(self):
         with _event_fixture() as fixture:
