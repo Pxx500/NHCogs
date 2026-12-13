@@ -154,6 +154,13 @@ class NHModerationHistory:
     async def deleted_cases(self, guild_id: int):
         return await asyncio.to_thread(self._store.deleted_cases, guild_id)
 
+    async def correct_reason(self, case: dict, moderator_id: int, reason: str) -> bool:
+        async with self._guild_locks[case["guild_id"]]:
+            return await asyncio.to_thread(
+                self._store.correct_reason, case["guild_id"], case["case_number"],
+                case["revision"], moderator_id, reason,
+            )
+
     async def delete_case(self, case: dict, moderator_id: int, reason: str | None) -> bool:
         async with self._guild_locks[case["guild_id"]]:
             return await asyncio.to_thread(
@@ -161,11 +168,11 @@ class NHModerationHistory:
                 case["revision"], moderator_id, reason,
             )
 
-    async def pending_removals(self):
-        return await asyncio.to_thread(self._store.pending_removals)
+    async def pending_publications(self):
+        return await asyncio.to_thread(self._store.pending_publications)
 
-    async def finish_removal(self, post, state: str) -> None:
-        await asyncio.to_thread(self._store.finish_removal, post, state)
+    async def finish_publication(self, post, state: str) -> None:
+        await asyncio.to_thread(self._store.finish_publication, post, state)
 
     async def get_ban_chart(self, query: BanChartQuery) -> BanChartData:
         rows = await self._store.chart_rows(

@@ -94,13 +94,18 @@ The import runs offline. It records historical data and rebuilds BanChart withou
 
 ## Case history
 
-The case commands use the imported SQLite ledger. They require Manage Messages in a channel hidden from `@everyone`. Run the offline case import before activation. At cutover, unload the previous owners of `[p]case` and `[p]read` (ModLog and CaseReader), then reload NHCogs. If the import is absent or a case command name is already taken, NHModeration skips all three top-level case commands so its other features can load.
+The case commands use the imported SQLite ledger. They require Manage Messages in a channel hidden from `@everyone`. Run the offline case import before activation. At cutover, unload the previous owners of `[p]case`, `[p]reason` and `[p]read` (ModLog and CaseReader), then reload NHCogs. If the import is absent or a case command name is already taken, NHModeration skips all four top-level case commands so its other features can load.
 
 | Command | Behavior |
 | --- | --- |
 | `[p]case <case_id>` | Show the original sanction, moderator, dates and linked events. A linked reversal number opens the original case. An unresolved reversal shows its own record |
+| `[p]reason <case_id> <reason>` | Correct the original sanction by number. Use the original number even if a reversal has its own number. View previous and new reasons, editors, dates and post status with `[p]case` |
 | `[p]read <user> [action]` | Accept a user mention or numeric ID. Show the newest cases first with complete reasons. Optionally filter by `warn`, `mute`, `ban` or `kick`. Long histories use consecutive text messages |
 | `[p]delcase <case_id> [reason]` | Preview a completed, lifted or inactive case and its linked events. The invoking moderator has 60 seconds to confirm permanent removal from ordinary history and statistics |
+
+Choose the original transparency channel with `[p]nhmod transparency <channel>`. The bot needs View Channel, Send Messages and Embed Links there. Publication starts paused. A correction updates SQLite immediately and queues the current reason for the original post. The public embed includes the sanction and its current reason. Correction history and linked events stay in the private case view.
+
+Pending edits resume after a restart or when the configured channel matches the recorded channel again. Network errors, rate limits and server errors trigger retries. If the message is missing or belongs to a different bot, check the status in `[p]case`. The bot only edits the recorded message and never creates a replacement. Deleting a case supersedes pending edits.
 
 Deletion preserves the case numbers, records the moderator, time and optional reason, and queues removal of the linked transparency posts. Active and uncertain sanctions are protected. The bot needs access to the original channels and Manage Messages to remove another author's posts. Pending removals survive restart. Inspect individual outcomes with `[p]nhmod history deleted <case_id>`. A missing address or a failed Discord removal leaves the case deleted locally. Historical evidence remains in the private export.
 
@@ -122,7 +127,9 @@ Names are resolved only from the Discord cache. The command does not call `fetch
 
 | Command | Description |
 |---|---|
-| `[p]nhmod` | Show the NHModeration command overview |
+| `[p]nhmod` | Show the transparency channel and the NHModeration command overview |
+| `[p]nhmod transparency` | Show the channel and how to change it |
+| `[p]nhmod transparency <channel\|clear>` | Set the channel or pause updates with `clear`. Moderators can still record corrections while paused |
 | `[p]nhmod status` | Show private migration, historical coverage, synchronization, and schedule health |
 | `[p]nhmod audit` | Show audit commands and, in private channels, one row per event with its status, destination and format overrides, followed by ignored entries |
 | `[p]nhmod audit queue` | In a private channel, show this server’s waiting and held post counts, oldest age, pending data size, entries rejected since reload and the previous role queue count. If storage is unavailable, show the intake rejection count since reload |

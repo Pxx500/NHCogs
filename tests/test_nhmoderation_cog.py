@@ -124,6 +124,8 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
             manage_messages = context(manage_messages=True)
             unauthorized = context()
             for command_name in (
+                "nhmod_transparency",
+                "reason",
                 "nhmod_gallery",
                 "nhmod_gallery_add",
                 "nhmod_gallery_remove",
@@ -162,25 +164,27 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_bare_nhmod_groups_use_runtime_overviews(self):
         with loaded_nhmoderation() as module:
-            subject = object.__new__(module.NHModeration)
-            subject._require_private_channel = mock.Mock()
+            subject = module.NHModeration(SimpleNamespace(), _operational_support())
             subject._mark_operational_recovered = mock.AsyncMock()
-            ctx = SimpleNamespace(
-                bot=SimpleNamespace(),
-                guild=SimpleNamespace(id=10),
-                send=mock.AsyncMock(),
-                clean_prefix="!",
+            guild = SimpleNamespace(id=10, default_role=object())
+            channel = SimpleNamespace(
+                permissions_for=lambda _: SimpleNamespace(manage_messages=True, view_channel=False),
             )
-
-            ctx.author = SimpleNamespace()
-            ctx.channel = SimpleNamespace(permissions_for=lambda _: SimpleNamespace(manage_messages=True))
-            ctx.command = module.NHModeration.nhmod
+            ctx = moderator_context(
+                guild=guild, channel=channel, command=module.NHModeration.nhmod,
+                send=mock.AsyncMock(), clean_prefix="!",
+            )
             overview_discord = module.send_group_overview.__globals__["discord"]
             with mock.patch.object(overview_discord, "Embed", _OverviewEmbed):
                 await module.NHModeration.nhmod.callback(subject, ctx)
             nhmod_embed = ctx.send.await_args.kwargs["embed"]
             self.assertEqual(nhmod_embed.title, "Nhmod")
-            self.assertIn("!nhmod status", nhmod_embed.fields[0].value)
+            self.assertEqual(nhmod_embed.fields[0].name, "Transparency channel")
+            self.assertEqual(nhmod_embed.fields[0].value, "Not configured")
+            overview = "\n".join(field.value for field in nhmod_embed.fields)
+            self.assertIn("!nhmod status", overview)
+            self.assertIn("!nhmod transparency <channel|clear>", overview)
+            self.assertEqual(overview.count("!nhmod transparency"), 2)
             self.assertIn("Run a category below", nhmod_embed.description)
 
             ctx.send.reset_mock()

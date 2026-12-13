@@ -254,7 +254,14 @@ def _migration_6(connection: sqlite3.Connection) -> None:
             connection.execute(statement)
 
 
-MIGRATIONS = (_migration_1, _migration_2, _migration_3, _migration_4, _migration_5, _migration_6)
+def _migration_7(connection: sqlite3.Connection) -> None:
+    connection.execute("ALTER TABLE moderation_case_events ADD COLUMN previous_reason TEXT")
+    connection.execute("ALTER TABLE moderation_publications ADD COLUMN desired_revision INTEGER")
+    connection.execute("ALTER TABLE moderation_publications ADD COLUMN delivered_revision INTEGER")
+    connection.execute("CREATE INDEX moderation_publications_state ON moderation_publications(state)")
+
+
+MIGRATIONS = (_migration_1, _migration_2, _migration_3, _migration_4, _migration_5, _migration_6, _migration_7)
 
 
 class ModerationStore:
@@ -763,6 +770,36 @@ class ModerationStore:
             ).fetchall()
             return dict(row, events=events, publications=publications)
 
+    def correct_reason(
+        self, guild_id: int, number: int, revision: int, actor: int, reason: str,
+    ) -> bool:
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            recorded = db.execute(
+                """INSERT INTO moderation_case_events
+                       (guild_id, number, event_type, occurred_at, target_id, actor_id, reason, previous_reason)
+                   SELECT guild_id, case_number, 'reason', ?, target_id, ?, ?, reason
+                   FROM moderation_cases
+                   WHERE guild_id = ? AND case_number = ? AND revision = ?
+                     AND deleted_at IS NULL AND reason IS NOT ?""",
+                (datetime.now(timezone.utc).timestamp(), actor, reason, guild_id, number, revision, reason),
+            )
+            if not recorded.rowcount:
+                return False
+            db.execute(
+                """UPDATE moderation_cases SET reason = ?, revision = revision + 1
+                   WHERE guild_id = ? AND case_number = ?""",
+                (reason, guild_id, number),
+            )
+            db.execute(
+                """UPDATE moderation_publications SET desired_revision = ?, state = CASE
+                       WHEN message_id IS NULL OR channel_id IS NULL THEN 'missing'
+                       ELSE 'editing' END
+                   WHERE guild_id = ? AND number = ?""",
+                (revision + 1, guild_id, number),
+            )
+            return True
+
     def delete_case(
         self, guild_id: int, number: int, revision: int, actor: int, reason: str | None,
     ) -> bool:
@@ -796,20 +833,23 @@ class ModerationStore:
             )
             return True
 
-    def pending_removals(self) -> list[sqlite3.Row]:
+    def pending_publications(self) -> list[sqlite3.Row]:
         with closing(self._connect()) as db:
             return db.execute(
-                """SELECT guild_id, number, channel_id, message_id
-                   FROM moderation_publications WHERE state = 'removing'"""
+                """SELECT * FROM moderation_publications WHERE state IN ('removing', 'editing')
+                   ORDER BY state DESC, guild_id, number"""
             ).fetchall()
 
-    def finish_removal(self, post: sqlite3.Row, state: str) -> None:
+    def finish_publication(self, post: sqlite3.Row, state: str) -> None:
         with closing(self._connect()) as db, db:
             db.execute(
-                """UPDATE moderation_publications SET state = ?
-                   WHERE guild_id = ? AND number = ? AND channel_id = ? AND message_id = ?
-                     AND state = 'removing'""",
-                (state, post["guild_id"], post["number"], post["channel_id"], post["message_id"]),
+                """UPDATE moderation_publications SET state = :result,
+                       delivered_revision = CASE WHEN :result = 'updated' THEN desired_revision
+                                                 ELSE delivered_revision END
+                   WHERE guild_id = :guild_id AND number = :number
+                     AND channel_id = :channel_id AND message_id = :message_id
+                     AND state = :state AND desired_revision IS :desired_revision""",
+                dict(post, result=state),
             )
 
     async def chart_rows(
@@ -979,7 +1019,7 @@ class ModerationStore:
             connection.execute(
                 '''UPDATE moderation_case_events SET
                    target_id = NULLIF(target_id, :user), actor_id = NULLIF(actor_id, :user),
-                   amended_by = NULLIF(amended_by, :user), reason = NULL
+                   amended_by = NULLIF(amended_by, :user), reason = NULL, previous_reason = NULL
                    WHERE target_id = :user OR actor_id = :user OR amended_by = :user''',
                 {"user": user_id},
             )

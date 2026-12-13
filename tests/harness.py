@@ -445,6 +445,7 @@ def _command_decorator(kind, *, parent=None, **options):
             invoke_without_command=options.get("invoke_without_command", False),
         )
         command.usage = options.get("usage")
+        command.extras = options.get("extras", {})
         command.hidden = bool(options.get("hidden", False))
         if parent is not None:
             parent.commands.append(command)

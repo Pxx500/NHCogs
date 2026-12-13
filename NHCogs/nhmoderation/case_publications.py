@@ -1,4 +1,4 @@
-"""Confirm local case deletion and remove its stored Discord publications."""
+"""Confirm case deletions and deliver committed edits and removals to Discord."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import discord
 
 from ..command_reply import channel_is_private
 from ..discord_admission import Priority, for_bot
-from .case_messages import text
+from .case_messages import text, transparency_embed
 
 log = logging.getLogger("red.NHModeration")
 UNKNOWN_MESSAGE = 10008
@@ -66,7 +66,7 @@ class DeleteCaseView(discord.ui.View):
             return
         deleted = await self.cog.history.delete_case(self.case, self.ctx.author.id, self.reason)
         if deleted:
-            self.cog.case_removals.wake()
+            self.cog.case_publications.wake()
         status = text("success", number=self.case["case_number"], prefix=self.ctx.clean_prefix)
         await self._finish(status if deleted else text("changed"))
 
@@ -103,8 +103,8 @@ class DeleteCaseView(discord.ui.View):
         await self._finish(text("error"))
 
 
-class CaseRemovals:
-    """Drain committed removals after a confirmation or a restart."""
+class CasePublications:
+    """Resume pending changes on startup and whenever the ledger or destination changes."""
 
     def __init__(self, cog):
         self.cog = cog
@@ -119,38 +119,68 @@ class CaseRemovals:
             self._wake.clear()
             retry = False
             try:
-                for post in await self.cog.history.pending_removals():
-                    state = await self.remove(post)
-                    if state:
-                        await self.cog.history.finish_removal(post, state)
-                    else:
+                for post in await self.cog.history.pending_publications():
+                    try:
+                        state = await self.deliver(post)
+                        if state is None:
+                            retry = True
+                        elif state != "paused":
+                            await self.cog.history.finish_publication(post, state)
+                    except Exception:
+                        log.exception("Failed to deliver case %s in guild %s", post["number"], post["guild_id"])
                         retry = True
             except Exception:
-                log.exception("Failed to process pending case post removals")
+                log.exception("Failed to load pending case publications")
                 retry = True
             try:
                 await asyncio.wait_for(self._wake.wait(), RETRY_SECONDS if retry else None)
             except asyncio.TimeoutError:
                 continue
 
-    async def remove(self, post) -> str | None:
-        guild = self.cog.bot.get_guild(post["guild_id"])
-        if guild is None or guild.unavailable:
-            # A test instance can hold a snapshot of a different guild
-            return None
+    async def _edit(self, guild, post) -> str:
+        case = await self.cog.history.case_detail(guild.id, post["number"])
+        if not case or case["revision"] != post["desired_revision"]:
+            return "paused"
+        if await self.cog.transparency_channel_id(guild) != post["channel_id"]:
+            return "paused"
+        channel = guild.get_channel(post["channel_id"])
+        if not channel or channel.guild.id != guild.id:
+            return "edit_failed"
+        permissions = channel.permissions_for(guild.me)
+        if not (permissions.view_channel and permissions.send_messages and permissions.embed_links):
+            return "edit_failed"
+        message = channel.get_partial_message(post["message_id"])
+        await message.edit(
+            content=None, embed=transparency_embed(self.cog.bot, guild, case),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        return "updated"
+
+    async def _remove(self, guild, post) -> str:
         channel = guild.get_channel_or_thread(post["channel_id"])
         if not channel or channel.guild.id != guild.id:
             return "failed"
         message = channel.get_partial_message(post["message_id"])
+        await for_bot(self.cog.bot).run_message(Priority.BACKGROUND, channel.id, message.delete)
+        return "removed"
+
+    async def deliver(self, post) -> str | None:
+        guild = self.cog.bot.get_guild(post["guild_id"])
+        if guild is None or guild.unavailable:
+            # A test instance can hold a snapshot of a different guild
+            return None
+        editing = post["state"] == "editing"
+        failure = "edit_failed" if editing else "failed"
         try:
-            await for_bot(self.cog.bot).run_message(
-                Priority.BACKGROUND, channel.id, message.delete,
-            )
+            if editing:
+                return await for_bot(self.cog.bot).run_message(
+                    Priority.BACKGROUND, post["channel_id"], self._edit, guild, post,
+                )
+            return await self._remove(guild, post)
         except discord.NotFound as error:
-            return "absent" if error.code == UNKNOWN_MESSAGE else "failed"
+            return "absent" if error.code == UNKNOWN_MESSAGE else failure
         except discord.HTTPException as error:
             transient = error.status >= HTTPStatus.INTERNAL_SERVER_ERROR or error.status == HTTPStatus.TOO_MANY_REQUESTS
-            return None if transient else "failed"
+            return None if transient else failure
         except (OSError, asyncio.TimeoutError):
             return None
-        return "removed"

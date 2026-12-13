@@ -47,8 +47,8 @@ from .audit import (
     MEMBER_OPTIONS,
     AuditLog,
 )
-from .case_deletion import CaseRemovals, DeleteCaseView
 from .case_messages import text as case_text
+from .case_publications import CasePublications, DeleteCaseView
 from .command_inputs import parse_banchart_arguments
 from .history import CASE_FILTERS, NHModerationHistory
 from .history_export import write_archive
@@ -72,7 +72,7 @@ from .synchronization import (
 log = logging.getLogger("red.NHModeration")
 SQLITE_INTEGER_BITS = 63
 MAX_MENTION_LENGTH = 24
-CASE_COMMANDS = {"case", "read", "delcase"}
+CASE_COMMANDS = {"case", "read", "delcase", "reason"}
 UNKNOWN_EMOJI_ERROR = 10014
 AUDIT_BATCH_SIZE = 100
 # The phrase filter uses this exact title to exempt the bot's configuration output
@@ -150,6 +150,7 @@ class NHModeration(commands.Cog):
             guild_defaults={
                 "message_filter_phrases": [],
                 "message_filter_groups": None,
+                "transparency_channel_id": None,
                 "audit_events": {},
                 "audit_ignored_channels": [],
                 "audit_ignored_users": [],
@@ -159,8 +160,8 @@ class NHModeration(commands.Cog):
         database_path = cog_data_path(self) / "moderation.sqlite"
         self.history = NHModerationHistory(database_path)
         self._registered_commands = self.__cog_commands__
-        self.case_removals = CaseRemovals(self)
-        self._removal_task: asyncio.Task | None = None
+        self.case_publications = CasePublications(self)
+        self._publication_task: asyncio.Task | None = None
         self.audit = AuditLog(self, database_path)
         self._operational_errors = support.operational_errors
         self._synchronizer: ModerationSynchronizer | None = None
@@ -226,8 +227,8 @@ class NHModeration(commands.Cog):
         )
         await self.audit.start_delivery()
         if imported:
-            self._removal_task = asyncio.create_task(
-                self.case_removals.run(), name="nhmoderation-case-removals"
+            self._publication_task = asyncio.create_task(
+                self.case_publications.run(), name="nhmoderation-case-publications"
             )
 
     async def cog_unload(self) -> None:
@@ -237,7 +238,7 @@ class NHModeration(commands.Cog):
             task
             for task in (
                 self._scheduler_task,
-                getattr(self, "_removal_task", None),
+                getattr(self, "_publication_task", None),
                 self._startup_task,
                 self._gateway_catchup_task,
                 self._audit_invites_task,
@@ -251,7 +252,7 @@ class NHModeration(commands.Cog):
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._scheduler_task = None
-        self._removal_task = None
+        self._publication_task = None
         self._startup_task = None
         self._gateway_catchup_task = None
         self._audit_invites_task = None
@@ -1046,8 +1047,51 @@ class NHModeration(commands.Cog):
         if not ctx.channel.permissions_for(ctx.author).manage_messages:
             raise commands.UserFeedbackCheckFailure(catalog_text("nhmoderation.nhmod.you_need_manage_messages_in_this_channel"))
         self._require_private_channel(ctx)
-        await send_group_overview(ctx)
+        await send_group_overview(
+            ctx, extra_fields=[(case_text("channel"), await self._transparency_name(ctx.guild))],
+            private_fields=True,
+        )
         await self._mark_operational_recovered(ctx.guild, "nhmod")
+
+    async def transparency_channel_id(self, guild: discord.Guild) -> int | None:
+        return await self.config.guild(guild).get_raw("transparency_channel_id", default=None)
+
+    async def _transparency_name(self, guild: discord.Guild) -> str:
+        channel_id = await self.transparency_channel_id(guild)
+        if channel_id is None:
+            return case_text("unset")
+        channel = guild.get_channel(channel_id)
+        return f"#{channel.name}" if channel else case_text("unavailable")
+
+    @nhmod.command(
+        name="transparency", usage="<channel|clear>",
+        extras={"read_help": catalog_text("nhmoderation.help.read_transparency")},
+    )
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("nhmoderation.help.nhmod_transparency")
+    async def nhmod_transparency(
+        self, ctx: commands.Context, *, channel: Literal["clear"] | discord.TextChannel = None,
+    ) -> None:
+        self._require_private_channel(ctx)
+        if channel is None:
+            reply = case_text(
+                "channel_read", channel=await self._transparency_name(ctx.guild),
+                usage=f"{ctx.clean_prefix}{ctx.command.qualified_name} {public_usage(ctx.command)}",
+            )
+        else:
+            channel_id = None
+            if channel != "clear":
+                permissions = channel.permissions_for(ctx.guild.me)
+                if channel.guild.id != ctx.guild.id or not (
+                    permissions.view_channel and permissions.send_messages and permissions.embed_links
+                ):
+                    raise commands.UserFeedbackCheckFailure(case_text("channel_permissions"))
+                channel_id = channel.id
+            await self.config.guild(ctx.guild).set_raw("transparency_channel_id", value=channel_id)
+            self.case_publications.wake()
+            reply = case_text("channel_set", channel=channel.name) if channel_id else case_text("channel_paused")
+        await send_private_reply(ctx, reply, allowed_mentions=discord.AllowedMentions.none())
 
     @nhmod.group(name="audit", invoke_without_command=True)
     @commands.guild_only()
@@ -1847,6 +1891,42 @@ class NHModeration(commands.Cog):
             raise commands.UserFeedbackCheckFailure(case_text("no_match" if deleted else "not_found"))
         for embed in case_messages.case_embeds(ctx, detail):
             await send_private_reply(ctx, embed=embed, allowed_mentions=discord.AllowedMentions.none())
+
+    @commands.command(name="reason", usage="<case_id> <reason>")
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("nhmoderation.help.reason")
+    async def reason(self, ctx: commands.Context, case_id: str, *, reason: str) -> None:
+        self._require_private_channel(ctx)
+        number = _case_number(case_id)
+        reason = reason.strip()
+        if not reason:
+            raise commands.BadArgument(case_text("empty_reason"))
+        case = await self.history.case_detail(ctx.guild.id, number)
+        if not case:
+            raise commands.UserFeedbackCheckFailure(case_text("not_found"))
+        if case["status"] == "unresolved":
+            raise commands.UserFeedbackCheckFailure(case_text("unlinked"))
+        if case["case_number"] != number:
+            raise commands.UserFeedbackCheckFailure(case_text(
+                "use_original", prefix=ctx.clean_prefix, number=case["case_number"],
+            ))
+        if case["reason"] == reason:
+            raise commands.UserFeedbackCheckFailure(case_text("unchanged"))
+        if not await self.history.correct_reason(case, ctx.author.id, reason):
+            raise commands.UserFeedbackCheckFailure(case_text("changed"))
+        self.case_publications.wake()
+        post = next((p for p in case["publications"] if p["number"] == number), None)
+        if not post or not post["channel_id"] or not post["message_id"]:
+            status = "reason_missing"
+        elif post["channel_id"] != await self.transparency_channel_id(ctx.guild):
+            status = "reason_paused"
+        else:
+            status = "reason_queued"
+        await send_private_reply(
+            ctx, case_text(status, number=number, prefix=ctx.clean_prefix),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
 
     @commands.command(name="read", usage="<user> [action]")
     @commands.guild_only()

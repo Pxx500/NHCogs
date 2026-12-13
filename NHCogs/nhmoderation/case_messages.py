@@ -80,10 +80,10 @@ def history_lines(rows) -> Iterator[str]:
         yield f"`{_date(row['started_at'])}  #{number}  {action:<12}  {status:<8}` {_reason(row)}"
 
 
-def _identity(ctx, user_id, saved=None) -> str:
+def _identity(bot, guild, user_id, saved=None) -> str:
     if not user_id:
         return text("unknown")
-    person = ctx.guild.get_member(user_id) or ctx.bot.get_user(user_id)
+    person = guild.get_member(user_id) or bot.get_user(user_id)
     name = str(person) if person else saved
     return f"{name} ({user_id})" if name else str(user_id)
 
@@ -92,13 +92,13 @@ def deleted_lines(ctx, rows) -> Iterator[str]:
     for row in rows:
         yield text(
             "deleted_line", date=_date(row["deleted_at"]), number=row["case_number"],
-            action=_label("action", row["action"]), target=_identity(ctx, row["target_id"]),
-            moderator=_identity(ctx, row["actor_id"]), reason=_reason(row),
+            action=_label("action", row["action"]), target=_identity(ctx.bot, ctx.guild, row["target_id"]),
+            moderator=_identity(ctx.bot, ctx.guild, row["actor_id"]), reason=_reason(row),
         )
 
 
-def _fields(ctx, case: dict) -> Iterator[tuple[str, str, bool]]:
-    yield text("moderator"), _identity(ctx, case["moderator_id"]), False
+def _sanction_fields(bot, guild, case: dict) -> Iterator[tuple[str, str, bool]]:
+    yield text("moderator"), _identity(bot, guild, case["moderator_id"]), False
     if case.get("points") is not None:
         yield text("points"), str(case["points"]), True
     if case.get("expires_at") is not None:
@@ -113,6 +113,9 @@ def _fields(ctx, case: dict) -> Iterator[tuple[str, str, bool]]:
                 f"{n}{unit}" for n, unit in zip((days, hours, minutes, seconds), "dhms", strict=True) if n
             )
             yield text("duration"), value, True
+
+
+def _history_fields(ctx, case: dict) -> Iterator[tuple[str, str, bool]]:
     if case["status"] == "unresolved":
         yield _label("status", "unresolved"), text("unlinked"), False
     for event in case["events"]:
@@ -120,13 +123,25 @@ def _fields(ctx, case: dict) -> Iterator[tuple[str, str, bool]]:
             if event["modified_at"]:
                 yield text("modified"), f"<t:{int(event['modified_at'])}:f>", False
             continue
+        if event["event_type"] == "reason":
+            label = text("correction", date=f"<t:{int(event['occurred_at'])}:f>")
+            yield label, text(
+                "revision", moderator=_identity(ctx.bot, ctx.guild, event["actor_id"]),
+                before=event["previous_reason"] or text("no_reason"),
+                after=event["reason"] or text("no_reason"),
+            ), False
+            continue
         name = text(
             "event" if event["number"] == case["case_number"] else "linked",
             number=event["number"], action=_label("action", event["event_type"]),
             date=f"<t:{int(event['occurred_at'])}:f>",
         )
-        yield name, f"{_identity(ctx, event['actor_id'])}\n{_reason(event)}", False
-    if case.get("deleted_at") is not None and case["publications"]:
+        yield name, f"{_identity(ctx.bot, ctx.guild, event['actor_id'])}\n{_reason(event)}", False
+    if case.get("deleted_at") is None:
+        for post in case["publications"]:
+            if post["number"] == case["case_number"] and post["desired_revision"] is not None:
+                yield text("publication"), _label("post", post["state"]), False
+    elif case["publications"]:
         yield text("publications"), "\n".join(
             text("post", number=post["number"], status=_label("post", post["state"]))
             for post in case["publications"]
@@ -134,11 +149,22 @@ def _fields(ctx, case: dict) -> Iterator[tuple[str, str, bool]]:
 
 
 def case_embeds(ctx, case: dict) -> Iterator[discord.Embed]:
+    fields = (*_sanction_fields(ctx.bot, ctx.guild, case), *_history_fields(ctx, case))
+    yield from _embeds(ctx.bot, ctx.guild, case, fields)
+
+
+def transparency_embed(bot, guild, case: dict) -> discord.Embed:
+    # Only the current sanction belongs in the public post
+    embed, = _embeds(bot, guild, case, _sanction_fields(bot, guild, case))
+    return embed
+
+
+def _embeds(bot, guild, case: dict, fields) -> Iterator[discord.Embed]:
     original = next(
         (event for event in case["events"] if event["number"] == case["case_number"]),
         case,
     )
-    name = _identity(ctx, case["target_id"], original["last_known_username"])
+    name = _identity(bot, guild, case["target_id"], original["last_known_username"])
     number = case["case_number"]
     title = text(
         "title", number=number, action=_label("action", case["action"]),
@@ -153,7 +179,7 @@ def case_embeds(ctx, case: dict) -> Iterator[discord.Embed]:
             title=title, description=part, timestamp=datetime.fromtimestamp(case["started_at"], timezone.utc)
         )
         embed.set_author(name=name)
-    for label, value, inline in _fields(ctx, case):
+    for label, value, inline in fields:
         for part in _parts(value, FIELD_LIMIT):
             if len(embed.fields) >= FIELD_COUNT or len(embed) + len(label) + len(part) > EMBED_LIMIT:
                 yield embed

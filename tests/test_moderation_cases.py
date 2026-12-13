@@ -35,6 +35,127 @@ class CaseCommandsTests(IsolatedAsyncioTestCase):
         self.history._store.import_red_cases(self.snapshot)
         await self.history.initialize()
 
+    async def test_reason_revisions_survive_replay_and_ignore_late_acknowledgements(self):
+        original = await self.history.case_detail(10, 1)
+        self.assertTrue(await self.history.correct_reason(original, 50, "First"))
+        self.assertFalse(await self.history.correct_reason(original, 51, "Stale"))
+        self.assertFalse(await self.history.delete_case(original, 50, None))
+        first, = await self.history.pending_publications()
+        current = await self.history.case_detail(10, 1)
+        self.assertFalse(await self.history.correct_reason(current, 52, "First"))
+        self.assertTrue(await self.history.correct_reason(current, 52, "Second"))
+        await self.history.finish_publication(first, "updated")
+        self.assertFalse(self.history._store.import_red_cases(self.snapshot))
+        history = self.module.NHModerationHistory(self.path)
+        await history.initialize()
+        await history.rebuild(10)
+        post, = await history.pending_publications()
+        self.assertEqual((post["message_id"], post["desired_revision"]), (101, 3))
+        self.assertIsNone(post["delivered_revision"])
+        await history.finish_publication(post, "updated")
+        detail = await history.case_detail(10, 2)
+        self.assertEqual(detail["reason"], "Second")
+        self.assertEqual(detail["publications"][0]["delivered_revision"], 3)
+        self.assertEqual(detail["publications"][1]["state"], "unverified")
+        self.assertEqual(
+            [(e["previous_reason"], e["reason"], e["actor_id"]) for e in detail["events"][2:]],
+            [("Spam", "First", 50), ("First", "Second", 52)],
+        )
+        self.assertEqual(detail["events"][1]["event_type"], "unban")
+        self.assertIsNone(detail["events"][1]["reason"])
+        self.assertFalse(await history.pending_publications())
+        await history.delete_user_data(42)
+        detail = await history.case_detail(10, 1)
+        self.assertTrue(all(e["previous_reason"] is None and e["reason"] is None for e in detail["events"]))
+
+    async def test_moderator_can_only_correct_a_live_original_in_private(self):
+        module = self.module
+        cog = object.__new__(module.NHModeration)
+        cog.history = self.history
+        cog.case_publications = mock.Mock()
+        guild = SimpleNamespace(id=10, default_role=object())
+        permissions = SimpleNamespace(view_channel=True)
+        ctx = SimpleNamespace(
+            author=SimpleNamespace(id=44), guild=guild, clean_prefix="?",
+            channel=SimpleNamespace(permissions_for=lambda member: permissions),
+        )
+        with self.assertRaises(module.commands.UserFeedbackCheckFailure):
+            await cog.reason(ctx, "1", reason="Wrong channel")
+        permissions.view_channel = False
+        for number in ("4", "999"):
+            with self.assertRaises(module.commands.UserFeedbackCheckFailure):
+                await cog.reason(ctx, number, reason="Invalid")
+        with self.assertRaisesRegex(module.commands.UserFeedbackCheckFailure, "reason 1"):
+            await cog.reason(ctx, "2", reason="Reversal")
+        with self.assertRaises(module.commands.BadArgument):
+            await cog.reason(ctx, "1", reason="   ")
+        with mock.patch.object(module, "send_private_reply", new_callable=mock.AsyncMock) as send:
+            await cog.reason(ctx, "5", reason="New reason")
+            self.assertIn("no original post", send.await_args.args[1])
+            self.assertFalse(await self.history.pending_publications())
+            cog.transparency_channel_id = mock.AsyncMock(return_value=None)
+            await cog.reason(ctx, "3", reason="Added later")
+            self.assertIn("paused", send.await_args.args[1])
+            cog.transparency_channel_id.return_value = 51
+            await cog.reason(ctx, "3", reason="Edited")
+            self.assertIn("?case 3", send.await_args.args[1])
+        self.assertEqual((await self.history.case_detail(10, 3))["reason"], "Edited")
+
+    async def test_public_edit_rechecks_channel_revision_and_deletion_after_admission(self):
+        module = self.module
+        permissions = SimpleNamespace(view_channel=True, send_messages=True, embed_links=True)
+        guild = SimpleNamespace(id=10, unavailable=False, me=object(), get_member=lambda uid: None)
+        message = SimpleNamespace(edit=mock.AsyncMock())
+        channel = SimpleNamespace(
+            id=51, guild=guild, permissions_for=lambda member: permissions,
+            get_partial_message=mock.Mock(return_value=message),
+        )
+        guild.get_channel = lambda cid: channel if cid == 51 else None
+        bot = SimpleNamespace(get_guild=lambda gid: guild, get_user=lambda uid: None)
+        cog = SimpleNamespace(bot=bot, history=self.history, transparency_channel_id=mock.AsyncMock(return_value=51))
+        worker = module.CasePublications(cog)
+        await self.history.correct_reason(await self.history.case_detail(10, 1), 50, "Public reason")
+        post, = await self.history.pending_publications()
+        async def change_channel(priority, channel_id, operation, *args):
+            self.assertEqual((priority, channel_id), (module.Priority.BACKGROUND, 51))
+            cog.transparency_channel_id.return_value = None
+            return await operation(*args)
+
+        with mock.patch.object(module.for_bot(bot), "run_message", side_effect=change_channel):
+            self.assertEqual(await worker.deliver(post), "paused")
+        cog.transparency_channel_id.return_value = 51
+        permissions.embed_links = False
+        self.assertEqual(await worker.deliver(post), "edit_failed")
+        permissions.embed_links = True
+        channel.get_partial_message.assert_not_called()
+        with mock.patch.object(module.discord, "Embed", create=True, new=mock.MagicMock()) as embed:
+            self.assertEqual(await worker.deliver(post), "updated")
+            self.assertEqual(embed.call_args.kwargs["description"], "**Reason:** Public reason")
+            self.assertEqual(embed.return_value.add_field.call_count, 1)
+            self.assertFalse(message.edit.await_args.kwargs["allowed_mentions"].everyone)
+            channel.get_partial_message.assert_called_once_with(101)
+            missing = module.discord.NotFound()
+            missing.code = 10008
+            message.edit.side_effect = missing
+            self.assertEqual(await worker.deliver(post), "absent")
+            denied = module.discord.HTTPException()
+            denied.status = 403
+            message.edit.side_effect = denied
+            self.assertEqual(await worker.deliver(post), "edit_failed")
+            denied.status = 429
+            self.assertIsNone(await worker.deliver(post))
+        current = await self.history.case_detail(10, 1)
+        await self.history.correct_reason(current, 51, "Next")
+        self.assertEqual(await worker.deliver(post), "paused")
+        post, = await self.history.pending_publications()
+        latest = await self.history.case_detail(10, 1)
+        await self.history.delete_case(latest, 50, "Test")
+        self.assertEqual(await worker.deliver(post), "paused")
+        await self.history.finish_publication(post, "updated")
+        self.assertFalse(await self.history.correct_reason(latest, 51, "Too late"))
+        self.assertEqual([p["state"] for p in await self.history.pending_publications()], ["removing"] * 2)
+        self.assertEqual(message.edit.await_count, 4)
+
     async def test_delete_is_atomic_across_aliases_restart_and_chart_rebuild(self):
         query = self.module.BanChartQuery(10, include_automation=True)
         self.assertEqual((await self.history.get_ban_chart(query)).total_count, 2)
@@ -61,11 +182,11 @@ class CaseCommandsTests(IsolatedAsyncioTestCase):
         self.assertEqual(len(await history.deleted_cases(10)), 1)
         self.assertFalse(await history.deleted_cases(11))
         self.assertEqual([r["case_number"] for r in await history.member_cases(10, 42, "ban")], [6])
-        pending = await history.pending_removals()
+        pending = await history.pending_publications()
         self.assertCountEqual([row["message_id"] for row in pending], [101, 102])
-        await history.finish_removal(pending[0], "removed")
-        await history.finish_removal(pending[0], "failed")
-        self.assertEqual(len(await history.pending_removals()), 1)
+        await history.finish_publication(pending[0], "removed")
+        await history.finish_publication(pending[0], "failed")
+        self.assertEqual(len(await history.pending_publications()), 1)
         with closing(sqlite3.connect(self.path)) as db:
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
@@ -74,16 +195,16 @@ class CaseCommandsTests(IsolatedAsyncioTestCase):
         for number in (3, 6):
             detail = await self.history.case_detail(10, number)
             self.assertFalse(await self.history.delete_case(detail, 42, None))
-        self.assertFalse(await self.history.pending_removals())
+        self.assertFalse(await self.history.pending_publications())
         self.assertTrue(await self.history.delete_case(await self.history.case_detail(10, 5), 42, None))
-        self.assertFalse(await self.history.pending_removals())
+        self.assertFalse(await self.history.pending_publications())
         detail = await self.history.case_detail(10, 5, deleted=True)
         self.assertEqual(detail["publications"][0]["state"], "missing")
 
     async def test_confirmation_requires_same_moderator_private_channel_and_current_rights(self):
         subject = object.__new__(self.module.NHModeration)
         subject.history = self.history
-        subject.case_removals = mock.Mock()
+        subject.case_publications = mock.Mock()
         author = SimpleNamespace(id=42)
         role = SimpleNamespace(id=10)
         perms = SimpleNamespace(manage_messages=True)
@@ -110,7 +231,7 @@ class CaseCommandsTests(IsolatedAsyncioTestCase):
         self.assertFalse(await self.history.deleted_cases(10))
         audience.view_channel = False
         await view.confirm(interaction)
-        subject.case_removals.wake.assert_called_once()
+        subject.case_publications.wake.assert_called_once()
         self.assertEqual(len(await self.history.deleted_cases(10)), 1)
 
     async def test_prompt_edit_checks_privacy_after_scheduler_admission(self):
@@ -183,29 +304,29 @@ class CaseCommandsTests(IsolatedAsyncioTestCase):
     async def test_removal_outcomes_and_guild_isolation(self):
         detail = await self.history.case_detail(10, 2)
         await self.history.delete_case(detail, 42, None)
-        post = (await self.history.pending_removals())[0]
+        post = (await self.history.pending_publications())[0]
         guild = SimpleNamespace(id=10, unavailable=False)
         message = SimpleNamespace(delete=mock.AsyncMock())
         channel = SimpleNamespace(id=51, guild=guild, get_partial_message=mock.Mock(return_value=message))
         guild.get_channel_or_thread = lambda channel_id: channel
         bot = SimpleNamespace(get_guild=lambda gid: guild)
-        worker = self.module.CaseRemovals(SimpleNamespace(bot=bot, history=self.history))
-        self.assertEqual(await worker.remove(post), "removed")
+        worker = self.module.CasePublications(SimpleNamespace(bot=bot, history=self.history))
+        self.assertEqual(await worker.deliver(post), "removed")
         channel.get_partial_message.assert_called_once_with(post["message_id"])
         message.delete.side_effect = OSError("network")
-        self.assertIsNone(await worker.remove(post))
+        self.assertIsNone(await worker.deliver(post))
         missing = self.module.discord.NotFound()
         missing.code = 10008
         message.delete.side_effect = missing
-        self.assertEqual(await worker.remove(post), "absent")
+        self.assertEqual(await worker.deliver(post), "absent")
         denied = self.module.discord.HTTPException()
         denied.status = 403
         message.delete.side_effect = denied
-        self.assertEqual(await worker.remove(post), "failed")
+        self.assertEqual(await worker.deliver(post), "failed")
         denied.status = 503
-        self.assertIsNone(await worker.remove(post))
+        self.assertIsNone(await worker.deliver(post))
         channel.guild = SimpleNamespace(id=11)
-        self.assertEqual(await worker.remove(post), "failed")
+        self.assertEqual(await worker.deliver(post), "failed")
         self.assertEqual(message.delete.await_count, 5)
         bot.get_guild = lambda gid: None
-        self.assertIsNone(await worker.remove(post))
+        self.assertIsNone(await worker.deliver(post))
