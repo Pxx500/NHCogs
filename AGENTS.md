@@ -51,6 +51,13 @@ Write all project-authored content in English, including code identifiers, comme
 - Write conversationally. Join closely related thoughts when they read naturally as one sentence.
 - Review the text as it appears in Discord, including button labels, inserted values, errors and empty states.
 
+## Discord event loop responsiveness
+
+- Keep blocking file I/O and expensive computation off the Discord event loop. Read live Discord state on the event loop and pass self-contained data to workers.
+- Avoid repeated full-guild scans. When a large collection must be processed on the event loop, work in bounded batches and yield between them.
+- Keep background work bounded. Handle cancellation and shutdown so workers finish using files and shared resources before cleanup.
+- When changing a busy handler or bulk operation, measure event loop delay and command latency under realistic load. Check that results, permissions and privacy are preserved.
+
 ## SQLite performance and durability
 
 - Keep SQLite work off the Discord event loop. Reuse connections across runtime operations with `SQLiteConnectionManager` in `NHCogs/storage.py` or a dedicated long-lived database worker. Open them on load or first use and close them on unload and failed startup.
