@@ -366,6 +366,7 @@ class OperationalErrorReporterTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(await support.operational_errors.active_count(guild.id), 1)
 
+            await support.cog_unload()
             reopened = make_support(
                 bot, config, Path(directory), module=nhmisc, error_config=error_config
             )
@@ -377,6 +378,7 @@ class OperationalErrorReporterTests(unittest.IsolatedAsyncioTestCase):
                 action="nhmisc log voice",
             )
             self.assertEqual(await reopened.operational_errors.active_count(guild.id), 0)
+            await reopened.cog_unload()
 
     async def test_delete_guild_respects_optional_source_filter(self):
         guild_id = 100

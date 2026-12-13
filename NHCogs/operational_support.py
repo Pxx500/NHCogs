@@ -24,6 +24,7 @@ from .gateway_capabilities import (
 )
 from .operational_errors import OperationalErrorReporter, OperationalFailure
 from .settings_store import SettingsStore
+from .storage import close_sqlite_async
 
 log = logging.getLogger("red.NHCogs.NHMisc")
 NHMISC_CONFIG_IDENTIFIER = 8597423150612235807
@@ -94,6 +95,8 @@ class OperationalSupport(commands.Cog):
         )
 
     async def cog_load(self) -> None:
+        self.settings_store.open()
+        self.operational_errors.open()
         await self.settings_store.initialize()
         await self.config.migrate_from_red_config(self._legacy_error_config)
         await self.log_config.migrate_from_red_config(self._legacy_log_config)
@@ -103,6 +106,16 @@ class OperationalSupport(commands.Cog):
             self._gateway_task = asyncio.create_task(self._watch_gateway_grants())
 
     async def cog_unload(self) -> None:
+        try:
+            await self._stop_reporting()
+        finally:
+            await close_sqlite_async(self._close_stores)
+
+    def _close_stores(self) -> None:
+        self.operational_errors.close()
+        self.settings_store.close()
+
+    async def _stop_reporting(self) -> None:
         loop_lag.pause()
         if self._gateway_task is not None:
             self._gateway_task.cancel()

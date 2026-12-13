@@ -14,7 +14,7 @@ from typing import Any
 
 from NHCogs.messages import message as discord_text
 
-from .storage import SQLiteConnectionManager, apply_migrations, finish_thread
+from .storage import SQLiteConnectionManager, SQLiteStore, apply_migrations, finish_thread
 
 DEFAULT_ALERT_THRESHOLD = 10
 _GLOBAL_SCOPE = 0
@@ -446,7 +446,7 @@ class SettingsNamespace:
         return getattr(self._global_scope, key)
 
 
-class SettingsStore:
+class SettingsStore(SQLiteStore):
     def __init__(self, suite_directory: Path) -> None:
         self.path = Path(suite_directory) / "settings.sqlite"
         self._db = SQLiteConnectionManager(self.path)

@@ -82,6 +82,7 @@ class OperationalSupportTests(unittest.IsolatedAsyncioTestCase):
         self.config = FakeConfigRoot()
         self.error_config = FakeConfigRoot()
         self.support = make_support(self.bot, self.config, self.path, error_config=self.error_config)
+        self.addAsyncCleanup(self.support.cog_unload)
 
     async def test_reopening_preserves_configured_destinations_and_failure_history(self):
         settings = self.config.store_for(self.guild)
@@ -95,7 +96,9 @@ class OperationalSupportTests(unittest.IsolatedAsyncioTestCase):
             error=RuntimeError("send failed"),
         )
 
+        await self.support.cog_unload()
         reopened = make_support(self.bot, self.config, self.path, error_config=self.error_config)
+        self.addAsyncCleanup(reopened.cog_unload)
         await reopened.cog_load()
 
         self.assertEqual(await reopened.log_config.guild(self.guild).moderation_log_channel(), 42)

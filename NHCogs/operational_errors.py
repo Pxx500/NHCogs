@@ -14,7 +14,7 @@ import discord
 
 from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as discord_text
-from NHCogs.storage import SQLiteConnectionManager, apply_migrations
+from NHCogs.storage import SQLiteConnectionManager, SQLiteStore, apply_migrations
 
 MAX_SUMMARY_LENGTH = 1_000
 
@@ -81,7 +81,7 @@ def _datetime(value: str | None) -> datetime | None:
     return datetime.fromisoformat(value) if value is not None else None
 
 
-class OperationalErrorReporter:
+class OperationalErrorReporter(SQLiteStore):
     """Persist NH operational failures and publish private Discord alerts."""
 
     def __init__(self, bot: Any, config: Any, database_path: Path, *, logger: Any):
