@@ -17,11 +17,11 @@ from .case_ledger import (
 )
 from .models import (
     MigrationRun,
-    ProjectedAction,
     StoredObservation,
     SynchronizationState,
 )
 from .profile_store import profile_settings_migration
+from .projection import PROJECTION_VERSION, project_actions
 from .report_store import migrate_reports
 
 if TYPE_CHECKING:
@@ -627,6 +627,10 @@ class ModerationStore:
                 "SELECT * FROM moderation_observations WHERE guild_id = ? ORDER BY observation_id",
                 (guild_id,),
             ).fetchall()
+        return self._decode_observations(rows)
+
+    @staticmethod
+    def _decode_observations(rows: list[sqlite3.Row]) -> list[StoredObservation]:
         return [
             StoredObservation(
                 observation_id=row["observation_id"],
@@ -652,29 +656,58 @@ class ModerationStore:
             for row in rows
         ]
 
-    async def replace_projection(
-        self, guild_id: int, actions: list[ProjectedAction], projection_version: int
-    ) -> None:
-        await asyncio.to_thread(
-            self._replace_projection_sync, guild_id, actions, projection_version
-        )
+    async def refresh_projection(self, guild_id: int, *, full: bool) -> None:
+        await asyncio.to_thread(self._refresh_projection_sync, guild_id, full)
 
-    def _replace_projection_sync(
-        self, guild_id: int, actions: list[ProjectedAction], projection_version: int
-    ) -> None:
+    @staticmethod
+    def _pending_targets(connection: sqlite3.Connection, guild_id: int) -> list[int] | None:
+        """Return changed members, or None when the entire guild needs projection."""
+        state = connection.execute(
+            """SELECT projection_checkpoint FROM moderation_sync_state
+               WHERE guild_id = ? AND projection_version = ?""",
+            (guild_id, PROJECTION_VERSION),
+        ).fetchone()
+        if not state or not state[0]:
+            return None
+        rows = connection.execute(
+            """SELECT DISTINCT target_user_id FROM moderation_observations
+               WHERE guild_id = ? AND observation_id > ?""",
+            (guild_id, state[0]),
+        ).fetchall()
+        # Anonymous evidence is grouped by action, not member ID
+        if any(row[0] is None for row in rows):
+            return None
+        return [row[0] for row in rows]
+
+    def _refresh_projection_sync(self, guild_id: int, full: bool) -> None:
         with self.database.transaction() as connection:
+            # Sanctions can append evidence outside the history lock. Read and advance
+            # the checkpoint in one transaction so a concurrent append stays pending.
             connection.execute("BEGIN IMMEDIATE")
-            connection.execute(
-                """DELETE FROM moderation_action_observations
-                   WHERE observation_id IN (
-                     SELECT observation_id FROM moderation_observations
-                     WHERE guild_id = ?
-                   )""",
-                (guild_id,),
-            )
-            connection.execute(
-                "DELETE FROM moderation_actions WHERE guild_id = ?", (guild_id,)
-            )
+            targets = None if full else self._pending_targets(connection, guild_id)
+            if targets == []:
+                return
+            scope = "guild_id = ?"
+            params: tuple[object, ...] = (guild_id,)
+            if targets is not None:
+                # Replay all evidence for each changed member, including prior bans
+                scope += " AND target_user_id IN (SELECT value FROM json_each(?))"
+                params = (guild_id, json.dumps(targets))
+
+            rows = connection.execute(
+                f"SELECT * FROM moderation_observations WHERE {scope} ORDER BY observation_id",
+                params,
+            ).fetchall()
+            actions = project_actions(self._decode_observations(rows))
+            if targets is None:
+                # Full repairs also remove orphan links left by external changes
+                connection.execute(
+                    """DELETE FROM moderation_action_observations WHERE observation_id IN (
+                           SELECT observation_id FROM moderation_observations WHERE guild_id = ?
+                       )""",
+                    (guild_id,),
+                )
+            connection.execute(f"DELETE FROM moderation_actions WHERE {scope}", params)
             for action in actions:
                 cursor = connection.execute(
                     """INSERT INTO moderation_actions
@@ -696,7 +729,7 @@ class ModerationStore:
                         _timestamp(action.ended_at),
                         action.reason,
                         action.current_state,
-                        projection_version,
+                        PROJECTION_VERSION,
                     ),
                 )
                 connection.executemany(
@@ -716,7 +749,7 @@ class ModerationStore:
                    ON CONFLICT(guild_id) DO UPDATE SET
                      projection_checkpoint = excluded.projection_checkpoint,
                      projection_version = excluded.projection_version""",
-                (guild_id, checkpoint, projection_version),
+                (guild_id, checkpoint, PROJECTION_VERSION),
             )
 
     def member_cases(self, guild_id: int, target_id: int) -> list[sqlite3.Row]:

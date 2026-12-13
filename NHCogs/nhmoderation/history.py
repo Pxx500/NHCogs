@@ -17,7 +17,7 @@ from .models import (
     StoredObservation,
     SynchronizationState,
 )
-from .projection import BAN_ACTIONS, PROJECTION_VERSION, project_actions
+from .projection import BAN_ACTIONS, PROJECTION_VERSION
 from .store import ModerationStore
 
 CASE_FILTERS = {
@@ -87,7 +87,7 @@ class NHModerationHistory:
         async with self._guild_locks[item.guild_id]:
             inserted = await self._store.append(stored)
             if inserted:
-                await self._rebuild_unlocked(item.guild_id)
+                await self._store.refresh_projection(item.guild_id, full=False)
             return inserted
 
     async def observe_many(self, items: list[ModerationObservation]) -> int:
@@ -102,7 +102,7 @@ class NHModerationHistory:
                 )
                 inserted_count += inserted
                 if inserted:
-                    await self._rebuild_unlocked(guild_id)
+                    await self._store.refresh_projection(guild_id, full=True)
         return inserted_count
 
     async def ingest_batch(
@@ -122,7 +122,7 @@ class NHModerationHistory:
             inserted = await self._store.append_batch(
                 [StoredObservation(**item.__dict__) for item in items]
             )
-            await self._rebuild_unlocked(guild_id)
+            await self._store.refresh_projection(guild_id, full=True)
             await self._store.update_sync_state(
                 guild_id,
                 audit_ban_cursor=audit_ban_cursor,
@@ -135,14 +135,9 @@ class NHModerationHistory:
             )
             return inserted
 
-    async def rebuild(self, guild_id: int) -> None:
+    async def rebuild(self, guild_id: int, *, full: bool = True) -> None:
         async with self._guild_locks[guild_id]:
-            await self._rebuild_unlocked(guild_id)
-
-    async def _rebuild_unlocked(self, guild_id: int) -> None:
-        observations = await self._store.observations(guild_id)
-        actions = await asyncio.to_thread(project_actions, observations)
-        await self._store.replace_projection(guild_id, actions, PROJECTION_VERSION)
+            await self._store.refresh_projection(guild_id, full=full)
 
     async def member_cases(self, guild_id: int, target_id: int, action: str | None):
         rows = await asyncio.to_thread(self._store.member_cases, guild_id, target_id)

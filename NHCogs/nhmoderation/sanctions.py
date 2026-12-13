@@ -215,7 +215,7 @@ class Sanctions:
         self._wake.set()
         if decision.action in (*BAN_SCOPE, "unban"):
             try:
-                await self.cog.history.rebuild(guild.id)
+                await self.cog.history.rebuild(guild.id, full=False)
             except Exception as error:
                 await self.cog._report_background_error(guild, "refresh ban statistics", error)
         return number
