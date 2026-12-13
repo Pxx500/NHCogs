@@ -132,6 +132,7 @@ DEFAULT_VCJUMPING_VISIT_COUNT = 3
 DEFAULT_VCJUMPING_WINDOW_SECONDS = 30
 ACHIEVEMENT_INTERACTION_DB_TIMEOUT_SECONDS = 15
 MEMBER_EXPORT_TIMEOUT_SECONDS = 120
+MEMBER_BATCH_SIZE = 512
 ROLESYNC_PROGRESS_UPDATE_SECONDS = 5.0
 DEFAULT_ACTIVITY_DETAIL_RETENTION_DAYS = 31
 DEFAULT_ACTIVITY_HISTORY_RETENTION_DAYS = -1
@@ -187,6 +188,21 @@ TIER_DISTRIBUTION_ROLES = (
     (discord_text("nhmisc_role_analytics.tier_name_umv"), "umvTier", 888133377620852776, 631180120782012426),
     (discord_text("nhmisc_role_analytics.tier_name_uxv"), "uxvTier", 888133463461494864, 631180089782042625),
 )
+
+
+async def _cached_role_holders(
+    members: tuple[discord.Member, ...], role_ids: tuple[int, ...]
+) -> tuple[tuple[int, ...], ...]:
+    holders_by_role: dict[int, set[int]] = {role_id: set() for role_id in role_ids}
+    for index, member in enumerate(members, 1):
+        for role in member.roles:
+            if role.id in holders_by_role:
+                holders_by_role[role.id].add(member.id)
+        if index % MEMBER_BATCH_SIZE == 0:
+            await asyncio.sleep(0)
+    return tuple(
+        tuple(sorted(holders_by_role[role_id])) for role_id in role_ids
+    )
 
 
 def _require_guild_role(
@@ -1063,25 +1079,14 @@ class NHMisc(commands.Cog):
         )
         if users_by_role is None:
             return None
-        cached_role_ids_by_user = {
-            member.id: {role.id for role in member.roles} for member in cached_non_bot_members
-        }
-        cached_users_by_role = tuple(
-            tuple(
-                sorted(
-                    user_id
-                    for user_id, member_role_ids in cached_role_ids_by_user.items()
-                    if role_id in member_role_ids
-                )
-            )
-            for role_id in role_ids
-        )
+        cached_users_by_role = await _cached_role_holders(cached_non_bot_members, role_ids)
         if users_by_role != cached_users_by_role:
             raise commands.UserFeedbackCheckFailure(
                 discord_text('nhmisc_achievements.role_analytics_role_holders_do_not_match')
             )
         gate_role_count = len(GATE_TIER_ROLE_IDS)
-        return build_discord_role_snapshot(
+        return await asyncio.to_thread(
+            build_discord_role_snapshot,
             snapshot_at=state.last_completed_at,
             users_by_gate_role=users_by_role[:gate_role_count],
             boolean_users={
@@ -3128,33 +3133,28 @@ class NHMisc(commands.Cog):
         missing_by_user = (
             await self._achievement_store.list_missing_stargate_proofs(ctx.guild.id)
         )
-        affected = [
-            (member, missing_by_user[member.id])
-            for member in members
-            if not member.bot and member.id in missing_by_user
-        ]
-        affected.sort(
-            key=lambda item: (
-                -len(item[1]),
-                item[0].display_name.casefold(),
-                item[0].id,
-            )
-        )
+        affected = []
+        for index, member in enumerate(members, 1):
+            if not member.bot and member.id in missing_by_user:
+                user = ExportMember(member.id, member.name, member.display_name)
+                affected.append((user, missing_by_user[member.id]))
+            if index % MEMBER_BATCH_SIZE == 0:
+                await asyncio.sleep(0)
         if not affected:
             await send_private_reply(ctx, discord_text('nhmisc_achievements.all_current_gate_holders_have_proofs_for'))
             return
 
+        await asyncio.to_thread(
+            affected.sort,
+            key=lambda item: (-len(item[1]), item[0].display_name.casefold(), item[0].user_id),
+        )
         try:
-            payload = build_csv_export(
+            payload = await asyncio.to_thread(
+                build_csv_export,
                 ("user_id", "username", "display_name", "missing_gates"),
                 (
-                    (
-                        member.id,
-                        member.name,
-                        member.display_name,
-                        ", ".join(map(str, missing_gates)),
-                    )
-                    for member, missing_gates in affected
+                    (user.user_id, user.username, user.display_name, ", ".join(map(str, gates)))
+                    for user, gates in affected
                 ),
                 ctx.guild.filesize_limit,
                 "missing-stargate-proofs",
@@ -3167,8 +3167,8 @@ class NHMisc(commands.Cog):
         embed = discord.Embed(
             title=discord_text('nhmisc_achievements.missing_stargate_proofs'),
             description="\n".join(
-                discord_text('nhmisc_achievements.gates', member_id=member.id, map=', '.join(map(str, missing_gates)))
-                for member, missing_gates in preview
+                discord_text('nhmisc_achievements.gates', member_id=user.user_id, map=', '.join(map(str, missing_gates)))
+                for user, missing_gates in preview
             ),
         )
         embed.add_field(
@@ -4162,24 +4162,24 @@ class NHMisc(commands.Cog):
         holder_ids = {
             user_id for user_ids in snapshot.role_holders.values() for user_id in user_ids
         }
-        members_by_id = {member.id: member for member in guild.members}
-        if not holder_ids.issubset(members_by_id):
-            raise commands.UserFeedbackCheckFailure(
-                discord_text('nhmisc_role_analytics.discord_member_cache_changed_run_p_rolesync')
-            )
-        discord_roles_bytes = build_discord_role_backup(
+        user_names = {}
+        for index, user_id in enumerate(holder_ids, 1):
+            member = guild.get_member(user_id)
+            if member is None:
+                raise commands.UserFeedbackCheckFailure(
+                    discord_text('nhmisc_role_analytics.discord_member_cache_changed_run_p_rolesync')
+                )
+            user_names[user_id] = (member.name, member.display_name)
+            if index % MEMBER_BATCH_SIZE == 0:
+                await asyncio.sleep(0)
+        discord_roles_bytes = await asyncio.to_thread(
+            build_discord_role_backup,
             guild_id=guild.id,
             snapshot_at=snapshot.snapshot_at,
             cached_member_count=snapshot.cached_member_count,
             reported_member_count=snapshot.reported_member_count,
             role_holders=snapshot.role_holders,
-            user_names={
-                user_id: (
-                    members_by_id[user_id].name,
-                    members_by_id[user_id].display_name,
-                )
-                for user_id in holder_ids
-            },
+            user_names=user_names,
         )
         artifacts = (
             ("database.sqlite3", database_bytes),
@@ -4191,8 +4191,8 @@ class NHMisc(commands.Cog):
             )
 
         backup_id = uuid4().hex
-        database_hash = hashlib.sha256(database_bytes).hexdigest()
-        discord_roles_hash = hashlib.sha256(discord_roles_bytes).hexdigest()
+        database_hash = (await asyncio.to_thread(hashlib.sha256, database_bytes)).hexdigest()
+        discord_roles_hash = (await asyncio.to_thread(hashlib.sha256, discord_roles_bytes)).hexdigest()
         files = [
             discord.File(
                 io.BytesIO(data),
@@ -4238,7 +4238,8 @@ class NHMisc(commands.Cog):
             )
             for key in snapshot.boolean_users
         }
-        plan = build_discord_priority_plan(
+        plan = await asyncio.to_thread(
+            build_discord_priority_plan,
             snapshot,
             stored_gate_tiers=stored_gate_tiers,
             stored_boolean_users=stored_boolean_users,
@@ -4495,8 +4496,16 @@ class NHMisc(commands.Cog):
             await send_private_reply(ctx, discord_text('nhmisc_role_analytics.no_users_match_this_expression'))
             return
 
-        members = [ctx.guild.get_member(user_id) for user_id in user_ids]
-        missing_count = sum(member is None for member in members)
+        export_members = []
+        missing_count = 0
+        for index, user_id in enumerate(user_ids, 1):
+            member = ctx.guild.get_member(user_id)
+            if member is None:
+                missing_count += 1
+            else:
+                export_members.append(ExportMember(member.id, member.name, member.display_name))
+            if index % MEMBER_BATCH_SIZE == 0:
+                await asyncio.sleep(0)
         if missing_count:
             cache_summary = describe_incomplete_member_cache(ctx.guild)
             log.warning(
@@ -4516,10 +4525,6 @@ class NHMisc(commands.Cog):
                 )
             )
 
-        export_members = tuple(
-            ExportMember(member.id, member.name, member.display_name)
-            for member in members
-        )
         try:
             payload = await asyncio.to_thread(
                 build_role_export, export_members, ctx.guild.filesize_limit
@@ -6837,7 +6842,8 @@ class NHMisc(commands.Cog):
             return
         rows = await self._activity_store.get_emoji_report(ctx.guild.id, self._utc_today(), catalog)
         try:
-            export = build_csv_export(
+            export = await asyncio.to_thread(
+                build_csv_export,
                 [discord_text("nhmisc_activity.emoji_export_emoji"), discord_text('nhmisc_activity.emoji_id'), discord_text("nhmisc_activity.emoji_export_animated"), discord_text("nhmisc_activity.emoji_export_messages"), discord_text('nhmisc_activity.reaction_balance'), discord_text('nhmisc_activity.total_uses'),
                  discord_text('nhmisc_activity.tracking_since_utc'), discord_text('nhmisc_activity.tracking_days'), discord_text('nhmisc_activity.uses_per_day')],
                 ((row.usage.emoji.name, str(row.usage.emoji_id), row.usage.emoji.animated,
