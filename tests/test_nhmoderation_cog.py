@@ -69,6 +69,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
     async def test_data_deletion_forwards_red_requester_without_erasing_semantics(self):
         with loaded_nhmoderation() as module:
             subject = object.__new__(module.NHModeration)
+            subject.reports = mock.AsyncMock()
             subject.history = SimpleNamespace(delete_user_data=mock.AsyncMock())
             subject.audit = SimpleNamespace(outbox=SimpleNamespace(io=mock.AsyncMock(), forget_user=mock.Mock()))
             for requester in ("user", "user_strict", "owner", "discord_deleted_user"):
@@ -1538,6 +1539,9 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
         with loaded_nhmoderation() as module:
             subject = object.__new__(module.NHModeration)
             subject.audit = SimpleNamespace(stop_delivery=mock.AsyncMock())
+            subject.reports = mock.AsyncMock()
+            subject.sanctions = mock.Mock()
+            subject._expiry_task = None
             subject.bot = SimpleNamespace()
             subject.notices = module.ChannelNotices(subject.bot, None)
             started = asyncio.Event()
@@ -1588,6 +1592,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
             subject.history.initialize = mock.AsyncMock()
             subject.history.pending_role_batches = mock.AsyncMock(return_value={})
             subject.history.delete_guild_data = mock.AsyncMock()
+            subject.reports.delete_guild = mock.AsyncMock()
             subject._weekly_scheduler = mock.AsyncMock()
             subject._startup_catchup = mock.AsyncMock()
             await subject.cog_load()

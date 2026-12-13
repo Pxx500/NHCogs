@@ -74,17 +74,6 @@ class StubHoneypot(StubLifecycle):
         _record_construction(bot, self.qualified_name)
 
 
-class StubCleanup(StubLifecycle):
-    qualified_name = "Cleanup"
-
-    def __init__(self, bot):
-        self.bot = bot
-        _record_construction(bot, self.qualified_name)
-
-
-StubCleanup.__module__ = "NHCogs.cleanup.cog"
-
-
 class StubGitHubTickets(StubLifecycle):
     qualified_name = "GitHubTickets"
     CONFIG_IDENTIFIER = 228724500916148494760637198509440112622
@@ -101,6 +90,10 @@ class StubNHModeration(StubLifecycle):
     def __init__(self, bot, support):
         self.bot = bot
         _record_construction(bot, self.qualified_name)
+
+
+    def disable_cleanup_commands(self):
+        self.cleanup_disabled = True
 
 
 class StubMessageTriggers(StubNHModeration):
@@ -155,17 +148,20 @@ def load_suite_module():
     honeypot = _stub_module("NHCogs.honeypot", Honeypot=StubHoneypot)
     cleanup = types.ModuleType("NHCogs.cleanup")
 
-    async def build_cleanup_component(bot, _nhmisc, _honeypot):
-        return StubCleanup(bot)
+    async def register_cleanup_owner(_bot, _runtime, add_cog):
+        return await add_cog()
 
-    def assert_cleanup_safe_to_replace(bot):
+    class CleanupReplacementError(RuntimeError):
+        pass
+
+    def assert_cleanup_safe_to_replace(bot, _runtime):
         bot.cleanup_preflight_calls += 1
         if bot.failure == ("cleanup_preflight", "before"):
-            raise RuntimeError("cleanup ownership conflict")
+            raise CleanupReplacementError("cleanup ownership conflict")
 
-    cleanup.build_cleanup_component = build_cleanup_component
+    cleanup.register_cleanup_owner = register_cleanup_owner
     cleanup.assert_safe_to_replace = assert_cleanup_safe_to_replace
-    cleanup.Cleanup = StubCleanup
+    cleanup.CleanupReplacementError = CleanupReplacementError
     githubtickets = _stub_module("NHCogs.githubtickets", GitHubTickets=StubGitHubTickets)
     nhmoderation = types.ModuleType("NHCogs.nhmoderation")
     nhmoderation.NHModeration = StubNHModeration
@@ -298,7 +294,6 @@ class NHCogsSuiteTests(unittest.IsolatedAsyncioTestCase):
                 "DiscordTraffic",
                 "NHMisc",
                 "Honeypot",
-                "Cleanup",
                 "GitHubTickets",
                 "NHModeration",
                 "MessageTriggers",
@@ -313,7 +308,6 @@ class NHCogsSuiteTests(unittest.IsolatedAsyncioTestCase):
                 "DiscordTraffic",
                 "NHMisc",
                 "Honeypot",
-                "Cleanup",
                 "GitHubTickets",
                 "NHModeration",
                 "MessageTriggers",
@@ -341,7 +335,6 @@ class NHCogsSuiteTests(unittest.IsolatedAsyncioTestCase):
                 "DiscordTraffic",
                 "NHMisc",
                 "Honeypot",
-                "Cleanup",
                 "GitHubTickets",
                 "NHModeration",
                 "MessageTriggers",
@@ -354,7 +347,7 @@ class NHCogsSuiteTests(unittest.IsolatedAsyncioTestCase):
         with load_suite_module() as suite:
             bot = FakeBot(("cleanup_preflight", "before"))
 
-            with self.assertLogs("red.NHCogs", level="ERROR") as captured:
+            with self.assertLogs("red.NHCogs", level="WARNING") as captured:
                 await suite.setup(bot)
 
         self.assertEqual(bot.cleanup_preflight_calls, 1)
@@ -374,6 +367,7 @@ class NHCogsSuiteTests(unittest.IsolatedAsyncioTestCase):
             },
         )
         self.assertIn("cleanup ownership conflict", "\n".join(captured.output))
+        self.assertTrue(bot.cogs["NHModeration"].cleanup_disabled)
         self.assertEqual(bot.removed, [])
 
     async def test_each_subcog_add_failure_is_isolated_and_logged(self):
@@ -386,8 +380,6 @@ class NHCogsSuiteTests(unittest.IsolatedAsyncioTestCase):
             ("NHMisc", "after"),
             ("Honeypot", "before"),
             ("Honeypot", "after"),
-            ("Cleanup", "before"),
-            ("Cleanup", "after"),
             ("GitHubTickets", "before"),
             ("GitHubTickets", "after"),
             ("NHModeration", "before"),
@@ -414,14 +406,11 @@ class NHCogsSuiteTests(unittest.IsolatedAsyncioTestCase):
                         "DiscordTraffic",
                         "NHMisc",
                         "Honeypot",
-                        "Cleanup",
                         "GitHubTickets",
                         "NHModeration",
                         "MessageTriggers",
                     ):
                         if name != failure[0]:
-                            if name == "Cleanup" and failure[0] in {"OperationalSupport", "Honeypot"}:
-                                continue
                             if failure[0] == "OperationalSupport" and name == "NHMisc":
                                 continue
                             self.assertIn(name, bot.cogs)
@@ -438,7 +427,6 @@ class NHCogsSuiteTests(unittest.IsolatedAsyncioTestCase):
             "DiscordTraffic",
             "NHMisc",
             "Honeypot",
-            "Cleanup",
             "GitHubTickets",
             "NHModeration",
             "MessageTriggers",
@@ -457,14 +445,11 @@ class NHCogsSuiteTests(unittest.IsolatedAsyncioTestCase):
                     "DiscordTraffic",
                     "NHMisc",
                     "Honeypot",
-                    "Cleanup",
                     "GitHubTickets",
                     "NHModeration",
                     "MessageTriggers",
                 ):
                     if other != name:
-                        if other == "Cleanup" and name in {"OperationalSupport", "Honeypot"}:
-                            continue
                         if name == "OperationalSupport":
                             continue
                         self.assertIn(other, bot.cogs)
@@ -480,7 +465,6 @@ class NHCogsSuiteTests(unittest.IsolatedAsyncioTestCase):
             "DiscordTraffic",
             "NHMisc",
             "Honeypot",
-            "Cleanup",
             "GitHubTickets",
             "NHModeration",
             "MessageTriggers",
@@ -501,14 +485,11 @@ class NHCogsSuiteTests(unittest.IsolatedAsyncioTestCase):
                     "DiscordTraffic",
                     "NHMisc",
                     "Honeypot",
-                    "Cleanup",
                     "GitHubTickets",
                     "NHModeration",
                     "MessageTriggers",
                 ):
                     if other != name:
-                        if other == "Cleanup" and name in {"OperationalSupport", "Honeypot"}:
-                            continue
                         if name == "OperationalSupport":
                             continue
                         self.assertIn(other, bot.cogs)
@@ -557,7 +538,6 @@ class NHCogsSuiteTests(unittest.IsolatedAsyncioTestCase):
                 "DiscordTraffic",
                 "NHMisc",
                 "Honeypot",
-                "Cleanup",
                 "NHModeration",
                 "MessageTriggers",
                 "CustomCommands",
@@ -604,7 +584,6 @@ class NHCogsSuiteTests(unittest.IsolatedAsyncioTestCase):
                 "DiscordTraffic",
                 "NHMisc",
                 "Honeypot",
-                "Cleanup",
                 "GitHubTickets",
                 "NHModeration",
                 "MessageTriggers",
@@ -624,5 +603,3 @@ class NHCogsSuiteTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIn("CustomCommands", bot.removed)
         self.assertNotIn("CustomCommands", bot.cogs)
-        self.assertIn("Cleanup", bot.removed)
-        self.assertNotIn("Cleanup", bot.cogs)
