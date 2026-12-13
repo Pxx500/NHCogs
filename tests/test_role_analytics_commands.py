@@ -348,6 +348,43 @@ class RoleAnalyticsCommandTests(unittest.IsolatedAsyncioTestCase):
         cog.report_operational_error = mock.AsyncMock()
         return cog
 
+    async def test_failed_startup_releases_all_open_databases(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            cog = self.make_cog()
+            cog._support._legacy_log_config = None
+            cog._activity_store = nhmisc.ActivityStore(root / "activity.sqlite")
+            cog._role_analytics_store = nhmisc.RoleAnalyticsStore(root / "roles.sqlite")
+            cog._sticky_roles = nhmisc.StickyRoleStore(root / "sticky.sqlite")
+            cog._achievement_store = nhmisc.AchievementStore(root / "achievements.sqlite")
+            cog._gate_increment_store = nhmisc.GateIncrementStore(root / "achievements.sqlite")
+            cog._bot_proxy_store = nhmisc.BotProxyStore(root / "proxy.sqlite")
+            cog._recover_bot_proxy_sessions = mock.AsyncMock(side_effect=RuntimeError("test failure"))
+            cog._audit_log_tasks = set()
+            cog._activity_task = cog._role_analytics_startup_task = cog._role_analytics_daily_task = None
+            cog._gate_increment_recovery_task = None
+            cog._achievement_reconciliations = {}
+            cog._achievement_reconciliation_runs = set()
+            cog._unregister_achievement_commands = mock.Mock()
+            cog._role_analytics.shutdown = mock.AsyncMock()
+            stores = (
+                cog._activity_store, cog._role_analytics_store, cog._sticky_roles,
+                cog._achievement_store, cog._gate_increment_store, cog._bot_proxy_store,
+            )
+            try:
+                with self.assertRaisesRegex(RuntimeError, "test failure"):
+                    await cog.cog_load()
+                self.assertTrue(all(store._db.is_persistent for store in stores))
+                await cog._sticky_roles.get_sticky_roles(123)
+                with cog._sticky_roles._db.connection() as first:
+                    pass
+                await cog._sticky_roles.get_sticky_roles(123)
+                with cog._sticky_roles._db.connection() as second:
+                    self.assertIs(first, second)
+            finally:
+                await cog.cog_unload()
+            self.assertTrue(all(store._db._connection is None for store in stores))
+
     async def test_cog_unload_awaits_owned_tasks(self):
         stopped = asyncio.Event()
 

@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 
-from NHCogs.storage import SQLiteConnectionManager
+from NHCogs.storage import SQLiteConnectionManager, SQLiteStore
 
 from .achievements_schema import initialize_achievements_schema
 
@@ -136,7 +136,7 @@ def classify_member_recovery(
     return RecoveryAction.CONFLICT
 
 
-class GateIncrementStore:
+class GateIncrementStore(SQLiteStore):
     def __init__(self, path: Path) -> None:
         self._path = path
         self._db = SQLiteConnectionManager(self._path, timeout=30)

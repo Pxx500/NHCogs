@@ -8,7 +8,7 @@ import math
 import re
 import time
 from collections.abc import Awaitable
-from contextlib import nullcontext
+from contextlib import AsyncExitStack, nullcontext
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from datetime import time as datetime_time
@@ -30,7 +30,7 @@ from NHCogs.gateway_capabilities import (
 )
 from NHCogs.messages import message as discord_text
 from NHCogs.messages import message_doc
-from NHCogs.storage import finish_worker
+from NHCogs.storage import close_sqlite_async, finish_worker
 
 from ..command_overview import send_group_overview
 from ..operational_errors import OperationalFailure
@@ -725,13 +725,20 @@ class NHMisc(commands.Cog):
             getattr(self.config, "migrate_from_red_config", None)
         ):
             await self.config.migrate_from_red_config(legacy_log_config)
-        self._activity_store.open(flush_interval=1.5)
-        await self._activity_store.initialize()
-        await self._sticky_roles.initialize()
-        await self._role_analytics_store.initialize()
-        await self._achievement_store.initialize()
-        await self._gate_increment_store.initialize()
-        await self._bot_proxy_store.initialize()
+        self._store_cleanup = AsyncExitStack()
+        for buffered, interval in ((self._activity_store, 1.5), (self._role_analytics_store, 1.0)):
+            buffered.open(flush_interval=interval)
+            self._store_cleanup.push_async_callback(buffered.close)
+            await buffered.initialize()
+        for store in (
+            self._sticky_roles,
+            self._achievement_store,
+            self._gate_increment_store,
+            self._bot_proxy_store,
+        ):
+            store.open()
+            self._store_cleanup.push_async_callback(close_sqlite_async, store.close)
+            await store.initialize()
         await self._recover_bot_proxy_sessions()
         self._register_achievement_commands()
         self._activity_task = asyncio.create_task(self._activity_midnight_loop())
@@ -872,6 +879,13 @@ class NHMisc(commands.Cog):
         )
 
     async def cog_unload(self) -> None:
+        try:
+            await self._stop_workers()
+        finally:
+            if cleanup := getattr(self, "_store_cleanup", None):
+                await cleanup.aclose()
+
+    async def _stop_workers(self) -> None:
         menu = getattr(self, "_dm_menu", None)
         if menu is not None:
             await menu.stop()
@@ -914,9 +928,6 @@ class NHMisc(commands.Cog):
             self._role_analytics_startup_task = None
             self._role_analytics_daily_task = None
             self._gate_increment_recovery_task = None
-            activity_store = getattr(self, "_activity_store", None)
-            if activity_store is not None:
-                await activity_store.close()
 
     def _register_achievement_commands(self) -> None:
         for command in (

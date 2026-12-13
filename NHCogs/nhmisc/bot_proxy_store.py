@@ -11,7 +11,7 @@ from enum import Enum
 from pathlib import Path
 
 from NHCogs.messages import message as discord_text
-from NHCogs.storage import SQLiteConnectionManager, apply_migrations
+from NHCogs.storage import SQLiteConnectionManager, SQLiteStore, apply_migrations
 
 MAX_AVATAR_BYTES = 2 * 1024 * 1024
 MAX_CHARACTER_NAME_LENGTH = 80
@@ -250,7 +250,7 @@ def _create_bot_proxy_schema(connection: sqlite3.Connection) -> None:
 _BOT_PROXY_MIGRATIONS = (_create_bot_proxy_schema,)
 
 
-class BotProxyStore:
+class BotProxyStore(SQLiteStore):
     def __init__(self, path: Path) -> None:
         self._path = path
         self._db = SQLiteConnectionManager(self._path, timeout=30)

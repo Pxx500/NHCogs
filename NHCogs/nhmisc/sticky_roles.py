@@ -6,7 +6,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-from NHCogs.storage import SQLiteConnectionManager, apply_migrations
+from NHCogs.storage import SQLiteConnectionManager, SQLiteStore, apply_migrations
 
 
 def _create_sticky_roles_schema(connection: sqlite3.Connection) -> None:
@@ -46,7 +46,7 @@ def _create_sticky_roles_schema(connection: sqlite3.Connection) -> None:
 _STICKY_ROLES_MIGRATIONS = (_create_sticky_roles_schema,)
 
 
-class StickyRoleStore:
+class StickyRoleStore(SQLiteStore):
     def __init__(self, path: Path) -> None:
         self._path = path
         self._db = SQLiteConnectionManager(self._path)
