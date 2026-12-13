@@ -7,11 +7,12 @@ import logging
 import secrets
 from http import HTTPStatus
 
+import aiohttp
 import discord
 
 from ..command_reply import channel_is_private
 from ..discord_admission import Priority, for_bot
-from .case_messages import text, transparency_embed
+from .case_messages import text, transparency_payload
 
 log = logging.getLogger("red.NHModeration")
 UNKNOWN_MESSAGE = 10008
@@ -116,10 +117,14 @@ class CasePublications:
 
     async def run(self):
         await self.cog.bot.wait_until_red_ready()
+        recovering = True
         while True:
             self._wake.clear()
             retry = False
             try:
+                if recovering:
+                    await asyncio.to_thread(self.cog.history.ledger.recover_posts)
+                    recovering = False
                 for post in await self.cog.history.pending_publications():
                     try:
                         state = await self.deliver(post)
@@ -149,21 +154,33 @@ class CasePublications:
         if not case or case["revision"] != post["desired_revision"]:
             return "paused"
         channel_id = post["channel_id"]
+        if await self.cog.transparency_channel_id(guild) != channel_id:
+            return "paused"
         channel = guild.get_channel(channel_id)
         if not channel or channel.guild.id != guild.id:
             return "post_failed"
-        embed = transparency_embed(self.cog.bot, guild, case)
+        payload = transparency_payload(self.cog.bot, guild, case)
+        if payload is None:
+            return "post_failed"
         nonce = "nhc-" + secrets.token_hex(10)
         ledger = self.cog.history.ledger
         if not await asyncio.to_thread(ledger.claim_post, post, nonce):
             return "paused"
+        return await self._send_claimed(guild, channel, payload, nonce)
+
+    async def _send_claimed(self, guild, channel, payload, nonce):
+        channel_id = channel.id
+        ledger = self.cog.history.ledger
         if await self.cog.transparency_channel_id(guild) != channel_id:
-            failure = "creating"
-        elif not self._can_publish(guild, channel):
+            await asyncio.to_thread(ledger.post_result, guild.id, channel_id, nonce, failure="creating")
+            return "paused"
+        if not self._can_publish(guild, channel):
             failure = "post_failed"
         else:
             try:
-                sent = await channel.send(embed=embed, nonce=nonce, allowed_mentions=discord.AllowedMentions.none())
+                sent = await channel.send(**payload, nonce=nonce, allowed_mentions=discord.AllowedMentions.none())
+            except discord.RateLimited:
+                failure = "creating"
             except discord.HTTPException as error:
                 if error.status == HTTPStatus.TOO_MANY_REQUESTS:
                     failure = "creating"
@@ -171,7 +188,7 @@ class CasePublications:
                     failure = "uncertain"
                 else:
                     failure = "post_failed"
-            except (OSError, asyncio.TimeoutError):
+            except (aiohttp.ClientError, OSError, asyncio.TimeoutError):
                 failure = "uncertain"
             else:
                 await self.receipt(guild.id, channel_id, nonce, sent.id)
@@ -195,9 +212,12 @@ class CasePublications:
             return "edit_failed"
         if not self._can_publish(guild, channel):
             return "edit_failed"
+        payload = transparency_payload(self.cog.bot, guild, case)
+        if payload is None:
+            return "edit_failed"
         message = channel.get_partial_message(post["message_id"])
         await message.edit(
-            content=None, embed=transparency_embed(self.cog.bot, guild, case),
+            content=None, **payload,
             allowed_mentions=discord.AllowedMentions.none(),
         )
         return "updated"
@@ -235,5 +255,5 @@ class CasePublications:
         except discord.HTTPException as error:
             transient = error.status >= HTTPStatus.INTERNAL_SERVER_ERROR or error.status == HTTPStatus.TOO_MANY_REQUESTS
             return None if transient else failure
-        except (OSError, asyncio.TimeoutError):
+        except (discord.RateLimited, aiohttp.ClientError, OSError, asyncio.TimeoutError):
             return None

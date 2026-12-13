@@ -13,6 +13,7 @@ MESSAGE_LIMIT = 2000
 FIELD_LIMIT = 1024
 DESCRIPTION_LIMIT = 4096
 EMBED_LIMIT = 6000
+EMBEDS_PER_MESSAGE = 10
 FIELD_COUNT = 25
 ICONS = {
     "ban": "🔨", "hackban": "🔨", "tempban": "🔨", "softban": "🔨",
@@ -175,12 +176,14 @@ def case_embeds(ctx, case: dict) -> Iterator[discord.Embed]:
     yield from _embeds(ctx.bot, ctx.guild, case, fields)
 
 
-def transparency_embed(bot, guild, case: dict) -> discord.Embed:
+def transparency_payload(bot, guild, case: dict) -> dict | None:
     # Only the current sanction belongs in the public post
-    embed, = _embeds(bot, guild, case, _sanction_fields(bot, guild, case))
+    embeds = list(_embeds(bot, guild, case, _sanction_fields(bot, guild, case)))
     if case.get("ended_at") is not None:
-        embed.add_field(name=text("lifted"), value=f"<t:{int(case['ended_at'])}:f>", inline=False)
-    return embed
+        embeds[-1].add_field(name=text("lifted"), value=f"<t:{int(case['ended_at'])}:f>", inline=False)
+    if len(embeds) > EMBEDS_PER_MESSAGE or sum(map(len, embeds)) > EMBED_LIMIT:
+        return None
+    return {"embed": embeds[0]} if len(embeds) == 1 else {"embeds": embeds}
 
 
 def _embeds(bot, guild, case: dict, fields) -> Iterator[discord.Embed]:

@@ -20,6 +20,13 @@ _WINDOW = AUDIT_RECENCY.total_seconds()
 _ROLE_GRANTS = {"smute", "voiceban"}
 
 
+def _active_timeout(deadline: datetime | None, received_at: float) -> float | None:
+    if deadline is None:
+        return None
+    timestamp = deadline.timestamp()
+    return timestamp if timestamp > received_at else None
+
+
 @dataclass(frozen=True)
 class _Action:
     name: str
@@ -33,7 +40,7 @@ class _Observation:
     received_at: float
     action: _Action
     role_delta: dict[str, list[int]] | None = None
-    timeout: tuple[datetime | None, datetime | None] | None = None
+    timeout: tuple[float | None, float | None] | None = None
     sticky_restore: bool = False
     request_id: str = field(default_factory=lambda: f"discord-event:{uuid4().hex}")
     entry_id: int | None = None
@@ -50,8 +57,8 @@ class _Observation:
         if self.timeout is None:
             return True
         return (
-            getattr(entry.before, "timed_out_until", None),
-            getattr(entry.after, "timed_out_until", None),
+            _active_timeout(getattr(entry.before, "timed_out_until", None), self.received_at),
+            _active_timeout(getattr(entry.after, "timed_out_until", None), self.received_at),
         ) == self.timeout and (
             hasattr(entry.before, "timed_out_until") or hasattr(entry.after, "timed_out_until")
         )
@@ -119,8 +126,8 @@ class SanctionEvents:
         guild = after.guild
         if not self.sanctions.enabled(guild.id):
             return
-        old_timeout = before.timed_out_until
-        new_timeout = after.timed_out_until
+        old_timeout = _active_timeout(before.timed_out_until, received_at)
+        new_timeout = _active_timeout(after.timed_out_until, received_at)
         delta = member_role_delta(before, after)
         has_role_changes = any(delta.values())
         if not has_role_changes and old_timeout == new_timeout:
@@ -137,10 +144,13 @@ class SanctionEvents:
         config = self.cog.config.guild(guild)
         mute_role_id = await config.get_raw("mute_role_id", default=None)
         voice_role_id = await config.get_raw("voice_role_id", default=None)
+        removed = delta["removed"]
+        mute_removed = await self._removed_role(guild.id, target_id, "smute", mute_role_id, removed)
+        voice_removed = await self._removed_role(guild.id, target_id, "voiceban", voice_role_id, removed)
         actions = tuple(
             _Action(name, role_id=role_id) for name, direction, role_id in (
-                ("smute", "added", mute_role_id), ("sunmute", "removed", mute_role_id),
-                ("voiceban", "added", voice_role_id), ("voiceunban", "removed", voice_role_id),
+                ("smute", "added", mute_role_id), ("sunmute", "removed", mute_removed),
+                ("voiceban", "added", voice_role_id), ("voiceunban", "removed", voice_removed),
             ) if role_id in delta[direction]
         )
         if not actions:
@@ -156,9 +166,14 @@ class SanctionEvents:
                 ),
             )
 
+    async def _removed_role(self, guild_id, target_id, action, configured_id, removed) -> int | None:
+        if not removed or configured_id in removed:
+            return configured_id
+        current = await self.sanctions.active_case(guild_id, target_id, action)
+        return current["role_id"] if current else None
+
     async def _timeout(self, guild, target_id, received_at, before, after) -> None:
-        expires_at = after.timestamp() if after is not None else None
-        action = _Action("timeout" if expires_at is not None else "untimeout", expires_at=expires_at)
+        action = _Action("timeout" if after is not None else "untimeout", expires_at=after)
         await self._record(
             guild, target_id, _Observation(discord.AuditLogAction.member_update, received_at, action,
                                           timeout=(before, after)),
@@ -248,6 +263,7 @@ class SanctionEvents:
     async def _emit(self, guild, target_id, action, request_id, *, occurred_at, entry) -> None:
         actor_id = getattr(entry, "user_id", None)
         if actor_id is not None and actor_id == getattr(getattr(guild, "me", None), "id", None):
+            await self.sanctions.confirm_bot_event(guild, target_id, action.name, entry, action.role_id)
             return
         await self.sanctions.observe(
             guild, target_id=target_id, action=action.name, request_id=request_id, occurred_at=occurred_at,

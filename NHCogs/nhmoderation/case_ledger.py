@@ -36,6 +36,13 @@ def migrate_actions(db: sqlite3.Connection) -> None:
     db.execute("CREATE UNIQUE INDEX moderation_publication_nonce ON moderation_publications(nonce)")
 
 
+def migrate_recovery(db: sqlite3.Connection) -> None:
+    db.execute("ALTER TABLE moderation_cases ADD COLUMN joined_at REAL")
+    db.execute("ALTER TABLE moderation_operations ADD COLUMN joined_at REAL")
+    db.execute("ALTER TABLE moderation_observations ADD COLUMN anonymous_group INTEGER")
+    db.execute("CREATE INDEX moderation_operations_pending ON moderation_operations(guild_id, target_id) WHERE state = 'pending'")
+
+
 @dataclass(frozen=True)
 class Decision:
     guild_id: int
@@ -50,6 +57,7 @@ class Decision:
     role_id: int | None = None
     case_number: int | None = None
     expected_revision: int | None = None
+    joined_at: float | None = None
 
 
 class CaseConflict(Exception):
@@ -79,9 +87,9 @@ def _reserve(db, decision):
     inserted = db.execute(
         """INSERT INTO moderation_operations
            (guild_id, request_id, target_id, actor_id, action, started_at, reason, expires_at,
-            points, role_id, case_number, expected_revision, state)
+            points, role_id, case_number, expected_revision, joined_at, state)
            VALUES (:guild_id, :request_id, :target_id, :actor_id, :action, :started_at, :reason,
-                   :expires_at, :points, :role_id, :case_number, :expected_revision, 'pending')
+                   :expires_at, :points, :role_id, :case_number, :expected_revision, :joined_at, 'pending')
            ON CONFLICT DO NOTHING""", asdict(decision),
     )
     if not inserted.rowcount:
@@ -107,11 +115,11 @@ def _new_case(db, decision, channel_id):
     db.execute(
         """INSERT INTO moderation_cases
            (guild_id, case_number, action, target_id, moderator_id, started_at, expires_at,
-            reason, points, status, role_id)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            reason, points, status, role_id, joined_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (guild, number, decision.action, decision.target_id, decision.actor_id, decision.started_at,
          decision.expires_at, decision.reason, decision.points,
-         "completed" if decision.action == "kick" else "active", decision.role_id),
+         "completed" if decision.action == "kick" else "active", decision.role_id, decision.joined_at),
     )
     db.execute("INSERT INTO moderation_case_numbers VALUES (?, ?, ?, 'original')", (guild, number, number))
     db.execute(
@@ -139,8 +147,9 @@ def _change_case(db, decision):
         )
     elif decision.action == "duration" and scope in ("ban", "smute", "timeout"):
         db.execute(
-            """UPDATE moderation_cases SET expires_at = ?, revision = revision + 1
-               WHERE guild_id = ? AND case_number = ?""", (decision.expires_at, *key),
+            """UPDATE moderation_cases SET expires_at = ?, revision = revision + 1,
+                   joined_at = COALESCE(?, joined_at)
+               WHERE guild_id = ? AND case_number = ?""", (decision.expires_at, decision.joined_at, *key),
         )
     else:
         raise CaseConflict("changed")
@@ -166,18 +175,22 @@ class CaseLedger:
             params.append(target_id)
         with closing(connect(self.path)) as db:
             return [dict(row) for row in db.execute(
-                f"""SELECT * FROM moderation_cases WHERE guild_id = ?
+                f"""SELECT c.*, (SELECT last_known_username FROM moderation_case_events e
+                                    WHERE e.guild_id = c.guild_id AND e.number = c.case_number
+                                    ORDER BY e.event_id LIMIT 1) AS last_known_username
+                    FROM moderation_cases c WHERE guild_id = ?
                     AND action IN ({','.join('?' for _ in actions)}) {condition}
                     AND deleted_at IS NULL AND status = 'active'
                     ORDER BY expires_at IS NULL, expires_at, case_number""", params,
             )]
 
-    def pending_operations(self, guild_id):
+    def pending_operations(self, guild_id, target_id=None):
         with closing(connect(self.path)) as db:
             return [Decision(**{key: row[key] for key in Decision.__dataclass_fields__})
                     for row in db.execute(
                         """SELECT * FROM moderation_operations WHERE guild_id = ?
-                           AND state = 'pending' AND target_id IS NOT NULL ORDER BY started_at""", (guild_id,),
+                           AND state = 'pending' AND target_id IS NOT NULL
+                           AND (? IS NULL OR target_id = ?) ORDER BY started_at""", (guild_id, target_id, target_id),
                     )]
 
     def confirm_bans(self, guild_id, ids):
@@ -203,6 +216,16 @@ class CaseLedger:
                 ((guild_id, r["number"], guild_id, r["target_id"]) for r in rows if r["target_id"] in ids),
             )
 
+            db.execute(
+                """UPDATE moderation_publications AS p SET desired_revision = (
+                       SELECT c.revision FROM moderation_cases c
+                       WHERE c.guild_id = p.guild_id AND c.case_number = p.number)
+                   WHERE p.guild_id = ? AND p.state IN ('creating','editing','sending','uncertain')
+                     AND EXISTS (SELECT 1 FROM moderation_cases c WHERE c.guild_id = p.guild_id
+                                 AND c.case_number = p.number AND c.revision > p.desired_revision)""",
+                (guild_id,),
+            )
+
     def operation(self, guild_id, request_id):
         with closing(connect(self.path)) as db:
             return db.execute(
@@ -214,6 +237,24 @@ class CaseLedger:
         with closing(connect(self.path)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             _reserve(db, decision)
+
+    def link_existing_ban(self, decision, case):
+        """Keep a confirmed automatic request idempotent even after the ban is lifted."""
+        with closing(connect(self.path)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            _reserve(db, decision)
+            linked = db.execute(
+                """UPDATE moderation_operations SET state = 'done', case_number = ?
+                   WHERE guild_id = ? AND request_id = ? AND EXISTS (
+                       SELECT 1 FROM moderation_cases c WHERE c.guild_id = moderation_operations.guild_id
+                         AND c.case_number = ? AND c.target_id = moderation_operations.target_id
+                         AND c.revision = ? AND c.status = 'active' AND c.deleted_at IS NULL
+                         AND c.action IN ('ban','hackban','tempban') AND c.expires_at IS NULL)""",
+                (case["case_number"], decision.guild_id, decision.request_id, case["case_number"], case["revision"]),
+            )
+            if not linked.rowcount:
+                raise CaseConflict("changed")
+            return case["case_number"]
 
     def rejected(self, decision):
         with closing(connect(self.path)) as db, db:
@@ -297,6 +338,7 @@ class CaseLedger:
             ).fetchone():
                 queue_revision(db, *key)
             if operation["action"] in BAN_SCOPE:
+                db.execute("UPDATE moderation_sync_state SET projection_checkpoint = 0 WHERE guild_id = ?", (key[0],))
                 db.execute(
                     """UPDATE moderation_observations SET executor_user_id = ?, credited_moderator_hint = ?,
                        attribution_hint = 'human_direct', reason = COALESCE(reason, ?)
@@ -304,11 +346,11 @@ class CaseLedger:
                     (actor_id, actor_id, reason, key[0], str(key[1])),
                 )
 
-    def member_presence(self, guild_id, target_id, joined, now):
+    def member_presence(self, guild_id, target_id, joined, now, joined_at=None):
         with closing(connect(self.path)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             rows = db.execute(
-                """SELECT case_number, role_id, expires_at, departed_at FROM moderation_cases
+                """SELECT case_number, expires_at, departed_at, started_at, joined_at FROM moderation_cases
                    WHERE guild_id = ? AND target_id = ? AND status = 'active'
                      AND action IN ('smute', 'voiceban') AND deleted_at IS NULL""",
                 (guild_id, target_id),
@@ -320,10 +362,18 @@ class CaseLedger:
                         "UPDATE moderation_cases SET departed_at = ? WHERE guild_id = ? AND case_number = ?",
                         (now, *key),
                     )
-                elif row["departed_at"] is not None:
+                elif row["departed_at"] is not None or (
+                    joined_at is not None and joined_at > (row["joined_at"] or row["started_at"])
+                ):
+                    if row["expires_at"] is None:
+                        db.execute(
+                            "UPDATE moderation_cases SET departed_at = NULL, joined_at = ? WHERE guild_id = ? AND case_number = ?",
+                            (joined_at, *key),
+                        )
+                        continue
                     db.execute(
-                        """UPDATE moderation_cases SET departed_at = NULL, expires_at = NULL, revision = revision + 1
-                           WHERE guild_id = ? AND case_number = ?""", key,
+                        """UPDATE moderation_cases SET departed_at = NULL, expires_at = NULL, joined_at = ?, revision = revision + 1
+                           WHERE guild_id = ? AND case_number = ?""", (joined_at, *key),
                     )
                     db.execute(
                         """INSERT INTO moderation_case_events
@@ -331,6 +381,10 @@ class CaseLedger:
                            VALUES (?, ?, 'rejoined', ?, ?, ?)""", (*key, now, target_id, row["expires_at"]),
                     )
                     queue_revision(db, *key)
+
+    def recover_posts(self):
+        with closing(connect(self.path)) as db, db:
+            db.execute("UPDATE moderation_publications SET state = 'uncertain' WHERE state = 'sending'")
 
     def claim_post(self, post, nonce):
         with closing(connect(self.path)) as db, db:

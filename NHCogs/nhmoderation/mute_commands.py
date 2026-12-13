@@ -14,7 +14,7 @@ from . import case_messages
 
 DEFAULT_MUTE_DURATION_SECONDS = 86400
 MAX_ROLE_NAME_LENGTH = 100
-_TIME_MARKER = re.compile(r"\b(?:t|time)\s*=\s*")
+_TIME_MARKER = re.compile(r"\b(?:t|time)\s*=\s*", re.IGNORECASE)
 
 
 class MuteTarget(commands.MemberConverter):
@@ -29,6 +29,13 @@ class MuteTarget(commands.MemberConverter):
         if guild._state.member_cache_flags.joined:
             guild._add_member(member)
         return member
+
+
+async def resolve_mute_target(ctx: commands.Context, user_id: int) -> discord.Member:
+    try:
+        return await MuteTarget().convert(ctx, str(user_id))
+    except commands.MemberNotFound as error:
+        raise commands.UserFeedbackCheckFailure(text("target_unavailable")) from error
 
 
 def text(key: str, **fields) -> str:
@@ -58,7 +65,7 @@ def parse_mute_arguments(value: str) -> tuple[timedelta | None, str | None]:
         return None, value.strip() or None
 
     value = value.strip()
-    match = TIME_RE.match(value) or re.search(TIME_RE.pattern + r"$", value, TIME_RE.flags)
+    match = TIME_RE.match(value) or re.search(r"(?<!\S)" + TIME_RE.pattern + r"$", value, TIME_RE.flags)
     if match:
         return parse_duration(match[0]), (value[:match.start()] + value[match.end():]).strip() or None
     return None, value or None

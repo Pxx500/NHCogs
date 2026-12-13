@@ -1,5 +1,6 @@
 import asyncio
 import importlib
+import sqlite3
 import unittest
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -39,10 +40,13 @@ class _Fixture:
             config=SimpleNamespace(guild=lambda guild: SimpleNamespace(
                 get_raw=mock.AsyncMock(side_effect=lambda key, *, default: config.get(key, default)),
             )),
+            _report_background_error=mock.AsyncMock(),
         )
         self.sanctions = SimpleNamespace(
             cog=self.cog,
             observe=mock.AsyncMock(),
+            active_case=mock.AsyncMock(return_value=None),
+            confirm_bot_event=mock.AsyncMock(),
             enabled=mock.Mock(return_value=True),
         )
         self.events = self.sanctions.events = module.SanctionEvents(self.sanctions)
@@ -140,8 +144,14 @@ class SanctionEventTests(unittest.IsolatedAsyncioTestCase):
             events.member_join(member)
             await events.member_update(member, muted)
             fixture.sanctions.observe.assert_not_called()
-            await events.observe_entry(fixture.role_entry(1, BOT_ID, added=[VOICE_ROLE, MUTE_ROLE]))
+            fixture.sanctions.active_case.assert_not_called()
+            own_entry = fixture.role_entry(1, BOT_ID, added=[VOICE_ROLE, MUTE_ROLE])
+            await events.observe_entry(own_entry)
             fixture.sanctions.observe.assert_not_called()
+            self.assertEqual(fixture.sanctions.confirm_bot_event.await_args_list, [
+                mock.call(fixture.guild, TARGET_ID, "smute", own_entry, MUTE_ROLE),
+                mock.call(fixture.guild, TARGET_ID, "voiceban", own_entry, VOICE_ROLE),
+            ])
             await events.observe_entry(fixture.role_entry(2, 21, removed=[MUTE_ROLE, VOICE_ROLE]))
             await events.member_update(muted, member)
             await events.member_update(muted, member)
@@ -157,6 +167,31 @@ class SanctionEventTests(unittest.IsolatedAsyncioTestCase):
                 [(row["action"], row["actor_id"]) for row in fixture.observed()[2:]],
                 [("smute", 22), ("voiceban", 22)],
             )
+
+    async def test_old_role_removal_closes_the_case_for_that_role(self):
+        with _event_fixture() as fixture:
+            old_role = 88
+            fixture.sanctions.active_case.side_effect = lambda _guild, _target, action: (
+                {"role_id": old_role} if action == "smute" else None
+            )
+            await fixture.events.member_update(fixture.member([87]), fixture.member())
+            fixture.sanctions.observe.assert_not_awaited()
+            await fixture.events.observe_entry(fixture.role_entry(1, 21, removed=[old_role]))
+            await fixture.events.member_update(fixture.member([old_role]), fixture.member())
+            observed, = fixture.observed()
+            self.assertEqual((observed["action"], observed["role_id"], observed["actor_id"]), ("sunmute", old_role, 21))
+
+    async def test_stale_timeout_matches_missing_old_deadline_and_past_update_stays_inactive(self):
+        with _event_fixture() as fixture:
+            expired = NOW - timedelta(seconds=1)
+            future = NOW + timedelta(hours=2)
+            await fixture.events.member_update(fixture.member(), fixture.member(timeout=expired))
+            fixture.sanctions.observe.assert_not_awaited()
+            await fixture.events.observe_entry(fixture.timeout_entry(1, 21, None, future))
+            await fixture.events.member_update(fixture.member(timeout=expired), fixture.member(timeout=future))
+            observed, = fixture.observed()
+            self.assertEqual((observed["action"], observed["actor_id"], observed["expires_at"]),
+                             ("timeout", 21, future.timestamp()))
 
     async def test_timeout_start_extension_reduction_and_removal_match_deadlines(self):
         with _event_fixture() as fixture:
@@ -221,6 +256,10 @@ class SanctionEventTests(unittest.IsolatedAsyncioTestCase):
             kick = fixture.entry(4, AuditAction.kick, 24)
             await events.observe_entry(kick)
             await events.observe_entry(kick)
+            bot_kick = fixture.entry(5, AuditAction.kick, BOT_ID)
+            await events.observe_entry(bot_kick)
+            await events.observe_entry(bot_kick)
+            fixture.sanctions.confirm_bot_event.assert_awaited_once_with(guild, TARGET_ID, "kick", bot_kick, None)
             observed = fixture.observed()
             self.assertEqual(
                 [(row["action"], row["actor_id"]) for row in observed],
@@ -242,3 +281,16 @@ class SanctionEventTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(correction["request_id"], initial["request_id"])
             self.assertEqual(correction["actor_id"], 21)
             fixture.guild.audit_logs.assert_not_called()
+
+    async def test_ledger_failure_preserves_audit_attribution(self):
+        with _event_fixture() as fixture:
+            audit_module = importlib.import_module("NHCogs.nhmoderation.audit")
+            audit = object.__new__(audit_module.AuditLog)
+            audit.cog = fixture.cog
+            exact = fixture.role_entry(1, 21, added=[MUTE_ROLE])
+            error = sqlite3.OperationalError("ledger locked")
+            with mock.patch.object(fixture.events, "observe_entry", side_effect=error):
+                self.assertIs(await audit._share_sanction_attribution(exact), exact)
+            fixture.cog._report_background_error.assert_awaited_once_with(
+                fixture.guild, "attribute moderation event", error,
+            )

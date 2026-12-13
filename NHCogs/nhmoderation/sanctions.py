@@ -12,6 +12,7 @@ from http import HTTPStatus
 from time import time
 from weakref import WeakValueDictionary
 
+import aiohttp
 import discord
 from redbot.core import commands
 
@@ -26,6 +27,7 @@ ROLE_KEYS = {"smute": "mute_role_id", "voiceban": "voice_role_id"}
 EXPIRY_INTERVAL = 15
 RETRY_DELAY = 300
 ACTION_WINDOW = 30
+CLOCK_SKEW = 2
 UNKNOWN_BAN = 10026
 UNKNOWN_MEMBER = 10007
 MAX_AUDIT_REASON = 512
@@ -64,17 +66,26 @@ def revised_expiry(case, value, now, prefix):
     return result
 
 
+class SanctionRejected(commands.UserFeedbackCheckFailure):
+    """The operation was refused before any sanction took effect."""
+
+
+def _joined_at(member):
+    joined = getattr(member, "joined_at", None)
+    return joined.timestamp() if joined else None
+
+
 async def check_hierarchy(bot, guild, actor, target):
     if target.id in (actor.id, guild.me.id, guild.owner_id):
-        raise commands.UserFeedbackCheckFailure(text("protected"))
+        raise SanctionRejected(text("protected"))
     if not hasattr(target, "top_role"):
         return
     if target.top_role >= guild.me.top_role:
-        raise commands.UserFeedbackCheckFailure(text("hierarchy"))
+        raise SanctionRejected(text("hierarchy"))
     if (actor.id not in (guild.owner_id, guild.me.id)
             and (not hasattr(actor, "top_role") or actor.top_role <= target.top_role)
             and not await bot.is_owner(actor)):
-        raise commands.UserFeedbackCheckFailure(text("hierarchy"))
+        raise SanctionRejected(text("hierarchy"))
 
 
 class SanctionUnconfirmed(commands.UserFeedbackCheckFailure):
@@ -83,6 +94,7 @@ class SanctionUnconfirmed(commands.UserFeedbackCheckFailure):
 
 class Sanctions:
     Unconfirmed = SanctionUnconfirmed
+    Rejected = SanctionRejected
 
     def __init__(self, cog):
         self.cog = cog
@@ -100,14 +112,34 @@ class Sanctions:
         return self._locks.setdefault((guild_id, target_id), asyncio.Lock())
 
     async def presence(self, member, *, joined):
-        if not self.enabled(member.guild.id):
+        if not self.enabled(member.guild.id) or await self.cog.bot.cog_disabled_in_guild(self.cog, member.guild):
             return
         if joined:
             self.events.member_join(member)
         async with self.lock(member.guild.id, member.id):
-            await asyncio.to_thread(self.ledger.member_presence, member.guild.id, member.id, joined, time())
+            await asyncio.to_thread(
+                self.ledger.member_presence, member.guild.id, member.id, joined, time(), _joined_at(member),
+            )
             if joined:
                 self.cog.case_publications.wake()
+
+    async def _matching_pending(self, guild_id, target_id, action, role_id, occurred_at):
+        pending = await asyncio.to_thread(self.ledger.pending_operations, guild_id, target_id)
+        return [
+            row for row in pending
+            if (row.action == action or (action == "ban" and row.action == "tempban"))
+            and row.role_id == role_id and -CLOCK_SKEW <= occurred_at - row.started_at <= ACTION_WINDOW
+        ]
+
+    async def confirm_bot_event(self, guild, target_id, action, entry, role_id):
+        async with self.lock(guild.id, target_id):
+            matches = await self._matching_pending(guild.id, target_id, action, role_id, entry.created_at.timestamp())
+            if len(matches) != 1:
+                return
+            decision = matches[0]
+            if (entry.reason or "") != (decision.reason or "")[:MAX_AUDIT_REASON]:
+                return
+            await self._settle_pending(guild, decision)
 
     async def observe(
         self, guild, *, target_id, action, request_id, occurred_at, actor_id=None,
@@ -124,25 +156,34 @@ class Sanctions:
                     if action == "ban":
                         await self.cog.history.rebuild(guild.id)
                 return
+            if actor_id is None and await self._matching_pending(guild.id, target_id, action, role_id, occurred_at):
+                return
             decision = Decision(
                 guild.id, request_id, target_id, actor_id, action, occurred_at, reason, expires_at, role_id=role_id,
+                joined_at=_joined_at(guild.get_member(target_id)) if role_id else None,
             )
             if action == "kick":
                 await self.commit(guild, decision)
                 return
-            current = await self.active_case(guild.id, target_id, LIFTS.get(action, action))
-            if current:
-                if current["started_at"] > occurred_at and action in LIFTS:
-                    return
-                if action == "timeout" and expires_at != current["expires_at"]:
-                    decision = replace(decision, action="duration")
-                elif action not in LIFTS:
-                    return
-                decision = replace(decision, case_number=current["case_number"], expected_revision=current["revision"])
-            elif action in LIFTS:
-                # Duplicate removals often arrive after the initiating command has committed
+            await self._observe_change(guild, decision)
+
+    async def _observe_change(self, guild, decision):
+        action = decision.action
+        current = await self.active_case(guild.id, decision.target_id, LIFTS.get(action, action))
+        if current:
+            if decision.role_id and current["role_id"] not in (None, decision.role_id):
                 return
-            await self.commit(guild, decision)
+            if current["started_at"] > decision.started_at and action in LIFTS:
+                return
+            if action == "timeout" and decision.expires_at != current["expires_at"]:
+                decision = replace(decision, action="duration")
+            elif action not in LIFTS:
+                return
+            decision = replace(decision, case_number=current["case_number"], expected_revision=current["revision"])
+        elif action in LIFTS:
+            # Duplicate removals often arrive after the initiating command has committed
+            return
+        await self.commit(guild, decision)
 
     async def active_mutes(self, guild_id):
         return await asyncio.to_thread(self.ledger.active, guild_id, "smute")
@@ -169,6 +210,10 @@ class Sanctions:
             except Exception as error:
                 await self.cog._report_background_error(guild, "refresh ban statistics", error)
         return number
+
+    async def operation_state(self, guild_id, request_id, target_id):
+        row = await asyncio.to_thread(self.ledger.operation, guild_id, request_id)
+        return row["state"] if row and row["target_id"] == target_id else None
 
     async def completed_case(self, guild_id, request_id, target_id):
         row = await asyncio.to_thread(self.ledger.operation, guild_id, request_id)
@@ -202,30 +247,51 @@ class Sanctions:
                 return await self.commit(guild, replace(decision, points=points or 0))
             if action == "kick":
                 return await self._enforce(guild, target, decision, days)
-            scope = LIFTS.get(action, action)
-            current = await self.active_case(guild.id, target.id, scope)
-            if action in LIFTS:
-                if current:
-                    decision = replace(
-                        decision, case_number=current["case_number"], expected_revision=current["revision"],
-                    )
-                elif action != "unban":
-                    raise commands.UserFeedbackCheckFailure(text("no_active"))
-            elif current:
-                if action == "ban" and current["expires_at"] is not None:
-                    return await self.commit(guild, replace(
-                        decision, action="duration", case_number=current["case_number"],
-                        expected_revision=current["revision"], expires_at=None,
-                    ))
-                raise commands.UserFeedbackCheckFailure(text("already_active"))
-            if scope in ROLE_KEYS:
-                role_id = await self.cog.config.guild(guild).get_raw(ROLE_KEYS[scope], default=None)
-                if not role_id or (current and current["role_id"] not in (None, role_id)):
-                    raise commands.UserFeedbackCheckFailure(text("role_missing"))
-                decision = replace(decision, role_id=role_id)
-            return await self._enforce(guild, target, decision, days)
+            return await self._apply_sanction(guild, target, decision, days)
 
-    async def _enforce(self, guild, target, decision, days=0):
+    async def _apply_sanction(self, guild, target, decision, days):
+        action = decision.action
+        scope = LIFTS.get(action, action)
+        current = await self.active_case(guild.id, target.id, scope)
+        if current and action in BAN_SCOPE and not await self._is_banned(guild, target):
+            await self.commit(guild, Decision(
+                guild.id, f"absent:{current['case_number']}", target.id, None, "unban", time(),
+                case_number=current["case_number"], expected_revision=current["revision"],
+            ))
+            current = None
+            decision = replace(decision, started_at=time())
+        if action in LIFTS:
+            if current:
+                decision = replace(
+                    decision, case_number=current["case_number"], expected_revision=current["revision"],
+                )
+            elif action != "unban":
+                raise commands.UserFeedbackCheckFailure(text("no_active"))
+        elif current:
+            if action == "ban" and current["expires_at"] is not None:
+                return await self.commit(guild, replace(
+                    decision, action="duration", case_number=current["case_number"],
+                    expected_revision=current["revision"], expires_at=None,
+                ))
+            if action == "ban" and decision.request_id.startswith("honeypot:"):
+                return await asyncio.to_thread(self.ledger.link_existing_ban, decision, current)
+            raise SanctionRejected(text("already_active"))
+        if scope in ROLE_KEYS:
+            role_id = current["role_id"] if current else None
+            if not role_id:
+                role_id = await self.cog.config.guild(guild).get_raw(ROLE_KEYS[scope], default=None)
+            if not role_id:
+                raise SanctionRejected(text("role_missing"))
+            decision = replace(decision, role_id=role_id, joined_at=_joined_at(target))
+            if current and guild.get_role(role_id) not in target.roles:
+                # A cached member can lag behind a preceding add_roles call
+                target = await for_bot(self.cog.bot).run(Priority.ENFORCEMENT, guild.fetch_member, target.id)
+                if target.get_role(role_id) is None:
+                    return await self.commit(guild, decision)
+        return await self._enforce(guild, target, decision, days)
+
+    @staticmethod
+    def _enforcement_request(guild, target, decision, days):
         action = decision.action
         reason = decision.reason[:MAX_AUDIT_REASON] if decision.reason else None
         kwargs = {"reason": reason}
@@ -237,25 +303,34 @@ class Sanctions:
         elif decision.role_id:
             role = guild.get_role(decision.role_id)
             if not role or not role.is_assignable():
-                raise commands.UserFeedbackCheckFailure(text("role_missing"))
+                raise SanctionRejected(text("role_missing"))
             lifting = action in LIFTS
             if (role in target.roles) != lifting:
-                raise commands.UserFeedbackCheckFailure(text("role_unchanged"))
+                raise SanctionRejected(text("role_unchanged"))
             operation, argument = (target.remove_roles if lifting else target.add_roles), role
         else:
             raise ValueError(f"Unknown sanction {action}")
+        return operation, argument, kwargs
+
+    async def _enforce(self, guild, target, decision, days=0):
+        operation, argument, kwargs = self._enforcement_request(guild, target, decision, days)
         try:
             await asyncio.to_thread(self.ledger.begin, decision)
         except CaseConflict as exc:
             raise commands.UserFeedbackCheckFailure(text("changed")) from exc
         try:
             await for_bot(self.cog.bot).run(Priority.ENFORCEMENT, operation, argument, **kwargs)
+        except discord.RateLimited as error:
+            await asyncio.to_thread(self.ledger.rejected, decision)
+            raise commands.UserFeedbackCheckFailure(text("rejected")) from error
         except discord.HTTPException as error:
             if error.status < HTTPStatus.INTERNAL_SERVER_ERROR:
                 await asyncio.to_thread(self.ledger.rejected, decision)
-                raise commands.UserFeedbackCheckFailure(text("rejected")) from error
+                if error.status == HTTPStatus.TOO_MANY_REQUESTS:
+                    raise commands.UserFeedbackCheckFailure(text("rejected")) from error
+                raise SanctionRejected(text("rejected")) from error
             raise SanctionUnconfirmed(text("unconfirmed")) from error
-        except (OSError, asyncio.TimeoutError) as error:
+        except (aiohttp.ClientError, OSError, asyncio.TimeoutError) as error:
             raise SanctionUnconfirmed(text("unconfirmed")) from error
         try:
             return await self.commit(guild, decision, reserved=True)
@@ -264,6 +339,8 @@ class Sanctions:
             raise SanctionUnconfirmed(text("unconfirmed")) from error
 
     async def amend(self, ctx, number, action, reason, duration=None):
+        if not self.enabled(ctx.guild.id):
+            raise commands.UserFeedbackCheckFailure(text("not_ready"))
         case = await self.cog.history.case_detail(ctx.guild.id, number)
         if not case or case["case_number"] != number or not case["target_id"]:
             raise commands.UserFeedbackCheckFailure(text("not_found"))
@@ -271,6 +348,8 @@ class Sanctions:
             current = await self.cog.history.case_detail(ctx.guild.id, number)
             if not current or current["status"] != "active":
                 raise commands.UserFeedbackCheckFailure(text("no_active"))
+            target = ctx.guild.get_member(current["target_id"]) or discord.Object(id=current["target_id"])
+            await check_hierarchy(self.cog.bot, ctx.guild, ctx.author, target)
             expires = None
             if action == "duration":
                 if current["action"] not in (*BAN_SCOPE, "smute"):
@@ -281,7 +360,7 @@ class Sanctions:
             decision = Decision(
                 ctx.guild.id, f"command:{ctx.message.id}:{case['target_id']}", current["target_id"],
                 ctx.author.id, action, time(), reason, expires, case_number=number,
-                expected_revision=current["revision"],
+                expected_revision=current["revision"], joined_at=_joined_at(target),
             )
             return await self.commit(ctx.guild, decision)
 
@@ -294,7 +373,7 @@ class Sanctions:
         start = datetime.fromtimestamp(decision.started_at, timezone.utc)
         entries = guild.audit_logs(
             action=getattr(discord.AuditLogAction, action), user=guild.me, limit=None,
-            after=start - timedelta(seconds=2), before=start + timedelta(seconds=ACTION_WINDOW),
+            after=start - timedelta(seconds=CLOCK_SKEW), before=start + timedelta(seconds=ACTION_WINDOW),
         )
         matches = []
         async for page in self.cog._history_pages(guild, "audit-log", entries):
@@ -310,13 +389,16 @@ class Sanctions:
         if len(matches) != 1:
             raise SanctionUnconfirmed(text("unconfirmed"))
         async with self.lock(guild.id, decision.target_id):
-            if await self.completed_case(guild.id, decision.request_id, decision.target_id):
-                return
-            if decision.action not in LIFTS and decision.action != "kick":
-                current = await self.active_case(guild.id, decision.target_id, decision.action)
-                if current:
-                    raise SanctionUnconfirmed(text("unconfirmed"))
-            await self.commit(guild, decision, reserved=True)
+            await self._settle_pending(guild, decision)
+
+    async def _settle_pending(self, guild, decision):
+        if await self.operation_state(guild.id, decision.request_id, decision.target_id) != "pending":
+            return
+        if decision.action not in LIFTS and decision.action != "kick":
+            current = await self.active_case(guild.id, decision.target_id, decision.action)
+            if current:
+                raise SanctionUnconfirmed(text("unconfirmed"))
+        await self.commit(guild, decision, reserved=True)
 
     async def _recover_guild(self, guild):
         pending = await asyncio.to_thread(self.ledger.pending_operations, guild.id)
@@ -335,9 +417,15 @@ class Sanctions:
                 await self._recover_request(guild, decision)
             except Exception as error:
                 await self.cog._report_background_error(guild, "reconcile moderation action", error)
+        for action in ROLE_KEYS:
+            for row in await asyncio.to_thread(self.ledger.active, guild.id, action):
+                member = guild.get_member(row["target_id"])
+                if member and (row["departed_at"] or (_joined_at(member) or 0) > (row["joined_at"] or row["started_at"])):
+                    await self.presence(member, joined=True)
         if guild.me.guild_permissions.ban_members:
             bans = await self.cog._fetch_ban_snapshot(guild)
             await asyncio.to_thread(self.ledger.confirm_bans, guild.id, {ban.user.id for ban in bans})
+            self.cog.case_publications.wake()
 
     async def run(self):
         await self.cog.bot.wait_until_red_ready()
@@ -373,14 +461,21 @@ class Sanctions:
             except asyncio.TimeoutError:
                 continue
 
-    async def _verify_ban(self, guild, target, current):
+    async def _is_banned(self, guild, target):
         gate = for_bot(self.cog.bot)
         try:
             await gate.run(Priority.ENFORCEMENT, guild.fetch_ban, target)
         except discord.NotFound as error:
             if error.code == UNKNOWN_BAN:
                 return False
-            raise
+            raise commands.UserFeedbackCheckFailure(text("rejected")) from error
+        except (discord.HTTPException, discord.RateLimited, aiohttp.ClientError, OSError, asyncio.TimeoutError) as error:
+            raise commands.UserFeedbackCheckFailure(text("rejected")) from error
+        return True
+
+    async def _verify_ban(self, guild, target, current):
+        if not await self._is_banned(guild, target):
+            return False
         # A re-ban can replace an old timer while the bot is disconnected
         start = datetime.fromtimestamp(current["started_at"], timezone.utc)
         entries = guild.audit_logs(action=discord.AuditLogAction.unban, after=start, limit=None)
@@ -410,14 +505,24 @@ class Sanctions:
                 return await self._expire_role(guild, current, decision)
             target = discord.Object(id=target_id)
             if not await self._verify_ban(guild, target, current):
-                return await self.commit(guild, replace(decision, actor_id=None, reason=None))
-            return await self._enforce(guild, target, decision)
+                return await self._finish_absent(guild, decision)
+            return await self._retry_expiry(guild, target, decision)
+
+    async def _finish_absent(self, guild, decision):
+        state = await self.operation_state(guild.id, decision.request_id, decision.target_id)
+        return await self.commit(guild, replace(decision, actor_id=None, reason=None), reserved=state == "pending")
+
+    async def _retry_expiry(self, guild, target, decision):
+        # The exact sanction is still present after the previous attempt lost its confirmation
+        if await self.operation_state(guild.id, decision.request_id, target.id) == "pending":
+            await asyncio.to_thread(self.ledger.rejected, decision)
+        return await self._enforce(guild, target, decision)
 
     async def _expire_role(self, guild, current, decision):
         target_id = decision.target_id
-        role_id = await self.cog.config.guild(guild).get_raw("mute_role_id", default=None)
-        if not role_id or current["role_id"] not in (None, role_id):
-            raise commands.UserFeedbackCheckFailure(text("role_missing"))
+        role_id = current["role_id"] or await self.cog.config.guild(guild).get_raw("mute_role_id", default=None)
+        if not role_id:
+            raise SanctionRejected(text("role_missing"))
         try:
             target = await for_bot(self.cog.bot).run(Priority.ENFORCEMENT, guild.fetch_member, target_id)
         except discord.NotFound as error:
@@ -425,12 +530,11 @@ class Sanctions:
                 raise
             await asyncio.to_thread(self.ledger.member_presence, guild.id, target_id, False, time())
             return None
-        if target.joined_at and target.joined_at.timestamp() > current["started_at"]:
-            await asyncio.to_thread(self.ledger.member_presence, guild.id, target_id, False, time())
-            await asyncio.to_thread(self.ledger.member_presence, guild.id, target_id, True, time())
+        if target.get_role(role_id) is None:
+            return await self._finish_absent(guild, decision)
+        if target.joined_at and target.joined_at.timestamp() > (current["joined_at"] or current["started_at"]):
+            await asyncio.to_thread(self.ledger.member_presence, guild.id, target_id, True, time(), _joined_at(target))
             self.cog.case_publications.wake()
             return None
-        if target.get_role(role_id) is None:
-            return await self.commit(guild, replace(decision, actor_id=None, reason=None))
         decision = replace(decision, role_id=role_id)
-        return await self._enforce(guild, target, decision)
+        return await self._retry_expiry(guild, target, decision)
