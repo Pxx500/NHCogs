@@ -72,6 +72,7 @@ class CaseCommandsTests(IsolatedAsyncioTestCase):
         module = self.module
         cog = object.__new__(module.NHModeration)
         cog.history = self.history
+        cog.sanctions = module.Sanctions(cog)
         cog.case_publications = mock.Mock()
         guild = SimpleNamespace(id=10, default_role=object())
         permissions = SimpleNamespace(view_channel=True)
@@ -131,7 +132,8 @@ class CaseCommandsTests(IsolatedAsyncioTestCase):
         with mock.patch.object(module.discord, "Embed", create=True, new=mock.MagicMock()) as embed:
             self.assertEqual(await worker.deliver(post), "updated")
             self.assertEqual(embed.call_args.kwargs["description"], "**Reason:** Public reason")
-            self.assertEqual(embed.return_value.add_field.call_count, 1)
+            self.assertEqual([call.kwargs["name"] for call in embed.return_value.add_field.call_args_list],
+                             ["Moderator", "Lifted"])
             self.assertFalse(message.edit.await_args.kwargs["allowed_mentions"].everyone)
             channel.get_partial_message.assert_called_once_with(101)
             missing = module.discord.NotFound()

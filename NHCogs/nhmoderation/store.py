@@ -9,12 +9,15 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ..storage import apply_migrations, connect
+from .case_ledger import migrate_actions, queue_revision
 from .models import (
     MigrationRun,
     ProjectedAction,
     StoredObservation,
     SynchronizationState,
 )
+from .profile_store import profile_settings_migration
+from .report_store import migrate_reports
 
 if TYPE_CHECKING:
     from .case_import import RedSnapshot
@@ -261,7 +264,10 @@ def _migration_7(connection: sqlite3.Connection) -> None:
     connection.execute("CREATE INDEX moderation_publications_state ON moderation_publications(state)")
 
 
-MIGRATIONS = (_migration_1, _migration_2, _migration_3, _migration_4, _migration_5, _migration_6, _migration_7)
+MIGRATIONS = (
+    _migration_1, _migration_2, _migration_3, _migration_4, _migration_5, _migration_6, _migration_7,
+    migrate_actions, profile_settings_migration, migrate_reports,
+)
 
 
 class ModerationStore:
@@ -708,10 +714,6 @@ class ModerationStore:
                 (guild_id, checkpoint, projection_version),
             )
 
-    def has_case_import(self) -> bool:
-        with closing(self._connect()) as db:
-            return db.execute("SELECT 1 FROM moderation_case_imports LIMIT 1").fetchone() is not None
-
     def member_cases(self, guild_id: int, target_id: int) -> list[sqlite3.Row]:
         with closing(self._connect()) as db:
             return db.execute(
@@ -791,13 +793,7 @@ class ModerationStore:
                    WHERE guild_id = ? AND case_number = ?""",
                 (reason, guild_id, number),
             )
-            db.execute(
-                """UPDATE moderation_publications SET desired_revision = ?, state = CASE
-                       WHEN message_id IS NULL OR channel_id IS NULL THEN 'missing'
-                       ELSE 'editing' END
-                   WHERE guild_id = ? AND number = ?""",
-                (revision + 1, guild_id, number),
-            )
+            queue_revision(db, guild_id, number)
             return True
 
     def delete_case(
@@ -836,7 +832,7 @@ class ModerationStore:
     def pending_publications(self) -> list[sqlite3.Row]:
         with closing(self._connect()) as db:
             return db.execute(
-                """SELECT * FROM moderation_publications WHERE state IN ('removing', 'editing')
+                """SELECT * FROM moderation_publications WHERE state IN ('removing', 'editing', 'creating')
                    ORDER BY state DESC, guild_id, number"""
             ).fetchall()
 
@@ -847,7 +843,7 @@ class ModerationStore:
                        delivered_revision = CASE WHEN :result = 'updated' THEN desired_revision
                                                  ELSE delivered_revision END
                    WHERE guild_id = :guild_id AND number = :number
-                     AND channel_id = :channel_id AND message_id = :message_id
+                     AND channel_id = :channel_id AND message_id IS :message_id
                      AND state = :state AND desired_revision IS :desired_revision""",
                 dict(post, result=state),
             )
@@ -874,7 +870,7 @@ class ModerationStore:
                     AND c.case_number = CAST(o.source_key AS INTEGER)
                     AND CAST(c.case_number AS TEXT) = o.source_key
                 WHERE link.action_id = moderation_actions.action_id
-                    AND o.source_kind = 'red_modlog' AND c.deleted_at IS NOT NULL
+                    AND o.source_kind IN ('red_modlog', 'nhmoderation') AND c.deleted_at IS NOT NULL
             )""",
         ]
         params: list[object] = [guild_id]
@@ -1006,6 +1002,11 @@ class ModerationStore:
         with closing(self._connect()) as connection, connection:
             self._clear_case_names(connection, user_id)
             connection.execute(
+                """UPDATE moderation_operations SET actor_id = NULLIF(actor_id, :user),
+                   target_id = NULLIF(target_id, :user), reason = NULL
+                   WHERE target_id = :user OR actor_id = :user""", {"user": user_id},
+            )
+            connection.execute(
                 '''UPDATE moderation_cases SET
                    target_id = NULLIF(target_id, :user),
                    moderator_id = NULLIF(moderator_id, :user),
@@ -1077,6 +1078,8 @@ class ModerationStore:
 
     def _delete_guild_sync(self, guild_id: int) -> None:
         with closing(self._connect()) as connection, connection:
+            connection.execute("DELETE FROM moderation_operations WHERE guild_id = ?", (guild_id,))
+            connection.execute("DELETE FROM moderation_name_tracking WHERE guild_id = ?", (guild_id,))
             connection.execute("DELETE FROM moderation_case_numbers WHERE guild_id = ?", (guild_id,))
             connection.execute("DELETE FROM moderation_cases WHERE guild_id = ?", (guild_id,))
             connection.execute("DELETE FROM moderation_case_imports WHERE guild_id = ?", (guild_id,))

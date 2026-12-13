@@ -8,13 +8,14 @@ import re
 import sqlite3
 from collections import defaultdict
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 from .models import StoredObservation
+from .profile_store import import_tracking_settings
 from .projection import BAN_ACTIONS
 from .synchronization import DISCORD_EPOCH_MS, RED_DELETED_USER_ID, modlog_observation
 
@@ -40,6 +41,26 @@ REVERSAL_TYPES = frozenset(REVERSALS.values())
 Record = dict[str, Any]
 
 
+def ensure_empty_case_ledger(db: sqlite3.Connection, guild_id: int) -> None:
+    occupied = db.execute(
+        """SELECT 1 FROM moderation_case_numbers WHERE guild_id = ?
+           UNION ALL SELECT 1 FROM moderation_cases WHERE guild_id = ?
+           UNION ALL SELECT 1 FROM moderation_operations WHERE guild_id = ?
+           LIMIT 1""",
+        (guild_id, guild_id, guild_id),
+    ).fetchone()
+    if occupied is not None:
+        raise ValueError("The selected guild already has case ledger data")
+
+
+def snapshot_id(value: object, setting: str) -> int | None:
+    if value is None:
+        return None
+    if type(value) is not int or not 0 < value < 2**63:
+        raise ValueError(f"{setting} must be a positive Discord ID")
+    return value
+
+
 @dataclass(frozen=True)
 class RedSnapshot:
     guild_id: int
@@ -51,6 +72,11 @@ class RedSnapshot:
     warnings: Record
     mutes: Record
     mod: Record
+    mute_settings: Record = field(default_factory=dict)
+
+    @property
+    def mute_role_id(self) -> int | None:
+        return snapshot_id(self.mute_settings.get("mute_role"), "Red mute role")
 
     @classmethod
     def load(cls, directory: Path, guild_id: int, bot_id: int) -> RedSnapshot:
@@ -73,13 +99,13 @@ class RedSnapshot:
                 raise ValueError("Inconsistent ModLog case identity")
             cases[number] = case
         settings = log["GUILD"][guild]
+        mute_settings = config["Mutes"].get("GUILD", {}).get(guild, {})
         if settings["latest_case_number"] < max(cases, default=0):
             raise ValueError("ModLog counter is behind its case numbers")
         return cls(
             guild_id, bot_id, digest.hexdigest(), datetime.now(timezone.utc), cases, settings,
             config["Warnings"].get("MEMBER", {}).get(guild, {}),
-            config["Mutes"].get("GUILD", {}).get(guild, {}).get("muted_users", {}),
-            config["Mod"],
+            mute_settings.get("muted_users", {}), config["Mod"], mute_settings,
         )
 
     def write(self, db: sqlite3.Connection) -> bool:
@@ -91,18 +117,25 @@ class RedSnapshot:
         if previous:
             if previous[0] != self.digest:
                 raise ValueError("This guild already has an import from a different snapshot")
+            import_tracking_settings(db, self.guild_id, self.mod)
             return False
 
+        ensure_empty_case_ledger(db, self.guild_id)
         warnings = _warnings(self)
         links = _reversal_links(self, warnings)
         ends = {original: self.cases[n]["created_at"] for n, original in links.items()}
         restrictions = _active_restrictions(self, set(ends))
+        mute_role_id = self.mute_role_id
         for number, row in self.cases.items():
-            if row["action_type"] not in REVERSAL_TYPES:
-                _insert_case(db, row, warnings.get(number), ends.get(number), restrictions.get(number))
+            action = row["action_type"]
+            if action not in REVERSAL_TYPES:
+                restriction = restrictions.get(number)
+                role_id = mute_role_id if action == "smute" and restriction is not None else None
+                _insert_case(db, row, warnings.get(number), ends.get(number), restriction, role_id=role_id)
         for number, row in self.cases.items():
             _insert_record(db, row, links.get(number), self.log_settings.get("mod_log"))
 
+        import_tracking_settings(db, self.guild_id, self.mod)
         db.executemany(
             """INSERT INTO moderation_name_history (guild_id, user_id, category, position, name)
                VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING""",
@@ -258,6 +291,8 @@ def _insert_case(
     warning: Warning | None,
     ended_at: int | None,
     restriction: Record | None,
+    *,
+    role_id: int | None,
 ) -> None:
     number = row["case_number"]
     registry = warning.record if warning else restriction
@@ -275,14 +310,14 @@ def _insert_case(
         """INSERT INTO moderation_cases
            (guild_id, case_number, action, target_id, moderator_id, channel_id, started_at,
             expires_at, ended_at, reason, points, warning_message_id, warning_description,
-            registry_actor_id, status)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            registry_actor_id, status, role_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (
             row["guild"], number, row["action_type"], row["user"], row.get("moderator"),
             row.get("channel"), row["created_at"], registry.get("until", row.get("until")),
             ended_at, warning.reason if warning else row.get("reason"),
             warning.points if warning else None, warning.message_id if warning else None,
-            registry.get("description"), registry.get("mod", registry.get("author")), status,
+            registry.get("description"), registry.get("mod", registry.get("author")), status, role_id,
         ),
     )
 
