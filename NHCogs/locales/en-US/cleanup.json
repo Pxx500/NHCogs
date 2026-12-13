@@ -1,17 +1,16 @@
 {
-  "cog.description": "Delete recently observed messages without fetching channel history.",
   "help.cleanup": "Delete recently observed messages without fetching channel history",
   "cog.overview": "Cleanup",
   "help.cleanup_messages": "Delete recently observed messages from the current channel",
   "help.cleanup_user": "Delete recently observed messages from a user across this server",
   "help.cleanup_after": "Delete retained messages after a retained message in this channel",
   "help.cleanup_before": "Delete retained messages before a retained message in this channel",
-  "cog.before_usage": "Use: cleanup before [message_id] <count> [delete_pinned]",
+  "cog.before_usage": "Use `{prefix}cleanup before <message_id> <count> [delete_pinned]` or reply to a retained message and use `{prefix}cleanup before <count> [delete_pinned]`",
   "cog.invalid_count": "count must be a number",
   "cog.invalid_pinned": "delete_pinned must be true or false",
   "help.cleanup_between": "Delete retained messages between two retained messages in this channel",
   "cog.missing_boundary": "Provide a retained message ID or reply to a retained message",
-  "cog.failed": "Cleanup failed and the error was logged, try again",
+  "cog.unavailable": "The Honeypot message registry is unavailable",
   "converters.invalid_message_id": "{argument} does not look like a valid message ID",
   "lifecycle.name_taken": "Another cog owns the Cleanup name",
   "lifecycle.unofficial_extension": "The active cleanup extension is not Red's official package",
@@ -22,5 +21,12 @@
   "lifecycle.unload_failed": "Official cleanup extension did not unload",
   "lifecycle.missing_command": "Replacement does not own the cleanup command",
   "usage.messages": "<count>",
-  "usage.before": "[message_id] <count> [delete_pinned]"
+  "usage.before": "[message_id] <count> [delete_pinned]",
+  "operations.boundary_is_not_retained_in_this_channel": "boundary is not retained in this channel",
+  "operations.boundary_must_be_older_than_the_cleanup": "boundary must be older than the cleanup command",
+  "operations.cleanup_complete_requested_selected_deleted_already_missing": "Cleanup complete: requested {requested}, selected {selected}, deleted {deleted}, already missing {missing}, failed {failed}",
+  "operations.cleanup_range_contains_more_than_1000_messages": "cleanup range contains more than 1000 messages",
+  "operations.count_must_be_between_1_and_1000": "count must be between 1 and 1000",
+  "operations.nhcogs_managed_cleanup": "NHCogs managed cleanup",
+  "operations.older_boundary_must_precede_newer_boundary": "older boundary must precede newer boundary"
 }
