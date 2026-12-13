@@ -665,7 +665,7 @@ class AuditAttributionTests(unittest.IsolatedAsyncioTestCase):
         self.subject.report_operational_error = AsyncMock()
         before = SimpleNamespace(guild=self.guild, author=SimpleNamespace(id=30, bot=False),
                                  channel=self.channel, content="private original")
-        after = SimpleNamespace(content="private revision")
+        after = SimpleNamespace(id=40, content="private revision")
         with self.assertLogs("red.NHModeration.audit", level="WARNING") as messages:
             await self.subject.on_audit_message_edit(before, after)
         self.assertIn("Skipped message edit audit", messages.output[0])

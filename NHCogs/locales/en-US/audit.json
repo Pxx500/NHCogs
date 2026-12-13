@@ -40,6 +40,7 @@
   "configuration.include_bots": "includes bots",
   "configuration.exclude_bots": "excludes bots",
   "configuration.server": "Audit settings for {guild}",
+  "configuration.transparency": "Transparency channel: {channel}",
   "configuration.modlog": "Red ModLog channel: {channel}",
   "event.message_edit": "Message edits",
   "event.message_delete": "Message deletions",
