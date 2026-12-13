@@ -713,15 +713,11 @@ class DetectionDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
                 def commit_failing_connect(*args, **kwargs):
                     return CommitFailingConnection(real_connect(*args, **kwargs))
 
+                cog._imagescan_store._db.connection_factory = commit_failing_connect
                 try:
-                    with mock.patch.object(
-                        honeypot.imagescan.sqlite3,
-                        "connect",
-                        side_effect=commit_failing_connect,
-                    ):
-                        status, _sample = await cog._imagescan_add_file_sample(
-                            10, source, "true_positive", 99
-                        )
+                    status, _sample = await cog._imagescan_add_file_sample(
+                        10, source, "true_positive", 99
+                    )
                 except sqlite3.OperationalError:
                     status = "raised"
 

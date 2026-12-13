@@ -15,8 +15,8 @@ from uuid import uuid4
 from NHCogs.messages import message as discord_text
 from NHCogs.storage import (
     SQLiteConnectionManager,
+    SQLiteStore,
     apply_migrations,
-    connect,
     get_path_coordination,
 )
 
@@ -579,7 +579,7 @@ def _raid_notice(db, guild_id, message):
     db.execute("INSERT INTO joinwatch_raid_notices (guild_id, message) VALUES (?, ?)", (guild_id, message))
 
 
-class DetectionCaseStore:
+class DetectionCaseStore(SQLiteStore):
     """SQLite repository for atomic detection-case admission."""
 
     def __init__(
@@ -604,12 +604,6 @@ class DetectionCaseStore:
         self, factory: Callable[..., sqlite3.Connection]
     ) -> None:
         self._db.connection_factory = factory
-
-    def open(self) -> None:
-        self._db.open()
-
-    def close(self) -> None:
-        self._db.close()
 
     def should_run_reconciliation(self) -> bool:
         with self._coord.state_lock:
@@ -649,12 +643,6 @@ class DetectionCaseStore:
                 return True
             self._idle_checked_version = None
             return False
-
-    def _connect(self) -> sqlite3.Connection:
-        return connect(
-            self.database_path,
-            connection_factory=self.connection_factory,
-        )
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:

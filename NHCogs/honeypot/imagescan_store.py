@@ -1,14 +1,20 @@
 """Synchronous persistence for image-scan samples and reporting data."""
 
+import logging
 import sqlite3
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping
 from contextlib import closing
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from NHCogs.storage import Migrations, apply_migrations, connect
+from NHCogs.storage import (
+    BufferedSQLiteStore,
+    Migrations,
+    SQLiteConnectionManager,
+    apply_migrations,
+)
 
 from .image_detector import ImageSample, rebuild_model_state
 
@@ -143,7 +149,10 @@ def _create_schema(connection: sqlite3.Connection) -> None:
 MIGRATIONS: Migrations = (_create_schema,)
 
 
-class ImageScanStore:
+ProfileBatch = list[tuple[int, dict[str, int]]]
+
+
+class ImageScanStore(BufferedSQLiteStore[ProfileBatch]):
     def __init__(
         self,
         database_path: str | Path,
@@ -152,18 +161,15 @@ class ImageScanStore:
     ):
         self.database_path = Path(database_path)
         self.files_path = Path(files_path)
-        self.connection_factory = connection_factory
-
-    def _connect(self) -> sqlite3.Connection:
-        return connect(
-            self.database_path,
-            connection_factory=self.connection_factory or sqlite3.connect,
+        database = SQLiteConnectionManager(
+            self.database_path, connection_factory=connection_factory or sqlite3.connect
         )
+        super().__init__(database, list, 256, logging.getLogger("red.Honeypot"))
 
     def initialize(self) -> None:
         self.database_path.parent.mkdir(parents=True, exist_ok=True)
         self.files_path.mkdir(parents=True, exist_ok=True)
-        with closing(self._connect()) as connection:
+        with self._db.connection() as connection:
             apply_migrations(connection, MIGRATIONS, label="imagescan storage")
 
     @staticmethod
@@ -178,7 +184,7 @@ class ImageScanStore:
         )
 
     def load_active(self, guild_id: int) -> list[ImageSample]:
-        with closing(self._connect()) as connection:
+        with self._db.connection() as connection:
             rows = connection.execute(
                 """
                 SELECT sample_id, decision, sha256, phash, dhash, ahash
@@ -193,7 +199,7 @@ class ImageScanStore:
         samples = self.load_active(guild_id)
         state = rebuild_model_state(samples, configured_threshold)
         state["stored_size_bytes"] = self.stored_size(guild_id)
-        with closing(self._connect()) as connection, connection:
+        with self._db.transaction() as connection:
             connection.execute(
                 """
                 INSERT INTO imagescan_model_state (
@@ -227,7 +233,7 @@ class ImageScanStore:
         return state
 
     def stored_size(self, guild_id: int) -> int:
-        with closing(self._connect()) as connection:
+        with self._db.connection() as connection:
             row = connection.execute(
                 """
                 SELECT COALESCE(SUM(file_size_bytes), 0)
@@ -239,7 +245,7 @@ class ImageScanStore:
         return int(row[0] or 0)
 
     def profile(self, guild_id: int) -> dict[str, int]:
-        with closing(self._connect()) as connection:
+        with self._db.connection() as connection:
             row = connection.execute(
                 f"SELECT {', '.join(IMAGE_SCAN_PROFILE_COLUMNS)} "
                 "FROM imagescan_profile WHERE guild_id = ?",
@@ -249,9 +255,23 @@ class ImageScanStore:
             return dict.fromkeys(IMAGE_SCAN_PROFILE_COLUMNS, 0)
         return {column: int(row[column] or 0) for column in IMAGE_SCAN_PROFILE_COLUMNS}
 
-    def increment_profile(self, guild_id: int, increments: Mapping[str, int]) -> None:
-        if not increments:
-            return
+    async def record_profile(self, guild_id: int, increments: Mapping[str, int]) -> None:
+        async with self._buffer_write() as batch:
+            batch.append((guild_id, dict(increments)))
+
+    def _restore_batch(self, batch: ProfileBatch) -> None:
+        self._pending[:0] = batch
+
+    def _apply_batch_sync(self, batch: ProfileBatch) -> None:
+        totals: dict[int, Counter[str]] = defaultdict(Counter)
+        for guild_id, increments in batch:
+            totals[guild_id].update(increments)
+        with self._db.transaction() as connection:
+            for guild_id, counts in totals.items():
+                self._increment_profile(connection, guild_id, counts)
+
+    @staticmethod
+    def _increment_profile(connection: sqlite3.Connection, guild_id: int, increments: Mapping[str, int]) -> None:
         filtered = {
             key: int(value)
             for key, value in increments.items()
@@ -262,18 +282,17 @@ class ImageScanStore:
         columns = ["guild_id", *filtered.keys()]
         placeholders = ", ".join("?" for _ in columns)
         updates = ", ".join(f"{key} = {key} + excluded.{key}" for key in filtered)
-        with closing(self._connect()) as connection, connection:
-            connection.execute(
-                f"""
-                INSERT INTO imagescan_profile ({", ".join(columns)})
-                VALUES ({placeholders})
-                ON CONFLICT(guild_id) DO UPDATE SET {updates}
-                """,
-                (str(guild_id), *filtered.values()),
-            )
+        connection.execute(
+            f"""
+            INSERT INTO imagescan_profile ({", ".join(columns)})
+            VALUES ({placeholders})
+            ON CONFLICT(guild_id) DO UPDATE SET {updates}
+            """,
+            (str(guild_id), *filtered.values()),
+        )
 
     def insert(self, sample: Mapping[str, Any]) -> str:
-        with closing(self._connect()) as connection, connection:
+        with self._db.transaction() as connection:
             existing = connection.execute(
                 """
                 SELECT decision
@@ -326,7 +345,7 @@ class ImageScanStore:
         # SQLite transaction so the canonical file and sample row commit together.
         temp_path = path.with_name(f".sample-{uuid4().hex}.tmp")
         published = False
-        with closing(self._connect()) as connection:
+        with self._db.connection() as connection:
             try:
                 connection.execute("BEGIN IMMEDIATE")
                 existing = connection.execute(
@@ -388,7 +407,7 @@ class ImageScanStore:
         include_inactive: bool = False,
     ) -> list[dict[str, Any]]:
         where = "guild_id = ?" if include_inactive else "guild_id = ? AND active = 1"
-        with closing(self._connect()) as connection:
+        with self._db.connection() as connection:
             rows = connection.execute(
                 f"""
                 SELECT sample_id, guild_id, decision, sha256, phash, dhash, ahash,
@@ -409,7 +428,7 @@ class ImageScanStore:
         file_path: str | None,
         file_size: int,
     ) -> None:
-        with closing(self._connect()) as connection, connection:
+        with self._db.transaction() as connection:
             connection.execute(
                 """
                 UPDATE imagescan_samples
@@ -420,14 +439,14 @@ class ImageScanStore:
             )
 
     def delete(self, guild_id: int, sample_id: str) -> None:
-        with closing(self._connect()) as connection, connection:
+        with self._db.transaction() as connection:
             connection.execute(
                 "DELETE FROM imagescan_samples WHERE guild_id = ? AND sample_id = ?",
                 (str(guild_id), sample_id),
             )
 
     def deactivate(self, guild_id: int, sample_id: str) -> None:
-        with closing(self._connect()) as connection, connection:
+        with self._db.transaction() as connection:
             connection.execute(
                 """
                 UPDATE imagescan_samples
@@ -438,7 +457,7 @@ class ImageScanStore:
             )
 
     def export_rows(self, guild_id: int) -> list[dict[str, Any]]:
-        with closing(self._connect()) as connection:
+        with self._db.connection() as connection:
             events = connection.execute(
                 """
                 SELECT *
@@ -478,7 +497,7 @@ class ImageScanStore:
         """Create a fresh, standalone database containing only one guild's data."""
         if destination.exists():
             raise ValueError("Image scan snapshot destination already exists")
-        with closing(self._connect()) as source, closing(sqlite3.connect(destination)) as target:
+        with self._db.connection() as source, closing(sqlite3.connect(destination)) as target:
             apply_migrations(target, MIGRATIONS, label="imagescan export")
             source.execute("BEGIN")
             with target:

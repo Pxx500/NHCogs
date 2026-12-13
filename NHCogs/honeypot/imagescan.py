@@ -190,16 +190,13 @@ async def _imagescan_model_state(cog, guild_id: int, configured_threshold: int) 
 
 async def _imagescan_profile(cog, guild_id: int) -> dict[str, int]:
     async with cog._imagescan_db_lock:
+        await cog._imagescan_store.flush()
         return await asyncio.to_thread(cog._imagescan_store.profile, guild_id)
 
 
 async def _imagescan_increment_profile(cog, guild_id: int, increments: dict[str, int]) -> None:
     async with cog._imagescan_db_lock:
-        await asyncio.to_thread(
-            cog._imagescan_store.increment_profile,
-            guild_id,
-            increments,
-        )
+        await cog._imagescan_store.record_profile(guild_id, increments)
 
 
 async def _imagescan_insert_sample(cog, sample: dict[str, typing.Any]) -> str:
@@ -411,6 +408,7 @@ async def _imagescan_create_dump_archives(cog, guild_id: int) -> tuple[Path, lis
     data_root.mkdir(parents=True, exist_ok=True)
     zip_root.mkdir(parents=True, exist_ok=True)
     async with cog._imagescan_db_lock:
+        await cog._imagescan_store.flush()
         rows, samples = await asyncio.to_thread(
             cog._imagescan_store.export_guild_snapshot,
             guild_id,

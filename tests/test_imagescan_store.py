@@ -28,7 +28,7 @@ def load_imagescan_store_module():
         raise
 
 
-class ImageScanStoreTests(unittest.TestCase):
+class ImageScanStoreTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.directory = TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(self.directory.cleanup)
@@ -109,12 +109,33 @@ class ImageScanStoreTests(unittest.TestCase):
         store.delete(10, "sample-1")
         self.assertEqual(store.rows(10, include_inactive=True), [])
 
-    def test_profile_and_model_verification_use_persisted_samples(self):
+    async def test_profile_batch_rolls_back_across_guilds_and_retries_once_on_close(self):
+        store = self.store()
+        store.open(flush_interval=60)
+        self.addAsyncCleanup(store.close)
+        store.initialize()
+        with store._db.connection() as db:
+            db.execute("""
+                CREATE TEMP TRIGGER fail_second BEFORE INSERT ON imagescan_profile
+                WHEN NEW.guild_id = '20' BEGIN SELECT RAISE(ABORT, 'second guild'); END
+            """)
+        for guild in (10, 20, 10):
+            await store.record_profile(guild, {"messages_scanned": 1})
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "second guild"):
+            await store.flush()
+        self.assertEqual(self.store().profile(10)["messages_scanned"], 0)
+        with store._db.connection() as db:
+            db.execute("DROP TRIGGER fail_second")
+        await store.close()
+        self.assertEqual(self.store().profile(10)["messages_scanned"], 2)
+        self.assertEqual(self.store().profile(20)["messages_scanned"], 1)
+
+    async def test_profile_and_model_verification_use_persisted_samples(self):
         store = self.store()
         store.initialize()
         store.insert(self.sample(file_size_bytes=64))
 
-        store.increment_profile(
+        await store.record_profile(
             10,
             {"messages_scanned": 2, "hash_ms_total": 25, "unknown": 99},
         )

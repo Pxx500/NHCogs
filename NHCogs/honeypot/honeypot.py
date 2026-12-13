@@ -908,29 +908,23 @@ class Honeypot(commands.Cog):
             )
 
     async def _close_stores(self) -> None:
+        closers = [
+            ("message registry", self._message_registry.close()),
+            ("intent backlog", close_sqlite_async(self._intent_backlog.close)),
+            ("image scan store", self._imagescan_store.close()),
+        ]
+        close_cases = getattr(self._case_store, "close", None)
+        if callable(close_cases):
+            closers.append(("detection case store", close_sqlite_async(close_cases)))
         first_error: BaseException | None = None
-        try:
-            await self._message_registry.close()
-        except BaseException as error:
-            first_error = error
-            if not isinstance(error, asyncio.CancelledError):
-                log.exception("Failed to close Honeypot message registry")
-        try:
-            await close_sqlite_async(self._intent_backlog.close)
-        except BaseException as error:
-            if first_error is None:
-                first_error = error
-            if not isinstance(error, asyncio.CancelledError):
-                log.exception("Failed to close Honeypot intent backlog")
-        close_case_store = getattr(self._case_store, "close", None)
-        if callable(close_case_store):
+        for name, closer in closers:
             try:
-                await close_sqlite_async(close_case_store)
+                await closer
             except BaseException as error:
                 if first_error is None:
                     first_error = error
                 if not isinstance(error, asyncio.CancelledError):
-                    log.exception("Failed to close Honeypot detection case store")
+                    log.exception("Failed to close Honeypot %s", name)
         if first_error is not None:
             raise first_error
 
@@ -942,6 +936,7 @@ class Honeypot(commands.Cog):
             migrate = getattr(self.config, "migrate_from_red_config", None)
             if callable(migrate):
                 await migrate(self._legacy_config)
+            self._imagescan_store.open(flush_interval=1.0)
             await self._init_imagescan_store()
             self._message_registry.open(flush_interval=1.0)
             await self._message_registry.initialize()
