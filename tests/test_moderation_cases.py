@@ -165,7 +165,7 @@ class CaseCommandsTests(IsolatedAsyncioTestCase):
             self.assertEqual(await worker.deliver(post), "updated")
             self.assertEqual(embed.call_args.kwargs["description"], "**Reason:** Public reason")
             self.assertEqual([call.kwargs["name"] for call in embed.return_value.add_field.call_args_list],
-                             ["Moderator", "Lifted"])
+                             ["Moderator"])
             self.assertFalse(message.edit.await_args.kwargs["allowed_mentions"].everyone)
             channel.get_partial_message.assert_called_once_with(101)
             missing = module.discord.NotFound()

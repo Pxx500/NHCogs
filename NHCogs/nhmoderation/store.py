@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 from ..storage import apply_migrations, connect
 from .case_ledger import (
     migrate_actions,
+    migrate_event_posts,
     migrate_recovery,
     migrate_transparency_posts,
     queue_revision,
@@ -272,6 +273,7 @@ def _migration_7(connection: sqlite3.Connection) -> None:
 MIGRATIONS = (
     _migration_1, _migration_2, _migration_3, _migration_4, _migration_5, _migration_6, _migration_7,
     migrate_actions, profile_settings_migration, migrate_reports, migrate_recovery, migrate_transparency_posts,
+    migrate_event_posts,
 )
 
 
@@ -777,7 +779,7 @@ class ModerationStore:
             publications = db.execute(
                 """SELECT p.* FROM moderation_case_numbers n
                    JOIN moderation_publications p USING (guild_id, number)
-                   WHERE n.guild_id = ? AND n.case_number = ? ORDER BY p.number, p.kind""", key,
+                   WHERE n.guild_id = ? AND n.case_number = ? ORDER BY p.number, p.event_id""", key,
             ).fetchall()
             return dict(row, events=events, publications=publications)
 
@@ -842,7 +844,7 @@ class ModerationStore:
         with closing(self._connect()) as db:
             return db.execute(
                 """SELECT * FROM moderation_publications WHERE state IN ('removing', 'editing', 'creating')
-                   ORDER BY state DESC, guild_id, number, kind"""
+                   ORDER BY state DESC, event_id"""
             ).fetchall()
 
     def finish_publication(self, post: sqlite3.Row, state: str) -> None:
@@ -851,7 +853,7 @@ class ModerationStore:
                 """UPDATE moderation_publications SET state = :result,
                        delivered_revision = CASE WHEN :result = 'updated' THEN desired_revision
                                                  ELSE delivered_revision END
-                   WHERE guild_id = :guild_id AND number = :number AND kind = :kind
+                   WHERE event_id = :event_id AND guild_id = :guild_id
                      AND channel_id = :channel_id AND message_id IS :message_id
                      AND state = :state AND desired_revision IS :desired_revision""",
                 dict(post, result=state),

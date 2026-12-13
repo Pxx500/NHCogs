@@ -460,7 +460,7 @@ class ConfigurationStatusTests(unittest.IsolatedAsyncioTestCase):
         events = mock.MagicMock()
         moderation = types.SimpleNamespace(
             sticky_role_ids=mock.AsyncMock(return_value={20, 30}),
-            sanctions=types.SimpleNamespace(events=events),
+            sanctions=types.SimpleNamespace(events=events, presence=mock.AsyncMock()),
         )
         self.cog.bot.get_cog = {"NHModeration": moderation}.get
         self.cog.bot.cog_disabled_in_guild = mock.AsyncMock(return_value=False)
@@ -480,6 +480,9 @@ class ConfigurationStatusTests(unittest.IsolatedAsyncioTestCase):
         await self.cog.on_member_join(member)
         self.assertEqual([call.args[0].id for call in member.add_roles.await_args_list], [20, 30, 10])
         self.assertEqual(events.sticky_restore.call_args_list, [mock.call(member, 20), mock.call(member, 30)])
+        self.assertEqual(moderation.sanctions.presence.await_args_list, [
+            mock.call(member, joined=True, restored_role_id=20), mock.call(member, joined=True, restored_role_id=30),
+        ])
 
     async def test_stickyroles_group_hides_a_missing_role_id(self):
         self.ctx.author.guild_permissions.manage_guild = True

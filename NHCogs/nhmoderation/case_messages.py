@@ -16,6 +16,7 @@ EMBED_LIMIT = 6000
 EMBEDS_PER_MESSAGE = 10
 FIELD_COUNT = 25
 ICONS = {
+    "rejoined": "🔇", "voice_restored": "🔇", "sunmute": "🔊", "voiceunban": "🔊",
     "unban": "🕊️",
     "ban": "🔨", "hackban": "🔨", "tempban": "🔨", "softban": "🔨",
     "smute": "🔇", "cmute": "🔇", "vmute": "🔇", "voiceban": "🔇",
@@ -136,6 +137,10 @@ def _deadline_fields(case, key, until_label, duration_label):
         yield text(duration_label), value, True
 
 
+def _deadline(value):
+    return f"<t:{int(value)}:f>" if value is not None else text("indefinite")
+
+
 def _history_fields(ctx, case: dict) -> Iterator[tuple[str, str, bool]]:
     if case["action"] == "warning" and case["status"] == "active" and not case.get("deleted_at"):
         yield text("revoke"), text("unwarn", prefix=ctx.clean_prefix, number=case["case_number"]), False
@@ -146,8 +151,8 @@ def _history_fields(ctx, case: dict) -> Iterator[tuple[str, str, bool]]:
             if event["modified_at"]:
                 yield text("modified"), f"<t:{int(event['modified_at'])}:f>", False
             continue
-        if event["event_type"] == "rejoined":
-            yield _label("action", "rejoined"), f"<t:{int(event['occurred_at'])}:f>", False
+        if event["event_type"] in ("rejoined", "voice_restored"):
+            yield _label("action", event["event_type"]), f"<t:{int(event['occurred_at'])}:f>", False
             continue
         if event["event_type"] == "reason":
             label = text("correction", date=f"<t:{int(event['occurred_at'])}:f>")
@@ -158,12 +163,9 @@ def _history_fields(ctx, case: dict) -> Iterator[tuple[str, str, bool]]:
             ), False
             continue
         if event["event_type"] == "duration":
-            def deadline(value):
-                return f"<t:{int(value)}:f>" if value is not None else text("indefinite")
-
             yield text("duration_change", date=f"<t:{int(event['occurred_at'])}:f>"), text(
                 "revision", moderator=_identity(ctx.bot, ctx.guild, event["actor_id"]),
-                before=deadline(event["previous_expiry"]), after=deadline(event["expires_at"]),
+                before=_deadline(event["previous_expiry"]), after=_deadline(event["expires_at"]),
             ) + (f"\n{event['reason']}" if event["reason"] else ""), False
             continue
         name = text(
@@ -184,7 +186,7 @@ def _publication_fields(case):
                 and post["state"] != "updated"
             ):
                 label = text("publication") if post["kind"] == "original" else text(
-                    "lift_post", action=_label("action", post["kind"]),
+                    "event_post", action=_label("action", post["kind"]),
                 )
                 yield label, _label("post", post["state"]), False
     elif case["publications"]:
@@ -192,7 +194,7 @@ def _publication_fields(case):
         for post in case["publications"]:
             status = _label("post", post["state"])
             if post["kind"] != "original":
-                status = text("lift_status", action=_label("action", post["kind"]), status=status)
+                status = text("event_status", action=_label("action", post["kind"]), status=status)
             lines.append(text("post", number=post["number"], status=status))
         yield text("publications"), "\n".join(lines), False
 
@@ -202,36 +204,42 @@ def case_embeds(ctx, case: dict) -> Iterator[discord.Embed]:
     yield from _embeds(ctx.bot, ctx.guild, case, fields)
 
 
+def _event_fields(bot, guild, event):
+    if event["event_type"] in ("rejoined", "voice_restored"):
+        yield text("duration"), text("indefinite"), True
+        return
+    yield text("moderator"), _identity(bot, guild, event["actor_id"]), False
+    if event["event_type"] == "duration":
+        yield text("previous_until"), _deadline(event["previous_expiry"]), True
+        yield text("new_until"), _deadline(event["expires_at"]), True
+
+
+def _original_link(case, post):
+    for original in case["publications"]:
+        if (original["number"] == post["number"] and original["kind"] == "original"
+                and original["channel_id"] == post["channel_id"] and original["message_id"]
+                and original["state"] not in ("absent", "missing")):
+            return f"https://discord.com/channels/{post['guild_id']}/{post['channel_id']}/{original['message_id']}"
+    return None
+
+
 def transparency_payload(bot, guild, case: dict, post) -> dict | None:
+    event = case if case["status"] == "unresolved" else next(
+        e for e in case["events"] if e["event_id"] == post["event_id"]
+    )
     if post["kind"] == "original":
-        embeds = list(_embeds(bot, guild, case, _sanction_fields(bot, guild, case)))
-        if case.get("ended_at") is not None:
-            embeds[-1].add_field(name=text("lifted"), value=f"<t:{int(case['ended_at'])}:f>", inline=False)
+        # A late send or reason correction must still show the terms at issuance
+        original = dict(case, expires_at=event["expires_at"], pre_rejoin_expiry=None)
+        embeds = list(_embeds(bot, guild, original, _sanction_fields(bot, guild, original)))
     else:
-        event = case if case["status"] == "unresolved" else next(
-            e for e in case["events"] if e["number"] == post["number"] and e["event_type"] == post["kind"]
-        )
-        lift = {
-            "action": event["event_type"],
-            "case_number": post["number"],
-            "target_id": case["target_id"],
-            "started_at": event["occurred_at"],
-            "moderator_id": event["actor_id"],
-            "reason": event["reason"],
-            "events": case["events"],
-            "last_known_username": event["last_known_username"],
-        }
-        embeds = list(_embeds(bot, guild, lift, _sanction_fields(bot, guild, lift)))
-        if not event["reason"]:
+        reason = event["reason"]
+        if event["event_type"] in ("rejoined", "voice_restored"):
+            reason = text("rejoin_reason")
+        entry = dict(case, action=event["event_type"], started_at=event["occurred_at"], reason=reason)
+        embeds = list(_embeds(bot, guild, entry, _event_fields(bot, guild, event)))
+        if not reason:
             embeds[0].description = None
-        for original in case["publications"]:
-            if (original["number"] == post["number"] and original["kind"] == "original"
-                    and original["channel_id"] == post["channel_id"] and original["message_id"]
-                    and original["state"] not in ("absent", "missing")):
-                embeds[0].url = (
-                    f"https://discord.com/channels/{guild.id}/{post['channel_id']}/{original['message_id']}"
-                )
-                break
+        embeds[0].url = _original_link(case, post)
     if len(embeds) > EMBEDS_PER_MESSAGE or sum(map(len, embeds)) > EMBED_LIMIT:
         return None
     return {"embed": embeds[0]} if len(embeds) == 1 else {"embeds": embeds}

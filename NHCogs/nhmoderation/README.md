@@ -139,9 +139,9 @@ Deletion preserves the case numbers, records the moderator, time and optional re
 
 ## Sanctions
 
-Each new sanction reserves a case number above every imported number. Lifting a sanction adds an event to the original case. The bot marks the original transparency post as lifted and sends a new post for the unban, unmute, voice unban, warning removal or expiry. Both posts share the case number.
+Each new sanction gets one case number. Duration changes, restored roles, unbans, unmutes, voice unbans, warning removals and expiries each add a chronological transparency post under that number. The title links directly to the original post when available in the same channel. Each post has its own delivery confirmation. A duration change shows both deadlines. Manual actions show the moderator, time and any supplied reason.
 
-The new post shows the moderator, time and any reason for lifting the sanction. Its title links to the original post when available in the same channel. Each delivery tracks its own confirmation, so a failed edit does not prevent the new post. Reason and duration corrections update only the original. Deleting the case queues both posts for removal.
+The original post retains the terms at issuance. Reason corrections edit the original, and late moderator attribution updates the affected post. Use `[p]read` for one row per sanction and `[p]case` for its current state and event history. Deleting a case queues all linked posts for removal.
 
 The ledger stores execution attempts and the intended revision before an external action. A confirmed success commits the event and the publication request together. If Discord may have accepted an action before the response was lost, verify it in the server audit log before trying again. A lost post confirmation leaves delivery unconfirmed until a matching receipt arrives.
 
@@ -156,7 +156,7 @@ The ledger stores execution attempts and the intended revision before an externa
 
 Anyone can use `[p]mywarnings`. The other commands require Manage Messages. Enter `7d` for seven days from the original start, `+7d` or `-7d` to adjust the existing deadline, or `permanent` to cancel expiry. For an indefinite sanction, a positive adjustment starts from now. The command rejects deadlines in the past.
 
-Expiry checks the current case revision. A member who leaves with a server mute keeps the case. On return the mute becomes indefinite. Both the original transparency post and `[p]case` show the previous deadline and duration alongside the current status. Restoring a role keeps the original moderator and reason, with no additional case or announcement. Native Discord timeouts appear in case history separately. Manual actions use matching Discord audit entries for attribution. If the evidence is ambiguous, the actor stays unknown.
+Expiry checks the current case revision. A member who leaves with a server mute keeps the case. On return the mute becomes indefinite. The original post keeps its initial deadline and duration. A confirmed restoration adds a linked post. The private `[p]case` view shows the last scheduled deadline and duration before the return, including any adjustments. Native Discord timeouts appear in case history separately. Manual actions use matching Discord audit entries for attribution. If the evidence is ambiguous, the actor stays unknown.
 
 ### Kicks and bans
 

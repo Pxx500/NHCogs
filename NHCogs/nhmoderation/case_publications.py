@@ -154,8 +154,11 @@ class CasePublications:
         if not case:
             return None
         for current in case["publications"]:
-            if (current["number"] == post["number"] and current["kind"] == post["kind"]
-                    and current["state"] == post["state"]
+            # Let an earlier send finish first so later entries can link to the original
+            if (post["state"] == "creating" and current["event_id"] < post["event_id"]
+                    and current["channel_id"] == post["channel_id"] and current["state"] in ("creating", "sending")):
+                return None
+            if (current["event_id"] == post["event_id"] and current["state"] == post["state"]
                     and current["desired_revision"] == post["desired_revision"]):
                 return case
         return None

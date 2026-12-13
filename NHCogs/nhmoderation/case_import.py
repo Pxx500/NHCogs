@@ -335,7 +335,7 @@ def _insert_record(
            VALUES (?, ?, ?, ?)""",
         (guild, number, linked, match),
     )
-    db.execute(
+    event = db.execute(
         """INSERT INTO moderation_case_events
            (guild_id, number, event_type, occurred_at, target_id, actor_id, reason,
             expires_at, channel_id, modified_at, amended_by, last_known_username)
@@ -349,7 +349,7 @@ def _insert_record(
     message = row.get("message")
     # The configured channel is a hint. Older posts may belong to another destination.
     db.execute(
-        """INSERT INTO moderation_publications (guild_id, number, channel_id, message_id, state)
-           VALUES (?, ?, ?, ?, ?)""",
-        (guild, number, destination, message, "unverified" if message else "missing"),
+        """INSERT INTO moderation_publications (event_id, guild_id, number, kind, channel_id, message_id, state)
+           VALUES (?, ?, ?, 'original', ?, ?, ?)""",
+        (event.lastrowid, guild, number, destination, message, "unverified" if message else "missing"),
     )

@@ -111,15 +111,25 @@ class Sanctions:
     def lock(self, guild_id, target_id):
         return self._locks.setdefault((guild_id, target_id), asyncio.Lock())
 
-    async def presence(self, member, *, joined):
+    async def presence(self, member, *, joined, restored_role_id=None):
         if not self.enabled(member.guild.id) or await self.cog.bot.cog_disabled_in_guild(self.cog, member.guild):
             return
         async with self.lock(member.guild.id, member.id):
-            await asyncio.to_thread(
-                self.ledger.member_presence, member.guild.id, member.id, joined, time(), _joined_at(member),
-            )
             if joined:
-                self.cog.case_publications.wake()
+                await self._record_return(member, restored_role_id)
+            else:
+                await asyncio.to_thread(self.ledger.member_presence, member.guild.id, member.id, False, time())
+
+    async def _record_return(self, member, restored_role_id=None):
+        roles = {role.id for role in member.roles}
+        if restored_role_id is not None:
+            roles.add(restored_role_id)
+        channel_id = await self.cog.transparency_channel_id(member.guild)
+        await asyncio.to_thread(
+            self.ledger.member_presence, member.guild.id, member.id, True, time(),
+            joined_at=_joined_at(member), role_ids=roles, channel_id=channel_id,
+        )
+        self.cog.case_publications.wake()
 
     async def _matching_pending(self, guild_id, target_id, action, role_id, occurred_at):
         pending = await asyncio.to_thread(self.ledger.pending_operations, guild_id, target_id)
@@ -418,7 +428,8 @@ class Sanctions:
         for action in ROLE_KEYS:
             for row in await asyncio.to_thread(self.ledger.active, guild.id, action):
                 member = guild.get_member(row["target_id"])
-                if member and (row["departed_at"] or (_joined_at(member) or 0) > (row["joined_at"] or row["started_at"])):
+                if member and (row["departed_at"] or row["restore_pending"]
+                               or (_joined_at(member) or 0) > (row["joined_at"] or row["started_at"])):
                     await self.presence(member, joined=True)
         if guild.me.guild_permissions.ban_members:
             bans = await self.cog._fetch_ban_snapshot(guild)
@@ -531,8 +542,7 @@ class Sanctions:
         if target.get_role(role_id) is None:
             return await self._finish_absent(guild, decision)
         if target.joined_at and target.joined_at.timestamp() > (current["joined_at"] or current["started_at"]):
-            await asyncio.to_thread(self.ledger.member_presence, guild.id, target_id, True, time(), _joined_at(target))
-            self.cog.case_publications.wake()
+            await self._record_return(target)
             return None
         decision = replace(decision, role_id=role_id)
         return await self._retry_expiry(guild, target, decision)

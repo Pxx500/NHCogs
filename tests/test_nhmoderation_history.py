@@ -159,6 +159,30 @@ class ModerationHistoryTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(case["expires_at"])
             self.assertFalse(history.ledger.due(1000))
 
+    async def test_event_post_upgrade_keeps_both_receipts_without_replaying_history(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "moderation.sqlite"
+            with mock.patch.object(store_module, "MIGRATIONS", store_module.MIGRATIONS[:12]):
+                await ModerationStore(path).initialize()
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute("""INSERT INTO moderation_cases
+                    (guild_id, case_number, action, target_id, started_at, ended_at, status)
+                    VALUES (1, 42, 'ban', 7, 100, 300, 'lifted')""")
+                db.execute("INSERT INTO moderation_case_numbers VALUES (1, 42, 42, 'original')")
+                db.execute("""INSERT INTO moderation_case_events
+                    (event_id, guild_id, number, event_type, occurred_at)
+                    VALUES (10, 1, 42, 'ban', 100), (11, 1, 42, 'duration', 200), (12, 1, 42, 'unban', 300)""")
+                db.execute("""INSERT INTO moderation_publications
+                    (guild_id, number, kind, channel_id, message_id, state)
+                    VALUES (1, 42, 'original', 51, 101, 'updated'), (1, 42, 'unban', 51, 102, 'updated')""")
+            history = NHModerationHistory(path)
+            await history.initialize()
+            self.assertFalse(await history.pending_publications())
+            case = await history.case_detail(1, 42)
+            self.assertEqual([(p["event_id"], p["message_id"]) for p in case["publications"]], [(10, 101), (12, 102)])
+            self.assertTrue(await history.delete_case(case, 7, None))
+            self.assertEqual([p["message_id"] for p in await history.pending_publications()], [101, 102])
+
     async def test_existing_database_upgrade_preserves_history_with_unknown_snapshots(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "moderation.sqlite"

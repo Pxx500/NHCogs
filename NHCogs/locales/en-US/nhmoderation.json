@@ -295,9 +295,8 @@
   "cases.action.untimeout": "Timeout ended",
   "cases.duration_change": "Duration changed · {date}",
   "cases.indefinite": "Indefinite",
-  "cases.lifted": "Lifted",
-  "cases.lift_post": "{action} post",
-  "cases.lift_status": "{action} \u00b7 {status}",
+  "cases.event_post": "{action} post",
+  "cases.event_status": "{action} \u00b7 {status}",
   "cases.previous_until": "Previous deadline",
   "cases.previous_duration": "Previous duration",
   "cases.after_rejoin": "After rejoining",
@@ -338,6 +337,9 @@
   "help.unwarn": "Remove an active warning by case number",
   "help.duration": "Set the total duration, adjust the deadline with + or - or use `permanent`",
   "help.mywarnings": "Get your active warnings for this server by DM",
-  "cases.action.rejoined": "Rejoined · indefinite mute",
+  "cases.action.rejoined": "Server Mute Restored",
+  "cases.action.voice_restored": "Voice Ban Restored",
+  "cases.rejoin_reason": "Member rejoined while muted",
+  "cases.new_until": "New deadline",
   "cases.superseded": "A newer ban may be active, review the case before lifting it"
 }

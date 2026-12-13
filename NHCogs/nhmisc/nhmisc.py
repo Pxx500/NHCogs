@@ -7219,6 +7219,13 @@ class NHMisc(commands.Cog):
                 Priority.ENFORCEMENT if managed else Priority.BACKGROUND,
                 member.add_roles, role, reason=discord_text('nhmisc.restoring_sticky_roles'),
             )
+        if managed:
+            try:
+                await moderation.sanctions.presence(member, joined=True, restored_role_id=role.id)
+            except Exception:
+                # A ledger error after a successful grant must not block the remaining roles
+                log.exception("Failed to record restored role %s for member %s in guild %s",
+                              role.id, member.id, member.guild.id)
 
     @commands.Cog.listener()
     async def on_guild_role_delete(self, role: discord.Role) -> None:
