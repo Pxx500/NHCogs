@@ -6,6 +6,7 @@ import sqlite3
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from ..storage import apply_migrations, connect
 from .models import (
@@ -14,6 +15,10 @@ from .models import (
     StoredObservation,
     SynchronizationState,
 )
+
+if TYPE_CHECKING:
+    from .case_import import RedSnapshot
+
 
 MIGRATION_STEP_COLUMNS = {
     "red_modlog": "red_modlog_complete",
@@ -162,7 +167,94 @@ def _migration_5(connection: sqlite3.Connection) -> None:
     """)
 
 
-MIGRATIONS = (_migration_1, _migration_2, _migration_3, _migration_4, _migration_5)
+def _migration_6(connection: sqlite3.Connection) -> None:
+    schema = """
+        CREATE TABLE moderation_case_imports (
+            guild_id INTEGER PRIMARY KEY,
+            snapshot_hash TEXT NOT NULL,
+            last_number INTEGER NOT NULL,
+            imported_at TEXT NOT NULL
+        );
+        CREATE TABLE moderation_cases (
+            guild_id INTEGER NOT NULL,
+            case_number INTEGER NOT NULL,
+            action TEXT NOT NULL,
+            target_id INTEGER,
+            moderator_id INTEGER,
+            channel_id INTEGER,
+            started_at REAL NOT NULL,
+            expires_at REAL,
+            ended_at REAL,
+            reason TEXT,
+            points INTEGER,
+            warning_message_id INTEGER,
+            warning_description TEXT,
+            registry_actor_id INTEGER,
+            status TEXT NOT NULL,
+            revision INTEGER NOT NULL DEFAULT 1,
+            deleted_at REAL,
+            PRIMARY KEY (guild_id, case_number),
+            UNIQUE (guild_id, warning_message_id)
+        );
+        CREATE INDEX moderation_cases_member
+            ON moderation_cases(guild_id, target_id, case_number DESC);
+        CREATE INDEX moderation_cases_expiry
+            ON moderation_cases(expires_at)
+            WHERE status = 'active' AND expires_at IS NOT NULL AND deleted_at IS NULL;
+
+        CREATE TABLE moderation_case_numbers (
+            guild_id INTEGER NOT NULL,
+            number INTEGER NOT NULL,
+            case_number INTEGER,
+            match_kind TEXT NOT NULL,
+            PRIMARY KEY (guild_id, number),
+            FOREIGN KEY (guild_id, case_number)
+                REFERENCES moderation_cases(guild_id, case_number)
+        );
+        CREATE TABLE moderation_case_events (
+            event_id INTEGER PRIMARY KEY,
+            guild_id INTEGER NOT NULL,
+            number INTEGER NOT NULL,
+            event_type TEXT NOT NULL,
+            occurred_at REAL NOT NULL,
+            target_id INTEGER,
+            actor_id INTEGER,
+            reason TEXT,
+            expires_at REAL,
+            channel_id INTEGER,
+            modified_at REAL,
+            amended_by INTEGER,
+            last_known_username TEXT,
+            FOREIGN KEY (guild_id, number)
+                REFERENCES moderation_case_numbers(guild_id, number) ON DELETE CASCADE
+        );
+        CREATE INDEX moderation_case_events_number
+            ON moderation_case_events(guild_id, number, event_id);
+        CREATE TABLE moderation_publications (
+            guild_id INTEGER NOT NULL,
+            number INTEGER NOT NULL,
+            channel_id INTEGER,
+            message_id INTEGER,
+            state TEXT NOT NULL,
+            PRIMARY KEY (guild_id, number),
+            FOREIGN KEY (guild_id, number)
+                REFERENCES moderation_case_numbers(guild_id, number) ON DELETE CASCADE
+        );
+        CREATE TABLE moderation_name_history (
+            guild_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            category TEXT NOT NULL,
+            position INTEGER NOT NULL,
+            name TEXT,
+            PRIMARY KEY (guild_id, user_id, category, position)
+        ) WITHOUT ROWID;
+    """
+    for statement in schema.split(";"):
+        if statement.strip():
+            connection.execute(statement)
+
+
+MIGRATIONS = (_migration_1, _migration_2, _migration_3, _migration_4, _migration_5, _migration_6)
 
 
 class ModerationStore:
@@ -179,6 +271,17 @@ class ModerationStore:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         with closing(self._connect()) as connection:
             apply_migrations(connection, MIGRATIONS, label="NHModeration")
+
+    def import_red_cases(self, snapshot: RedSnapshot) -> bool:
+        """Load a frozen Red snapshot in one transaction on the offline importer thread."""
+        self._initialize_sync()
+        with closing(self._connect()) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            imported = snapshot.write(connection)
+            if imported:
+                for observation in snapshot.ban_observations():
+                    self._insert_observation(connection, observation)
+            return imported
 
     async def pending_role_batches(self) -> dict[int, int]:
         return await asyncio.to_thread(self._pending_role_batches)
@@ -634,8 +737,17 @@ class ModerationStore:
         """Remove optional profiles while keeping operational moderation identity."""
         return await asyncio.to_thread(self._minimize_user_sync, user_id)
 
+    @staticmethod
+    def _clear_case_names(connection: sqlite3.Connection, user_id: int) -> None:
+        connection.execute("DELETE FROM moderation_name_history WHERE user_id = ?", (user_id,))
+        connection.execute(
+            "UPDATE moderation_case_events SET last_known_username = NULL WHERE target_id = ?",
+            (user_id,),
+        )
+
     def _minimize_user_sync(self, user_id: int) -> set[int]:
         with closing(self._connect()) as connection, connection:
+            self._clear_case_names(connection, user_id)
             guild_ids = {
                 row[0] for row in connection.execute(
                     "SELECT DISTINCT guild_id FROM moderation_observations WHERE target_user_id = ?",
@@ -731,6 +843,25 @@ class ModerationStore:
 
     def _delete_user_sync(self, user_id: int) -> set[int]:
         with closing(self._connect()) as connection, connection:
+            self._clear_case_names(connection, user_id)
+            connection.execute(
+                '''UPDATE moderation_cases SET
+                   target_id = NULLIF(target_id, :user),
+                   moderator_id = NULLIF(moderator_id, :user),
+                   registry_actor_id = NULLIF(registry_actor_id, :user),
+                   warning_description = NULL,
+                   warning_message_id = CASE WHEN target_id = :user THEN NULL ELSE warning_message_id END,
+                   reason = NULL
+                   WHERE target_id = :user OR moderator_id = :user OR registry_actor_id = :user''',
+                {"user": user_id},
+            )
+            connection.execute(
+                '''UPDATE moderation_case_events SET
+                   target_id = NULLIF(target_id, :user), actor_id = NULLIF(actor_id, :user),
+                   amended_by = NULLIF(amended_by, :user), reason = NULL
+                   WHERE target_id = :user OR actor_id = :user OR amended_by = :user''',
+                {"user": user_id},
+            )
             connection.execute(
                 "DELETE FROM role_audit_batches WHERE member_id = ? OR actor_id = ?",
                 (user_id, user_id),
@@ -785,6 +916,10 @@ class ModerationStore:
 
     def _delete_guild_sync(self, guild_id: int) -> None:
         with closing(self._connect()) as connection, connection:
+            connection.execute("DELETE FROM moderation_case_numbers WHERE guild_id = ?", (guild_id,))
+            connection.execute("DELETE FROM moderation_cases WHERE guild_id = ?", (guild_id,))
+            connection.execute("DELETE FROM moderation_case_imports WHERE guild_id = ?", (guild_id,))
+            connection.execute("DELETE FROM moderation_name_history WHERE guild_id = ?", (guild_id,))
             connection.execute("DELETE FROM moderation_actions WHERE guild_id = ?", (guild_id,))
             connection.execute("DELETE FROM moderation_observations WHERE guild_id = ?", (guild_id,))
             connection.execute("DELETE FROM moderation_sync_state WHERE guild_id = ?", (guild_id,))

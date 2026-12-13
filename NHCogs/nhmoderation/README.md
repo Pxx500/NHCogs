@@ -80,6 +80,18 @@ Then import all available Red ModLog cases, Discord ban and unban audit entries,
 The import is idempotent and can be retried. Discord audit history is retained for a limited time, so old actions missing from Red ModLog may not be recoverable.
 The migration report and `[p]nhmod status` record when a historical coverage gap is possible. This diagnostic is not shown on BanChart.
 
+## Offline Red case import
+
+Run this from the repository root in the Red Python environment. Use a frozen copy of one instance's `cogs` data directory and a separate working copy of its `NHModeration/moderation.sqlite`. Supply the original guild and bot IDs even when rehearsing on a different server.
+
+```text
+python -m tools.import_moderation --cogs <snapshot/cogs> --database <working/moderation.sqlite> --guild <guild_id> --bot-id <bot_id>
+```
+
+The importer reads the ModLog, Warnings, Mutes and Mod settings files. It stores original numbered events, candidate reversal links, publication references, active warning balances, mute and tempban records, and name history. Account names are global to the instance. Nicknames and cases belong to the selected guild. Historical publication addresses need verification before use. Permanent ban status requires a current Discord ban list.
+
+The import runs offline. It records historical data and rebuilds BanChart without sending messages or applying sanctions. Repeating the same snapshot preserves local edits and deleted cases. For a different snapshot, start from a fresh database copy. Review unresolved reversal numbers in `moderation_case_numbers` where `match_kind = 'unresolved'`. The original events remain available in `moderation_case_events` under the same guild and number.
+
 ## BanChart
 
 ```ini
