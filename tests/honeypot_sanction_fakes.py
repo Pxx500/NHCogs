@@ -8,15 +8,22 @@ class FakeSanctions:
     class Unconfirmed(Exception):
         pass
 
+    class Rejected(Exception):
+        pass
+
     def __init__(self):
         self.case_number = 1
         self.enabled = mock.Mock(return_value=True)
         self.completed_case = mock.AsyncMock(side_effect=self._completed_case)
+        self.operation_state = mock.AsyncMock(side_effect=self._operation_state)
         self.execute = mock.AsyncMock(side_effect=self._execute)
         self._completed = {}
 
     async def _completed_case(self, guild_id, request_id, target_id):
         return self._completed.get((guild_id, request_id, target_id))
+
+    async def _operation_state(self, guild_id, request_id, target_id):
+        return "done" if (guild_id, request_id, target_id) in self._completed else None
 
     async def _execute(self, *, guild, target, actor, action, request_id, reason=None, days=0, **kwargs):
         key = (guild.id, request_id, target.id)

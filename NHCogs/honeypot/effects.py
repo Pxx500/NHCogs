@@ -18,6 +18,9 @@ class EffectStatus(str, Enum):
     PLANNED = "planned"
     FAILED = "failed"
     SUCCEEDED = "succeeded"
+    KICK_AVOIDANCE_WARNING = "kick_avoidance_warning"
+    KICK_MISSING = "kick_missing"
+    UNCONFIRMED = "unconfirmed"
 
 
 class EffectRetryDisposition(str, Enum):

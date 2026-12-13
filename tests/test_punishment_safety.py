@@ -201,7 +201,7 @@ class PunitiveEffectPolicyTests(unittest.IsolatedAsyncioTestCase):
                     guild, mock.ANY, "automated_bans"
                 )
 
-    async def test_successful_kick_fail_warning_keeps_failed_effect_status(self):
+    async def test_successful_kick_fail_warning_has_distinct_effect_status(self):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
                 from NHCogs.honeypot.effects import (  # noqa: PLC0415
@@ -252,7 +252,7 @@ class PunitiveEffectPolicyTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(warning["target"].id, member.id)
                 self.assertEqual(result.case_number, 1)
                 self.assertIsNone(result.failed_message)
-                self.assertEqual(result.status, EffectStatus.FAILED)
+                self.assertEqual(result.status, EffectStatus.KICK_AVOIDANCE_WARNING)
 
     async def test_unrelated_not_found_and_disabled_warning_do_not_create_case(self):
         with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
@@ -263,7 +263,10 @@ class PunitiveEffectPolicyTests(unittest.IsolatedAsyncioTestCase):
             cog._deactivate_forward_purge = mock.Mock()
             honeypot.detection._activate_forward_purge = mock.Mock()
             guild = SimpleNamespace(id=10, me=SimpleNamespace(id=11))
-            for enabled, code in ((True, 10004), (False, 10007)):
+            for enabled, code, status in (
+                (True, 10004, honeypot.EffectStatus.FAILED),
+                (False, 10007, honeypot.EffectStatus.KICK_MISSING),
+            ):
                 with self.subTest(enabled=enabled, code=code):
                     error = honeypot.discord.NotFound("Discord rejected the kick")
                     error.code = code
@@ -275,9 +278,24 @@ class PunitiveEffectPolicyTests(unittest.IsolatedAsyncioTestCase):
                         reason="Punishment safety test", origin=honeypot.ModerationOrigin.AUTOMATIC, action="kick",
                     )
                     self.assertIsNone(result.case_number)
-                    self.assertIs(result.status, honeypot.EffectStatus.FAILED)
+                    self.assertIs(result.status, status)
                     cog.sanctions.execute.assert_awaited_once()
                     self.assertEqual(cog.sanctions.execute.await_args.kwargs["action"], "kick")
+
+    async def test_kick_avoidance_preserves_retryable_warning_failure(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
+            cog = honeypot.Honeypot(SanctionBot(), _operational_support())
+            cog._punitive_effect_allowed = mock.AsyncMock(return_value=True)
+            warning = honeypot.ModerationEffectResult(None, "Temporary storage problem", honeypot.EffectStatus.FAILED)
+            cog._create_kick_fail_warning = mock.AsyncMock(return_value=warning)
+            settings = honeypot.GuildSettings.from_mapping({"automated_kick_fail_warning": True})
+            result = await cog._execute_action(
+                SimpleNamespace(id=10), SimpleNamespace(id=20), settings, request_id="kick-test",
+                reason="Punishment safety test", origin=honeypot.ModerationOrigin.AUTOMATIC,
+                action="kick", confirmed_absent=True,
+            )
+            self.assertIs(result, warning)
+            cog.sanctions.execute.assert_not_awaited()
 
 
 class UnknownKickRecoveryTests(unittest.IsolatedAsyncioTestCase):
@@ -288,6 +306,9 @@ class UnknownKickRecoveryTests(unittest.IsolatedAsyncioTestCase):
         *,
         dry_run=False,
         guild_available=True,
+        state="pending",
+        enabled=True,
+        warning_state=None,
     ):
         now = datetime.now(timezone.utc)
         member = SimpleNamespace(
@@ -359,6 +380,10 @@ class UnknownKickRecoveryTests(unittest.IsolatedAsyncioTestCase):
         handler = import_module(
             "NHCogs.honeypot.operations"
         ).OperationHandlerRegistry().resolve(operation_type)
+        bot.test_sanctions.enabled.return_value = enabled
+        bot.test_sanctions.operation_state.side_effect = (
+            lambda _guild, request, _user: warning_state if request.endswith(":kick-avoidance") else state
+        )
 
         outcome = await handler(cog, context)
         return outcome, member, case_store
@@ -409,6 +434,31 @@ class UnknownKickRecoveryTests(unittest.IsolatedAsyncioTestCase):
         await self._assert_reclaimed_kick_is_terminal(
             "moderator_kick", guild_available=False
         )
+
+    async def test_reclaimed_kick_with_missing_or_failed_reservation_remains_retryable(self):
+        for state in (None, "failed"):
+            with self.subTest(state=state), TemporaryDirectory() as directory:
+                with _isolated_honeypot_modules(Path(directory)) as honeypot:
+                    outcome, member, case_store = await self._run_reclaimed_kick(
+                        honeypot, honeypot.OperationType.MODERATION_ACTION, state=state,
+                    )
+                    self.assertEqual(outcome.result, "kick")
+                    case_store.mark_case_needs_attention.assert_not_called()
+                    member.kick.assert_awaited_once()
+
+    async def test_reclaimed_moderator_kick_recovers_committed_warning(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
+            outcome, member, case_store = await self._run_reclaimed_kick(
+                honeypot, honeypot.OperationType.MODERATOR_KICK, state="failed", warning_state="done",
+            )
+            self.assertEqual(outcome.result, "kick_avoidance_warning")
+            member.kick.assert_not_awaited()
+            case_store.mark_case_needs_attention.assert_not_called()
+
+    async def test_reclaimed_kick_waits_for_sanctions_activation(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
+            with self.assertRaisesRegex(RuntimeError, "NHModeration punishments are unavailable"):
+                await self._run_reclaimed_kick(honeypot, honeypot.OperationType.MODERATOR_KICK, enabled=False)
 
 
 class JoinwatchDryRunTests(unittest.IsolatedAsyncioTestCase):

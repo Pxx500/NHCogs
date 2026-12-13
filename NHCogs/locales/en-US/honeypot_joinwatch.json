@@ -1,4 +1,5 @@
 {
+  "activity.bait_role_warning_recorded": "{mention} (`{id}`) took the bait role and left before the kick. A kick-avoidance warning was recorded",
   "activity.action_failed": "**Action failed:**\n",
   "activity.action_outcome_needs_moderator_review": "Action outcome needs moderator review",
   "activity.applied_until": "{role} applied until {time}",

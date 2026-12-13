@@ -646,10 +646,19 @@ class VerificationLifecycleTests(unittest.IsolatedAsyncioTestCase):
                                   incident=runtime.raw["joinwatch_pending_roles"]["20"])
                 entry = runtime.raw["joinwatch_pending_roles"]["20"]
                 self.assertEqual(entry["pre_action"]["action"], "warning")
-                label, failure = await run(cog, guild, member, member.id, settings, reason="suspicious account",
-                                           incident=entry)
-                self.assertIn("warning applied", label.casefold())
-                self.assertIsNone(failure)
+                cog.sanctions.enabled.return_value = False
+                await runtime.owner.settle_history(guild, adopt=True)
+                self.assertIn("20", runtime.raw["joinwatch_pending_roles"])
+                cog.sanctions.completed_case.assert_not_awaited()
+                selection = honeypot.joinwatch_state.select_due_joinwatch_assignments(
+                    now=runtime.now + timedelta(days=1), assignments_enabled=True,
+                    pending_assignments={}, pending_roles={"20": entry},
+                )
+                self.assertFalse(selection.role_actions)
+                cog.sanctions.enabled.return_value = True
+                guild.get_member = mock.Mock(return_value=member)
+                await runtime.owner.settle_history(guild, adopt=True)
+                guild.get_member.assert_not_called()
                 cog.sanctions.execute.assert_awaited_once()
                 call = cog.sanctions.execute.await_args.kwargs
                 self.assertEqual((call["action"], call["points"]), ("warning", 0))

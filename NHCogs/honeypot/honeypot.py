@@ -670,14 +670,17 @@ class Honeypot(commands.Cog):
             await self._support.report_operational_error(
                 guild_id=guild.id, source="Honeypot", action="record kick-fail warning", error=error
             )
+            if isinstance(error, sanctions.Unconfirmed):
+                return ModerationEffectResult(None, str(error), EffectStatus.UNCONFIRMED)
+            retry = (EffectRetryDisposition.TERMINAL if isinstance(error, sanctions.Rejected)
+                     else EffectRetryDisposition.RETRYABLE)
             return ModerationEffectResult(
                 None, discord_text("honeypot.i_couldn_t_create_a_warning_case"), EffectStatus.FAILED,
-                retry_disposition=(EffectRetryDisposition.TERMINAL if isinstance(error, sanctions.Unconfirmed)
-                                   else EffectRetryDisposition.RETRYABLE),
+                retry_disposition=retry,
             )
         return ModerationEffectResult(
             discord_text("honeypot.warning_applied_suspicious_kick_avoidance"),
-            None, EffectStatus.FAILED, retry_disposition=EffectRetryDisposition.TERMINAL,
+            None, EffectStatus.KICK_AVOIDANCE_WARNING,
             case_number=number,
         )
 
