@@ -68,6 +68,38 @@ class CaseCommandsTests(IsolatedAsyncioTestCase):
         detail = await history.case_detail(10, 1)
         self.assertTrue(all(e["previous_reason"] is None and e["reason"] is None for e in detail["events"]))
 
+    async def test_case_shows_pending_and_failed_posts_until_the_update_succeeds(self):
+        module = self.module
+        cog = object.__new__(module.NHModeration)
+        cog.history = self.history
+        ctx = SimpleNamespace(
+            guild=SimpleNamespace(id=10, default_role=object(), get_member=lambda uid: None),
+            channel=SimpleNamespace(permissions_for=lambda member: SimpleNamespace(view_channel=False)),
+            bot=SimpleNamespace(get_user=lambda uid: None),
+        )
+
+        async def publication_fields():
+            with mock.patch.object(module.discord, "Embed", create=True) as embed, mock.patch.object(
+                module, "send_private_reply", new_callable=mock.AsyncMock
+            ) as send:
+                await cog.case(ctx, case_id="1")
+                send.assert_awaited_once()
+                self.assertIs(send.await_args.kwargs["embed"], embed.return_value)
+                return [
+                    call.kwargs["value"] for call in embed.return_value.add_field.call_args_list
+                    if call.kwargs["name"] == "Transparency post"
+                ]
+
+        await self.history.correct_reason(await self.history.case_detail(10, 1), 50, "Spam links")
+        post, = await self.history.pending_publications()
+        self.assertEqual(await publication_fields(), ["Update pending"])
+        await self.history.finish_publication(post, "edit_failed")
+        self.assertEqual(await publication_fields(), ["Could not update the original post"])
+        await self.history.correct_reason(await self.history.case_detail(10, 1), 50, "Repeat spam")
+        retry, = await self.history.pending_publications()
+        await self.history.finish_publication(retry, "updated")
+        self.assertEqual(await publication_fields(), [])
+
     async def test_moderator_can_only_correct_a_live_original_in_private(self):
         module = self.module
         cog = object.__new__(module.NHModeration)

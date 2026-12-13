@@ -162,7 +162,11 @@ def _history_fields(ctx, case: dict) -> Iterator[tuple[str, str, bool]]:
         yield name, f"{_identity(ctx.bot, ctx.guild, event['actor_id'])}\n{_reason(event)}", False
     if case.get("deleted_at") is None:
         for post in case["publications"]:
-            if post["number"] == case["case_number"] and post["desired_revision"] is not None:
+            if (
+                post["number"] == case["case_number"]
+                and post["desired_revision"] is not None
+                and post["state"] != "updated"
+            ):
                 yield text("publication"), _label("post", post["state"]), False
     elif case["publications"]:
         yield text("publications"), "\n".join(
