@@ -73,6 +73,7 @@ from .activity_storage import (
 )
 from .bot_proxy_store import BotProxyStore
 from .discord_links import MESSAGE_LINK_PATTERN
+from .dm_menu import DMMenu
 from .forum_autopin import ForumAutopinService, ForumChannelConverter, is_forum_channel
 from .gate_increment_store import (
     AchievementDefinitionConflict,
@@ -870,6 +871,9 @@ class NHMisc(commands.Cog):
         )
 
     async def cog_unload(self) -> None:
+        menu = getattr(self, "_dm_menu", None)
+        if menu is not None:
+            await menu.stop()
         self._achievement_reconciliation_closing = True
         tasks = {
             task
@@ -1421,6 +1425,9 @@ class NHMisc(commands.Cog):
                     return
 
     async def red_delete_data_for_user(self, *, requester, user_id: int) -> None:
+        menu = getattr(self, "_dm_menu", None)
+        if menu is not None:
+            menu.forget(user_id)
         if self._bot_proxy is None:
             await self._bot_proxy_store.delete_user_data(user_id)
         else:
@@ -7468,13 +7475,23 @@ class NHMisc(commands.Cog):
     async def on_role_analytics_ready(self) -> None:
         self._role_analytics.invalidate_all_verified_member_caches()
 
+    async def _receive_private_message(self, message: discord.Message) -> None:
+        menu = getattr(self, "_dm_menu", None)
+        if menu is None:
+            menu = self._dm_menu = DMMenu(self.bot)
+        await menu.on_message(message)
+
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message) -> None:
-        """Passively collect message activity counters."""
+        """Route direct messages and collect server message activity."""
+        if message.author.bot or message.webhook_id is not None:
+            return
         guild = message.guild
         if guild is None:
-            return
-        if message.author.bot or message.webhook_id is not None:
+            if isinstance(message.channel, discord.DMChannel) and message.type in {
+                discord.MessageType.default, discord.MessageType.reply,
+            }:
+                await self._receive_private_message(message)
             return
         try:
             if self._bot_proxy is not None:

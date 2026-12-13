@@ -5,6 +5,10 @@
 `[p]` means your bot prefix. If your bot prefix is `!`, then `[p]nhmisc log`
 is typed as `!nhmisc log`.
 
+## Direct messages
+
+Send the bot a direct message to open the DM Menu. Choose **Report** to start a private server report with NHModeration. You can use the message that opened the menu or write a new draft. Drafts are shared with moderators only after you preview them and select **Submit**. The menu and report drafts expire after five minutes of inactivity.
+
 ## Installation
 
 ```ini
