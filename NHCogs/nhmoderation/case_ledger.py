@@ -1,0 +1,375 @@
+"""Atomic changes to sanctions, their ordered events and pending Discord posts."""
+
+from __future__ import annotations
+
+import sqlite3
+from contextlib import closing
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from time import time
+
+from ..storage import connect
+from .models import StoredObservation
+from .projection import BAN_ACTIONS
+
+LIFTS = {"unwarned": "warning", "sunmute": "smute", "voiceunban": "voiceban", "unban": "ban",
+         "untimeout": "timeout"}
+BAN_SCOPE = ("ban", "tempban", "hackban")
+
+
+def migrate_actions(db: sqlite3.Connection) -> None:
+    db.execute("""CREATE TABLE moderation_operations (
+        guild_id INTEGER NOT NULL, request_id TEXT NOT NULL, target_id INTEGER,
+        action TEXT NOT NULL, actor_id INTEGER, started_at REAL NOT NULL, reason TEXT,
+        expires_at REAL, points INTEGER, role_id INTEGER, case_number INTEGER,
+        expected_revision INTEGER, event_id INTEGER, state TEXT NOT NULL,
+        PRIMARY KEY (guild_id, request_id))""")
+    db.execute("""CREATE INDEX moderation_operations_subject
+                  ON moderation_operations(guild_id, target_id, started_at)""")
+    db.execute("""CREATE INDEX moderation_case_target_event
+                  ON moderation_case_events(guild_id, target_id, event_type, occurred_at)""")
+    db.execute("ALTER TABLE moderation_case_events ADD COLUMN previous_expiry REAL")
+    db.execute("ALTER TABLE moderation_cases ADD COLUMN role_id INTEGER")
+    db.execute("ALTER TABLE moderation_cases ADD COLUMN departed_at REAL")
+    db.execute("ALTER TABLE moderation_publications ADD COLUMN nonce TEXT")
+    db.execute("ALTER TABLE moderation_publications ADD COLUMN sending_revision INTEGER")
+    db.execute("CREATE UNIQUE INDEX moderation_publication_nonce ON moderation_publications(nonce)")
+
+
+@dataclass(frozen=True)
+class Decision:
+    guild_id: int
+    request_id: str
+    target_id: int
+    actor_id: int | None
+    action: str
+    started_at: float
+    reason: str | None = None
+    expires_at: float | None = None
+    points: int | None = None
+    role_id: int | None = None
+    case_number: int | None = None
+    expected_revision: int | None = None
+
+
+class CaseConflict(Exception):
+    """The operation no longer matches the state observed by its caller."""
+
+
+def queue_revision(db, guild_id, number):
+    db.execute(
+        """UPDATE moderation_publications
+           SET desired_revision = (SELECT revision FROM moderation_cases
+                                   WHERE guild_id = ? AND case_number = ?),
+               state = CASE
+                 WHEN state IN ('creating','sending','uncertain','paused') THEN state
+                 WHEN message_id IS NULL OR channel_id IS NULL THEN 'missing'
+                 ELSE 'editing' END
+           WHERE guild_id = ? AND number = ?""",
+        (guild_id, number, guild_id, number),
+    )
+
+
+def _reserve(db, decision):
+    db.execute(
+        """DELETE FROM moderation_operations WHERE guild_id = :guild_id AND request_id = :request_id
+           AND state = 'failed' AND action = :action AND target_id = :target_id AND actor_id IS :actor_id""",
+        asdict(decision),
+    )
+    inserted = db.execute(
+        """INSERT INTO moderation_operations
+           (guild_id, request_id, target_id, actor_id, action, started_at, reason, expires_at,
+            points, role_id, case_number, expected_revision, state)
+           VALUES (:guild_id, :request_id, :target_id, :actor_id, :action, :started_at, :reason,
+                   :expires_at, :points, :role_id, :case_number, :expected_revision, 'pending')
+           ON CONFLICT DO NOTHING""", asdict(decision),
+    )
+    if not inserted.rowcount:
+        raise CaseConflict("duplicate")
+
+
+def _new_case(db, decision, channel_id):
+    guild = decision.guild_id
+    counter = db.execute(
+        "SELECT last_number FROM moderation_case_imports WHERE guild_id = ?", (guild,),
+    ).fetchone()
+    if counter is None:
+        raise CaseConflict("inactive")
+    latest = db.execute(
+        "SELECT MAX(number) FROM moderation_case_numbers WHERE guild_id = ?", (guild,),
+    ).fetchone()[0]
+    number = max(counter[0], latest or 0) + 1
+    if decision.action in LIFTS:
+        db.execute(
+            "INSERT INTO moderation_case_numbers VALUES (?, ?, NULL, 'unresolved')", (guild, number),
+        )
+        return number
+    db.execute(
+        """INSERT INTO moderation_cases
+           (guild_id, case_number, action, target_id, moderator_id, started_at, expires_at,
+            reason, points, status, role_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (guild, number, decision.action, decision.target_id, decision.actor_id, decision.started_at,
+         decision.expires_at, decision.reason, decision.points,
+         "completed" if decision.action == "kick" else "active", decision.role_id),
+    )
+    db.execute("INSERT INTO moderation_case_numbers VALUES (?, ?, ?, 'original')", (guild, number, number))
+    db.execute(
+        """INSERT INTO moderation_publications(guild_id, number, channel_id, state, desired_revision)
+           VALUES (?, ?, ?, ?, 1)""",
+        (guild, number, channel_id, "creating" if channel_id else "paused"),
+    )
+    return number
+
+
+def _change_case(db, decision):
+    row = db.execute(
+        """SELECT * FROM moderation_cases WHERE guild_id = ? AND case_number = ?
+           AND target_id = ? AND deleted_at IS NULL AND status = 'active'""",
+        (decision.guild_id, decision.case_number, decision.target_id),
+    ).fetchone()
+    if not row or row["revision"] != decision.expected_revision:
+        raise CaseConflict("changed")
+    scope = "ban" if row["action"] in BAN_SCOPE else row["action"]
+    key = decision.guild_id, decision.case_number
+    if decision.action in LIFTS and LIFTS[decision.action] == scope:
+        db.execute(
+            """UPDATE moderation_cases SET status = 'lifted', ended_at = ?, revision = revision + 1
+               WHERE guild_id = ? AND case_number = ?""", (decision.started_at, *key),
+        )
+    elif decision.action == "duration" and scope in ("ban", "smute", "timeout"):
+        db.execute(
+            """UPDATE moderation_cases SET expires_at = ?, revision = revision + 1
+               WHERE guild_id = ? AND case_number = ?""", (decision.expires_at, *key),
+        )
+    else:
+        raise CaseConflict("changed")
+    queue_revision(db, *key)
+    return row["expires_at"]
+
+
+class CaseLedger:
+    def __init__(self, path, insert_observation):
+        self.path = path
+        self._insert_observation = insert_observation
+
+    def guilds(self):
+        with closing(connect(self.path)) as db:
+            return {r[0] for r in db.execute("SELECT guild_id FROM moderation_case_imports")}
+
+    def active(self, guild_id, action, target_id=None):
+        actions = BAN_SCOPE if action in BAN_SCOPE else (action,)
+        params = [guild_id, *actions]
+        condition = ""
+        if target_id is not None:
+            condition = "AND target_id = ?"
+            params.append(target_id)
+        with closing(connect(self.path)) as db:
+            return [dict(row) for row in db.execute(
+                f"""SELECT * FROM moderation_cases WHERE guild_id = ?
+                    AND action IN ({','.join('?' for _ in actions)}) {condition}
+                    AND deleted_at IS NULL AND status = 'active'
+                    ORDER BY expires_at IS NULL, expires_at, case_number""", params,
+            )]
+
+    def pending_operations(self, guild_id):
+        with closing(connect(self.path)) as db:
+            return [Decision(**{key: row[key] for key in Decision.__dataclass_fields__})
+                    for row in db.execute(
+                        """SELECT * FROM moderation_operations WHERE guild_id = ?
+                           AND state = 'pending' AND target_id IS NOT NULL ORDER BY started_at""", (guild_id,),
+                    )]
+
+    def confirm_bans(self, guild_id, ids):
+        """Activate only a unique outstanding permanent ban confirmed by a complete guild snapshot."""
+        with closing(connect(self.path)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            rows = db.execute(
+                """SELECT c.target_id, MAX(c.case_number) AS number
+                   FROM moderation_cases c
+                   WHERE c.guild_id = ? AND c.action IN ('ban','hackban') AND c.status = 'unknown'
+                     AND c.deleted_at IS NULL AND c.expires_at IS NULL
+                     AND NOT EXISTS (SELECT 1 FROM moderation_case_events e
+                         WHERE e.guild_id = c.guild_id AND e.target_id = c.target_id
+                           AND e.event_type = 'unban' AND e.occurred_at >= c.started_at)
+                   GROUP BY c.target_id HAVING COUNT(*) = 1""", (guild_id,),
+            ).fetchall()
+            db.executemany(
+                """UPDATE moderation_cases SET status = 'active', revision = revision + 1
+                   WHERE guild_id = ? AND case_number = ?
+                     AND NOT EXISTS (SELECT 1 FROM moderation_cases other
+                         WHERE other.guild_id = ? AND other.target_id = ? AND other.status = 'active'
+                           AND other.action IN ('ban','tempban','hackban'))""",
+                ((guild_id, r["number"], guild_id, r["target_id"]) for r in rows if r["target_id"] in ids),
+            )
+
+    def operation(self, guild_id, request_id):
+        with closing(connect(self.path)) as db:
+            return db.execute(
+                "SELECT * FROM moderation_operations WHERE guild_id = ? AND request_id = ?",
+                (guild_id, request_id),
+            ).fetchone()
+
+    def begin(self, decision):
+        with closing(connect(self.path)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            _reserve(db, decision)
+
+    def rejected(self, decision):
+        with closing(connect(self.path)) as db, db:
+            db.execute(
+                """UPDATE moderation_operations SET state = 'failed'
+                   WHERE guild_id = ? AND request_id = ? AND state = 'pending'""",
+                (decision.guild_id, decision.request_id),
+            )
+
+    def apply(self, decision: Decision, channel_id, bot_id, *, reserved=False) -> int:
+        with closing(connect(self.path)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if not reserved:
+                _reserve(db, decision)
+            number = decision.case_number
+            previous = None
+            if number is not None or decision.action == "duration":
+                previous = _change_case(db, decision)
+            else:
+                number = _new_case(db, decision, channel_id)
+            event = db.execute(
+                """INSERT INTO moderation_case_events
+                   (guild_id, number, event_type, occurred_at, target_id, actor_id, reason,
+                    expires_at, previous_expiry)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (decision.guild_id, number, decision.action, decision.started_at, decision.target_id,
+                 decision.actor_id, decision.reason, decision.expires_at, previous),
+            )
+            result = db.execute(
+                """UPDATE moderation_operations SET state = 'done', case_number = ?, event_id = ?
+                   WHERE guild_id = ? AND request_id = ? AND state = 'pending' AND target_id = ?""",
+                (number, event.lastrowid, decision.guild_id, decision.request_id, decision.target_id),
+            )
+            if not result.rowcount:
+                raise CaseConflict("changed")
+            if decision.action in BAN_ACTIONS or decision.action == "unban":
+                self._record_ban(db, decision, number, bot_id)
+            return number
+
+    def _record_ban(self, db, decision, number, bot_id):
+        actor = decision.actor_id
+        automated = actor == bot_id
+        occurred = datetime.fromtimestamp(decision.started_at, timezone.utc)
+        expiry = datetime.fromtimestamp(decision.expires_at, timezone.utc) if decision.expires_at else None
+        self._insert_observation(db, StoredObservation(
+            guild_id=decision.guild_id, source_kind="nhmoderation",
+            source_key=f"lift:{number}" if decision.action == "unban" else str(number),
+            action_hint=decision.action, target_user_id=decision.target_id,
+            executor_user_id=actor, credited_moderator_hint=None if automated else actor,
+            attribution_hint="automation" if automated else "human_direct" if actor else None,
+            occurred_at=occurred, observed_at=datetime.now(timezone.utc), expiry_at=expiry, reason=decision.reason,
+        ))
+
+    def attribute(self, operation, actor_id, reason, occurred_at):
+        """Fill only unknown authors and preserve reasons corrected since the event."""
+        with closing(connect(self.path)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            changed = db.execute(
+                """UPDATE moderation_case_events SET actor_id = ?, reason = COALESCE(reason, ?), occurred_at = ?
+                   WHERE event_id = ? AND actor_id IS NULL AND target_id IS NOT NULL""",
+                (actor_id, reason, occurred_at, operation["event_id"]),
+            )
+            if not changed.rowcount:
+                return
+            key = operation["guild_id"], operation["case_number"]
+            db.execute(
+                """UPDATE moderation_operations SET actor_id = ?, reason = COALESCE(reason, ?)
+                   WHERE guild_id = ? AND request_id = ?""",
+                (actor_id, reason, operation["guild_id"], operation["request_id"]),
+            )
+            if operation["action"] in LIFTS or operation["action"] == "duration":
+                return
+            db.execute(
+                """UPDATE moderation_cases SET moderator_id = ?, reason = COALESCE(reason, ?),
+                   started_at = ?, revision = revision + 1
+                   WHERE guild_id = ? AND case_number = ? AND deleted_at IS NULL AND moderator_id IS NULL""",
+                (actor_id, reason, occurred_at, *key),
+            )
+            if db.execute(
+                "SELECT 1 FROM moderation_cases WHERE guild_id = ? AND case_number = ? AND deleted_at IS NULL", key
+            ).fetchone():
+                queue_revision(db, *key)
+            if operation["action"] in BAN_SCOPE:
+                db.execute(
+                    """UPDATE moderation_observations SET executor_user_id = ?, credited_moderator_hint = ?,
+                       attribution_hint = 'human_direct', reason = COALESCE(reason, ?)
+                       WHERE guild_id = ? AND source_kind = 'nhmoderation' AND source_key = ?""",
+                    (actor_id, actor_id, reason, key[0], str(key[1])),
+                )
+
+    def member_presence(self, guild_id, target_id, joined, now):
+        with closing(connect(self.path)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            rows = db.execute(
+                """SELECT case_number, role_id, expires_at, departed_at FROM moderation_cases
+                   WHERE guild_id = ? AND target_id = ? AND status = 'active'
+                     AND action IN ('smute', 'voiceban') AND deleted_at IS NULL""",
+                (guild_id, target_id),
+            ).fetchall()
+            for row in rows:
+                key = guild_id, row["case_number"]
+                if not joined:
+                    db.execute(
+                        "UPDATE moderation_cases SET departed_at = ? WHERE guild_id = ? AND case_number = ?",
+                        (now, *key),
+                    )
+                elif row["departed_at"] is not None:
+                    db.execute(
+                        """UPDATE moderation_cases SET departed_at = NULL, expires_at = NULL, revision = revision + 1
+                           WHERE guild_id = ? AND case_number = ?""", key,
+                    )
+                    db.execute(
+                        """INSERT INTO moderation_case_events
+                           (guild_id, number, event_type, occurred_at, target_id, previous_expiry)
+                           VALUES (?, ?, 'rejoined', ?, ?, ?)""", (*key, now, target_id, row["expires_at"]),
+                    )
+                    queue_revision(db, *key)
+
+    def claim_post(self, post, nonce):
+        with closing(connect(self.path)) as db, db:
+            return bool(db.execute(
+                """UPDATE moderation_publications SET state = 'sending', nonce = :nonce,
+                       sending_revision = desired_revision
+                   WHERE guild_id = :guild_id AND number = :number AND channel_id = :channel_id
+                     AND desired_revision = :desired_revision AND state = 'creating'""",
+                dict(post, nonce=nonce),
+            ).rowcount)
+
+    def post_result(self, guild_id, channel_id, nonce, message_id=None, *, failure=None):
+        with closing(connect(self.path)) as db, db:
+            if failure:
+                db.execute(
+                    """UPDATE moderation_publications SET state = ?
+                       WHERE guild_id = ? AND channel_id = ? AND nonce = ? AND state = 'sending'""",
+                    (failure, guild_id, channel_id, nonce),
+                )
+                return False
+            # A late receipt can follow deletion, another revision, or the loss of the HTTP response
+            return bool(db.execute(
+                """UPDATE moderation_publications SET message_id = ?, delivered_revision = sending_revision,
+                       state = CASE
+                           WHEN EXISTS (SELECT 1 FROM moderation_cases c
+                               WHERE c.guild_id = moderation_publications.guild_id
+                                 AND c.case_number = moderation_publications.number AND c.deleted_at IS NOT NULL)
+                               THEN 'removing'
+                           WHEN desired_revision != sending_revision THEN 'editing'
+                           ELSE 'updated' END
+                   WHERE guild_id = ? AND channel_id = ? AND nonce = ? AND message_id IS NULL""",
+                (message_id, guild_id, channel_id, nonce),
+            ).rowcount)
+
+    def due(self, now=None):
+        with closing(connect(self.path)) as db:
+            return [dict(row) for row in db.execute(
+                """SELECT * FROM moderation_cases WHERE status = 'active' AND deleted_at IS NULL
+                   AND expires_at <= ? AND departed_at IS NULL
+                   AND action IN ('smute', 'ban', 'tempban', 'hackban', 'timeout')
+                   ORDER BY expires_at""", (time() if now is None else now,),
+            )]

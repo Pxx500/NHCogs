@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import secrets
 from http import HTTPStatus
 
 import discord
@@ -137,6 +138,52 @@ class CasePublications:
             except asyncio.TimeoutError:
                 continue
 
+    async def receipt(self, guild_id, channel_id, nonce, message_id):
+        if await asyncio.to_thread(
+            self.cog.history.ledger.post_result, guild_id, channel_id, nonce, message_id,
+        ):
+            self.wake()
+
+    async def _create(self, guild, post):
+        case = await self.cog.history.case_detail(guild.id, post["number"])
+        if not case or case["revision"] != post["desired_revision"]:
+            return "paused"
+        channel_id = post["channel_id"]
+        channel = guild.get_channel(channel_id)
+        if not channel or channel.guild.id != guild.id:
+            return "post_failed"
+        embed = transparency_embed(self.cog.bot, guild, case)
+        nonce = "nhc-" + secrets.token_hex(10)
+        ledger = self.cog.history.ledger
+        if not await asyncio.to_thread(ledger.claim_post, post, nonce):
+            return "paused"
+        if await self.cog.transparency_channel_id(guild) != channel_id:
+            failure = "creating"
+        elif not self._can_publish(guild, channel):
+            failure = "post_failed"
+        else:
+            try:
+                sent = await channel.send(embed=embed, nonce=nonce, allowed_mentions=discord.AllowedMentions.none())
+            except discord.HTTPException as error:
+                if error.status == HTTPStatus.TOO_MANY_REQUESTS:
+                    failure = "creating"
+                elif error.status >= HTTPStatus.INTERNAL_SERVER_ERROR:
+                    failure = "uncertain"
+                else:
+                    failure = "post_failed"
+            except (OSError, asyncio.TimeoutError):
+                failure = "uncertain"
+            else:
+                await self.receipt(guild.id, channel_id, nonce, sent.id)
+                return "paused"
+        await asyncio.to_thread(ledger.post_result, guild.id, channel_id, nonce, failure=failure)
+        return None if failure == "creating" else "paused"
+
+    @staticmethod
+    def _can_publish(guild, channel):
+        permissions = channel.permissions_for(guild.me)
+        return permissions.view_channel and permissions.send_messages and permissions.embed_links
+
     async def _edit(self, guild, post) -> str:
         case = await self.cog.history.case_detail(guild.id, post["number"])
         if not case or case["revision"] != post["desired_revision"]:
@@ -146,8 +193,7 @@ class CasePublications:
         channel = guild.get_channel(post["channel_id"])
         if not channel or channel.guild.id != guild.id:
             return "edit_failed"
-        permissions = channel.permissions_for(guild.me)
-        if not (permissions.view_channel and permissions.send_messages and permissions.embed_links):
+        if not self._can_publish(guild, channel):
             return "edit_failed"
         message = channel.get_partial_message(post["message_id"])
         await message.edit(
@@ -169,6 +215,13 @@ class CasePublications:
         if guild is None or guild.unavailable:
             # A test instance can hold a snapshot of a different guild
             return None
+        if post["state"] == "creating":
+            return await for_bot(self.cog.bot).run_message(
+                Priority.AUDIT, post["channel_id"], self._create, guild, post,
+            )
+        return await self._change_post(guild, post)
+
+    async def _change_post(self, guild, post):
         editing = post["state"] == "editing"
         failure = "edit_failed" if editing else "failed"
         try:

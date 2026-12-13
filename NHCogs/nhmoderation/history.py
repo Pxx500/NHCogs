@@ -7,6 +7,7 @@ from pathlib import Path
 
 from NHCogs.messages import message as catalog_text
 
+from .case_ledger import CaseLedger
 from .models import (
     BanChartData,
     BanChartQuery,
@@ -30,12 +31,13 @@ CASE_FILTERS = {
 class NHModerationHistory:
     def __init__(self, database_path: Path):
         self._store = ModerationStore(database_path)
-        self.cases_imported = False
+        self.ledger = CaseLedger(database_path, self._store._insert_observation)
+        self.imported_guilds: set[int] = set()
         self._guild_locks: defaultdict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
 
     async def initialize(self) -> None:
         await self._store.initialize()
-        self.cases_imported = await asyncio.to_thread(self._store.has_case_import)
+        self.imported_guilds = await asyncio.to_thread(self.ledger.guilds)
         for guild_id in await self._store.guilds_needing_projection(
             PROJECTION_VERSION
         ):

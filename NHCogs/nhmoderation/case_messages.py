@@ -71,6 +71,17 @@ def _reason(row) -> str:
     return " ".join((row["reason"] or "").splitlines()).strip() or text("no_reason")
 
 
+def warning_lines(guild_name, rows):
+    yield text(
+        "my_summary", guild=guild_name, count=len(rows), points=sum(row["points"] or 0 for row in rows),
+    )
+    for row in reversed(rows):
+        yield text(
+            "my_row", date=_date(row["started_at"]), number=row["case_number"],
+            points=row["points"] or 0, reason=_reason(row),
+        )
+
+
 def history_lines(rows) -> Iterator[str]:
     width = max((len(str(row["case_number"])) for row in rows), default=0)
     for row in rows:
@@ -116,6 +127,8 @@ def _sanction_fields(bot, guild, case: dict) -> Iterator[tuple[str, str, bool]]:
 
 
 def _history_fields(ctx, case: dict) -> Iterator[tuple[str, str, bool]]:
+    if case["action"] == "warning" and case["status"] == "active" and not case.get("deleted_at"):
+        yield text("revoke"), text("unwarn", prefix=ctx.clean_prefix, number=case["case_number"]), False
     if case["status"] == "unresolved":
         yield _label("status", "unresolved"), text("unlinked"), False
     for event in case["events"]:
@@ -130,6 +143,15 @@ def _history_fields(ctx, case: dict) -> Iterator[tuple[str, str, bool]]:
                 before=event["previous_reason"] or text("no_reason"),
                 after=event["reason"] or text("no_reason"),
             ), False
+            continue
+        if event["event_type"] == "duration":
+            def deadline(value):
+                return f"<t:{int(value)}:f>" if value is not None else text("indefinite")
+
+            yield text("duration_change", date=f"<t:{int(event['occurred_at'])}:f>"), text(
+                "revision", moderator=_identity(ctx.bot, ctx.guild, event["actor_id"]),
+                before=deadline(event["previous_expiry"]), after=deadline(event["expires_at"]),
+            ) + (f"\n{event['reason']}" if event["reason"] else ""), False
             continue
         name = text(
             "event" if event["number"] == case["case_number"] else "linked",
@@ -156,6 +178,8 @@ def case_embeds(ctx, case: dict) -> Iterator[discord.Embed]:
 def transparency_embed(bot, guild, case: dict) -> discord.Embed:
     # Only the current sanction belongs in the public post
     embed, = _embeds(bot, guild, case, _sanction_fields(bot, guild, case))
+    if case.get("ended_at") is not None:
+        embed.add_field(name=text("lifted"), value=f"<t:{int(case['ended_at'])}:f>", inline=False)
     return embed
 
 
