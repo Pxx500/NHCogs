@@ -30,7 +30,9 @@ class StaffReportView(discord.ui.View):
         super().__init__(timeout=None)
 
     @discord.ui.button(
-        label="Reply", custom_id="nhreports:staff-reply", style=discord.ButtonStyle.primary
+        label=report_text("report_reply"),
+        custom_id="nhreports:staff-reply",
+        style=discord.ButtonStyle.primary,
     )
     async def reply(self, interaction, _button):
         reports = current_reports(interaction)
@@ -40,7 +42,9 @@ class StaffReportView(discord.ui.View):
         await reports.begin_staff_reply(interaction)
 
     @discord.ui.button(
-        label="Close", custom_id="nhreports:staff-close", style=discord.ButtonStyle.secondary
+        label=report_text("report_close"),
+        custom_id="nhreports:staff-close",
+        style=discord.ButtonStyle.secondary,
     )
     async def close(self, interaction, _button):
         reports = current_reports(interaction)
@@ -55,7 +59,9 @@ class ReporterReplyView(discord.ui.View):
         super().__init__(timeout=None)
 
     @discord.ui.button(
-        label="Reply", custom_id="nhreports:reporter-reply", style=discord.ButtonStyle.primary
+        label=report_text("report_reply"),
+        custom_id="nhreports:reporter-reply",
+        style=discord.ButtonStyle.primary,
     )
     async def reply(self, interaction, _button):
         reports = current_reports(interaction)
@@ -72,13 +78,17 @@ class ReplyChoice(discord.ui.View):
         self.report = report
         self.token = token
 
-    @discord.ui.button(label="Sign with my name", style=discord.ButtonStyle.primary)
+    @discord.ui.button(label=report_text("reply_as_self"), style=discord.ButtonStyle.primary)
     async def signed(self, interaction, _button):
         await self.reports.open_reply_form(interaction, self.report, self.token, True)
 
-    @discord.ui.button(label="Send as the moderation team", style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label=report_text("reply_as_team"), style=discord.ButtonStyle.secondary)
     async def team(self, interaction, _button):
         await self.reports.open_reply_form(interaction, self.report, self.token, False)
+
+    @discord.ui.button(label=report_text("cancel"), style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction, _button):
+        await self.reports.cancel_staff_reply(interaction, self.report, self.token)
 
 
 class StaffReplyForm(discord.ui.Modal):

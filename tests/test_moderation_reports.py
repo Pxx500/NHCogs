@@ -1,4 +1,6 @@
 import asyncio
+import io
+import json
 import unittest
 from contextlib import closing
 from importlib import import_module
@@ -197,8 +199,13 @@ class ReportsTests(unittest.IsolatedAsyncioTestCase):
         )
         self.reports = self.service.Reports(cog, self.path)
         self.reports._running = True
+        self.dm_router = object()
         self.bot.get_cog = lambda name: (
-            SimpleNamespace(reports=self.reports) if name == "NHModeration" else None
+            SimpleNamespace(reports=self.reports)
+            if name == "NHModeration"
+            else self.dm_router
+            if name == "NHMisc"
+            else None
         )
         self.addAsyncCleanup(self.reports.stop)
 
@@ -217,7 +224,10 @@ class ReportsTests(unittest.IsolatedAsyncioTestCase):
 
     def interaction(self, who, channel, message):
         response = SimpleNamespace(
-            defer=AsyncMock(), send_modal=AsyncMock(), send_message=AsyncMock()
+            defer=AsyncMock(),
+            send_modal=AsyncMock(),
+            send_message=AsyncMock(),
+            edit_message=AsyncMock(),
         )
         response.is_done = lambda: bool(
             response.defer.await_count or response.send_message.await_count
@@ -374,11 +384,15 @@ class ReportsTests(unittest.IsolatedAsyncioTestCase):
             view = competing.response.send_message.await_args.kwargs["view"]
             await self.click(view, "reply_as_team", competing)
             live = competing.response.send_modal.await_args.args[0]
-            await self.reports.send_staff_reply(contact, report, expired.token, expired.sender, "Too late")
+            await self.reports.send_staff_reply(
+                contact, report, expired.token, expired.sender, "Too late"
+            )
             self.assertEqual(self.reports._reply_lock(report).token, live.token)
             self.dm.send.assert_not_awaited()
             await self.reports.close_report(contact, report, "", "")
-            await self.reports.send_staff_reply(competing, report, live.token, live.sender, "Already closed")
+            await self.reports.send_staff_reply(
+                competing, report, live.token, live.sender, "Already closed"
+            )
         self.dm.send.assert_awaited_once()
         self.assertEqual(self.store.report(7, 1)["state"], "closed")
 
@@ -391,7 +405,9 @@ class ReportsTests(unittest.IsolatedAsyncioTestCase):
             await self.click(view, choice, contact)
             form = contact.response.send_modal.await_args.args[0]
             with patch.object(self.service, "tell", new=AsyncMock()):
-                await self.reports.send_staff_reply(contact, report, form.token, form.sender, "Answer")
+                await self.reports.send_staff_reply(
+                    contact, report, form.token, form.sender, "Answer"
+                )
             self.assertIsNone(self.reports._reply_lock(report))
         self.assertIn("A Moderator", self.dm_posts[0].embed.description)
         self.assertIn("Moderation team", self.dm_posts[1].embed.description)
@@ -760,3 +776,182 @@ class ReportsTests(unittest.IsolatedAsyncioTestCase):
                     for post in self.dm_posts
                 )
             )
+
+    async def test_self_deletion_keeps_report_limits_and_moderator_erasure_keeps_reply_route(self):
+        report = await self.publish_report()
+        contact = self.interaction(self.staff, self.channel, self.saved_summary)
+        await self.reports.begin_staff_reply(contact)
+        token = self.reports._reply_lock(report).token
+        await self.reports.send_staff_reply(contact, report, token, "A Moderator", "Staff response")
+        invitation = self.dm_posts[-1]
+        await self.reports.begin_staff_reply(contact)
+        await self.reports.delete_user(self.staff.id, requester="user")
+        self.assertIsNone(self.reports._reply_lock(report))
+        self.assertEqual(self.store.dm_report(invitation.id, self.reporter.id)["number"], 1)
+        with self.store.database.connection() as con:
+            row = con.execute(
+                "SELECT actor_id, sender, content FROM report_messages WHERE kind='moderator'"
+            ).fetchone()
+        self.assertEqual(tuple(row), (None, "Moderation team", ""))
+        self.store.set_block(
+            8, self.reporter.id, self.staff.id, self.now, block=True, reason="private"
+        )
+        accepted_at = report["accepted_at"]
+        await self.reports.delete_user(self.reporter.id, requester="user_strict")
+        self.assertEqual(self.store.eligibility(7, self.reporter.id, accepted_at).state, "open")
+        self.assertEqual(self.store.eligibility(8, self.reporter.id, accepted_at).state, "blocked")
+        self.store.close((7, 1), self.staff.id, accepted_at, outgoing="", note="")
+        self.assertEqual(self.store.eligibility(7, self.reporter.id, accepted_at).state, "limited")
+        await self.reports.delete_user(self.reporter.id, requester="discord_deleted_user")
+        self.assertIsNone(self.store.report(7, 1))
+        self.assertEqual(self.store.eligibility(8, self.reporter.id, accepted_at).state, "ready")
+
+    def test_installed_discord_enforces_nonce_on_json_and_multipart_messages(self):
+        parameters = import_module("discord.http").handle_message_parameters
+        with parameters(content="ready", nonce="nhr-1") as request:
+            self.assertEqual(
+                (request.payload["nonce"], request.payload["enforce_nonce"]), ("nhr-1", True)
+            )
+        file = self.discord.File(io.BytesIO(b"payload"), filename="example.txt")
+        with parameters(files=[file], nonce="nhr-1") as request:
+            payload = json.loads(request.multipart[0]["value"])
+            self.assertEqual((payload["nonce"], payload["enforce_nonce"]), ("nhr-1", True))
+
+    async def test_permanent_mirror_failure_excises_only_that_message_from_delivery(self):
+        await self.publish_report()
+        parts = (self.intake.ReportPart("text to attach", (("payload.bin", b"payload"),)),)
+        reply_session = SimpleNamespace(guild_id=7, user_id=42, number=1)
+        normal_send = self.thread.send.side_effect
+        response = SimpleNamespace(status=413, reason="Request Entity Too Large")
+        self.thread.send.side_effect = self.discord.HTTPException(response, "Too large")
+        status, _, done = await self.reports.submit(reply_session, parts)
+        self.assertEqual((status, done), ("reporter_reply_failed", True))
+        self.assertEqual(self.store.report_mirrors(7, 1), [])
+        self.thread.send.side_effect = normal_send
+        parts = (self.intake.ReportPart("new valid reply", ()),)
+        self.assertEqual(
+            (await self.reports.submit(reply_session, parts))[0], "reporter_reply_received"
+        )
+        self.assertEqual(self.staff_posts[-1].embeds[1].description, "new valid reply")
+
+    async def test_pending_report_releases_missing_or_no_longer_private_destination(self):
+        for state in ("removed", "public"):
+            with self.subTest(state=state):
+                self.store.delete_guild(7)
+                self.store.reserve(7, self.reporter.id, self.channel.id, self.now)
+                self.store.start_summary(7, 1, self.now)
+                self.reports._time = lambda: self.now + 31
+                self.public = state == "public"
+                self.guild.get_channel = (
+                    {self.channel.id: self.channel}.get if self.public else {}.get
+                )
+                self.assertTrue(await self.reports._recover_abandonment((7, 1)))
+                self.assertEqual(
+                    self.store.eligibility(7, self.reporter.id, self.now).state, "ready"
+                )
+
+    async def test_close_continues_after_losing_summary_or_thread_and_strips_fields(self):
+        report = await self.publish_report()
+        contact = self.interaction(self.staff, self.channel, self.saved_summary)
+        response = SimpleNamespace(status=404, reason="Not Found")
+        self.saved_summary.edit.side_effect = self.discord.NotFound(response, "Unknown message")
+        self.guild.get_thread = {}.get
+        self.guild.fetch_channel = AsyncMock(
+            side_effect=self.discord.NotFound(response, "Unknown channel")
+        )
+        await self.reports.close_report(contact, report, "   ", "    ")
+        self.assertEqual(self.store.closures(), [])
+        self.assertEqual(self.store.report_mirrors(7, 1), [])
+        self.assertIsNone(self.dm_posts[-1].content)
+
+    async def test_reply_choice_preserves_deadline_cancels_and_releases_on_permission_loss(self):
+        report = await self.publish_report()
+        contact = self.interaction(self.staff, self.channel, self.saved_summary)
+        await self.reports.begin_staff_reply(contact)
+        reply = self.reports._reply_lock(report)
+        reply.deadline = self.reports._monotonic() + 10
+        choice = contact.response.send_message.await_args.kwargs["view"]
+        await self.click(choice, "reply_as_self", contact)
+        form = contact.response.send_modal.await_args.args[0]
+        self.assertLessEqual(form.timeout, 10)
+        await self.click(choice, "cancel", contact)
+        self.assertIsNone(self.reports._reply_lock(report))
+        contact.response.edit_message.assert_awaited_once()
+        await self.reports.begin_staff_reply(contact)
+        choice = contact.response.send_message.await_args.kwargs["view"]
+        del self.members[self.staff.id]
+        await self.click(choice, "reply_as_team", contact)
+        self.assertIsNone(self.reports._reply_lock(report))
+        self.members[self.staff.id] = self.staff
+        await self.reports.begin_staff_reply(contact)
+        token = self.reports._reply_lock(report).token
+        await self.reports.send_staff_reply(contact, report, token, "A Moderator", "   ")
+        self.assertIsNone(self.reports._reply_lock(report))
+        self.assertEqual(self.dm_posts, [])
+
+    async def test_shortcut_and_reporter_reply_do_not_start_when_dm_router_is_unloaded(self):
+        self.dm_router = None
+        message = SimpleNamespace(id=301, delete=AsyncMock(), content="?report")
+        channel = SimpleNamespace(
+            id=28, permissions_for=lambda _: SimpleNamespace(manage_messages=True)
+        )
+        ctx = SimpleNamespace(
+            guild=self.guild, author=self.reporter, message=message, channel=channel
+        )
+        self.assertEqual(await self.reports.shortcut(ctx), "unavailable")
+        message.delete.assert_awaited_once()
+        interaction = self.interaction(self.reporter, self.dm, message)
+        await self.reports.intake.reply_button(interaction)
+        self.assertIn("unavailable", interaction.response.send_message.await_args.args[0])
+        self.assertEqual(self.dm_posts, [])
+
+    async def test_dispatched_send_time_views_stop_and_global_routing_remains_registered(self):
+        client = self.discord.Client(intents=self.discord.Intents.none())
+        store = client._connection._view_store
+        self.bot.add_view = client.add_view
+        await self.reports.start()
+        original_summary, original_dm = self.channel.send.side_effect, self.dm.send.side_effect
+
+        async def send_summary(**kwargs):
+            result = await original_summary(**kwargs)
+            store.add_view(kwargs["view"], result.id)
+            return result
+
+        async def send_dm(content, **kwargs):
+            result = original_dm(content, **kwargs)
+            store.add_view(kwargs["view"], result.id)
+            return result
+
+        self.channel.send.side_effect = send_summary
+        self.dm.send.side_effect = send_dm
+        report = await self.publish_report()
+        self.assertTrue(self.saved_summary.view.is_finished())
+        contact = self.interaction(self.staff, self.channel, self.saved_summary)
+        await self.reports.begin_staff_reply(contact)
+        token = self.reports._reply_lock(report).token
+        await self.reports.send_staff_reply(contact, report, token, "A Moderator", "A response")
+        self.assertTrue(self.dm_posts[-1].view.is_finished())
+        self.assertEqual(set(store.persistent_views), set(self.reports._views))
+        await self.reports.stop()
+        self.assertEqual(store.persistent_views, [])
+        await client.close()
+
+    async def test_close_archives_remaining_thread_after_summary_is_deleted(self):
+        report = await self.publish_report()
+        contact = self.interaction(self.staff, self.channel, self.saved_summary)
+        response = SimpleNamespace(status=404, reason="Not Found")
+        self.saved_summary.edit.side_effect = self.discord.NotFound(response, "Unknown message")
+        await self.reports.close_report(contact, report, "", "private closure note")
+        self.thread.edit.assert_awaited_with(archived=True, locked=True)
+        self.assertIn(
+            "private closure note",
+            [part.embeds[1].description for part in self.staff_posts if len(part.embeds) > 1],
+        )
+        self.assertEqual(self.store.closures(), [])
+
+    def test_closure_scan_includes_newer_reports_when_many_older_ones_are_paused(self):
+        for number in range(1, 52):
+            self.store.reserve(7, 1000 + number, self.channel.id, self.now)
+            self.store.accept(7, number, self.now)
+            self.store.close((7, number), self.staff.id, self.now + number, outgoing="", note="")
+        self.assertEqual([report["number"] for report in self.store.closures()], list(range(1, 52)))

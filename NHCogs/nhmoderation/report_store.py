@@ -10,6 +10,8 @@ from uuid import uuid4
 
 from ..storage import SQLiteConnectionManager, finish_thread
 
+# Discord message IDs are positive. Zero records a terminal mirror failure.
+MIRROR_UNDELIVERABLE = 0
 LIMITS = ((60, 1), (3600, 2), (86400, 4))
 
 
@@ -261,7 +263,7 @@ class ReportStore:
         with self.database.connection() as con:
             return list(
                 con.execute(
-                    "SELECT * FROM reports WHERE state='closed' AND close_projected=0 ORDER BY closed_at LIMIT 50"
+                    "SELECT * FROM reports WHERE state='closed' AND close_projected=0 ORDER BY closed_at"
                 )
             )
 
@@ -347,6 +349,28 @@ class ReportStore:
         with self.write() as con:
             con.execute("UPDATE report_messages SET mirror_id=? WHERE id=?", (message_id, entry))
 
+    def undeliverable(self, entries):
+        placeholders = ", ".join("?" for _ in entries)
+        with self.database.connection() as con:
+            row = con.execute(
+                f"SELECT 1 FROM report_messages WHERE mirror_id=? AND id IN ({placeholders}) LIMIT 1",
+                (MIRROR_UNDELIVERABLE, *entries),
+            ).fetchone()
+            return row is not None
+
+    def destination_lost(self, key, now):
+        with self.write() as con:
+            con.execute(
+                """UPDATE reports SET state='closed', closed_at=?
+                    WHERE guild_id=? AND number=? AND state='open'""",
+                (now, *key),
+            )
+            con.execute(
+                """UPDATE report_messages SET mirror_id=?
+                    WHERE guild_id=? AND report_number=? AND mirror_id IS NULL""",
+                (MIRROR_UNDELIVERABLE, *key),
+            )
+
     def start_mirror(self, entry, now):
         with self.write() as con:
             con.execute(
@@ -422,11 +446,23 @@ class ReportStore:
                 )
             )
 
-    def delete_user(self, user_id):
+    def delete_user(self, user_id, *, requester, team_label):
         with self.write() as con:
-            con.execute("DELETE FROM reports WHERE reporter_id=?", (user_id,))
-            con.execute("DELETE FROM report_messages WHERE actor_id=?", (user_id,))
-            con.execute("DELETE FROM report_block_events WHERE user_id=?", (user_id,))
+            if requester in {"owner", "discord_deleted_user"}:
+                con.execute("DELETE FROM reports WHERE reporter_id=?", (user_id,))
+                con.execute("DELETE FROM report_block_events WHERE user_id=?", (user_id,))
+            elif requester not in {"user", "user_strict"}:
+                raise ValueError(f"Unknown data requester {requester!r}")
+            con.execute(
+                "DELETE FROM report_message_files WHERE message_id IN (SELECT id FROM report_messages WHERE actor_id=?)",
+                (user_id,),
+            )
+            con.execute(
+                """UPDATE report_messages SET actor_id=NULL, content='',
+                    sender=CASE WHEN kind='moderator' THEN ? ELSE sender END
+                    WHERE actor_id=?""",
+                (team_label, user_id),
+            )
             con.execute(
                 "UPDATE report_block_events SET moderator_id=NULL, reason=NULL WHERE moderator_id=?",
                 (user_id,),

@@ -323,6 +323,9 @@ class ReportIntake:
         if interaction.guild is not None or interaction.message is None:
             await tell(interaction, "stale")
             return
+        if not self.reports.dm_available:
+            await tell(interaction, "unavailable")
+            return
         await interaction.response.defer(ephemeral=True)
         report = await self.reports.store.io(
             self.reports.store.dm_report,
@@ -404,7 +407,7 @@ class ReportIntake:
             session.channel, report_text("preview_title", target=self._target(session))
         )
         for part in session.parts:
-            if part.content:
+            if part.content.strip():
                 for start in range(0, len(part.content), 2000):
                     await self._send(session.channel, part.content[start : start + 2000])
             if part.attachments:
@@ -486,8 +489,10 @@ class ReportIntake:
         except (*DISCORD_REQUEST_ERRORS, ValueError):
             await tell(interaction, "files_failed")
             return False
+        if self.sessions.get(session.user_id) is not session:
+            return False
         key, fields, accepted = await self.reports.submit(session, parts)
-        if accepted:
+        if accepted or key == "closed":
             self._forget(session)
             await self._disable(session)
         try:

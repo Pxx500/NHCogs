@@ -19,7 +19,7 @@ from ..command_reply import channel_is_private
 from ..discord_admission import Priority, for_bot
 from ..storage import finish_worker
 from .report_intake import ReportIntake
-from .report_store import ReportEligibility, ReportStore
+from .report_store import MIRROR_UNDELIVERABLE, ReportEligibility, ReportStore
 from .report_views import (
     NO_MENTIONS,
     CloseReportForm,
@@ -52,6 +52,10 @@ DISCORD_REQUEST_ERRORS = (discord.HTTPException, OSError, asyncio.TimeoutError)
 
 class DestinationUnavailable(Exception):
     """Report projection is paused until its destination can be safely used."""
+
+
+class DestinationGone(DestinationUnavailable):
+    """The saved report destination was deleted."""
 
 
 def report_channel_private(guild, channel):
@@ -131,6 +135,10 @@ class Reports:
         return self._running
 
     @property
+    def dm_available(self):
+        return self._running and self.bot.get_cog("NHMisc") is not None
+
+    @property
     def intake(self):
         if self._intake is None:
             self._intake = ReportIntake(self)
@@ -207,7 +215,10 @@ class Reports:
                 )
             except DISCORD_REQUEST_ERRORS:
                 pass
+        if not self.dm_available:
+            return "unavailable"
         await self.intake.start_shortcut(ctx.guild, ctx.author)
+        return "use_dm"
 
     async def destination(self, guild):
         live_guild = self.bot.get_guild(guild.id)
@@ -231,10 +242,21 @@ class Reports:
             return ReportEligibility("paused")
         return result
 
-    async def delete_user(self, user_id):
+    async def delete_user(self, user_id, *, requester):
         if self._intake is not None:
             self.intake.delete_user(user_id)
-        await self.store.io(self.store.delete_user, user_id)
+        for key, lock in tuple(self._replies.items()):
+            if lock.actor_id == user_id:
+                if lock.sending:
+                    lock.display_name = report_text("deleted_actor")
+                else:
+                    del self._replies[key]
+        await self.store.io(
+            self.store.delete_user,
+            user_id,
+            requester=requester,
+            team_label=report_text("team_name"),
+        )
 
     async def delete_guild(self, guild_id):
         if self._intake is not None:
@@ -285,11 +307,19 @@ class Reports:
             ids = await self.store.io(self.store.add_reporter_messages, report, parts, self._time())
             if not ids:
                 return "closed", {}, False
-            if await self._mirror_report(report):
-                return "reporter_reply_received", fields, True
-            return "reporter_reply_retry", fields, True
+            complete = await self._mirror_report(report)
+            if await self.store.io(self.store.undeliverable, ids):
+                return "reporter_reply_failed", fields, True
+            return ("reporter_reply_received" if complete else "reporter_reply_retry"), fields, True
 
     async def _live_thread(self, report):
+        guild = self.bot.get_guild(report["guild_id"])
+        if (
+            guild is not None
+            and not guild.unavailable
+            and guild.get_channel(report["channel_id"]) is None
+        ):
+            raise DestinationGone
         parent = self._parent(report["guild_id"], report["channel_id"])
         if parent is None or not report["thread_id"]:
             raise DestinationUnavailable
@@ -328,17 +358,20 @@ class Reports:
                     if self._parent(report["guild_id"], report["channel_id"]) is None:
                         await self.store.io(self.store.start_summary, *key, None)
                         raise DestinationUnavailable
+                    view = StaffReportView()
                     try:
                         return await destination.send(
                             embed=self._summary(report, "open"),
                             allowed_mentions=NO_MENTIONS,
-                            view=StaffReportView(),
+                            view=view,
                             nonce=report["summary_marker"],
                         )
                     except discord.HTTPException as error:
                         if self._definite_http_failure(error):
                             await self.store.io(self.store.start_summary, *key, None)
                         raise
+                    finally:
+                        view.stop()
 
                 summary = await for_bot(self.bot).run_message(
                     Priority.REPLY, report["channel_id"], publish
@@ -392,45 +425,59 @@ class Reports:
     async def _abandon(self, report):
         guild = self.bot.get_guild(report["guild_id"])
         channel = guild.get_channel(report["channel_id"]) if guild else None
+        has_projection = report["summary_id"] or report["summary_started_at"] is not None
+        if has_projection and (guild is None or guild.unavailable):
+            return False
+        if has_projection and channel is not None:
+            try:
+                cleaned = await self._delete_abandoned_projection(report, guild, channel)
+            except (discord.Forbidden, DestinationUnavailable):
+                return await self._release_obsolete_intake(report)
+            except DISCORD_REQUEST_ERRORS:
+                return False
+            if not cleaned:
+                return False
+        await self.store.io(self.store.abandon, *self._key(report))
+        return True
+
+    async def _delete_abandoned_projection(self, report, guild, channel):
         summary_id, recorded_thread_id = report["summary_id"], report["thread_id"]
         started_at = report["summary_started_at"]
-        if channel is None and (summary_id or started_at is not None):
-            return False
+        if summary_id is None and started_at is not None:
+            marker = report_text("summary_reference", reference=report["summary_marker"])
+            summary_id = await self._find_receipt(report, channel, marker, started_at)
+            if summary_id is None:
+                return started_at + MIRROR_NONCE_SECONDS <= self._time()
         gate = for_bot(self.bot)
         try:
-            if summary_id is None and started_at is not None:
-                marker = report_text("summary_reference", reference=report["summary_marker"])
-                summary_id = await self._find_receipt(report, channel, marker, started_at)
-                if summary_id is None and started_at + MIRROR_NONCE_SECONDS > self._time():
-                    return False
-            if summary_id:
-                # A starter message and its discussion thread share the same snowflake
-                thread_id = recorded_thread_id or summary_id
-                thread = guild.get_thread(thread_id)
-                if thread is None and (recorded_thread_id or report["summary_id"]):
-                    thread = await gate.run_scoped(
-                        Priority.BACKGROUND,
-                        ("fetch-channel", thread_id),
-                        guild.fetch_channel,
-                        thread_id,
-                    )
-                if isinstance(thread, discord.Thread) and thread.parent_id == channel.id:
-                    await gate.run_scoped(
-                        Priority.BACKGROUND, ("delete-channel", thread.id), thread.delete
-                    )
-        except discord.NotFound:
-            pass
-        except (*DISCORD_REQUEST_ERRORS, DestinationUnavailable):
-            return False
-        try:
-            if summary_id:
-                message = channel.get_partial_message(summary_id)
+            # A starter message and its discussion thread share the same snowflake
+            thread_id = recorded_thread_id or summary_id
+            thread = guild.get_thread(thread_id)
+            if thread is None and (recorded_thread_id or report["summary_id"]):
+                thread = await gate.run_scoped(
+                    Priority.BACKGROUND,
+                    ("fetch-channel", thread_id),
+                    guild.fetch_channel,
+                    thread_id,
+                )
+            if isinstance(thread, discord.Thread) and thread.parent_id == channel.id:
                 await gate.run_scoped(
-                    Priority.BACKGROUND, ("delete-message", channel.id), message.delete
+                    Priority.BACKGROUND, ("delete-channel", thread.id), thread.delete
                 )
         except discord.NotFound:
             pass
-        except DISCORD_REQUEST_ERRORS:
+        try:
+            message = channel.get_partial_message(summary_id)
+            await gate.run_scoped(
+                Priority.BACKGROUND, ("delete-message", channel.id), message.delete
+            )
+        except discord.NotFound:
+            pass
+        return True
+
+    async def _release_obsolete_intake(self, report):
+        last_attempt = report["summary_started_at"] or report["created_at"]
+        if self._time() < last_attempt + MIRROR_NONCE_SECONDS:
             return False
         await self.store.io(self.store.abandon, *self._key(report))
         return True
@@ -479,11 +526,9 @@ class Reports:
 
     async def _mirror_one(self, report, entry, *, intake=False):
         pending = await self.store.io(self.store.mirror, entry)
-        if pending is None:
-            return True
+        if pending is None or pending[0]["delivery"] == "sending":
+            return pending is None
         row, files = pending
-        if row["delivery"] == "sending":
-            return False
         marker = report_text("mirror_reference", number=entry)
         try:
             thread = await self._live_thread(report)
@@ -500,21 +545,21 @@ class Reports:
                 moderator=f"<@{row['actor_id']}>"
                 if row["actor_id"]
                 else report_text("deleted_actor"),
-                sender=row["sender"],
+                sender=discord.utils.escape_markdown(row["sender"]) if row["sender"] else None,
             )
             footer = marker
             if row["delivery"] in {"failed", "uncertain"}:
                 outcome = report_text("mirror_" + row["delivery"])
                 footer = f"{outcome} | {marker}"
             embeds = [discord.Embed(description=heading).set_footer(text=footer)]
-            if row["content"]:
+            if row["content"].strip():
                 embeds.append(discord.Embed(description=row["content"]))
 
             async def reopen():
                 self._require_thread_parent(report, thread)
                 return await thread.edit(archived=False)
 
-            if thread.archived and not thread.locked:
+            if thread.archived:
                 thread = await for_bot(self.bot).run_scoped(
                     Priority.REPLY,
                     ("edit-thread", thread.id),
@@ -525,7 +570,7 @@ class Reports:
                 if intake:
                     await self._active_destination(report)
                 self._require_thread_parent(report, thread)
-                if thread.archived or thread.locked:
+                if thread.archived:
                     raise DestinationUnavailable
                 uploads = [
                     discord.File(io.BytesIO(file["content"]), filename=file["filename"])
@@ -544,6 +589,18 @@ class Reports:
 
             await self.store.io(self.store.start_mirror, entry, self._time())
             mirror = await for_bot(self.bot).run_message(Priority.REPLY, thread.id, publish)
+        except (DestinationGone, discord.NotFound):
+            if not intake:
+                await self.store.io(self.store.destination_lost, self._key(report), self._time())
+            return not intake
+        except discord.HTTPException as error:
+            terminal = not intake and error.status in {
+                HTTPStatus.BAD_REQUEST,
+                HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+            }
+            if terminal:
+                await self.store.io(self.store.record_mirror, entry, MIRROR_UNDELIVERABLE)
+            return terminal
         except (*DISCORD_REQUEST_ERRORS, DestinationUnavailable):
             return False
         await self.store.io(self.store.record_mirror, entry, mirror.id)
@@ -629,10 +686,10 @@ class Reports:
             await tell(interaction, "reply_expired")
             return
         if not await self._staff_can_act(interaction, report):
+            self._release_reply(report, token)
             await tell(interaction, "forbidden")
             return
         lock.form_open = True
-        lock.deadline = self._monotonic() + REPLY_SECONDS
         sender = interaction.user.display_name if signed else report_text("team_name")
         try:
             await interaction.response.send_modal(
@@ -644,6 +701,19 @@ class Reports:
             self._release_reply(report, token)
             raise
 
+    async def cancel_staff_reply(self, interaction, report, token):
+        lock = self._reply_lock(report)
+        if (
+            lock is None
+            or lock.token != token
+            or lock.actor_id != interaction.user.id
+            or lock.sending
+        ):
+            await tell(interaction, "reply_expired")
+            return
+        self._release_reply(report, token)
+        await interaction.response.edit_message(content=report_text("cancelled"), view=None)
+
     async def send_staff_reply(self, interaction, report, token, sender, body):
         lock = self._reply_lock(report)
         if (
@@ -653,6 +723,11 @@ class Reports:
             or lock.sending
         ):
             await tell(interaction, "reply_expired")
+            return
+        body = body.strip()
+        if not body:
+            self._release_reply(report, token)
+            await tell(interaction, "empty_staff_reply")
             return
         lock.sending = True
         try:
@@ -698,7 +773,7 @@ class Reports:
 
     async def close_report(self, interaction, report, outgoing, note):
         await interaction.response.defer(ephemeral=True)
-        key = await self._finish(self._close(interaction, report, outgoing, note))
+        key = await self._finish(self._close(interaction, report, outgoing.strip(), note.strip()))
         await tell(interaction, key)
 
     async def _close(self, interaction, report, outgoing, note):
@@ -759,13 +834,18 @@ class Reports:
             async def publish():
                 if not await self._staff_can_act(interaction, report):
                     raise DestinationUnavailable
-                return await channel.send(
-                    body or None,
-                    embed=embed,
-                    allowed_mentions=NO_MENTIONS,
-                    nonce=f"nhr-dm-{entry}",
-                    view=ReporterReplyView() if sender is not None else None,
-                )
+                view = ReporterReplyView() if sender is not None else None
+                try:
+                    return await channel.send(
+                        body or None,
+                        embed=embed,
+                        allowed_mentions=NO_MENTIONS,
+                        nonce=f"nhr-dm-{entry}",
+                        view=view,
+                    )
+                finally:
+                    if view is not None:
+                        view.stop()
 
             message = await gate.run_message(Priority.REPLY, channel.id, publish)
         except DestinationUnavailable:
@@ -786,6 +866,13 @@ class Reports:
         try:
 
             async def update_summary():
+                guild = self.bot.get_guild(report["guild_id"])
+                if (
+                    guild is not None
+                    and not guild.unavailable
+                    and guild.get_channel(report["channel_id"]) is None
+                ):
+                    raise DestinationGone
                 channel = self._parent(report["guild_id"], report["channel_id"])
                 if channel is None:
                     raise DestinationUnavailable
@@ -795,15 +882,20 @@ class Reports:
                     allowed_mentions=NO_MENTIONS,
                 )
 
-            await gate.run_scoped(
-                Priority.REPLY, ("edit-message", report["channel_id"]), update_summary
-            )
+            try:
+                await gate.run_scoped(
+                    Priority.REPLY, ("edit-message", report["channel_id"]), update_summary
+                )
+            except discord.NotFound:
+                pass
             if not await self._mirror_report(report):
                 return False
             thread = await self._live_thread(report)
             await gate.run_scoped(
                 Priority.REPLY, ("edit-thread", thread.id), thread.edit, archived=True, locked=True
             )
+        except (DestinationGone, discord.NotFound):
+            await self.store.io(self.store.destination_lost, self._key(report), self._time())
         except (*DISCORD_REQUEST_ERRORS, DestinationUnavailable):
             return False
         await self.store.io(self.store.close_projected, *self._key(report))
