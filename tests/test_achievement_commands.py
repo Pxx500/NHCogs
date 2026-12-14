@@ -447,7 +447,7 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
 
         log_error.assert_called_once()
 
-    async def test_startup_requests_initialization_without_importing_roles(self):
+    async def test_startup_requests_initialization_only_with_a_destination(self):
         guild = SimpleNamespace(id=1)
         store = SimpleNamespace(
             is_bootstrapped=mock.AsyncMock(return_value=False),
@@ -456,8 +456,10 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
         cog = object.__new__(nhmisc.NHMisc)
         cog.bot = SimpleNamespace(
             wait_until_ready=mock.AsyncMock(),
-            guilds=(guild,),
+            guilds=(SimpleNamespace(id=2), guild),
         )
+        cog._support = make_support(cog.bot, SimpleNamespace(), module=nhmisc)
+        await cog._support.config.guild(guild).error_channel.set(42)
         cog._role_analytics = SimpleNamespace(
             reconcile_enabled_guilds=mock.AsyncMock()
         )

@@ -751,6 +751,7 @@ initial synchronization, member and role events keep the database current. The b
 reconciles enabled guilds after startup, after a resumed gateway session, and once every
 24 hours. A manual `rolesync` forces an immediate reconciliation.
 
+On startup, servers with an operational error channel receive a reminder if achievements still need initialization.
 After installing the achievement system, configure the shared operational error channel
 and run this command in that channel:
 

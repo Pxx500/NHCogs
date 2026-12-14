@@ -1397,14 +1397,14 @@ class NHMisc(commands.Cog):
         try:
             await self._role_analytics.reconcile_enabled_guilds(tuple(self.bot.guilds))
             for guild in self.bot.guilds:
-                if not await self._achievement_store.is_bootstrapped(guild.id):
+                if await self._achievement_store.is_bootstrapped(guild.id):
+                    await self._reconcile_achievement_roles_for_guild(guild)
+                elif await self._support.config.guild(guild).error_channel() is not None:
                     await self._send_error_notice(
                         guild,
                         discord_text('nhmisc.achievement_initialization_is_required_the_achievement_database'),
                         ping=False,
                     )
-                    continue
-                await self._reconcile_achievement_roles_for_guild(guild)
         except Exception as error:
             log.exception("Failed to reconcile role analytics on startup")
             await self._report_operational_error_for_guilds(

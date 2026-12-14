@@ -78,7 +78,7 @@ Then reconcile the stored case evidence, Discord ban and unban audit entries, an
 ```
 
 The import is idempotent and can be retried. Discord audit history is retained for a limited time, so old actions missing from Red ModLog may not be recoverable.
-The migration report and `[p]nhmod status` record when a historical coverage gap is possible. This diagnostic is not shown on BanChart.
+The migration report records whether historical coverage may be incomplete.
 
 ## Offline Red case import
 
@@ -176,9 +176,12 @@ The following settings require Manage Messages and a private channel.
 
 | Command | What it does |
 | --- | --- |
-| `[p]nhmod ban` | Show the default message cleanup and the available setting forms |
+| `[p]nhmod ban` | Show the default message cleanup, custom reply count and available settings |
 | `[p]nhmod ban days` | Show the current default (0 days on a new guild) |
 | `[p]nhmod ban days <days>` | Set the default message cleanup for `ban`, `massban` and `tempban` to 0–7 days |
+| `[p]nhmod ban replies` | Show the numbered replies for this server or the default `User banned` when the list is empty |
+| `[p]nhmod ban replies add <text>` | Add a reply of up to 1,024 characters. Each successful `[p]ban` sends one random entry in the command channel with mentions and link previews suppressed |
+| `[p]nhmod ban replies remove <number>` | Remove the entry at this position. The list renumbers and removing the last entry restores `User banned` |
 | `[p]nhmod invite` | Show the configured return URL |
 | `[p]nhmod invite <url>` | Save a return URL for moderation DMs |
 | `[p]nhmod invite clear` | Remove the configured return URL |
@@ -284,7 +287,7 @@ Names are resolved only from the Discord cache. The command does not call `fetch
 | `[p]nhmod` | Show the transparency channel and the NHModeration command overview |
 | `[p]nhmod transparency` | Show the channel and how to change it |
 | `[p]nhmod transparency <channel\|clear>` | Set the channel or pause updates with `clear`. Moderators can still record corrections while paused |
-| `[p]nhmod status` | Show private migration, historical coverage, synchronization, and schedule health |
+| `[p]nhmod status` | Show migration and sync status privately, with the last sync and weekly reconciliation times in your local time zone |
 | `[p]nhmod audit` | Show audit commands and, in private channels, one row per event with its status, destination and format overrides, followed by ignored entries |
 | `[p]nhmod audit queue` | In a private channel, show this server’s waiting and held post counts, oldest age, pending data size, entries rejected since reload and the previous role queue count. If storage is unavailable, show the intake rejection count since reload |
 | `[p]nhmod audit toggle <true\|false> <events...>` | Turn logging for selected events on or off |

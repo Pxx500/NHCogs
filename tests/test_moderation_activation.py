@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import mock
 
-from tests.harness import _isolated_honeypot_modules
+from tests.test_nhmoderation_cog import loaded_nhmoderation
 
 GUILD = 10
 BOT = 123
@@ -24,7 +24,7 @@ class ModerationActivationTests(unittest.IsolatedAsyncioTestCase):
         self.settings = self.root / "settings"
         stack = ExitStack()
         self.addCleanup(stack.close)
-        stack.enter_context(_isolated_honeypot_modules(self.root))
+        stack.enter_context(loaded_nhmoderation())
         self.module = importlib.reload(importlib.import_module("tools.import_moderation"))
 
     def source(self, *, role=75, duration=3600.0, days=2):

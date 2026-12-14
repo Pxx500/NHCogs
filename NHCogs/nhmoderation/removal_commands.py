@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import random
 import re
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
@@ -10,7 +11,7 @@ import discord
 from redbot.core import commands
 
 from ..command_feedback import send_command_feedback, user_facing_command_message
-from ..command_overview import group_overview_is_private, public_usage
+from ..command_overview import MAX_FIELD_VALUE_LENGTH, group_overview_is_private, public_usage
 from ..command_reply import send_private_reply, send_reply
 from ..discord_admission import Priority, for_bot
 from ..messages import message
@@ -28,6 +29,7 @@ INTEGER = re.compile(r"[+-]?[0-9]+")
 MAX_INVITE_URL_LENGTH = 512
 SETTING_DEFAULTS = {
     "ban_days": DEFAULT_BAN_DAYS,
+    "ban_replies": [],
     "invite_url": None,
     "dm_enabled": True,
     "dm_showmoderator": True,
@@ -127,7 +129,12 @@ async def run_removal(cog, ctx, action: str, user: str, arguments: str, *, durat
         default_days = await current_setting(cog, ctx.guild, "ban_days")
         days, reason = parse_ban_arguments(arguments, default_days)
     await _execute(ctx, cog.sanctions, action, user_id, reason=reason, days=days, expires_at=expires_at)
-    await send_reply(ctx, message(f"removal.success.{action}"), allowed_mentions=discord.AllowedMentions.none())
+    reply = message(f"removal.success.{action}")
+    if action == "ban":
+        replies = await cog.config.guild(ctx.guild).ban_replies()
+        if replies:
+            reply = random.choice(replies)
+    await send_reply(ctx, reply, allowed_mentions=discord.AllowedMentions.none(), suppress_embeds=True)
 
 
 async def run_massban(cog, ctx, user: str, arguments: str) -> None:
@@ -172,6 +179,8 @@ def setting_display(key: str, value) -> str:
         if value == 1:
             return message("removal.days_one")
         return message("removal.days_value", days=value)
+    if key == "ban_replies":
+        return str(len(value))
     if key == "invite_url":
         return f"<{value}>" if value else message("removal.not_configured")
     return message("removal.enabled") if value else message("removal.disabled")
@@ -180,6 +189,31 @@ def setting_display(key: str, value) -> str:
 async def setting_fields(cog, guild: discord.Guild, *keys: str) -> list[tuple[str, str]]:
     return [(message(f"removal.setting.{key}"), setting_display(key, await current_setting(cog, guild, key)))
             for key in keys]
+
+
+async def add_ban_reply(cog, ctx, text: str) -> None:
+    cog._require_private_channel(ctx)
+    text = text.strip()
+    if not text or len(text) > MAX_FIELD_VALUE_LENGTH:
+        raise commands.BadArgument(message("removal.reply_length", maximum=MAX_FIELD_VALUE_LENGTH))
+    async with cog.config.guild(ctx.guild).ban_replies() as replies:
+        if text in replies:
+            raise commands.BadArgument(message("removal.reply_duplicate", number=replies.index(text) + 1))
+        replies.append(text)
+        result = message("removal.reply_added", number=len(replies))
+    await send_private_reply(ctx, result, allowed_mentions=discord.AllowedMentions.none())
+
+
+async def remove_ban_reply(cog, ctx, number: int) -> None:
+    cog._require_private_channel(ctx)
+    async with cog.config.guild(ctx.guild).ban_replies() as replies:
+        if not 1 <= number <= len(replies):
+            raise commands.BadArgument(message("removal.reply_unknown", prefix=ctx.clean_prefix))
+        replies.pop(number - 1)
+        result = message("removal.reply_removed", number=number)
+        if not replies:
+            result = message("removal.reply_reset", default=message("removal.success.ban"))
+    await send_private_reply(ctx, result, allowed_mentions=discord.AllowedMentions.none())
 
 
 async def configure_setting(cog, ctx, key: str, argument: str | bool | None) -> None:
