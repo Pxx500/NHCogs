@@ -502,6 +502,12 @@ class AuditAttributionTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(positions, sorted(positions))
                     self.assertEqual("private-argument" in body, not public)
 
+    async def test_report_command_stays_out_of_command_audit_intake(self):
+        ctx = SimpleNamespace(guild=self.guild, command=SimpleNamespace(qualified_name="report"))
+        with patch.object(self.subject.audit, "event", new_callable=AsyncMock) as event:
+            await self.subject.on_audit_command(ctx)
+        event.assert_not_called()
+
     async def test_public_log_warns_when_its_scope_changes(self):
         self.channel.permissions_for = lambda _: SimpleNamespace(view_channel=True)
         ctx = SimpleNamespace(bot=SimpleNamespace(), guild=self.guild, send=AsyncMock())
@@ -665,7 +671,7 @@ class AuditAttributionTests(unittest.IsolatedAsyncioTestCase):
         self.subject.report_operational_error = AsyncMock()
         before = SimpleNamespace(guild=self.guild, author=SimpleNamespace(id=30, bot=False),
                                  channel=self.channel, content="private original")
-        after = SimpleNamespace(content="private revision")
+        after = SimpleNamespace(id=40, content="private revision")
         with self.assertLogs("red.NHModeration.audit", level="WARNING") as messages:
             await self.subject.on_audit_message_edit(before, after)
         self.assertIn("Skipped message edit audit", messages.output[0])

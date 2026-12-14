@@ -8,7 +8,8 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import mock
 
-from tests.harness import _Bot, _isolated_honeypot_modules, _operational_support
+from tests.harness import _isolated_honeypot_modules, _operational_support
+from tests.honeypot_sanction_fakes import SanctionBot, unknown_member
 from tests.test_joinwatch_rejoin import _RawGuildConfig
 
 
@@ -69,7 +70,7 @@ class PunitiveEffectPolicyTests(unittest.IsolatedAsyncioTestCase):
                     ModerationOrigin,
                 )
 
-                cog = honeypot.Honeypot(_Bot(), _operational_support())
+                cog = honeypot.Honeypot(SanctionBot(), _operational_support())
                 current_config = SimpleNamespace(
                     all=mock.AsyncMock(return_value={"dry_run": True})
                 )
@@ -91,8 +92,6 @@ class PunitiveEffectPolicyTests(unittest.IsolatedAsyncioTestCase):
                     ban=mock.AsyncMock(),
                     kick=mock.AsyncMock(),
                 )
-                modlog_create_case = mock.AsyncMock()
-                honeypot.detection.modlog.create_case = modlog_create_case
                 stale_settings = honeypot.GuildSettings.from_mapping(
                     {"dry_run": False}
                 )
@@ -100,8 +99,8 @@ class PunitiveEffectPolicyTests(unittest.IsolatedAsyncioTestCase):
                 result = await cog._execute_action(
                     guild,
                     member,
-                    datetime.now(timezone.utc),
                     stale_settings,
+                    request_id="stale-config-test",
                     reason="Punishment safety test",
                     origin=ModerationOrigin.AUTOMATIC,
                     action=action,
@@ -109,7 +108,7 @@ class PunitiveEffectPolicyTests(unittest.IsolatedAsyncioTestCase):
 
                 member.ban.assert_not_awaited()
                 member.kick.assert_not_awaited()
-                modlog_create_case.assert_not_awaited()
+                cog.sanctions.execute.assert_not_awaited()
                 self.assertEqual(result.status, EffectStatus.PLANNED)
 
     async def test_current_dry_run_blocks_ban_with_stale_settings(self):
@@ -126,7 +125,7 @@ class PunitiveEffectPolicyTests(unittest.IsolatedAsyncioTestCase):
                     ModerationOrigin,
                 )
 
-                cog = honeypot.Honeypot(_Bot(), _operational_support())
+                cog = honeypot.Honeypot(SanctionBot(), _operational_support())
                 current_config = SimpleNamespace(
                     all=mock.AsyncMock(return_value={"dry_run": False})
                 )
@@ -138,12 +137,10 @@ class PunitiveEffectPolicyTests(unittest.IsolatedAsyncioTestCase):
                 cog._missing_action_permission = mock.Mock(return_value=None)
                 cog._schedule_post_ban_sweep = mock.Mock()
                 honeypot.detection._activate_forward_purge = mock.Mock()
-                honeypot.detection.modlog.create_case = mock.AsyncMock()
+
                 guild = SimpleNamespace(id=10, me=SimpleNamespace(id=11))
                 member = SimpleNamespace(id=20, ban=mock.AsyncMock())
                 settings = honeypot.GuildSettings.from_mapping({"dry_run": False})
-                occurred_at = datetime(2026, 8, 19, 20, tzinfo=timezone.utc)
-
                 for origin, metric in (
                     (ModerationOrigin.AUTOMATIC, "automated_bans"),
                     (ModerationOrigin.MANUAL, "manual_bans"),
@@ -153,8 +150,8 @@ class PunitiveEffectPolicyTests(unittest.IsolatedAsyncioTestCase):
                         result = await cog._execute_action(
                             guild,
                             member,
-                            occurred_at,
                             settings,
+                            request_id=f"ban-test:{origin.value}",
                             reason="Punishment safety test",
                             action="ban",
                             origin=origin,
@@ -170,7 +167,7 @@ class PunitiveEffectPolicyTests(unittest.IsolatedAsyncioTestCase):
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
                 from NHCogs.honeypot.effects import ModerationOrigin  # noqa: PLC0415
 
-                cog = honeypot.Honeypot(_Bot(), _operational_support())
+                cog = honeypot.Honeypot(SanctionBot(), _operational_support())
                 current_config = SimpleNamespace(
                     all=mock.AsyncMock(return_value={"dry_run": False})
                 )
@@ -192,8 +189,8 @@ class PunitiveEffectPolicyTests(unittest.IsolatedAsyncioTestCase):
                     await cog._execute_action(
                         guild,
                         member,
-                        datetime(2026, 8, 19, 20, tzinfo=timezone.utc),
                         settings,
+                        request_id="ban-stat-test",
                         reason="Punishment safety test",
                         action="ban",
                         origin=ModerationOrigin.AUTOMATIC,
@@ -204,7 +201,7 @@ class PunitiveEffectPolicyTests(unittest.IsolatedAsyncioTestCase):
                     guild, mock.ANY, "automated_bans"
                 )
 
-    async def test_successful_kick_fail_warning_keeps_failed_effect_status(self):
+    async def test_successful_kick_fail_warning_has_distinct_effect_status(self):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
                 from NHCogs.honeypot.effects import (  # noqa: PLC0415
@@ -212,7 +209,7 @@ class PunitiveEffectPolicyTests(unittest.IsolatedAsyncioTestCase):
                     ModerationOrigin,
                 )
 
-                cog = honeypot.Honeypot(_Bot(), _operational_support())
+                cog = honeypot.Honeypot(SanctionBot(), _operational_support())
                 current_config = SimpleNamespace(
                     all=mock.AsyncMock(return_value={"dry_run": False})
                 )
@@ -222,21 +219,15 @@ class PunitiveEffectPolicyTests(unittest.IsolatedAsyncioTestCase):
                 cog._increment_stat = mock.AsyncMock()
                 cog._missing_action_permission = mock.Mock(return_value=None)
                 cog._deactivate_forward_purge = mock.Mock()
-                cog._get_user_or_object = mock.AsyncMock()
                 honeypot.detection._activate_forward_purge = mock.Mock()
 
                 guild = SimpleNamespace(id=10, me=SimpleNamespace(id=11))
                 member = SimpleNamespace(
                     id=20,
                     kick=mock.AsyncMock(
-                        side_effect=honeypot.discord.NotFound(
-                            "kick target missing"
-                        )
+                        side_effect=unknown_member(honeypot.discord)
                     ),
                 )
-                cog._get_user_or_object.return_value = member
-                modlog_create_case = mock.AsyncMock()
-                honeypot.modlog.create_case = modlog_create_case
                 settings = honeypot.GuildSettings.from_mapping(
                     {
                         "automated_kick_fail_warning": True,
@@ -247,17 +238,64 @@ class PunitiveEffectPolicyTests(unittest.IsolatedAsyncioTestCase):
                 result = await cog._execute_action(
                     guild,
                     member,
-                    datetime.now(timezone.utc),
                     settings,
+                    request_id="kick-test",
                     reason="Punishment safety test",
                     origin=ModerationOrigin.AUTOMATIC,
                     action="kick",
                 )
 
                 member.kick.assert_awaited_once()
-                modlog_create_case.assert_awaited_once()
+                warning = cog.sanctions.execute.await_args.kwargs
+                self.assertEqual((warning["action"], warning["points"], warning["request_id"]),
+                                 ("warning", 0, "kick-test:kick-avoidance"))
+                self.assertEqual(warning["target"].id, member.id)
+                self.assertEqual(result.case_number, 1)
                 self.assertIsNone(result.failed_message)
-                self.assertEqual(result.status, EffectStatus.FAILED)
+                self.assertEqual(result.status, EffectStatus.KICK_AVOIDANCE_WARNING)
+
+    async def test_unrelated_not_found_and_disabled_warning_do_not_create_case(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
+            cog = honeypot.Honeypot(SanctionBot(), _operational_support())
+            cog._punitive_effect_allowed = mock.AsyncMock(return_value=True)
+            cog._missing_action_permission = mock.Mock(return_value=None)
+            cog._increment_stat = mock.AsyncMock()
+            cog._deactivate_forward_purge = mock.Mock()
+            honeypot.detection._activate_forward_purge = mock.Mock()
+            guild = SimpleNamespace(id=10, me=SimpleNamespace(id=11))
+            for enabled, code, status in (
+                (True, 10004, honeypot.EffectStatus.FAILED),
+                (False, 10007, honeypot.EffectStatus.KICK_MISSING),
+            ):
+                with self.subTest(enabled=enabled, code=code):
+                    error = honeypot.discord.NotFound("Discord rejected the kick")
+                    error.code = code
+                    member = SimpleNamespace(id=20, kick=mock.AsyncMock(side_effect=error))
+                    settings = honeypot.GuildSettings.from_mapping({"automated_kick_fail_warning": enabled})
+                    cog.sanctions.execute.reset_mock()
+                    result = await cog._execute_action(
+                        guild, member, settings, request_id=f"kick-test:{code}",
+                        reason="Punishment safety test", origin=honeypot.ModerationOrigin.AUTOMATIC, action="kick",
+                    )
+                    self.assertIsNone(result.case_number)
+                    self.assertIs(result.status, status)
+                    cog.sanctions.execute.assert_awaited_once()
+                    self.assertEqual(cog.sanctions.execute.await_args.kwargs["action"], "kick")
+
+    async def test_kick_avoidance_preserves_retryable_warning_failure(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
+            cog = honeypot.Honeypot(SanctionBot(), _operational_support())
+            cog._punitive_effect_allowed = mock.AsyncMock(return_value=True)
+            warning = honeypot.ModerationEffectResult(None, "Temporary storage problem", honeypot.EffectStatus.FAILED)
+            cog._create_kick_fail_warning = mock.AsyncMock(return_value=warning)
+            settings = honeypot.GuildSettings.from_mapping({"automated_kick_fail_warning": True})
+            result = await cog._execute_action(
+                SimpleNamespace(id=10), SimpleNamespace(id=20), settings, request_id="kick-test",
+                reason="Punishment safety test", origin=honeypot.ModerationOrigin.AUTOMATIC,
+                action="kick", confirmed_absent=True,
+            )
+            self.assertIs(result, warning)
+            cog.sanctions.execute.assert_not_awaited()
 
 
 class UnknownKickRecoveryTests(unittest.IsolatedAsyncioTestCase):
@@ -268,6 +306,9 @@ class UnknownKickRecoveryTests(unittest.IsolatedAsyncioTestCase):
         *,
         dry_run=False,
         guild_available=True,
+        state="pending",
+        enabled=True,
+        warning_state=None,
     ):
         now = datetime.now(timezone.utc)
         member = SimpleNamespace(
@@ -283,7 +324,7 @@ class UnknownKickRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 member if user_id == member.id else moderator
             ),
         )
-        bot = _Bot()
+        bot = SanctionBot()
         bot.get_guild = lambda guild_id: (
             guild if guild_available and guild_id == guild.id else None
         )
@@ -339,14 +380,12 @@ class UnknownKickRecoveryTests(unittest.IsolatedAsyncioTestCase):
         handler = import_module(
             "NHCogs.honeypot.operations"
         ).OperationHandlerRegistry().resolve(operation_type)
+        bot.test_sanctions.enabled.return_value = enabled
+        bot.test_sanctions.operation_state.side_effect = (
+            lambda _guild, request, _user: warning_state if request.endswith(":kick-avoidance") else state
+        )
 
-        with mock.patch.object(
-            honeypot.modlog,
-            "create_case",
-            new=mock.AsyncMock(),
-            create=True,
-        ):
-            outcome = await handler(cog, context)
+        outcome = await handler(cog, context)
         return outcome, member, case_store
 
     async def _assert_reclaimed_kick_is_terminal(
@@ -395,6 +434,31 @@ class UnknownKickRecoveryTests(unittest.IsolatedAsyncioTestCase):
         await self._assert_reclaimed_kick_is_terminal(
             "moderator_kick", guild_available=False
         )
+
+    async def test_reclaimed_kick_with_missing_or_failed_reservation_remains_retryable(self):
+        for state in (None, "failed"):
+            with self.subTest(state=state), TemporaryDirectory() as directory:
+                with _isolated_honeypot_modules(Path(directory)) as honeypot:
+                    outcome, member, case_store = await self._run_reclaimed_kick(
+                        honeypot, honeypot.OperationType.MODERATION_ACTION, state=state,
+                    )
+                    self.assertEqual(outcome.result, "kick")
+                    case_store.mark_case_needs_attention.assert_not_called()
+                    member.kick.assert_awaited_once()
+
+    async def test_reclaimed_moderator_kick_recovers_committed_warning(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
+            outcome, member, case_store = await self._run_reclaimed_kick(
+                honeypot, honeypot.OperationType.MODERATOR_KICK, state="failed", warning_state="done",
+            )
+            self.assertEqual(outcome.result, "kick_avoidance_warning")
+            member.kick.assert_not_awaited()
+            case_store.mark_case_needs_attention.assert_not_called()
+
+    async def test_reclaimed_kick_waits_for_sanctions_activation(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
+            with self.assertRaisesRegex(RuntimeError, "NHModeration punishments are unavailable"):
+                await self._run_reclaimed_kick(honeypot, honeypot.OperationType.MODERATOR_KICK, enabled=False)
 
 
 class JoinwatchDryRunTests(unittest.IsolatedAsyncioTestCase):
@@ -459,7 +523,7 @@ class JoinwatchDryRunTests(unittest.IsolatedAsyncioTestCase):
                     joinwatch_pending_roles=lambda: _Store(pending_roles),
                     stats=lambda: _Store(stats),
                 )
-                bot = _Bot()
+                bot = SanctionBot()
                 bot.owner_ids = ()
                 bot.cog_disabled_in_guild = mock.AsyncMock(return_value=False)
                 bot.is_mod = mock.AsyncMock(return_value=False)
@@ -539,7 +603,7 @@ class JoinwatchDryRunTests(unittest.IsolatedAsyncioTestCase):
                     joinwatch_pending_roles=lambda: _Store(pending_roles),
                     stats=lambda: _Store(stats),
                 )
-                bot = _Bot()
+                bot = SanctionBot()
                 bot.guilds = [guild]
                 bot.owner_ids = ()
                 bot.is_mod = mock.AsyncMock(return_value=False)
@@ -632,7 +696,7 @@ class JoinwatchDryRunTests(unittest.IsolatedAsyncioTestCase):
                     stats=lambda: _Store(stats),
                 )
                 moderator_channel = SimpleNamespace(id=500, send=mock.AsyncMock())
-                bot = _Bot()
+                bot = SanctionBot()
                 bot.guilds = [guild]
                 bot.owner_ids = ()
                 bot.is_mod = mock.AsyncMock(return_value=False)
@@ -653,11 +717,6 @@ class JoinwatchDryRunTests(unittest.IsolatedAsyncioTestCase):
                     SimpleNamespace(dark_red=lambda: 0, orange=lambda: 0),
                 ), mock.patch.object(
                     honeypot.discord, "Embed", _FakeEmbed
-                ), mock.patch.object(
-                    honeypot.modlog,
-                    "create_case",
-                    new=mock.AsyncMock(),
-                    create=True,
                 ):
                     await cog.joinwatch_auto_role_loop.function(cog)
 
@@ -715,7 +774,7 @@ class JoinwatchDryRunTests(unittest.IsolatedAsyncioTestCase):
                     all=mock.AsyncMock(side_effect=lambda: raw_config),
                     stats=lambda: _Store(stats),
                 )
-                bot = _Bot()
+                bot = SanctionBot()
                 bot.guilds = [guild]
                 bot.owner_ids = ()
                 bot.is_mod = mock.AsyncMock(return_value=False)
@@ -760,7 +819,7 @@ class BaitRoleSafetyTests(unittest.IsolatedAsyncioTestCase):
         *,
         dry_run: bool,
         discord_failure: bool = False,
-        modlog_failure: bool = False,
+        unconfirmed: bool = False,
     ):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -832,7 +891,7 @@ class BaitRoleSafetyTests(unittest.IsolatedAsyncioTestCase):
             joinwatch_pending_roles=lambda: _Store(pending_roles),
             stats=lambda: _Store(stats),
         )
-        bot = _Bot()
+        bot = SanctionBot()
         bot.owner_ids = ()
         bot.loop = _DiscardingLoop()
         bot.cog_disabled_in_guild = mock.AsyncMock(return_value=False)
@@ -844,59 +903,56 @@ class BaitRoleSafetyTests(unittest.IsolatedAsyncioTestCase):
             guild_from_id=lambda _guild_id: guild_config,
         )
         cog._case_store.initialize()
-        modlog_create_case = mock.AsyncMock(
-            side_effect=(RuntimeError("modlog failed") if modlog_failure else None)
-        )
+        if unconfirmed:
+            bot.test_sanctions.execute.side_effect = bot.test_sanctions.Unconfirmed("Action outcome is unknown")
 
         with mock.patch.object(honeypot.discord, "Embed", _FakeEmbed), mock.patch.object(
             honeypot.discord,
             "Color",
             SimpleNamespace(dark_red=mock.Mock(return_value=None)),
-        ), mock.patch.object(
-            honeypot.modlog,
-            "create_case",
-            modlog_create_case,
-            create=True,
         ):
             await cog.on_member_update(before, after)
 
         moderator_embed = bait_channel.send.await_args.kwargs["embed"]
-        return after, modlog_create_case, moderator_embed
+        return after, bot.test_sanctions, moderator_embed
 
     async def test_current_dry_run_plans_bait_ban(self):
-        member, modlog_create_case, moderator_embed = await self._run_bait_ban(
+        member, sanctions, moderator_embed = await self._run_bait_ban(
             dry_run=True
         )
 
         member.ban.assert_not_awaited()
-        modlog_create_case.assert_not_awaited()
+        sanctions.execute.assert_not_awaited()
         self.assertIn("dry run", moderator_embed.description.lower())
 
-    async def test_failed_bait_ban_reports_failure_without_modlog(self):
-        member, modlog_create_case, moderator_embed = await self._run_bait_ban(
+    async def test_failed_bait_ban_reports_failure_without_a_case(self):
+        member, sanctions, moderator_embed = await self._run_bait_ban(
             dry_run=False,
             discord_failure=True,
         )
 
         member.ban.assert_awaited_once()
-        modlog_create_case.assert_not_awaited()
+        sanctions.execute.assert_awaited_once()
+        call = sanctions.execute.await_args.kwargs
+        self.assertIsNone(await sanctions.completed_case(call["guild"].id, call["request_id"], member.id))
         self.assertIn("failed", moderator_embed.description.lower())
 
     async def test_successful_bait_ban_reports_punishment(self):
-        member, modlog_create_case, moderator_embed = await self._run_bait_ban(
+        member, sanctions, moderator_embed = await self._run_bait_ban(
             dry_run=False
         )
 
         member.ban.assert_awaited_once()
-        modlog_create_case.assert_awaited_once()
+        sanctions.execute.assert_awaited_once()
+        call = sanctions.execute.await_args.kwargs
+        self.assertEqual(await sanctions.completed_case(call["guild"].id, call["request_id"], member.id), 1)
         self.assertIn("was banned", moderator_embed.description.lower())
 
-    async def test_successful_bait_ban_reports_modlog_failure(self):
-        member, modlog_create_case, moderator_embed = await self._run_bait_ban(
+    async def test_unconfirmed_bait_ban_does_not_report_success(self):
+        _, sanctions, moderator_embed = await self._run_bait_ban(
             dry_run=False,
-            modlog_failure=True,
+            unconfirmed=True,
         )
 
-        member.ban.assert_awaited_once()
-        modlog_create_case.assert_awaited_once()
-        self.assertIn("modlog", moderator_embed.description.lower())
+        sanctions.execute.assert_awaited_once()
+        self.assertIn("failed", moderator_embed.description.lower())

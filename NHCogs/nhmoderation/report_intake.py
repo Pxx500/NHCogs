@@ -1,0 +1,501 @@
+"""Private, explicitly submitted multi-message report drafts."""
+
+from __future__ import annotations
+
+import asyncio
+import math
+from dataclasses import dataclass, field
+
+import discord
+
+from ..discord_admission import Priority, for_bot
+from .report_views import NO_MENTIONS, report_text, tell
+
+SESSION_SECONDS = 300
+MAX_PARTS = 20
+MAX_TEXT = 16000
+MAX_FILES = 10
+MAX_FILE_BYTES = 10 * 1024 * 1024
+GUILD_PAGE = 25
+DISCORD_REQUEST_ERRORS = (discord.HTTPException, OSError, asyncio.TimeoutError)
+
+
+@dataclass(frozen=True)
+class DraftPart:
+    content: str
+    attachments: tuple
+
+    @classmethod
+    def from_message(cls, message):
+        return cls(message.content, tuple(message.attachments))
+
+
+@dataclass(frozen=True)
+class ReportPart:
+    content: str
+    files: tuple
+
+
+@dataclass
+class Session:
+    user_id: int
+    channel: discord.DMChannel
+    source: DraftPart | None
+    guilds: tuple
+    guild_id: int | None = None
+    number: int | None = None
+    phase: str = "choose"
+    page: int = 0
+    generation: int = 0
+    parts: list[DraftPart] = field(default_factory=list)
+    prompt: discord.Message | None = None
+    view: discord.ui.View | None = None
+    timer: asyncio.TimerHandle | None = None
+    deadline: float = 0.0
+    working: bool = False
+
+
+class DraftControls(discord.ui.View):
+    def __init__(self, intake, session):
+        super().__init__(timeout=None)
+        self.intake = intake
+        self.session = session
+        self.generation = session.generation
+        self._populate()
+
+    def _button(self, key, *, primary=False):
+        button = discord.ui.Button(
+            label=report_text(key),
+            style=discord.ButtonStyle.primary if primary else discord.ButtonStyle.secondary,
+        )
+
+        async def click(interaction):
+            await self.intake.action(interaction, self.session, self.generation, key)
+
+        button.callback = click
+        self.add_item(button)
+
+    def _populate(self):
+        session = self.session
+        if session.phase == "guild":
+            start = session.page * GUILD_PAGE
+            select = discord.ui.Select(
+                placeholder=report_text("choose_guild"),
+                options=[
+                    discord.SelectOption(label=guild.name[:100], value=str(guild.id))
+                    for guild in session.guilds[start : start + GUILD_PAGE]
+                ],
+            )
+
+            async def choose(interaction):
+                await self.intake.action(
+                    interaction, self.session, self.generation, "guild", select.values[0]
+                )
+
+            select.callback = choose
+            self.add_item(select)
+            if session.page:
+                self._button("earlier_servers")
+            if start + GUILD_PAGE < len(session.guilds):
+                self._button("more_servers")
+        elif session.phase == "choose":
+            self._button("use_message", primary=True)
+            self._button("write_new")
+        elif session.phase == "compose":
+            self._button("preview", primary=True)
+            self._button("start_over")
+        elif session.phase == "preview":
+            self._button("submit", primary=True)
+            self._button("edit")
+        self._button("cancel")
+
+
+class ReportIntake:
+    def __init__(self, reports):
+        self.reports = reports
+        self.sessions: dict[int, Session] = {}
+        self._expiry_tasks: set[asyncio.Task] = set()
+
+    def _send(self, channel, content, **kwargs):
+        return for_bot(self.reports.bot).send_message(
+            Priority.REPLY,
+            channel,
+            content,
+            allowed_mentions=NO_MENTIONS,
+            suppress_embeds=True,
+            **kwargs,
+        )
+
+    def _touch(self, session):
+        if session.timer:
+            session.timer.cancel()
+        loop = asyncio.get_running_loop()
+        session.deadline = loop.time() + SESSION_SECONDS
+        session.timer = loop.call_at(session.deadline, self._schedule_expiry, session)
+
+    def _schedule_expiry(self, session):
+        task = asyncio.create_task(self._expire(session))
+        self._expiry_tasks.add(task)
+        task.add_done_callback(self._expiry_tasks.discard)
+
+    def _live(self, session):
+        return (
+            self.sessions.get(session.user_id) is session
+            and asyncio.get_running_loop().time() < session.deadline
+        )
+
+    def _forget(self, session):
+        if self.sessions.get(session.user_id) is session:
+            del self.sessions[session.user_id]
+        if session.timer:
+            session.timer.cancel()
+        if session.view:
+            session.view.stop()
+
+    async def _expire(self, session):
+        if (
+            self.sessions.get(session.user_id) is not session
+            or self._live(session)
+            or session.working
+        ):
+            return
+        self._forget(session)
+        await self._disable(session, "expired")
+
+    async def _disable(self, session, notice=None, *, prompt=None):
+        prompt = prompt or session.prompt
+        if prompt is None:
+            return
+        try:
+            values = {"view": None, "allowed_mentions": NO_MENTIONS}
+            if notice:
+                values["content"] = report_text(notice)
+            await for_bot(self.reports.bot).run_scoped(
+                Priority.REPLY,
+                ("edit-message", session.channel.id),
+                prompt.edit,
+                **values,
+            )
+        except DISCORD_REQUEST_ERRORS:
+            if notice:
+                try:
+                    await self._send(session.channel, report_text(notice))
+                except DISCORD_REQUEST_ERRORS:
+                    pass
+
+    async def stop(self):
+        for session in list(self.sessions.values()):
+            self._forget(session)
+        for task in self._expiry_tasks:
+            task.cancel()
+        await asyncio.gather(*self._expiry_tasks, return_exceptions=True)
+
+    def delete_user(self, user_id):
+        session = self.sessions.get(user_id)
+        if session is not None:
+            self._forget(session)
+
+    def delete_guild(self, guild_id):
+        for session in list(self.sessions.values()):
+            if session.guild_id == guild_id:
+                self._forget(session)
+
+    async def _show(self, session, phase, *, editing=False):
+        old_generation, old_phase = session.generation, session.phase
+        old_prompt, old_view = session.prompt, session.view
+        session.generation += 1
+        session.phase = phase
+        if phase == "guild":
+            content = report_text("pick_guild")
+        elif phase == "choose":
+            content = report_text("choose_source", guild=self._guild_name(session))
+        elif phase == "preview":
+            content = report_text("preview_choose")
+        else:
+            content = report_text(
+                "compose_edit" if editing else "compose", target=self._target(session)
+            )
+        view = DraftControls(self, session)
+        try:
+            session.prompt = await self._send(session.channel, content, view=view)
+        except DISCORD_REQUEST_ERRORS:
+            session.generation, session.phase = old_generation, old_phase
+            view.stop()
+            raise
+        session.view = view
+        if old_view is not None:
+            old_view.stop()
+            await self._disable(session, prompt=old_prompt)
+
+    def _guild_name(self, session):
+        guild = self.reports.bot.get_guild(session.guild_id)
+        return discord.utils.escape_markdown(guild.name) if guild else str(session.guild_id)
+
+    def _target(self, session):
+        key = "target_new" if session.number is None else "target_reply"
+        return report_text(key, guild=self._guild_name(session), number=session.number)
+
+    async def _start(self, user, channel, *, guilds, source=None, guild_id=None, number=None):
+        old = self.sessions.get(user.id)
+        if old is not None and (old.working or self._live(old)):
+            await self._send(channel, report_text("active"))
+            return
+        if old is not None:
+            self._forget(old)
+        session = Session(
+            user.id, channel, source, guilds, guild_id=guild_id, number=number, working=True
+        )
+        self.sessions[user.id] = session
+        self._touch(session)
+        try:
+            if guild_id is None:
+                await self._show(session, "guild")
+            elif number is not None or source is None:
+                await self._show(session, "compose")
+            else:
+                await self._show(session, "choose")
+        except DISCORD_REQUEST_ERRORS:
+            self._forget(session)
+            raise
+        finally:
+            session.working = False
+            if not self._live(session):
+                self._schedule_expiry(session)
+
+    async def _may_start(self, channel, guild, user_id):
+        result = await self.reports.eligibility(guild, user_id)
+        if result.state == "ready":
+            return True
+        key, fields = self.eligibility_message(result, guild.name)
+        await self._send(channel, report_text(key, **fields))
+        return False
+
+    @staticmethod
+    def eligibility_message(result, guild_name):
+        if result.state == "limited":
+            return "limited", {"when": math.ceil(result.retry_at)}
+        if result.state == "open":
+            return "exists", {
+                "guild": discord.utils.escape_markdown(guild_name),
+                "number": result.number,
+            }
+        return {"paused": "unavailable", "pending": "held", "blocked": "blocked"}.get(
+            result.state, "unavailable"
+        ), {}
+
+    async def start_menu(self, original, content, attachments):
+        user = original.author
+        source = DraftPart(content, attachments)
+        active = await self.reports.store.io(self.reports.store.active_guilds, user.id)
+        guilds = tuple(
+            sorted(
+                [
+                    guild
+                    for guild in user.mutual_guilds
+                    if guild.id in active or await self.reports.destination(guild)
+                ],
+                key=lambda guild: (guild.name.casefold(), guild.id),
+            )
+        )
+        if len(guilds) == 1:
+            (guild,) = guilds
+            if await self._may_start(original.channel, guild, user.id):
+                await self._start(
+                    user, original.channel, guilds=guilds, source=source, guild_id=guild.id
+                )
+        elif guilds:
+            await self._start(user, original.channel, guilds=guilds, source=source)
+        else:
+            await self._send(original.channel, report_text("no_servers"))
+
+    async def start_shortcut(self, guild, user):
+        channel = user.dm_channel
+        if channel is None:
+            channel = await for_bot(self.reports.bot).run_scoped(
+                Priority.REPLY,
+                ("create-dm", user.id),
+                user.create_dm,
+            )
+        if await self._may_start(channel, guild, user.id):
+            await self._start(user, channel, guilds=(guild,), guild_id=guild.id)
+
+    async def reply_button(self, interaction):
+        if interaction.guild is not None or interaction.message is None:
+            await tell(interaction, "stale")
+            return
+        if not self.reports.dm_available:
+            await tell(interaction, "unavailable")
+            return
+        await interaction.response.defer(ephemeral=True)
+        report = await self.reports.store.io(
+            self.reports.store.dm_report,
+            interaction.message.id,
+            interaction.user.id,
+        )
+        if report is None or report["state"] != "open":
+            await tell(interaction, "closed" if report else "stale")
+            return
+        guild = self.reports.bot.get_guild(report["guild_id"])
+        if guild is None:
+            await tell(interaction, "unavailable")
+            return
+        await self._start(
+            interaction.user,
+            interaction.channel,
+            guilds=(guild,),
+            guild_id=guild.id,
+            number=report["number"],
+        )
+
+    async def receive(self, message):
+        if message.reference and message.reference.message_id:
+            report = await self.reports.store.io(
+                self.reports.store.dm_report,
+                message.reference.message_id,
+                message.author.id,
+            )
+            if report is not None:
+                await self._send(
+                    message.channel,
+                    report_text(
+                        "closed" if report["state"] == "closed" else "select_reply",
+                        number=report["number"],
+                    ),
+                )
+                return True
+        session = self.sessions.get(message.author.id)
+        if session is None:
+            return False
+        if not self._live(session) and not session.working:
+            await self._expire(session)
+            return False
+        if session.working:
+            await self._send(message.channel, report_text("active"))
+            return True
+        if message.reference and message.reference.message_id != session.prompt.id:
+            return True
+        if message.reference:
+            self._touch(session)
+        if session.phase == "preview":
+            await self._send(message.channel, report_text("preview_reply_hint"))
+        elif session.phase == "compose" and (message.content or message.attachments):
+            self._touch(session)
+            if self._append(session, DraftPart.from_message(message)):
+                await self._send(message.channel, report_text("draft_changed"))
+            else:
+                await self._send(
+                    message.channel, report_text("draft_too_large", size=MAX_FILE_BYTES >> 20)
+                )
+        return True
+
+    @staticmethod
+    def _append(session, part):
+        parts = (*session.parts, part)
+        attachments = [attachment for item in parts for attachment in item.attachments]
+        if (
+            len(parts) > MAX_PARTS
+            or sum(len(item.content) for item in parts) > MAX_TEXT
+            or len(attachments) > MAX_FILES
+            or sum(attachment.size for attachment in attachments) > MAX_FILE_BYTES
+        ):
+            return False
+        session.parts.append(part)
+        return True
+
+    async def _preview(self, session):
+        await self._send(
+            session.channel, report_text("preview_title", target=self._target(session))
+        )
+        for part in session.parts:
+            if part.content.strip():
+                for start in range(0, len(part.content), 2000):
+                    await self._send(session.channel, part.content[start : start + 2000])
+            if part.attachments:
+                names = "\n".join(
+                    f"[{discord.utils.escape_markdown(item.filename)}](<{item.url}>)"
+                    for item in part.attachments
+                )
+                for line in names.splitlines():
+                    await self._send(session.channel, line)
+        await self._show(session, "preview")
+
+    async def _materials(self, session):
+        size = 0
+        items = []
+        for part in session.parts:
+            files = []
+            for attachment in part.attachments:
+                data = await attachment.read()
+                size += len(data)
+                if size > MAX_FILE_BYTES:
+                    raise ValueError("Report attachment exceeded the accepted size")
+                files.append((attachment.filename, data))
+            items.append(ReportPart(part.content, tuple(files)))
+        return tuple(items)
+
+    async def action(self, interaction, session, generation, key, value=None):
+        if interaction.user.id != session.user_id or session.generation != generation:
+            await tell(interaction, "stale")
+            return
+        if not self._live(session):
+            await tell(interaction, "expired")
+            return
+        if session.working:
+            await tell(interaction, "active")
+            return
+        session.working = True
+        self._touch(session)
+        try:
+            await interaction.response.defer(ephemeral=True)
+            await self._apply_action(interaction, session, key, value)
+        except DISCORD_REQUEST_ERRORS:
+            await tell(interaction, "intake_failed")
+        finally:
+            session.working = False
+            if not self._live(session):
+                self._schedule_expiry(session)
+
+    async def _apply_action(self, interaction, session, key, value):
+        if key == "cancel":
+            self._forget(session)
+            await self._disable(session, "cancelled")
+        elif key in {"earlier_servers", "more_servers"}:
+            session.page += 1 if key == "more_servers" else -1
+            await self._show(session, "guild")
+        elif key == "guild":
+            guild = next((guild for guild in session.guilds if str(guild.id) == value), None)
+            if guild and await self._may_start(session.channel, guild, session.user_id):
+                session.guild_id = guild.id
+                await self._show(session, "choose")
+        elif key in {"use_message", "write_new"}:
+            if key == "use_message" and not self._append(session, session.source):
+                await tell(interaction, "draft_too_large", size=MAX_FILE_BYTES >> 20)
+            await self._show(session, "compose")
+        elif key in {"edit", "start_over"}:
+            if key == "start_over":
+                session.parts.clear()
+            await self._show(session, "compose", editing=key == "edit")
+        elif key == "preview":
+            if session.parts:
+                await self._preview(session)
+            else:
+                await tell(interaction, "empty")
+        elif key == "submit":
+            await self._submit(interaction, session)
+
+    async def _submit(self, interaction, session):
+        try:
+            parts = await self._materials(session)
+        except (*DISCORD_REQUEST_ERRORS, ValueError):
+            await tell(interaction, "files_failed")
+            return False
+        if self.sessions.get(session.user_id) is not session:
+            return False
+        key, fields, accepted = await self.reports.submit(session, parts)
+        if accepted or key == "closed":
+            self._forget(session)
+            await self._disable(session)
+        try:
+            await self._send(session.channel, report_text(key, **fields))
+        except DISCORD_REQUEST_ERRORS:
+            await tell(interaction, key, **fields)

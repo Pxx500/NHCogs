@@ -112,24 +112,30 @@ async def _load_custom_commands(bot: Red, support):
     return custom_commands
 
 
-async def _load_cleanup(bot: Red, support, honeypot):
-    if support is None or honeypot is None:
-        log.error("NHCogs subcog Cleanup skipped because its dependencies are unavailable")
-        return None
-    cleanup = None
+async def _load_nhmoderation(bot: Red, support):
     try:
-        module = import_module(".cleanup", __name__)
-        module.assert_safe_to_replace(bot)
-        cleanup = await module.build_cleanup_component(bot, support, honeypot)
+        module = import_module(".nhmoderation", __name__)
+        runtime = module.NHModeration(bot, support)
     except Exception as error:
-        log.exception("NHCogs subcog Cleanup failed during startup")
-        await _report_suite_failure(bot, "Cleanup", "construct cog", error)
+        log.exception("NHCogs subcog NHModeration failed during startup")
+        await _report_suite_failure(bot, "NHModeration", "construct cog", error)
         return None
-    if bot.get_cog(cleanup.qualified_name) is cleanup:
-        return cleanup
-    if not await _add_subcog(bot, cleanup, "Cleanup"):
-        return None
-    return cleanup
+
+    # Honeypot needs sanctions at startup, but cleanup needs Honeypot's message registry.
+    runtime.disable_cleanup_commands()
+    return runtime if await _add_subcog(bot, runtime, "NHModeration") else None
+
+
+async def _register_cleanup(bot: Red, runtime) -> None:
+    cleanup = import_module(".cleanup", __name__)
+    try:
+        await cleanup.register_cleanup_owner(bot, runtime)
+    except cleanup.CleanupRollbackError as error:
+        log.exception("NHCogs could not restore official Cleanup after replacement failed")
+        await _report_suite_failure(bot, "Cleanup", "restore official Cleanup", error)
+    except Exception as error:
+        log.warning("NHCogs cannot register Cleanup commands: %s", error)
+        await _report_suite_failure(bot, "Cleanup", "replace official Cleanup", error)
 
 
 async def _cleanup_cancelled_setup(bot: Red, loaded: list) -> None:
@@ -157,15 +163,15 @@ async def setup(bot: Red) -> None:
             loaded.append(traffic)
         if nhmisc := await _load_subcog(bot, ".nhmisc", "NHMisc", support):
             loaded.append(nhmisc)
+        if nhmoderation := await _load_nhmoderation(bot, support):
+            loaded.append(nhmoderation)
         honeypot = await _load_subcog(bot, ".honeypot", "Honeypot", support)
         if honeypot is not None:
             loaded.append(honeypot)
-        if cleanup := await _load_cleanup(bot, support, honeypot):
-            loaded.append(cleanup)
+            if nhmoderation is not None:
+                await _register_cleanup(bot, nhmoderation)
         if githubtickets := await _load_subcog(bot, ".githubtickets", "GitHubTickets", support):
             loaded.append(githubtickets)
-        if nhmoderation := await _load_subcog(bot, ".nhmoderation", "NHModeration", support):
-            loaded.append(nhmoderation)
         if triggers := await _load_subcog(bot, ".trigger", "MessageTriggers", support):
             loaded.append(triggers)
         if custom_commands := await _load_custom_commands(bot, support):
@@ -179,10 +185,6 @@ async def setup(bot: Red) -> None:
 
 async def teardown(bot: Red) -> None:
     discord_admission.close_for_bot(bot)
-    for name in ("Cleanup", "CustomCommands"):
-        cog = bot.get_cog(name)
-        if cog is None:
-            continue
-        if not type(cog).__module__.startswith(("NHCogs.cleanup", "NHCogs.custom_commands")):
-            continue
-        await bot.remove_cog(name)
+    cog = bot.get_cog("CustomCommands")
+    if cog is not None and type(cog).__module__.startswith("NHCogs.custom_commands"):
+        await bot.remove_cog("CustomCommands")

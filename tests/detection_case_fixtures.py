@@ -1,5 +1,4 @@
 import json
-from contextlib import closing
 from datetime import datetime, timedelta, timezone
 
 _TEST_EVIDENCE_LIMIT = 1 << 40
@@ -227,7 +226,7 @@ def publish_evidence(
         [[key.message_sequence, key.position] for key in attachment_keys],
         separators=(",", ":"),
     )
-    with closing(store._connect()) as connection, connection:
+    with store._transaction() as connection:
         result = connection.execute(
             """INSERT OR IGNORE INTO detection_evidence_publications
                (case_id, batch_index, channel_id, message_id, attachment_keys)

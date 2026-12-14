@@ -1,4 +1,8 @@
 {
+  "summary.kick_avoidance_warning": "Kick-avoidance warning recorded",
+  "summary.kick_outcome_unknown": "Kick outcome unconfirmed",
+  "summary.ban_outcome_unknown": "Ban outcome unconfirmed",
+  "summary.previous_ban_outcome_unknown": "I couldn't confirm the previous ban. Check the Discord audit log before issuing it again",
   "controls.add": "Add",
   "controls.add_all": "Add all",
   "controls.all_fp": "All FP",

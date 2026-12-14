@@ -9,7 +9,8 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import mock
 
-from tests.harness import _Bot, _isolated_honeypot_modules, _operational_support
+from tests.harness import _isolated_honeypot_modules, _operational_support
+from tests.honeypot_sanction_fakes import SanctionBot, unknown_member
 
 
 class _GuildConfig:
@@ -127,7 +128,7 @@ class ModerationActionHandlerTests(unittest.IsolatedAsyncioTestCase):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
                 now = datetime.now(timezone.utc)
-                cog = honeypot.Honeypot(_Bot(), _operational_support())
+                cog = honeypot.Honeypot(SanctionBot(), _operational_support())
                 cog.config = _Config({"dry_run": True})
                 appended = self._append_case(
                     honeypot, cog, now, honeypot.ActionIntent.BAN
@@ -149,7 +150,7 @@ class ModerationActionHandlerTests(unittest.IsolatedAsyncioTestCase):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
                 now = datetime.now(timezone.utc)
-                cog = honeypot.Honeypot(_Bot(), _operational_support())
+                cog = honeypot.Honeypot(SanctionBot(), _operational_support())
                 cog.config = _Config({"dry_run": True})
                 appended = self._append_case(
                     honeypot, cog, now, honeypot.ActionIntent.KICK
@@ -170,7 +171,7 @@ class ModerationActionHandlerTests(unittest.IsolatedAsyncioTestCase):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
                 now = datetime.now(timezone.utc)
-                cog = honeypot.Honeypot(_Bot(), _operational_support())
+                cog = honeypot.Honeypot(SanctionBot(), _operational_support())
                 cog.config = _Config({"dry_run": True})
                 appended = self._append_case(
                     honeypot, cog, now, honeypot.ActionIntent.BAN
@@ -198,7 +199,7 @@ class ModerationActionHandlerTests(unittest.IsolatedAsyncioTestCase):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
                 now = datetime.now(timezone.utc)
-                cog = honeypot.Honeypot(_Bot(), _operational_support())
+                cog = honeypot.Honeypot(SanctionBot(), _operational_support())
                 cog.config = _Config({"dry_run": True})
                 appended = self._append_case(
                     honeypot, cog, now, honeypot.ActionIntent.REVIEW
@@ -221,7 +222,7 @@ class ModerationActionHandlerTests(unittest.IsolatedAsyncioTestCase):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
                 now = datetime.now(timezone.utc)
-                cog = honeypot.Honeypot(_Bot(), _operational_support())
+                cog = honeypot.Honeypot(SanctionBot(), _operational_support())
                 cog.config = _Config({"dry_run": False})
                 appended = self._append_case(
                     honeypot, cog, now, honeypot.ActionIntent.BAN
@@ -247,10 +248,10 @@ class ModerationActionHandlerTests(unittest.IsolatedAsyncioTestCase):
                 guild = SimpleNamespace(
                     get_member=lambda user_id: None,
                     fetch_member=mock.AsyncMock(
-                        side_effect=honeypot.discord.NotFound("member left")
+                        side_effect=unknown_member(honeypot.discord)
                     ),
                 )
-                bot = _Bot()
+                bot = SanctionBot()
                 bot.get_guild = lambda guild_id: guild
                 cog = honeypot.Honeypot(bot, _operational_support())
                 cog.config = _Config({"dry_run": False})
@@ -294,7 +295,7 @@ class ModerationActionHandlerTests(unittest.IsolatedAsyncioTestCase):
                         return_value=SimpleNamespace(user=member)
                     ),
                 )
-                bot = _Bot()
+                bot = SanctionBot()
                 bot.get_guild = lambda guild_id: guild
                 cog = honeypot.Honeypot(bot, _operational_support())
                 cog.config = _Config({"dry_run": False})
@@ -315,6 +316,8 @@ class ModerationActionHandlerTests(unittest.IsolatedAsyncioTestCase):
                         now,
                     )
                 )
+                bot.test_sanctions.operation_state.return_value = "done"
+                bot.test_sanctions.operation_state.side_effect = None
 
                 await cog._execute_detection_case_operation(claimed, now)
 
@@ -329,17 +332,24 @@ class ModerationActionHandlerTests(unittest.IsolatedAsyncioTestCase):
                     (honeypot.OperationStatus.SUCCEEDED, "ban"),
                 )
                 member.ban.assert_not_awaited()
+                guild.fetch_ban.assert_not_awaited()
+                bot.test_sanctions.operation_state.assert_awaited_once_with(
+                    appended.case.guild_id, f"honeypot:detection:{operation.operation_id}:{appended.case.user_id}",
+                    appended.case.user_id,
+                )
 
-    async def test_unresolvable_ban_target_raises_exact_member_error(self):
+    async def test_unresolvable_ban_target_stops_before_enforcement(self):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
                 now = datetime.now(timezone.utc)
-                guild = SimpleNamespace(get_member=lambda user_id: None)
-                bot = _Bot()
+                guild = SimpleNamespace(
+                    get_member=lambda user_id: None,
+                    fetch_member=mock.AsyncMock(side_effect=honeypot.discord.Forbidden("unavailable")),
+                )
+                bot = SanctionBot()
                 bot.get_guild = lambda guild_id: guild
                 cog = honeypot.Honeypot(bot, _operational_support())
                 cog.config = _Config({"dry_run": False})
-                cog._get_user_or_object = mock.AsyncMock(return_value=None)
                 appended = self._append_case(
                     honeypot, cog, now, honeypot.ActionIntent.BAN
                 )
@@ -348,14 +358,12 @@ class ModerationActionHandlerTests(unittest.IsolatedAsyncioTestCase):
                 )
                 handler = self._handler(honeypot)
 
-                with self.assertRaisesRegex(
-                    RuntimeError,
-                    "^detection case member is unavailable$",
-                ):
+                with self.assertRaises(honeypot.discord.Forbidden):
                     await handler(
                         cog,
                         self._handler_context(honeypot, cog, claimed, now),
                     )
+                bot.test_sanctions.execute.assert_not_awaited()
 
     async def test_effect_boundary_dry_run_persists_automatic_kick_as_planned(
         self,
@@ -379,7 +387,7 @@ class ModerationActionHandlerTests(unittest.IsolatedAsyncioTestCase):
                     ),
                     get_member=lambda user_id: member,
                 )
-                bot = _Bot()
+                bot = SanctionBot()
                 bot.get_guild = lambda guild_id: guild
                 cog = honeypot.Honeypot(bot, _operational_support())
                 cog.config = _Config(
@@ -405,7 +413,7 @@ class ModerationActionHandlerTests(unittest.IsolatedAsyncioTestCase):
                     (honeypot.OperationStatus.SUCCEEDED, "planned_kick"),
                 )
 
-    async def test_kick_not_found_with_warning_persists_automatic_effect_as_failed(
+    async def test_kick_not_found_with_warning_records_automatic_warning_outcome(
         self,
     ):
         with TemporaryDirectory() as directory:
@@ -414,7 +422,7 @@ class ModerationActionHandlerTests(unittest.IsolatedAsyncioTestCase):
                 member = SimpleNamespace(
                     id=20,
                     kick=mock.AsyncMock(
-                        side_effect=honeypot.discord.NotFound("kick target missing")
+                        side_effect=unknown_member(honeypot.discord)
                     ),
                 )
                 guild = SimpleNamespace(
@@ -427,7 +435,7 @@ class ModerationActionHandlerTests(unittest.IsolatedAsyncioTestCase):
                     ),
                     get_member=lambda user_id: member,
                 )
-                bot = _Bot()
+                bot = SanctionBot()
                 bot.get_guild = lambda guild_id: guild
                 cog = honeypot.Honeypot(bot, _operational_support())
                 cog.config = _Config(
@@ -436,7 +444,6 @@ class ModerationActionHandlerTests(unittest.IsolatedAsyncioTestCase):
                         "dry_run": False,
                     }
                 )
-                cog._get_user_or_object = mock.AsyncMock(return_value=member)
                 appended = self._append_case(
                     honeypot, cog, now, honeypot.ActionIntent.KICK
                 )
@@ -444,13 +451,7 @@ class ModerationActionHandlerTests(unittest.IsolatedAsyncioTestCase):
                     honeypot, cog, appended, now
                 )
 
-                with mock.patch.object(
-                    honeypot.modlog,
-                    "create_case",
-                    new=mock.AsyncMock(),
-                    create=True,
-                ):
-                    await cog._execute_detection_case_operation(claimed, now)
+                await cog._execute_detection_case_operation(claimed, now)
 
                 due = cog._case_store.claim_due_operations(
                     now + timedelta(days=1)
@@ -466,7 +467,7 @@ class ModerationActionHandlerTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(
                     (persisted.status, persisted.result, persisted.retry_at),
-                    (honeypot.OperationStatus.FAILED, None, None),
+                    (honeypot.OperationStatus.SUCCEEDED, "kick_avoidance_warning", None),
                 )
 
     async def test_live_kick_uses_public_reason_and_persists_exact_result(self):
@@ -484,7 +485,7 @@ class ModerationActionHandlerTests(unittest.IsolatedAsyncioTestCase):
                     ),
                     get_member=lambda user_id: member,
                 )
-                bot = _Bot()
+                bot = SanctionBot()
                 bot.get_guild = lambda guild_id: guild
                 cog = honeypot.Honeypot(bot, _operational_support())
                 cog.config = _Config({"dry_run": False})
@@ -499,13 +500,7 @@ class ModerationActionHandlerTests(unittest.IsolatedAsyncioTestCase):
                     honeypot, cog, appended, now
                 )
 
-                with mock.patch.object(
-                    honeypot.modlog,
-                    "create_case",
-                    new=mock.AsyncMock(),
-                    create=True,
-                ):
-                    await cog._execute_detection_case_operation(claimed, now)
+                await cog._execute_detection_case_operation(claimed, now)
 
                 persisted = self._persisted_operation(
                     cog,
@@ -535,7 +530,7 @@ class ModerationActionHandlerTests(unittest.IsolatedAsyncioTestCase):
                     ),
                     get_member=lambda user_id: member,
                 )
-                bot = _Bot()
+                bot = SanctionBot()
                 bot.get_guild = lambda guild_id: guild
                 cog = honeypot.Honeypot(bot, _operational_support())
                 cog.config = _Config({"dry_run": False})
@@ -555,12 +550,6 @@ class ModerationActionHandlerTests(unittest.IsolatedAsyncioTestCase):
                 handler = self._handler(honeypot)
 
                 with (
-                    mock.patch.object(
-                        honeypot.modlog,
-                        "create_case",
-                        new=mock.AsyncMock(),
-                        create=True,
-                    ),
                     self.assertRaisesRegex(
                         RuntimeError,
                         "^moderation action operation lease was lost$",
@@ -590,7 +579,7 @@ class ModerationActionHandlerTests(unittest.IsolatedAsyncioTestCase):
                     ),
                     get_member=lambda user_id: member,
                 )
-                bot = _Bot()
+                bot = SanctionBot()
                 bot.get_guild = lambda guild_id: guild
                 cog = honeypot.Honeypot(bot, _operational_support())
                 cog.config = _Config({"dry_run": False})
@@ -646,7 +635,7 @@ class ModerationActionHandlerTests(unittest.IsolatedAsyncioTestCase):
                         side_effect=honeypot.discord.NotFound("not banned")
                     ),
                 )
-                bot = _Bot()
+                bot = SanctionBot()
                 bot.get_guild = lambda guild_id: guild
                 cog = honeypot.Honeypot(bot, _operational_support())
                 cog.config = _Config({"dry_run": False})
@@ -662,28 +651,22 @@ class ModerationActionHandlerTests(unittest.IsolatedAsyncioTestCase):
                     honeypot, cog, appended, now
                 )
 
-                with mock.patch.object(
-                    honeypot.modlog,
-                    "create_case",
-                    new=mock.AsyncMock(),
-                    create=True,
-                ):
-                    await cog._execute_detection_case_operation(claimed, now)
+                await cog._execute_detection_case_operation(claimed, now)
 
-                    failed = self._persisted_operation(
-                        cog,
-                        appended.case.case_id,
-                        operation.operation_id,
-                    )
-                    self.assertEqual(failed.status, honeypot.OperationStatus.FAILED)
-                    self.assertIsNotNone(failed.retry_at)
+                failed = self._persisted_operation(
+                    cog,
+                    appended.case.case_id,
+                    operation.operation_id,
+                )
+                self.assertEqual(failed.status, honeypot.OperationStatus.FAILED)
+                self.assertIsNotNone(failed.retry_at)
 
-                    retried = cog._case_store.claim_operation(
-                        failed.operation_id, failed.retry_at
-                    )
-                    await cog._execute_detection_case_operation(
-                        retried, failed.retry_at
-                    )
+                retried = cog._case_store.claim_operation(
+                    failed.operation_id, failed.retry_at
+                )
+                await cog._execute_detection_case_operation(
+                    retried, failed.retry_at
+                )
 
                 resolved = self._persisted_operation(
                     cog,
@@ -714,7 +697,7 @@ class ModerationActionHandlerTests(unittest.IsolatedAsyncioTestCase):
                     ),
                     get_member=lambda user_id: member,
                 )
-                bot = _Bot()
+                bot = SanctionBot()
                 bot.get_guild = lambda guild_id: guild
                 cog = honeypot.Honeypot(bot, _operational_support())
                 cog.config = _Config({"dry_run": False})
@@ -742,7 +725,7 @@ class ModerationActionHandlerTests(unittest.IsolatedAsyncioTestCase):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
                 now = datetime.now(timezone.utc)
-                cog = honeypot.Honeypot(_Bot(), _operational_support())
+                cog = honeypot.Honeypot(SanctionBot(), _operational_support())
                 cog.config = _Config({"dry_run": True})
                 appended = self._append_case(
                     honeypot, cog, now, honeypot.ActionIntent.BAN
@@ -787,7 +770,7 @@ class ModerationActionHandlerTests(unittest.IsolatedAsyncioTestCase):
                     ),
                     get_member=lambda user_id: member,
                 )
-                bot = _Bot()
+                bot = SanctionBot()
                 bot.get_guild = lambda guild_id: guild
                 cog = honeypot.Honeypot(bot, _operational_support())
                 cog.config = _Config({"dry_run": False})
@@ -811,12 +794,6 @@ class ModerationActionHandlerTests(unittest.IsolatedAsyncioTestCase):
                 member.kick = win_completion_fence
 
                 with (
-                    mock.patch.object(
-                        honeypot.modlog,
-                        "create_case",
-                        new=mock.AsyncMock(),
-                        create=True,
-                    ),
                     self.assertRaisesRegex(
                         RuntimeError,
                         "^detection case operation lease was lost before completion$",

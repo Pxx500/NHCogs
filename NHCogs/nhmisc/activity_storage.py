@@ -1,27 +1,16 @@
 from __future__ import annotations
 
-import asyncio
 import logging
 import sqlite3
-import threading
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import TypeVar
 
-from NHCogs.storage import (
-    CLOSE_FLUSH_RETRY_DELAYS,
-    SQLiteConnectionManager,
-    close_sqlite_async,
-    finish_thread,
-    is_transient_sqlite_lock,
-    wait_uninterruptible,
-)
+from NHCogs.storage import BufferedSQLiteStore, SQLiteConnectionManager
 
 log = logging.getLogger("red.NHMisc")
-_T = TypeVar("_T")
 MAX_BUFFERED_ACTIVITY_EVENTS = 256
 
 
@@ -192,8 +181,8 @@ class _PendingActivityBatch:
     emoji_total: dict[tuple[int, int, int], list[int]] = field(default_factory=dict)
     event_count: int = 0
 
-    def is_empty(self) -> bool:
-        return self.event_count == 0
+    def __len__(self) -> int:
+        return self.event_count
 
     def add_message(
         self,
@@ -321,205 +310,13 @@ class _PendingActivityBatch:
         self.event_count += older.event_count
 
 
-@dataclass
-class _InflightActivityFlush:
-    batch: _PendingActivityBatch
-    started: threading.Event = field(default_factory=threading.Event)
-    done: threading.Event = field(default_factory=threading.Event)
-    succeeded: bool = False
-    error: BaseException | None = None
-    future: asyncio.Future[None] | None = None
-
-
-class ActivityStore:
-    CLOSE_FLUSH_RETRY_DELAYS = CLOSE_FLUSH_RETRY_DELAYS
-
+class ActivityStore(BufferedSQLiteStore[_PendingActivityBatch]):
     def __init__(self, path: Path) -> None:
         self._path = path
-        self._db = SQLiteConnectionManager(path)
-        self._lock = asyncio.Lock()
-        self._pending = _PendingActivityBatch()
-        self._flush_interval: float | None = None
-        self._flush_handle: asyncio.TimerHandle | None = None
-        self._flush_task: asyncio.Task[None] | None = None
-        self._inflight_flush: _InflightActivityFlush | None = None
+        super().__init__(SQLiteConnectionManager(path), _PendingActivityBatch, MAX_BUFFERED_ACTIVITY_EVENTS, log)
 
-    def open(self, *, flush_interval: float | None = None) -> None:
-        self._db.open()
-        self._flush_interval = flush_interval
-
-    async def flush(self) -> None:
-        async with self._lock:
-            await self._flush_locked()
-
-    async def _await_flush_task(self) -> asyncio.CancelledError | None:
-        flush_task = self._flush_task
-        self._flush_task = None
-        if flush_task is None:
-            return None
-        cancellation: asyncio.CancelledError | None = None
-        while not flush_task.done():
-            try:
-                await asyncio.wait({flush_task})
-            except asyncio.CancelledError as error:
-                cancellation = error
-        if not flush_task.cancelled():
-            flush_task.exception()
-        return cancellation
-
-    async def close(self) -> None:
-        self._cancel_flush_timer()
-        self._flush_interval = None
-        cancellation: asyncio.CancelledError | None = None
-        try:
-            task_cancel = await self._await_flush_task()
-            if task_cancel is not None:
-                cancellation = task_cancel
-            retry_index = 0
-            while True:
-                try:
-                    async with self._lock:
-                        await self._flush_locked()
-                    break
-                except asyncio.CancelledError as error:
-                    cancellation = error
-                except sqlite3.OperationalError as error:
-                    if (
-                        not is_transient_sqlite_lock(error)
-                        or retry_index >= len(self.CLOSE_FLUSH_RETRY_DELAYS)
-                    ):
-                        raise
-                    delay = self.CLOSE_FLUSH_RETRY_DELAYS[retry_index]
-                    retry_index += 1
-                    sleep_cancel = await wait_uninterruptible(delay)
-                    if sleep_cancel is not None:
-                        cancellation = sleep_cancel
-        finally:
-            try:
-                await close_sqlite_async(self._db.close)
-            except asyncio.CancelledError as error:
-                cancellation = error
-        if cancellation is not None:
-            raise cancellation
-
-    def _cancel_flush_timer(self) -> None:
-        if self._flush_handle is not None:
-            self._flush_handle.cancel()
-            self._flush_handle = None
-
-    def _arm_flush_timer(self) -> None:
-        if self._flush_interval is None or self._flush_handle is not None:
-            return
-        loop = asyncio.get_running_loop()
-        self._flush_handle = loop.call_later(
-            self._flush_interval,
-            self._trigger_scheduled_flush,
-        )
-
-    def _trigger_scheduled_flush(self) -> None:
-        self._flush_handle = None
-        if self._pending.is_empty() and self._inflight_flush is None:
-            return
-        if self._flush_task is not None and not self._flush_task.done():
-            return
-        self._flush_task = asyncio.create_task(self._background_flush())
-
-    async def _background_flush(self) -> None:
-        try:
-            async with self._lock:
-                await self._flush_locked()
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            log.exception("Failed to flush buffered activity counters")
-            if not self._pending.is_empty() or self._inflight_flush is not None:
-                self._arm_flush_timer()
-
-    def _run_inflight_batch(self, inflight: _InflightActivityFlush) -> None:
-        inflight.started.set()
-        try:
-            self._apply_batch_sync(inflight.batch)
-            inflight.succeeded = True
-        except BaseException as error:
-            inflight.error = error
-            raise
-        finally:
-            inflight.done.set()
-
-    def _on_inflight_done(self, inflight: _InflightActivityFlush) -> None:
-        future = inflight.future
-        if future is None or future.cancelled():
-            return
-        error = future.exception()
-        if self._inflight_flush is not inflight:
-            return
-        if error is None:
-            self._inflight_flush = None
-            return
-        self._arm_flush_timer()
-
-    async def _settle_inflight_locked(self, *, suppress_error: bool = False) -> None:
-        inflight = self._inflight_flush
-        if inflight is None or inflight.future is None:
-            return
-        future = inflight.future
-        if future.cancelled():
-            if inflight.started.is_set() and not inflight.done.is_set():
-                await asyncio.get_running_loop().run_in_executor(
-                    None, inflight.done.wait
-                )
-            if self._inflight_flush is inflight:
-                self._inflight_flush = None
-                if not inflight.succeeded:
-                    self._pending.merge_front(inflight.batch)
-                    self._arm_flush_timer()
-                    if not suppress_error and inflight.error is not None:
-                        raise inflight.error
-            return
-        try:
-            await asyncio.shield(future)
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            if self._inflight_flush is inflight:
-                self._inflight_flush = None
-                if not inflight.succeeded:
-                    self._pending.merge_front(inflight.batch)
-                    self._arm_flush_timer()
-            if not suppress_error:
-                raise
-            return
-        if self._inflight_flush is inflight:
-            self._inflight_flush = None
-
-    async def _flush_locked(self) -> None:
-        self._cancel_flush_timer()
-        await self._settle_inflight_locked(suppress_error=True)
-        if self._pending.is_empty():
-            return
-        batch = self._pending
-        inflight = _InflightActivityFlush(batch=batch)
-        try:
-            future = asyncio.get_running_loop().run_in_executor(
-                None, self._run_inflight_batch, inflight
-            )
-        except BaseException:
-            self._arm_flush_timer()
-            raise
-        self._pending = _PendingActivityBatch()
-        inflight.future = future
-        self._inflight_flush = inflight
-
-        def _done(_fut: asyncio.Future[None], item: _InflightActivityFlush = inflight) -> None:
-            self._on_inflight_done(item)
-
-        future.add_done_callback(_done)
-        await self._settle_inflight_locked()
-
-    async def _run_sync(self, func: Callable[..., _T], *args: object) -> _T:
-        async with self._lock:
-            await self._flush_locked()
-            return await finish_thread(func, *args)
+    def _restore_batch(self, batch: _PendingActivityBatch) -> None:
+        self._pending.merge_front(batch)
 
     async def initialize(self) -> None:
         await self._run_sync(self._initialize_sync)
@@ -539,8 +336,8 @@ class ActivityStore:
         *,
         emojis: Sequence[EmojiInfo] = (),
     ) -> None:
-        async with self._lock:
-            self._pending.add_message(
+        async with self._buffer_write() as batch:
+            batch.add_message(
                 guild_id,
                 date_utc,
                 hour_utc,
@@ -550,28 +347,14 @@ class ActivityStore:
                 now_utc,
                 emojis,
             )
-            if (
-                self._flush_interval is None
-                or self._pending.event_count >= MAX_BUFFERED_ACTIVITY_EVENTS
-            ):
-                await self._flush_locked()
-            else:
-                self._arm_flush_timer()
 
     async def record_emoji_reaction(
         self, guild_id: int, date_utc: date, channel_id: int, emoji: EmojiInfo, delta: int
     ) -> None:
         if delta not in {-1, 1}:
             raise ValueError("Reaction change must be -1 or 1")
-        async with self._lock:
-            self._pending.add_emoji_reaction(guild_id, date_utc, channel_id, emoji, delta)
-            if (
-                self._flush_interval is None
-                or self._pending.event_count >= MAX_BUFFERED_ACTIVITY_EVENTS
-            ):
-                await self._flush_locked()
-            else:
-                self._arm_flush_timer()
+        async with self._buffer_write() as batch:
+            batch.add_emoji_reaction(guild_id, date_utc, channel_id, emoji, delta)
 
     async def begin_emoji_tracking(self, guild_id: int, started_on: date) -> None:
         await self._run_sync(self._begin_emoji_tracking_sync, guild_id, started_on)

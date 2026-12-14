@@ -1,16 +1,18 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import sqlite3
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
+from functools import partial
 from pathlib import Path
 
 from NHCogs.messages import message as discord_text
-from NHCogs.storage import SQLiteConnectionManager, apply_migrations
+from NHCogs.storage import BufferedSQLiteStore, SQLiteConnectionManager, apply_migrations
 
 
 def _create_role_analytics_schema(connection: sqlite3.Connection) -> None:
@@ -96,15 +98,35 @@ class MemberSnapshot:
     role_ids: tuple[int, ...]
 
 
-class RoleAnalyticsStore:
+RoleChange = Callable[[sqlite3.Connection], None]
+
+
+class RoleAnalyticsStore(BufferedSQLiteStore[list[RoleChange]]):
     def __init__(self, path: Path) -> None:
         self._path = path
-        self._db = SQLiteConnectionManager(self._path, timeout=30)
-        self._lock = asyncio.Lock()
+        super().__init__(SQLiteConnectionManager(path, timeout=30), list, 256, logging.getLogger("red.NHMisc"))
         self._state_cache: dict[int, RoleAnalyticsState] = {}
+
+    async def _write_change(self, change: RoleChange, *, buffered: bool) -> None:
+        if not buffered:
+            # Resolve the current generation in the caller's transaction. An unavailable
+            # guild must never put a permanent failure into the shared retry queue.
+            await self._run_sync(self._apply_batch_sync, [change])
+            return
+        async with self._buffer_write() as batch:
+            batch.append(change)
+
+    def _restore_batch(self, batch: list[RoleChange]) -> None:
+        self._pending[:0] = batch
+
+    def _apply_batch_sync(self, batch: list[RoleChange]) -> None:
+        with self._db.transaction() as connection:
+            for change in batch:
+                change(connection)
 
     async def initialize(self) -> None:
         async with self._lock:
+            await self._flush_locked()
             self._state_cache.clear()
             await asyncio.to_thread(self._initialize_sync)
 
@@ -125,6 +147,7 @@ class RoleAnalyticsStore:
         error_code: str | None = None,
     ) -> None:
         async with self._lock:
+            await self._flush_locked()
             self._state_cache.pop(int(guild_id), None)
             await asyncio.to_thread(
                 self._set_status_sync,
@@ -135,6 +158,7 @@ class RoleAnalyticsStore:
 
     async def mark_needs_reconciliation_if_enabled(self, guild_id: int) -> bool:
         async with self._lock:
+            await self._flush_locked()
             self._state_cache.pop(int(guild_id), None)
             return await asyncio.to_thread(
                 self._mark_needs_reconciliation_if_enabled_sync,
@@ -143,6 +167,7 @@ class RoleAnalyticsStore:
 
     async def next_generation(self, guild_id: int) -> int:
         async with self._lock:
+            await self._flush_locked()
             self._state_cache.pop(int(guild_id), None)
             return await asyncio.to_thread(self._next_generation_sync, guild_id)
 
@@ -152,13 +177,12 @@ class RoleAnalyticsStore:
         generation: int,
         members: Sequence[MemberSnapshot],
     ) -> None:
-        async with self._lock:
-            await asyncio.to_thread(
-                self._write_generation_sync,
-                guild_id,
-                generation,
-                tuple(members),
-            )
+        await self._run_sync(
+            self._write_generation_sync,
+            guild_id,
+            generation,
+            tuple(members),
+        )
 
     async def activate_generation(
         self,
@@ -167,6 +191,7 @@ class RoleAnalyticsStore:
         source_member_count: int,
     ) -> None:
         async with self._lock:
+            await self._flush_locked()
             self._state_cache.pop(int(guild_id), None)
             await asyncio.to_thread(
                 self._activate_generation_sync,
@@ -181,13 +206,12 @@ class RoleAnalyticsStore:
         predicate_sql: str,
         parameters: Sequence[int],
     ) -> int:
-        async with self._lock:
-            return await asyncio.to_thread(
-                self._count_matching_sync,
-                guild_id,
-                predicate_sql,
-                tuple(parameters),
-            )
+        return await self._run_sync(
+            self._count_matching_sync,
+            guild_id,
+            predicate_sql,
+            tuple(parameters),
+        )
 
     async def matching_user_ids(
         self,
@@ -195,20 +219,18 @@ class RoleAnalyticsStore:
         predicate_sql: str,
         parameters: Sequence[int],
     ) -> tuple[int, ...]:
-        async with self._lock:
-            return await asyncio.to_thread(
-                self._matching_user_ids_sync,
-                guild_id,
-                predicate_sql,
-                tuple(parameters),
-            )
+        return await self._run_sync(
+            self._matching_user_ids_sync,
+            guild_id,
+            predicate_sql,
+            tuple(parameters),
+        )
 
     async def ready_role_roster(
         self, guild_id: int, role_ids: Sequence[int]
     ) -> tuple[set[int], dict[int, set[int]]]:
         """Return the active non-bot roster and requested role holders from one READY snapshot."""
-        async with self._lock:
-            return await asyncio.to_thread(self._ready_role_roster_sync, guild_id, tuple(role_ids))
+        return await self._run_sync(self._ready_role_roster_sync, guild_id, tuple(role_ids))
 
     async def replace_member(
         self,
@@ -216,13 +238,9 @@ class RoleAnalyticsStore:
         member: MemberSnapshot,
         generation: int | None = None,
     ) -> None:
-        async with self._lock:
-            await asyncio.to_thread(
-                self._replace_member_sync,
-                guild_id,
-                member,
-                generation,
-            )
+        await self._write_change(
+            partial(self._replace_member_sync, guild_id, member, generation), buffered=generation is not None,
+        )
 
     async def remove_member(
         self,
@@ -230,13 +248,9 @@ class RoleAnalyticsStore:
         user_id: int,
         generation: int | None = None,
     ) -> None:
-        async with self._lock:
-            await asyncio.to_thread(
-                self._remove_member_sync,
-                guild_id,
-                user_id,
-                generation,
-            )
+        await self._write_change(
+            partial(self._remove_member_sync, guild_id, user_id, generation), buffered=generation is not None,
+        )
 
     async def remove_role(
         self,
@@ -244,37 +258,31 @@ class RoleAnalyticsStore:
         role_id: int,
         generation: int | None = None,
     ) -> None:
-        async with self._lock:
-            await asyncio.to_thread(
-                self._remove_role_sync,
-                guild_id,
-                role_id,
-                generation,
-            )
+        await self._write_change(
+            partial(self._remove_role_sync, guild_id, role_id, generation), buffered=generation is not None,
+        )
 
     async def clear_guild(self, guild_id: int) -> None:
         async with self._lock:
+            await self._flush_locked()
             self._state_cache.pop(int(guild_id), None)
             await asyncio.to_thread(self._clear_guild_sync, guild_id)
 
     async def discard_generation(self, guild_id: int, generation: int) -> None:
-        async with self._lock:
-            await asyncio.to_thread(
-                self._discard_generation_sync,
-                guild_id,
-                generation,
-            )
+        await self._run_sync(
+            self._discard_generation_sync,
+            guild_id,
+            generation,
+        )
 
     async def delete_inactive_generations(self, guild_id: int) -> None:
-        async with self._lock:
-            await asyncio.to_thread(
-                self._delete_inactive_generations_sync,
-                guild_id,
-            )
+        await self._run_sync(
+            self._delete_inactive_generations_sync,
+            guild_id,
+        )
 
     async def delete_user_everywhere(self, user_id: int) -> None:
-        async with self._lock:
-            await asyncio.to_thread(self._delete_user_everywhere_sync, user_id)
+        await self._run_sync(self._delete_user_everywhere_sync, user_id)
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
@@ -576,86 +584,86 @@ class RoleAnalyticsStore:
         guild_id: int,
         member: MemberSnapshot,
         generation: int | None,
+        connection: sqlite3.Connection,
     ) -> None:
-        with self._connection() as connection:
-            target_generation = (
-                self._active_generation(connection, guild_id)
-                if generation is None
-                else generation
-            )
-            connection.execute(
-                """
-                INSERT INTO role_analytics_members
-                    (guild_id, generation, user_id, is_bot)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(guild_id, generation, user_id) DO UPDATE SET
-                    is_bot = excluded.is_bot
-                """,
-                (
-                    guild_id,
-                    target_generation,
-                    member.user_id,
-                    int(member.is_bot),
-                ),
-            )
-            connection.execute(
-                """
-                DELETE FROM role_analytics_memberships
-                WHERE guild_id = ? AND generation = ? AND user_id = ?
-                """,
-                (guild_id, target_generation, member.user_id),
-            )
-            connection.executemany(
-                """
-                INSERT INTO role_analytics_memberships
-                    (guild_id, generation, user_id, role_id)
-                VALUES (?, ?, ?, ?)
-                """,
-                (
-                    (guild_id, target_generation, member.user_id, role_id)
-                    for role_id in sorted(set(member.role_ids))
-                ),
-            )
+        target_generation = (
+            self._active_generation(connection, guild_id)
+            if generation is None
+            else generation
+        )
+        connection.execute(
+            """
+            INSERT INTO role_analytics_members
+                (guild_id, generation, user_id, is_bot)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(guild_id, generation, user_id) DO UPDATE SET
+                is_bot = excluded.is_bot
+            """,
+            (
+                guild_id,
+                target_generation,
+                member.user_id,
+                int(member.is_bot),
+            ),
+        )
+        connection.execute(
+            """
+            DELETE FROM role_analytics_memberships
+            WHERE guild_id = ? AND generation = ? AND user_id = ?
+            """,
+            (guild_id, target_generation, member.user_id),
+        )
+        connection.executemany(
+            """
+            INSERT INTO role_analytics_memberships
+                (guild_id, generation, user_id, role_id)
+            VALUES (?, ?, ?, ?)
+            """,
+            (
+                (guild_id, target_generation, member.user_id, role_id)
+                for role_id in sorted(set(member.role_ids))
+            ),
+        )
 
     def _remove_member_sync(
         self,
         guild_id: int,
         user_id: int,
         generation: int | None,
+        connection: sqlite3.Connection,
     ) -> None:
-        with self._connection() as connection:
-            target_generation = (
-                self._active_generation(connection, guild_id)
-                if generation is None
-                else generation
-            )
-            connection.execute(
-                """
-                DELETE FROM role_analytics_members
-                WHERE guild_id = ? AND generation = ? AND user_id = ?
-                """,
-                (guild_id, target_generation, user_id),
-            )
+        target_generation = (
+            self._active_generation(connection, guild_id)
+            if generation is None
+            else generation
+        )
+        connection.execute(
+            """
+            DELETE FROM role_analytics_members
+            WHERE guild_id = ? AND generation = ? AND user_id = ?
+            """,
+            (guild_id, target_generation, user_id),
+        )
 
     def _remove_role_sync(
         self,
         guild_id: int,
         role_id: int,
         generation: int | None,
+        connection: sqlite3.Connection,
     ) -> None:
-        with self._connection() as connection:
-            target_generation = (
-                self._active_generation(connection, guild_id)
-                if generation is None
-                else generation
-            )
-            connection.execute(
-                """
-                DELETE FROM role_analytics_memberships
-                WHERE guild_id = ? AND generation = ? AND role_id = ?
-                """,
-                (guild_id, target_generation, role_id),
-            )
+        target_generation = (
+            self._active_generation(connection, guild_id)
+            if generation is None
+            else generation
+        )
+        connection.execute(
+            """
+            DELETE FROM role_analytics_memberships
+            WHERE guild_id = ? AND generation = ? AND role_id = ?
+            """,
+            (guild_id, target_generation, role_id),
+        )
 
     def _clear_guild_sync(self, guild_id: int) -> None:
         with self._connection() as connection:

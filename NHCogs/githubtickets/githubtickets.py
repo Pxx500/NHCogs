@@ -18,6 +18,7 @@ from NHCogs.messages import message_doc
 
 from .. import command_overview
 from ..settings_store import resolve_settings_store
+from ..storage import close_sqlite_async
 from . import presentation, settings
 from .coordinator import TicketActor, TicketCoordinator, TicketResult
 from .dashboard import (
@@ -129,6 +130,7 @@ class GitHubTickets(commands.Cog):
         return bool(permissions.manage_messages)
 
     async def cog_load(self) -> None:
+        self.store.open()
         await self.store.initialize()
         await self._settings_store.initialize()
         await self.config.migrate_from_red_config(self._legacy_config)
@@ -142,6 +144,12 @@ class GitHubTickets(commands.Cog):
             self._startup_task.add_done_callback(self._observe_startup_task)
 
     async def cog_unload(self) -> None:
+        try:
+            await self._stop_workers()
+        finally:
+            await close_sqlite_async(self.store.close)
+
+    async def _stop_workers(self) -> None:
         self._unregister_application_commands()
         startup_task = self._startup_task
         self._startup_task = None

@@ -7,7 +7,10 @@ from enum import Enum
 
 import discord
 
+from ..discord_admission import Priority, for_bot
 from .settings import GuildSettings
+
+UNKNOWN_MEMBER_CODE = 10007
 
 
 class EffectStatus(str, Enum):
@@ -15,6 +18,9 @@ class EffectStatus(str, Enum):
     PLANNED = "planned"
     FAILED = "failed"
     SUCCEEDED = "succeeded"
+    KICK_AVOIDANCE_WARNING = "kick_avoidance_warning"
+    KICK_MISSING = "kick_missing"
+    UNCONFIRMED = "unconfirmed"
 
 
 class EffectRetryDisposition(str, Enum):
@@ -33,7 +39,24 @@ class ModerationEffectResult:
     failed_message: str | None
     status: EffectStatus
     retry_disposition: EffectRetryDisposition = EffectRetryDisposition.RETRYABLE
-    modlog_failed: bool = False
+    case_number: int | None = None
+
+
+def member_is_absent(error: BaseException) -> bool:
+    cause = error.__cause__ or error
+    return isinstance(cause, discord.NotFound) and getattr(cause, "code", None) == UNKNOWN_MEMBER_CODE
+
+
+async def resolve_member(bot, guild, user_id: int) -> discord.Member | None:
+    member = guild.get_member(user_id)
+    if member is not None:
+        return member
+    try:
+        return await for_bot(bot).run(Priority.ENFORCEMENT, guild.fetch_member, user_id)
+    except discord.NotFound as error:
+        if not member_is_absent(error):
+            raise
+        return None
 
 
 async def punitive_effect_allowed(cog, guild: discord.Guild) -> bool:

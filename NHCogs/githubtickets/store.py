@@ -4,15 +4,15 @@ import asyncio
 import secrets
 import sqlite3
 import threading
-from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from NHCogs.storage import (
     ConnectionFactory,
+    SQLiteConnectionManager,
+    SQLiteStore,
     apply_migrations,
-    connect,
     finish_thread,
     get_path_coordination,
 )
@@ -353,7 +353,7 @@ def _minimize_persisted_data(connection: sqlite3.Connection) -> None:
 MIGRATIONS = (_create_schema, _minimize_persisted_data)
 
 
-class GitHubTicketsStore:
+class GitHubTicketsStore(SQLiteStore):
     def __init__(
         self,
         path: str | Path,
@@ -361,7 +361,7 @@ class GitHubTicketsStore:
         connection_factory: ConnectionFactory = sqlite3.connect,
     ) -> None:
         self._path = Path(path)
-        self._connection_factory = connection_factory
+        self._db = SQLiteConnectionManager(self._path, connection_factory=connection_factory)
         self._lock = asyncio.Lock()
         self._coord = get_path_coordination(self._path)
         self._cache_lock = threading.Lock()
@@ -923,9 +923,6 @@ class GitHubTicketsStore:
         async with self._lock:
             return await asyncio.to_thread(self._delete_ticket_sync, ticket_id)
 
-    def _connect(self) -> sqlite3.Connection:
-        return connect(self._path, connection_factory=self._connection_factory)
-
     def _load_guild_categories_with_conn(
         self, connection: sqlite3.Connection, guild_id: int
     ) -> tuple[Category, ...]:
@@ -1158,12 +1155,12 @@ class GitHubTicketsStore:
             with self._cache_lock:
                 if self._caches_loaded and self._cache_generation == current_gen:
                     return
-            with closing(self._connect()) as connection:
+            with self._db.connection() as connection:
                 self._reload_caches_with_conn(connection)
 
     def _initialize_sync(self) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        with self._coord.write_lock, closing(self._connect()) as connection:
+        with self._coord.write_lock, self._db.connection() as connection:
             apply_migrations(connection, MIGRATIONS, label="GitHub Tickets")
             with connection:
                 _minimize_persisted_data(connection)
@@ -1175,7 +1172,7 @@ class GitHubTicketsStore:
         name: str,
         created_at: datetime,
     ) -> Category:
-        with self._coord.write_lock, closing(self._connect()) as connection:
+        with self._coord.write_lock, self._db.connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 existing = connection.execute(
@@ -1222,7 +1219,7 @@ class GitHubTicketsStore:
             return created
 
     def _list_categories_sync(self, guild_id: int) -> tuple[Category, ...]:
-        with closing(self._connect()) as connection:
+        with self._db.connection() as connection:
             return self._load_guild_categories_with_conn(connection, guild_id)
 
     def _rename_category_sync(
@@ -1231,7 +1228,7 @@ class GitHubTicketsStore:
         old_name: str,
         new_name: str,
     ) -> Category | None:
-        with self._coord.write_lock, closing(self._connect()) as connection:
+        with self._coord.write_lock, self._db.connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 row = connection.execute(
@@ -1280,7 +1277,7 @@ class GitHubTicketsStore:
             return renamed
 
     def _delete_category_sync(self, category_id: int) -> bool:
-        with self._coord.write_lock, closing(self._connect()) as connection:
+        with self._coord.write_lock, self._db.connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 existing = connection.execute(
@@ -1354,7 +1351,7 @@ class GitHubTicketsStore:
         category_ids = profile.category_ids
         automatic_pings = profile.automatic_pings
         updated_at = profile.updated_at
-        with self._coord.write_lock, closing(self._connect()) as connection:
+        with self._coord.write_lock, self._db.connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 if github_username is None and not category_ids and not automatic_pings:
@@ -1434,7 +1431,7 @@ class GitHubTicketsStore:
             return saved
 
     def _get_profile_sync(self, guild_id: int, user_id: int) -> Profile | None:
-        with closing(self._connect()) as connection:
+        with self._db.connection() as connection:
             row = connection.execute(
                 "SELECT * FROM profiles WHERE guild_id = ? AND user_id = ?",
                 (guild_id, user_id),
@@ -1448,7 +1445,7 @@ class GitHubTicketsStore:
         guild_id: int,
         github_username: str,
     ) -> tuple[Profile, ...]:
-        with closing(self._connect()) as connection:
+        with self._db.connection() as connection:
             rows = connection.execute(
                 """
                 SELECT *
@@ -1461,7 +1458,7 @@ class GitHubTicketsStore:
             return tuple(_decode_profile(connection, row) for row in rows)
 
     def _list_profiles_sync(self, guild_id: int) -> tuple[Profile, ...]:
-        with closing(self._connect()) as connection:
+        with self._db.connection() as connection:
             rows = connection.execute(
                 "SELECT * FROM profiles WHERE guild_id = ? ORDER BY user_id",
                 (guild_id,),
@@ -1469,7 +1466,7 @@ class GitHubTicketsStore:
             return tuple(_decode_profile(connection, row) for row in rows)
 
     def _delete_profile_sync(self, guild_id: int, user_id: int) -> bool:
-        with self._coord.write_lock, closing(self._connect()) as connection:
+        with self._coord.write_lock, self._db.connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 cursor = connection.execute(
@@ -1491,7 +1488,7 @@ class GitHubTicketsStore:
         guild_id: int,
         category_id: int,
     ) -> tuple[Profile, ...]:
-        with closing(self._connect()) as connection:
+        with self._db.connection() as connection:
             rows = connection.execute(
                 """
                 SELECT p.*,
@@ -1546,7 +1543,7 @@ class GitHubTicketsStore:
         category_ids: tuple[int, ...],
     ) -> tuple[Profile, ...]:
         requested_categories = ", ".join("(?)" for _ in category_ids)
-        with closing(self._connect()) as connection:
+        with self._db.connection() as connection:
             rows = connection.execute(
                 f"""
                 WITH requested_categories (category_id) AS (
@@ -1581,7 +1578,9 @@ class GitHubTicketsStore:
         ticket_id: int,
         user_ids: tuple[int, ...],
     ) -> tuple[CandidateHistory, ...]:
-        with closing(self._connect()) as connection:
+        with self._db.connection() as connection:
+            # Roll back the temporary table along with its rows when the read ends
+            connection.execute("BEGIN")
             connection.execute(
                 """
                 CREATE TEMP TABLE candidate_history_input (
@@ -1672,7 +1671,7 @@ class GitHubTicketsStore:
         if not title or not url:
             raise ValueError("ticket title and URL cannot be empty")
         category_ids = tuple(dict.fromkeys(new_ticket.category_ids))
-        with closing(self._connect()) as connection:
+        with self._db.connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 valid_category_ids = {
@@ -1801,7 +1800,7 @@ class GitHubTicketsStore:
         return changed > 0
 
     def _get_ticket_sync(self, ticket_id: int) -> Ticket | None:
-        with closing(self._connect()) as connection:
+        with self._db.connection() as connection:
             row = connection.execute(
                 "SELECT * FROM tickets WHERE ticket_id = ?",
                 (ticket_id,),
@@ -1809,7 +1808,7 @@ class GitHubTicketsStore:
             return _decode_ticket(connection, row) if row is not None else None
 
     def _get_ticket_by_public_token_sync(self, public_token: str) -> Ticket | None:
-        with closing(self._connect()) as connection:
+        with self._db.connection() as connection:
             row = connection.execute(
                 "SELECT * FROM tickets WHERE public_token = ?",
                 (public_token,),
@@ -1817,7 +1816,7 @@ class GitHubTicketsStore:
             return _decode_ticket(connection, row) if row is not None else None
 
     def _get_projection_sync_ticket_sync(self, ticket_id: int) -> Ticket | None:
-        with closing(self._connect()) as connection:
+        with self._db.connection() as connection:
             row = connection.execute(
                 """
                 SELECT * FROM tickets
@@ -1871,7 +1870,7 @@ class GitHubTicketsStore:
     ) -> Ticket | None:
         if column not in {"message_id", "thread_id"}:
             raise ValueError("unsupported ticket projection column")
-        with closing(self._connect()) as connection:
+        with self._db.connection() as connection:
             row = connection.execute(
                 f"SELECT * FROM tickets WHERE {column} = ?",  # noqa: S608
                 (projection_id,),
@@ -1879,7 +1878,7 @@ class GitHubTicketsStore:
             return _decode_ticket(connection, row) if row is not None else None
 
     def _list_active_tickets_sync(self) -> tuple[Ticket, ...]:
-        with closing(self._connect()) as connection:
+        with self._db.connection() as connection:
             rows = connection.execute(
                 """
                 SELECT * FROM tickets
@@ -1890,7 +1889,7 @@ class GitHubTicketsStore:
             return tuple(_decode_ticket(connection, row) for row in rows)
 
     def _list_projection_cleanup_tickets_sync(self) -> tuple[Ticket, ...]:
-        with closing(self._connect()) as connection:
+        with self._db.connection() as connection:
             rows = connection.execute(
                 """
                 SELECT * FROM tickets
@@ -1938,7 +1937,7 @@ class GitHubTicketsStore:
         schedule: tuple[datetime | None, NextAction | None, datetime | None],
     ) -> bool:
         protection_until, next_action, next_action_at = schedule
-        with closing(self._connect()) as connection:
+        with self._db.connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 row = connection.execute(
@@ -2018,7 +2017,7 @@ class GitHubTicketsStore:
         next_action_at: datetime | None,
         updated_at: datetime,
     ) -> int | None:
-        with closing(self._connect()) as connection:
+        with self._db.connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 row = connection.execute(
@@ -2066,7 +2065,7 @@ class GitHubTicketsStore:
                 raise
 
     def _list_exclusions_sync(self, ticket_id: int) -> tuple[TicketExclusion, ...]:
-        with closing(self._connect()) as connection:
+        with self._db.connection() as connection:
             rows = connection.execute(
                 """
                 SELECT * FROM ticket_exclusions
@@ -2093,7 +2092,7 @@ class GitHubTicketsStore:
         target_user_id, _presence_tier, automatic, reserved_at, response_deadline = target
         if maximum_pings <= 0:
             return None
-        with closing(self._connect()) as connection:
+        with self._db.connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 row = connection.execute(
@@ -2173,7 +2172,7 @@ class GitHubTicketsStore:
         ticket_id: int,
         sent_at: datetime,
     ) -> TicketPing | None:
-        with closing(self._connect()) as connection:
+        with self._db.connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 row = connection.execute(
@@ -2254,7 +2253,7 @@ class GitHubTicketsStore:
         ],
     ) -> bool:
         protection_until, next_action, next_action_at, updated_at = settlement
-        with closing(self._connect()) as connection:
+        with self._db.connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 row = connection.execute(
@@ -2391,7 +2390,7 @@ class GitHubTicketsStore:
         )
 
     def _list_pings_sync(self, ticket_id: int) -> tuple[TicketPing, ...]:
-        with closing(self._connect()) as connection:
+        with self._db.connection() as connection:
             rows = connection.execute(
                 """
                 SELECT * FROM ticket_pings
@@ -2413,7 +2412,7 @@ class GitHubTicketsStore:
         )
 
     def _nearest_deadline_sync(self) -> datetime | None:
-        with closing(self._connect()) as connection:
+        with self._db.connection() as connection:
             row = connection.execute(
                 """
                 SELECT MIN(deadline) AS deadline
@@ -2431,7 +2430,7 @@ class GitHubTicketsStore:
         return _deserialize_optional_datetime(row["deadline"])
 
     def _due_ticket_ids_sync(self, now: datetime) -> tuple[int, ...]:
-        with closing(self._connect()) as connection:
+        with self._db.connection() as connection:
             rows = connection.execute(
                 """
                 SELECT ticket_id FROM tickets
@@ -2454,7 +2453,7 @@ class GitHubTicketsStore:
         guild_id: int,
         channel_id: int,
     ) -> tuple[Ticket, ...]:
-        with closing(self._connect()) as connection:
+        with self._db.connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 rows = connection.execute(
@@ -2477,7 +2476,7 @@ class GitHubTicketsStore:
                 raise
 
     def _delete_guild_state_sync(self, guild_id: int) -> bool:
-        with self._coord.write_lock, closing(self._connect()) as connection:
+        with self._coord.write_lock, self._db.connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 changed = 0
@@ -2512,7 +2511,7 @@ class GitHubTicketsStore:
             return changed > 0
 
     def _list_authored_tickets_sync(self, user_id: int) -> tuple[Ticket, ...]:
-        with closing(self._connect()) as connection:
+        with self._db.connection() as connection:
             rows = connection.execute(
                 """
                 SELECT * FROM tickets
@@ -2524,7 +2523,7 @@ class GitHubTicketsStore:
             return tuple(_decode_ticket(connection, row) for row in rows)
 
     def _user_reference_guild_ids_sync(self, user_id: int) -> tuple[int, ...]:
-        with closing(self._connect()) as connection:
+        with self._db.connection() as connection:
             rows = connection.execute(
                 """
                 SELECT guild_id FROM profiles WHERE user_id = ?
@@ -2550,7 +2549,7 @@ class GitHubTicketsStore:
         return tuple(int(row["guild_id"]) for row in rows)
 
     def _user_reference_ticket_ids_sync(self, user_id: int) -> tuple[int, ...]:
-        with closing(self._connect()) as connection:
+        with self._db.connection() as connection:
             rows = connection.execute(
                 """
                 SELECT ticket_id FROM tickets
@@ -2583,7 +2582,7 @@ class GitHubTicketsStore:
         protection_until_by_guild: dict[int, datetime],
         updated_at: datetime,
     ) -> tuple[Ticket, ...]:
-        with closing(self._connect()) as connection:
+        with self._db.connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 affected_rows = connection.execute(
@@ -2799,6 +2798,7 @@ class GitHubTicketsStore:
                     """
                 ).fetchall()
                 affected = tuple(_decode_ticket(connection, row) for row in rows)
+                connection.execute("DROP TABLE temp.redacted_user_affected_tickets")
                 connection.commit()
             except Exception:
                 connection.rollback()
@@ -2822,7 +2822,7 @@ class GitHubTicketsStore:
         author_id: int,
         updated_at: datetime,
     ) -> Ticket | None:
-        with closing(self._connect()) as connection:
+        with self._db.connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 row = connection.execute(
@@ -2865,7 +2865,7 @@ class GitHubTicketsStore:
         message_absent: bool,
         thread_absent: bool,
     ) -> bool:
-        with closing(self._connect()) as connection, connection:
+        with self._db.connection() as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
             cursor = connection.execute(
                 """UPDATE tickets SET state = 'finishing',
@@ -2883,7 +2883,7 @@ class GitHubTicketsStore:
             return True
 
     def _delete_ticket_sync(self, ticket_id: int) -> bool:
-        with closing(self._connect()) as connection:
+        with self._db.connection() as connection:
             cursor = connection.execute(
                 "DELETE FROM tickets WHERE ticket_id = ?",
                 (ticket_id,),
@@ -2892,7 +2892,7 @@ class GitHubTicketsStore:
             return cursor.rowcount > 0
 
     def _update_ticket_state(self, statement: str, parameters: tuple[object, ...]) -> int:
-        with closing(self._connect()) as connection:
+        with self._db.connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 cursor = connection.execute(statement, parameters)

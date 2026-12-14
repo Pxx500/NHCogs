@@ -1,11 +1,9 @@
 from __future__ import annotations
 
-import asyncio
+from importlib.machinery import ModuleSpec
 from typing import Any
 
 from NHCogs.messages import message as msg
-
-from .cog import Cleanup
 
 OFFICIAL_EXTENSION_MODULE = "redbot.cogs.cleanup"
 OFFICIAL_COG_MODULE = "redbot.cogs.cleanup.cleanup"
@@ -15,12 +13,14 @@ class CleanupReplacementError(RuntimeError):
     pass
 
 
-def assert_safe_to_replace(bot: Any) -> None:
+class CleanupRollbackError(CleanupReplacementError):
+    pass
+
+
+def assert_safe_to_replace(bot: Any, runtime: Any) -> None:
     active = bot.get_cog("Cleanup")
-    if active is not None:
-        module = type(active).__module__
-        if module != OFFICIAL_COG_MODULE and not isinstance(active, Cleanup):
-            raise CleanupReplacementError(msg("cleanup.lifecycle.name_taken"))
+    if active is not None and type(active).__module__ != OFFICIAL_COG_MODULE:
+        raise CleanupReplacementError(msg("cleanup.lifecycle.name_taken"))
     extension = bot.extensions.get("cleanup")
     if extension is not None:
         module_name = getattr(extension, "__name__", None)
@@ -28,87 +28,71 @@ def assert_safe_to_replace(bot: Any) -> None:
         if OFFICIAL_EXTENSION_MODULE not in {module_name, spec_name}:
             raise CleanupReplacementError(msg("cleanup.lifecycle.unofficial_extension"))
     command = bot.get_command("cleanup")
-    if command is not None and command.cog is not active:
+    if command is not None and command.cog is not runtime and (
+        active is None or command.cog is not active
+    ):
         raise CleanupReplacementError(msg("cleanup.lifecycle.command_taken"))
 
 
-class ReplacementActivator:
-    def __init__(self, bot: Any, support: Any, honeypot: Any) -> None:
-        self.bot = bot
-        self.support = support
-        self.honeypot = honeypot
-        self._activation_lock = asyncio.Lock()
+async def register_cleanup_owner(bot: Any, runtime: Any) -> None:
+    """Attach cleanup to the running NHModeration cog once Honeypot is ready."""
+    assert_safe_to_replace(bot, runtime)
+    command = bot.get_command("cleanup")
+    if command is not None and command.cog is runtime:
+        return
 
-    async def activate(self) -> Cleanup:
-        async with self._activation_lock:
-            assert_safe_to_replace(self.bot)
-            packages = await self.bot._config.packages()
-            official_package_was_loaded = "cleanup" in packages
-            official_extension_was_loaded = self.bot.extensions.get("cleanup") is not None
-            runtime = None
-            try:
-                await self.bot.add_loaded_package("NHCogs")
-                await self.bot.remove_loaded_package("cleanup")
-                packages = await self.bot._config.packages()
-                if "cleanup" in packages:
-                    raise CleanupReplacementError(msg("cleanup.lifecycle.package_still_loaded"))
-                await self._remove_official_extension()
-                active = self.bot.get_cog("Cleanup")
-                if isinstance(active, Cleanup):
-                    self._verify_command(active)
-                    return active
-                if active is not None:
-                    raise CleanupReplacementError(msg("cleanup.lifecycle.name_taken"))
-                runtime = Cleanup(self.bot, self.support, self.honeypot)
-                await self.bot.add_cog(runtime)
-                self._verify_command(runtime)
-            except Exception:
-                try:
-                    if runtime is not None and self.bot.get_cog("Cleanup") is runtime:
-                        await self.bot.remove_cog(runtime.qualified_name)
-                    await self._restore_official_cleanup(
-                        package_was_loaded=official_package_was_loaded,
-                        extension_was_loaded=official_extension_was_loaded,
-                    )
-                except Exception as rollback_error:
-                    raise CleanupReplacementError(
-                        msg("cleanup.lifecycle.rollback_failed")
-                    ) from rollback_error
-                raise
-            if runtime is None:
-                raise CleanupReplacementError(msg("cleanup.lifecycle.missing_replacement"))
-            return runtime
+    packages = await bot._config.packages()
+    extension = bot.extensions.get("cleanup")
+    spec = None
+    if extension is not None:
+        spec = getattr(extension, "__spec__", None)
+        if spec is None:
+            spec = await bot._cog_mgr.find_cog("cleanup")
+        if not isinstance(spec, ModuleSpec) or spec.name != OFFICIAL_EXTENSION_MODULE:
+            raise CleanupReplacementError(msg("cleanup.lifecycle.missing_spec"))
 
-    async def _restore_official_cleanup(
-        self,
-        *,
-        package_was_loaded: bool,
-        extension_was_loaded: bool,
-    ) -> None:
-        if extension_was_loaded and self.bot.extensions.get("cleanup") is None:
-            await self.bot.load_extension("cleanup")
-        if package_was_loaded:
-            packages = await self.bot._config.packages()
-            if "cleanup" not in packages:
-                await self.bot.add_loaded_package("cleanup")
-
-    async def _remove_official_extension(self) -> None:
-        extension = self.bot.extensions.get("cleanup")
-        if extension is None:
-            return
-        module_name = getattr(extension, "__name__", None)
-        spec_name = getattr(getattr(extension, "__spec__", None), "name", None)
-        if OFFICIAL_EXTENSION_MODULE not in {module_name, spec_name}:
-            raise CleanupReplacementError(msg("cleanup.lifecycle.unofficial_extension"))
-        await self.bot.unload_extension("cleanup")
-        if self.bot.extensions.get("cleanup") is not None:
-            raise CleanupReplacementError(msg("cleanup.lifecycle.unload_failed"))
-
-    def _verify_command(self, runtime: Cleanup) -> None:
-        command = self.bot.get_command("cleanup")
-        if command is None or command.cog is not runtime:
-            raise CleanupReplacementError(msg("cleanup.lifecycle.missing_command"))
+    try:
+        if "cleanup" in packages:
+            await bot.remove_loaded_package("cleanup")
+            if "cleanup" in await bot._config.packages():
+                raise CleanupReplacementError(msg("cleanup.lifecycle.package_still_loaded"))
+        if spec is not None:
+            await bot.unload_extension("cleanup")
+            if bot.extensions.get("cleanup") is not None:
+                raise CleanupReplacementError(msg("cleanup.lifecycle.unload_failed"))
+        runtime.enable_cleanup_commands()
+        _verify_command(bot, runtime)
+        if "NHCogs" not in packages:
+            await bot.add_loaded_package("NHCogs")
+    except BaseException:
+        await _rollback(bot, runtime, packages, spec)
+        raise
 
 
-async def build_cleanup_component(bot: Any, support: Any, honeypot: Any) -> Cleanup:
-    return await ReplacementActivator(bot, support, honeypot).activate()
+async def _rollback(bot, runtime, packages, spec) -> None:
+    failure = None
+    try:
+        command = bot.get_command("cleanup")
+        if command is not None and command.cog is runtime:
+            bot.remove_command("cleanup")
+        runtime.disable_cleanup_commands()
+        if spec is not None and bot.extensions.get("cleanup") is None:
+            await bot.load_extension(spec)
+    except Exception as error:
+        failure = error
+    try:
+        current = await bot._config.packages()
+        if "cleanup" in packages and "cleanup" not in current:
+            await bot.add_loaded_package("cleanup")
+        if "NHCogs" not in packages and "NHCogs" in current:
+            await bot.remove_loaded_package("NHCogs")
+    except Exception as error:
+        failure = failure or error
+    if failure is not None:
+        raise CleanupRollbackError(msg("cleanup.lifecycle.rollback_failed")) from failure
+
+
+def _verify_command(bot, runtime) -> None:
+    command = bot.get_command("cleanup")
+    if command is None or command.cog is not runtime:
+        raise CleanupReplacementError(msg("cleanup.lifecycle.missing_command"))

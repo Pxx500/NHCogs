@@ -10,7 +10,7 @@ import sqlite3
 import tempfile
 import typing
 import zipfile
-from contextlib import closing
+from contextlib import ExitStack, closing
 from datetime import datetime, timezone
 from pathlib import Path
 from time import perf_counter
@@ -22,6 +22,7 @@ from redbot.core.utils.chat_formatting import box
 from NHCogs.command_reply import channel_is_private, send_private_reply, send_reply
 from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as discord_text
+from NHCogs.storage import finish_thread
 
 from . import detection_runtime
 from .detection_cases import ActionIntent, DetectionSignal
@@ -190,21 +191,26 @@ async def _imagescan_model_state(cog, guild_id: int, configured_threshold: int) 
 
 async def _imagescan_profile(cog, guild_id: int) -> dict[str, int]:
     async with cog._imagescan_db_lock:
+        await cog._imagescan_store.flush()
         return await asyncio.to_thread(cog._imagescan_store.profile, guild_id)
 
 
 async def _imagescan_increment_profile(cog, guild_id: int, increments: dict[str, int]) -> None:
     async with cog._imagescan_db_lock:
-        await asyncio.to_thread(
-            cog._imagescan_store.increment_profile,
-            guild_id,
-            increments,
-        )
+        await cog._imagescan_store.record_profile(guild_id, increments)
 
 
-async def _imagescan_insert_sample(cog, sample: dict[str, typing.Any]) -> str:
-    async with cog._imagescan_db_lock:
-        return await asyncio.to_thread(cog._imagescan_store.insert, sample)
+async def _imagescan_publish_sample(
+    cog, sample: dict[str, typing.Any], data: bytes, path: Path
+) -> tuple[str, dict[str, typing.Any] | None]:
+    try:
+        await asyncio.to_thread(path.parent.mkdir, parents=True, exist_ok=True)
+        async with cog._imagescan_db_lock:
+            status = await finish_thread(cog._imagescan_store.publish_file_sample, sample, data, path)
+    except (OSError, sqlite3.Error) as exc:
+        log.debug("Failed to publish imagescan sample %s: %r", path, exc)
+        return "error", None
+    return status, sample
 
 
 async def _imagescan_sample_rows(cog, guild_id: int, include_inactive: bool = False) -> list[dict[str, typing.Any]]:
@@ -264,14 +270,8 @@ async def _imagescan_add_attachment_sample(
     hashes = await asyncio.to_thread(image_hashes_from_bytes, data)
     sample_id = f"{message.id}-{index}-{hashes['sha256'][:12]}"
     sample_dir = cog._imagescan_files_path / str(guild_id) / "samples" / str(message.id)
-    sample_dir.mkdir(parents=True, exist_ok=True)
     filename = _imagescan_safe_filename(attachment.filename, index)
     path = sample_dir / f"{index:03d}-{hashes['sha256'][:12]}-{filename}"
-    try:
-        path.write_bytes(data)
-    except OSError as exc:
-        log.debug("Failed to write imagescan sample %s: %r", path, exc)
-        return "error", None
     sample = {
         "sample_id": sample_id,
         "guild_id": str(guild_id),
@@ -288,13 +288,7 @@ async def _imagescan_add_attachment_sample(
         "created_at": int(datetime.now(timezone.utc).timestamp()),
         "moderator_id": str(moderator_id) if moderator_id is not None else None,
     }
-    status = await _imagescan_insert_sample(cog, sample)
-    if status != "inserted":
-        try:
-            path.unlink(missing_ok=True)
-        except OSError:
-            pass
-    return status, sample
+    return await _imagescan_publish_sample(cog, sample, data, path)
 
 
 async def _imagescan_add_file_sample(
@@ -316,7 +310,6 @@ async def _imagescan_add_file_sample(
         return "error", None
     sample_id = f"import-{hashes['sha256'][:24]}"
     sample_dir = cog._imagescan_files_path / str(guild_id) / "samples" / "imports"
-    sample_dir.mkdir(parents=True, exist_ok=True)
     filename = _imagescan_safe_filename(source_path.name, 1)
     path = sample_dir / f"{hashes['sha256'][:12]}-{filename}"
     sample = {
@@ -335,18 +328,7 @@ async def _imagescan_add_file_sample(
         "created_at": int(datetime.now(timezone.utc).timestamp()),
         "moderator_id": str(moderator_id) if moderator_id is not None else None,
     }
-    try:
-        async with cog._imagescan_db_lock:
-            status = await asyncio.to_thread(
-                cog._imagescan_store.publish_file_sample,
-                sample,
-                data,
-                path,
-            )
-    except (OSError, sqlite3.Error) as exc:
-        log.debug("Failed to write imagescan import sample %s: %r", path, exc)
-        return "error", None
-    return status, sample
+    return await _imagescan_publish_sample(cog, sample, data, path)
 
 
 async def _imagescan_add_bytes_sample(
@@ -365,14 +347,8 @@ async def _imagescan_add_bytes_sample(
         return "error", None
     sample_id = f"upload-{hashes['sha256'][:24]}"
     sample_dir = cog._imagescan_files_path / str(guild_id) / "samples" / "uploads"
-    sample_dir.mkdir(parents=True, exist_ok=True)
     safe_filename = _imagescan_safe_filename(filename, 1)
     path = sample_dir / f"{hashes['sha256'][:12]}-{safe_filename}"
-    try:
-        await asyncio.to_thread(path.write_bytes, data)
-    except OSError as exc:
-        log.debug("Failed to write imagescan upload sample %s: %r", path, exc)
-        return "error", None
     sample = {
         "sample_id": sample_id,
         "guild_id": str(guild_id),
@@ -389,13 +365,7 @@ async def _imagescan_add_bytes_sample(
         "created_at": int(datetime.now(timezone.utc).timestamp()),
         "moderator_id": str(moderator_id) if moderator_id is not None else None,
     }
-    status = await _imagescan_insert_sample(cog, sample)
-    if status != "inserted":
-        try:
-            path.unlink(missing_ok=True)
-        except OSError:
-            pass
-    return status, sample
+    return await _imagescan_publish_sample(cog, sample, data, path)
 
 
 async def _imagescan_export_rows(cog, guild_id: int) -> list[dict[str, typing.Any]]:
@@ -404,22 +374,52 @@ async def _imagescan_export_rows(cog, guild_id: int) -> list[dict[str, typing.An
 
 
 async def _imagescan_create_dump_archives(cog, guild_id: int) -> tuple[Path, list[Path]]:
-    temp_root = Path(tempfile.mkdtemp(prefix="honeypot-imagescan-dump-"))
-    data_root = temp_root / "data"
-    zip_root = temp_root / "zips"
-    files_root = data_root / "files"
-    data_root.mkdir(parents=True, exist_ok=True)
-    zip_root.mkdir(parents=True, exist_ok=True)
-    async with cog._imagescan_db_lock:
-        rows, samples = await asyncio.to_thread(
-            cog._imagescan_store.export_guild_snapshot,
+    temp_root = None
+
+    def prepare_directory() -> Path:
+        nonlocal temp_root
+        temp_root = Path(tempfile.mkdtemp(prefix="honeypot-imagescan-dump-"))
+        (temp_root / "data").mkdir()
+        return temp_root
+
+    try:
+        root = await finish_thread(prepare_directory)
+        async with cog._imagescan_db_lock:
+            await cog._imagescan_store.flush()
+            rows, samples = await finish_thread(
+                cog._imagescan_store.export_guild_snapshot,
+                guild_id,
+                root / "data" / "imagescan.sqlite",
+            )
+        archives = await finish_thread(
+            _build_imagescan_archives,
+            root,
+            cog._imagescan_files_path / str(guild_id),
             guild_id,
-            data_root / "imagescan.sqlite",
+            rows,
+            samples,
         )
+        return root, archives
+    except BaseException:
+        if temp_root is not None:
+            await finish_thread(shutil.rmtree, temp_root, True)
+        raise
+
+
+def _build_imagescan_archives(
+    root: Path,
+    source_files_root: Path,
+    guild_id: int,
+    rows: list[dict[str, typing.Any]],
+    samples: list[dict[str, typing.Any]],
+) -> list[Path]:
+    data_root = root / "data"
+    zip_root = root / "zips"
+    files_root = data_root / "files"
+    zip_root.mkdir()
     with (data_root / "imagescan.jsonl").open("w", encoding="utf-8") as handle:
         for row in rows:
             handle.write(json.dumps(row, ensure_ascii=False) + "\n")
-    source_files_root = cog._imagescan_files_path / str(guild_id)
     if source_files_root.exists():
         for source in source_files_root.rglob("*"):
             if not source.is_file() or not is_imagescan_sample_path_safe(source_files_root, source):
@@ -453,8 +453,7 @@ async def _imagescan_create_dump_archives(cog, guild_id: int) -> tuple[Path, lis
             exported["active"] = bool(exported["active"])
             exported.pop("file_path", None)
             handle.write(json.dumps(exported, ensure_ascii=False) + "\n")
-    archives = _imagescan_zip_chunks(data_root, zip_root, IMAGE_SCAN_EXPORT_MAX_ZIP_BYTES)
-    return temp_root, archives
+    return _imagescan_zip_chunks(data_root, zip_root, IMAGE_SCAN_EXPORT_MAX_ZIP_BYTES)
 
 
 async def _initial_image_signal(
@@ -872,7 +871,7 @@ async def imagescan_dropfile(cog, ctx: commands.Context, identifier: str) -> Non
     deleted = False
     if file_path:
         path = Path(str(file_path))
-        if not is_imagescan_sample_path_safe(cog._imagescan_files_path, path):
+        if not await asyncio.to_thread(is_imagescan_sample_path_safe, cog._imagescan_files_path, path):
             await send_reply(ctx, discord_text("honeypot_media.image_scan.refused_to_touch_a_file_outside_image"))
             return
         try:
@@ -900,7 +899,7 @@ async def imagescan_remove(cog, ctx: commands.Context, identifier: str) -> None:
     deleted_file = False
     if file_path:
         path = Path(str(file_path))
-        if not is_imagescan_sample_path_safe(cog._imagescan_files_path, path):
+        if not await asyncio.to_thread(is_imagescan_sample_path_safe, cog._imagescan_files_path, path):
             await send_reply(ctx, discord_text("honeypot_media.image_scan.refused_to_touch_a_file_outside_image"))
             return
         try:
@@ -1037,6 +1036,10 @@ async def imagescan_status(cog, ctx: commands.Context) -> None:
     await send_reply(ctx, discord_text("honeypot_media.image_scan.image_scan_status") + box("\n".join(lines)))
 
 
+def _open_dump_file(stack: ExitStack, archive: Path) -> discord.File:
+    return stack.enter_context(closing(discord.File(archive)))
+
+
 async def imagescan_dump(cog, ctx: commands.Context) -> None:
     if not channel_is_private(ctx.guild, ctx.channel):
         raise commands.UserFeedbackCheckFailure(discord_text("shared.operational_support.private_only"))
@@ -1048,11 +1051,12 @@ async def imagescan_dump(cog, ctx: commands.Context) -> None:
             return
         await send_private_reply(ctx, discord_text("honeypot_media.image_scan.image_scan_dump_created_sending_file_s", count=len(archives)))
         for archive in archives:
-            with closing(discord.File(archive)) as attachment:
+            with ExitStack() as stack:
+                attachment = await finish_thread(_open_dump_file, stack, archive)
                 await send_private_reply(ctx, file=attachment)
     finally:
         if temp_root is not None:
-            shutil.rmtree(temp_root, ignore_errors=True)
+            await finish_thread(shutil.rmtree, temp_root, True)
 
 
 async def imagescan_import_tp_zip(cog, ctx: commands.Context) -> None:
@@ -1097,7 +1101,7 @@ async def imagescan_import_tp_zip(cog, ctx: commands.Context) -> None:
                 )
                 continue
         try:
-            archive = zipfile.ZipFile(io.BytesIO(archive_data))
+            archive = await asyncio.to_thread(zipfile.ZipFile, io.BytesIO(archive_data))
         except zipfile.BadZipFile:
             errors += 1
             error_notes.append(
@@ -1105,7 +1109,9 @@ async def imagescan_import_tp_zip(cog, ctx: commands.Context) -> None:
             )
             continue
         with archive:
-            for info in archive.infolist():
+            for index, info in enumerate(archive.infolist(), 1):
+                if index % 512 == 0:
+                    await asyncio.sleep(0)
                 if info.is_dir():
                     continue
                 filename = Path(info.filename).name
@@ -1113,7 +1119,7 @@ async def imagescan_import_tp_zip(cog, ctx: commands.Context) -> None:
                     skipped += 1
                     continue
                 try:
-                    data = archive.read(info)
+                    data = await finish_thread(archive.read, info)
                 except (RuntimeError, OSError, zipfile.BadZipFile):
                     errors += 1
                     continue

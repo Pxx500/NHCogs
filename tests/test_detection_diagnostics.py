@@ -14,7 +14,7 @@ from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import get_ident
+from threading import Event, get_ident
 from types import SimpleNamespace
 from unittest import mock
 
@@ -87,6 +87,36 @@ class DetectionDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
                 ctx.send.assert_awaited_once()
                 attachment.close.assert_called_once()
                 self.assertFalse(await asyncio.to_thread(folder.exists))
+
+    async def test_imagescan_dump_waits_for_cancelled_zip_then_cleans_up(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
+            cog = honeypot.Honeypot(_Bot(), _operational_support())
+            cog._imagescan_store.initialize()
+            loop = asyncio.get_running_loop()
+            started = loop.create_future()
+            release = Event()
+            loop_thread = get_ident()
+
+            def pack(data_root, zip_root, limit):
+                self.assertNotEqual(get_ident(), loop_thread)
+                loop.call_soon_threadsafe(started.set_result, data_root.parent)
+                self.assertTrue(release.wait(timeout=5))
+                self.assertTrue(data_root.exists())
+                return []
+
+            with mock.patch.object(honeypot.imagescan, "_imagescan_zip_chunks", pack):
+                task = asyncio.create_task(honeypot.imagescan._imagescan_create_dump_archives(cog, 10))
+                root = await asyncio.wait_for(started, timeout=5)
+                try:
+                    task.cancel()
+                    await asyncio.sleep(0)
+                    self.assertFalse(task.done())
+                    self.assertTrue(root.exists())
+                finally:
+                    release.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+                self.assertFalse(root.exists())
 
     async def test_imagescan_dump_isolates_guild_and_includes_uncheckpointed_wal_rows(self):
         with TemporaryDirectory() as directory:
@@ -629,6 +659,23 @@ class DetectionDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
                     ).fetchall()
                 self.assertEqual(persistent_probes, [])
 
+    async def test_repeated_zip_upload_preserves_the_original_sample_file(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
+            cog = honeypot.Honeypot(_Bot(), _operational_support())
+            cog._imagescan_store.initialize()
+            data = base64.b64decode(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwC"
+                "AAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+            )
+            upload = honeypot.imagescan._imagescan_add_bytes_sample
+            args = (cog, 10, data, "same.png", "sample.zip#same.png")
+            status, sample = await upload(*args, "true_positive", 99)
+            self.assertEqual(status, "inserted")
+            for decision, expected in (("true_positive", "duplicate"), ("false_positive", "conflict")):
+                status, _ = await upload(*args, decision, 99)
+                self.assertEqual(status, expected)
+                self.assertEqual(Path(sample["file_path"]).read_bytes(), data)
+
     async def test_duplicate_file_sample_keeps_existing_record_and_canonical_file(self):
         with TemporaryDirectory(ignore_cleanup_errors=True) as directory:
             data_path = Path(directory)
@@ -713,15 +760,11 @@ class DetectionDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
                 def commit_failing_connect(*args, **kwargs):
                     return CommitFailingConnection(real_connect(*args, **kwargs))
 
+                cog._imagescan_store._db.connection_factory = commit_failing_connect
                 try:
-                    with mock.patch.object(
-                        honeypot.imagescan.sqlite3,
-                        "connect",
-                        side_effect=commit_failing_connect,
-                    ):
-                        status, _sample = await cog._imagescan_add_file_sample(
-                            10, source, "true_positive", 99
-                        )
+                    status, _sample = await cog._imagescan_add_file_sample(
+                        10, source, "true_positive", 99
+                    )
                 except sqlite3.OperationalError:
                     status = "raised"
 
@@ -793,6 +836,27 @@ class DetectionDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("Stale resolving cases: 0", report)
                 self.assertNotIn("Failed containment cases: 0", report)
                 self.assertNotIn("Outstanding durable operations", report)
+
+    async def test_doctor_checks_shared_moderation_and_mute_role_without_red_mutes(self):
+        with TemporaryDirectory() as directory:
+            with _isolated_honeypot_modules(Path(directory)) as honeypot:
+                cog = honeypot.Honeypot(_Bot(), _operational_support())
+                settings = SimpleNamespace(gif_detector_enabled=True, enabled=False, spam_enabled=False,
+                                           imagescan_detector_enabled=False, joinwatch_auto_role_enabled=False,
+                                           joinwatch_captcha_enabled=False, baitrole_enabled=False)
+                guild = SimpleNamespace(id=10, get_role=mock.Mock(return_value=None))
+                cog.bot.get_cog = mock.Mock(return_value=None)
+                check = honeypot.diagnostics._doctor_sanction_checks
+                self.assertEqual(len(await check(cog, guild, settings)), 1)
+                cog.bot.get_cog.assert_called_once_with("NHModeration")
+                moderation = mock.Mock()
+                moderation.sanctions.enabled.return_value = True
+                moderation.config.guild.return_value.get_raw = mock.AsyncMock(return_value=52)
+                cog.bot.get_cog.return_value = moderation
+                self.assertEqual(len(await check(cog, guild, settings)), 1)
+                guild.get_role.assert_called_once_with(52)
+                guild.get_role.return_value = SimpleNamespace(is_assignable=lambda: True)
+                self.assertEqual(await check(cog, guild, settings), ())
 
     async def test_doctor_checks_evidence_directory_off_event_loop_thread(self):
         with TemporaryDirectory() as directory:

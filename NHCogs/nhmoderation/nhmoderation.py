@@ -6,7 +6,7 @@ import re
 import tempfile
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import closing
-from copy import deepcopy
+from copy import copy, deepcopy
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
@@ -23,6 +23,7 @@ from NHCogs.command_reply import send_private_reply, send_reply
 from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as catalog_text
 from NHCogs.messages import message_doc
+from NHCogs.storage import close_sqlite_async
 
 from ..account_snapshot import account_snapshot
 from ..command_feedback import respond_to_command_error, send_command_feedback
@@ -35,8 +36,11 @@ from ..command_overview import (
 )
 from ..gateway_capabilities import available
 from ..operational_errors import OperationalFailure
+from ..operational_support import stored_user_id
 from ..ranked_donut_chart import render_ranked_donut_chart
 from ..settings_store import GallerySettings, ReactionPresetSettings, resolve_settings_store
+from . import case_messages, mute_commands, profiles, removal_commands
+from . import cleanup as cleanup_operations
 from .audit import (
     BOT_EVENTS,
     DEFAULT_COMMAND_LEVELS,
@@ -45,11 +49,16 @@ from .audit import (
     MEMBER_OPTIONS,
     AuditLog,
 )
+from .case_messages import text as case_text
+from .case_publications import CasePublications, DeleteCaseView
+from .cleanup_inputs import RawMessageId, parse_after_arguments, parse_before_arguments
 from .command_inputs import parse_banchart_arguments
-from .history import NHModerationHistory
+from .history import CASE_FILTERS, NHModerationHistory
 from .history_export import write_archive
 from .models import BanChartQuery, ModerationObservation
+from .mute_roles import sync_mute_overwrites
 from .notices import MAX_NOTICE_LENGTH, ChannelNotices, NoticePreview, require_notice_permissions
+from .profile_store import ProfileStore
 from .reactions import (
     add_preset_reactions,
     can_seed_reactions,
@@ -57,6 +66,8 @@ from .reactions import (
     parse_reaction_order,
     reached_alert_threshold,
 )
+from .reports import Reports, report_channel_private, report_channel_ready, report_text
+from .sanctions import Sanctions, warning_arguments
 from .synchronization import (
     ModerationSynchronizer,
     SyncMode,
@@ -67,6 +78,12 @@ from .synchronization import (
 
 log = logging.getLogger("red.NHModeration")
 SQLITE_INTEGER_BITS = 63
+MAX_MENTION_LENGTH = 24
+CASE_COMMANDS = {
+    "case", "read", "delcase", "reason", "warn", "unwarn", "mywarnings", "duration",
+    "mute", "unmute", "voiceban", "voiceunban", "mutes", "userinfo", "names",
+    *removal_commands.REMOVAL_COMMANDS,
+}
 UNKNOWN_EMOJI_ERROR = 10014
 AUDIT_BATCH_SIZE = 100
 # The phrase filter uses this exact title to exempt the bot's configuration output
@@ -105,6 +122,14 @@ def gallery_message_text(message: discord.Message, bot_user: discord.ClientUser 
     return content
 
 
+def _case_number(token: str) -> int:
+    if token.isascii() and token.isdigit() and len(token) <= MAX_MENTION_LENGTH:
+        number = int(token)
+        if 0 < number < 1 << SQLITE_INTEGER_BITS:
+            return number
+    raise commands.BadArgument(case_text("invalid_number"))
+
+
 def _require_private_audit_channel(ctx: commands.Context) -> bool:
     if not channel_is_private(ctx.guild, ctx.channel):
         raise commands.UserFeedbackCheckFailure(
@@ -136,6 +161,12 @@ class NHModeration(commands.Cog):
             guild_defaults={
                 "message_filter_phrases": [],
                 "message_filter_groups": None,
+                "transparency_channel_id": None,
+                "report_channel_id": None,
+                "mute_role_id": None,
+                "voice_role_id": None,
+                "mute_duration_seconds": mute_commands.DEFAULT_MUTE_DURATION_SECONDS,
+                **removal_commands.SETTING_DEFAULTS,
                 "audit_events": {},
                 "audit_ignored_channels": [],
                 "audit_ignored_users": [],
@@ -144,6 +175,15 @@ class NHModeration(commands.Cog):
         )
         database_path = cog_data_path(self) / "moderation.sqlite"
         self.history = NHModerationHistory(database_path)
+        self._registered_commands = self.__cog_commands__
+        self.case_publications = CasePublications(self)
+        self.cases_active = False
+        self.sanctions = Sanctions(self)
+        self.profiles = ProfileStore(self.history.database)
+        self.reports = Reports(self, self.history.database)
+        self._mute_role_locks: dict[int, asyncio.Lock] = {}
+        self._expiry_task: asyncio.Task | None = None
+        self._publication_task: asyncio.Task | None = None
         self.audit = AuditLog(self, database_path)
         self._operational_errors = support.operational_errors
         self._synchronizer: ModerationSynchronizer | None = None
@@ -165,9 +205,22 @@ class NHModeration(commands.Cog):
         self._history_export_lock = asyncio.Lock()
 
     async def cog_load(self) -> None:
+        self.history.database.open()
         await self.history.initialize()
+        # Red binds prefix commands after cog_load. Keep case activation atomic at cutover.
+        imported = bool(self.history.imported_guilds)
+        self.cases_active = imported and not any(self.bot.get_command(name) for name in CASE_COMMANDS)
+        if imported and not self.cases_active:
+            log.warning("Case commands unavailable until conflicting commands are unloaded and NHCogs reloads")
+        reports_active = imported and not self.bot.get_command("report")
+        hidden = set() if self.cases_active else set(CASE_COMMANDS)
+        if not reports_active:
+            hidden.add("report")
+        self.__cog_commands__ = tuple(
+            cmd for cmd in self._registered_commands if cmd.qualified_name not in hidden
+        )
         await self._settings_store.initialize()
-        await self.config.migrate_from_red_config(self._legacy_config)
+        await self.config.migrate_from_red_config(self._legacy_config, merge_existing=True)
         self._galleries = await self._settings_store.load_galleries()
         self._reaction_presets = await self._settings_store.load_reaction_presets()
         guild_configs = await self.config.all_guilds()
@@ -199,14 +252,32 @@ class NHModeration(commands.Cog):
             self.audit.refresh_invites(), name="nhmoderation-audit-invites"
         )
         await self.audit.start_delivery()
+        if reports_active:
+            await self.reports.start()
+        if self.cases_active:
+            self._expiry_task = asyncio.create_task(self.sanctions.run(), name="nhmoderation-expiry")
+            self._publication_task = asyncio.create_task(
+                self.case_publications.run(), name="nhmoderation-case-publications"
+            )
 
     async def cog_unload(self) -> None:
+        try:
+            await self._stop_workers()
+        finally:
+            await close_sqlite_async(self.history.database.close)
+
+    async def _stop_workers(self) -> None:
+        self.cases_active = False
+        self.sanctions.events.clear()
+        await self.reports.stop()
         await self.audit.stop_delivery()
         self.notices.cancel_pending()
         tasks = [
             task
             for task in (
                 self._scheduler_task,
+                getattr(self, "_publication_task", None),
+                self._expiry_task,
                 self._startup_task,
                 self._gateway_catchup_task,
                 self._audit_invites_task,
@@ -220,6 +291,8 @@ class NHModeration(commands.Cog):
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._scheduler_task = None
+        self._publication_task = None
+        self._expiry_task = None
         self._startup_task = None
         self._gateway_catchup_task = None
         self._audit_invites_task = None
@@ -227,18 +300,33 @@ class NHModeration(commands.Cog):
 
     async def red_delete_data_for_user(self, *, requester: str, user_id: int) -> None:
         await self.history.delete_user_data(user_id, requester=requester)
+        await self.reports.delete_user(user_id, requester=requester)
         await self.audit.outbox.io(self.audit.outbox.forget_user, user_id)
+        if requester in {"owner", "discord_deleted_user"}:
+            for guild_id, settings in (await self.config.all_guilds()).items():
+                for key in ("audit_ignored_users", "audit_ignored_moderators"):
+                    if user_id in settings.get(key, ()):
+                        scope = self.config.guild_from_id(int(guild_id))
+                        async with getattr(scope, key)() as values:
+                            values[:] = [item for item in values if item != user_id]
 
     @commands.Cog.listener("on_message")
     async def on_audit_delivery_receipt(self, message: discord.Message) -> None:
+        if (self.cases_active and message.guild and self.bot.user and message.author.id == self.bot.user.id
+                and str(message.nonce).startswith("nhc-")):
+            await self.case_publications.receipt(message.guild.id, message.channel.id, str(message.nonce), message.id)
         if self.bot.user and await self.audit.outbox.confirm_message(message, self.bot.user.id):
             self.audit.publisher.wake()
 
     @commands.Cog.listener()
     async def on_guild_remove(self, guild: discord.Guild) -> None:
+        self.sanctions.events.forget_guild(guild.id)
         self.audit.forget_guild(guild.id)
         await self.audit.outbox.io(self.audit.outbox.forget_guild, guild.id)
         await self.history.delete_guild_data(guild.id)
+        self.history.imported_guilds.discard(guild.id)
+        await self.reports.delete_guild(guild.id)
+        self._mute_role_locks.pop(guild.id, None)
         await self._operational_errors.delete_guild(guild.id, source="NHModeration")
         self.notices.forget_guild(guild.id)
         await self._update_gallery(guild.id, lambda _: GallerySettings())
@@ -409,15 +497,45 @@ class NHModeration(commands.Cog):
 
     @commands.Cog.listener("on_message_edit")
     async def on_audit_message_edit(self, before: discord.Message, after: discord.Message) -> None:
-        await self.audit.message_edit(before, after)
+        if not self.reports.is_shortcut_source(after.id):
+            await self.audit.message_edit(before, after)
 
     @commands.Cog.listener("on_raw_message_delete")
     async def on_audit_message_delete(self, payload: discord.RawMessageDeleteEvent) -> None:
-        await self.audit.message_delete(payload)
+        if not self.reports.is_shortcut_source(payload.message_id):
+            await self.audit.message_delete(payload)
 
     @commands.Cog.listener("on_raw_bulk_message_delete")
     async def on_audit_bulk_delete(self, payload: discord.RawBulkMessageDeleteEvent) -> None:
-        await self.audit.bulk_delete(payload)
+        filtered = copy(payload)
+        filtered.cached_messages = [
+            message for message in payload.cached_messages if not self.reports.is_shortcut_source(message.id)
+        ]
+        await self.audit.bulk_delete(filtered)
+
+    @commands.Cog.listener("on_audit_log_entry_create")
+    async def on_case_entry(self, entry: discord.AuditLogEntry) -> None:
+        await self.sanctions.events.observe_entry(entry)
+
+    @commands.Cog.listener("on_member_update")
+    async def on_case_member_update(self, before: discord.Member, after: discord.Member) -> None:
+        await self.sanctions.events.member_update(before, after)
+
+    @commands.Cog.listener("on_member_join")
+    async def on_case_member_join(self, member: discord.Member) -> None:
+        await self.sanctions.presence(member, joined=True)
+
+    @commands.Cog.listener("on_member_remove")
+    async def on_case_member_remove(self, member: discord.Member) -> None:
+        await self.sanctions.presence(member, joined=False)
+
+    @commands.Cog.listener("on_member_ban")
+    async def on_case_member_ban(self, guild: discord.Guild, user: discord.User) -> None:
+        await self.sanctions.events.member_ban(guild, user)
+
+    @commands.Cog.listener("on_member_unban")
+    async def on_case_member_unban(self, guild: discord.Guild, user: discord.User) -> None:
+        await self.sanctions.events.member_unban(guild, user)
 
     @commands.Cog.listener("on_audit_log_entry_create")
     async def on_audit_observed_entry(self, entry: discord.AuditLogEntry) -> None:
@@ -612,14 +730,22 @@ class NHModeration(commands.Cog):
         self, ctx: commands.Context, error: commands.CommandError
     ) -> None:
         command = ctx.command
+        if (command is not None and command.qualified_name in removal_commands.REMOVAL_COMMANDS
+                and isinstance(error, commands.UserInputError)):
+            await removal_commands.send_command_usage(ctx, error)
+            return
         if (
             command is not None
-            and command.qualified_name.startswith("nhmod audit ")
+            and (command.qualified_name.startswith(("nhmod audit ", "cleanup ", "nhmod reports "))
+                 or command.qualified_name in CASE_COMMANDS or command.qualified_name == "nhmod mute makerole")
             and isinstance(error, commands.MissingRequiredArgument)
         ):
+            if command.qualified_name == "cleanup before":
+                await send_command_feedback(ctx, catalog_text("cleanup.cog.before_usage", prefix=ctx.clean_prefix))
+                return
             prefix = f"{ctx.clean_prefix}{command.qualified_name}"
             usage = f"{prefix} {public_usage(command)}"
-            read_usage = command.extras.get("read_usage")
+            read_usage = getattr(command, "extras", {}).get("read_usage")
             template = "shared.command_overview.invocation"
             replies = [catalog_text(template, usage=usage, description=command.short_doc)]
             if read_usage:
@@ -712,6 +838,9 @@ class NHModeration(commands.Cog):
     async def _fetch_modlog_cases(
         self, guild: discord.Guild, *, after_case: int | None
     ) -> list[Any]:
+        if guild.id in self.history.imported_guilds:
+            # The frozen importer and live ledger already write observations atomically
+            return []
         cases = await modlog.get_all_cases(guild, self.bot)
         if after_case is None:
             return list(cases)
@@ -752,6 +881,10 @@ class NHModeration(commands.Cog):
                     await self.report_operational_error(guild_id=channel.guild.id, action="restore channel notice",
                                                         error=error, channel_id=channel_id)
         for guild in getattr(self.bot, "guilds", ()):
+            try:
+                await self._claim_sticky_roles(guild)
+            except Exception as error:
+                await self._report_background_error(guild, "transfer sticky roles", error)
             try:
                 state = await self.history.status(guild.id)
                 if state.migration_state != "complete":
@@ -906,7 +1039,7 @@ class NHModeration(commands.Cog):
     @commands.Cog.listener()
     async def on_modlog_case_create(self, case: Any) -> None:
         guild = getattr(case, "guild", None)
-        if guild is None:
+        if guild is None or guild.id in self.history.imported_guilds:
             return
         now = datetime.now(timezone.utc)
         item = modlog_observation(
@@ -1014,8 +1147,54 @@ class NHModeration(commands.Cog):
         if not ctx.channel.permissions_for(ctx.author).manage_messages:
             raise commands.UserFeedbackCheckFailure(catalog_text("nhmoderation.nhmod.you_need_manage_messages_in_this_channel"))
         self._require_private_channel(ctx)
-        await send_group_overview(ctx)
+        await send_group_overview(
+            ctx, extra_fields=[
+                (case_text("channel"), await self._transparency_name(ctx.guild)),
+                *await removal_commands.setting_fields(self, ctx.guild, "ban_days", "invite_url"),
+            ],
+            private_fields=True,
+        )
         await self._mark_operational_recovered(ctx.guild, "nhmod")
+
+    async def transparency_channel_id(self, guild: discord.Guild) -> int | None:
+        return await self.config.guild(guild).get_raw("transparency_channel_id", default=None)
+
+    async def _transparency_name(self, guild: discord.Guild) -> str:
+        channel_id = await self.transparency_channel_id(guild)
+        if channel_id is None:
+            return case_text("unset")
+        channel = guild.get_channel(channel_id)
+        return f"#{channel.name}" if channel else case_text("unavailable")
+
+    @nhmod.command(
+        name="transparency", usage="<channel|clear>",
+        extras={"read_help": catalog_text("nhmoderation.help.read_transparency")},
+    )
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("nhmoderation.help.nhmod_transparency")
+    async def nhmod_transparency(
+        self, ctx: commands.Context, *, channel: Literal["clear"] | discord.TextChannel = None,
+    ) -> None:
+        self._require_private_channel(ctx)
+        if channel is None:
+            reply = case_text(
+                "channel_read", channel=await self._transparency_name(ctx.guild),
+                usage=f"{ctx.clean_prefix}{ctx.command.qualified_name} {public_usage(ctx.command)}",
+            )
+        else:
+            channel_id = None
+            if channel != "clear":
+                permissions = channel.permissions_for(ctx.guild.me)
+                if channel.guild.id != ctx.guild.id or not (
+                    permissions.view_channel and permissions.send_messages and permissions.embed_links
+                ):
+                    raise commands.UserFeedbackCheckFailure(case_text("channel_permissions"))
+                channel_id = channel.id
+            await self.config.guild(ctx.guild).set_raw("transparency_channel_id", value=channel_id)
+            self.case_publications.wake()
+            reply = case_text("channel_set", channel=channel.name) if channel_id else case_text("channel_paused")
+        await send_private_reply(ctx, reply, allowed_mentions=discord.AllowedMentions.none())
 
     @nhmod.group(name="audit", invoke_without_command=True)
     @commands.guild_only()
@@ -1035,13 +1214,18 @@ class NHModeration(commands.Cog):
 
     async def _send_audit_configuration(self, ctx: commands.Context) -> None:
         config = await self.config.guild(ctx.guild).all()
-        try:
-            modlog_channel = await modlog.get_modlog_channel(ctx.guild)
-        except RuntimeError:
-            modlog_channel = None
+        if ctx.guild.id in self.history.imported_guilds:
+            channel_id = await self.transparency_channel_id(ctx.guild)
+            modlog_channel = ctx.guild.get_channel(channel_id) if channel_id else None
+        else:
+            try:
+                modlog_channel = await modlog.get_modlog_channel(ctx.guild)
+            except RuntimeError:
+                modlog_channel = None
         lines = [
             catalog_text("audit.configuration.server", guild=discord.utils.escape_markdown(ctx.guild.name)),
-            catalog_text("audit.configuration.modlog", channel=(
+            catalog_text("audit.configuration.transparency" if ctx.guild.id in self.history.imported_guilds
+                         else "audit.configuration.modlog", channel=(
                 modlog_channel.mention if modlog_channel else catalog_text("audit.configuration.unset")
             )),
             "",
@@ -1801,12 +1985,802 @@ class NHModeration(commands.Cog):
             else:
                 self._reaction_presets[guild_id] = updated
 
+    def disable_cleanup_commands(self) -> None:
+        def without_cleanup(commands):
+            return tuple(cmd for cmd in commands if cmd.qualified_name.split(" ", 1)[0] != "cleanup")
+
+        self._registered_commands = without_cleanup(self._registered_commands)
+        self.__cog_commands__ = without_cleanup(self.__cog_commands__)
+
+    def enable_cleanup_commands(self) -> None:
+        # Match Cog injection for the deferred group, including child checks and removal on unload.
+        group = (self.cleanup, *self.cleanup.walk_commands())
+        for command in group:
+            command.cog = self
+        self.bot.add_command(self.cleanup)
+        self.__cog_commands__ += group
+        self._registered_commands += group
+
+    @commands.command(name="userinfo", usage="[member]", ignore_extra=False)
+    @commands.guild_only()
+    @commands.bot_has_permissions(embed_links=True)
+    @message_doc("profiles.help.userinfo")
+    async def userinfo(self, ctx: commands.Context, *, member: discord.Member | None = None) -> None:
+        await send_reply(
+            ctx, embed=profiles.userinfo_embed(ctx, member if member is not None else ctx.author),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    @commands.command(name="names", usage="<member>", ignore_extra=False)
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("profiles.help.names")
+    async def names(self, ctx: commands.Context, *, member: discord.Member) -> None:
+        histories = await self.profiles.histories(ctx.guild.id, member.id)
+        await profiles.deliver_names(ctx, histories)
+
+    @commands.Cog.listener()
+    async def on_user_update(self, before: discord.User, after: discord.User) -> None:
+        if not self.cases_active or (
+            before.name == after.name and before.global_name == after.global_name
+        ):
+            return
+        for guild in getattr(after, "mutual_guilds", ()):
+            if self.sanctions.enabled(guild.id) and not await self.bot.cog_disabled_in_guild(self, guild):
+                await self.profiles.record_user_update(before, after)
+                return
+
+    @commands.Cog.listener("on_member_update")
+    async def on_profile_member_update(self, before: discord.Member, after: discord.Member) -> None:
+        if not self.cases_active or not before.nick or before.nick == after.nick:
+            return
+        guild = after.guild
+        if self.sanctions.enabled(guild.id) and not await self.bot.cog_disabled_in_guild(self, guild):
+            await self.profiles.record_member_update(before, after)
+
+    @commands.group(name="cleanup", invoke_without_command=True)
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("cleanup.help.cleanup")
+    async def cleanup(self, ctx: commands.Context) -> None:
+        await send_group_overview(ctx, title=catalog_text("cleanup.cog.overview"))
+
+    @cleanup.command(name="messages", usage="<count>", ignore_extra=False)
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("cleanup.help.cleanup_messages")
+    async def cleanup_messages(self, ctx: commands.Context, count: int) -> None:
+        await self._run_cleanup(ctx, cleanup_operations.cleanup_channel, count)
+
+    @cleanup.command(name="user", usage="<user> <count>", ignore_extra=False)
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("cleanup.help.cleanup_user")
+    async def cleanup_user(
+        self, ctx: commands.Context, user: discord.Member | commands.RawUserIdConverter, count: int
+    ) -> None:
+        await self._run_cleanup(ctx, cleanup_operations.cleanup_user, int(getattr(user, "id", user)), count)
+
+    @cleanup.command(name="after", usage="[message_id] [delete_pinned]", ignore_extra=False)
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("cleanup.help.cleanup_after")
+    async def cleanup_after(self, ctx: commands.Context, *, arguments: str = "") -> None:
+        boundary, delete_pinned = parse_after_arguments(ctx, arguments)
+        await self._run_cleanup(ctx, cleanup_operations.cleanup_after, boundary, delete_pinned=delete_pinned)
+
+    @cleanup.command(name="before", usage="[message_id] <count> [delete_pinned]", ignore_extra=False)
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("cleanup.help.cleanup_before")
+    async def cleanup_before(self, ctx: commands.Context, *, arguments: str) -> None:
+        boundary, count, delete_pinned = parse_before_arguments(ctx, arguments)
+        await self._run_cleanup(ctx, cleanup_operations.cleanup_before, boundary, count, delete_pinned=delete_pinned)
+
+    @cleanup.command(name="between", usage="<older_id> <newer_id> [delete_pinned]", ignore_extra=False)
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("cleanup.help.cleanup_between")
+    async def cleanup_between(
+        self, ctx: commands.Context, older_id: RawMessageId, newer_id: RawMessageId, delete_pinned: bool = False
+    ) -> None:
+        await self._run_cleanup(ctx, cleanup_operations.cleanup_between, older_id, newer_id, delete_pinned=delete_pinned)
+
+    async def _run_cleanup(self, ctx: commands.Context, operation, *args, **kwargs) -> None:
+        honeypot = self.bot.get_cog("Honeypot")
+        if honeypot is None:
+            raise commands.UserFeedbackCheckFailure(catalog_text("cleanup.cog.unavailable"))
+        try:
+            result = await operation(honeypot.message_registry, ctx, *args, **kwargs)
+        except ValueError as error:
+            raise commands.UserFeedbackCheckFailure(str(error)) from error
+        await send_reply(
+            ctx, result.public_message, delete_after=10,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    @commands.command(name="report", ignore_extra=True)
+    @commands.guild_only()
+    @message_doc("nhmoderation_reports.help.report")
+    async def report_shortcut(self, ctx: commands.Context) -> None:
+        try:
+            feedback = report_text(await self.reports.shortcut(ctx))
+        except (discord.HTTPException, OSError, TimeoutError):
+            feedback = report_text("dm_closed")
+        await send_reply(ctx, feedback, allowed_mentions=discord.AllowedMentions.none())
+
+    def _report_settings_channel(self, guild, channel, member):
+        parent = channel.parent if isinstance(channel, discord.Thread) else channel
+        if not report_channel_private(guild, parent):
+            raise commands.UserFeedbackCheckFailure(report_text("config_private"))
+        permissions = channel.permissions_for(member)
+        if not permissions.view_channel or not permissions.manage_messages:
+            raise commands.UserFeedbackCheckFailure(report_text("forbidden"))
+
+    async def _reply_report_settings(self, ctx, content):
+        async def live_member(member):
+            channel = member.guild.get_channel_or_thread(ctx.channel.id)
+            self._report_settings_channel(member.guild, channel, member)
+
+        await send_private_reply(
+            ctx, content, check_member=live_member, allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    @nhmod.group(name="reports", invoke_without_command=True)
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("nhmoderation_reports.help.reports")
+    async def nhmod_reports(self, ctx: commands.Context) -> None:
+        self._report_settings_channel(ctx.guild, ctx.channel, ctx.author)
+
+        async def send_configuration():
+            location = await self._report_channel_name(ctx.guild)
+            blocked = await self.reports.store.io(self.reports.store.blocked, ctx.guild.id)
+            content = f"**{report_text('config_destination')}**: {location}\n"
+            content += f"**{report_text('config_count')}**: {len(blocked)}"
+            await self._reply_report_settings(ctx, content)
+
+        await send_group_overview(ctx, config_sender=send_configuration, private_fields=True)
+
+    async def _report_channel_name(self, guild):
+        channel_id = await self.config.guild(guild).report_channel_id()
+        channel = guild.get_channel(channel_id) if channel_id is not None else None
+        if channel is None:
+            return report_text("config_unset")
+        return f"#{discord.utils.escape_markdown(channel.name)}"
+
+    @nhmod_reports.command(
+        name="channel", usage="<channel|clear>", extras={"read_help": report_text("help.channel_read")},
+    )
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("nhmoderation_reports.help.channel")
+    async def nhmod_reports_channel(
+        self, ctx: commands.Context, *, channel: Literal["clear"] | discord.TextChannel = None,
+    ) -> None:
+        self._report_settings_channel(ctx.guild, ctx.channel, ctx.author)
+        if channel is None:
+            name = await self._report_channel_name(ctx.guild)
+            content = f"**{report_text('config_destination')}** · {name}\n"
+            content += report_text("channel_usage", prefix=ctx.clean_prefix)
+        else:
+            if channel != "clear" and (
+                channel.guild.id != ctx.guild.id or not report_channel_ready(ctx.guild, channel)
+            ):
+                raise commands.UserFeedbackCheckFailure(report_text("bad_channel"))
+            await self.config.guild(ctx.guild).report_channel_id.set(None if channel == "clear" else channel.id)
+            content = (
+                report_text("channel_cleared") if channel == "clear"
+                else report_text("channel_set", channel=discord.utils.escape_markdown(channel.name))
+            )
+        await self._reply_report_settings(ctx, content)
+
+    @staticmethod
+    def _report_user_id(user):
+        if len(user) > MAX_MENTION_LENGTH or not user.isascii():
+            raise commands.UserFeedbackCheckFailure(report_text("invalid_user"))
+        user_id = stored_user_id(user)
+        if not 0 < user_id < 1 << SQLITE_INTEGER_BITS:
+            raise commands.UserFeedbackCheckFailure(report_text("invalid_user"))
+        return user_id
+
+    @nhmod_reports.command(name="block", usage="<user> [reason]")
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("nhmoderation_reports.help.block")
+    async def nhmod_reports_block(self, ctx: commands.Context, user: str, *, reason: str = "") -> None:
+        self._report_settings_channel(ctx.guild, ctx.channel, ctx.author)
+        user_id = self._report_user_id(user)
+        changed = await self.reports.store.io(
+            self.reports.store.set_block, ctx.guild.id, user_id, ctx.author.id,
+            datetime.now(timezone.utc).timestamp(), block=True, reason=reason or None,
+        )
+        await self._reply_report_settings(ctx, report_text(
+            "block_added" if changed else "block_exists", user=f"<@{user_id}>",
+        ))
+
+    @nhmod_reports.command(name="unblock", usage="<user>")
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("nhmoderation_reports.help.unblock")
+    async def nhmod_reports_unblock(self, ctx: commands.Context, user: str) -> None:
+        self._report_settings_channel(ctx.guild, ctx.channel, ctx.author)
+        user_id = self._report_user_id(user)
+        changed = await self.reports.store.io(
+            self.reports.store.set_block, ctx.guild.id, user_id, ctx.author.id,
+            datetime.now(timezone.utc).timestamp(), block=False,
+        )
+        await self._reply_report_settings(ctx, report_text(
+            "block_removed" if changed else "block_missing", user=f"<@{user_id}>",
+        ))
+
+    @nhmod_reports.command(name="blocked")
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("nhmoderation_reports.help.blocked")
+    async def nhmod_reports_blocked(self, ctx: commands.Context) -> None:
+        self._report_settings_channel(ctx.guild, ctx.channel, ctx.author)
+        rows = await self.reports.store.io(self.reports.store.blocked, ctx.guild.id)
+        if not rows:
+            await self._reply_report_settings(ctx, report_text("block_empty"))
+            return
+        lines = (
+            report_text("block_row", user=f"<@{row['user_id']}>", reason=row["reason"])
+            if row["reason"] else f"<@{row['user_id']}>"
+            for row in rows
+        )
+        for page in case_messages.pack(lines):
+            await self._reply_report_settings(ctx, page)
+
+    @commands.command(name="kick", usage="<member> [reason]")
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("removal.help.kick")
+    async def kick(self, ctx: commands.Context, member: str, *, reason: str = "") -> None:
+        await removal_commands.run_removal(self, ctx, "kick", member, reason)
+
+    @commands.command(name="ban", usage="<user> [days] [reason]")
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("removal.help.ban")
+    async def ban(self, ctx: commands.Context, user: str, *, arguments: str = "") -> None:
+        await removal_commands.run_removal(self, ctx, "ban", user, arguments)
+
+    @commands.command(name="massban", usage="<users...> [days] [reason]")
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("removal.help.massban")
+    async def massban(self, ctx: commands.Context, user: str, *, arguments: str = "") -> None:
+        await removal_commands.run_massban(self, ctx, user, arguments)
+
+    @commands.command(name="tempban", usage="<member> <duration> [days] [reason]")
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("removal.help.tempban")
+    async def tempban(self, ctx: commands.Context, member: str, duration: str, *, arguments: str = "") -> None:
+        await removal_commands.run_removal(self, ctx, "tempban", member, arguments, duration=duration)
+
+    @commands.command(name="unban", usage="<user_id> [reason]")
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("removal.help.unban")
+    async def unban(self, ctx: commands.Context, user_id: str, *, reason: str = "") -> None:
+        await removal_commands.run_removal(self, ctx, "unban", user_id, reason)
+
+    @nhmod.group(name="ban", invoke_without_command=True)
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("removal.help.ban_group")
+    async def nhmod_ban(self, ctx: commands.Context) -> None:
+        self._require_private_channel(ctx)
+        await send_group_overview(
+            ctx, extra_fields=await removal_commands.setting_fields(self, ctx.guild, "ban_days"),
+            private_fields=True,
+        )
+
+    @nhmod_ban.command(
+        name="days", usage="<days>", ignore_extra=False,
+        extras={"read_help": catalog_text("removal.help.days_read")},
+    )
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("removal.help.days_write")
+    async def nhmod_ban_days(self, ctx: commands.Context, days: str = None) -> None:
+        await removal_commands.configure_setting(self, ctx, "ban_days", days)
+
+    @nhmod.command(
+        name="invite", usage="<url|clear>", ignore_extra=False,
+        extras={"read_help": catalog_text("removal.help.invite_read")},
+    )
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("removal.help.invite_write")
+    async def nhmod_invite(self, ctx: commands.Context, url: str = None) -> None:
+        await removal_commands.configure_setting(self, ctx, "invite_url", url)
+
+    @nhmod.group(name="dm", invoke_without_command=True)
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("removal.help.dm_group")
+    async def nhmod_dm(self, ctx: commands.Context) -> None:
+        self._require_private_channel(ctx)
+        await send_group_overview(
+            ctx, title=catalog_text("removal.dm_title"),
+            extra_fields=await removal_commands.setting_fields(self, ctx.guild, "dm_enabled", "dm_showmoderator"),
+            private_fields=True,
+        )
+
+    @nhmod_dm.command(
+        name="enabled", usage="<true|false>", ignore_extra=False,
+        extras={"read_help": catalog_text("removal.help.dm_enabled_read")},
+    )
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("removal.help.dm_enabled_write")
+    async def nhmod_dm_enabled(self, ctx: commands.Context, enabled: bool = None) -> None:
+        await removal_commands.configure_setting(self, ctx, "dm_enabled", enabled)
+
+    @nhmod_dm.command(
+        name="showmoderator", usage="<true|false>", ignore_extra=False,
+        extras={"read_help": catalog_text("removal.help.dm_showmoderator_read")},
+    )
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("removal.help.dm_showmoderator_write")
+    async def nhmod_dm_showmoderator(self, ctx: commands.Context, enabled: bool = None) -> None:
+        await removal_commands.configure_setting(self, ctx, "dm_showmoderator", enabled)
+
+    @commands.command(name="mute", usage="<users...> [time_and_reason]")
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("nhmoderation_mutes.help.mute")
+    async def mute(
+        self, ctx: commands.Context, first: mute_commands.MuteTarget,
+        additional: commands.Greedy[commands.RawUserIdConverter], *, time_and_reason: str = "",
+    ) -> None:
+        try:
+            duration, reason = mute_commands.parse_mute_arguments(time_and_reason)
+            if duration is None:
+                seconds = await self.config.guild(ctx.guild).get_raw(
+                    "mute_duration_seconds", default=mute_commands.DEFAULT_MUTE_DURATION_SECONDS,
+                )
+                duration = timedelta(seconds=seconds)
+            expires_at = (ctx.message.created_at + duration).timestamp()
+        except (ValueError, OverflowError, OSError) as error:
+            raise commands.BadArgument(mute_commands.text("invalid_duration")) from error
+        await self._execute_role_sanctions(ctx, [first, *additional], "smute", reason=reason, expires_at=expires_at)
+
+    @commands.command(name="unmute", usage="<users...> [reason]")
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("nhmoderation_mutes.help.unmute")
+    async def unmute(
+        self, ctx: commands.Context, first: mute_commands.MuteTarget,
+        additional: commands.Greedy[commands.RawUserIdConverter], *, reason: str = "",
+    ) -> None:
+        await self._execute_role_sanctions(ctx, [first, *additional], "sunmute", reason=reason or None)
+
+    @commands.command(name="voiceban", usage="<member> [reason]")
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("nhmoderation_mutes.help.voiceban")
+    async def voiceban(self, ctx: commands.Context, member: mute_commands.MuteTarget, *, reason: str = "") -> None:
+        await self._execute_role_sanctions(ctx, [member], "voiceban", reason=reason or None)
+
+    @commands.command(name="voiceunban", usage="<member> [reason]")
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("nhmoderation_mutes.help.voiceunban")
+    async def voiceunban(self, ctx: commands.Context, member: mute_commands.MuteTarget, *, reason: str = "") -> None:
+        await self._execute_role_sanctions(ctx, [member], "voiceunban", reason=reason or None)
+
+    async def _execute_role_sanctions(self, ctx, users, action, *, reason, expires_at=None) -> None:
+        private = channel_is_private(ctx.guild, ctx.channel)
+        targets = {}
+        for target in users:
+            targets.setdefault(target if isinstance(target, int) else target.id, target)
+        details = []
+        succeeded = 0
+        for target_id, target in targets.items():
+            try:
+                member = await mute_commands.resolve_mute_target(ctx, target_id) if isinstance(target, int) else target
+                case_number = await self.sanctions.execute(
+                    guild=ctx.guild, target=member, actor=ctx.author, action=action, reason=reason,
+                    expires_at=expires_at, request_id=f"command:{ctx.message.id}:{member.id}",
+                )
+            except commands.UserFeedbackCheckFailure as error:
+                if private:
+                    details.append(mute_commands.text("target_failed", target=target, reason=str(error)))
+                continue
+            succeeded += 1
+            if private:
+                details.append(mute_commands.text("target_case", target=member, number=case_number))
+        summary = mute_commands.text(f"done.{action}", succeeded=succeeded, failed=len(targets) - succeeded)
+        if private:
+            await self._send_case_lines(ctx, [summary, *details])
+        else:
+            await send_reply(ctx, summary, allowed_mentions=discord.AllowedMentions.none())
+
+    @commands.command(name="mutes")
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("nhmoderation_mutes.help.mutes")
+    async def mutes(self, ctx: commands.Context) -> None:
+        self._require_private_channel(ctx)
+        rows = await self.sanctions.active_mutes(ctx.guild.id)
+        await self._send_case_lines(ctx, mute_commands.mute_lines(ctx, rows))
+
+    @nhmod.group(name="mute", invoke_without_command=True)
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("nhmoderation_mutes.help.settings")
+    async def nhmod_mute(self, ctx: commands.Context) -> None:
+        self._require_private_channel(ctx)
+        config = self.config.guild(ctx.guild)
+        fields = [
+            (mute_commands.text("role"), self._mute_role_name(ctx.guild, await config.get_raw("mute_role_id", default=None))),
+            (mute_commands.text("voice_role"), self._mute_role_name(ctx.guild, await config.get_raw("voice_role_id", default=None))),
+            (mute_commands.text("duration"), mute_commands.duration_label(await config.get_raw(
+                "mute_duration_seconds", default=mute_commands.DEFAULT_MUTE_DURATION_SECONDS,
+            ))),
+        ]
+        await send_group_overview(ctx, extra_fields=fields, private_fields=True)
+
+    @nhmod_mute.command(
+        name="role", usage="<role>", extras={"read_usage": "", "read_help": mute_commands.text("help.read_role")},
+        ignore_extra=False,
+    )
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("nhmoderation_mutes.help.role")
+    async def nhmod_mute_role(self, ctx: commands.Context, role: discord.Role | None = None) -> None:
+        self._require_private_channel(ctx)
+        await self._mute_role_setting(ctx, "mute_role_id", "voice_role_id", "role", role)
+
+    @nhmod_mute.command(
+        name="voicerole", usage="<role|clear>",
+        extras={"read_usage": "", "read_help": mute_commands.text("help.read_voice_role")},
+        ignore_extra=False,
+    )
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("nhmoderation_mutes.help.voice_role")
+    async def nhmod_mute_voicerole(
+        self, ctx: commands.Context, role: Literal["clear"] | discord.Role | None = None,
+    ) -> None:
+        self._require_private_channel(ctx)
+        await self._mute_role_setting(ctx, "voice_role_id", "mute_role_id", "voice_role", role)
+
+    async def sticky_role_ids(self, guild: discord.Guild) -> set[int]:
+        """Roles managed through moderation settings and restored by NHMisc."""
+        config = self.config.guild(guild)
+        mute = await config.get_raw("mute_role_id", default=None)
+        voice = await config.get_raw("voice_role_id", default=None)
+        return {role_id for role_id in (mute, voice) if role_id is not None}
+
+    async def _claim_sticky_roles(self, guild: discord.Guild) -> None:
+        """Reconcile settings loaded from an offline import or an interrupted change."""
+        misc = self.bot.get_cog("NHMisc")
+        if misc is None or guild.unavailable or await self.bot.cog_disabled_in_guild(self, guild):
+            return
+        async with self._mute_role_locks.setdefault(guild.id, asyncio.Lock()):
+            overlap = await self.sticky_role_ids(guild) & await misc.configured_sticky_role_ids(guild.id)
+            moved = [role_id for role_id in sorted(overlap) if await misc.release_sticky_role(guild.id, role_id)]
+        for role_id in moved:
+            role = guild.get_role(role_id)
+            name = discord.utils.escape_markdown(role.name) if role else str(role_id)
+            await self._support.send_error_notice(guild.id, mute_commands.text("sticky_moved", role=name))
+
+    async def _mute_role_setting(self, ctx, key, other_key, label, role) -> None:
+        config = self.config.guild(ctx.guild)
+        notice = None
+        if role is None:
+            value = self._mute_role_name(ctx.guild, await config.get_raw(key, default=None))
+        else:
+            if role != "clear" and (ctx.guild.me is None or not role.is_assignable()):
+                raise commands.UserFeedbackCheckFailure(mute_commands.text("invalid_role"))
+            role_id = None if role == "clear" else role.id
+            async with self._mute_role_locks.setdefault(ctx.guild.id, asyncio.Lock()):
+                if role_id is not None and role_id == await config.get_raw(other_key, default=None):
+                    raise commands.UserFeedbackCheckFailure(mute_commands.text("role_conflict"))
+                await config.set_raw(key, value=role_id)
+                value = self._mute_role_name(ctx.guild, role_id)
+                if role_id is not None:
+                    misc = self.bot.get_cog("NHMisc")
+                    if misc is None:
+                        notice = mute_commands.text("sticky_unavailable")
+                    elif await misc.release_sticky_role(ctx.guild.id, role_id):
+                        notice = mute_commands.text("sticky_moved", role=value)
+        await self._reply_mute_setting(ctx, label, value, changed=role is not None, notice=notice)
+
+    @staticmethod
+    def _mute_role_name(guild, role_id: int | None) -> str:
+        role = guild.get_role(role_id) if role_id is not None else None
+        if role is not None:
+            return discord.utils.escape_markdown(role.name)
+        return case_text("unset" if role_id is None else "unavailable")
+
+    @nhmod_mute.command(
+        name="duration", usage="<duration>",
+        extras={"read_usage": "", "read_help": mute_commands.text("help.read_duration")},
+    )
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("nhmoderation_mutes.help.duration")
+    async def nhmod_mute_duration(self, ctx: commands.Context, *, duration: str = "") -> None:
+        self._require_private_channel(ctx)
+        config = self.config.guild(ctx.guild)
+        if duration:
+            try:
+                delta = mute_commands.parse_duration(duration)
+                (ctx.message.created_at + delta).timestamp()
+            except (ValueError, OverflowError) as error:
+                raise commands.BadArgument(mute_commands.text("invalid_duration")) from error
+            seconds = int(delta.total_seconds())
+            await config.set_raw("mute_duration_seconds", value=seconds)
+        else:
+            seconds = await config.get_raw(
+                "mute_duration_seconds", default=mute_commands.DEFAULT_MUTE_DURATION_SECONDS,
+            )
+        await self._reply_mute_setting(ctx, "duration", mute_commands.duration_label(seconds), changed=bool(duration))
+
+    @staticmethod
+    async def _reply_mute_setting(ctx, label, value, *, changed, notice=None) -> None:
+        usage = f"{ctx.clean_prefix}{ctx.command.qualified_name} {public_usage(ctx.command)}"
+        content = mute_commands.text(
+            "setting_changed" if changed else "setting_read",
+            label=mute_commands.text(label), value=value, usage=usage,
+        )
+        if notice:
+            content += f"\n{notice}"
+        await send_private_reply(ctx, content, allowed_mentions=discord.AllowedMentions.none())
+
+    @nhmod_mute.command(name="makerole", usage="<name>")
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("nhmoderation_mutes.help.makerole")
+    async def nhmod_mute_makerole(self, ctx: commands.Context, *, name: str) -> None:
+        self._require_private_channel(ctx)
+        name = name.strip()
+        if not 1 <= len(name) <= mute_commands.MAX_ROLE_NAME_LENGTH:
+            raise commands.BadArgument(
+                mute_commands.text("role_name_length", maximum=mute_commands.MAX_ROLE_NAME_LENGTH),
+            )
+        guild = ctx.guild
+        config = self.config.guild(guild)
+        async with self._mute_role_locks.setdefault(guild.id, asyncio.Lock()):
+            if await config.get_raw("mute_role_id", default=None) is not None:
+                raise commands.UserFeedbackCheckFailure(mute_commands.text("makerole_guard"))
+            if guild.me is None or not guild.me.guild_permissions.manage_roles:
+                raise commands.UserFeedbackCheckFailure(mute_commands.text("makerole_permission"))
+            try:
+                role = await for_bot(ctx.bot).run_scoped(
+                    Priority.REPLY, ("guild-roles", guild.id), guild.create_role,
+                    name=name, permissions=discord.Permissions.none(), reason=mute_commands.text("makerole_audit"),
+                )
+            except discord.HTTPException as error:
+                raise commands.UserFeedbackCheckFailure(mute_commands.text("makerole_failed")) from error
+            await config.set_raw("mute_role_id", value=role.id)
+            summary = mute_commands.text("role_created", role=discord.utils.escape_markdown(role.name))
+            lines = await self._sync_mute_role(ctx, role)
+        await self._send_case_lines(ctx, [summary, *lines])
+
+    @nhmod_mute.command(name="sync", ignore_extra=False)
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("nhmoderation_mutes.help.sync")
+    async def nhmod_mute_sync(self, ctx: commands.Context) -> None:
+        self._require_private_channel(ctx)
+        guild = ctx.guild
+        async with self._mute_role_locks.setdefault(guild.id, asyncio.Lock()):
+            role_id = await self.config.guild(guild).get_raw("mute_role_id", default=None)
+            role = guild.get_role(role_id) if role_id is not None else None
+            if role is None:
+                raise commands.UserFeedbackCheckFailure(mute_commands.text("missing_role", prefix=ctx.clean_prefix))
+            if role.is_default() or role.managed:
+                raise commands.UserFeedbackCheckFailure(mute_commands.text("invalid_role"))
+            lines = await self._sync_mute_role(ctx, role)
+        await self._send_case_lines(ctx, lines)
+
+    @staticmethod
+    async def _sync_mute_role(ctx, role) -> list[str]:
+        updated, failed = await sync_mute_overwrites(
+            ctx.bot, ctx.guild, role, reason=mute_commands.text("sync_audit"),
+        )
+        return [
+            mute_commands.text("sync_total", updated=updated, failed=len(failed)),
+            *(mute_commands.text("sync_failed", channel=channel) for channel in failed),
+        ]
+
+    @commands.command(name="warn", usage="<user> [points] [reason]")
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("nhmoderation.help.warn")
+    async def warn(self, ctx: commands.Context, user: str, *, arguments: str = "") -> None:
+        points, reason = warning_arguments(arguments)
+        user_id = removal_commands.parse_user_id(user)
+        target = await removal_commands.resolve_target(ctx, user_id, "warning")
+        number = await self.sanctions.execute(
+            guild=ctx.guild, target=target, actor=ctx.author, action="warning", reason=reason,
+            request_id=f"command:{ctx.message.id}:{user_id}", points=points,
+        )
+        if channel_is_private(ctx.guild, ctx.channel):
+            await send_private_reply(
+                ctx, case_text("warned_private", number=number, points=points),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        else:
+            await send_reply(ctx, case_text("warned"), allowed_mentions=discord.AllowedMentions.none())
+
+    @commands.command(name="unwarn", usage="<case_id> [reason]")
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("nhmoderation.help.unwarn")
+    async def unwarn(self, ctx: commands.Context, case_id: str, *, reason: str = "") -> None:
+        await self.sanctions.amend(ctx, _case_number(case_id), "unwarned", reason.strip() or None)
+        await send_reply(ctx, case_text("revoked"), allowed_mentions=discord.AllowedMentions.none())
+
+    @commands.command(name="duration", usage="<case_id> <duration> [reason]")
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("nhmoderation.help.duration")
+    async def duration(self, ctx: commands.Context, case_id: str, duration: str, *, reason: str = "") -> None:
+        self._require_private_channel(ctx)
+        number = await self.sanctions.amend(ctx, _case_number(case_id), "duration", reason.strip() or None, duration)
+        await send_private_reply(
+            ctx, case_text("duration_saved", number=number), allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    @commands.command(name="mywarnings")
+    @commands.guild_only()
+    @message_doc("nhmoderation.help.mywarnings")
+    async def mywarnings(self, ctx: commands.Context) -> None:
+        if not self.sanctions.enabled(ctx.guild.id):
+            raise commands.UserFeedbackCheckFailure(case_text("not_ready"))
+        rows = await asyncio.to_thread(self.history.ledger.active, ctx.guild.id, "warning", ctx.author.id)
+        gate = for_bot(self.bot)
+        try:
+            dm = await gate.run_scoped(Priority.REPLY, ("create-dm", ctx.author.id), ctx.author.create_dm)
+            for page in case_messages.pack(case_messages.warning_lines(ctx.guild.name, rows)):
+                await gate.send_message(
+                    Priority.REPLY, dm, page, suppress_embeds=True, allowed_mentions=discord.AllowedMentions.none(),
+                )
+        except (discord.HTTPException, OSError, asyncio.TimeoutError):
+            feedback = "my_failed"
+        else:
+            feedback = "my_sent"
+        await send_reply(ctx, case_text(feedback), allowed_mentions=discord.AllowedMentions.none())
+
+    @commands.command(name="case", usage="<case_id>")
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("nhmoderation.help.case")
+    async def case(self, ctx: commands.Context, *, case_id: str) -> None:
+        self._require_private_channel(ctx)
+        await self._show_case(ctx, case_id, deleted=False)
+
+    async def _show_case(self, ctx, case_id: str, *, deleted: bool) -> None:
+        detail = await self.history.case_detail(ctx.guild.id, _case_number(case_id), deleted=deleted)
+        if not detail:
+            raise commands.UserFeedbackCheckFailure(case_text("no_match" if deleted else "not_found"))
+        for embed in case_messages.case_embeds(ctx, detail):
+            await send_private_reply(ctx, embed=embed, allowed_mentions=discord.AllowedMentions.none())
+
+    @commands.command(name="reason", usage="<case_id> <reason>")
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("nhmoderation.help.reason")
+    async def reason(self, ctx: commands.Context, case_id: str, *, reason: str) -> None:
+        self._require_private_channel(ctx)
+        number = _case_number(case_id)
+        reason = reason.strip()
+        if not reason:
+            raise commands.BadArgument(case_text("empty_reason"))
+        case = await self.history.case_detail(ctx.guild.id, number)
+        if not case:
+            raise commands.UserFeedbackCheckFailure(case_text("not_found"))
+        if case["status"] == "unresolved":
+            raise commands.UserFeedbackCheckFailure(case_text("unlinked"))
+        if case["case_number"] != number:
+            raise commands.UserFeedbackCheckFailure(case_text(
+                "use_original", prefix=ctx.clean_prefix, number=case["case_number"],
+            ))
+        if case["reason"] == reason:
+            raise commands.UserFeedbackCheckFailure(case_text("unchanged"))
+        async with self.sanctions.lock(ctx.guild.id, case["target_id"]):
+            if not await self.history.correct_reason(case, ctx.author.id, reason):
+                raise commands.UserFeedbackCheckFailure(case_text("changed"))
+        self.case_publications.wake()
+        post = next((p for p in case["publications"] if p["number"] == number), None)
+        if not post or not post["channel_id"] or not post["message_id"]:
+            status = "reason_missing"
+        elif post["channel_id"] != await self.transparency_channel_id(ctx.guild):
+            status = "reason_paused"
+        else:
+            status = "reason_queued"
+        await send_private_reply(
+            ctx, case_text(status, number=number, prefix=ctx.clean_prefix),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    @commands.command(name="read", usage="<user> [action]")
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("nhmoderation.help.read")
+    async def read(self, ctx: commands.Context, user: str, *, action: str = "") -> None:
+        self._require_private_channel(ctx)
+        if not user.isascii() or len(user) > MAX_MENTION_LENGTH:
+            raise commands.BadArgument(catalog_text("shared.operational_support.invalid_user"))
+        user_id = stored_user_id(user)
+        if not 0 < user_id < 1 << SQLITE_INTEGER_BITS:
+            raise commands.BadArgument(catalog_text("shared.operational_support.invalid_user"))
+        action = action.strip().casefold()
+        if action and action not in CASE_FILTERS:
+            raise commands.BadArgument(case_text("invalid_filter"))
+        rows = await self.history.member_cases(ctx.guild.id, user_id, action or None)
+        lines = case_messages.history_lines(rows) if rows else [case_text("empty")]
+        await self._send_case_lines(ctx, lines)
+
+    @staticmethod
+    async def _send_case_lines(ctx: commands.Context, lines) -> None:
+        for page in case_messages.pack(lines):
+            await send_private_reply(
+                ctx, page, suppress_embeds=True, allowed_mentions=discord.AllowedMentions.none()
+            )
+
+    @commands.command(name="delcase", usage="<case_id> [reason]")
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("nhmoderation.help.delcase")
+    async def delcase(self, ctx: commands.Context, case_id: str, *, reason: str = "") -> None:
+        self._require_private_channel(ctx)
+        detail = await self.history.case_detail(ctx.guild.id, _case_number(case_id))
+        if not detail:
+            raise commands.UserFeedbackCheckFailure(case_text("not_found"))
+        if detail["status"] == "active":
+            key = {
+                "warning": "active_warning", "smute": "active_mute",
+                "ban": "active_ban", "tempban": "active_ban", "hackban": "active_ban",
+                "voiceban": "active_voiceban",
+            }.get(detail["action"], "active")
+            raise commands.UserFeedbackCheckFailure(case_text(key, prefix=ctx.clean_prefix))
+        if detail["status"] not in {"completed", "lifted", "inactive"}:
+            raise commands.UserFeedbackCheckFailure(case_text("unsafe"))
+        prompt = case_text("confirm", number=detail["case_number"])
+        if reason:
+            prompt += "\n" + case_text("confirm_reason", reason=reason)
+        view = DeleteCaseView(self, ctx, detail, reason or None)
+        previews = list(case_messages.case_embeds(ctx, detail))
+        if len(prompt) > case_messages.MESSAGE_LIMIT:
+            previews.append(discord.Embed(description=prompt))
+            prompt = None
+        for embed in previews[:-1]:
+            await send_private_reply(ctx, embed=embed, allowed_mentions=discord.AllowedMentions.none())
+        view.prompt = await send_private_reply(
+            ctx, prompt, embed=previews[-1], view=view, allowed_mentions=discord.AllowedMentions.none(),
+        )
+
     @nhmod.group(name="history", invoke_without_command=True)
     @commands.has_permissions(manage_messages=True)
     @message_doc("nhmoderation.help.nhmod_history")
     async def nhmod_history(self, ctx: commands.Context) -> None:
         self._require_private_channel(ctx)
         await send_group_overview(ctx)
+
+    @nhmod_history.command(
+        name="deleted", usage="[case_id]",
+    )
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("nhmoderation.help.history_deleted")
+    async def nhmod_history_deleted(self, ctx: commands.Context, *, case_id: str = "") -> None:
+        self._require_private_channel(ctx)
+        if case_id:
+            await self._show_case(ctx, case_id, deleted=True)
+            return
+        rows = await self.history.deleted_cases(ctx.guild.id)
+        lines = case_messages.deleted_lines(ctx, rows) if rows else [case_text("none_deleted")]
+        await self._send_case_lines(ctx, lines)
 
     @nhmod_history.command(name="export")
     @message_doc("nhmoderation.help.nhmod_history_export")

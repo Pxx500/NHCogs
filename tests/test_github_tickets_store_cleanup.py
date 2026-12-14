@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sqlite3
 import unittest
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
@@ -15,6 +16,8 @@ class GitHubTicketsStoreCleanupTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.directory.cleanup)
         self.path = Path(self.directory.name) / "githubtickets.sqlite"
         self.store = store_module.GitHubTicketsStore(self.path)
+        self.store.open()
+        self.addCleanup(self.store.close)
         await self.store.initialize()
         self.now = datetime(2026, 8, 26, 10, 0, tzinfo=timezone.utc)
 
@@ -121,7 +124,7 @@ class GitHubTicketsStoreCleanupTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.store.list_categories(10), ())
         self.assertIsNotNone(await self.store.get_ticket(kept_other_guild.ticket_id))
         self.assertIsNotNone(await self.store.get_profile(20, 200))
-        with closing(store_module.connect(self.path)) as connection:
+        with closing(sqlite3.connect(self.path)) as connection:
             self.assertEqual(connection.execute("PRAGMA foreign_key_check").fetchall(), [])
 
     async def test_projection_cleanup_query_returns_only_creating_and_finishing_tickets(self):
@@ -383,7 +386,7 @@ class GitHubTicketsStoreCleanupTests(unittest.IsolatedAsyncioTestCase):
             (await reopened.get_ticket(assigned.ticket_id)).next_action_at,
             protection_10,
         )
-        with closing(store_module.connect(self.path)) as connection:
+        with closing(sqlite3.connect(self.path)) as connection:
             self.assertEqual(connection.execute("PRAGMA foreign_key_check").fetchall(), [])
 
     async def test_redacting_obsolete_direct_target_preserves_current_assignee(self):

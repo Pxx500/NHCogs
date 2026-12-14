@@ -251,6 +251,10 @@ class JoinwatchRetryTransition:
         return self.retry_at is None
 
 
+def sanction_request_id(incident, member_id, action):
+    return f"honeypot:joinwatch:{incident['incident_id']}:{member_id}:{action}"
+
+
 def select_due_joinwatch_assignments(
     *,
     now: datetime,
@@ -265,7 +269,7 @@ def select_due_joinwatch_assignments(
     )
     if assignments_enabled or has_group_assignments:
         for member_key_value, data in pending_assignments.items():
-            if isinstance(data, dict) and data.get("history_terminal"):
+            if isinstance(data, dict) and (data.get("history_terminal") or data.get("punishment_started_at")):
                 continue
             member_key = str(member_key_value)
             active = pending_roles.get(member_key)
@@ -316,7 +320,7 @@ def select_due_joinwatch_assignments(
     role_actions: list[JoinwatchSelectedAction] = []
     for member_key_value, data in pending_roles.items():
         if isinstance(data, dict) and (
-            data.get("test") or data.get("history_terminal")
+            data.get("test") or data.get("history_terminal") or data.get("punishment_started_at")
             or data.get("verification_state") == "release_pending"
         ):
             continue

@@ -1,0 +1,200 @@
+"""Parse removal commands and hand each target to the sanction service."""
+
+from __future__ import annotations
+
+import re
+from datetime import datetime, timezone
+from urllib.parse import urlsplit
+
+import discord
+from redbot.core import commands
+
+from ..command_feedback import send_command_feedback, user_facing_command_message
+from ..command_overview import group_overview_is_private, public_usage
+from ..command_reply import send_private_reply, send_reply
+from ..discord_admission import Priority, for_bot
+from ..messages import message
+from ..operational_support import stored_user_id
+from .case_messages import pack
+from .mute_commands import parse_duration
+
+REMOVAL_COMMANDS = frozenset({"kick", "ban", "massban", "tempban", "unban"})
+DEFAULT_BAN_DAYS = 0
+MAX_BAN_DAYS = 7
+UNKNOWN_MEMBER_CODE = 10007
+DISCORD_ID = re.compile(r"[0-9]{15,20}")
+SQLITE_ID_LIMIT = 1 << 63
+INTEGER = re.compile(r"[+-]?[0-9]+")
+MAX_INVITE_URL_LENGTH = 512
+SETTING_DEFAULTS = {
+    "ban_days": DEFAULT_BAN_DAYS,
+    "invite_url": None,
+    "dm_enabled": True,
+    "dm_showmoderator": True,
+}
+
+
+def parse_user_id(value: str) -> int:
+    if DISCORD_ID.fullmatch(value) or re.fullmatch(r"<@!?[0-9]{15,20}>", value):
+        user_id = stored_user_id(value)
+        if 0 < user_id < SQLITE_ID_LIMIT:
+            return user_id
+    raise commands.BadArgument(message("shared.operational_support.invalid_user"))
+
+
+def parse_days(value: str) -> int:
+    if INTEGER.fullmatch(value):
+        days = int(value)
+        if DEFAULT_BAN_DAYS <= days <= MAX_BAN_DAYS:
+            return days
+    raise commands.BadArgument(message("removal.invalid_days", maximum=MAX_BAN_DAYS))
+
+
+def parse_ban_arguments(arguments: str, default_days: int) -> tuple[int, str | None]:
+    parts = arguments.split(maxsplit=1)
+    if parts and INTEGER.fullmatch(parts[0]):
+        return parse_days(parts[0]), parts[1] if len(parts) > 1 else None
+    return default_days, arguments.strip() or None
+
+
+def parse_massban_targets(first: str, arguments: str) -> tuple[list[int], str]:
+    targets = [parse_user_id(first)]
+    while parts := arguments.split(maxsplit=1):
+        token = parts[0]
+        if not (DISCORD_ID.fullmatch(token) or token.startswith("<@") and not token.startswith("<@&")):
+            break
+        targets.append(parse_user_id(token))
+        arguments = parts[1] if len(parts) > 1 else ""
+    return list(dict.fromkeys(targets)), arguments
+
+
+def parse_invite_url(value: str) -> str:
+    try:
+        parsed = urlsplit(value)
+        if (
+            len(value) <= MAX_INVITE_URL_LENGTH
+            and not re.search(r"[\s\x00-\x1f\x7f<>\\]", value)
+            and parsed.scheme in {"http", "https"}
+            and parsed.hostname
+            and parsed.username is None
+            and parsed.password is None
+            and parsed.port != 0
+        ):
+            return value
+    except ValueError:
+        pass
+    raise commands.BadArgument(message("removal.invalid_invite_url"))
+
+
+async def resolve_target(ctx: commands.Context, user_id: int, action: str) -> discord.Member | discord.Object:
+    if action == "unban":
+        return discord.Object(id=user_id)
+    member = ctx.guild.get_member(user_id)
+    if member is not None:
+        return member
+    try:
+        return await for_bot(ctx.bot).run(Priority.ENFORCEMENT, ctx.guild.fetch_member, user_id)
+    except discord.NotFound as error:
+        if error.code == UNKNOWN_MEMBER_CODE:
+            if action in {"ban", "warning"}:
+                return discord.Object(id=user_id)
+            raise commands.UserFeedbackCheckFailure(message("removal.member_required")) from error
+        raise commands.UserFeedbackCheckFailure(message("removal.member_lookup_failed")) from error
+    except discord.HTTPException as error:
+        raise commands.UserFeedbackCheckFailure(message("removal.member_lookup_failed")) from error
+
+
+async def _execute(ctx, sanctions, action: str, user_id: int, *, reason: str | None,
+                   days: int = 0, expires_at: float | None = None) -> None:
+    target = await resolve_target(ctx, user_id, action)
+    await sanctions.execute(
+        guild=ctx.guild, target=target, actor=ctx.author, action=action, reason=reason,
+        expires_at=expires_at, days=days, request_id=f"command:{ctx.message.id}:{user_id}",
+    )
+
+
+async def run_removal(cog, ctx, action: str, user: str, arguments: str, *, duration: str | None = None) -> None:
+    user_id = parse_user_id(user)
+    expires_at = None
+    if duration is not None:
+        try:
+            expires_at = (datetime.now(timezone.utc) + parse_duration(duration)).timestamp()
+        except (ValueError, OverflowError) as error:
+            raise commands.BadArgument(message("removal.invalid_duration")) from error
+    reason = arguments.strip() or None
+    days = 0
+    if action in {"ban", "tempban"}:
+        default_days = await current_setting(cog, ctx.guild, "ban_days")
+        days, reason = parse_ban_arguments(arguments, default_days)
+    await _execute(ctx, cog.sanctions, action, user_id, reason=reason, days=days, expires_at=expires_at)
+    await send_reply(ctx, message(f"removal.success.{action}"), allowed_mentions=discord.AllowedMentions.none())
+
+
+async def run_massban(cog, ctx, user: str, arguments: str) -> None:
+    targets, arguments = parse_massban_targets(user, arguments)
+    default_days = await current_setting(cog, ctx.guild, "ban_days")
+    days, reason = parse_ban_arguments(arguments, default_days)
+    failures = []
+    for user_id in targets:
+        try:
+            await _execute(ctx, cog.sanctions, "ban", user_id, reason=reason, days=days)
+        except commands.UserFeedbackCheckFailure as error:
+            failures.append((user_id, user_facing_command_message(error)))
+    await send_reply(
+        ctx, message("removal.massban_summary", succeeded=len(targets) - len(failures), failed=len(failures)),
+        allowed_mentions=discord.AllowedMentions.none(),
+    )
+    if group_overview_is_private(ctx):
+        lines = (message("removal.massban_failure", user_id=user_id, error=error) for user_id, error in failures)
+        for page in pack(lines):
+            await send_private_reply(ctx, page, allowed_mentions=discord.AllowedMentions.none())
+
+
+async def send_command_usage(ctx, error: commands.UserInputError) -> None:
+    command = ctx.command
+    usage = f"{ctx.clean_prefix}{command.qualified_name} {public_usage(command)}"
+    format_key = "shared.command_overview.invocation"
+    invocation = message(format_key, usage=usage, description=command.short_doc)
+    feedback = user_facing_command_message(error)
+    if isinstance(feedback, str) and not isinstance(error, commands.MissingRequiredArgument):
+        invocation = f"{feedback}\n{invocation}"
+    await send_command_feedback(ctx, invocation)
+
+
+async def current_setting(cog, guild: discord.Guild, key: str):
+    return await cog.config.guild(guild).get_raw(key, default=SETTING_DEFAULTS[key])
+
+
+def setting_display(key: str, value) -> str:
+    if key == "ban_days":
+        if value == 0:
+            return message("removal.days_zero")
+        if value == 1:
+            return message("removal.days_one")
+        return message("removal.days_value", days=value)
+    if key == "invite_url":
+        return f"<{value}>" if value else message("removal.not_configured")
+    return message("removal.enabled") if value else message("removal.disabled")
+
+
+async def setting_fields(cog, guild: discord.Guild, *keys: str) -> list[tuple[str, str]]:
+    return [(message(f"removal.setting.{key}"), setting_display(key, await current_setting(cog, guild, key)))
+            for key in keys]
+
+
+async def configure_setting(cog, ctx, key: str, argument: str | bool | None) -> None:
+    cog._require_private_channel(ctx)
+    label = message(f"removal.setting.{key}")
+    if argument is None:
+        usage = f"{ctx.clean_prefix}{ctx.command.qualified_name} {public_usage(ctx.command)}"
+        current = setting_display(key, await current_setting(cog, ctx.guild, key))
+        reply = message("removal.setting_read", label=label, value=current, usage=usage)
+    else:
+        value = argument
+        if key == "ban_days":
+            value = parse_days(argument)
+        elif key == "invite_url":
+            value = None if argument.casefold() == "clear" else parse_invite_url(argument)
+        await cog.config.guild(ctx.guild).set_raw(key, value=value)
+        reply = message("removal.setting_saved", label=label, value=setting_display(key, value))
+    await send_private_reply(ctx, reply, suppress_embeds=True, allowed_mentions=discord.AllowedMentions.none())

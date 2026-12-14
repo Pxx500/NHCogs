@@ -13,11 +13,11 @@ from types import SimpleNamespace
 from unittest import mock
 
 from tests.harness import (
-    _Bot,
     _isolated_honeypot_modules,
     _operational_support,
     drain_background_work,
 )
+from tests.honeypot_sanction_fakes import SanctionBot
 
 
 class DetectionSignalOutcomeTests(unittest.IsolatedAsyncioTestCase):
@@ -261,6 +261,7 @@ class DetectionSignalOutcomeTests(unittest.IsolatedAsyncioTestCase):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
                 cog, guild, author = await self._open_cog(honeypot, young=True)
+                guild.get_member = lambda member_id: author if member_id == author.id else None
                 await self._settings(
                     cog,
                     guild,
@@ -713,7 +714,7 @@ class DetectionSignalOutcomeTests(unittest.IsolatedAsyncioTestCase):
             ban=mock.AsyncMock(),
             kick=mock.AsyncMock(),
         )
-        bot = _Bot()
+        bot = SanctionBot()
         bot.owner_ids = set()
         bot.is_mod = mock.AsyncMock(return_value=False)
         bot.is_admin = mock.AsyncMock(return_value=False)
@@ -732,7 +733,7 @@ class DetectionSignalOutcomeTests(unittest.IsolatedAsyncioTestCase):
 
         bot.fetch_user = fetch_user
         cog = honeypot.Honeypot(bot, _operational_support())
-        honeypot.modlog.create_case = mock.AsyncMock()
+
         await asyncio.to_thread(cog._case_store.initialize)
         await cog._message_registry.initialize()
         await self._settings(cog, guild, enabled=True)

@@ -28,6 +28,7 @@ class ModerationObservation:
 @dataclass(frozen=True)
 class StoredObservation(ModerationObservation):
     observation_id: int = 0
+    anonymous_group: int | None = None
 
 
 @dataclass(frozen=True)

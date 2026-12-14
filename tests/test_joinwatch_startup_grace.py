@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from tests.harness import _isolated_honeypot_modules
+from tests.honeypot_sanction_fakes import unknown_member
 from tests.test_joinwatch_verification import _configured_group_runtime
 
 NOW = datetime(2026, 10, 19, 12, tzinfo=timezone.utc)
@@ -39,9 +40,7 @@ async def _saved_runtime(honeypot, *, expires_at=NOW - timedelta(days=7)):
         joinwatch_auto_role_timer_minutes=30,
     )
     cog._missing_action_permission = mock.Mock(return_value=None)
-    cog._ban_delete_message_seconds = lambda: 0
     cog._schedule_post_ban_sweep = mock.Mock()
-    cog._get_user_or_object = mock.AsyncMock(return_value=SimpleNamespace(id=member.id))
     runtime.owner.preparation = SimpleNamespace(
         get=mock.Mock(return_value=(SimpleNamespace(), SimpleNamespace())),
         request=mock.Mock(),
@@ -73,7 +72,6 @@ def _running(honeypot, runtime):
         stack.enter_context(mock.patch.object(runtime.module, "datetime", _Clock))
         stack.enter_context(mock.patch.object(honeypot.joinwatch, "datetime", _Clock))
         stack.enter_context(mock.patch.object(publication, "publish_joinwatch_incident", new=mock.AsyncMock()))
-        stack.enter_context(mock.patch.object(honeypot.modlog, "create_case", new=mock.AsyncMock(return_value=None), create=True))
         stack.enter_context(mock.patch.object(honeypot.discord.utils, "format_dt", side_effect=lambda value, **_kw: value.isoformat(), create=True))
         yield
 
@@ -145,7 +143,8 @@ class JoinwatchStartupGraceTests(unittest.IsolatedAsyncioTestCase):
                     if existing:
                         assignment["expires_at"] = existing.isoformat()
                     await honeypot.joinwatch_state.write_row(cog, member.guild, member.id, "pending_assignment", assignment)
-                    cog._get_member_or_fetch = mock.AsyncMock(return_value=None)
+                    member.guild.get_member = lambda _: None
+                    member.guild.fetch_member = mock.AsyncMock(side_effect=unknown_member(honeypot.discord))
                     with _running(honeypot, runtime):
                         await runtime.owner.restore()
                         deadline = existing or NOW + timedelta(days=1)

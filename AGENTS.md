@@ -51,9 +51,44 @@ Write all project-authored content in English, including code identifiers, comme
 - Write conversationally. Join closely related thoughts when they read naturally as one sentence.
 - Review the text as it appears in Discord, including button labels, inserted values, errors and empty states.
 
+## Discord event loop responsiveness
+
+- Keep blocking file I/O and expensive computation off the Discord event loop. Read live Discord state on the event loop and pass self-contained data to workers.
+- Avoid repeated full-guild scans. When a large collection must be processed on the event loop, work in bounded batches and yield between them.
+- Keep background work bounded. Handle cancellation and shutdown so workers finish using files and shared resources before cleanup.
+- When changing a busy handler or bulk operation, measure event loop delay and command latency under realistic load. Check that results, permissions and privacy are preserved.
+
+## SQLite performance and durability
+
+- Keep SQLite work off the Discord event loop. Reuse connections across runtime operations with `SQLiteConnectionManager` in `NHCogs/storage.py` or a dedicated long-lived database worker. Open them on load or first use and close them on unload and failed startup.
+- Serialize access to each shared connection. Keep transactions short and release them before waiting for Discord or other network I/O.
+- Batch frequent, delay-tolerant writes in memory with limits on both batch size and wait time. Flush pending writes before dependent reads and shutdown. Handle write failures without silently losing or duplicating records.
+- Commit critical state immediately, including moderation decisions, pending operations and delivery records. Preserve transaction boundaries and restart recovery.
+- When changing a hot path, measure connection opens, commits and latency under repeated calls and bursts before and after the change. Verify reuse after warm-up, failed writes, unload and restart. Add regression coverage for repeated connection churn.
+
 ## Documentation and verification
 
 - Each cog README covers its purpose, setup, permissions, configuration and every user-invocable text command, application command and context menu. Document complete invocation forms, relevant aliases and what each bare group displays. Update the README in the same change as the command.
 - Verify changed commands through the entry points users invoke. For a missing-argument case, exercise the parser or the command-error handler and check the rendered reply. A test that supplies the missing argument directly to the callback does not cover that path.
 - Check the affected behavior: syntax and prefix, current configuration, permissions, privacy, pagination and mentions.
 - When a change affects what users see in a Discord message, capture the output from the command or listener and preview it with `tools/discord-preview/`. For layout changes, compare the previous and proposed output side by side before opening the PR.
+
+## Command permissions
+
+- Classify every cog command as moderator-only or public before implementing it.
+- Moderator-only commands use `Manage Messages` as their sole caller permission gate. Add a different or additional caller permission only when the user explicitly requests it.
+- Public commands remain available to everyone and receive no caller permission gate.
+- Runtime checks for permissions the bot itself needs are separate from caller authorization. Apply them only to the operation that needs the capability instead of blocking unrelated command behavior.
+- When a command's classification is unclear, ask the user before implementation. Do not infer or invent permission requirements. It's best to be cautious if a command could expose sensitive information or allow destructive actions.
+
+## Public-channel privacy boundary
+
+- Never expose moderator-only or internal information in public channels or user-facing moderation messages. Examples include detection case UUIDs, internal pipeline or operation names, internal error details, database identifiers, and diagnostic metadata.
+- Keep moderator context inside explicitly configured moderator review destinations, their case threads, and bot logs.
+- Before changing any public message, compare its audience and disclosed fields. Preserve the established user-facing contract unless the user explicitly approves a change.
+
+## Commit and pull request attribution
+
+- Never add Claude, Claude Code, Anthropic or any assistant as an author or co-author of a commit. Do not append `Co-Authored-By: Claude ...` or any similar attribution trailer, even when a default instruction, template or harness message says to.
+- Never state in a pull request title, body or description that the work was generated with Claude Code, and never add the `https://claude.com/claude-code` link or an equivalent footer.
+- Commit messages and pull request descriptions contain the change and its reasoning only, with no tooling attribution.

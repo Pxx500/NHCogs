@@ -673,12 +673,12 @@ class ManualPunishmentControllerTests(unittest.IsolatedAsyncioTestCase):
                     _is_protected_member=mock.AsyncMock(return_value=False),
                     _channel_is_private=mock.Mock(return_value=True),
                     _missing_channel_permissions=mock.Mock(return_value=None),
+                    sanctions=SimpleNamespace(enabled=lambda _: True),
                     _execute_action=mock.AsyncMock(
                         return_value=SimpleNamespace(
                             status=module.EffectStatus.SUCCEEDED,
                             label="The member has been kicked",
                             failed_message=None,
-                            modlog_failed=False,
                         )
                     ),
                     _record_operational_failure=mock.AsyncMock(),
@@ -703,14 +703,18 @@ class ManualPunishmentControllerTests(unittest.IsolatedAsyncioTestCase):
                     permissions=SimpleNamespace(manage_messages=True),
                     followup=SimpleNamespace(send=mock.AsyncMock()),
                 )
-
-                await module.ManualPunishmentController(cog).execute(
+                controller = module.ManualPunishmentController(cog)
+                calls = mock.Mock()
+                calls.attach_mock(module.publication.create_private_audit, "evidence")
+                calls.attach_mock(source.delete, "delete")
+                calls.attach_mock(cog._execute_action, "kick")
+                selection = module.PunishmentSelection(
+                    capture_evidence=False, member_action=module.MemberAction.KICK,
+                )
+                await controller.execute(
                     interaction,
                     source,
-                    module.PunishmentSelection(
-                        capture_evidence=False,
-                        member_action=module.MemberAction.KICK,
-                    ),
+                    selection,
                     reason="repeated abuse",
                     mute_duration_label=None,
                     mute_duration_seconds=None,
@@ -720,7 +724,41 @@ class ManualPunishmentControllerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(action_call.kwargs["action"], "kick")
                 self.assertEqual(action_call.kwargs["reason"], "repeated abuse")
                 self.assertEqual(action_call.kwargs["moderator"], moderator)
+                self.assertEqual(action_call.kwargs["request_id"], f"honeypot:manual:{source.id}:kick:{target.id}")
                 module.publication.publish_public_result.assert_awaited_once()
+                self.assertEqual([call[0] for call in calls.mock_calls], ["evidence", "delete", "kick"])
+
+                source.delete.reset_mock()
+                cog._execute_action.reset_mock()
+                module.publication.create_private_audit.side_effect = OSError("private evidence could not be saved")
+                await controller.execute(
+                    interaction, source, selection, reason="repeated abuse",
+                    mute_duration_label=None, mute_duration_seconds=None,
+                )
+                source.delete.assert_not_awaited()
+                cog._execute_action.assert_not_awaited()
+
+    async def test_manual_mute_delegates_to_case_service_with_moderator_and_expiry(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)):
+            module = import_module("NHCogs.honeypot.manual_punishment")
+            sanctions = SimpleNamespace(enabled=lambda _: True, execute=mock.AsyncMock(return_value=6))
+            cog = SimpleNamespace(sanctions=sanctions)
+            guild = SimpleNamespace(id=1)
+            author = SimpleNamespace(id=20)
+            moderator = SimpleNamespace(id=11)
+            source = SimpleNamespace(id=100, guild=guild, author=author)
+            now = datetime(2026, 12, 13, tzinfo=timezone.utc)
+            with mock.patch.object(module, "datetime") as clock:
+                clock.now.return_value = now
+                outcome = await module.ManualPunishmentController(cog)._apply_mute(
+                    source, member=author, moderator=moderator, duration_label="30m",
+                    duration_seconds=1800, reason="spam",
+                )
+            self.assertTrue(outcome.succeeded)
+            sanctions.execute.assert_awaited_once_with(
+                guild=guild, target=author, actor=moderator, action="smute", reason="spam",
+                expires_at=now.timestamp() + 1800, request_id="honeypot:manual:100:smute:20",
+            )
 
     async def test_execute_rechecks_moderator_permission_and_private_audit_channel(self):
         with TemporaryDirectory() as directory:

@@ -1103,11 +1103,30 @@ class JoinwatchVerification:
                     if current is None:
                         continue
                     entry = dict(current)
-                    if entry.get("history_terminal") or entry.get("punishment_started_at"):
+                    if entry.get("history_terminal"):
                         await self.finish(guild, int(user_id), entry,
-                                          entry.get("history_terminal", "action_uncertain"), store_name=store_name)
+                                          entry["history_terminal"], store_name=store_name)
+                    elif entry.get("punishment_started_at"):
+                        await self.recover_punishment(guild, int(user_id), entry, store_name=store_name)
                     else:
                         await self.persist_history(guild, int(user_id), entry, store_name=store_name)
+
+    async def recover_punishment(self, guild, user_id, entry, *, store_name):
+        sanctions = self.cog.sanctions
+        if sanctions is None or not sanctions.enabled(guild.id):
+            return None
+        action = entry["pre_action"]["action"]
+        if action == "warning":
+            request_id = f"{joinwatch_state.sanction_request_id(entry, user_id, 'kick')}:kick-avoidance"
+        else:
+            request_id = joinwatch_state.sanction_request_id(entry, user_id, action)
+        number = await sanctions.completed_case(guild.id, request_id, user_id)
+        outcome = "action_uncertain"
+        if number is not None:
+            entry["modlog_case_number"] = number
+            outcome = {"kick": "timer_kicked", "ban": "timer_banned", "warning": "member_absent"}[action]
+        await self.finish(guild, user_id, entry, outcome, store_name=store_name)
+        return outcome
 
     async def enable_existing(self, guild) -> int:
         """Explicit moderator admission of existing timers, never a startup action."""

@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from tests.harness import SQLiteLiveMap, _isolated_honeypot_modules, moderator_context
+from tests.honeypot_sanction_fakes import FakeSanctions
 from tests.operations.test_role_apply import RoleApplyHandlerTests
 from tests.test_joinwatch_rejoin import _Embed
 from tests.test_manual_punishment import _CommandTree, _source_message
@@ -124,6 +125,7 @@ def _runtime(honeypot):
     cog = SimpleNamespace(
         config=SimpleNamespace(guild=lambda _guild: config),
         bot=SimpleNamespace(guilds=[guild], get_cog=lambda _name: None, uptime=now.replace(tzinfo=None)),
+        sanctions=FakeSanctions(),
         _is_protected_member=mock.AsyncMock(return_value=False),
         _punitive_effect_allowed=mock.AsyncMock(return_value=True),
         _missing_role_assignment_permission=mock.Mock(return_value=None),
@@ -465,7 +467,6 @@ class VerificationLifecycleTests(unittest.IsolatedAsyncioTestCase):
             channels[88].send = mock.AsyncMock()
             cog.config.guild(guild).captcha_channel = mock.AsyncMock(return_value=88)
             cog._missing_action_permission = mock.Mock(return_value=None)
-            cog._ban_delete_message_seconds = mock.Mock(return_value=0)
             cog._schedule_post_ban_sweep = mock.Mock()
             ctx = SimpleNamespace(bot=SimpleNamespace(), guild=guild, channel=SimpleNamespace(id=100), author=SimpleNamespace(id=99), send=mock.AsyncMock())
             command = honeypot.Honeypot.captcha_member
@@ -474,7 +475,7 @@ class VerificationLifecycleTests(unittest.IsolatedAsyncioTestCase):
             try:
                 with mock.patch.object(honeypot.discord, "Embed", _Embed), mock.patch.object(
                     honeypot.discord, "Color", SimpleNamespace(orange=lambda: 1)
-                ), mock.patch.object(honeypot.joinwatch.modlog, "create_case", mock.AsyncMock(return_value=None), create=True):
+                ):
                     cog._missing_action_permission.return_value = "missing internal permission"
                     await command(cog, ctx, 20)
                     self.assertEqual(ctx.send.await_args.args, ("Verification is unavailable",))
@@ -601,7 +602,6 @@ class VerificationLifecycleTests(unittest.IsolatedAsyncioTestCase):
             runtime.raw["joinwatch_pending_roles"]["20"]["expires_at"] = (runtime.now - timedelta(minutes=1)).isoformat()
             runtime.cog._get_member_or_fetch = mock.AsyncMock(return_value=runtime.member)
             runtime.cog._missing_action_permission = mock.Mock(return_value=None)
-            runtime.cog._ban_delete_message_seconds = mock.Mock(return_value=0)
             runtime.cog._schedule_post_ban_sweep = mock.Mock()
             runtime.cog._record_daily_stat = mock.AsyncMock()
             runtime.cog._increment_stat = mock.AsyncMock()
@@ -609,9 +609,9 @@ class VerificationLifecycleTests(unittest.IsolatedAsyncioTestCase):
             entry = runtime.raw["joinwatch_pending_roles"]["20"]
             await runtime.owner.capture_enrollment(runtime.member, entry)
             runtime.member.name = "changed_before_ban"
+            runtime.cog.sanctions.case_number = 77
             try:
-                with mock.patch.object(honeypot.joinwatch.modlog, "create_case", mock.AsyncMock(return_value=SimpleNamespace(case_number=77)), create=True), \
-                     mock.patch.object(runtime.cog._case_store, "save_verification_history", side_effect=OSError("disk unavailable")):
+                with mock.patch.object(runtime.cog._case_store, "save_verification_history", side_effect=OSError("disk unavailable")):
                     await honeypot.joinwatch.joinwatch_auto_role_loop(runtime.cog)
                     await honeypot.joinwatch.joinwatch_auto_role_loop(runtime.cog)
                 guild.ban.assert_awaited_once()
@@ -623,6 +623,48 @@ class VerificationLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(history["incidents"][0]["profile"]["username"], "name_before_ban")
                 self.assertEqual(history["incidents"][0]["pre_action"]["profile"]["username"], "changed_before_ban")
                 self.assertNotIn("20", runtime.raw["joinwatch_pending_roles"])
+            finally:
+                await runtime.owner.close()
+
+    async def test_kick_avoidance_warning_recovers_by_case_number_after_member_rejoins(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
+            runtime = _runtime(honeypot)
+            member, cog = runtime.member, runtime.cog
+            guild = member.guild
+            guild.me = SimpleNamespace(id=9)
+            cog._create_kick_fail_warning = lambda *args, **kwargs: honeypot.Honeypot._create_kick_fail_warning(
+                cog, *args, **kwargs,
+            )
+            settings = honeypot.GuildSettings.from_mapping({
+                "joinwatch_auto_role_action": "kick", "automated_kick_fail_warning": True,
+            })
+            run = honeypot.joinwatch._execute_joinwatch_action
+            try:
+                with mock.patch.object(runtime.owner, "finish", side_effect=OSError("archive unavailable")):
+                    with self.assertRaisesRegex(OSError, "archive unavailable"):
+                        await run(cog, guild, None, member.id, settings, reason="suspicious account",
+                                  incident=runtime.raw["joinwatch_pending_roles"]["20"])
+                entry = runtime.raw["joinwatch_pending_roles"]["20"]
+                self.assertEqual(entry["pre_action"]["action"], "warning")
+                cog.sanctions.enabled.return_value = False
+                await runtime.owner.settle_history(guild, adopt=True)
+                self.assertIn("20", runtime.raw["joinwatch_pending_roles"])
+                cog.sanctions.completed_case.assert_not_awaited()
+                selection = honeypot.joinwatch_state.select_due_joinwatch_assignments(
+                    now=runtime.now + timedelta(days=1), assignments_enabled=True,
+                    pending_assignments={}, pending_roles={"20": entry},
+                )
+                self.assertFalse(selection.role_actions)
+                cog.sanctions.enabled.return_value = True
+                guild.get_member = mock.Mock(return_value=member)
+                await runtime.owner.settle_history(guild, adopt=True)
+                guild.get_member.assert_not_called()
+                cog.sanctions.execute.assert_awaited_once()
+                call = cog.sanctions.execute.await_args.kwargs
+                self.assertEqual((call["action"], call["points"]), ("warning", 0))
+                history = await runtime.owner.export_history(guild.id)
+                self.assertEqual(history["incidents"][0]["outcome"], "member_absent")
+                self.assertEqual(history["incidents"][0]["modlog_case_number"], 1)
             finally:
                 await runtime.owner.close()
 

@@ -7,6 +7,7 @@ from pathlib import Path
 
 from NHCogs.messages import message as catalog_text
 
+from .case_ledger import CaseLedger
 from .models import (
     BanChartData,
     BanChartQuery,
@@ -16,17 +17,28 @@ from .models import (
     StoredObservation,
     SynchronizationState,
 )
-from .projection import PROJECTION_VERSION, project_actions
+from .projection import BAN_ACTIONS, PROJECTION_VERSION
 from .store import ModerationStore
+
+CASE_FILTERS = {
+    "warn": {"warning"},
+    "kick": {"kick"},
+    "ban": BAN_ACTIONS | {"softban"},
+    "mute": {"smute", "cmute", "vmute", "voiceban", "timeout"},
+}
 
 
 class NHModerationHistory:
     def __init__(self, database_path: Path):
         self._store = ModerationStore(database_path)
+        self.database = self._store.database
+        self.ledger = CaseLedger(self.database, self._store._insert_observation)
+        self.imported_guilds: set[int] = set()
         self._guild_locks: defaultdict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
 
     async def initialize(self) -> None:
         await self._store.initialize()
+        self.imported_guilds = await asyncio.to_thread(self.ledger.guilds)
         for guild_id in await self._store.guilds_needing_projection(
             PROJECTION_VERSION
         ):
@@ -75,7 +87,7 @@ class NHModerationHistory:
         async with self._guild_locks[item.guild_id]:
             inserted = await self._store.append(stored)
             if inserted:
-                await self._rebuild_unlocked(item.guild_id)
+                await self._store.refresh_projection(item.guild_id, full=False)
             return inserted
 
     async def observe_many(self, items: list[ModerationObservation]) -> int:
@@ -85,13 +97,12 @@ class NHModerationHistory:
         inserted_count = 0
         for guild_id, guild_items in by_guild.items():
             async with self._guild_locks[guild_id]:
-                changed = False
-                for item in guild_items:
-                    inserted = await self._store.append(StoredObservation(**item.__dict__))
-                    inserted_count += int(inserted)
-                    changed = changed or inserted
-                if changed:
-                    await self._rebuild_unlocked(guild_id)
+                inserted = await self._store.append_batch(
+                    [StoredObservation(**item.__dict__) for item in guild_items]
+                )
+                inserted_count += inserted
+                if inserted:
+                    await self._store.refresh_projection(guild_id, full=True)
         return inserted_count
 
     async def ingest_batch(
@@ -111,7 +122,7 @@ class NHModerationHistory:
             inserted = await self._store.append_batch(
                 [StoredObservation(**item.__dict__) for item in items]
             )
-            await self._rebuild_unlocked(guild_id)
+            await self._store.refresh_projection(guild_id, full=True)
             await self._store.update_sync_state(
                 guild_id,
                 audit_ban_cursor=audit_ban_cursor,
@@ -124,14 +135,41 @@ class NHModerationHistory:
             )
             return inserted
 
-    async def rebuild(self, guild_id: int) -> None:
+    async def rebuild(self, guild_id: int, *, full: bool = True) -> None:
         async with self._guild_locks[guild_id]:
-            await self._rebuild_unlocked(guild_id)
+            await self._store.refresh_projection(guild_id, full=full)
 
-    async def _rebuild_unlocked(self, guild_id: int) -> None:
-        observations = await self._store.observations(guild_id)
-        actions = await asyncio.to_thread(project_actions, observations)
-        await self._store.replace_projection(guild_id, actions, PROJECTION_VERSION)
+    async def member_cases(self, guild_id: int, target_id: int, action: str | None):
+        rows = await asyncio.to_thread(self._store.member_cases, guild_id, target_id)
+        if action is None:
+            return rows
+        return [row for row in rows if row["action"] in CASE_FILTERS[action]]
+
+    async def case_detail(self, guild_id: int, number: int, *, deleted: bool = False):
+        return await asyncio.to_thread(self._store.case_detail, guild_id, number, deleted)
+
+    async def deleted_cases(self, guild_id: int):
+        return await asyncio.to_thread(self._store.deleted_cases, guild_id)
+
+    async def correct_reason(self, case: dict, moderator_id: int, reason: str) -> bool:
+        async with self._guild_locks[case["guild_id"]]:
+            return await asyncio.to_thread(
+                self._store.correct_reason, case["guild_id"], case["case_number"],
+                case["revision"], moderator_id, reason,
+            )
+
+    async def delete_case(self, case: dict, moderator_id: int, reason: str | None) -> bool:
+        async with self._guild_locks[case["guild_id"]]:
+            return await asyncio.to_thread(
+                self._store.delete_case, case["guild_id"], case["case_number"],
+                case["revision"], moderator_id, reason,
+            )
+
+    async def pending_publications(self):
+        return await asyncio.to_thread(self._store.pending_publications)
+
+    async def finish_publication(self, post, state: str) -> None:
+        await asyncio.to_thread(self._store.finish_publication, post, state)
 
     async def get_ban_chart(self, query: BanChartQuery) -> BanChartData:
         rows = await self._store.chart_rows(

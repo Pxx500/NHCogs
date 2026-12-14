@@ -1,8 +1,8 @@
 # NHModeration
 
-NHModeration stores ban-related moderation evidence in SQLite, renders BanChart from local history, enforces message rules, and adds automatic reactions in chosen channels. Chart rendering and message filtering do not fetch messages from Discord.
+NHModeration manages sanctions, case history, reports, member profiles, cleanup, audit logs, message rules and reactions. Its SQLite ledger stores case history independently of Discord posts. BanChart uses local evidence from the ledger, gateway and audit log.
 
-Version 1 does not replace ban, unban, mute, warn, or softban commands.
+Activate each server before enabling enforcement. The test server can start with an empty ledger. For an existing server, first let pending Honeypot enforcement finish and resolve any uncertain actions. The new ledger can only reconcile requests recorded after activation. Freeze writes and import a fresh copy of Red data during the cutover. Honeypot uses this same service for enforcement and requires an active ledger. Configure both moderation roles and check the bot's permissions before switching over.
 
 ## Audit logs
 
@@ -10,7 +10,7 @@ All audit events are disabled by default. Configure a text channel for each even
 For other events, selecting a destination visible to `@everyone` saves it and returns a warning. Changing which events an active public log records also gives a warning. Configuration commands require Manage Messages. Run the overview,
 destination commands and ignore list changes in a private channel.
 
-The private overview shows the server and its Red ModLog channel, then each event's status and configured destination on a separate line.
+The private overview shows the server and its transparency channel (Red ModLog before activation), then each event's status and configured destination on a separate line.
 By default, events use embeds with no custom color or emoji. Member updates include bots,
 while edits, deletions and voice events exclude them. Overrides appear beside the affected
 event. Ignored channels appear at the bottom of the overview.
@@ -63,7 +63,7 @@ Use only one event logger per guild during cutover.
 
 The bot needs View Audit Log and Ban Members for migration and synchronization. It needs Manage Messages to delete filtered messages. Message Content intent must be enabled for phrase matching. Administrative `nhmod` output must be used in a channel hidden from `@everyone`. BanChart may be posted in public channels.
 
-## Initial migration
+## Initial BanChart migration
 
 Run the read-only readiness check first:
 
@@ -71,7 +71,7 @@ Run the read-only readiness check first:
 [p]nhmod migrate plan
 ```
 
-Then import all available Red ModLog cases, Discord ban and unban audit entries, and one active ban snapshot:
+Then reconcile the stored case evidence, Discord ban and unban audit entries, and one active ban snapshot. Before ledger activation, this step also reads Red ModLog cases.
 
 ```ini
 [p]nhmod migrate run
@@ -79,6 +79,191 @@ Then import all available Red ModLog cases, Discord ban and unban audit entries,
 
 The import is idempotent and can be retried. Discord audit history is retained for a limited time, so old actions missing from Red ModLog may not be recoverable.
 The migration report and `[p]nhmod status` record when a historical coverage gap is possible. This diagnostic is not shown on BanChart.
+
+## Offline Red case import
+
+Run this from the repository root in the Red Python environment. Use a frozen copy of one instance's `cogs` data directory and a separate working copy of its `NHModeration/moderation.sqlite`. Supply the original guild and bot IDs even when rehearsing on a different server.
+
+```text
+python -m tools.import_moderation --cogs <snapshot/cogs> --database <working/moderation.sqlite> --guild <guild_id> --bot-id <bot_id>
+```
+
+The importer reads the ModLog, Warnings, Mutes and Mod settings files. It stores original numbered events, candidate reversal links, publication references, active warning balances, mute and tempban records, and name history. Account names are global to the instance. Nicknames and cases belong to the selected guild. Historical publication addresses need verification before use. Permanent ban status requires a current Discord ban list.
+
+The import runs offline. It records historical data and rebuilds BanChart without sending messages or applying sanctions. Repeating the same snapshot preserves local edits and deleted cases. For a different snapshot, start from a fresh database copy. Review unresolved reversal numbers in `moderation_case_numbers` where `match_kind = 'unresolved'`. The original events remain available in `moderation_case_events` under the same guild and number.
+
+### Activate a fresh test guild
+
+Use a separate test instance and choose a guild with no moderation history or case operations. From the repository root in Red's Python environment, activate the guild on an offline copy of that instance's ledger.
+
+```text
+python -m tools.import_moderation --activate-fresh-guild --database <working/moderation.sqlite> --guild <test_guild_id>
+```
+
+This enables NHModeration's ledger for the selected guild. Its first case is number 1. The guild uses current NHModeration settings and defaults. An identical replay leaves existing cases intact. To register the commands, unload the cogs that own the conflicting command names and reload NHCogs on the test instance.
+
+### Import Red records and settings
+
+Start from an offline backup of the bot's data and frozen Red settings from the same instant. Run the existing Red import to copy the case ledger. To copy the approved settings too, add `--settings-dir` pointing to the working copy of the NHCogs data directory containing `settings.sqlite`.
+
+```text
+python -m tools.import_moderation --cogs <snapshot/cogs> --database <working/moderation.sqlite> --guild <original_guild_id> --bot-id <original_bot_id> --settings-dir <working/NHCogs>
+```
+
+The settings import copies Red's mute role, positive default mute duration, and message cleanup days. A missing or zero Red mute duration leaves the current NHModeration default in place. Both sanction DM flags default to true. Explicit NHModeration settings already saved for the guild take precedence. Imported active mutes record the original role ID for later unmute and expiry.
+
+To import the Red ModLog destination, verify the channel ID, server, audience and the bot's View Channel, Read Message History, Send Messages and Embed Links permissions. Append `--verified-transparency-channel <channel_id>` only when that ID matches the frozen Red ModLog destination and publication is approved there. Without this option, existing NHModeration transparency settings still apply. When there is no existing destination, publication stays paused. The command performs no Discord permission checks. Each original message reference remains subject to NHModeration's verification.
+
+Repeat an interrupted import with the same frozen files, settings directory and options. The ledger and settings are independently replayable. Later moderator edits and cleared settings survive replay. Case counts in the import report cover the imported number range. A different Red snapshot requires a working copy from before that guild's activation. Configure a newly verified destination after cutover through `[p]nhmod transparency`.
+
+### Roll back a cutover
+
+Keep the original databases and bot package lists together before the switch. With the bot stopped, restore them together if verification fails before the bot takes live actions. Reload the previous command owners and verify there is only one enforcement owner. If live actions ran, preserve the current ledger and settings and reconcile the Discord sanctions, publication state and scheduled expiries before restoring the old bot data.
+
+## Case history
+
+The commands below require Manage Messages in a channel hidden from `@everyone`. At cutover, unload the old Mod, Mutes, ModLog, CaseReader, Warnings and Reports command owners and remove them from autoload. Verify Discord AutoMod coverage before retiring Filter. Reload NHCogs and check the command registry. A conflicting sanction, profile or history command prevents activation of the entire case command set and expiry worker. A conflicting `report` command prevents activation of report intake. Cleanup uses its own registration check.
+
+| Command | Behavior |
+| --- | --- |
+| `[p]case <case_id>` | Show the original sanction, moderator, dates and linked events. A linked reversal number opens the original case. An unresolved reversal shows its own record |
+| `[p]reason <case_id> <reason>` | Correct the original sanction by number. Use the original number even if a reversal has its own number. View previous and new reasons, editors and dates with `[p]case`. The transparency status appears only while delivery is pending or needs attention |
+| `[p]read <user> [action]` | Accept a user mention or numeric ID. Show the newest cases first with complete reasons. Optionally filter by `warn`, `mute`, `ban` or `kick`. Long histories use consecutive text messages |
+| `[p]delcase <case_id> [reason]` | Preview a completed, lifted or inactive case and its linked events. The invoking moderator has 60 seconds to confirm permanent removal from ordinary history and statistics |
+
+Choose the original transparency channel with `[p]nhmod transparency <channel>`. The bot needs View Channel, Send Messages and Embed Links there. Publication starts paused. A correction updates SQLite immediately and queues the current reason for the original post. The public post includes the sanction and its current reason. Long reasons can span multiple embeds in one message. If the full post exceeds Discord's message limits, publication fails and the full reason remains available in the private case view. An interrupted initial send waits for a matching Discord receipt to avoid posting twice. The private case view includes correction history and linked events.
+
+Pending edits resume after a restart or when the configured channel matches the recorded channel again. Network errors, rate limits and server errors trigger retries. If the message is missing or belongs to a different bot, check the status in `[p]case`. A failed edit leaves the original message reference in place. Deleting a case supersedes pending edits.
+
+Deletion preserves the case numbers, records the moderator, time and optional reason, and queues removal of the linked transparency posts. Active and uncertain sanctions are protected. The bot needs access to the original channels and Manage Messages to remove another author's posts. Pending removals survive restart. Inspect individual outcomes with `[p]nhmod history deleted <case_id>`. A missing address or a failed Discord removal leaves the case deleted locally. Historical evidence remains in the private export.
+
+## Sanctions
+
+Each new sanction gets one case number. Duration changes, restored roles, unbans, unmutes, voice unbans, warning removals and expiries each add a chronological transparency post under that number. The title links directly to the original post when available in the same channel. Each post has its own delivery confirmation. A duration change shows both deadlines. Manual actions show the moderator, time and any supplied reason.
+
+The original post retains the terms at issuance. Reason corrections edit the original, and late moderator attribution updates the affected post. Use `[p]read` for one row per sanction and `[p]case` for its current state and event history. Deleting a case queues all linked posts for removal.
+
+The ledger stores execution attempts and the intended revision before an external action. A confirmed success commits the event and the publication request together. If Discord may have accepted an action before the response was lost, verify it in the server audit log before trying again. A lost post confirmation leaves delivery unconfirmed until a matching receipt arrives.
+
+### Warnings and deadlines
+
+| Command | Behavior |
+| --- | --- |
+| `[p]warn <user> [points] [reason]` | Warn a user by ID or mention. Points default to zero. Use `0` before a reason starting with a number |
+| `[p]unwarn <case_id> [reason]` | Remove an active warning by its original case number, including when the user has left |
+| `[p]mywarnings` | Receive your active warnings and point total for this server by DM, independently of notification settings |
+| `[p]duration <case_id> <duration> [reason]` | In a private channel, change the deadline of an active server role mute or ban |
+
+Anyone can use `[p]mywarnings`. The other commands require Manage Messages. Enter `7d` for seven days from the original start, `+7d` or `-7d` to adjust the existing deadline, or `permanent` to cancel expiry. For an indefinite sanction, a positive adjustment starts from now. The command rejects deadlines in the past.
+
+Expiry checks the current case revision. A member who leaves with a server mute keeps the case. On return the mute becomes indefinite. The original post keeps its initial deadline and duration. A confirmed restoration adds a linked post. The private `[p]case` view shows the last scheduled deadline and duration before the return, including any adjustments. Native Discord timeouts appear in case history separately. Manual actions use matching Discord audit entries for attribution. If the evidence is ambiguous, the actor stays unknown.
+
+### Kicks and bans
+
+These commands require Manage Messages. The bot needs Kick Members or Ban Members for the corresponding action and must outrank the target when the target is a member. The invoking moderator must also outrank the target unless the moderator owns the guild or is a bot owner. Nobody can target themselves.
+
+| Command | What it does |
+| --- | --- |
+| `[p]kick <member> [reason]` | Kick a server member |
+| `[p]ban <user> [days] [reason]` | Ban a user, including a user who is outside the server |
+| `[p]massban <users...> [days] [reason]` | Ban consecutive space-separated user mentions or IDs. Process each user once and report how many bans succeeded or failed. Private channels also show failed IDs and feedback |
+| `[p]tempban <member> <duration> [days] [reason]` | Ban a server member for a positive duration with units, such as `7d` or `2d3h` |
+| `[p]unban <user_id> [reason]` | Lift a ban by numeric Discord user ID or mention |
+
+Use a mention or numeric Discord ID for `<member>` or `<user>`. Ban commands delete messages from the specified number of days, from 0 to 7, or use the guild default when omitted. Enter `0` to preserve messages. The first nonnumeric token after the targets and any required duration starts the reason. In `massban`, consecutive user mentions and Discord IDs are targets, so include the days before a reason that starts with an ID or mention.
+
+The following settings require Manage Messages and a private channel.
+
+| Command | What it does |
+| --- | --- |
+| `[p]nhmod ban` | Show the default message cleanup and the available setting forms |
+| `[p]nhmod ban days` | Show the current default (0 days on a new guild) |
+| `[p]nhmod ban days <days>` | Set the default message cleanup for `ban`, `massban` and `tempban` to 0–7 days |
+| `[p]nhmod invite` | Show the configured return URL |
+| `[p]nhmod invite <url>` | Save a return URL for moderation DMs |
+| `[p]nhmod invite clear` | Remove the configured return URL |
+| `[p]nhmod dm` | Show sanction DM settings and their available command forms |
+| `[p]nhmod dm enabled` | Show whether sanction DMs are enabled (enabled by default) |
+| `[p]nhmod dm enabled <true\|false>` | Set whether sanction DMs are enabled |
+| `[p]nhmod dm showmoderator` | Show whether sanction DMs name the initiating moderator (enabled by default) |
+| `[p]nhmod dm showmoderator <true\|false>` | Set whether sanction DMs name the initiating moderator |
+
+These settings are stored per guild for the upcoming sanction notification feature. Members can already request their active warnings by DM with `[p]mywarnings`.
+
+### Server role mutes and voice bans
+
+These commands require Manage Messages. They use the configured server mute and voice ban roles. For `[p]mute` and `[p]unmute`, the first member can be a name, mention or ID. Use mentions or numeric IDs for additional members so words in the reason cannot select another member.
+
+| Invocation | What it does |
+| --- | --- |
+| `[p]mute <users...> [time_and_reason]` | Apply the server mute role to one or more members. The default is 1 day until changed. Use a duration before or after the reason or use `time=2h` (or `t=2h`) within it. Compound durations such as `1d 2h` work. `permanent` and bare numbers are reason text |
+| `[p]unmute <users...> [reason]` | Remove the server mute role from one or more members. Native Discord timeouts keep their existing deadline |
+| `[p]mutes` | In a private channel, show the count, case number, expiry, member and reason for active server role mutes, including absent members. Timed mutes come first by expiry, then indefinite mutes |
+| `[p]voiceban <member> [reason]` | Apply the voice ban role, including to a member who is disconnected from voice. The role stays until it is removed |
+| `[p]voiceunban <member> [reason]` | Remove the voice ban role |
+
+NHMisc Sticky Roles automatically saves and restores the server mute and voice ban roles selected here. Keep NHMisc loaded. If either role is already on the manual sticky list, setting it moves it to NHModeration and confirms the move in the command reply. Existing member snapshots survive the move. On startup, imported settings with the same overlap trigger a quiet notice in the private operational channel and an entry in the console.
+
+Use the mute settings in a private channel. The bot needs Manage Roles to create the role and edit channel permission overrides. Put the server mute and voice ban roles below the bot's highest role.
+
+| Invocation | What it does |
+| --- | --- |
+| `[p]nhmod mute` | Show the server mute role, voice ban role, default mute duration, and settings commands |
+| `[p]nhmod mute role` | Show the current server mute role |
+| `[p]nhmod mute role <role>` | Select the server mute role |
+| `[p]nhmod mute voicerole` | Show the current voice ban role |
+| `[p]nhmod mute voicerole <role\|clear>` | Select or clear the voice ban role |
+| `[p]nhmod mute duration` | Show the default server mute duration |
+| `[p]nhmod mute duration <duration>` | Set the default server mute duration, for example `1d 2h` |
+| `[p]nhmod mute makerole <name>` | Create and select a server mute role when one has yet to be configured, then set its channel permission overrides |
+| `[p]nhmod mute sync` | Apply missing overrides for the selected server mute role, including on newly created channels, and list channels the bot could not configure |
+
+Mute overrides deny sending messages, sending in threads, creating public and private threads, using application commands, adding new reactions, and speaking. They preserve the role's other overrides.
+
+## Profiles
+
+| Command | Behavior |
+| --- | --- |
+| `[p]userinfo [member]` | Shows the current profile, avatar, status and activities when available, Discord and server join dates, roles, visible public voice channel, join position when available, and user ID. Defaults to the caller. |
+| `[p]names <member>` | Sends previous usernames, global display names and this server's nicknames to the requesting moderator in a direct message. Requires Manage Messages. |
+
+Each history keeps up to 20 distinct previous values in recency order. Username and display-name histories apply to the Discord account. Nickname histories are per server. Name tracking follows the global and guild flags from the Red snapshot. The global flag also controls nickname tracking. Prior names do not appear in the public profile.
+
+## Cleanup
+
+| Command | Behavior |
+| --- | --- |
+| `[p]cleanup` | Shows the available cleanup commands. |
+| `[p]cleanup messages <count>` | Deletes the most recent observed messages in the current channel. |
+| `[p]cleanup user <user> <count>` | Deletes the most recent observed messages from one member or user ID across this server. |
+| `[p]cleanup after [message_id] [delete_pinned]` | Deletes observed messages after a retained message in this channel. |
+| `[p]cleanup before [message_id] <count> [delete_pinned]` | Deletes up to the requested count of observed messages before a retained message in this channel. |
+| `[p]cleanup between <older_id> <newer_id> [delete_pinned]` | Deletes observed messages between two retained messages in this channel. |
+
+All cleanup commands require Manage Messages. Counts range from 1 to 1,000 messages. Boundary IDs must be in the current channel. Reply to a retained message to omit the ID for `after` or `before`. Range cleanup skips pins unless `delete_pinned` is true. When replying with `[p]cleanup after`, spell out `true` or `false` for that option. For `[p]cleanup user`, the moderator must be able to view and manage messages in each source channel. Running the command in a public channel limits it to channels visible to `@everyone`. The bot checks access before counting messages and again before deletion. Ranges over 1,000 matching messages are rejected.
+
+Cleanup uses Honeypot's registry of messages observed in the last 14 days while the bot was online. The bot needs View Channel and Manage Messages in affected channels. After both NHModeration and Honeypot start, NHModeration takes ownership of `[p]cleanup` and removes official Red Cleanup from autoload. If either fails to start, Red keeps its existing Cleanup configuration. When another extension owns the command, it retains ownership. Cleanup failures use the shared operational error configuration.
+
+## Reports
+
+In a server, `[p]report` opens a private DM prompt for that server. The bot tries to delete the invoking message if it has **Manage Messages**. Write the report in DMs. Text and attachments on the server invocation are ignored.
+
+In a DM, choose **Report** in the DM Menu. If more than one server has reports configured, choose the server first. Use the original message or write a new draft. You can send multiple messages and attachments. A draft can contain up to 20 messages, 16,000 characters, and 10 attachments totaling 10 MiB. Preview the complete draft and select **Submit** to share it with moderators. The menu and drafts expire after five minutes of inactivity. Only one report can be open per member per server. New reports are limited to one per minute, two per hour and four per day per member per server.
+
+Moderators use **Reply** or **Close** on the report summary. Each reply can be signed with the moderator's display name or with **Moderation team**. The first moderator to open a reply draft holds it for up to five minutes and keeps access during delivery. An ordinary message in the discussion thread stays internal. Reporters use **Reply** on a staff DM to compose a follow-up. Closing archives the discussion. A closing message goes to the reporter, while the internal note stays with staff. Both fields are optional.
+
+Use the settings in a private channel limited to moderators with **Manage Messages**. The destination must be a private text channel where the bot can read and post messages, embed links, upload files, and create, write to and manage threads.
+
+| Command | Behavior |
+| --- | --- |
+| `[p]nhmod reports` | Shows the configured destination, blocked member count and available commands |
+| `[p]nhmod reports channel` | Shows the current destination |
+| `[p]nhmod reports channel <channel\|clear>` | Configures a private destination or pauses new reports while preserving existing reports |
+| `[p]nhmod reports block <user> [reason]` | Blocks a mention or numeric user ID from opening new reports on this server |
+| `[p]nhmod reports unblock <user>` | Removes the report block |
+| `[p]nhmod reports blocked` | Lists report blocks and reasons privately |
+
+A block allows replies to existing reports and applies only to this server's report intake. New report numbers start at 1 per server. Reports and block events are kept in private moderation storage and are absent from case history and transparency output.
 
 ## BanChart
 
@@ -96,7 +281,9 @@ Names are resolved only from the Discord cache. The command does not call `fetch
 
 | Command | Description |
 |---|---|
-| `[p]nhmod` | Show the NHModeration command overview |
+| `[p]nhmod` | Show the transparency channel and the NHModeration command overview |
+| `[p]nhmod transparency` | Show the channel and how to change it |
+| `[p]nhmod transparency <channel\|clear>` | Set the channel or pause updates with `clear`. Moderators can still record corrections while paused |
 | `[p]nhmod status` | Show private migration, historical coverage, synchronization, and schedule health |
 | `[p]nhmod audit` | Show audit commands and, in private channels, one row per event with its status, destination and format overrides, followed by ignored entries |
 | `[p]nhmod audit queue` | In a private channel, show this server’s waiting and held post counts, oldest age, pending data size, entries rejected since reload and the previous role queue count. If storage is unavailable, show the intake rejection count since reload |
@@ -133,7 +320,9 @@ Names are resolved only from the Discord cache. The command does not call `fetch
 | `[p]nhmod audit ignore moderators` | List ignored moderators in a private channel |
 | `[p]nhmod audit ignore moderators add <user>` | Ignore a moderator by mention or ID |
 | `[p]nhmod audit ignore moderators remove <user>` | Stop ignoring a moderator |
-| `[p]nhmod history` | Show the stored-history export command |
+| `[p]nhmod history` | Show private history and export commands |
+| `[p]nhmod history deleted` | List deleted cases, newest deletion first, including the deleting moderator and reason |
+| `[p]nhmod history deleted <case_id>` | Review a deleted case by its original or linked number, including removal status for each post |
 | `[p]nhmod history export` | Export stored ban, detection, JoinWatch and retained join records as a private ZIP |
 | `[p]nhmod filter` | Show all filter commands and configured groups |
 | `[p]nhmod filter create <group>` | Create an empty group in all-channel mode |
@@ -251,11 +440,11 @@ Counts must distinguish active checks, tests, rollback and completed incidents. 
 
 ## Synchronization
 
-Gateway and Red ModLog events are stored immediately. A low-cost catch-up runs after startup when migration is complete.
+Gateway events and committed ban operations are stored immediately. A low-cost catch-up runs after startup when migration is complete.
 
 Weekly reconciliation runs every Sunday at `04:20 UTC`. It re-reads a 14-day audit overlap and does not read the full active ban list.
 
-`sync` reads only new Red ModLog and audit entries. `repair` reads all Red ModLog and available audit entries, reads the full active ban list, and rebuilds the projection. Repair requires the literal `confirm` argument.
+`sync` reads new audit entries. `repair` reads available audit entries and the active ban list, then rebuilds the projection. Servers awaiting ledger import also read Red ModLog. Repair requires the literal `confirm` argument.
 
 ## Operational errors
 
@@ -264,10 +453,11 @@ rendering failures use the shared `[p]nhcogs errors` configuration. See the [sha
 command catalog](../README.md) for setup and privacy rules.
 
 Expected input and permission errors return a short useful response and aren't reported as
-operational errors. Public output never includes raw exceptions, audit IDs, case numbers,
-source keys, reasons, or database identifiers.
+operational errors. Public error replies omit raw exceptions, audit IDs, case numbers, source keys, reasons and database identifiers.
 
 ## Stored data and deletion
+
+The moderation ledger stores sanctions, reasons and edits, moderator and subject IDs, deadlines, request identifiers and publication addresses. Report history includes confirmed submissions, attachments, delivery records, staff replies, internal notes and blocks. The settings database stores per-server channels, roles, cleanup days, mute duration, return URL and notification options. Report numbering starts at 1 for each server. Ordinary user and strict-user deletion requests erase the user's submitted content and attachments and anonymize staff attribution. Report state, reply routing, rate limits and blocks survive. Owner and deleted-account requests also remove the user's reports and blocks against them.
 
 Pending audit posts in `audit-delivery.sqlite` can contain message text before and after edits, deleted text and attachment names, command text, reasons and user, moderator, source and destination IDs. The bot stores the event time, target audience, send identifier and retry state with each pending post. Delivery confirmation removes the local copy. Undelivered records expire 24 hours after collection, including records awaiting confirmation. The publisher prunes overdue content on startup and during operation. Guild removal clears that server’s pending posts. Red user-data deletion removes pending records identified with the user as the subject or actor. Discord controls retention of messages already sent.
 
@@ -285,4 +475,4 @@ Existing SQLite databases upgrade transactionally. Old observations remain valid
 
 `NHModerationHistory.export_history(guild_id)` reads observations, canonical actions and synchronization coverage in one local read transaction. Discord IDs are decimal strings and times are UTC ISO 8601. Canonical action IDs are export-local because rebuilding can replace database IDs. Supporting observation IDs preserve the evidence links. The read does not query Discord or claim complete lifetime coverage.
 
-Red user-data deletion anonymizes matching identities and reasons, removes the subject's account and activity snapshots, then rebuilds affected actions. Guild removal deletes the guild's history, synchronization state, migration state, failures, and configuration. Retained history otherwise survives unbans and member departure. Exported copies cannot be retroactively scrubbed after download or publication.
+Ordinary user and strict-user deletion requests remove optional account and activity snapshots. Owner and deleted-account requests also anonymize matching identities and reasons, clear ignored user and moderator IDs, then rebuild affected actions. Guild removal deletes the guild's history, synchronization state, migration state, failures, and configuration. Retained history otherwise survives unbans and member departure. Exported copies cannot be retroactively scrubbed after download or publication.

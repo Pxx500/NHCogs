@@ -14,7 +14,7 @@ from typing import Any
 
 from NHCogs.messages import message as discord_text
 
-from .storage import SQLiteConnectionManager, apply_migrations, finish_thread
+from .storage import SQLiteConnectionManager, SQLiteStore, apply_migrations, finish_thread
 
 DEFAULT_ALERT_THRESHOLD = 10
 _GLOBAL_SCOPE = 0
@@ -416,8 +416,8 @@ class SettingsNamespace:
             await self._store.ensure_initialized()
             await self._store._clear_namespace_guilds(self.name)
 
-    async def migrate_from_red_config(self, legacy_config: Any) -> bool:
-        """One-time lossless migration from a legacy Red Config object into SQLite."""
+    async def migrate_from_red_config(self, legacy_config: Any, *, merge_existing: bool = False) -> bool:
+        """Import Red settings once, optionally filling missing keys in existing scopes."""
         await self._store.ensure_initialized()
         if self._store.is_migrated(self.name):
             return False
@@ -438,7 +438,7 @@ class SettingsNamespace:
                     for raw_guild_id, values in raw_guilds.items():
                         if isinstance(values, Mapping) and values:
                             scopes_to_import[int(raw_guild_id)] = deepcopy(dict(values))
-            return await self._store._commit_migration(self.name, scopes_to_import)
+            return await self._store._commit_migration(self.name, scopes_to_import, merge_existing)
 
     def __getattr__(self, key: str) -> _SettingValue:
         if key.startswith("_"):
@@ -446,7 +446,7 @@ class SettingsNamespace:
         return getattr(self._global_scope, key)
 
 
-class SettingsStore:
+class SettingsStore(SQLiteStore):
     def __init__(self, suite_directory: Path) -> None:
         self.path = Path(suite_directory) / "settings.sqlite"
         self._db = SQLiteConnectionManager(self.path)
@@ -580,11 +580,11 @@ class SettingsStore:
         outcome.append(True)
 
     async def _commit_migration(
-        self, namespace: str, scopes: Mapping[int, dict[str, Any]]
+        self, namespace: str, scopes: Mapping[int, dict[str, Any]], merge_existing: bool
     ) -> bool:
         outcome: list[tuple[bool, dict[int, dict[str, Any]]]] = []
         try:
-            await finish_thread(self._commit_migration_sync, namespace, scopes, outcome)
+            await finish_thread(self._commit_migration_sync, namespace, scopes, outcome, merge_existing)
         finally:
             if outcome:
                 _, loaded = outcome[0]
@@ -600,6 +600,7 @@ class SettingsStore:
         namespace: str,
         scopes: Mapping[int, dict[str, Any]],
         outcome: list[tuple[bool, dict[int, dict[str, Any]]]],
+        merge_existing: bool,
     ) -> None:
         migrated_at = datetime.now(timezone.utc).isoformat()
         migrated_now = False
@@ -620,21 +621,28 @@ class SettingsStore:
                         loaded[int(row["scope_id"])] = parsed
             else:
                 existing_scopes = {
-                    int(row["scope_id"])
+                    int(row["scope_id"]): row["payload"]
                     for row in connection.execute(
-                        "SELECT scope_id FROM settings_namespaces WHERE namespace = ?",
-                        (namespace,),
+                        "SELECT scope_id, payload FROM settings_namespaces WHERE namespace = ?", (namespace,)
                     )
                 }
-                for scope_id, payload in scopes.items():
-                    if scope_id in existing_scopes or not payload:
+                for scope_id, legacy_payload in scopes.items():
+                    if not legacy_payload:
                         continue
+                    payload = legacy_payload
+                    if scope_id in existing_scopes:
+                        if not merge_existing:
+                            continue
+                        stored = json.loads(existing_scopes[scope_id])
+                        if isinstance(stored, dict):
+                            payload = {**payload, **stored}
                     encoded = json.dumps(
                         payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True
                     )
                     connection.execute(
                         """INSERT INTO settings_namespaces (namespace, scope_id, payload)
-                           VALUES (?, ?, ?)""",
+                           VALUES (?, ?, ?)
+                           ON CONFLICT(namespace, scope_id) DO UPDATE SET payload = excluded.payload""",
                         (namespace, scope_id, encoded),
                     )
                     loaded[scope_id] = json.loads(encoded)

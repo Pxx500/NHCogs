@@ -445,6 +445,7 @@ def _command_decorator(kind, *, parent=None, **options):
             invoke_without_command=options.get("invoke_without_command", False),
         )
         command.usage = options.get("usage")
+        command.extras = options.get("extras", {})
         command.hidden = bool(options.get("hidden", False))
         if parent is not None:
             parent.commands.append(command)
@@ -561,6 +562,7 @@ def _isolated_honeypot_modules(data_path: Path):
         "redbot.core.i18n",
         "redbot.core.utils",
         "redbot.core.utils.chat_formatting",
+        "redbot.core.utils.common_filters",
         "NHCogs",
         "NHCogs.command_overview",
         "NHCogs.command_feedback",
@@ -847,6 +849,8 @@ def _isolated_honeypot_modules(data_path: Path):
         Cog=_Cog,
         Context=object,
         Converter=_Converter,
+        MemberConverter=_Converter,
+        UserInputError=_BadArgument,
         Greedy=list,
         Group=_GroupStub,
         RawUserIdConverter=_RawUserIdConverter,
@@ -857,6 +861,7 @@ def _isolated_honeypot_modules(data_path: Path):
         has_permissions=_has_permissions,
         admin_or_permissions=_admin_or_permissions,
         mod_or_permissions=_mod_or_permissions,
+        bot_has_permissions=lambda **kwargs: (lambda function: function),
         bot_has_guild_permissions=lambda **kwargs: (lambda function: function),
         permissions_check=lambda predicate: (lambda function: function),
         check=lambda predicate: (lambda function: function),
@@ -891,6 +896,10 @@ def _isolated_honeypot_modules(data_path: Path):
 
     formatting.pagify = pagify
     redbot.core.utils.chat_formatting = formatting
+    common_filters = ModuleType("redbot.core.utils.common_filters")
+    common_filters.filter_invites = lambda text: text
+    common_filters.filter_mass_mentions = lambda text: text
+    common_filters.filter_various_mentions = lambda text: text
     suite_package = ModuleType("NHCogs")
     suite_package.__path__ = [str(PACKAGE_DIR.parent)]
     package = ModuleType(package_name)
@@ -916,6 +925,7 @@ def _isolated_honeypot_modules(data_path: Path):
                 "redbot.core.i18n": redbot.core.i18n,
                 "redbot.core.utils": redbot.core.utils,
                 "redbot.core.utils.chat_formatting": formatting,
+                "redbot.core.utils.common_filters": common_filters,
                 "NHCogs": suite_package,
                 package_name: package,
             }

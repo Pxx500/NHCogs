@@ -30,6 +30,9 @@ class FakeBot:
         self.waiters = []
         self._waiter_added = asyncio.Event()
 
+    def get_cog(self, name):
+        return None
+
     async def wait_for(self, event, *, check, timeout):
         if event != "message":
             raise AssertionError(f"Unexpected event: {event}")

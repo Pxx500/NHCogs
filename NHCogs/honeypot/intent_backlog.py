@@ -15,6 +15,7 @@ import discord
 from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.storage import (
     SQLiteConnectionManager,
+    SQLiteStore,
     finish_thread,
     get_path_coordination,
 )
@@ -38,7 +39,7 @@ class PendingMessage:
     retry_at: int
 
 
-class IntentBacklog:
+class IntentBacklog(SQLiteStore):
     def __init__(self, path: Path):
         self.path = path
         self._db = SQLiteConnectionManager(path)
@@ -46,12 +47,6 @@ class IntentBacklog:
         self._lock = asyncio.Lock()
         self._has_pending = True
         self._idle_generation: int | None = None
-
-    def open(self) -> None:
-        self._db.open()
-
-    def close(self) -> None:
-        self._db.close()
 
     async def initialize(self) -> None:
         async with self._lock:

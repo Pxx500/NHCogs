@@ -1,0 +1,244 @@
+import unittest
+from datetime import datetime, timezone
+from importlib import import_module
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
+
+FIRST = 125000000000000001
+SECOND = 125000000000000002
+THIRD = 125000000000000003
+
+
+class RemovalCommandTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        try:
+            command = getattr(import_module("redbot.core.commands"), "Command", None)
+        except ImportError:
+            self.skipTest("Requires the Red command parser")
+        if not hasattr(command, "_parse_arguments"):
+            self.skipTest("Requires the Red command parser")
+
+        self.module = import_module("NHCogs.nhmoderation.nhmoderation")
+        self.removal = import_module("NHCogs.nhmoderation.removal_commands")
+        self.view = import_module("discord.ext.commands.view").StringView
+        self.store_class = import_module("NHCogs.settings_store").SettingsStore
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name) / "settings.sqlite"
+        self.cog = object.__new__(self.module.NHModeration)
+        self.cog.config = self.settings().namespace("NHModeration", guild_defaults=self.removal.SETTING_DEFAULTS)
+        self.cog.sanctions = SimpleNamespace(execute=AsyncMock(return_value=391))
+
+    def settings(self):
+        return self.store_class(self.path)
+
+    def context(self, *, private=False):
+        role = object()
+        author = SimpleNamespace(id=30)
+        member = SimpleNamespace(id=FIRST)
+        members = {member.id: member, author.id: author}
+        channel = SimpleNamespace(
+            id=20,
+            permissions_for=lambda target: SimpleNamespace(
+                view_channel=not private or target is not role, manage_messages=target is author,
+            ),
+        )
+        guild = SimpleNamespace(
+            id=10, default_role=role, get_member=Mock(side_effect=members.get),
+            fetch_member=AsyncMock(), unavailable=False, get_channel_or_thread={channel.id: channel}.get,
+        )
+        bot = SimpleNamespace(get_guild={guild.id: guild}.get)
+        return SimpleNamespace(
+            bot=bot, guild=guild, channel=channel, author=author, clean_prefix="?",
+            message=SimpleNamespace(id=100, attachments=[]), send=AsyncMock(),
+        )
+
+    async def invoke(self, name, ctx, arguments=""):
+        command = getattr(self.cog, name).copy()
+        command.cog = self.cog
+        ctx.command = command
+        ctx.view = self.view(arguments)
+        try:
+            await command._parse_arguments(ctx)
+            await command.callback(*ctx.args, **ctx.kwargs)
+        except self.module.commands.CommandError as error:
+            await self.cog.cog_command_error(ctx, error)
+
+    def unknown_member(self, code=10007):
+        response = SimpleNamespace(status=404, reason="Not Found")
+        return self.module.discord.NotFound(response, {"code": code, "message": "Synthetic API response"})
+
+    def last_sanction(self):
+        return self.cog.sanctions.execute.await_args.kwargs
+
+    async def test_ban_days_and_reason_through_parser(self):
+        ctx = self.context()
+        await self.cog.config.guild(ctx.guild).set_raw("ban_days", value=4)
+        for arguments, days, reason in (
+            (f"<@{FIRST}>", 4, None), (f"{FIRST} spam and abuse", 4, "spam and abuse"),
+            (f"{FIRST} 0 preserve messages", 0, "preserve messages"), (f"{FIRST} 7", 7, None),
+        ):
+            with self.subTest(arguments=arguments):
+                await self.invoke("ban", ctx, arguments)
+                call = self.last_sanction()
+                self.assertEqual((call["days"], call["reason"]), (days, reason))
+                self.assertEqual(call["target"].id, FIRST)
+                self.assertEqual(call["request_id"], f"command:100:{FIRST}")
+        ctx.guild.fetch_member.assert_not_awaited()
+        self.assertEqual(ctx.send.await_args.args, ("User banned",))
+        self.assertFalse(ctx.send.await_args.kwargs["allowed_mentions"].users)
+
+    async def test_invalid_commands_show_active_prefixed_usage_before_target_lookup(self):
+        for command, args, suffix in (
+            ("ban", "", "<user> [days] [reason]"),
+            ("ban", f"{FIRST} -1", "<user> [days] [reason]"),
+            ("ban", f"{FIRST} 8", "<user> [days] [reason]"),
+            ("massban", f"{FIRST} <@invalid>", "<users...> [days] [reason]"),
+            ("tempban", f"{FIRST}", "<member> <duration> [days] [reason]"),
+            ("tempban", f"{FIRST} 7", "<member> <duration> [days] [reason]"),
+            ("tempban", f"{FIRST} 7zz 0", "<member> <duration> [days] [reason]"),
+            ("tempban", f"{FIRST} 0d", "<member> <duration> [days] [reason]"),
+        ):
+            with self.subTest(command=command, args=args):
+                ctx = self.context()
+                await self.invoke(command, ctx, args)
+                self.assertIn(f"?{command} {suffix}", ctx.send.await_args.args[0])
+                ctx.guild.get_member.assert_not_called()
+                ctx.guild.fetch_member.assert_not_awaited()
+        self.cog.sanctions.execute.assert_not_awaited()
+
+    async def test_tempban_applies_default_and_explicit_cleanup_days(self):
+        ctx = self.context()
+        now = datetime(2026, 12, 13, 12, 0, tzinfo=timezone.utc)
+        await self.cog.config.guild(ctx.guild).set_raw("ban_days", value=4)
+        for arguments, days, reason, seconds in (
+            ("7d", 4, None, 604800), ("7d 0", 0, None, 604800), ("7d 3 spam", 3, "spam", 604800),
+            ("2d3h spam", 4, "spam", 183600),
+        ):
+            with self.subTest(arguments=arguments), patch.object(self.removal, "datetime") as clock:
+                clock.now.return_value = now
+                await self.invoke("tempban", ctx, f"{FIRST} {arguments}")
+                call = self.last_sanction()
+                self.assertEqual((call["action"], call["days"], call["reason"]), ("tempban", days, reason))
+                self.assertEqual(call["expires_at"], now.timestamp() + seconds)
+
+    async def test_massban_deduplicates_and_preserves_partial_failure(self):
+        for private in (False, True):
+            with self.subTest(private=private):
+                ctx = self.context(private=private)
+                ctx.guild.fetch_member.side_effect = [self.unknown_member(), self.unknown_member()]
+                error = self.module.commands.UserFeedbackCheckFailure("This user is already banned")
+                self.cog.sanctions.execute.reset_mock()
+                self.cog.sanctions.execute.side_effect = [71, error, 72]
+                await self.invoke("massban", ctx, f"{FIRST} <@!{FIRST}> {SECOND} <@{THIRD}> 0 raid")
+                calls = [call.kwargs for call in self.cog.sanctions.execute.await_args_list]
+                self.assertEqual([call["target"].id for call in calls], [FIRST, SECOND, THIRD])
+                self.assertEqual([(call["action"], call["days"], call["reason"]) for call in calls], [("ban", 0, "raid")] * 3)
+                self.assertIsInstance(calls[1]["target"], self.module.discord.Object)
+                self.assertIsInstance(calls[2]["target"], self.module.discord.Object)
+                summary = ctx.send.await_args_list[0]
+                self.assertEqual(summary.args, ("Mass ban complete\nBanned: 2\nFailed: 1",))
+                self.assertFalse(summary.kwargs["allowed_mentions"].users)
+                self.assertEqual(ctx.send.await_count, 2 if private else 1)
+                if private:
+                    self.assertIn(f"`{SECOND}`", ctx.send.await_args.args[0])
+
+    async def test_failed_membership_lookup_cannot_be_used_as_nonmember_ban(self):
+        ctx = self.context()
+        ctx.guild.fetch_member.side_effect = self.unknown_member(code=10004)
+        await self.invoke("ban", ctx, str(SECOND))
+        self.cog.sanctions.execute.assert_not_awaited()
+        self.assertIn("couldn't check", ctx.send.await_args.args[0])
+        self.assertNotIn("Synthetic API response", ctx.send.await_args.args[0])
+
+    async def test_cache_miss_resolves_current_member_at_enforcement_priority(self):
+        ctx = self.context()
+        member = SimpleNamespace(id=SECOND)
+        ctx.guild.fetch_member.return_value = member
+        gate = self.removal.for_bot(ctx.bot)
+        with patch.object(gate, "run", wraps=gate.run) as scheduled:
+            await self.invoke("ban", ctx, str(SECOND))
+        scheduled.assert_awaited_once_with(self.removal.Priority.ENFORCEMENT, ctx.guild.fetch_member, SECOND)
+        self.assertIs(self.last_sanction()["target"], member)
+
+    async def test_kick_requires_current_member_and_unban_accepts_a_mention(self):
+        ctx = self.context()
+        ctx.guild.fetch_member.side_effect = self.unknown_member()
+        await self.invoke("kick", ctx, f"{SECOND} reason")
+        self.assertIn("no longer a member", ctx.send.await_args.args[0])
+        self.cog.sanctions.execute.assert_not_awaited()
+        await self.invoke("kick", ctx, f"{FIRST} 7 reasons")
+        self.assertEqual((self.last_sanction()["action"], self.last_sanction()["reason"]), ("kick", "7 reasons"))
+        ctx.guild.fetch_member.reset_mock()
+        await self.invoke("unban", ctx, f"<@{SECOND}> appeal accepted")
+        ctx.guild.fetch_member.assert_not_awaited()
+        call = self.last_sanction()
+        self.assertEqual((call["action"], call["target"].id, call["reason"]), ("unban", SECOND, "appeal accepted"))
+        self.assertEqual(ctx.send.await_args.args, ("Ban lifted",))
+
+    async def test_rejected_kick_reports_failure_once(self):
+        ctx = self.context()
+        self.cog.sanctions.execute.side_effect = self.module.commands.UserFeedbackCheckFailure("This member cannot be kicked")
+        await self.invoke("kick", ctx, str(FIRST))
+        ctx.send.assert_awaited_once()
+        self.assertEqual(ctx.send.await_args.args, ("This member cannot be kicked",))
+
+    async def test_private_settings_keep_independent_values_after_reopening_storage(self):
+        ctx = self.context(private=True)
+        self.assertEqual(
+            [await self.removal.current_setting(self.cog, ctx.guild, key) for key in self.removal.SETTING_DEFAULTS],
+            [0, None, True, True],
+        )
+        await self.invoke("nhmod_ban_days", ctx)
+        self.assertIn("0 days (preserve messages)", ctx.send.await_args.args[0])
+        self.assertIn("?nhmod ban days <days>", ctx.send.await_args.args[0])
+        await self.invoke("nhmod_dm_enabled", ctx, "false")
+        self.assertEqual(ctx.send.await_args.args, ("Sanction DMs: Disabled",))
+        await self.invoke("nhmod_invite", ctx, "https://discord.gg/example")
+        self.assertEqual(ctx.send.await_args.args, ("Return URL: <https://discord.gg/example>",))
+        self.cog.config = self.settings().namespace("NHModeration", guild_defaults=self.removal.SETTING_DEFAULTS)
+        await self.invoke("nhmod_dm_enabled", ctx)
+        self.assertIn("Disabled", ctx.send.await_args.args[0])
+        await self.invoke("nhmod_dm_showmoderator", ctx)
+        self.assertIn("Enabled", ctx.send.await_args.args[0])
+        await self.invoke("nhmod_invite", ctx)
+        self.assertIn("https://discord.gg/example", ctx.send.await_args.args[0])
+        await self.invoke("nhmod_invite", ctx, "clear trailing")
+        self.assertEqual(await self.removal.current_setting(self.cog, ctx.guild, "invite_url"), "https://discord.gg/example")
+        await self.invoke("nhmod_invite", ctx, "clear")
+        self.assertEqual(ctx.send.await_args.args, ("Return URL: Not configured",))
+        await self.invoke("nhmod_invite", ctx, "javascript:alert(1)")
+        self.assertIn("Enter a valid HTTP or HTTPS URL", ctx.send.await_args.args[0])
+
+    async def test_public_configuration_cannot_read_or_change_return_url(self):
+        ctx = self.context()
+        await self.invoke("nhmod_invite", ctx, "https://discord.gg/example")
+        self.assertIn("channel hidden", ctx.send.await_args.args[0])
+        self.assertIsNone(await self.removal.current_setting(self.cog, ctx.guild, "invite_url"))
+
+    async def test_group_overviews_show_current_settings_and_separate_read_write_forms(self):
+        ctx = self.context(private=True)
+        await self.invoke("nhmod_ban_days", ctx, "1")
+        await self.invoke("nhmod_ban", ctx)
+        embed = ctx.send.await_args.kwargs["embed"]
+        self.assertEqual(embed.fields[0].value, "1 day")
+        self.assertIn("`?nhmod ban days`", embed.fields[1].value)
+        self.assertIn("`?nhmod ban days <days>`", embed.fields[1].value)
+        await self.invoke("nhmod_dm_showmoderator", ctx, "false")
+        await self.invoke("nhmod_dm", ctx)
+        embed = ctx.send.await_args.kwargs["embed"]
+        self.assertEqual(embed.title, "Sanction DMs")
+        self.assertEqual([field.value for field in embed.fields[:2]], ["Enabled", "Disabled"])
+        self.assertIn("`?nhmod dm showmoderator`", embed.fields[2].value)
+        self.assertIn("`?nhmod dm showmoderator <true|false>`", embed.fields[2].value)
+
+    def test_only_manage_messages_is_required_from_the_caller(self):
+        for attribute in (
+            "kick", "ban", "tempban", "massban", "unban", "nhmod_ban", "nhmod_ban_days",
+            "nhmod_invite", "nhmod_dm", "nhmod_dm_enabled", "nhmod_dm_showmoderator",
+        ):
+            with self.subTest(attribute=attribute):
+                command = getattr(self.cog, attribute)
+                self.assertEqual(command.requires.user_perms, self.module.discord.Permissions(manage_messages=True))

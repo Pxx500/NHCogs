@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 from NHCogs.messages import message as discord_text
-from NHCogs.storage import SQLiteConnectionManager
+from NHCogs.storage import SQLiteConnectionManager, SQLiteStore
 
 from .achievements_schema import initialize_achievements_schema
 
@@ -114,7 +114,7 @@ class AchievementProfile:
     boolean_keys: tuple[str, ...]
 
 
-class AchievementStore:
+class AchievementStore(SQLiteStore):
     """Durable achievement history shared by every achievement workflow."""
 
     def __init__(self, path: Path) -> None:

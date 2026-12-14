@@ -1,0 +1,690 @@
+"""Sanction ledger, enforcement and delivery through the public service."""
+
+import asyncio
+import sqlite3
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from time import time
+from types import SimpleNamespace as NS
+from unittest import IsolatedAsyncioTestCase
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
+
+from tests.storage_loader import load_nhmisc_module
+from tests.test_nhmoderation_case_import import RedSnapshot
+from tests.test_nhmoderation_case_import import case as red_case
+from tests.test_nhmoderation_cog import loaded_nhmoderation
+
+
+class SanctionTests(IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        modules = loaded_nhmoderation()
+        self.module = modules.__enter__()
+        self.addCleanup(modules.__exit__, None, None, None)
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name) / "moderation.sqlite"
+        self.history = self.module.NHModerationHistory(self.path)
+        self.history._store.import_red_cases(RedSnapshot(
+            guild_id=10, bot_id=99, digest="first", imported_at=self.history.utc_now(),
+            cases={}, log_settings={"mod_log": 51, "latest_case_number": 9438},
+            warnings={}, mutes={}, mod={},
+        ))
+        self.history.database.open()
+        self.addCleanup(self.history.database.close)
+        await self.history.initialize()
+        self.actor = NS(id=21, top_role=5)
+        self.target = NS(id=42, top_role=3, roles=[], add_roles=AsyncMock(), remove_roles=AsyncMock())
+        self.me = NS(id=99, top_role=10)
+        self.role = NS(id=52, is_assignable=lambda: True)
+        self.guild = NS(
+            id=10, unavailable=False, me=self.me, owner_id=20,
+            fetch_ban=AsyncMock(), fetch_member=AsyncMock(return_value=self.target),
+            get_member={21: self.actor, 42: self.target, 99: self.me}.get,
+            get_role={52: self.role}.get, ban=AsyncMock(), unban=AsyncMock(), kick=AsyncMock(),
+        )
+        self.target.guild = self.guild
+        self.target.joined_at = None
+        self.target.get_role = lambda role_id: next((role for role in self.target.roles if role.id == role_id), None)
+        self.bot = NS(is_owner=AsyncMock(return_value=False), get_guild={10: self.guild}.get, get_user=lambda uid: None)
+        self.bot.cog_disabled_in_guild = AsyncMock(return_value=False)
+        self.cog = object.__new__(self.module.NHModeration)
+        self.cog.bot = self.bot
+        self.cog.history = self.history
+        self.cog.cases_active = True
+        self.cog.transparency_channel_id = AsyncMock(return_value=51)
+        self.cog.config = NS(guild=lambda guild: NS(get_raw=AsyncMock(return_value=52)))
+        self.cog.case_publications = self.module.CasePublications(self.cog)
+        self.cog._report_background_error = AsyncMock()
+        self.service = self.cog.sanctions = self.module.Sanctions(self.cog)
+        self.ctx = NS(author=self.actor, guild=self.guild, message=NS(id=55), clean_prefix="!")
+
+    async def execute(self, action, key, **options):
+        return await self.service.execute(
+            guild=self.guild, target=self.target, actor=self.actor, action=action, request_id=key, **options,
+        )
+
+    async def test_warm_case_commands_share_the_ledger_and_ignore_unrestricted_joins(self):
+        statements = []
+        with self.history.database.connection() as connection:
+            connection.set_trace_callback(statements.append)
+        for _ in range(3):
+            await self.service.presence(self.target, joined=True)
+        self.assertFalse(any(query.startswith("BEGIN") for query in statements))
+        self.assertFalse(self.cog.case_publications._wake.is_set())
+        number = await self.execute("warning", "test")
+        for _ in range(3):
+            self.assertEqual(len(await self.history.member_cases(10, 42, None)), 1)
+            self.assertIsNotNone(await self.history.case_detail(10, number))
+        self.assertEqual(statements.count("COMMIT"), 1)
+        self.assertEqual(sum("FROM moderation_cases" in query for query in statements), 6)
+        self.assertEqual(sum("LEFT JOIN moderation_cases" in query for query in statements), 3)
+        with self.history.database.connection() as reused:
+            self.assertIs(connection, reused)
+        self.history.database.close()
+        with self.assertRaises(sqlite3.ProgrammingError):
+            connection.execute("SELECT 1")
+        self.history.database.open()
+        self.assertIsNotNone(await self.history.case_detail(10, number))
+
+    async def test_warnings_reserve_numbers_and_lift_once(self):
+        first, retry, second = await asyncio.gather(
+            self.execute("warning", "a", points=3), self.execute("warning", "a", points=3),
+            self.execute("warning", "b", reason="No points"),
+        )
+        self.assertEqual((first, retry, second), (9439, 9439, 9440))
+        self.assertEqual(sum(r["points"] for r in self.service.ledger.active(10, "warning", 42)), 3)
+        await self.service.amend(self.ctx, first, "unwarned", "Mistake")
+        with self.assertRaisesRegex(Exception, "No matching active"):
+            await self.service.amend(self.ctx, first, "unwarned", "Again")
+        rows = self.service.ledger.active(10, "warning", 42)
+        self.assertEqual([r["points"] for r in rows], [0])
+        self.assertEqual(len(await self.history.member_cases(10, 42, "warn")), 2)
+        case = await self.history.case_detail(10, first)
+        self.assertEqual(case["events"][-1]["reason"], "Mistake")
+        self.assertEqual(case["status"], "lifted")
+        self.assertFalse(self.service.ledger.active(11, "warning", 42))
+
+    async def test_role_changes_are_idempotent_and_leave_timeouts_alone(self):
+        self.target.timed_out_until = time() + 60
+        previous = self.target.timed_out_until
+        number = await self.execute("smute", "a", expires_at=time() + 30)
+        self.target.add_roles.assert_awaited_once()
+        self.target.roles.append(self.role)
+        await self.service.observe(
+            self.guild, target_id=42, action="smute", request_id="discord", occurred_at=time(), role_id=52,
+        )
+        self.assertEqual(len(await self.service.active_mutes(10)), 1)
+        self.assertEqual(await self.execute("sunmute", "b"), number)
+        self.assertEqual(self.target.timed_out_until, previous)
+        self.target.remove_roles.assert_awaited_once()
+        with self.assertRaisesRegex(Exception, "No matching active"):
+            await self.execute("sunmute", "c")
+        self.assertEqual(len(await self.history.member_cases(10, 42, "mute")), 1)
+
+    async def test_sticky_transfer_is_announced_only_when_the_role_moves(self):
+        misc = NS(release_sticky_role=AsyncMock(side_effect=[True, False]))
+        self.bot.get_cog = {"NHMisc": misc}.get
+        self.cog._mute_role_locks = {}
+        self.cog._require_private_channel = Mock()
+        config = NS(get_raw=AsyncMock(return_value=None), set_raw=AsyncMock())
+        self.cog.config = NS(guild=lambda guild: config)
+        self.ctx.command = NS(qualified_name="nhmod mute role", usage="<role>")
+        self.role.name = "Muted"
+        with patch.object(self.module, "send_private_reply", new_callable=AsyncMock) as reply:
+            for _ in range(2):
+                await self.cog.nhmod_mute_role.callback(self.cog, self.ctx, self.role)
+        config.set_raw.assert_awaited_with("mute_role_id", value=52)
+        misc.release_sticky_role.assert_awaited_with(10, 52)
+        first, second = reply.await_args_list
+        self.assertIn("Moved Muted from NHMisc Sticky Roles to NHModeration", first.args[1])
+        self.assertNotIn("Moved", second.args[1])
+
+    async def test_imported_roles_move_once_and_keep_snapshots(self):
+        store = load_nhmisc_module("sticky_roles").StickyRoleStore(self.path.with_name("sticky.sqlite"))
+        await store.initialize()
+        await store.add_sticky_role(10, 52)
+        await store.add_sticky_role(10, 53)
+        await store.replace_member_roles(10, 42, {52, 53})
+        misc = NS(configured_sticky_role_ids=store.get_sticky_roles, release_sticky_role=store.unconfigure_sticky_role)
+        self.bot.get_cog = {"NHMisc": misc}.get
+        self.cog._mute_role_locks = {}
+        self.cog._support = NS(send_error_notice=AsyncMock())
+        self.role.name = "Muted"
+        await self.cog._claim_sticky_roles(self.guild)
+        await self.cog._claim_sticky_roles(self.guild)
+        self.assertEqual(await store.get_sticky_roles(10), {53})
+        self.assertEqual(await store.get_member_roles(10, 42), {52, 53})
+        self.cog._support.send_error_notice.assert_awaited_once_with(
+            10, "Moved Muted from NHMisc Sticky Roles to NHModeration",
+        )
+
+    async def test_sticky_rejoin_cancels_the_old_deadline(self):
+        number = await self.execute("smute", "a", expires_at=time() + 30)
+        original = await self.history.case_detail(10, number)
+        await self.service.presence(self.target, joined=False)
+        self.assertEqual(self.service.ledger.due(time() + 60), [])
+        await self.service.presence(self.target, joined=True)
+        restored = await self.history.case_detail(10, number)
+        self.assertIsNone(restored["expires_at"])
+        self.assertEqual(restored["pre_rejoin_expiry"], original["expires_at"])
+        self.assertEqual(restored["events"], original["events"])
+        self.assertEqual(restored["moderator_id"], self.actor.id)
+        self.assertEqual(len(await self.history.member_cases(10, 42, "mute")), 1)
+        await self.service.expire(self.guild, original)
+        self.target.remove_roles.assert_not_awaited()
+
+    async def test_hierarchy_both_owner_exemptions_and_bot_limit(self):
+        self.target.top_role = self.actor.top_role
+        with self.assertRaisesRegex(Exception, "outrank"):
+            await self.execute("kick", "equal")
+        self.target.top_role += 1
+        with self.assertRaisesRegex(Exception, "outrank"):
+            await self.execute("kick", "higher")
+        self.bot.is_owner.return_value = True
+        await self.execute("kick", "bot-owner")
+        self.bot.is_owner.return_value = False
+        self.guild.owner_id = self.actor.id
+        await self.execute("kick", "guild-owner")
+        self.target.top_role = self.me.top_role
+        with self.assertRaisesRegex(Exception, "outrank"):
+            await self.execute("kick", "bot-limit")
+        with self.assertRaisesRegex(Exception, "yourself"):
+            await self.service.execute(guild=self.guild, target=self.actor, actor=self.actor,
+                                       action="kick", request_id="self")
+        self.assertEqual(self.guild.kick.await_count, 2)
+
+    async def test_rejected_then_retried_and_uncertain_bans(self):
+        rejected = self.module.discord.HTTPException()
+        rejected.status = 403
+        self.guild.ban.side_effect = rejected
+        with self.assertRaisesRegex(Exception, "rejected"):
+            await self.execute("tempban", "retry", expires_at=time() + 90)
+        self.assertFalse(await self.history.member_cases(10, 42, None))
+        self.guild.ban.side_effect = None
+        number = await self.execute("tempban", "retry", expires_at=time() + 90, days=3)
+        self.assertEqual(self.guild.ban.await_args.kwargs["delete_message_seconds"], 259200)
+        self.assertEqual(await self.execute("ban", "upgrade"), number)
+        self.assertIsNone((await self.history.case_detail(10, number))["expires_at"])
+        self.assertEqual(self.guild.ban.await_count, 2)
+        self.assertEqual(await self.execute("unban", "unban"), number)
+        self.guild.ban.side_effect = OSError("network")
+        for _ in range(2):
+            with self.assertRaises(self.module.Sanctions.Unconfirmed):
+                await self.execute("ban", "uncertain")
+        self.assertEqual(self.guild.ban.await_count, 3)
+        self.assertFalse(self.service.ledger.due(time() + 180))
+        self.cog._report_background_error.assert_not_awaited()
+
+    async def test_delayed_attribution_and_timeout_changes(self):
+        values = {"target_id": 42, "action": "timeout", "occurred_at": time(), "expires_at": time() + 900}
+        await self.service.observe(self.guild, request_id="one", **values)
+        await self.service.observe(self.guild, request_id="one", actor_id=21, reason="Flood", **values)
+        values["expires_at"] += 180
+        await self.service.observe(self.guild, request_id="two", actor_id=21, **values)
+        case = await self.history.case_detail(10, 9439)
+        self.assertEqual((case["moderator_id"], case["reason"]), (21, "Flood"))
+        self.assertEqual(case["events"][-1]["event_type"], "duration")
+        self.assertEqual(case["expires_at"], values["expires_at"])
+        self.assertFalse(await self.service.active_mutes(10))
+        self.assertEqual(len(await self.history.member_cases(10, 42, "mute")), 1)
+
+    async def test_late_post_receipt_after_edit_then_delete(self):
+        number = await self.execute("kick", "first")
+        ledger = self.service.ledger
+        post, = await self.history.pending_publications()
+        self.assertTrue(ledger.claim_post(post, "nhc-1"))
+        self.assertFalse(ledger.claim_post(post, "nhc-2"))
+        self.assertTrue(await self.history.correct_reason(await self.history.case_detail(10, number), 21, "Edit"))
+        self.assertTrue(await self.history.delete_case(await self.history.case_detail(10, number), 21, None))
+        self.assertFalse(ledger.post_result(11, 51, "nhc-1", 100))
+        self.assertTrue(ledger.post_result(10, 51, "nhc-1", 100))
+        self.assertFalse(ledger.post_result(10, 51, "nhc-1", 101))
+        removal, = await self.history.pending_publications()
+        self.assertEqual((removal["state"], removal["message_id"]), ("removing", 100))
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertFalse(db.execute("PRAGMA foreign_key_check").fetchall())
+
+    async def test_transparency_posts_lift_without_editing_original(self):
+        channel = NS(
+            guild=self.guild, id=51, send=AsyncMock(return_value=NS(id=999)),
+            permissions_for=lambda me: NS(view_channel=True, send_messages=True, embed_links=True),
+            get_partial_message=Mock(return_value=NS(edit=AsyncMock())),
+        )
+        self.guild.get_channel = {51: channel}.get
+        number = await self.execute("warning", "a", points=1, reason="@everyone")
+        worker = self.cog.case_publications
+        post, = await self.history.pending_publications()
+        with patch.object(self.module.discord, "Embed", create=True, new=MagicMock()):
+            await worker.deliver(post)
+            await worker.deliver(post)
+            channel.send.assert_awaited_once()
+            self.assertFalse(channel.send.await_args.kwargs["allowed_mentions"].everyone)
+            self.assertFalse(await self.history.pending_publications())
+            await self.service.amend(self.ctx, number, "unwarned", "Mistaken identity")
+            lift, = await self.history.pending_publications()
+            self.assertEqual((lift["number"], lift["kind"]), (number, "unwarned"))
+            channel.get_partial_message.assert_not_called()
+            channel.send.return_value = NS(id=1000)
+            await worker.deliver(lift)
+            await worker.deliver(lift)
+            self.assertEqual(channel.send.await_count, 2)
+            self.assertEqual(channel.send.await_args.kwargs["embed"].url, "https://discord.com/channels/10/51/999")
+            self.assertFalse(channel.send.await_args.kwargs["allowed_mentions"].everyone)
+        case = await self.history.case_detail(10, number)
+        self.assertEqual([p["message_id"] for p in case["publications"]], [999, 1000])
+        self.assertTrue(await self.history.correct_reason(case, 21, "Revised"))
+        correction, = await self.history.pending_publications()
+        self.assertEqual(correction["message_id"], 999)
+        self.assertTrue(await self.history.delete_case(await self.history.case_detail(10, number), 21, None))
+        self.assertEqual({p["message_id"] for p in await self.history.pending_publications()}, {999, 1000})
+
+    async def test_missing_original_does_not_block_unban_or_invent_a_link(self):
+        number = await self.execute("ban", "ban", reason="Original reason")
+        original, = await self.history.pending_publications()
+        await self.history.finish_publication(original, "post_failed")
+        self.assertEqual(await self.execute("unban", "lift", reason="Appeal accepted"), number)
+        lift, = await self.history.pending_publications()
+        case = await self.history.case_detail(10, number)
+        with patch.object(self.module.discord, "Embed", create=True) as embed:
+            self.module.case_messages.transparency_payload(self.bot, self.guild, case, lift)
+            self.assertEqual(embed.call_args.kwargs["title"], f"Case #{number} | Unban \U0001f54a\ufe0f")
+            self.assertEqual(embed.call_args.kwargs["description"], "**Reason:** Appeal accepted")
+            self.assertIsNone(embed.return_value.url)
+
+    async def test_unban_delivery_survives_restart_and_late_attribution(self):
+        number = await self.execute("ban", "ban", reason="Spam")
+        await self.service.observe(
+            self.guild, target_id=42, action="unban", request_id="manual", occurred_at=time(),
+        )
+        original, lift = await self.history.pending_publications()
+        self.assertEqual((original["number"], lift["number"]), (number, number))
+        ledger = self.service.ledger
+        self.assertTrue(ledger.claim_post(original, "nhc-ban"))
+        self.assertTrue(ledger.claim_post(lift, "nhc-unban"))
+        self.assertTrue(ledger.post_result(10, 51, "nhc-ban", 111))
+        ledger.recover_posts()
+        await self.service.observe(
+            self.guild, target_id=42, action="unban", request_id="manual", occurred_at=time(),
+            actor_id=21, reason="Appeal accepted",
+        )
+        self.assertFalse(await self.history.pending_publications())
+        self.assertTrue(ledger.post_result(10, 51, "nhc-unban", 222))
+        edit, = await self.history.pending_publications()
+        self.assertEqual((edit["kind"], edit["message_id"], edit["state"]), ("unban", 222, "editing"))
+        self.assertFalse(ledger.post_result(10, 51, "nhc-unban", 333))
+        self.assertEqual(len(await self.history.member_cases(10, 42, "ban")), 1)
+
+    async def test_imported_mute_without_role_links_the_first_confirmed_restoration(self):
+        history = self.module.NHModerationHistory(self.path.with_name("import.sqlite"))
+        history._store.import_red_cases(RedSnapshot(
+            guild_id=10, bot_id=99, digest="import", imported_at=history.utc_now(),
+            cases={1: red_case(1, "smute", until=1800000000)}, log_settings={"mod_log": 51, "latest_case_number": 1},
+            warnings={}, mutes={"42": {"member": 42, "until": 1800000000, "author": 21}}, mod={},
+        ))
+        history.database.open()
+        self.addCleanup(history.database.close)
+        await history.initialize()
+        self.cog.history = history
+        service = self.module.Sanctions(self.cog)
+        await service.presence(self.target, joined=False)
+        await service.presence(self.target, joined=True, restored_role_id=53)
+        self.assertTrue((await history.case_detail(10, 1))["restore_pending"])
+        await service.presence(self.target, joined=True, restored_role_id=52)
+        self.target.roles = [self.role]
+        await service.presence(self.target, joined=True)
+        case = await history.case_detail(10, 1)
+        self.assertFalse(case["restore_pending"])
+        self.assertEqual(case["role_id"], 52)
+        self.assertEqual(case["pre_rejoin_expiry"], 1800000000)
+        self.assertEqual([p["kind"] for p in case["publications"]].count("rejoined"), 1)
+
+    async def test_repeated_returns_and_duration_changes_keep_one_case_and_original_terms(self):
+        started = time()
+        with patch(self.service.__module__ + ".time", return_value=started):
+            number = await self.execute("smute", "first", expires_at=started + 3600)
+        for i in (2, 4):
+            self.ctx.message.id += 1
+            with patch.object(self.module.commands, "parse_timedelta", create=True, return_value=timedelta(hours=i)):
+                await self.service.amend(self.ctx, number, "duration", None, f"{i}h")
+            scheduled = await self.history.case_detail(10, number)
+            await self.service.presence(self.target, joined=False)
+            await self.service.presence(self.target, joined=True)
+            self.assertTrue((await self.history.case_detail(10, number))["restore_pending"])
+            for _ in range(2):
+                await self.service.presence(self.target, joined=True, restored_role_id=self.role.id)
+        reopened = self.module.NHModerationHistory(self.path)
+        await reopened.initialize()
+        case = await reopened.case_detail(10, number)
+        self.assertEqual(case["pre_rejoin_expiry"], scheduled["expires_at"])
+        self.assertIsNone(case["expires_at"])
+        self.assertFalse(reopened.ledger.due(time() + 99999))
+        self.assertEqual(len(await reopened.member_cases(10, 42, "mute")), 1)
+        self.assertEqual(await self.execute("warning", "next"), number + 1)
+        posts = case["publications"]
+        self.assertEqual([p["kind"] for p in posts], ["original", "duration", "rejoined", "duration", "rejoined"])
+        self.assertEqual(len({p["event_id"] for p in posts}), 5)
+        self.ctx.bot = self.bot
+        messages = self.module.case_messages
+        with patch.object(self.module.discord, "Embed", create=True) as embed:
+            list(messages.case_embeds(self.ctx, case))
+            fields = {c.kwargs["name"]: c.kwargs["value"] for c in embed.return_value.add_field.call_args_list}
+            self.assertEqual(fields["Previous deadline"], f"<t:{int(scheduled['expires_at'])}:f>")
+            self.assertEqual(fields["Previous duration"], "4h")
+            self.assertEqual(fields["After rejoining"], "Indefinite")
+        expected = [("Duration", "1h"), ("New deadline", f"<t:{int(started + 7200)}:f>"),
+                    ("Duration", "Indefinite"), ("New deadline", f"<t:{int(started + 14400)}:f>"),
+                    ("Duration", "Indefinite")]
+        for post, (label, value) in zip(posts, expected, strict=True):
+            with patch.object(self.module.discord, "Embed", create=True) as embed:
+                messages.transparency_payload(self.bot, self.guild, case, post)
+                fields = {c.kwargs["name"]: c.kwargs["value"] for c in embed.return_value.add_field.call_args_list}
+                self.assertEqual(fields[label], value)
+                self.assertNotIn("After rejoining", fields)
+            nonce = f"receipt-{post['event_id']}"
+            self.assertTrue(reopened.ledger.claim_post(post, nonce))
+            self.assertTrue(reopened.ledger.post_result(10, 51, nonce, 100 + post["event_id"]))
+        self.assertFalse([p for p in await reopened.pending_publications() if p["number"] == number])
+        self.assertTrue(await reopened.correct_reason(case, 21, "Correction"))
+        update, = [p for p in await reopened.pending_publications() if p["number"] == number]
+        self.assertEqual(update["event_id"], posts[0]["event_id"])
+
+    async def test_old_deadline_cannot_lift_a_replacement_ban_after_restart(self):
+        number = await self.execute("tempban", "first", expires_at=time() - 1)
+        original, = self.service.ledger.due()
+        await self.service.observe(
+            self.guild, target_id=42, action="unban", request_id="manual", occurred_at=time(), actor_id=21,
+        )
+        self.assertNotEqual(await self.execute("ban", "second"), number)
+        await self.history.initialize()
+        await self.module.Sanctions(self.cog).expire(self.guild, original)
+        self.guild.unban.assert_not_awaited()
+        self.assertFalse(self.service.ledger.due())
+
+    async def test_unban_during_disconnect_blocks_automatic_unban(self):
+        await self.execute("tempban", "first", expires_at=time() - 1)
+        row, = self.service.ledger.due()
+        self.guild.fetch_ban = AsyncMock()
+        entries = [NS(target=self.target)]
+
+        async def audits(**kwargs):
+            for entry in entries:
+                yield entry
+
+        self.guild.audit_logs = audits
+        with patch.object(self.module.discord, "AuditLogAction", create=True, new=NS(unban=1)):
+            with self.assertRaises(self.module.Sanctions.Unconfirmed):
+                await self.service.expire(self.guild, row)
+            self.guild.unban.assert_not_awaited()
+            entries.clear()
+            await self.service.expire(self.guild, row)
+            await self.service.expire(self.guild, row)
+        self.guild.unban.assert_awaited_once()
+        self.assertFalse(self.service.ledger.due())
+
+    async def test_duration_forms_and_revision_guard_on_old_indefinite_sanctions(self):
+        parser = patch.object(
+            self.module.commands, "parse_timedelta", create=True, new=lambda value: timedelta(days=int(value[:-1])),
+        )
+        parser.start()
+        self.addCleanup(parser.stop)
+        day = 86400
+        now = time()
+        for index, action in enumerate(("ban", "smute")):
+            await self.service.observe(
+                self.guild, target_id=42, action=action, request_id=action, occurred_at=now - 8 * day,
+            )
+            number = 9439 + index
+            with patch(self.service.__module__ + ".time", return_value=now):
+                for i, duration in enumerate(("7d", "8d", "-7d", "permanent", "+7d", "-7d", "9d", "+2d", "-1d", "permanent")):
+                    self.ctx.message.id += 1
+                    if i in (0, 1, 2, 3, 5):
+                        with self.assertRaises(self.module.commands.BadArgument):
+                            await self.service.amend(self.ctx, number, "duration", None, duration)
+                        continue
+                    await self.service.amend(self.ctx, number, "duration", None, duration)
+                    case = await self.history.case_detail(10, number)
+                    expected = {4: 7, 6: 1, 7: 3, 8: 2}.get(i)
+                    self.assertEqual(case["expires_at"], now + expected * day if expected else None)
+                    if i == 4:
+                        await self.history.initialize()
+                        stale, = self.service.ledger.due(now + 8 * day)
+            with patch(self.service.__module__ + ".time", return_value=now + 9 * day):
+                await self.module.Sanctions(self.cog).expire(self.guild, stale)
+            self.assertFalse(self.service.ledger.due(now + 10 * day))
+        self.guild.unban.assert_not_awaited()
+        self.target.remove_roles.assert_not_awaited()
+
+    async def test_expiry_detects_a_rejoin_missed_during_downtime(self):
+        number = await self.execute("smute", "mute", expires_at=time() - 1)
+        row, = self.service.ledger.due()
+        self.target.joined_at = datetime.now(timezone.utc)
+        self.target.roles.append(self.role)
+        self.guild.fetch_member = AsyncMock(return_value=self.target)
+        await self.service.expire(self.guild, row)
+        self.assertIsNone((await self.history.case_detail(10, number))["expires_at"])
+        self.target.remove_roles.assert_not_awaited()
+
+    async def test_lost_kick_confirmation_needs_unique_evidence_and_never_resends(self):
+        self.guild.kick.side_effect = OSError("disconnected")
+        self.me.guild_permissions = NS(ban_members=False)
+        with self.assertRaises(self.module.Sanctions.Unconfirmed):
+            await self.execute("kick", "lost", reason="Spam")
+
+        async def audits(**kwargs):
+            yield NS(target=self.target, reason="Spam")
+
+        self.guild.audit_logs = audits
+        with patch.object(self.module.discord, "AuditLogAction", create=True, new=NS(kick=1)):
+            await self.service._recover_guild(self.guild)
+            self.assertIsNone(await self.service.completed_case(10, "lost", 42))
+            restart = self.module.Sanctions(self.cog)
+            await restart._recover_guild(self.guild)
+            await restart._recover_guild(self.guild)
+        self.assertEqual(await restart.completed_case(10, "lost", 42), 9439)
+        self.guild.kick.assert_awaited_once()
+        self.cog._report_background_error.assert_not_awaited()
+
+    async def test_unavailable_source_guild_defers_publication_and_recovers_after_restart(self):
+        number = await self.execute("warning", "absent")
+        post, = await self.history.pending_publications()
+        self.bot.get_guild = lambda _: None
+        self.assertIsNone(await self.cog.case_publications.deliver(post))
+        reopened = self.module.NHModerationHistory(self.path)
+        await reopened.initialize()
+        pending, = await reopened.pending_publications()
+        self.assertEqual((pending["state"], pending["number"]), ("creating", number))
+        self.assertTrue(reopened.ledger.claim_post(pending, "nhc-lost"))
+        self.assertFalse(await reopened.delete_case(await reopened.case_detail(10, number), 21, "test"))
+        self.assertTrue(reopened.ledger.post_result(10, 51, "nhc-lost", 123))
+        self.assertFalse(await reopened.pending_publications())
+
+    async def test_voice_role_changes_without_voice_connection_use_one_case(self):
+        self.target.voice = None
+        unrelated = NS(id=53)
+        self.target.roles.append(unrelated)
+        number = await self.execute("voiceban", "voice")
+        self.target.add_roles.assert_awaited_once_with(self.role, reason=None)
+        self.target.roles.append(self.role)
+        with self.assertRaises(self.module.commands.UserFeedbackCheckFailure):
+            await self.execute("voiceban", "again")
+        with self.assertRaises(self.module.commands.UserFeedbackCheckFailure):
+            await self.service.amend(self.ctx, number, "duration", None, "1d")
+        await self.service.observe(
+            self.guild, target_id=42, action="voiceunban", request_id="manual", occurred_at=time(),
+            actor_id=21, role_id=52,
+        )
+        self.assertEqual((await self.history.case_detail(10, number))["status"], "lifted")
+        self.assertEqual(len(await self.history.member_cases(10, 42, "mute")), 1)
+        self.target.remove_roles.assert_not_awaited()
+
+    async def test_rejected_role_change_has_no_case_or_post(self):
+        denied = self.module.discord.HTTPException()
+        denied.status = 403
+        self.target.add_roles.side_effect = denied
+        with self.assertRaises(self.module.commands.UserFeedbackCheckFailure):
+            await self.execute("smute", "forbidden")
+        self.assertFalse(await self.history.member_cases(10, 42, "mute"))
+        self.assertFalse(await self.history.pending_publications())
+
+    async def test_owner_deletion_redacts_subject_in_operation_keys(self):
+        for key in ("command:123:42", "honeypot:bait:42:123:date:warning"):
+            await self.execute("warning", key, reason="Private details")
+        await self.history.delete_user_data(42, requester="user")
+        self.assertEqual(await self.service.completed_case(10, "command:123:42", 42), 9439)
+        await self.history.delete_user_data(42, requester="owner")
+        with closing(sqlite3.connect(self.path)) as db:
+            rows = db.execute("SELECT request_id, target_id, reason FROM moderation_operations").fetchall()
+        self.assertEqual(len(rows), 2)
+        for key, target_id, reason in rows:
+            self.assertTrue(key.startswith("deleted:"))
+            self.assertIsNone(target_id)
+            self.assertIsNone(reason)
+
+    async def test_unconfirmed_expiry_checks_the_original_role_before_retrying(self):
+        await self.execute("smute", "muted", expires_at=time() - 3)
+        self.target.roles.append(self.role)
+        self.cog.config.guild = lambda _: NS(get_raw=AsyncMock(return_value=999))
+        self.target.remove_roles.side_effect = [OSError("lost response"), None]
+        row, = self.service.ledger.due()
+        with self.assertRaises(self.module.Sanctions.Unconfirmed):
+            await self.service.expire(self.guild, row)
+        await self.module.Sanctions(self.cog).expire(self.guild, row)
+        self.assertEqual(self.target.remove_roles.await_count, 2)
+        self.assertEqual(self.target.remove_roles.await_args.args, (self.role,))
+        self.assertFalse(self.service.ledger.due())
+
+    async def test_lost_expiry_confirmation_with_missing_role_only_settles_the_ledger(self):
+        number = await self.execute("smute", "muted", expires_at=time() - 1)
+        self.target.roles.append(self.role)
+        self.target.remove_roles.side_effect = OSError("lost response")
+        row, = self.service.ledger.due()
+        with self.assertRaises(self.module.Sanctions.Unconfirmed):
+            await self.service.expire(self.guild, row)
+        self.target.roles.clear()
+        await self.service.expire(self.guild, row)
+        self.target.remove_roles.assert_awaited_once()
+        self.assertEqual((await self.history.case_detail(10, number))["status"], "lifted")
+        self.assertFalse(self.service.ledger.pending_operations(10))
+
+    async def test_explicit_lift_of_an_absent_role_checks_discord_once(self):
+        number = await self.execute("voiceban", "voice")
+        self.assertEqual(await self.execute("voiceunban", "lift"), number)
+        self.guild.fetch_member.assert_awaited_once_with(42)
+        self.target.remove_roles.assert_not_awaited()
+        self.assertFalse(await self.service.active_case(10, 42, "voiceban"))
+
+    async def test_new_deadline_after_rejoin_expires_once(self):
+        number = await self.execute("smute", "mute", expires_at=time() + 60)
+        self.target.roles.append(self.role)
+        await self.service.presence(self.target, joined=False)
+        self.target.joined_at = datetime.now(timezone.utc) + timedelta(seconds=2)
+        self.me.guild_permissions = NS(ban_members=False)
+        await self.service._recover_guild(self.guild)
+        self.assertIsNone((await self.history.case_detail(10, number))["expires_at"])
+        with patch.object(self.module.commands, "parse_timedelta", create=True, return_value=timedelta(days=1)):
+            await self.service.amend(self.ctx, number, "duration", None, "+1d")
+        future = time() + 90000
+        row, = self.service.ledger.due(future)
+        with patch(self.service.__module__ + ".time", return_value=future):
+            await self.service.expire(self.guild, row)
+        self.target.remove_roles.assert_awaited_once()
+        expired = await self.history.case_detail(10, number)
+        self.assertEqual([p["kind"] for p in expired["publications"]], ["original", "rejoined", "duration", "sunmute"])
+        self.assertEqual(expired["events"][-1]["reason"], "Sanction expired")
+
+    async def test_gateway_does_not_replace_an_unconfirmed_tempban(self):
+        self.guild.ban.side_effect = OSError("lost response")
+        expiry = time() + 120
+        with self.assertRaises(self.module.Sanctions.Unconfirmed):
+            await self.execute("tempban", "lost", expires_at=expiry, reason="Spam")
+        await self.service.observe(
+            self.guild, target_id=42, action="ban", request_id="discord", occurred_at=time(),
+        )
+        self.assertFalse(await self.service.active_case(10, 42, "ban"))
+        entry = NS(created_at=datetime.now(timezone.utc), reason="Spam")
+        await self.service.confirm_bot_event(self.guild, 42, "ban", entry, None)
+        case = await self.service.active_case(10, 42, "ban")
+        self.assertEqual((case["moderator_id"], case["expires_at"], case["reason"]), (21, expiry, "Spam"))
+        self.assertEqual(await self.service.operation_state(10, "lost", 42), "done")
+        self.assertIsNone(await self.service.operation_state(10, "lost", 43))
+        self.guild.ban.assert_awaited_once()
+
+    async def test_stale_ban_is_replaced_and_active_honeypot_ban_is_satisfied(self):
+        first = await self.execute("tempban", "old", expires_at=time() + 60)
+        missing = self.module.discord.NotFound()
+        missing.code = 10026
+        self.guild.fetch_ban.side_effect = [missing, NS(user=self.target)]
+        second = await self.execute("ban", "new", days=3)
+        self.assertNotEqual(first, second)
+        self.assertEqual((await self.history.case_detail(10, first))["status"], "lifted")
+        self.assertEqual(await self.execute("ban", "honeypot:detected"), second)
+        self.assertEqual(await self.service.completed_case(10, "honeypot:detected", 42), second)
+        await self.execute("unban", "lift")
+        self.assertEqual(await self.execute("ban", "honeypot:detected"), second)
+        self.assertEqual(self.guild.ban.await_count, 2)
+        self.assertFalse(await self.service.active_case(10, 42, "ban"))
+
+    async def test_amending_a_sanction_requires_an_active_ledger_and_hierarchy(self):
+        number = await self.execute("warning", "warn")
+        self.cog.cases_active = False
+        with self.assertRaises(self.module.commands.UserFeedbackCheckFailure):
+            await self.service.amend(self.ctx, number, "unwarned", None)
+        self.cog.cases_active = True
+        self.target.top_role = self.actor.top_role
+        with self.assertRaises(self.service.Rejected):
+            await self.service.amend(self.ctx, number, "unwarned", None)
+        self.assertEqual((await self.history.case_detail(10, number))["status"], "active")
+
+    async def test_publication_pause_rate_limit_and_restart_keep_late_receipt(self):
+        channel = NS(
+            guild=self.guild, id=51, send=AsyncMock(side_effect=self.module.discord.RateLimited()),
+            permissions_for=lambda me: NS(view_channel=True, send_messages=True, embed_links=True),
+        )
+        self.guild.get_channel = {51: channel}.get
+        number = await self.execute("warning", "warn", reason="spam " * 860)
+        post, = await self.history.pending_publications()
+        worker = self.cog.case_publications
+        self.cog.transparency_channel_id.return_value = None
+        with patch.object(self.service.ledger, "claim_post", wraps=self.service.ledger.claim_post) as claim:
+            self.assertEqual(await worker.deliver(post), "paused")
+            claim.assert_not_called()
+        self.cog.transparency_channel_id.return_value = 51
+        with patch.object(self.module.discord, "Embed", create=True, new=MagicMock()):
+            self.assertIsNone(await worker.deliver(post))
+        self.assertEqual(len(channel.send.await_args.kwargs["embeds"]), 2)
+        retry, = await self.history.pending_publications()
+        self.assertTrue(self.service.ledger.claim_post(retry, "lost"))
+        self.service.ledger.recover_posts()
+        detail = await self.history.case_detail(10, number)
+        self.assertEqual(detail["publications"][0]["state"], "uncertain")
+        self.assertFalse(await self.history.pending_publications())
+        await worker.receipt(10, 51, "lost", 987)
+        detail = await self.history.case_detail(10, number)
+        self.assertEqual(detail["publications"][0]["message_id"], 987)
+
+    async def test_confirmed_snapshot_keeps_pending_publication_current(self):
+        number = await self.execute("ban", "ban")
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("UPDATE moderation_cases SET status='unknown' WHERE case_number=?", (number,))
+        self.service.ledger.confirm_bans(10, {42})
+        post, = await self.history.pending_publications()
+        case = await self.history.case_detail(10, number)
+        self.assertEqual(case["status"], "active")
+        self.assertEqual(post["desired_revision"], case["revision"])
+
+    async def test_anonymizing_deleted_ban_keeps_gateway_evidence_out_of_chart(self):
+        now = self.history.utc_now()
+        await self.history.observe(self.module.ModerationObservation(
+            guild_id=10, source_kind="discord_gateway", source_key=None, action_hint="ban",
+            target_user_id=42, observed_at=now, occurred_at=now,
+        ))
+        number = await self.execute("tempban", "ban", expires_at=time() + 60)
+        await self.execute("unban", "unban")
+        query = self.module.BanChartQuery(10, include_automation=True)
+        self.assertEqual((await self.history.get_ban_chart(query)).total_count, 1)
+        self.assertTrue(await self.history.delete_case(await self.history.case_detail(10, number), 21, "test"))
+        await self.history.delete_user_data(42, requester="discord_deleted_user")
+        await self.history.rebuild(10)
+        self.assertEqual((await self.history.get_ban_chart(query)).total_count, 0)

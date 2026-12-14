@@ -8,6 +8,7 @@ import math
 import re
 import time
 from collections.abc import Awaitable
+from contextlib import AsyncExitStack, nullcontext
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from datetime import time as datetime_time
@@ -29,7 +30,7 @@ from NHCogs.gateway_capabilities import (
 )
 from NHCogs.messages import message as discord_text
 from NHCogs.messages import message_doc
-from NHCogs.storage import finish_worker
+from NHCogs.storage import close_sqlite_async, finish_worker
 
 from ..command_overview import send_group_overview
 from ..operational_errors import OperationalFailure
@@ -73,6 +74,7 @@ from .activity_storage import (
 )
 from .bot_proxy_store import BotProxyStore
 from .discord_links import MESSAGE_LINK_PATTERN
+from .dm_menu import DMMenu
 from .forum_autopin import ForumAutopinService, ForumChannelConverter, is_forum_channel
 from .gate_increment_store import (
     AchievementDefinitionConflict,
@@ -130,6 +132,7 @@ DEFAULT_VCJUMPING_VISIT_COUNT = 3
 DEFAULT_VCJUMPING_WINDOW_SECONDS = 30
 ACHIEVEMENT_INTERACTION_DB_TIMEOUT_SECONDS = 15
 MEMBER_EXPORT_TIMEOUT_SECONDS = 120
+MEMBER_BATCH_SIZE = 512
 ROLESYNC_PROGRESS_UPDATE_SECONDS = 5.0
 DEFAULT_ACTIVITY_DETAIL_RETENTION_DAYS = 31
 DEFAULT_ACTIVITY_HISTORY_RETENTION_DAYS = -1
@@ -185,6 +188,21 @@ TIER_DISTRIBUTION_ROLES = (
     (discord_text("nhmisc_role_analytics.tier_name_umv"), "umvTier", 888133377620852776, 631180120782012426),
     (discord_text("nhmisc_role_analytics.tier_name_uxv"), "uxvTier", 888133463461494864, 631180089782042625),
 )
+
+
+async def _cached_role_holders(
+    members: tuple[discord.Member, ...], role_ids: tuple[int, ...]
+) -> tuple[tuple[int, ...], ...]:
+    holders_by_role: dict[int, set[int]] = {role_id: set() for role_id in role_ids}
+    for index, member in enumerate(members, 1):
+        for role in member.roles:
+            if role.id in holders_by_role:
+                holders_by_role[role.id].add(member.id)
+        if index % MEMBER_BATCH_SIZE == 0:
+            await asyncio.sleep(0)
+    return tuple(
+        tuple(sorted(holders_by_role[role_id])) for role_id in role_ids
+    )
 
 
 def _require_guild_role(
@@ -723,13 +741,20 @@ class NHMisc(commands.Cog):
             getattr(self.config, "migrate_from_red_config", None)
         ):
             await self.config.migrate_from_red_config(legacy_log_config)
-        self._activity_store.open(flush_interval=1.5)
-        await self._activity_store.initialize()
-        await self._sticky_roles.initialize()
-        await self._role_analytics_store.initialize()
-        await self._achievement_store.initialize()
-        await self._gate_increment_store.initialize()
-        await self._bot_proxy_store.initialize()
+        self._store_cleanup = AsyncExitStack()
+        for buffered, interval in ((self._activity_store, 1.5), (self._role_analytics_store, 1.0)):
+            buffered.open(flush_interval=interval)
+            self._store_cleanup.push_async_callback(buffered.close)
+            await buffered.initialize()
+        for store in (
+            self._sticky_roles,
+            self._achievement_store,
+            self._gate_increment_store,
+            self._bot_proxy_store,
+        ):
+            store.open()
+            self._store_cleanup.push_async_callback(close_sqlite_async, store.close)
+            await store.initialize()
         await self._recover_bot_proxy_sessions()
         self._register_achievement_commands()
         self._activity_task = asyncio.create_task(self._activity_midnight_loop())
@@ -870,6 +895,16 @@ class NHMisc(commands.Cog):
         )
 
     async def cog_unload(self) -> None:
+        try:
+            await self._stop_workers()
+        finally:
+            if cleanup := getattr(self, "_store_cleanup", None):
+                await cleanup.aclose()
+
+    async def _stop_workers(self) -> None:
+        menu = getattr(self, "_dm_menu", None)
+        if menu is not None:
+            await menu.stop()
         self._achievement_reconciliation_closing = True
         tasks = {
             task
@@ -909,9 +944,6 @@ class NHMisc(commands.Cog):
             self._role_analytics_startup_task = None
             self._role_analytics_daily_task = None
             self._gate_increment_recovery_task = None
-            activity_store = getattr(self, "_activity_store", None)
-            if activity_store is not None:
-                await activity_store.close()
 
     def _register_achievement_commands(self) -> None:
         for command in (
@@ -956,6 +988,23 @@ class NHMisc(commands.Cog):
 
     async def configured_sticky_role_ids(self, guild_id: int) -> frozenset[int]:
         return frozenset(await self._sticky_roles.get_sticky_roles(guild_id))
+
+    async def release_sticky_role(self, guild_id: int, role_id: int) -> bool:
+        """Transfer configuration to NHModeration while retaining member snapshots."""
+        moved = await self._sticky_roles.unconfigure_sticky_role(guild_id, role_id)
+        if moved:
+            log.info("Moved sticky role %s in guild %s from NHMisc to NHModeration", role_id, guild_id)
+        return moved
+
+    async def _moderation_sticky_roles(self, guild: discord.Guild) -> set[int]:
+        moderation = self.bot.get_cog("NHModeration")
+        if moderation is None or await self.bot.cog_disabled_in_guild(moderation, guild):
+            return set()
+        return await moderation.sticky_role_ids(guild)
+
+    async def _manual_sticky_roles(self, guild: discord.Guild) -> set[int]:
+        configured = await self._sticky_roles.get_sticky_roles(guild.id)
+        return configured - await self._moderation_sticky_roles(guild)
 
     @staticmethod
     async def _resolve_guild_members(
@@ -1030,25 +1079,14 @@ class NHMisc(commands.Cog):
         )
         if users_by_role is None:
             return None
-        cached_role_ids_by_user = {
-            member.id: {role.id for role in member.roles} for member in cached_non_bot_members
-        }
-        cached_users_by_role = tuple(
-            tuple(
-                sorted(
-                    user_id
-                    for user_id, member_role_ids in cached_role_ids_by_user.items()
-                    if role_id in member_role_ids
-                )
-            )
-            for role_id in role_ids
-        )
+        cached_users_by_role = await _cached_role_holders(cached_non_bot_members, role_ids)
         if users_by_role != cached_users_by_role:
             raise commands.UserFeedbackCheckFailure(
                 discord_text('nhmisc_achievements.role_analytics_role_holders_do_not_match')
             )
         gate_role_count = len(GATE_TIER_ROLE_IDS)
-        return build_discord_role_snapshot(
+        return await asyncio.to_thread(
+            build_discord_role_snapshot,
             snapshot_at=state.last_completed_at,
             users_by_gate_role=users_by_role[:gate_role_count],
             boolean_users={
@@ -1421,6 +1459,9 @@ class NHMisc(commands.Cog):
                     return
 
     async def red_delete_data_for_user(self, *, requester, user_id: int) -> None:
+        menu = getattr(self, "_dm_menu", None)
+        if menu is not None:
+            menu.forget(user_id)
         if self._bot_proxy is None:
             await self._bot_proxy_store.delete_user_data(user_id)
         else:
@@ -3092,33 +3133,28 @@ class NHMisc(commands.Cog):
         missing_by_user = (
             await self._achievement_store.list_missing_stargate_proofs(ctx.guild.id)
         )
-        affected = [
-            (member, missing_by_user[member.id])
-            for member in members
-            if not member.bot and member.id in missing_by_user
-        ]
-        affected.sort(
-            key=lambda item: (
-                -len(item[1]),
-                item[0].display_name.casefold(),
-                item[0].id,
-            )
-        )
+        affected = []
+        for index, member in enumerate(members, 1):
+            if not member.bot and member.id in missing_by_user:
+                user = ExportMember(member.id, member.name, member.display_name)
+                affected.append((user, missing_by_user[member.id]))
+            if index % MEMBER_BATCH_SIZE == 0:
+                await asyncio.sleep(0)
         if not affected:
             await send_private_reply(ctx, discord_text('nhmisc_achievements.all_current_gate_holders_have_proofs_for'))
             return
 
+        await asyncio.to_thread(
+            affected.sort,
+            key=lambda item: (-len(item[1]), item[0].display_name.casefold(), item[0].user_id),
+        )
         try:
-            payload = build_csv_export(
+            payload = await asyncio.to_thread(
+                build_csv_export,
                 ("user_id", "username", "display_name", "missing_gates"),
                 (
-                    (
-                        member.id,
-                        member.name,
-                        member.display_name,
-                        ", ".join(map(str, missing_gates)),
-                    )
-                    for member, missing_gates in affected
+                    (user.user_id, user.username, user.display_name, ", ".join(map(str, gates)))
+                    for user, gates in affected
                 ),
                 ctx.guild.filesize_limit,
                 "missing-stargate-proofs",
@@ -3131,8 +3167,8 @@ class NHMisc(commands.Cog):
         embed = discord.Embed(
             title=discord_text('nhmisc_achievements.missing_stargate_proofs'),
             description="\n".join(
-                discord_text('nhmisc_achievements.gates', member_id=member.id, map=', '.join(map(str, missing_gates)))
-                for member, missing_gates in preview
+                discord_text('nhmisc_achievements.gates', member_id=user.user_id, map=', '.join(map(str, missing_gates)))
+                for user, missing_gates in preview
             ),
         )
         embed.add_field(
@@ -4126,24 +4162,24 @@ class NHMisc(commands.Cog):
         holder_ids = {
             user_id for user_ids in snapshot.role_holders.values() for user_id in user_ids
         }
-        members_by_id = {member.id: member for member in guild.members}
-        if not holder_ids.issubset(members_by_id):
-            raise commands.UserFeedbackCheckFailure(
-                discord_text('nhmisc_role_analytics.discord_member_cache_changed_run_p_rolesync')
-            )
-        discord_roles_bytes = build_discord_role_backup(
+        user_names = {}
+        for index, user_id in enumerate(holder_ids, 1):
+            member = guild.get_member(user_id)
+            if member is None:
+                raise commands.UserFeedbackCheckFailure(
+                    discord_text('nhmisc_role_analytics.discord_member_cache_changed_run_p_rolesync')
+                )
+            user_names[user_id] = (member.name, member.display_name)
+            if index % MEMBER_BATCH_SIZE == 0:
+                await asyncio.sleep(0)
+        discord_roles_bytes = await asyncio.to_thread(
+            build_discord_role_backup,
             guild_id=guild.id,
             snapshot_at=snapshot.snapshot_at,
             cached_member_count=snapshot.cached_member_count,
             reported_member_count=snapshot.reported_member_count,
             role_holders=snapshot.role_holders,
-            user_names={
-                user_id: (
-                    members_by_id[user_id].name,
-                    members_by_id[user_id].display_name,
-                )
-                for user_id in holder_ids
-            },
+            user_names=user_names,
         )
         artifacts = (
             ("database.sqlite3", database_bytes),
@@ -4155,8 +4191,8 @@ class NHMisc(commands.Cog):
             )
 
         backup_id = uuid4().hex
-        database_hash = hashlib.sha256(database_bytes).hexdigest()
-        discord_roles_hash = hashlib.sha256(discord_roles_bytes).hexdigest()
+        database_hash = (await asyncio.to_thread(hashlib.sha256, database_bytes)).hexdigest()
+        discord_roles_hash = (await asyncio.to_thread(hashlib.sha256, discord_roles_bytes)).hexdigest()
         files = [
             discord.File(
                 io.BytesIO(data),
@@ -4202,7 +4238,8 @@ class NHMisc(commands.Cog):
             )
             for key in snapshot.boolean_users
         }
-        plan = build_discord_priority_plan(
+        plan = await asyncio.to_thread(
+            build_discord_priority_plan,
             snapshot,
             stored_gate_tiers=stored_gate_tiers,
             stored_boolean_users=stored_boolean_users,
@@ -4459,8 +4496,16 @@ class NHMisc(commands.Cog):
             await send_private_reply(ctx, discord_text('nhmisc_role_analytics.no_users_match_this_expression'))
             return
 
-        members = [ctx.guild.get_member(user_id) for user_id in user_ids]
-        missing_count = sum(member is None for member in members)
+        export_members = []
+        missing_count = 0
+        for index, user_id in enumerate(user_ids, 1):
+            member = ctx.guild.get_member(user_id)
+            if member is None:
+                missing_count += 1
+            else:
+                export_members.append(ExportMember(member.id, member.name, member.display_name))
+            if index % MEMBER_BATCH_SIZE == 0:
+                await asyncio.sleep(0)
         if missing_count:
             cache_summary = describe_incomplete_member_cache(ctx.guild)
             log.warning(
@@ -4480,10 +4525,6 @@ class NHMisc(commands.Cog):
                 )
             )
 
-        export_members = tuple(
-            ExportMember(member.id, member.name, member.display_name)
-            for member in members
-        )
         try:
             payload = await asyncio.to_thread(
                 build_role_export, export_members, ctx.guild.filesize_limit
@@ -6300,7 +6341,7 @@ class NHMisc(commands.Cog):
     @message_doc('nhmisc.help.nhmisc_stickyroles')
     async def nhmisc_stickyroles(self, ctx: commands.Context) -> None:
         await self._require_manage_guild(ctx)
-        role_ids = sorted(await self._sticky_roles.get_sticky_roles(ctx.guild.id))
+        role_ids = sorted(await self._manual_sticky_roles(ctx.guild))
         role_lines = [discord_text('nhmisc.configured_roles', role_ids_count=len(role_ids))]
         for role_id in role_ids[:10]:
             role = ctx.guild.get_role(role_id)
@@ -6322,6 +6363,8 @@ class NHMisc(commands.Cog):
     async def nhmisc_stickyroles_add(self, ctx: commands.Context, role: str) -> None:
         await self._require_manage_guild(ctx)
         role_id = self._parse_role_id(role)
+        if role_id in await self._moderation_sticky_roles(ctx.guild):
+            raise commands.UserFeedbackCheckFailure(discord_text('nhmisc.sticky_role_managed'))
         discord_role = ctx.guild.get_role(role_id)
         if discord_role is None:
             raise commands.UserFeedbackCheckFailure(discord_text('nhmisc.that_role_does_not_exist_on_this'))
@@ -6347,6 +6390,8 @@ class NHMisc(commands.Cog):
     async def nhmisc_stickyroles_remove(self, ctx: commands.Context, role: str) -> None:
         await self._require_manage_guild(ctx)
         role_id = self._parse_role_id(role)
+        if role_id in await self._moderation_sticky_roles(ctx.guild):
+            raise commands.UserFeedbackCheckFailure(discord_text('nhmisc.sticky_role_managed'))
         config_exists, saved_rows = await self._sticky_roles.get_role_state(
             ctx.guild.id, role_id
         )
@@ -6375,7 +6420,7 @@ class NHMisc(commands.Cog):
     @message_doc('nhmisc.help.nhmisc_stickyroles_list')
     async def nhmisc_stickyroles_list(self, ctx: commands.Context) -> None:
         await self._require_manage_guild(ctx)
-        role_ids = await self._sticky_roles.get_sticky_roles(ctx.guild.id)
+        role_ids = await self._manual_sticky_roles(ctx.guild)
         if not role_ids:
             await send_reply(ctx, discord_text('nhmisc.no_sticky_roles_are_configured_on_this'))
             return
@@ -6393,6 +6438,8 @@ class NHMisc(commands.Cog):
         orphaned_roles = await self._sticky_roles.get_orphaned_roles(
             ctx.guild.id, existing_role_ids
         )
+        managed = await self._moderation_sticky_roles(ctx.guild)
+        orphaned_roles = [row for row in orphaned_roles if row[0] not in managed]
         if not orphaned_roles:
             await send_reply(ctx, discord_text('nhmisc.no_sticky_role_db_entries_need_review'))
             return
@@ -6795,7 +6842,8 @@ class NHMisc(commands.Cog):
             return
         rows = await self._activity_store.get_emoji_report(ctx.guild.id, self._utc_today(), catalog)
         try:
-            export = build_csv_export(
+            export = await asyncio.to_thread(
+                build_csv_export,
                 [discord_text("nhmisc_activity.emoji_export_emoji"), discord_text('nhmisc_activity.emoji_id'), discord_text("nhmisc_activity.emoji_export_animated"), discord_text("nhmisc_activity.emoji_export_messages"), discord_text('nhmisc_activity.reaction_balance'), discord_text('nhmisc_activity.total_uses'),
                  discord_text('nhmisc_activity.tracking_since_utc'), discord_text('nhmisc_activity.tracking_days'), discord_text('nhmisc_activity.uses_per_day')],
                 ((row.usage.emoji.name, str(row.usage.emoji_id), row.usage.emoji.animated,
@@ -7072,6 +7120,7 @@ class NHMisc(commands.Cog):
     async def on_member_remove(self, member: discord.Member) -> None:
         """Snapshot configured sticky roles when a member leaves."""
         configured_roles = await self._sticky_roles.get_sticky_roles(member.guild.id)
+        configured_roles = configured_roles | await self._moderation_sticky_roles(member.guild)
         if not configured_roles:
             await self._send_sticky_debug_log(
                 member.guild,
@@ -7121,9 +7170,12 @@ class NHMisc(commands.Cog):
             )
             return
 
-        configured_role_ids = await self._sticky_roles.get_sticky_roles(member.guild.id)
+        configured = await self._sticky_roles.get_sticky_roles(member.guild.id)
+        managed = await self._moderation_sticky_roles(member.guild)
+        current_role_ids = {role.id for role in member.roles}
+        pending = (saved_role_ids & (configured | managed)) - current_role_ids
         roles: list[discord.Role] = []
-        for role_id in sorted(saved_role_ids & configured_role_ids):
+        for role_id in sorted(pending, key=lambda rid: (rid not in managed, rid)):
             role = member.guild.get_role(role_id)
             if role is not None and self._can_restore_role(member.guild, role):
                 roles.append(role)
@@ -7146,25 +7198,17 @@ class NHMisc(commands.Cog):
             return
 
         result = "restored"
-        try:
-            for role in roles:
-                await for_bot(self.bot).run(
-                    Priority.BACKGROUND, member.add_roles, role, reason=discord_text('nhmisc.restoring_sticky_roles'),
-                )
-        except discord.Forbidden:
-            result = discord_text('nhmisc.failed_missing_permissions')
-            log.warning(
-                "Missing permissions to restore sticky roles for member %s in guild %s",
-                member.id,
-                member.guild.id,
-            )
-        except discord.HTTPException:
-            result = discord_text('nhmisc.failed_discord_api_error')
-            log.exception(
-                "Failed to restore sticky roles for member %s in guild %s",
-                member.id,
-                member.guild.id,
-            )
+        for role in roles:
+            try:
+                await self._restore_sticky_role(member, role, managed=role.id in managed)
+            except discord.Forbidden:
+                result = discord_text('nhmisc.failed_missing_permissions')
+                log.warning("Missing permissions to restore role %s for member %s in guild %s",
+                            role.id, member.id, member.guild.id)
+            except discord.HTTPException:
+                result = discord_text('nhmisc.failed_discord_api_error')
+                log.exception("Failed to restore role %s for member %s in guild %s",
+                              role.id, member.id, member.guild.id)
         await self._send_sticky_debug_log(
             member.guild,
             (
@@ -7179,6 +7223,26 @@ class NHMisc(commands.Cog):
                 )
             ),
         )
+
+    async def _restore_sticky_role(self, member: discord.Member, role: discord.Role, *, managed: bool) -> None:
+        restore = nullcontext()
+        if managed:
+            moderation = self.bot.get_cog("NHModeration")
+            if moderation is None or await self.bot.cog_disabled_in_guild(moderation, member.guild):
+                return
+            restore = moderation.sanctions.events.sticky_restore(member, role.id)
+        with restore:
+            await for_bot(self.bot).run(
+                Priority.ENFORCEMENT if managed else Priority.BACKGROUND,
+                member.add_roles, role, reason=discord_text('nhmisc.restoring_sticky_roles'),
+            )
+        if managed:
+            try:
+                await moderation.sanctions.presence(member, joined=True, restored_role_id=role.id)
+            except Exception:
+                # A ledger error after a successful grant must not block the remaining roles
+                log.exception("Failed to record restored role %s for member %s in guild %s",
+                              role.id, member.id, member.guild.id)
 
     @commands.Cog.listener()
     async def on_guild_role_delete(self, role: discord.Role) -> None:
@@ -7210,6 +7274,8 @@ class NHMisc(commands.Cog):
             role.guild.id, role.id
         )
         if not config_exists and saved_rows == 0:
+            return
+        if role.id in await self._moderation_sticky_roles(role.guild):
             return
 
         channel = await self._private_error_channel(role.guild)
@@ -7468,13 +7534,23 @@ class NHMisc(commands.Cog):
     async def on_role_analytics_ready(self) -> None:
         self._role_analytics.invalidate_all_verified_member_caches()
 
+    async def _receive_private_message(self, message: discord.Message) -> None:
+        menu = getattr(self, "_dm_menu", None)
+        if menu is None:
+            menu = self._dm_menu = DMMenu(self.bot)
+        await menu.on_message(message)
+
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message) -> None:
-        """Passively collect message activity counters."""
+        """Route direct messages and collect server message activity."""
+        if message.author.bot or message.webhook_id is not None:
+            return
         guild = message.guild
         if guild is None:
-            return
-        if message.author.bot or message.webhook_id is not None:
+            if isinstance(message.channel, discord.DMChannel) and message.type in {
+                discord.MessageType.default, discord.MessageType.reply,
+            }:
+                await self._receive_private_message(message)
             return
         try:
             if self._bot_proxy is not None:
@@ -8254,6 +8330,9 @@ class NHMisc(commands.Cog):
                 continue
 
             command, _, argument = _parse_sticky_db_decision(message.content)
+            if role_id in await self._moderation_sticky_roles(guild):
+                await for_bot(self.bot).send_message(Priority.REPLY, channel, discord_text('nhmisc.sticky_role_managed'))
+                break
             if command == "remove" and not argument:
                 config_removed, rows_removed = await self._sticky_roles.remove_sticky_role(
                     guild.id, role_id
@@ -8331,6 +8410,9 @@ class NHMisc(commands.Cog):
             await for_bot(self.bot).send_message(Priority.REPLY, channel, discord_text('nhmisc.replacement_role_has_the_same_id_no'))
             return
 
+        if new_role_id in await self._moderation_sticky_roles(guild):
+            await for_bot(self.bot).send_message(Priority.REPLY, channel, discord_text('nhmisc.sticky_role_managed'))
+            return
         new_role = guild.get_role(new_role_id)
         if new_role is None:
             await for_bot(self.bot).send_message(Priority.REPLY, channel, discord_text('nhmisc.replacement_role_does_not_exist_on_this'))

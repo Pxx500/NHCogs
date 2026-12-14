@@ -23,7 +23,11 @@ Start with a private review destination and run `doctor` before enabling enforce
 [p]honeypot doctor
 ```
 
-The bot needs View Channel, Send Messages, Embed Links, and Manage Messages where it detects or deletes messages. Review requires Read Message History, Attach Files, Create Public Threads, Send Messages in Threads, and Manage Threads. Enable Ban Members, Kick Members, Manage Roles, or Manage Channels only for features that use them. Keep the bot's role above punishment roles and targets. GIF and manual mutes require Red's core `Mutes` cog and its configured mute role.
+The bot needs View Channel, Send Messages, Embed Links, and Manage Messages where it detects or deletes messages. Review requires Read Message History, Attach Files, Create Public Threads, Send Messages in Threads, and Manage Threads. Enable Ban Members, Kick Members, Manage Roles, or Manage Channels only for features that use them. Keep the bot's role above punishment roles and targets.
+
+Honeypot's kicks, bans, role mutes and kick-avoidance warnings use NHModeration. Activate NHModeration's case store for the server before enabling these actions. Configure the shared mute role with `[p]nhmod mute role` to enable manual and GIF detector mutes. The temporary review containment role set with `[p]honeypot punishment mute_role` is separate. Run `[p]honeypot doctor` to check availability and role configuration.
+
+Manual punishments still require private evidence to be saved before the source message is deleted or the punishment is applied. When the automated kick-avoidance warning option is enabled, a confirmed departure before the kick records a zero-point warning instead of a successful kick. JoinWatch stores the resulting NHModeration case number on its incident.
 
 Enable the privileged Server Members and Message Content intents. Configure technical error reporting through the shared `[p]nhcogs errors` commands in the [shared README](../README.md).
 
@@ -244,7 +248,7 @@ Groups: `[p]honeypot gifdetector`, `[p]honeypot gifdetector channel`, `[p]honeyp
 
 Monitors configured channels and their threads. Recognizes GIF uploads and links, Discord GIF embeds, supported Tenor/Giphy transcodes, and verified animated WebP, PNG/APNG, and AVIF images. Ordinary MP4 files are allowed. Bots, webhooks, and protected moderators are ignored. Historical message edits older than 30 days are ignored.
 
-Only one animation runs per server. Other interceptions use the static warning and the same retention. Zero retention deletes the source immediately. Animated impact deletes the source and leaves an explosion for three seconds. Static warnings last at least five seconds and never disappear before the source. Burst counters reset on reload. GIF mutes use core `Mutes`, without switching to another punishment on failure.
+Only one animation runs per server. Other interceptions use the static warning and the same retention. Zero retention deletes the source immediately. Animated impact deletes the source and leaves an explosion for three seconds. Static warnings last at least five seconds and never disappear before the source. Burst counters reset on reload. NHModeration applies GIF mutes using the configured server mute role. A failed mute ends the attempt.
 
 ### Statistics and configuration
 
@@ -288,7 +292,7 @@ Groups: `[p]honeypot debug`, `[p]honeypot debug imagescan`
 
 ## Stored data
 
-Settings and counters are per server. Cases, operations, first-observed senders, and the message registry use local SQLite storage. The registry retains observed message IDs, dates, author IDs, pin state, and optional spam fingerprints for 14 days, without content or attachments. Purge uses observed IDs, not history scans. Separate `[p]cleanup` commands are documented in their [own README](../cleanup/README.md).
+Settings and counters are per server. Cases, operations, first-observed senders, and the message registry use local SQLite storage. The registry retains observed message IDs, dates, author IDs, pin state, and optional spam fingerprints for 14 days, without content or attachments. Purge uses observed IDs, not history scans. The [NHModeration cleanup commands](../nhmoderation/README.md#cleanup) use the same registry.
 
 Captured case files are temporary. Selected TP and FP reference samples are retained separately until explicitly removed. The reference dataset has no automatic expiry and is not included in case or user-data deletion. Ordinary Red user requests, including strict-user mode, remove optional account and activity snapshots while retaining necessary moderation cases, evidence, restrictions, IDs, and pending actions. Explicit owner or deleted-account requests retain the stronger deletion path. Guild removal follows the existing registry, case, evidence, and JoinWatch cleanup. Unavailable Discord deletions remain queued for retry. Developers declare channel routing in [channel_routing.py](channel_routing.py).
 

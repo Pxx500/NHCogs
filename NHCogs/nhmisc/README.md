@@ -5,6 +5,10 @@
 `[p]` means your bot prefix. If your bot prefix is `!`, then `[p]nhmisc log`
 is typed as `!nhmisc log`.
 
+## Direct messages
+
+Send the bot a direct message to open the DM Menu. Choose **Report** to start a private server report with NHModeration. You can use the message that opened the menu or write a new draft. Drafts are shared with moderators only after you preview them and select **Submit**. The menu and report drafts expire after five minutes of inactivity.
+
 ## Installation
 
 ```ini
@@ -389,6 +393,11 @@ member.
 
 Sticky roles remember selected roles when a member leaves and restore them when the
 member rejoins. Roles are stored by Discord role ID, so role name changes do not matter.
+
+NHModeration manages its server mute and voice ban roles through `[p]nhmod mute`.
+NHMisc saves and restores them automatically, once per role, before ordinary sticky roles.
+The manual list, count and database scan exclude those roles. Selecting an existing sticky role
+in NHModeration removes its manual configuration and preserves saved member assignments.
 
 ```ini
 [p]nhmisc stickyroles add @Role
@@ -899,9 +908,6 @@ role IDs, timestamps, state, and optional proof-message IDs. Role synchronizatio
 this data to keep bound achievement roles and Gate progression consistent. It does not
 store message content or usernames. Deleting an achievement permanently removes its
 definition and all associated award records.
-
-The cleanup commands do not add an NHMisc database. They delegate to Honeypot,
-which owns its 14-day Gateway-observed message registry and its privacy deletion.
 
 Operational error records store the guild, source, action, bounded error summary,
 exception type, first and last occurrence times, occurrence count, failure fingerprint,

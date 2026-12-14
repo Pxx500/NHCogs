@@ -13,7 +13,7 @@ from types import MappingProxyType
 from uuid import uuid4
 
 from NHCogs.messages import message as msg
-from NHCogs.storage import SQLiteConnectionManager
+from NHCogs.storage import SQLiteConnectionManager, SQLiteStore
 
 from .arguments import ArgumentSignatureError, argument_signature
 from .preview import preview_links
@@ -188,18 +188,12 @@ def _required_timestamp(value: str | None, field: str) -> datetime:
     return parsed
 
 
-class CustomCommandCatalog:
+class CustomCommandCatalog(SQLiteStore):
     """Authoritative transaction owner for custom command definitions."""
 
     def __init__(self, database_path: Path):
         self._database_path = Path(database_path)
         self._db = SQLiteConnectionManager(self._database_path)
-
-    def open(self) -> None:
-        self._db.open()
-
-    def close(self) -> None:
-        self._db.close()
 
     async def initialize(self) -> None:
         await asyncio.to_thread(self._initialize_sync)

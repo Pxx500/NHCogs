@@ -26,8 +26,6 @@
   "commands_and_controls.member_action_none": "Member action: None",
   "commands_and_controls.messages_in_the_manual_evidence_channel_cannot": "Messages in the manual evidence channel cannot be punished here, so the source message was not deleted",
   "commands_and_controls.messages_in_the_manual_evidence_channel_cannot_2": "Messages in the manual evidence channel cannot be punished here",
-  "commands_and_controls.modlog_failed_after_manual": "ModLog failed after manual {kind}",
-  "commands_and_controls.modlog_failed_after_manual_mute": "ModLog failed after manual mute",
   "commands_and_controls.mute": "Mute",
   "commands_and_controls.mute_duration": "Mute duration",
   "commands_and_controls.mute_duration_must_not_exceed_28_days": "Mute duration must not exceed 28 days",

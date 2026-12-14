@@ -71,6 +71,7 @@ class OperationOutcome:
     resolve_failure_on_first_attempt: bool = False
     error: Exception | None = None
     terminal_failure: bool = False
+    reopen_moderator_case: bool = False
 
 
 @dataclass(frozen=True)

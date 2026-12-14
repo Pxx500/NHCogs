@@ -184,7 +184,7 @@ class GitHubTicketsStoreTests(unittest.IsolatedAsyncioTestCase):
             ),
             (100,),
         )
-        with closing(store_module.connect(self.path)) as connection:
+        with closing(sqlite3.connect(self.path)) as connection:
             remaining_links = connection.execute(
                 """
                 SELECT COUNT(*)
@@ -363,6 +363,12 @@ class GitHubTicketsStoreTests(unittest.IsolatedAsyncioTestCase):
             (103, 101, 102, 104, 101),
         )
 
+        self.store.open()
+        self.addCleanup(self.store.close)
+        for _ in range(2):
+            self.assertEqual(
+                await self.store.candidate_history(target.ticket_id, (103, 101, 102, 104)), histories
+            )
         self.assertEqual(tuple(item.user_id for item in histories), (103, 101, 102, 104))
         by_user_id = {item.user_id: item for item in histories}
         self.assertEqual(by_user_id[101].active_assignment_count, 1)
@@ -805,7 +811,6 @@ class GitHubTicketsStoreTests(unittest.IsolatedAsyncioTestCase):
         await self.store.initialize()
         entered = threading.Event()
         proceed = threading.Event()
-        real_connect = self.store._connect
 
         class PausingCommitConnection(sqlite3.Connection):
             def commit(self):
@@ -813,7 +818,7 @@ class GitHubTicketsStoreTests(unittest.IsolatedAsyncioTestCase):
                 entered.set()
                 proceed.wait(5)
 
-        self.store._connection_factory = lambda path, **kwargs: sqlite3.connect(
+        self.store._db.connection_factory = lambda path, **kwargs: sqlite3.connect(
             path, factory=PausingCommitConnection, **kwargs
         )
         save_task = asyncio.create_task(
@@ -827,8 +832,7 @@ class GitHubTicketsStoreTests(unittest.IsolatedAsyncioTestCase):
             )
         )
         await asyncio.to_thread(entered.wait, 5)
-        self.store._connection_factory = sqlite3.connect
-        self.store._connect = real_connect
+        self.store._db.connection_factory = sqlite3.connect
 
         save_task.cancel()
         await asyncio.sleep(0)

@@ -28,6 +28,46 @@ class RoleAnalyticsStoreTests(unittest.IsolatedAsyncioTestCase):
         )
         await self.store.initialize()
 
+    async def test_buffered_role_events_keep_order_across_reads_and_restart(self):
+        self.store.open(flush_interval=60)
+        self.addAsyncCleanup(self.store.close)
+        generation = await self.store.next_generation(123)
+        await self.store.write_generation(123, generation, [])
+        await self.store.activate_generation(123, generation, 0)
+        statements = []
+        with self.store._db.connection() as db:
+            db.set_trace_callback(statements.append)
+        member = role_analytics_store.MemberSnapshot(1, False, (10, 20))
+        await self.store.replace_member(123, member, generation)
+        await self.store.remove_member(123, 1, generation)
+        await self.store.replace_member(123, member, generation)
+        await self.store.remove_role(123, 10, generation)
+        self.assertNotIn("COMMIT", statements)
+        self.assertEqual(await self.store.count_matching(123, "1", ()), 1)
+        self.assertEqual(statements.count("COMMIT"), 1)
+        self.assertEqual(await self.store.ready_role_roster(123, [10, 20]), ({1}, {10: set(), 20: {1}}))
+        await self.store.remove_member(123, 1, generation)
+        await self.store.close()
+        self.store.open(flush_interval=60)
+        self.assertEqual(await self.store.count_matching(123, "1", ()), 0)
+
+    async def test_missing_generation_cannot_block_other_guilds_or_shutdown(self):
+        self.store.open(flush_interval=60)
+        self.addAsyncCleanup(self.store.close)
+        generation = await self.store.next_generation(123)
+        await self.store.write_generation(123, generation, [])
+        await self.store.activate_generation(123, generation, 0)
+        member = role_analytics_store.MemberSnapshot(1, False, (10,))
+        await self.store.replace_member(123, member, generation)
+        for operation, argument in (
+            (self.store.replace_member, member),
+            (self.store.remove_member, 1),
+            (self.store.remove_role, 10),
+        ):
+            with self.assertRaises(role_analytics_store.AnalyticsUnavailableError):
+                await operation(456, argument)
+        self.assertEqual(await self.store.count_matching(123, "1", ()), 1)
+
     async def test_unknown_guild_starts_disabled_without_an_active_generation(self):
         state = await self.store.get_state(123)
 

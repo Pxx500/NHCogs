@@ -11,6 +11,7 @@ from unittest import mock
 import tests.operations.test_moderation as moderation_fixtures
 import tests.operations.test_role_apply as role_fixtures
 from tests.harness import _Bot, _isolated_honeypot_modules, _operational_support
+from tests.honeypot_sanction_fakes import unknown_member
 
 
 class HoneypotIntentSafetyTests(unittest.IsolatedAsyncioTestCase):
@@ -72,11 +73,13 @@ class HoneypotIntentSafetyTests(unittest.IsolatedAsyncioTestCase):
         with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
             now = datetime.now(timezone.utc)
             bot = self._bot_with_missing_intents()
-            guild = SimpleNamespace(id=10, get_member=lambda _user: None, ban=mock.AsyncMock())
+            guild = SimpleNamespace(
+                id=10, get_member=lambda _user: None, ban=mock.AsyncMock(),
+                fetch_member=mock.AsyncMock(side_effect=unknown_member(honeypot.discord)),
+            )
             bot.get_guild = lambda _guild: guild
             cog = honeypot.Honeypot(bot, _operational_support())
             cog.config = moderation_fixtures._Config({"dry_run": False})
-            cog._get_user_or_object = mock.AsyncMock(return_value=SimpleNamespace(id=20))
             cog._finish_case_review_if_ready = mock.AsyncMock()
             effects = import_module(f"{honeypot.__package__}.effects")
 

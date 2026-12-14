@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from .models import ProjectedAction, StoredObservation
 
 CORRELATION_WINDOW = timedelta(minutes=5)
-PROJECTION_VERSION = 3
+PROJECTION_VERSION = 4
 BAN_ACTIONS = {"ban", "hackban", "tempban"}
 ATTRIBUTION_SOURCE_PRIORITY = {
     "nhmoderation": 4,
@@ -88,7 +88,7 @@ def _best_attribution(
         if kind == "automation":
             return None, "automation", "explicit"
         if kind in {"human_direct", "automation_assisted"} and moderator is not None:
-            confidence = "explicit" if item.source_kind == "red_modlog" else "audit"
+            confidence = "explicit" if item.source_kind in {"red_modlog", "nhmoderation"} else "audit"
             return moderator, kind, confidence
         if kind in {"human_direct", "automation_assisted"} and item.executor_user_id is not None:
             return item.executor_user_id, kind, "audit"
@@ -105,7 +105,7 @@ def _project_action(
     richest = sorted(
         observations,
         key=lambda item: (
-            item.source_kind == "red_modlog",
+            item.source_kind in {"red_modlog", "nhmoderation"},
             item.reason is not None,
             item.expiry_at is not None,
         ),
@@ -219,6 +219,20 @@ def _index_by_target(
     return by_target, ban_keys, unban_keys
 
 
+def _anonymous_actions(observations: list[StoredObservation], used: set[int]) -> list[ProjectedAction]:
+    actions = []
+    anonymous: defaultdict[int, list[StoredObservation]] = defaultdict(list)
+    for item in observations:
+        if item.anonymous_group is not None:
+            anonymous[item.anonymous_group].append(item)
+            used.add(item.observation_id)
+    for group in anonymous.values():
+        anchor = min(group, key=lambda item: {"softban": 0, "tempban": 1}.get(item.action_hint, 2))
+        kind = "ban" if anchor.action_hint == "hackban" else anchor.action_hint
+        actions.append(_project_action(anchor, [item for item in group if item is not anchor], kind))
+    return actions
+
+
 def project_actions(observations: list[StoredObservation]) -> list[ProjectedAction]:
     ordered = sorted(
         observations,
@@ -228,8 +242,9 @@ def project_actions(observations: list[StoredObservation]) -> list[ProjectedActi
 
     used: set[int] = set()
     actions: list[ProjectedAction] = []
+    actions.extend(_anonymous_actions(ordered, used))
 
-    for softban in (item for item in ordered if item.action_hint == "softban"):
+    for softban in (item for item in ordered if item.action_hint == "softban" and item.observation_id not in used):
         target_items = (
             by_target[softban.target_user_id]
             if softban.target_user_id is not None
@@ -283,7 +298,7 @@ def project_actions(observations: list[StoredObservation]) -> list[ProjectedActi
             and _same_transition(anchor, item, opposite_keys)
         ]
         evidence = []
-        for source_kind in ("red_modlog", "discord_audit", "discord_gateway", "discord_ban_snapshot"):
+        for source_kind in ("nhmoderation", "red_modlog", "discord_audit", "discord_gateway", "discord_ban_snapshot"):
             source_candidates = [item for item in candidates if item.source_kind == source_kind]
             if source_candidates:
                 if source_kind in {"discord_gateway", "discord_ban_snapshot"}:

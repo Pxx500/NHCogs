@@ -20,7 +20,7 @@ from pathlib import Path
 from time import perf_counter
 
 import discord
-from redbot.core import commands, modlog
+from redbot.core import commands
 from redbot.core.utils.chat_formatting import box
 
 from NHCogs.command_reply import send_private_reply, send_reply
@@ -50,6 +50,7 @@ from .effects import (
     EffectStatus,
     ModerationEffectResult,
     ModerationOrigin,
+    member_is_absent,
 )
 from .intent_backlog import REPLAY_ADMITTED_AT
 from .message_registry import MESSAGE_REGISTRY_RETENTION_DAYS, MessageRecord
@@ -277,10 +278,6 @@ def _dry_run_label(cog, action: str) -> str:
     if action == "kick":
         return discord_text("honeypot_detection.moderation.dry_run_i_would_kick_this_member")
     return discord_text("honeypot_detection.moderation.dry_run_i_would_not_take_action")
-
-
-def _ban_delete_message_seconds() -> int:
-    return 0
 
 
 def _missing_action_permission(cog, guild: discord.Guild, action: str) -> str | None:
@@ -628,6 +625,7 @@ async def _settle_detection_operation_failure(
         retry_at,
         result=outcome.result,
         terminal_failure=outcome.terminal_failure,
+        reopen_moderator_case=outcome.reopen_moderator_case,
     )
     if failure and snapshot is not None:
         await cog._record_operational_failure(
@@ -639,7 +637,7 @@ async def _settle_detection_operation_failure(
             attempts=operation.attempts,
             terminal=retry_at is None,
         )
-    if operation.operation_type == OperationType.ROLE_APPLY:
+    if operation.operation_type == OperationType.ROLE_APPLY or failure and outcome.reopen_moderator_case:
         await review_publication._case_review_rerender_safely(cog, operation.case_id)
     if operation.operation_type == OperationType.ROLE_APPLY and snapshot is not None:
         failed_guild = cog.bot.get_guild(snapshot.case.guild_id)
@@ -1605,17 +1603,16 @@ async def _execute_action(
     cog,
     guild: discord.Guild,
     member: discord.Member | discord.User | discord.Object,
-    created_at: datetime,
     settings: GuildSettings,
     *,
+    request_id: str,
     reason: str,
     origin: ModerationOrigin,
     action: str | None = None,
     moderator: discord.Member | discord.User | discord.Object | None = None,
+    confirmed_absent: bool = False,
 ) -> ModerationEffectResult:
-    """Execute the configured action (kick/ban) against a guild member.
-    Return the effect outcome, including whether the punishment itself succeeded.
-    """
+    """Execute the configured action and record it through NHModeration."""
     action = action or (
         settings.action.value if settings.action is not None else None
     )
@@ -1631,6 +1628,13 @@ async def _execute_action(
             None,
             EffectStatus.PLANNED,
         )
+    sanctions = cog.sanctions
+    if sanctions is None or not sanctions.enabled(guild.id):
+        return ModerationEffectResult(
+            None, discord_text("honeypot.sanctions_unavailable"), EffectStatus.FAILED
+        )
+    if action == "kick" and confirmed_absent:
+        return await _kick_avoidance(cog, guild, member.id, settings, request_id=request_id, moderator=moderator)
     missing_permission = cog._missing_action_permission(guild, action)
     if missing_permission is not None:
         await cog._increment_stat(guild, "failed_actions")
@@ -1639,95 +1643,46 @@ async def _execute_action(
             missing_permission,
             EffectStatus.FAILED,
         )
+    _activate_forward_purge(cog, guild.id, member.id, settings.purge_forward_seconds)
     try:
-        if action == "kick":
-            _activate_forward_purge(
-                cog,
-                guild.id,
-                member.id,
-                settings.purge_forward_seconds,
-            )
-            try:
-                await for_bot(cog.bot).run(Priority.ENFORCEMENT, member.kick, reason=reason)
-            except discord.NotFound:
-                if cog._automated_kick_fail_warning_enabled(
-                    settings.automated_kick_fail_warning
-                ):
-                    cog._deactivate_forward_purge(guild.id, member.id)
-                    label, failed_message = await cog._create_kick_fail_warning(
-                        guild, member.id
-                    )
-                    return ModerationEffectResult(
-                        label,
-                        failed_message,
-                        EffectStatus.FAILED,
-                        retry_disposition=EffectRetryDisposition.TERMINAL,
-                    )
-                raise
-            await cog._increment_stat(guild, "kicked")
-        elif action == "ban":
-            _activate_forward_purge(
-                cog,
-                guild.id,
-                member.id,
-                settings.purge_forward_seconds,
-            )
-            delete_message_seconds = cog._ban_delete_message_seconds()
-            member_ban = getattr(member, "ban", None)
-            if callable(member_ban):
-                await for_bot(cog.bot).run(Priority.ENFORCEMENT, member_ban,
-                    reason=reason,
-                    delete_message_seconds=delete_message_seconds,
-                )
-            else:
-                await for_bot(cog.bot).run(Priority.ENFORCEMENT, guild.ban,
-                    member,
-                    reason=reason,
-                    delete_message_seconds=delete_message_seconds,
-                )
-            cog._schedule_post_ban_sweep(guild, member.id)
-            daily_metric = (
-                "automated_bans"
-                if origin is ModerationOrigin.AUTOMATIC
-                else "manual_bans"
-            )
-            await cog._record_daily_stat(
-                guild,
-                datetime.now(timezone.utc),
-                daily_metric,
-            )
-            await cog._increment_stat(guild, "banned")
-    except discord.HTTPException as e:
+        number = await sanctions.execute(
+            guild=guild, target=member, actor=moderator or guild.me, action=action,
+            reason=reason, request_id=request_id,
+        )
+    except commands.UserFeedbackCheckFailure as error:
         cog._deactivate_forward_purge(guild.id, member.id)
+        if action == "kick" and member_is_absent(error):
+            return await _kick_avoidance(cog, guild, member.id, settings, request_id=request_id, moderator=moderator)
         await cog._increment_stat(guild, "failed_actions")
-        return ModerationEffectResult(
-            None,
-            discord_text("honeypot_detection.moderation.action_failed") + box(str(e), lang="py"),
-            EffectStatus.FAILED,
+        if isinstance(error, sanctions.Unconfirmed):
+            return ModerationEffectResult(None, str(error), EffectStatus.UNCONFIRMED)
+        retry = (EffectRetryDisposition.TERMINAL if isinstance(error, sanctions.Rejected)
+                 else EffectRetryDisposition.RETRYABLE)
+        return ModerationEffectResult(None, str(error), EffectStatus.FAILED, retry_disposition=retry)
+    except Exception:
+        cog._deactivate_forward_purge(guild.id, member.id)
+        raise
+    if action == "ban":
+        cog._schedule_post_ban_sweep(guild, member.id)
+        await cog._record_daily_stat(
+            guild, datetime.now(timezone.utc),
+            "automated_bans" if origin is ModerationOrigin.AUTOMATIC else "manual_bans",
         )
-    modlog_failed = False
-    try:
-        await modlog.create_case(
-            cog.bot,
-            guild,
-            created_at,
-            action_type=action,
-            user=member,
-            moderator=moderator or guild.me,
-            reason=reason,
-        )
-    except Exception as error:
-        log.exception("Failed to create modlog case in _execute_action")
-        await cog._support.report_operational_error(
-            guild_id=guild.id, source="Honeypot", action="create moderation log case", error=error
-        )
-        modlog_failed = True
-    label = discord_text("honeypot_detection.moderation.the_member_has_been_kicked") if action == "kick" else discord_text("honeypot_detection.moderation.the_member_has_been_banned")
+    await cog._increment_stat(guild, "kicked" if action == "kick" else "banned")
+    key = "the_member_has_been_kicked" if action == "kick" else "the_member_has_been_banned"
     return ModerationEffectResult(
-        label,
-        None,
-        EffectStatus.SUCCEEDED,
-        modlog_failed=modlog_failed,
+        discord_text(f"honeypot_detection.moderation.{key}"), None,
+        EffectStatus.SUCCEEDED, case_number=number,
+    )
+
+
+async def _kick_avoidance(cog, guild, user_id, settings, *, request_id, moderator) -> ModerationEffectResult:
+    if settings.automated_kick_fail_warning:
+        return await cog._create_kick_fail_warning(
+            guild, user_id, request_id=request_id, moderator=moderator,
+        )
+    return ModerationEffectResult(
+        discord_text("honeypot.sanction_member_absent"), None, EffectStatus.KICK_MISSING,
     )
 
 

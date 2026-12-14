@@ -12,12 +12,12 @@ from unittest import mock
 from tests.detection_case_fixtures import publish_primary
 from tests.harness import (
     DetectionPipelineTestCase,
-    _Bot,
     _isolated_honeypot_modules,
     _mapping_get_raw,
     _operational_support,
     active_case,
 )
+from tests.honeypot_sanction_fakes import SanctionBot, unknown_member
 
 
 def _effect_result(honeypot, label, failed_message=None):
@@ -33,7 +33,7 @@ class DetectionActionTests(DetectionPipelineTestCase):
     async def test_malformed_dry_run_setting_does_not_suppress_source_deletion(self):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                bot = _Bot()
+                bot = SanctionBot()
                 bot.cog_disabled_in_guild = mock.AsyncMock(return_value=False)
                 bot.owner_ids = set()
                 bot.is_mod = mock.AsyncMock(return_value=False)
@@ -78,7 +78,7 @@ class DetectionActionTests(DetectionPipelineTestCase):
     async def test_malformed_dry_run_setting_does_not_suppress_kick(self):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                bot = _Bot()
+                bot = SanctionBot()
                 bot.cog_disabled_in_guild = mock.AsyncMock(return_value=False)
                 bot.owner_ids = set()
                 bot.is_mod = mock.AsyncMock(return_value=False)
@@ -124,7 +124,7 @@ class DetectionActionTests(DetectionPipelineTestCase):
                 message.author.kick = mock.AsyncMock()
                 message.guild.get_member = lambda user_id: message.author
                 bot.get_guild = lambda guild_id: message.guild
-                honeypot.modlog.create_case = mock.AsyncMock()
+
 
                 await cog.on_message(message)
 
@@ -134,7 +134,7 @@ class DetectionActionTests(DetectionPipelineTestCase):
         with TemporaryDirectory() as directory:
             data_path = Path(directory)
             with _isolated_honeypot_modules(data_path) as honeypot:
-                cog = honeypot.Honeypot(_Bot(), _operational_support())
+                cog = honeypot.Honeypot(SanctionBot(), _operational_support())
                 await asyncio.to_thread(cog._case_store.initialize)
                 message = self._message(honeypot, attachment_count=0)
                 role = SimpleNamespace(id=55)
@@ -174,7 +174,7 @@ class DetectionActionTests(DetectionPipelineTestCase):
     async def test_message_is_contained_while_old_moderator_effect_is_in_flight(self):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                cog = honeypot.Honeypot(_Bot(), _operational_support())
+                cog = honeypot.Honeypot(SanctionBot(), _operational_support())
                 await asyncio.to_thread(cog._case_store.initialize)
                 first = self._message(
                     honeypot, attachment_count=0, message_id=299
@@ -231,7 +231,7 @@ class DetectionActionTests(DetectionPipelineTestCase):
     async def test_multiple_signals_execute_only_one_ban(self):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                cog = honeypot.Honeypot(_Bot(), _operational_support())
+                cog = honeypot.Honeypot(SanctionBot(), _operational_support())
                 await asyncio.to_thread(cog._case_store.initialize)
                 message = self._message(honeypot, attachment_count=4)
                 message.author.ban = mock.AsyncMock()
@@ -247,11 +247,10 @@ class DetectionActionTests(DetectionPipelineTestCase):
                 self._configure_public_boundary(cog, config)
                 cog._spam_suspicion_reasons = mock.AsyncMock(return_value=["duplicate"])
                 cog._missing_action_permission = mock.Mock(return_value=None)
-                cog._ban_delete_message_seconds = mock.Mock(return_value=0)
                 cog._schedule_post_ban_sweep = mock.Mock()
                 cog._scan_all_case_message_images = mock.AsyncMock()
                 cog._publish_detection_case = mock.AsyncMock()
-                honeypot.modlog.create_case = mock.AsyncMock()
+
 
                 await cog.on_message(message)
 
@@ -267,7 +266,7 @@ class DetectionActionTests(DetectionPipelineTestCase):
     async def test_automatic_ban_case_projection_catches_up_after_early_publication(self):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                cog = honeypot.Honeypot(_Bot(), _operational_support())
+                cog = honeypot.Honeypot(SanctionBot(), _operational_support())
                 await asyncio.to_thread(cog._case_store.initialize)
                 message = self._message(
                     honeypot,
@@ -296,9 +295,8 @@ class DetectionActionTests(DetectionPipelineTestCase):
                     return_value=["Matched suspicious content rule"]
                 )
                 cog._missing_action_permission = mock.Mock(return_value=None)
-                cog._ban_delete_message_seconds = mock.Mock(return_value=0)
                 cog._schedule_post_ban_sweep = mock.Mock()
-                honeypot.modlog.create_case = mock.AsyncMock()
+
 
                 action_started = asyncio.Event()
                 release_action = asyncio.Event()
@@ -423,7 +421,7 @@ class DetectionActionTests(DetectionPipelineTestCase):
                         side_effect=honeypot.discord.NotFound("not banned")
                     ),
                 )
-                bot = _Bot()
+                bot = SanctionBot()
                 bot.get_guild = lambda guild_id: guild
                 cog = honeypot.Honeypot(bot, _operational_support())
                 cog.config = SimpleNamespace(
@@ -507,16 +505,15 @@ class DetectionActionTests(DetectionPipelineTestCase):
     async def test_automatic_ban_uses_persisted_id_when_member_cache_misses(self):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                target = SimpleNamespace(id=20)
                 guild = SimpleNamespace(
                     id=100,
                     me=SimpleNamespace(id=1),
                     get_member=lambda user_id: None,
+                    fetch_member=mock.AsyncMock(side_effect=unknown_member(honeypot.discord)),
                     ban=mock.AsyncMock(),
                 )
-                bot = _Bot()
+                bot = SanctionBot()
                 bot.get_guild = lambda guild_id: guild
-                bot.fetch_user = mock.AsyncMock(return_value=target)
                 cog = honeypot.Honeypot(bot, _operational_support())
                 await asyncio.to_thread(cog._case_store.initialize)
                 message = self._message(honeypot, attachment_count=0)
@@ -531,16 +528,15 @@ class DetectionActionTests(DetectionPipelineTestCase):
                 cog._is_forward_purge_active.return_value = False
                 cog._spam_suspicion_reasons = mock.AsyncMock(return_value=["duplicate"])
                 cog._missing_action_permission = mock.Mock(return_value=None)
-                cog._ban_delete_message_seconds = mock.Mock(return_value=0)
                 cog._schedule_post_ban_sweep = mock.Mock()
                 cog._scan_all_case_message_images = mock.AsyncMock()
                 cog._publish_detection_case = mock.AsyncMock()
-                honeypot.modlog.create_case = mock.AsyncMock()
+
 
                 await cog.on_message(message)
 
                 guild.ban.assert_awaited_once()
-                self.assertIs(guild.ban.await_args.args[0], target)
+                self.assertEqual(guild.ban.await_args.args[0].id, message.author.id)
                 case_id = cog._publish_detection_case.await_args_list[0].args[0]
                 snapshot = await asyncio.to_thread(
                     cog._case_store.get_case, case_id
@@ -555,10 +551,10 @@ class DetectionActionTests(DetectionPipelineTestCase):
                     me=SimpleNamespace(id=1),
                     get_member=lambda user_id: None,
                     fetch_member=mock.AsyncMock(
-                        side_effect=honeypot.discord.NotFound("member left")
+                        side_effect=unknown_member(honeypot.discord)
                     ),
                 )
-                bot = _Bot()
+                bot = SanctionBot()
                 bot.get_guild = lambda guild_id: guild
                 cog = honeypot.Honeypot(bot, _operational_support())
                 await asyncio.to_thread(cog._case_store.initialize)
@@ -593,7 +589,7 @@ class DetectionActionTests(DetectionPipelineTestCase):
         for action in ("ban", "kick"):
             with self.subTest(action=action), TemporaryDirectory() as directory:
                 with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                    cog = honeypot.Honeypot(_Bot(), _operational_support())
+                    cog = honeypot.Honeypot(SanctionBot(), _operational_support())
                     await asyncio.to_thread(cog._case_store.initialize)
                     message = self._message(honeypot, attachment_count=0)
                     message.guild.get_member = lambda user_id: message.author
@@ -648,25 +644,18 @@ class DetectionActionTests(DetectionPipelineTestCase):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
                 now = datetime.now(timezone.utc)
-                banned = False
-
                 async def execute_action(*args, **kwargs):
-                    nonlocal banned
-                    banned = True
+                    bot.test_sanctions.operation_state.side_effect = None
+                    bot.test_sanctions.operation_state.return_value = "done"
                     return _effect_result(honeypot, "banned")
-
-                async def fetch_ban(target):
-                    if not banned:
-                        raise honeypot.discord.NotFound("not banned")
-                    return SimpleNamespace(user=target)
 
                 member = SimpleNamespace(id=20)
                 guild = SimpleNamespace(
                     id=10,
                     get_member=lambda user_id: member,
-                    fetch_ban=mock.AsyncMock(side_effect=fetch_ban),
+                    fetch_ban=mock.AsyncMock(),
                 )
-                bot = _Bot()
+                bot = SanctionBot()
                 bot.get_guild = lambda guild_id: guild
                 execute = mock.AsyncMock(side_effect=execute_action)
                 async def config_values():
@@ -729,14 +718,17 @@ class DetectionActionTests(DetectionPipelineTestCase):
                     if item.operation_id == operation.operation_id
                 )
                 self.assertEqual(execute.await_count, 1)
-                guild.fetch_ban.assert_awaited_once()
+                guild.fetch_ban.assert_not_awaited()
+                bot.test_sanctions.operation_state.assert_awaited_once_with(
+                    guild.id, f"honeypot:detection:{operation.operation_id}:{member.id}", member.id,
+                )
                 self.assertEqual(completed.status.value, "succeeded")
                 self.assertEqual(completed.result, "ban")
 
     async def test_moderation_starts_after_containment_without_waiting_for_capture(self):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                cog = honeypot.Honeypot(_Bot(), _operational_support())
+                cog = honeypot.Honeypot(SanctionBot(), _operational_support())
                 await asyncio.to_thread(cog._case_store.initialize)
                 message = self._message(honeypot, attachment_count=1)
                 message.guild.get_member = lambda user_id: message.author
@@ -806,7 +798,7 @@ class DetectionActionTests(DetectionPipelineTestCase):
     async def test_blocked_review_role_starts_after_containment_before_capture_finishes(self):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                cog = honeypot.Honeypot(_Bot(), _operational_support())
+                cog = honeypot.Honeypot(SanctionBot(), _operational_support())
                 await asyncio.to_thread(cog._case_store.initialize)
                 message = self._message(honeypot, attachment_count=1)
                 role = SimpleNamespace(id=55)
@@ -884,7 +876,7 @@ class DetectionActionTests(DetectionPipelineTestCase):
     async def test_moderation_retry_does_not_treat_missing_source_as_success(self):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                cog = honeypot.Honeypot(_Bot(), _operational_support())
+                cog = honeypot.Honeypot(SanctionBot(), _operational_support())
                 await asyncio.to_thread(cog._case_store.initialize)
                 message = self._message(honeypot, attachment_count=0)
                 message.guild.get_member = lambda user_id: message.author
@@ -959,7 +951,7 @@ class DetectionActionTests(DetectionPipelineTestCase):
     async def test_honeypot_image_match_uses_suspicious_action(self):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                cog = honeypot.Honeypot(_Bot(), _operational_support())
+                cog = honeypot.Honeypot(SanctionBot(), _operational_support())
                 await asyncio.to_thread(cog._case_store.initialize)
                 await cog._init_imagescan_store()
                 message = self._message(
@@ -993,10 +985,9 @@ class DetectionActionTests(DetectionPipelineTestCase):
                     return_value={"valid": True, "effective_threshold": 20}
                 )
                 cog._missing_action_permission = mock.Mock(return_value=None)
-                cog._ban_delete_message_seconds = mock.Mock(return_value=0)
                 cog._schedule_post_ban_sweep = mock.Mock()
                 cog._publish_detection_case = mock.AsyncMock()
-                honeypot.modlog.create_case = mock.AsyncMock()
+
 
                 with (
                     mock.patch.object(

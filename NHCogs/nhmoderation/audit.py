@@ -333,6 +333,7 @@ class AuditLog:
                         except (discord.HTTPException, OSError):
                             page = []
                     entry = await self._match_role_entry((*gateway, *page), *match_args)
+            await self._share_sanction_attribution(entry)
             fields = _actor_fields(entry)
             if not payload["private"]:
                 fields = [(key, value) for key, value in fields if key != text("audit.resource.reason")]
@@ -450,9 +451,19 @@ class AuditLog:
         event = {
             discord.AuditLogAction.message_delete: "message_delete",
             discord.AuditLogAction.member_role_update: "user_change",
+            discord.AuditLogAction.member_update: "user_change",
         }.get(entry.action)
         if event is not None and await self.event(entry.guild, event) is not None:
             self._recent[entry.guild.id].appendleft(entry)
+
+    async def _share_sanction_attribution(self, entry):
+        events = getattr(getattr(self.cog, "sanctions", None), "events", None)
+        if entry is not None and events is not None:
+            try:
+                await events.observe_entry(entry)
+            except Exception as error:
+                await self.cog._report_background_error(entry.guild, "attribute moderation event", error)
+        return entry
 
     async def event(self, guild, name: str) -> tuple[dict, dict] | None:
         if guild.id in self._old_role_batches:
@@ -648,9 +659,8 @@ class AuditLog:
             return None
         def unique_match(entries):
             matches = {
-                entry.id: entry for entry in entries if entry.action is action
-                and abs(entry.created_at.timestamp() - destination.received_at) <= AUDIT_RECENCY.total_seconds()
-                and getattr(entry.target, "id", None) == target_id
+                entry.id: entry for entry in entries
+                if audit_entry_matches(entry, guild.id, action, target_id, destination.received_at)
                 and (matches_change is None or matches_change(entry))
             }
             return next(iter(matches.values())) if len(matches) == 1 else None
@@ -683,17 +693,18 @@ class AuditLog:
         if _ignored_author(config, event, after, default_bots=True):
             return
         facets = _member_facets(before, after, event)
-        added, removed = _role_delta(before, after) if event.get("roles", True) else ((), ())
-        if not (facets or added or removed):
+        delta = member_role_delta(before, after) if event.get("roles", True) else {}
+        role_changed = any(delta.values())
+        if not (facets or role_changed):
             return
         destination = await self.destination(guild, "user_change", event)
         if destination is None:
             return
-        if added or removed:
-            delta = {"added": [role.id for role in added], "removed": [role.id for role in removed]}
+        if role_changed:
             may_attribute = destination.can_read_audit_log
             candidates = self._recent.get(guild.id, ()) if may_attribute else ()
             entry = await self._match_role_entry(candidates, guild.id, after.id, received_at, delta)
+            await self._share_sanction_attribution(entry)
             if entry is not None and _ignored_moderator(config, entry):
                 await self.outbox.io(self.outbox.remember_role, guild.id, entry.id)
             else:
@@ -706,8 +717,11 @@ class AuditLog:
                                        entry_id=getattr(entry, "id", None), received_at=received_at, extra=extra)
         if facets:
             async def lookup():
-                return await self.audit_entry(guild, destination, discord.AuditLogAction.member_update, after.id,
-                                              matches_change=lambda candidate: _diff_matches(candidate, facets))
+                entry = await self.audit_entry(
+                    guild, destination, discord.AuditLogAction.member_update, after.id,
+                    use_gateway=True, matches_change=lambda candidate: _diff_matches(candidate, facets),
+                )
+                return await self._share_sanction_attribution(entry)
             extra = {}
             if len(facets) == 1 and facets[0].attribute == "flags":
                 extra["flag_transition"] = (before.flags.value, after.flags.value)
@@ -716,12 +730,10 @@ class AuditLog:
                                    ignored_moderators=config["audit_ignored_moderators"])
 
     async def _match_role_entry(self, candidates, guild_id, member_id, received_at, delta):
-        matches = {entry.id: entry for entry in candidates if
-                   entry.action is discord.AuditLogAction.member_role_update
-                   and getattr(entry.target, "id", None) == member_id
-                   and abs(entry.created_at.timestamp() - received_at) <= AUDIT_RECENCY.total_seconds()
-                   and all({role.id for role in getattr(source, "roles", ())} == set(delta[direction])
-                           for source, direction in ((entry.before, "removed"), (entry.after, "added")))}
+        matches = {
+            entry.id: entry for entry in candidates
+            if role_entry_matches(entry, guild_id, member_id, received_at, delta)
+        }
         if not matches:
             return None
         # An older matching entry cannot explain a new change after a consumed, newer entry.
@@ -1041,7 +1053,7 @@ class AuditLog:
 
     @_track_intake
     async def command(self, ctx) -> None:
-        if ctx.guild is None or ctx.command is None:
+        if ctx.guild is None or ctx.command is None or ctx.command.qualified_name == "report":
             return
         settings = await self.event(ctx.guild, "commands_used")
         if settings is None:
@@ -1183,13 +1195,35 @@ def _member_facets(before, after, event) -> list[ResourceChange]:
     })
 
 
-def _role_delta(before, after):
+def member_role_delta(before, after) -> dict[str, list[int]]:
     old = {role.id for role in before.roles}
     new = {role.id for role in after.roles}
+    return {
+        "added": [role.id for role in after.roles if role.id not in old],
+        "removed": [role.id for role in before.roles if role.id not in new],
+    }
+
+
+def audit_entry_matches(entry, guild_id, action, target_id, received_at) -> bool:
     return (
-        tuple(role for role in after.roles if role.id not in old),
-        tuple(role for role in before.roles if role.id not in new),
+        entry.action is action
+        and getattr(getattr(entry, "guild", None), "id", guild_id) == guild_id
+        and getattr(entry.target, "id", None) == target_id
+        and abs(entry.created_at.timestamp() - received_at) <= AUDIT_RECENCY.total_seconds()
     )
+
+
+def role_entry_matches(entry, guild_id, target_id, received_at, delta) -> bool:
+    return audit_entry_matches(
+        entry, guild_id, discord.AuditLogAction.member_role_update, target_id, received_at,
+    ) and role_entry_delta(entry) == {direction: set(roles) for direction, roles in delta.items()}
+
+
+def role_entry_delta(entry) -> dict[str, set[int]]:
+    return {
+        direction: {role.id for role in getattr(source, "roles", ())}
+        for source, direction in ((entry.before, "removed"), (entry.after, "added"))
+    }
 
 
 def _role_descriptions(member_id, delta):
