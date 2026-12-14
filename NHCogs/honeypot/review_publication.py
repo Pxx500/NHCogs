@@ -14,7 +14,7 @@ import logging
 import math
 import shutil
 import typing
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager, closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -24,6 +24,7 @@ import discord
 from NHCogs.account_snapshot import account_snapshot
 from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as discord_text
+from NHCogs.storage import finish_thread
 
 from . import detection_runtime
 from .case_review import (
@@ -884,16 +885,43 @@ async def _release_case_timeline_publication(cog, publication) -> None:
     )
 
 
-def _case_timeline_discord_files(evidence_batch) -> list[discord.File]:
-    return [
-        discord.File(
-            Path(attachment.evidence_path),
-            filename=attachment.filename,
-            spoiler=attachment.spoiler,
-            description=attachment.description,
+@asynccontextmanager
+async def _case_timeline_discord_files(evidence_batch):
+    def open_batch(stack: ExitStack) -> list[discord.File]:
+        files = []
+        for attachment in evidence_batch:
+            file = discord.File(
+                Path(attachment.evidence_path),
+                filename=attachment.filename,
+                spoiler=attachment.spoiler,
+                description=attachment.description,
+            )
+            files.append(stack.enter_context(closing(file)))
+        return files
+
+    with ExitStack() as stack:
+        # Wait for the worker before closing even a partially opened batch on cancellation.
+        files = await finish_thread(open_batch, stack) if evidence_batch else []
+        yield files
+
+
+async def _edit_timeline_message(cog, message, evidence_batch, **kwargs):
+    async with _case_timeline_discord_files(evidence_batch) as files:
+        if files:
+            kwargs["attachments"] = files
+        await for_bot(cog.bot).run(Priority.BACKGROUND, message.edit, **kwargs)
+
+
+async def _send_timeline_message(cog, thread, publication, content, evidence_batch, **kwargs):
+    async with _case_timeline_discord_files(evidence_batch) as files:
+        if files:
+            kwargs["files"] = files
+        return await for_bot(cog.bot).send_message(
+            Priority.BACKGROUND, thread, content,
+            allowed_mentions=discord.AllowedMentions.none(),
+            nonce=_case_publication_nonce(publication.logical_key),
+            **kwargs,
         )
-        for attachment in evidence_batch
-    ]
 
 
 async def _upsert_case_timeline_text(
@@ -922,13 +950,9 @@ async def _upsert_case_timeline_text(
             and publication.render_fingerprint == render_fingerprint
         ):
             return
-        if attach_evidence:
-            edit_kwargs["attachments"] = await asyncio.to_thread(
-                _case_timeline_discord_files, evidence_batch
-            )
         try:
             message = thread.get_partial_message(publication.message_id)
-            await for_bot(cog.bot).run(Priority.BACKGROUND, message.edit, **edit_kwargs)
+            await _edit_timeline_message(cog, message, evidence_batch if attach_evidence else (), **edit_kwargs)
             await asyncio.to_thread(
                 cog._case_store.record_timeline_render,
                 publication.logical_key,
@@ -950,13 +974,8 @@ async def _upsert_case_timeline_text(
         ):
             return
         message = await for_bot(cog.bot).run(Priority.BACKGROUND, thread.fetch_message, publication.message_id)
-        if evidence_batch and publication.revision < evidence_revision:
-            edit_kwargs["attachments"] = await asyncio.to_thread(
-                _case_timeline_discord_files, evidence_batch
-            )
-        else:
-            edit_kwargs.pop("attachments", None)
-        await for_bot(cog.bot).run(Priority.BACKGROUND, message.edit, **edit_kwargs)
+        batch = evidence_batch if publication.revision < evidence_revision else ()
+        await _edit_timeline_message(cog, message, batch, **edit_kwargs)
         await asyncio.to_thread(
             cog._case_store.record_timeline_render,
             publication.logical_key,
@@ -968,15 +987,8 @@ async def _upsert_case_timeline_text(
     send_kwargs = {}
     if view is not _TIMELINE_VIEW_UNSET:
         send_kwargs["view"] = view
-    if evidence_batch:
-        send_kwargs["files"] = await asyncio.to_thread(_case_timeline_discord_files, evidence_batch)
     try:
-        message = await for_bot(cog.bot).send_message(Priority.BACKGROUND, thread,
-            content,
-            **send_kwargs,
-            allowed_mentions=discord.AllowedMentions.none(),
-            nonce=_case_publication_nonce(publication.logical_key),
-        )
+        message = await _send_timeline_message(cog, thread, publication, content, evidence_batch, **send_kwargs)
         await _complete_case_timeline_publication(cog,
             publication,
             message,
@@ -1252,12 +1264,7 @@ async def _publish_case_timeline(
                     if same_batch:
                         await for_bot(cog.bot).run(Priority.BACKGROUND, published.edit, view=view)
                     else:
-                        files = await asyncio.to_thread(_case_timeline_discord_files, batch)
-                        await for_bot(cog.bot).run(Priority.BACKGROUND, published.edit,
-                            content=content,
-                            attachments=files,
-                            view=view,
-                        )
+                        await _edit_timeline_message(cog, published, batch, content=content, view=view)
                     await asyncio.to_thread(
                         cog._case_store.record_timeline_render,
                         evidence.logical_key,
@@ -1288,15 +1295,8 @@ async def _publish_case_timeline(
                     render_fingerprint=render_fingerprint,
                 )
                 continue
-            files = await asyncio.to_thread(_case_timeline_discord_files, batch)
             try:
-                published = await for_bot(cog.bot).send_message(Priority.BACKGROUND, thread,
-                    content,
-                    files=files,
-                    view=view,
-                    allowed_mentions=discord.AllowedMentions.none(),
-                    nonce=_case_publication_nonce(evidence.logical_key),
-                )
+                published = await _send_timeline_message(cog, thread, evidence, content, batch, view=view)
                 await _complete_case_timeline_publication(cog,
                     evidence, published, thread.id,
                     revision=evidence_revision,

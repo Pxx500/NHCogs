@@ -15,6 +15,47 @@ from tests.harness import _Bot, _isolated_honeypot_modules, _operational_support
 
 
 class ThreadBackedCasePublicationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_partial_evidence_open_closes_files_and_releases_the_publication(self):
+        with TemporaryDirectory() as directory:
+            with _isolated_honeypot_modules(Path(directory)) as honeypot:
+                review = honeypot.review_publication
+                first = mock.Mock()
+                attachment = SimpleNamespace(
+                    evidence_path="image.png", filename="image.png", spoiler=False, description=None,
+                )
+                publication = SimpleNamespace(state="pending", revision=1, logical_key="test", claim_token="claim")
+                store = mock.Mock()
+                with (
+                    mock.patch.object(review, "_acquire_case_timeline_publication", return_value=(publication, True)),
+                    mock.patch.object(honeypot.discord, "File", side_effect=[first, FileNotFoundError()]),
+                    self.assertRaises(FileNotFoundError),
+                ):
+                    await review._upsert_case_timeline_text(
+                        SimpleNamespace(_case_store=store), publication, mock.Mock(), "content",
+                        evidence_batch=(attachment, attachment),
+                    )
+                first.close.assert_called_once_with()
+                store.release_timeline_publication_claim.assert_called_once_with("test", "claim")
+
+    async def test_cancelled_evidence_edit_closes_files_while_waiting_for_admission(self):
+        with TemporaryDirectory() as directory:
+            with _isolated_honeypot_modules(Path(directory)) as honeypot:
+                review = honeypot.review_publication
+                attachment = SimpleNamespace(
+                    evidence_path="image.png", filename="image.png", spoiler=False, description=None,
+                )
+                publication = SimpleNamespace(state="published", revision=1, message_id=1, channel_id=2)
+                admission = SimpleNamespace(run=mock.AsyncMock(side_effect=asyncio.CancelledError))
+                with (
+                    mock.patch.object(review, "for_bot", return_value=admission),
+                    mock.patch.object(honeypot.discord, "File") as opened,
+                    self.assertRaises(asyncio.CancelledError),
+                ):
+                    await review._upsert_case_timeline_text(
+                        mock.Mock(), publication, mock.Mock(id=2), "content", evidence_batch=(attachment,),
+                    )
+                opened.return_value.close.assert_called_once_with()
+
     async def test_case_publication_serializes_overlapping_renders(self):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
@@ -877,7 +918,7 @@ class ThreadBackedCasePublicationTests(unittest.IsolatedAsyncioTestCase):
                 created_files = []
 
                 def make_file(path, **kwargs):
-                    result = SimpleNamespace(path=path, **kwargs)
+                    result = SimpleNamespace(path=path, close=mock.Mock(), **kwargs)
                     created_files.append(result)
                     return result
 
@@ -970,7 +1011,7 @@ class ThreadBackedCasePublicationTests(unittest.IsolatedAsyncioTestCase):
                 created_files = []
 
                 def make_file(path, **kwargs):
-                    result = SimpleNamespace(path=path, **kwargs)
+                    result = SimpleNamespace(path=path, close=mock.Mock(), **kwargs)
                     created_files.append(result)
                     return result
 
@@ -1267,7 +1308,7 @@ class ThreadBackedCasePublicationTests(unittest.IsolatedAsyncioTestCase):
                         honeypot.discord,
                         "File",
                         side_effect=lambda path, **kwargs: SimpleNamespace(
-                            path=path, **kwargs
+                            path=path, close=mock.Mock(), **kwargs
                         ),
                     ),
                     mock.patch.object(
@@ -1364,7 +1405,7 @@ class ThreadBackedCasePublicationTests(unittest.IsolatedAsyncioTestCase):
                         honeypot.discord,
                         "File",
                         side_effect=lambda path, **kwargs: SimpleNamespace(
-                            path=path, **kwargs
+                            path=path, close=mock.Mock(), **kwargs
                         ),
                     ),
                     mock.patch.object(

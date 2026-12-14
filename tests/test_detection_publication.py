@@ -434,7 +434,7 @@ class DetectionPublicationTests(DetectionPipelineTestCase):
                     mock.patch.object(
                         honeypot.discord,
                         "File",
-                        side_effect=lambda *args, **kwargs: object(),
+                        return_value=mock.Mock(spec=["close"]),
                     ),
                     mock.patch.object(
                         honeypot.discord,
@@ -552,7 +552,7 @@ class DetectionPublicationTests(DetectionPipelineTestCase):
                         SimpleNamespace(dark_red=lambda: 1, gold=lambda: 2),
                     ),
                     mock.patch.object(honeypot.discord, "Embed", return_value=embed),
-                    mock.patch.object(honeypot.discord, "File", side_effect=lambda *a, **k: object()),
+                    mock.patch.object(honeypot.discord, "File", return_value=mock.Mock(spec=["close"])),
                     mock.patch.object(
                         honeypot.discord, "AllowedMentions", SimpleNamespace(none=lambda: None)
                     ),
@@ -917,7 +917,7 @@ class DetectionPublicationTests(DetectionPipelineTestCase):
                         SimpleNamespace(dark_red=lambda: 1, gold=lambda: 2),
                     ),
                     mock.patch.object(honeypot.discord, "Embed", return_value=embed),
-                    mock.patch.object(honeypot.discord, "File", return_value=object()),
+                    mock.patch.object(honeypot.discord, "File", return_value=mock.Mock(spec=["close"])),
                     mock.patch.object(
                         honeypot.discord, "AllowedMentions",
                         SimpleNamespace(none=lambda: None),
