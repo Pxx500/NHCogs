@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 from tests.storage_loader import load_nhmisc_module
 from tests.test_nhmoderation_case_import import RedSnapshot
+from tests.test_nhmoderation_case_import import case as red_case
 from tests.test_nhmoderation_cog import loaded_nhmoderation
 
 
@@ -314,6 +315,30 @@ class SanctionTests(IsolatedAsyncioTestCase):
         self.assertEqual((edit["kind"], edit["message_id"], edit["state"]), ("unban", 222, "editing"))
         self.assertFalse(ledger.post_result(10, 51, "nhc-unban", 333))
         self.assertEqual(len(await self.history.member_cases(10, 42, "ban")), 1)
+
+    async def test_imported_mute_without_role_links_the_first_confirmed_restoration(self):
+        history = self.module.NHModerationHistory(self.path.with_name("import.sqlite"))
+        history._store.import_red_cases(RedSnapshot(
+            guild_id=10, bot_id=99, digest="import", imported_at=history.utc_now(),
+            cases={1: red_case(1, "smute", until=1800000000)}, log_settings={"mod_log": 51, "latest_case_number": 1},
+            warnings={}, mutes={"42": {"member": 42, "until": 1800000000, "author": 21}}, mod={},
+        ))
+        history.database.open()
+        self.addCleanup(history.database.close)
+        await history.initialize()
+        self.cog.history = history
+        service = self.module.Sanctions(self.cog)
+        await service.presence(self.target, joined=False)
+        await service.presence(self.target, joined=True, restored_role_id=53)
+        self.assertTrue((await history.case_detail(10, 1))["restore_pending"])
+        await service.presence(self.target, joined=True, restored_role_id=52)
+        self.target.roles = [self.role]
+        await service.presence(self.target, joined=True)
+        case = await history.case_detail(10, 1)
+        self.assertFalse(case["restore_pending"])
+        self.assertEqual(case["role_id"], 52)
+        self.assertEqual(case["pre_rejoin_expiry"], 1800000000)
+        self.assertEqual([p["kind"] for p in case["publications"]].count("rejoined"), 1)
 
     async def test_repeated_returns_and_duration_changes_keep_one_case_and_original_terms(self):
         started = time()

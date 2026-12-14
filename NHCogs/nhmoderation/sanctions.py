@@ -125,9 +125,10 @@ class Sanctions:
         if restored_role_id is not None:
             roles.add(restored_role_id)
         channel_id = await self.cog.transparency_channel_id(member.guild)
+        mute_role_id = await self.cog.config.guild(member.guild).get_raw("mute_role_id", default=None)
         queued = await asyncio.to_thread(
             self.ledger.member_presence, member.guild.id, member.id, True, time(),
-            joined_at=_joined_at(member), role_ids=roles, channel_id=channel_id,
+            joined_at=_joined_at(member), role_ids=roles, mute_role_id=mute_role_id, channel_id=channel_id,
         )
         if queued:
             self.cog.case_publications.wake()

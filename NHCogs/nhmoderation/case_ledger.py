@@ -429,7 +429,9 @@ class CaseLedger:
                     (actor_id, actor_id, reason, key[0], str(key[1])),
                 )
 
-    def member_presence(self, guild_id, target_id, joined, now, *, joined_at=None, role_ids=(), channel_id=None):
+    def member_presence(
+        self, guild_id, target_id, joined, now, *, joined_at=None, role_ids=(), mute_role_id=None, channel_id=None,
+    ):
         with self.database.transaction() as db:
             member = guild_id, target_id
             active = """FROM moderation_cases WHERE guild_id = ? AND target_id = ? AND status = 'active'
@@ -464,7 +466,11 @@ class CaseLedger:
                     )
                 elif not row["restore_pending"]:
                     continue
-                if row["role_id"] not in role_ids:
+                role_id = row["role_id"]
+                if role_id is None and row["action"] == "smute":
+                    # Red can import an active server mute without a recorded role.
+                    role_id = mute_role_id
+                if role_id is None or role_id not in role_ids:
                     continue
                 kind = "rejoined" if row["action"] == "smute" else "voice_restored"
                 event = db.execute(
@@ -474,7 +480,8 @@ class CaseLedger:
                 _queue_post(db, *key, event.lastrowid, kind=kind, channel_id=channel_id)
                 queued = True
                 db.execute(
-                    "UPDATE moderation_cases SET restore_pending = 0 WHERE guild_id = ? AND case_number = ?", key,
+                    "UPDATE moderation_cases SET restore_pending = 0, role_id = ? WHERE guild_id = ? AND case_number = ?",
+                    (role_id, *key),
                 )
             return queued
 
