@@ -592,7 +592,7 @@ class SanctionTests(IsolatedAsyncioTestCase):
         self.target.remove_roles.assert_awaited_once()
         expired = await self.history.case_detail(10, number)
         self.assertEqual([p["kind"] for p in expired["publications"]], ["original", "rejoined", "duration", "sunmute"])
-        self.assertEqual(expired["events"][-1]["reason"], "Sanction expired")
+        self.assertEqual(expired["events"][-1]["reason"], "Expired")
 
     async def test_gateway_does_not_replace_an_unconfirmed_tempban(self):
         self.guild.ban.side_effect = OSError("lost response")

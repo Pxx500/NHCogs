@@ -321,7 +321,7 @@
   "cases.rejected": "Discord rejected that action",
   "cases.duration_scope": "Only active server mutes and bans support duration changes",
   "cases.not_warning": "That case isn’t a warning",
-  "cases.expired_sanction": "Sanction expired",
+  "cases.expired_sanction": "Expired",
   "cases.warned": "Warning issued",
   "cases.warned_private": "Warning issued · case #{number} · {points} points",
   "cases.revoked": "Warning removed",
@@ -336,7 +336,7 @@
   "help.mywarnings": "Get your active warnings for this server by DM",
   "cases.action.rejoined": "Server Mute Restored",
   "cases.action.voice_restored": "Voice Ban Restored",
-  "cases.rejoin_reason": "Member rejoined while muted",
+  "cases.rejoin_reason": "Rejoined",
   "cases.new_until": "New deadline",
   "cases.superseded": "A newer ban may be active, review the case before lifting it"
 }
