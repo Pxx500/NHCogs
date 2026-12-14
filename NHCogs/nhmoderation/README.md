@@ -78,7 +78,7 @@ Then reconcile the stored case evidence, Discord ban and unban audit entries, an
 ```
 
 The import is idempotent and can be retried. Discord audit history is retained for a limited time, so old actions missing from Red ModLog may not be recoverable.
-The migration report and `[p]nhmod status` record when a historical coverage gap is possible. This diagnostic is not shown on BanChart.
+The migration report records whether historical coverage may be incomplete.
 
 ## Offline Red case import
 
@@ -287,7 +287,7 @@ Names are resolved only from the Discord cache. The command does not call `fetch
 | `[p]nhmod` | Show the transparency channel and the NHModeration command overview |
 | `[p]nhmod transparency` | Show the channel and how to change it |
 | `[p]nhmod transparency <channel\|clear>` | Set the channel or pause updates with `clear`. Moderators can still record corrections while paused |
-| `[p]nhmod status` | Show private migration, historical coverage, synchronization, and schedule health |
+| `[p]nhmod status` | Show migration and sync status privately, with the last sync and weekly reconciliation times in your local time zone |
 | `[p]nhmod audit` | Show audit commands and, in private channels, one row per event with its status, destination and format overrides, followed by ignored entries |
 | `[p]nhmod audit queue` | In a private channel, show this server’s waiting and held post counts, oldest age, pending data size, entries rejected since reload and the previous role queue count. If storage is unavailable, show the intake rejection count since reload |
 | `[p]nhmod audit toggle <true\|false> <events...>` | Turn logging for selected events on or off |

@@ -2882,27 +2882,14 @@ class NHModeration(commands.Cog):
         running = ctx.guild.id in self._sync_tasks
         embed = discord.Embed(title=catalog_text("nhmoderation.status.nhmoderation_status"))
         embed.add_field(name=catalog_text("nhmoderation.status.migration"), value=state.migration_state, inline=False)
-        embed.add_field(
-            name=catalog_text("nhmoderation.status.historical_coverage_gap"),
-            value=catalog_text("nhmoderation.status.possible") if state.historical_gap else catalog_text("nhmoderation.status.none_detected"),
-            inline=False,
-        )
         embed.add_field(name=catalog_text("nhmoderation.status.sync_running"), value=catalog_text("nhmoderation.status.yes") if running else catalog_text("nhmoderation.status.no"), inline=False)
-        embed.add_field(
-            name=catalog_text("nhmoderation.status.last_sync"),
-            value=state.last_sync_at.isoformat() if state.last_sync_at else catalog_text("nhmoderation.status.never"),
-            inline=False,
-        )
-        embed.add_field(
-            name=catalog_text("nhmoderation.status.last_weekly_reconciliation"),
-            value=(
-                state.last_reconciliation_at.isoformat()
-                if state.last_reconciliation_at
-                else catalog_text("nhmoderation.status.never")
-            ),
-            inline=False,
-        )
-        embed.add_field(name=catalog_text("nhmoderation.status.next_weekly_reconciliation"), value=next_run.isoformat(), inline=False)
+        for label, when in (
+            (catalog_text("nhmoderation.status.last_sync"), state.last_sync_at),
+            (catalog_text("nhmoderation.status.last_weekly_reconciliation"), state.last_reconciliation_at),
+            (catalog_text("nhmoderation.status.next_weekly_reconciliation"), next_run),
+        ):
+            value = f"<t:{int(when.timestamp())}:f>" if when else catalog_text("nhmoderation.status.never")
+            embed.add_field(name=label, value=value, inline=False)
         await send_private_reply(ctx, embed=embed, allowed_mentions=discord.AllowedMentions.none())
         await self._mark_operational_recovered(ctx.guild, "nhmod status")
 

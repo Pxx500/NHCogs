@@ -1314,7 +1314,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
                 "Migration complete, imported 4 new observations",
             )
 
-    async def test_status_reports_possible_historical_gap(self):
+    async def test_status_shows_discord_timestamps_and_omits_the_historical_gap(self):
         with loaded_nhmoderation() as module:
             subject = object.__new__(module.NHModeration)
             subject._require_private_channel = mock.Mock()
@@ -1324,7 +1324,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
                 status=mock.AsyncMock(
                     return_value=SimpleNamespace(
                         migration_state="complete",
-                        last_sync_at=None,
+                        last_sync_at=module.datetime.fromtimestamp(1800000000, module.timezone.utc),
                         last_reconciliation_at=None,
                         historical_gap=True,
                     )
@@ -1349,7 +1349,10 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
 
             embed = ctx.send.await_args.kwargs["embed"]
             fields = {field.name: field.value for field in embed.fields}
-            self.assertEqual(fields["Historical coverage gap"], "possible")
+            self.assertNotIn("Historical coverage gap", fields)
+            self.assertEqual(fields["Last sync"], "<t:1800000000:f>")
+            self.assertEqual(fields["Last weekly reconciliation"], "never")
+            self.assertRegex(fields["Next weekly reconciliation"], r"^<t:\d+:f>$")
             subject._mark_operational_recovered.assert_awaited_once_with(
                 ctx.guild,
                 "nhmod status",
