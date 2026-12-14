@@ -107,7 +107,12 @@ class RoleAnalyticsStore(BufferedSQLiteStore[list[RoleChange]]):
         super().__init__(SQLiteConnectionManager(path, timeout=30), list, 256, logging.getLogger("red.NHMisc"))
         self._state_cache: dict[int, RoleAnalyticsState] = {}
 
-    async def _enqueue(self, change: RoleChange) -> None:
+    async def _write_change(self, change: RoleChange, *, buffered: bool) -> None:
+        if not buffered:
+            # Resolve the current generation in the caller's transaction. An unavailable
+            # guild must never put a permanent failure into the shared retry queue.
+            await self._run_sync(self._apply_batch_sync, [change])
+            return
         async with self._buffer_write() as batch:
             batch.append(change)
 
@@ -233,7 +238,9 @@ class RoleAnalyticsStore(BufferedSQLiteStore[list[RoleChange]]):
         member: MemberSnapshot,
         generation: int | None = None,
     ) -> None:
-        await self._enqueue(partial(self._replace_member_sync, guild_id, member, generation))
+        await self._write_change(
+            partial(self._replace_member_sync, guild_id, member, generation), buffered=generation is not None,
+        )
 
     async def remove_member(
         self,
@@ -241,7 +248,9 @@ class RoleAnalyticsStore(BufferedSQLiteStore[list[RoleChange]]):
         user_id: int,
         generation: int | None = None,
     ) -> None:
-        await self._enqueue(partial(self._remove_member_sync, guild_id, user_id, generation))
+        await self._write_change(
+            partial(self._remove_member_sync, guild_id, user_id, generation), buffered=generation is not None,
+        )
 
     async def remove_role(
         self,
@@ -249,7 +258,9 @@ class RoleAnalyticsStore(BufferedSQLiteStore[list[RoleChange]]):
         role_id: int,
         generation: int | None = None,
     ) -> None:
-        await self._enqueue(partial(self._remove_role_sync, guild_id, role_id, generation))
+        await self._write_change(
+            partial(self._remove_role_sync, guild_id, role_id, generation), buffered=generation is not None,
+        )
 
     async def clear_guild(self, guild_id: int) -> None:
         async with self._lock:
