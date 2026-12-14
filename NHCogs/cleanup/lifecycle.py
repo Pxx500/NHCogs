@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
 from importlib.machinery import ModuleSpec
 from typing import Any
 
@@ -35,14 +34,12 @@ def assert_safe_to_replace(bot: Any, runtime: Any) -> None:
         raise CleanupReplacementError(msg("cleanup.lifecycle.command_taken"))
 
 
-async def register_cleanup_owner(
-    bot: Any, runtime: Any, add_cog: Callable[[], Awaitable[bool]]
-) -> bool:
-    """Replace Red Cleanup only if its commands can be registered on NHModeration."""
+async def register_cleanup_owner(bot: Any, runtime: Any) -> None:
+    """Attach cleanup to the running NHModeration cog once Honeypot is ready."""
     assert_safe_to_replace(bot, runtime)
-    if bot.get_cog(runtime.qualified_name) is runtime:
-        _verify_command(bot, runtime)
-        return True
+    command = bot.get_command("cleanup")
+    if command is not None and command.cog is runtime:
+        return
 
     packages = await bot._config.packages()
     extension = bot.extensions.get("cleanup")
@@ -63,23 +60,22 @@ async def register_cleanup_owner(
             await bot.unload_extension("cleanup")
             if bot.extensions.get("cleanup") is not None:
                 raise CleanupReplacementError(msg("cleanup.lifecycle.unload_failed"))
-        if await add_cog():
-            _verify_command(bot, runtime)
-            if "NHCogs" not in packages:
-                await bot.add_loaded_package("NHCogs")
-            return True
+        runtime.enable_cleanup_commands()
+        _verify_command(bot, runtime)
+        if "NHCogs" not in packages:
+            await bot.add_loaded_package("NHCogs")
     except BaseException:
         await _rollback(bot, runtime, packages, spec)
         raise
-    await _rollback(bot, runtime, packages, spec)
-    return False
 
 
 async def _rollback(bot, runtime, packages, spec) -> None:
     failure = None
     try:
-        if bot.get_cog(runtime.qualified_name) is runtime:
-            await bot.remove_cog(runtime.qualified_name)
+        command = bot.get_command("cleanup")
+        if command is not None and command.cog is runtime:
+            bot.remove_command("cleanup")
+        runtime.disable_cleanup_commands()
         if spec is not None and bot.extensions.get("cleanup") is None:
             await bot.load_extension(spec)
     except Exception as error:

@@ -31,12 +31,18 @@ lifecycle = load_lifecycle_module()
 class ModerationCog:
     qualified_name = "NHModeration"
 
+    def __init__(self, bot):
+        self.bot = bot
+        bot.cogs[self.qualified_name] = self
+        self.cleanup_enabled = False
 
-async def activate(bot, runtime):
-    async def add_cog():
-        await bot.add_cog(runtime)
-        return True
-    return await lifecycle.register_cleanup_owner(bot, runtime, add_cog)
+    def enable_cleanup_commands(self):
+        self.bot.events.append(("add command", "cleanup"))
+        self.bot.commands["cleanup"] = SimpleNamespace(cog=self)
+        self.cleanup_enabled = True
+
+    def disable_cleanup_commands(self):
+        self.cleanup_enabled = False
 
 
 class PackageConfig:
@@ -89,14 +95,8 @@ class Bot:
         self.cogs["Cleanup"] = official
         self.commands["cleanup"] = SimpleNamespace(cog=official)
 
-    async def add_cog(self, runtime):
-        self.events.append(("add cog", runtime.qualified_name))
-        self.cogs[runtime.qualified_name] = runtime
-        self.commands["cleanup"] = SimpleNamespace(cog=runtime)
-
-    async def remove_cog(self, name):
-        self.cogs.pop(name, None)
-        self.commands.pop("cleanup", None)
+    def remove_command(self, name):
+        self.commands.pop(name, None)
 
     def get_cog(self, name):
         return self.cogs.get(name)
@@ -108,8 +108,8 @@ class Bot:
 class CleanupReplacementTests(unittest.IsolatedAsyncioTestCase):
     async def test_activation_removes_official_package_before_registering_replacement(self):
         bot = Bot()
-        runtime = ModerationCog()
-        self.assertTrue(await activate(bot, runtime))
+        runtime = ModerationCog(bot)
+        await lifecycle.register_cleanup_owner(bot, runtime)
         self.assertNotIn("cleanup", bot.packages)
         self.assertIs(bot.get_cog("NHModeration"), runtime)
         self.assertIs(bot.get_command("cleanup").cog, runtime)
@@ -118,15 +118,15 @@ class CleanupReplacementTests(unittest.IsolatedAsyncioTestCase):
             [
                 ("remove package", "cleanup"),
                 ("unload", "cleanup"),
-                ("add cog", "NHModeration"),
+                ("add command", "cleanup"),
             ],
         )
 
     async def test_activation_is_idempotent_for_the_managed_owner(self):
         bot = Bot()
-        runtime = ModerationCog()
-        self.assertTrue(await activate(bot, runtime))
-        self.assertTrue(await activate(bot, runtime))
+        runtime = ModerationCog(bot)
+        await lifecycle.register_cleanup_owner(bot, runtime)
+        await lifecycle.register_cleanup_owner(bot, runtime)
         self.assertIs(bot.get_command("cleanup").cog, runtime)
 
     async def test_unknown_cleanup_owner_is_never_removed(self):
@@ -140,7 +140,7 @@ class CleanupReplacementTests(unittest.IsolatedAsyncioTestCase):
             lifecycle.CleanupReplacementError,
             "Another cog owns the Cleanup name",
         ):
-            await activate(bot, ModerationCog())
+            await lifecycle.register_cleanup_owner(bot, ModerationCog(bot))
 
         self.assertIs(bot.get_cog("Cleanup"), unknown)
         self.assertEqual(bot.events, [])
@@ -148,16 +148,14 @@ class CleanupReplacementTests(unittest.IsolatedAsyncioTestCase):
     async def test_missing_registered_command_restores_official_cleanup(self):
         bot = Bot()
 
-        async def add_without_command(runtime):
-            bot.cogs[runtime.qualified_name] = runtime
-
-        bot.add_cog = add_without_command
+        runtime = ModerationCog(bot)
+        runtime.enable_cleanup_commands = lambda: None
 
         with self.assertRaisesRegex(
             lifecycle.CleanupReplacementError,
             "Replacement does not own the cleanup command",
         ):
-            await activate(bot, ModerationCog())
+            await lifecycle.register_cleanup_owner(bot, runtime)
 
         self.assertEqual(
             type(bot.get_cog("Cleanup")).__module__,
@@ -168,15 +166,20 @@ class CleanupReplacementTests(unittest.IsolatedAsyncioTestCase):
     async def test_registration_failure_restores_official_cleanup_and_autoload(self):
         bot = Bot()
 
-        async def fail_registration(runtime):
-            bot.events.append(("add cog", runtime.qualified_name))
+        runtime = ModerationCog(bot)
+        register = runtime.enable_cleanup_commands
+
+        def fail_registration():
+            register()
             raise RuntimeError("registration failed")
 
-        bot.add_cog = fail_registration
+        runtime.enable_cleanup_commands = fail_registration
 
         with self.assertRaisesRegex(RuntimeError, "registration failed"):
-            await activate(bot, ModerationCog())
+            await lifecycle.register_cleanup_owner(bot, runtime)
 
+        self.assertIs(bot.get_cog("NHModeration"), runtime)
+        self.assertFalse(runtime.cleanup_enabled)
         self.assertIn("cleanup", bot.packages)
         self.assertIn("cleanup", bot.extensions)
         self.assertEqual(
@@ -189,17 +192,18 @@ class CleanupReplacementTests(unittest.IsolatedAsyncioTestCase):
         bot = Bot()
         bot.packages.remove("NHCogs")
 
-        async def fail_registration(runtime):
+        def fail_registration():
             raise RuntimeError("registration failed")
 
         async def fail_restore(spec):
             self.assertEqual(spec.name, "redbot.cogs.cleanup")
             raise RuntimeError("runtime restore failed")
 
-        bot.add_cog = fail_registration
+        runtime = ModerationCog(bot)
+        runtime.enable_cleanup_commands = fail_registration
         bot.load_extension = fail_restore
         with self.assertRaises(lifecycle.CleanupRollbackError):
-            await activate(bot, ModerationCog())
+            await lifecycle.register_cleanup_owner(bot, runtime)
         self.assertIn("cleanup", bot.packages)
         self.assertNotIn("NHCogs", bot.packages)
 

@@ -121,21 +121,21 @@ async def _load_nhmoderation(bot: Red, support):
         await _report_suite_failure(bot, "NHModeration", "construct cog", error)
         return None
 
-    async def add_cog() -> bool:
-        return await _add_subcog(bot, runtime, "NHModeration")
+    # Honeypot needs sanctions at startup, but cleanup needs Honeypot's message registry.
+    runtime.disable_cleanup_commands()
+    return runtime if await _add_subcog(bot, runtime, "NHModeration") else None
 
+
+async def _register_cleanup(bot: Red, runtime) -> None:
     cleanup = import_module(".cleanup", __name__)
     try:
-        return runtime if await cleanup.register_cleanup_owner(bot, runtime, add_cog) else None
+        await cleanup.register_cleanup_owner(bot, runtime)
     except cleanup.CleanupRollbackError as error:
         log.exception("NHCogs could not restore official Cleanup after replacement failed")
         await _report_suite_failure(bot, "Cleanup", "restore official Cleanup", error)
-        return None
     except Exception as error:
         log.warning("NHCogs cannot register Cleanup commands: %s", error)
         await _report_suite_failure(bot, "Cleanup", "replace official Cleanup", error)
-        runtime.disable_cleanup_commands()
-        return runtime if await add_cog() else None
 
 
 async def _cleanup_cancelled_setup(bot: Red, loaded: list) -> None:
@@ -168,6 +168,8 @@ async def setup(bot: Red) -> None:
         honeypot = await _load_subcog(bot, ".honeypot", "Honeypot", support)
         if honeypot is not None:
             loaded.append(honeypot)
+            if nhmoderation is not None:
+                await _register_cleanup(bot, nhmoderation)
         if githubtickets := await _load_subcog(bot, ".githubtickets", "GitHubTickets", support):
             loaded.append(githubtickets)
         if triggers := await _load_subcog(bot, ".trigger", "MessageTriggers", support):

@@ -151,19 +151,18 @@ def load_suite_module():
     class CleanupRollbackError(RuntimeError):
         pass
 
-    async def register_cleanup_owner(bot, _runtime, add_cog):
+    async def register_cleanup_owner(bot, runtime):
         bot.cleanup_preflight_calls += 1
         if bot.failure == ("cleanup_preflight", "before"):
             raise RuntimeError("cleanup ownership conflict")
         if bot.failure == ("cleanup_unload", "before"):
             raise RuntimeError("could not unload cleanup")
-        return await add_cog()
+        runtime.cleanup_disabled = False
 
     cleanup.register_cleanup_owner = register_cleanup_owner
     cleanup.CleanupRollbackError = CleanupRollbackError
     githubtickets = _stub_module("NHCogs.githubtickets", GitHubTickets=StubGitHubTickets)
-    nhmoderation = types.ModuleType("NHCogs.nhmoderation")
-    nhmoderation.NHModeration = StubNHModeration
+    nhmoderation = _stub_module("NHCogs.nhmoderation", NHModeration=StubNHModeration)
     custom_commands = types.ModuleType("NHCogs.custom_commands")
 
     async def build_custom_commands_component(bot, support):
@@ -316,6 +315,7 @@ class NHCogsSuiteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bot.removed, [])
         self.assertEqual(bot.preflight_calls, 1)
         self.assertEqual(bot.cleanup_preflight_calls, 1)
+        self.assertFalse(bot.cogs["NHModeration"].cleanup_disabled)
         self.assertIs(bot.cogs["NHMisc"].support, bot.cogs["CustomCommands"].support)
 
     async def test_custom_commands_conflict_does_not_block_other_subcogs(self):
@@ -341,6 +341,16 @@ class NHCogsSuiteTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn("custom commands ownership conflict", "\n".join(captured.output))
         self.assertEqual(bot.removed, [])
+
+    async def test_failed_honeypot_start_preserves_official_cleanup_and_moderation(self):
+        with load_suite_module() as suite:
+            bot = FakeBot(("Honeypot", "cog_load"))
+            with self.assertLogs("red.NHCogs", level="ERROR"):
+                await suite.setup(bot)
+        self.assertNotIn("Honeypot", bot.cogs)
+        self.assertIn("NHModeration", bot.cogs)
+        self.assertEqual(bot.cleanup_preflight_calls, 0)
+        self.assertTrue(bot.cogs["NHModeration"].cleanup_disabled)
 
     async def test_cleanup_conflict_does_not_block_other_subcogs(self):
         with load_suite_module() as suite:

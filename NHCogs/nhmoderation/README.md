@@ -242,7 +242,7 @@ Each history keeps up to 20 distinct previous values in recency order. Username 
 
 All cleanup commands require Manage Messages. Counts range from 1 to 1,000 messages. Boundary IDs must be in the current channel. Reply to a retained message to omit the ID for `after` or `before`. Range cleanup skips pins unless `delete_pinned` is true. When replying with `[p]cleanup after`, spell out `true` or `false` for that option. For `[p]cleanup user`, the moderator must be able to view and manage messages in each source channel. Running the command in a public channel limits it to channels visible to `@everyone`. The bot checks access before counting messages and again before deletion. Ranges over 1,000 matching messages are rejected.
 
-Cleanup uses Honeypot's registry of messages observed in the last 14 days while the bot was online. The bot needs View Channel and Manage Messages in affected channels. Startup removes official Red Cleanup from autoload when NHModeration takes ownership of `[p]cleanup`. When another extension owns the command, it retains ownership. Cleanup failures use the shared operational error configuration.
+Cleanup uses Honeypot's registry of messages observed in the last 14 days while the bot was online. The bot needs View Channel and Manage Messages in affected channels. After both NHModeration and Honeypot start, NHModeration takes ownership of `[p]cleanup` and removes official Red Cleanup from autoload. If either fails to start, Red keeps its existing Cleanup configuration. When another extension owns the command, it retains ownership. Cleanup failures use the shared operational error configuration.
 
 ## Reports
 

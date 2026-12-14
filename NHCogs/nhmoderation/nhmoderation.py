@@ -1986,10 +1986,20 @@ class NHModeration(commands.Cog):
                 self._reaction_presets[guild_id] = updated
 
     def disable_cleanup_commands(self) -> None:
-        self._registered_commands = tuple(
-            command for command in self._registered_commands
-            if command.qualified_name.split(" ", 1)[0] != "cleanup"
-        )
+        def without_cleanup(commands):
+            return tuple(cmd for cmd in commands if cmd.qualified_name.split(" ", 1)[0] != "cleanup")
+
+        self._registered_commands = without_cleanup(self._registered_commands)
+        self.__cog_commands__ = without_cleanup(self.__cog_commands__)
+
+    def enable_cleanup_commands(self) -> None:
+        # Match Cog injection for the deferred group, including child checks and removal on unload.
+        group = (self.cleanup, *self.cleanup.walk_commands())
+        for command in group:
+            command.cog = self
+        self.bot.add_command(self.cleanup)
+        self.__cog_commands__ += group
+        self._registered_commands += group
 
     @commands.command(name="userinfo", usage="[member]", ignore_extra=False)
     @commands.guild_only()
