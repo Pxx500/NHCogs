@@ -736,7 +736,7 @@ class NHModeration(commands.Cog):
             return
         if (
             command is not None
-            and (command.qualified_name.startswith(("nhmod audit ", "cleanup ", "nhmod reports "))
+            and (command.qualified_name.startswith(("nhmod audit ", "cleanup ", "nhmod reports ", "nhmod ban replies "))
                  or command.qualified_name in CASE_COMMANDS or command.qualified_name == "nhmod mute makerole")
             and isinstance(error, commands.MissingRequiredArgument)
         ):
@@ -2274,7 +2274,7 @@ class NHModeration(commands.Cog):
     async def nhmod_ban(self, ctx: commands.Context) -> None:
         self._require_private_channel(ctx)
         await send_group_overview(
-            ctx, extra_fields=await removal_commands.setting_fields(self, ctx.guild, "ban_days"),
+            ctx, extra_fields=await removal_commands.setting_fields(self, ctx.guild, "ban_days", "ban_replies"),
             private_fields=True,
         )
 
@@ -2287,6 +2287,37 @@ class NHModeration(commands.Cog):
     @message_doc("removal.help.days_write")
     async def nhmod_ban_days(self, ctx: commands.Context, days: str = None) -> None:
         await removal_commands.configure_setting(self, ctx, "ban_days", days)
+
+    @nhmod_ban.group(name="replies", invoke_without_command=True)
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("removal.help.replies")
+    async def nhmod_ban_replies(self, ctx: commands.Context) -> None:
+        self._require_private_channel(ctx)
+        replies = await self.config.guild(ctx.guild).ban_replies()
+        fields = [
+            (catalog_text("removal.reply_number", number=number), text)
+            for number, text in enumerate(replies, start=1)
+        ]
+        if not fields:
+            fields.append((catalog_text("removal.reply_default"), catalog_text("removal.success.ban")))
+        await send_group_overview(
+            ctx, title=catalog_text("removal.setting.ban_replies"), extra_fields=fields, private_fields=True,
+        )
+
+    @nhmod_ban_replies.command(name="add", usage="<text>")
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("removal.help.replies_add")
+    async def nhmod_ban_replies_add(self, ctx: commands.Context, *, text: str) -> None:
+        await removal_commands.add_ban_reply(self, ctx, text)
+
+    @nhmod_ban_replies.command(name="remove", usage="<number>", ignore_extra=False)
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("removal.help.replies_remove")
+    async def nhmod_ban_replies_remove(self, ctx: commands.Context, number: int) -> None:
+        await removal_commands.remove_ban_reply(self, ctx, number)
 
     @nhmod.command(
         name="invite", usage="<url|clear>", ignore_extra=False,

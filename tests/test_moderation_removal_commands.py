@@ -90,6 +90,50 @@ class RemovalCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ctx.send.await_args.args, ("User banned",))
         self.assertFalse(ctx.send.await_args.kwargs["allowed_mentions"].users)
 
+    async def test_custom_ban_replies_survive_reload_and_only_apply_to_successful_bans(self):
+        staff = self.context(private=True)
+        replies = ["Done. That felt good.", "Bye @everyone {user}"]
+        for text in replies:
+            await self.invoke("nhmod_ban_replies_add", staff, text)
+        self.cog.config = self.settings().namespace("NHModeration", guild_defaults=self.removal.SETTING_DEFAULTS)
+        await self.invoke("nhmod_ban_replies", staff)
+        fields = staff.send.await_args.kwargs["embed"].fields
+        self.assertEqual([field.value for field in fields[:-1]], replies)
+        self.assertIn("?nhmod ban replies remove <number>", fields[-1].value)
+        self.assertEqual(await self.cog.config.guild_from_id(99).ban_replies(), [])
+
+        ctx = self.context()
+        with patch.object(self.removal.random, "choice", return_value=replies[1]) as choose:
+            await self.invoke("ban", ctx, f"{FIRST} 1 hardtrolling")
+            self.assertEqual(self.last_sanction()["reason"], "hardtrolling")
+            self.assertEqual(ctx.send.await_args.args, (replies[1],))
+            self.assertFalse(ctx.send.await_args.kwargs["allowed_mentions"].everyone)
+            self.assertTrue(ctx.send.await_args.kwargs["suppress_embeds"])
+            await self.invoke("tempban", ctx, f"{FIRST} 1d")
+            self.assertEqual(ctx.send.await_args.args, ("Temporary ban applied",))
+            self.cog.sanctions.execute.side_effect = self.module.commands.UserFeedbackCheckFailure("Denied")
+            await self.invoke("ban", ctx, str(FIRST))
+            self.assertEqual(ctx.send.await_args.args, ("Denied",))
+            choose.assert_called_once_with(replies)
+
+    async def test_ban_reply_validation_and_removing_the_last_entry(self):
+        ctx = self.context(private=True)
+        await self.invoke("nhmod_ban_replies_add", self.context(), "Public edit")
+        for action, usage in (("add", "<text>"), ("remove", "<number>")):
+            await self.invoke("nhmod_ban_replies_" + action, ctx)
+            self.assertIn(f"?nhmod ban replies {action} {usage}", ctx.send.await_args.args[0])
+        for text in ("One", "Two", "One", "x" * 1025):
+            await self.invoke("nhmod_ban_replies_add", ctx, text)
+        for number in ("0", "-1", "3", "1 extra"):
+            await self.invoke("nhmod_ban_replies_remove", ctx, number)
+        self.assertEqual(await self.cog.config.guild(ctx.guild).ban_replies(), ["One", "Two"])
+        await self.invoke("nhmod_ban_replies_remove", ctx, "1")
+        await self.invoke("ban", ctx, str(FIRST))
+        self.assertEqual(ctx.send.await_args.args, ("Two",))
+        await self.invoke("nhmod_ban_replies_remove", ctx, "1")
+        await self.invoke("ban", ctx, str(FIRST))
+        self.assertEqual(ctx.send.await_args.args, ("User banned",))
+
     async def test_invalid_commands_show_active_prefixed_usage_before_target_lookup(self):
         for command, args, suffix in (
             ("ban", "", "<user> [days] [reason]"),
@@ -189,7 +233,7 @@ class RemovalCommandTests(unittest.IsolatedAsyncioTestCase):
         ctx = self.context(private=True)
         self.assertEqual(
             [await self.removal.current_setting(self.cog, ctx.guild, key) for key in self.removal.SETTING_DEFAULTS],
-            [0, None, True, True],
+            [0, [], None, True, True],
         )
         await self.invoke("nhmod_ban_days", ctx)
         self.assertIn("0 days (preserve messages)", ctx.send.await_args.args[0])
@@ -224,8 +268,10 @@ class RemovalCommandTests(unittest.IsolatedAsyncioTestCase):
         await self.invoke("nhmod_ban", ctx)
         embed = ctx.send.await_args.kwargs["embed"]
         self.assertEqual(embed.fields[0].value, "1 day")
-        self.assertIn("`?nhmod ban days`", embed.fields[1].value)
-        self.assertIn("`?nhmod ban days <days>`", embed.fields[1].value)
+        self.assertEqual(embed.fields[1].value, "0")
+        self.assertIn("`?nhmod ban replies`", embed.fields[2].value)
+        self.assertIn("`?nhmod ban days`", embed.fields[2].value)
+        self.assertIn("`?nhmod ban days <days>`", embed.fields[2].value)
         await self.invoke("nhmod_dm_showmoderator", ctx, "false")
         await self.invoke("nhmod_dm", ctx)
         embed = ctx.send.await_args.kwargs["embed"]
@@ -237,6 +283,7 @@ class RemovalCommandTests(unittest.IsolatedAsyncioTestCase):
     def test_only_manage_messages_is_required_from_the_caller(self):
         for attribute in (
             "kick", "ban", "tempban", "massban", "unban", "nhmod_ban", "nhmod_ban_days",
+            "nhmod_ban_replies", "nhmod_ban_replies_add", "nhmod_ban_replies_remove",
             "nhmod_invite", "nhmod_dm", "nhmod_dm_enabled", "nhmod_dm_showmoderator",
         ):
             with self.subTest(attribute=attribute):

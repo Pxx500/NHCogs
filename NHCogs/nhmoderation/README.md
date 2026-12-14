@@ -176,9 +176,12 @@ The following settings require Manage Messages and a private channel.
 
 | Command | What it does |
 | --- | --- |
-| `[p]nhmod ban` | Show the default message cleanup and the available setting forms |
+| `[p]nhmod ban` | Show the default message cleanup, custom reply count and available settings |
 | `[p]nhmod ban days` | Show the current default (0 days on a new guild) |
 | `[p]nhmod ban days <days>` | Set the default message cleanup for `ban`, `massban` and `tempban` to 0–7 days |
+| `[p]nhmod ban replies` | Show the numbered replies for this server or the default `User banned` when the list is empty |
+| `[p]nhmod ban replies add <text>` | Add a reply of up to 1,024 characters. Each successful `[p]ban` sends one random entry in the command channel with mentions and link previews suppressed |
+| `[p]nhmod ban replies remove <number>` | Remove the entry at this position. The list renumbers and removing the last entry restores `User banned` |
 | `[p]nhmod invite` | Show the configured return URL |
 | `[p]nhmod invite <url>` | Save a return URL for moderation DMs |
 | `[p]nhmod invite clear` | Remove the configured return URL |
