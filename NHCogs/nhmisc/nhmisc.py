@@ -998,7 +998,7 @@ class NHMisc(commands.Cog):
 
     async def _moderation_sticky_roles(self, guild: discord.Guild) -> set[int]:
         moderation = self.bot.get_cog("NHModeration")
-        if moderation is None:
+        if moderation is None or await self.bot.cog_disabled_in_guild(moderation, guild):
             return set()
         return await moderation.sticky_role_ids(guild)
 

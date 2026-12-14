@@ -437,6 +437,7 @@ class ConfigurationStatusTests(unittest.IsolatedAsyncioTestCase):
         self.guild.get_role = {role.id: role for role in self.guild.roles}.get
         moderation = types.SimpleNamespace(sticky_role_ids=mock.AsyncMock(return_value={20, 30}))
         self.cog.bot.get_cog = {"NHModeration": moderation}.get
+        self.cog.bot.cog_disabled_in_guild = mock.AsyncMock(return_value=False)
         self.cog._sticky_roles = types.SimpleNamespace(
             get_sticky_roles=mock.AsyncMock(return_value={10, 20}),
             get_orphaned_roles=mock.AsyncMock(return_value=[(30, False, 2)]),
@@ -483,6 +484,29 @@ class ConfigurationStatusTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(moderation.sanctions.presence.await_args_list, [
             mock.call(member, joined=True, restored_role_id=20), mock.call(member, joined=True, restored_role_id=30),
         ])
+
+    async def test_disabled_moderation_leaves_manual_sticky_roles_to_nhmisc(self):
+        roles = {i: types.SimpleNamespace(id=i, mention=f"<@&{i}>") for i in (20, 30)}
+        self.guild.get_role = roles.get
+        moderation = types.SimpleNamespace(sticky_role_ids=mock.AsyncMock(return_value={20, 30}))
+        self.cog.bot.get_cog = {"NHModeration": moderation}.get
+        self.cog.bot.cog_disabled_in_guild = mock.AsyncMock(return_value=True)
+        self.cog._sticky_roles = types.SimpleNamespace(
+            get_sticky_roles=mock.AsyncMock(return_value={20}),
+            get_member_roles=mock.AsyncMock(return_value={20, 30}),
+            replace_member_roles=mock.AsyncMock(),
+        )
+        self.cog._send_sticky_debug_log = mock.AsyncMock()
+        self.cog._can_restore_role = mock.Mock(return_value=True)
+        member = types.SimpleNamespace(
+            id=90, guild=self.guild, mention="<@90>", roles=list(roles.values()), add_roles=mock.AsyncMock(),
+        )
+        await self.cog.on_member_remove(member)
+        self.cog._sticky_roles.replace_member_roles.assert_awaited_once_with(self.guild.id, member.id, {20})
+        member.roles = []
+        await self.cog.on_member_join(member)
+        self.assertEqual([call.args[0].id for call in member.add_roles.await_args_list], [20])
+        self.assertEqual(await self.cog._manual_sticky_roles(self.guild), {20})
 
     async def test_stickyroles_group_hides_a_missing_role_id(self):
         self.ctx.author.guild_permissions.manage_guild = True
