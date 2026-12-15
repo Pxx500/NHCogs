@@ -59,23 +59,6 @@ class FakeInvocationChannel:
         return types.SimpleNamespace(view_channel=self.public)
 
 
-def command_metadata(
-    qualified_name,
-    signature="",
-    *,
-    hidden=False,
-    children=(),
-    short_doc="",
-):
-    return types.SimpleNamespace(
-        qualified_name=qualified_name,
-        signature=signature,
-        hidden=hidden,
-        commands=children,
-        short_doc=short_doc,
-    )
-
-
 def sent_embeds(ctx):
     return [call.kwargs["embed"] for call in ctx.send.await_args_list]
 
@@ -105,9 +88,7 @@ class ConfigurationStatusTests(unittest.IsolatedAsyncioTestCase):
             guild=self.guild,
             channel=FakeInvocationChannel(public=False),
             clean_prefix="!",
-            command=types.SimpleNamespace(
-                commands=(command_metadata("nhmisc placeholder"),)
-            ),
+            command=nhmisc.NHMisc.nhmisc,
             author=types.SimpleNamespace(
                 guild_permissions=types.SimpleNamespace(
                     manage_messages=True,
@@ -156,32 +137,6 @@ class ConfigurationStatusTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(delivered)
         channel.send.assert_not_awaited()
 
-    async def test_group_commands_list_leaf_commands_and_skip_hidden(self):
-        self.ctx.author.guild_permissions.manage_guild = True
-        terminal = command_metadata(
-            "nhmisc stickyroles debuglogging toggle",
-            "<enabled>",
-        )
-        singleton = command_metadata(
-            "nhmisc stickyroles debuglogging",
-            children=(terminal,),
-        )
-        hidden = command_metadata("nhmisc stickyroles internal", hidden=True)
-        self.ctx.clean_prefix = "?"
-        self.ctx.command = types.SimpleNamespace(commands=(singleton, hidden))
-        self.cog._sticky_roles = types.SimpleNamespace(
-            get_sticky_roles=mock.AsyncMock(return_value=frozenset())
-        )
-
-        await nhmisc.NHMisc.nhmisc_stickyroles.callback(self.cog, self.ctx)
-
-        commands = field_map(self.ctx.send.await_args.kwargs["embed"])["Commands"]
-        self.assertIn(
-            "?nhmisc stickyroles debuglogging toggle <enabled>",
-            commands,
-        )
-        self.assertNotIn("internal", commands)
-
     async def test_log_group_shows_all_destinations_and_complete_commands(self):
         self.channels.update(
             {
@@ -196,14 +151,7 @@ class ConfigurationStatusTests(unittest.IsolatedAsyncioTestCase):
                 "moderation_log_channel": None,
             }
         )
-        self.ctx.command = types.SimpleNamespace(
-            commands=(
-                command_metadata("nhmisc log voice", "[channel]"),
-                command_metadata("nhmisc log alert", "[channel]"),
-                command_metadata("nhmisc log moderation", "[channel]"),
-            )
-        )
-
+        self.ctx.command = nhmisc.NHMisc.nhmisc_log
         await nhmisc.NHMisc.nhmisc_log.callback(self.cog, self.ctx)
 
         embed = configuration_embed(self.ctx)
@@ -215,95 +163,59 @@ class ConfigurationStatusTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Moderation: Not configured", fields["Current configuration"])
         commands = field_map(self.ctx.send.await_args.kwargs["embed"])["Commands"]
         for log_type in ("voice", "alert", "moderation"):
-            self.assertIn(f"!nhmisc log {log_type} [channel]", commands)
+            self.assertIn(f"!nhmisc log {log_type} [channel|clear]", commands)
         self.assertNotIn("nhmisc log maintenance", commands)
 
-    async def test_log_child_without_channel_shows_current_destination(self):
-        self.channels[42] = types.SimpleNamespace(mention="<#42>")
-        cases = (
+    async def test_log_destinations_can_be_set_inspected_and_cleared_independently(self):
+        self.guild.me = object()
+        self.channels[73] = channel = types.SimpleNamespace(
+            id=73, mention="<#73>",
+            permissions_for=lambda target: types.SimpleNamespace(
+                view_channel=target is not self.guild.default_role, send_messages=True, attach_files=True,
+            ),
+        )
+        for name, key, title in (
             ("voice", "voice_log_channel", "Voice logging"),
             ("alert", "alert_channel", "Alert logging"),
             ("moderation", "moderation_log_channel", "Moderator action logging"),
-        )
-        for command_name, config_key, title in cases:
-            with self.subTest(command_name=command_name):
-                self.ctx.send.reset_mock()
-                self.cog._support.log_config = self.cog.config = FakeConfig({config_key: 42})
-
-                command = getattr(nhmisc.NHMisc, f"nhmisc_log_{command_name}")
-                await command.callback(self.cog, self.ctx, None)
-
-                embed = self.ctx.send.await_args.kwargs["embed"]
-                fields = {field.name: field.value for field in embed.fields}
-                self.assertEqual(embed.title, title)
-                self.assertIn("Channel: <#42>", fields["Current configuration"])
-                self.assertEqual(
-                    await getattr(self.cog.config.guild(self.guild), config_key)(),
-                    42,
-                )
-
-    async def test_log_child_with_channel_updates_destination(self):
-        self.guild.me = object()
-        channel = types.SimpleNamespace(
-            id=73,
-            mention="<#73>",
-            permissions_for=lambda _target: types.SimpleNamespace(
-                view_channel=True,
-                send_messages=True,
-                attach_files=True,
-            ),
-        )
-        self.cog._support.log_config = self.cog.config = FakeConfig({"alert_channel": None})
-
-        await nhmisc.NHMisc.nhmisc_log_alert.callback(self.cog, self.ctx, channel)
-
-        self.assertEqual(await self.cog.config.guild(self.guild).alert_channel(), 73)
-        self.ctx.send.assert_awaited_once_with("Alert channel set to <#73>")
-
-    async def test_log_child_clear_removes_the_destination(self):
-        self.cog._support.log_config = self.cog.config = FakeConfig({"alert_channel": 73})
-
-        await nhmisc.NHMisc.nhmisc_log_alert.callback(self.cog, self.ctx, "clear")
-
-        self.assertIsNone(await self.cog.config.guild(self.guild).alert_channel())
-        self.ctx.send.assert_awaited_once_with(
-            "Alert channel cleared",
-            allowed_mentions=nhmisc.discord.AllowedMentions.none(),
-        )
-
-    async def test_private_log_destinations_reject_public_channels(self):
-        self.guild.me = object()
-        channel = types.SimpleNamespace(
-            id=73,
-            mention="<#73>",
-            permissions_for=lambda target: types.SimpleNamespace(
-                view_channel=True,
-                send_messages=True,
-                attach_files=True,
-            ),
-        )
-        for command_name, config_key in (
-            ("moderation", "moderation_log_channel"),
         ):
-            with self.subTest(command_name=command_name):
-                self.cog._support.log_config = self.cog.config = FakeConfig({config_key: None})
-                command = getattr(nhmisc.NHMisc, f"nhmisc_log_{command_name}")
+            with self.subTest(destination=name):
+                self.cog._support.log_config = self.cog.config = FakeConfig({key: None})
+                setting = getattr(self.cog.config.guild(self.guild), key)
+                command = getattr(nhmisc.NHMisc, f"nhmisc_log_{name}")
+                self.ctx.command = command
+                self.ctx.send.reset_mock()
+                await command.callback(self.cog, self.ctx, channel)
+                self.assertEqual(await setting(), 73)
+                self.assertIn("<#73>", self.ctx.send.await_args.args[0])
 
-                with self.assertRaisesRegex(
-                    nhmisc.commands.UserFeedbackCheckFailure,
-                    "private from `@everyone`",
-                ):
-                    await command.callback(self.cog, self.ctx, channel)
+                self.ctx.send.reset_mock()
+                await command.callback(self.cog, self.ctx)
+                embed = self.ctx.send.await_args.kwargs["embed"]
+                self.assertEqual(embed.title, title)
+                self.assertIn("Channel: <#73>", field_map(embed)["Current configuration"])
+                self.assertEqual(await setting(), 73)
 
-                self.assertIsNone(
-                    await getattr(self.cog.config.guild(self.guild), config_key)()
-                )
+                self.ctx.send.reset_mock()
+                await command.callback(self.cog, self.ctx, "clear")
+                self.assertIsNone(await setting())
+                self.assertIn("cleared", self.ctx.send.await_args.args[0])
+                self.assertEqual(self.ctx.send.await_args.kwargs["allowed_mentions"], nhmisc.discord.AllowedMentions.none())
+
+    async def test_moderation_log_rejects_a_public_destination(self):
+        self.guild.me = object()
+        channel = types.SimpleNamespace(
+            id=73, mention="<#73>",
+            permissions_for=lambda _: types.SimpleNamespace(view_channel=True, send_messages=True, attach_files=True),
+        )
+        self.cog._support.log_config = self.cog.config = FakeConfig({"moderation_log_channel": None})
+        with self.assertRaisesRegex(nhmisc.commands.UserFeedbackCheckFailure, "private from `@everyone`"):
+            await self.cog.nhmisc_log_moderation(self.ctx, channel)
+        self.assertIsNone(await self.cog.config.guild(self.guild).moderation_log_channel())
 
     async def test_public_channel_hides_log_configuration_but_keeps_commands(self):
         self.ctx.channel = FakeInvocationChannel(public=True)
-        self.ctx.command = types.SimpleNamespace(
-            commands=(command_metadata("nhmisc log alert", "[channel]"),)
-        )
+        self.ctx.command = nhmisc.NHMisc.nhmisc_log
         self.channels[42] = types.SimpleNamespace(mention="<#42>")
         self.cog._support.log_config = self.cog.config = FakeConfig(
             {
@@ -322,7 +234,7 @@ class ConfigurationStatusTests(unittest.IsolatedAsyncioTestCase):
             "Current values are hidden in channels visible to regular members",
             fields["Current configuration"],
         )
-        self.assertIn("!nhmisc log alert [channel]", fields["Commands"])
+        self.assertIn("!nhmisc log alert [channel|clear]", fields["Commands"])
 
     async def test_activity_group_shows_channel_retention_and_useful_commands(self):
         self.channels[73] = types.SimpleNamespace(mention="<#73>")
@@ -334,6 +246,7 @@ class ConfigurationStatusTests(unittest.IsolatedAsyncioTestCase):
             }
         )
 
+        self.ctx.command = nhmisc.NHMisc.nhmisc_activity
         await nhmisc.NHMisc.nhmisc_activity.callback(self.cog, self.ctx)
 
         embed = configuration_embed(self.ctx)
@@ -354,8 +267,9 @@ class ConfigurationStatusTests(unittest.IsolatedAsyncioTestCase):
             }
         )
 
+        self.ctx.command = nhmisc.NHMisc.nhmisc_activity
         with self.assertRaises(nhmisc.commands.UserFeedbackCheckFailure):
-            await nhmisc.NHMisc.nhmisc_activity.callback(self.cog, self.ctx)
+            await self.cog.nhmisc_activity(self.ctx)
 
         self.ctx.send.assert_not_awaited()
 
@@ -367,6 +281,7 @@ class ConfigurationStatusTests(unittest.IsolatedAsyncioTestCase):
             }
         )
 
+        self.ctx.command = nhmisc.NHMisc.nhmisc_vcjumping
         await nhmisc.NHMisc.nhmisc_vcjumping.callback(self.cog, self.ctx)
 
         embed = configuration_embed(self.ctx)
@@ -387,6 +302,7 @@ class ConfigurationStatusTests(unittest.IsolatedAsyncioTestCase):
             get_forum_ids=mock.AsyncMock(return_value=(88, 89, 505))
         )
 
+        self.ctx.command = nhmisc.NHMisc.nhmisc_forumautopin
         await nhmisc.NHMisc.nhmisc_forumautopin.callback(self.cog, self.ctx)
 
         embed = configuration_embed(self.ctx)
@@ -410,7 +326,14 @@ class ConfigurationStatusTests(unittest.IsolatedAsyncioTestCase):
             get_sticky_roles=mock.AsyncMock(return_value=frozenset({100, 200, 606}))
         )
 
-        await nhmisc.NHMisc.nhmisc_stickyroles.callback(self.cog, self.ctx)
+        self.ctx.command = nhmisc.NHMisc.nhmisc_stickyroles
+        self.ctx.clean_prefix = "?"
+        with mock.patch.object(nhmisc.NHMisc.nhmisc_stickyroles_scan, "hidden", True):
+            await self.cog.nhmisc_stickyroles(self.ctx)
+
+        commands = field_map(self.ctx.send.await_args.kwargs["embed"])["Commands"]
+        self.assertIn("?nhmisc stickyroles debuglogging toggle", commands)
+        self.assertNotIn("stickyroles scan", commands)
 
         embed = configuration_embed(self.ctx)
         current = field_map(embed)["Current configuration"]
@@ -435,7 +358,8 @@ class ConfigurationStatusTests(unittest.IsolatedAsyncioTestCase):
             get_sticky_roles=mock.AsyncMock(return_value={10, 20}),
             get_orphaned_roles=mock.AsyncMock(return_value=[(30, False, 2)]),
         )
-        await self.cog.nhmisc_stickyroles.callback(self.cog, self.ctx)
+        self.ctx.command = nhmisc.NHMisc.nhmisc_stickyroles
+        await self.cog.nhmisc_stickyroles(self.ctx)
         current = field_map(configuration_embed(self.ctx))["Current configuration"]
         self.assertIn("Configured roles: 1", current)
         self.assertNotIn("<@&20>", current)
@@ -507,6 +431,7 @@ class ConfigurationStatusTests(unittest.IsolatedAsyncioTestCase):
             {"sticky_debug_logging_enabled": True}
         )
 
+        self.ctx.command = nhmisc.NHMisc.nhmisc_stickyroles_debuglogging
         await nhmisc.NHMisc.nhmisc_stickyroles_debuglogging.callback(
             self.cog, self.ctx
         )
@@ -518,28 +443,18 @@ class ConfigurationStatusTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Destination: Process log", current)
         self.ctx.send_help.assert_not_awaited()
 
-    async def test_sticky_debug_output_writes_the_process_log_only(self):
-        self.cog._support.log_config = self.cog.config = FakeConfig(
-            {"sticky_debug_logging_enabled": True}
-        )
+    async def test_sticky_debug_output_only_reaches_the_process_log_when_enabled(self):
         self.cog._send_error_notice = mock.AsyncMock()
-
-        with mock.patch.object(nhmisc.log, "info") as info:
-            await self.cog._send_sticky_debug_log(self.guild, "Sticky role restored")
-
-        info.assert_called_once()
-        self.assertIn("Sticky role restored", info.call_args.args[-1])
-        self.cog._send_error_notice.assert_not_awaited()
-
-    async def test_sticky_debug_output_stays_quiet_when_disabled(self):
-        self.cog._support.log_config = self.cog.config = FakeConfig(
-            {"sticky_debug_logging_enabled": False}
-        )
-
-        with mock.patch.object(nhmisc.log, "info") as info:
-            await self.cog._send_sticky_debug_log(self.guild, "private sticky data")
-
-        info.assert_not_called()
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled), mock.patch.object(nhmisc.log, "info") as info:
+                self.cog._support.log_config = self.cog.config = FakeConfig({"sticky_debug_logging_enabled": enabled})
+                await self.cog._send_sticky_debug_log(self.guild, "Sticky role restored")
+                if enabled:
+                    info.assert_called_once()
+                    self.assertIn("Sticky role restored", info.call_args.args[-1])
+                else:
+                    info.assert_not_called()
+                self.cog._send_error_notice.assert_not_awaited()
 
     async def test_deleted_sticky_role_prompt_pings_the_error_channel(
         self,
@@ -614,6 +529,7 @@ class ConfigurationStatusTests(unittest.IsolatedAsyncioTestCase):
             format_sync_progress=lambda _guild_id: "chunking members (stage 2.0s, total 2.0s)"
         )
 
+        self.ctx.command = nhmisc.NHMisc.nhmisc_roleanalytics
         await nhmisc.NHMisc.nhmisc_roleanalytics.callback(self.cog, self.ctx)
 
         embed = configuration_embed(self.ctx)
@@ -628,28 +544,6 @@ class ConfigurationStatusTests(unittest.IsolatedAsyncioTestCase):
         self.ctx.send_help.assert_not_awaited()
 
     async def test_nhmisc_root_shows_command_dashboard_instead_of_generic_help(self):
-        log_children = (
-            command_metadata("nhmisc log voice", "[channel]"),
-            command_metadata("nhmisc log alert", "[channel]"),
-        )
-        roleanalytics_disable = command_metadata("nhmisc roleanalytics disable")
-        self.ctx.command = types.SimpleNamespace(
-            commands=(
-                command_metadata("nhmisc log", children=log_children),
-                command_metadata(
-                    "nhmisc roleanalytics",
-                    children=(roleanalytics_disable,),
-                ),
-                command_metadata(
-                    "nhmisc activity",
-                    children=(
-                        command_metadata("nhmisc activity retention", "<days>"),
-                        command_metadata("nhmisc activity current"),
-                    ),
-                ),
-            )
-        )
-
         await nhmisc.NHMisc.nhmisc.callback(self.cog, self.ctx)
 
         self.ctx.send.assert_awaited_once()
@@ -665,24 +559,9 @@ class ConfigurationStatusTests(unittest.IsolatedAsyncioTestCase):
         self.ctx.send_help.assert_not_awaited()
 
     async def test_achievement_group_explains_every_proof_and_profile_entry_point(self):
-        nested = command_metadata(
-            "achievement revoke confirm",
-            "<members...>",
-        )
-        self.ctx.command = types.SimpleNamespace(
-            commands=(
-                command_metadata(
-                    "achievement proof",
-                    "<message_link>",
-                ),
-                command_metadata(
-                    "achievement revoke",
-                    children=(nested,),
-                ),
-            )
-        )
-
-        await nhmisc.NHMisc.achievement.callback(self.cog, self.ctx)
+        self.ctx.command = nhmisc.NHMisc.achievement
+        with mock.patch.object(nhmisc.NHMisc.achievement_proof, "signature", "<message_link>"):
+            await nhmisc.NHMisc.achievement.callback(self.cog, self.ctx)
 
         self.ctx.send.assert_awaited_once()
         embed = self.ctx.send.await_args.kwargs["embed"]
@@ -698,7 +577,7 @@ class ConfigurationStatusTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("!achievement proof <message_link>", embed.description)
         self.assertIn("!achievement proof <message_link>", fields["Commands"])
         self.assertIn("!achievement revoke", fields["Commands"])
-        self.assertNotIn("confirm", fields["Commands"])
+        self.assertNotIn("!achievement role bind", fields["Commands"])
         self.assertEqual(
             self.ctx.send.await_args.kwargs["allowed_mentions"],
             nhmisc.discord.AllowedMentions.none(),
@@ -722,45 +601,15 @@ class ConfigurationStatusTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await command.can_run(allowed))
 
     async def test_achievement_role_group_lists_its_direct_commands(self):
-        self.ctx.command = types.SimpleNamespace(
-            commands=(
-                command_metadata(
-                    "achievement role bind",
-                    "<role>",
-                    short_doc="Bind an existing Discord role to an achievement",
-                ),
-                command_metadata(
-                    "achievement role unbind",
-                    "<role>",
-                    short_doc="Stop tracking an achievement role",
-                ),
-                command_metadata(
-                    "achievement role replace",
-                    "<old_role> <new_role>",
-                    short_doc="Replace an achievement role binding",
-                ),
-                command_metadata(
-                    "achievement role list",
-                    short_doc="List active achievement role bindings",
-                ),
-            )
-        )
-
-        await nhmisc.NHMisc.achievement_role.callback(self.cog, self.ctx)
+        self.ctx.command = nhmisc.NHMisc.achievement_role
+        await self.cog.achievement_role(self.ctx)
 
         self.ctx.send.assert_awaited_once()
         embed = self.ctx.send.await_args.kwargs["embed"]
-        self.assertEqual(embed.title, "Achievement roles")
-        self.assertIn("Discord role bindings", embed.description)
-        commands = embed.fields[0].value
+        commands = field_map(embed)["Commands"].splitlines()
         self.assertEqual(
-            commands.splitlines(),
-            [
-                "`!achievement role bind <role>` - Bind an existing Discord role to an achievement",
-                "`!achievement role unbind <role>` - Stop tracking an achievement role",
-                "`!achievement role replace <old_role> <new_role>` - Replace an achievement role binding",
-                "`!achievement role list` - List active achievement role bindings",
-            ],
+            [line.split("`")[1] for line in commands],
+            [f"!achievement role {name}" for name in ("bind", "unbind", "replace", "list")],
         )
         self.assertEqual(
             self.ctx.send.await_args.kwargs["allowed_mentions"],

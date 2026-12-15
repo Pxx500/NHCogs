@@ -840,41 +840,30 @@ class RoleAnalyticsCommandTests(unittest.IsolatedAsyncioTestCase):
         cog._achievement_discord_snapshot.assert_not_called()
         cog._upload_achievement_sync_backup.assert_not_awaited()
 
-    async def test_rolesync_discord_rejects_a_public_error_channel(self):
-        cog = self.make_cog()
-        guild = FakeGuild(public=True)
-        ctx = make_context(guild)
-        await bind_error_channel(cog, ctx)
-        cog._achievement_discord_snapshot = mock.AsyncMock()
-
-        with self.assertRaisesRegex(
-            UserFeedbackCheckFailure,
-            "hidden from",
+    async def test_export_commands_refuse_public_or_unwritable_destinations_before_reading_data(self):
+        no_upload = types.SimpleNamespace(view_channel=True, send_messages=True, attach_files=False)
+        for guild, reason in (
+            (FakeGuild(public=True), "hidden from"),
+            (FakeGuild(bot_permissions=no_upload), "attach files"),
         ):
-            await nhmisc.NHMisc.rolesync_discord.callback(cog, ctx)
+            with self.subTest(command="rolesync discord", reason=reason):
+                cog = self.make_cog()
+                ctx = make_context(guild)
+                await bind_error_channel(cog, ctx)
+                cog._achievement_discord_snapshot = mock.AsyncMock()
 
-        cog._achievement_discord_snapshot.assert_not_called()
-        cog._upload_achievement_sync_backup.assert_not_awaited()
-        cog._achievement_store.bootstrap_guild.assert_not_awaited()
+                with self.assertRaisesRegex(UserFeedbackCheckFailure, reason):
+                    await cog.rolesync_discord(ctx)
+                cog._achievement_discord_snapshot.assert_not_called()
+                cog._upload_achievement_sync_backup.assert_not_awaited()
+                cog._achievement_store.bootstrap_guild.assert_not_awaited()
 
-    async def test_rolesync_discord_requires_attach_files_in_the_error_channel(self):
-        cog = self.make_cog()
-        guild = FakeGuild(
-            bot_permissions=types.SimpleNamespace(
-                view_channel=True,
-                send_messages=True,
-                attach_files=False,
-            )
-        )
-        ctx = make_context(guild)
-        await bind_error_channel(cog, ctx)
-        cog._achievement_discord_snapshot = mock.AsyncMock()
-
-        with self.assertRaisesRegex(UserFeedbackCheckFailure, "attach files"):
-            await nhmisc.NHMisc.rolesync_discord.callback(cog, ctx)
-
-        cog._achievement_discord_snapshot.assert_not_called()
-        cog._upload_achievement_sync_backup.assert_not_awaited()
+            with self.subTest(command="roleusers", reason=reason):
+                cog = self.make_cog()
+                ctx = make_context(guild)
+                with self.assertRaisesRegex(UserFeedbackCheckFailure, "Role export is unavailable"):
+                    await cog.roleusers(ctx, expression="10")
+                cog._role_analytics_store.matching_user_ids.assert_not_awaited()
 
     async def test_rolesync_discord_aborts_when_database_plan_changes(self):
         cog = self.make_cog()
@@ -927,29 +916,6 @@ class RoleAnalyticsCommandTests(unittest.IsolatedAsyncioTestCase):
             await nhmisc.NHMisc.rolesync_discord.callback(cog, ctx)
 
         cog._achievement_store.bootstrap_guild.assert_not_awaited()
-
-    async def test_roleusers_refuses_public_channel_before_querying(self):
-        cog = self.make_cog()
-        ctx = make_context(FakeGuild(public=True))
-
-        with self.assertRaises(UserFeedbackCheckFailure):
-            await nhmisc.NHMisc.roleusers.callback(cog, ctx, expression="10")
-
-        cog._role_analytics_store.matching_user_ids.assert_not_awaited()
-
-    async def test_roleusers_refuses_missing_bot_permission_before_querying(self):
-        permissions = types.SimpleNamespace(
-            view_channel=True,
-            send_messages=True,
-            attach_files=False,
-        )
-        cog = self.make_cog()
-        ctx = make_context(FakeGuild(bot_permissions=permissions))
-
-        with self.assertRaises(UserFeedbackCheckFailure):
-            await nhmisc.NHMisc.roleusers.callback(cog, ctx, expression="10")
-
-        cog._role_analytics_store.matching_user_ids.assert_not_awaited()
 
     async def test_roleusers_sends_csv_with_resolved_current_names(self):
         cog = self.make_cog()
