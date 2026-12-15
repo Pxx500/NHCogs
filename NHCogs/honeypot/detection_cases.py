@@ -575,6 +575,10 @@ def _create_raid_notices(connection: sqlite3.Connection) -> None:
     connection.execute("CREATE INDEX IF NOT EXISTS raid_notices_by_guild ON joinwatch_raid_notices (guild_id, id)")
 
 
+def _drop_joinwatch_history_snapshot(connection: sqlite3.Connection) -> None:
+    connection.execute("DROP TABLE IF EXISTS joinwatch_history")
+
+
 def _raid_notice(db, guild_id, message):
     db.execute("INSERT INTO joinwatch_raid_notices (guild_id, message) VALUES (?, ?)", (guild_id, message))
 
@@ -1059,7 +1063,6 @@ class DetectionCaseStore(SQLiteStore):
                     connection.execute(f"ALTER TABLE detection_case_subjects ADD COLUMN {name} {kind}")
 
         def migrate_schema_7(connection: sqlite3.Connection) -> None:
-            # Keep joinwatch_history.history after this copy. Live reads use the rows.
             connection.execute(
                 """CREATE TABLE IF NOT EXISTS joinwatch_history_meta (
                        guild_id INTEGER PRIMARY KEY,
@@ -1131,7 +1134,8 @@ class DetectionCaseStore(SQLiteStore):
                 connection,
                 (migrate_schema_0, migrate_schema_1, migrate_schema_2,
                  migrate_schema_3, migrate_schema_4, migrate_schema_5, migrate_schema_6,
-                 migrate_schema_7, migrate_schema_8, migrate_schema_9, _create_raid_tables, _create_raid_notices),
+                 migrate_schema_7, migrate_schema_8, migrate_schema_9, _create_raid_tables, _create_raid_notices,
+                 _drop_joinwatch_history_snapshot),
                 label="detection case storage",
             )
         # Announce live expirations only after clearing deadlines that passed before startup
@@ -1252,7 +1256,7 @@ class DetectionCaseStore(SQLiteStore):
     def _copy_joinwatch_history(
         self, connection: sqlite3.Connection, guild_id: int, payload: str
     ) -> None:
-        """Copy one retained JSON document into rows. See Honeypot stored data."""
+        """Copy one legacy JSON document into rows."""
         if connection.execute(
             "SELECT 1 FROM joinwatch_history_meta WHERE guild_id = ?",
             (guild_id,),
@@ -1650,7 +1654,6 @@ class DetectionCaseStore(SQLiteStore):
                 "DELETE FROM joinwatch_observations WHERE guild_id = ? AND user_id = ?",
                 (guild_id, member_id),
             )
-            self._remove_history_snapshot_account(connection, guild_id, str(member_id))
             if deleted.rowcount == 0:
                 return
             self._ensure_history_meta(connection, guild_id)
@@ -1660,38 +1663,6 @@ class DetectionCaseStore(SQLiteStore):
                    WHERE guild_id = ?""",
                 (guild_id,),
             )
-
-    # TODO(cleanup PR #148): after validating the normalized history rollout,
-    # drop legacy joinwatch_history JSON in a NEW schema migration. Remove this
-    # helper, its delete_observation call, and legacy-table deletion from
-    # clear_joinwatch_auxiliary. Keep historical schema migrations and the
-    # copy helpers they need so older databases can still upgrade.
-    # Update runtime snapshot tests and stored-data docs/info.json.
-    def _remove_history_snapshot_account(
-        self, connection: sqlite3.Connection, guild_id: int, member_id: str
-    ) -> None:
-        row = connection.execute(
-            "SELECT history FROM joinwatch_history WHERE guild_id = ?",
-            (guild_id,),
-        ).fetchone()
-        if row is None:
-            return
-        try:
-            document = json.loads(row["history"])
-        except json.JSONDecodeError as error:
-            raise ValueError(f"joinwatch history for guild {guild_id} is not valid JSON") from error
-        if not isinstance(document, dict):
-            raise TypeError(f"joinwatch history for guild {guild_id} is not a document")
-        observations = document.get("observations", {})
-        if not isinstance(observations, dict):
-            raise TypeError(f"joinwatch history for guild {guild_id} is not a document")
-        if member_id not in observations:
-            return
-        del observations[member_id]
-        connection.execute(
-            "UPDATE joinwatch_history SET history = ? WHERE guild_id = ?",
-            (json.dumps(_json_value(document), separators=(",", ":")), guild_id),
-        )
 
     def get_joinwatch_observation(self, guild_id: int, user_id: int) -> dict | None:
         """Read one retained join. See Honeypot stored data."""
@@ -1768,7 +1739,6 @@ class DetectionCaseStore(SQLiteStore):
             connection.execute("DELETE FROM joinwatch_observations WHERE guild_id = ?", (guild_id,))
             connection.execute("DELETE FROM joinwatch_history_sources WHERE guild_id = ?", (guild_id,))
             connection.execute("DELETE FROM joinwatch_history_meta WHERE guild_id = ?", (guild_id,))
-            connection.execute("DELETE FROM joinwatch_history WHERE guild_id = ?", (guild_id,))
             connection.execute("DELETE FROM joinwatch_waves WHERE guild_id = ?", (guild_id,))
 
     def get(self, guild_id: int, user_id: int, kind: str) -> dict | None:

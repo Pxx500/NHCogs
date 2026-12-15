@@ -1579,6 +1579,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
             subject.audit = SimpleNamespace(stop_delivery=mock.AsyncMock())
             subject.reports = mock.AsyncMock()
             subject.sanctions = mock.Mock()
+            review_view = subject._reaction_review_view = mock.Mock()
             subject._expiry_task = None
             subject.bot = SimpleNamespace()
             subject.notices = module.ChannelNotices(subject.bot, None)
@@ -1607,6 +1608,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
 
             await module.NHModeration.cog_unload(subject)
 
+            review_view.stop.assert_called_once_with()
             self.assertTrue(finished.is_set())
             self.assertTrue(
                 all(

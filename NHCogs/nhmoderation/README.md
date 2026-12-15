@@ -127,11 +127,12 @@ The commands below require Manage Messages in a channel hidden from `@everyone`.
 | Command | Behavior |
 | --- | --- |
 | `[p]case <case_id>` | Show the original sanction, moderator, dates and linked events. A linked reversal number opens the original case. An unresolved reversal shows its own record |
+| `[p]case <case_id> <user>` | Show only this member's status and events within the case. Accept a mention or user ID |
 | `[p]reason <case_id> <reason>` | Correct the original sanction by number. Use the original number even if a reversal has its own number. View previous and new reasons, editors and dates with `[p]case`. The transparency status appears only while delivery is pending or needs attention |
 | `[p]read <user> [action]` | Accept a user mention or numeric ID. Show the newest cases first with complete reasons. Optionally filter by `warn`, `mute`, `ban` or `kick`. Long histories use consecutive text messages |
 | `[p]delcase <case_id> [reason]` | Preview a completed, lifted or inactive case and its linked events. The invoking moderator has 60 seconds to confirm permanent removal from ordinary history and statistics |
 
-Choose the original transparency channel with `[p]nhmod transparency <channel>`. The bot needs View Channel, Send Messages and Embed Links there. Publication starts paused. A correction updates SQLite immediately and queues the current reason for the original post. The public post includes the sanction and its current reason. Long reasons can span multiple embeds in one message. If the full post exceeds Discord's message limits, publication fails and the full reason remains available in the private case view. An interrupted initial send waits for a matching Discord receipt to avoid posting twice. The private case view includes correction history and linked events.
+Choose the original transparency channel with `[p]nhmod transparency <channel>`. The bot needs View Channel, Send Messages and Embed Links there. Publication starts paused. A correction updates SQLite immediately. For an individual case the bot edits the original post. For a group case the bot posts the new shared reason as a linked entry. Long reasons can span multiple embeds in one message. If the full post exceeds Discord's message limits, publication fails and the full reason remains available in the private case view. An interrupted initial send waits for a matching Discord receipt to avoid posting twice. The private case view includes correction history and linked events.
 
 Pending edits resume after a restart or when the configured channel matches the recorded channel again. Network errors, rate limits and server errors trigger retries. If the message is missing or belongs to a different bot, check the status in `[p]case`. A failed edit leaves the original message reference in place. Deleting a case supersedes pending edits.
 
@@ -141,16 +142,28 @@ Deletion preserves the case numbers, records the moderator, time and optional re
 
 Each new sanction gets one case number. Duration changes, restored roles, unbans, unmutes, voice unbans, warning removals and expiries each add a chronological transparency post under that number. The title links directly to the original post when available in the same channel. Each post has its own delivery confirmation. A duration change shows both deadlines. Manual actions show the moderator, time and any supplied reason.
 
-The original post retains the terms at issuance. Reason corrections edit the original, and late moderator attribution updates the affected post. Use `[p]read` for one row per sanction and `[p]case` for its current state and event history. Deleting a case queues all linked posts for removal.
+The original post retains the terms at issuance. Late moderator attribution updates the affected post. Use `[p]read` for one row per sanction and `[p]case` for its current state and event history. Deleting a case queues all linked posts for removal.
 
 The ledger stores execution attempts and the intended revision before an external action. A confirmed success commits the event and the publication request together. If Discord may have accepted an action before the response was lost, verify it in the server audit log before trying again. A lost post confirmation leaves delivery unconfirmed until a matching receipt arrives.
+
+### Group cases
+
+A confirmed reaction warning, `[p]masswarn` or `[p]massban` assigns one case number to the group. The first transparency post lists everyone included at issuance without pinging them. A large group can span several posts under the same number. Each confirmed member has an independent history entry, status and warning balance. `[p]case 9535` shows active members and reversals. `[p]case 9535 @Alice` shows Alice's history in that case.
+
+For example, `[p]unwarn 9535 @Alice Appeal accepted` removes only Alice's warning. Her `[p]read` row shows Lifted while everyone else's remains Active. `[p]unwarn 9535 all` removes all remaining warnings in one action. Each reversal adds a new post linking to the original when available. The original list stays intact. A group can be deleted only after all sanctions have ended.
+
+Mass bans record each successful ban as Discord confirms it. The bot publishes the group after the command finishes. Failed bans are excluded. If confirmation is lost, the bot checks audit evidence on restart. A success confirmed after publication gets a separate linked post under the same number. Each ban counts separately in BanChart. Use `[p]unban <user_id> [reason]` for an individual member.
 
 ### Warnings and deadlines
 
 | Command | Behavior |
 | --- | --- |
 | `[p]warn <user> [points] [reason]` | Warn a user by ID or mention. Points default to zero. Use `0` before a reason starting with a number |
+| `[p]masswarn <users...> [points] [reason]` | Warn consecutive space-separated user mentions or IDs once each. Points default to zero per member. Enter `0` before a numeric reason |
+| `[p]warnflags <message_link> [reason]` | Preview zero-point warnings for members who falsely flagged a post in a configured reaction channel |
+| `[p]warnflags` | Reply to the bot's reaction alert to preview warnings with the default reason `False report` |
 | `[p]unwarn <case_id> [reason]` | Remove an active warning by its original case number, including when the user has left |
+| `[p]unwarn <case_id> <user\|all> [reason]` | Remove a group warning for a single mention or ID, or use `all` for all active members |
 | `[p]mywarnings` | Receive your active warnings and point total for this server by DM, independently of notification settings |
 | `[p]duration <case_id> <duration> [reason]` | In a private channel, change the deadline of an active server role mute or ban |
 
@@ -415,6 +428,10 @@ The bot reacts after phrase and gallery filtering. It skips messages from all bo
 
 To flag posts for review, choose an alert channel and a flag emoji. For example, run `[p]nhmod reactions alert channel #auto-mod` and `[p]nhmod reactions alert emoji 🚩`. When automatic reactions are on, the bot watches only the configured reaction channels. By default, 10 distinct people flagging the same message trigger one alert with its link. For example, `[p]nhmod reactions alert threshold 5` sends the alert on the fifth flag. Normal and super reactions from the same person count once. The bot needs the server reaction events intent and permission to send messages in the alert channel. Alerts mention no one.
 
+With moderation cases active, moderators with Manage Messages can review alerts in the configured private alert channel. **Mark as valid** records the reviewer on the alert and closes it. **Mark as false positive** also opens a private preview of the members, post and reason. Choose **Warn all** within 60 seconds or **Skip warnings** to leave just the verdict. The review buttons work across restarts.
+
+Use `[p]warnflags` in the same channel for alerts without buttons or paste the original message link with an optional reason. A link also works below the alert threshold. Only the moderator who opened a preview can confirm. The bot checks current reactions again, skips bots, departed members and anyone outside the moderator's or bot's role hierarchy, and excludes new or withdrawn flags. Each confirmation groups the eligible members into one case. A member can receive only one zero-point warning per post, even if multiple moderators confirm. The bot cannot reconstruct reactions that were removed before review.
+
 ## Message phrase filter
 
 The filter checks guild message content, text displays (including those nested in sections and containers), and text inside embeds. It checks embed titles, descriptions, field names, field values, author names, and footer text. Matching is a case-insensitive plain substring check. It also matches a phrase inside a larger word. The first match deletes the whole message without posting a public response. Messages from moderators, bots, and webhooks use the same rules.
@@ -460,7 +477,7 @@ operational errors. Public error replies omit raw exceptions, audit IDs, case nu
 
 ## Stored data and deletion
 
-The moderation ledger stores sanctions, reasons and edits, moderator and subject IDs, deadlines, request identifiers and publication addresses. Report history includes confirmed submissions, attachments, delivery records, staff replies, internal notes and blocks. The settings database stores per-server channels, roles, cleanup days, mute duration, return URL and notification options. Report numbering starts at 1 for each server. Ordinary user and strict-user deletion requests erase the user's submitted content and attachments and anonymize staff attribution. Report state, reply routing, rate limits and blocks survive. Owner and deleted-account requests also remove the user's reports and blocks against them.
+The moderation ledger stores sanctions, reasons and edits, moderator and subject IDs, deadlines, request identifiers and publication addresses. Group cases also store each member’s issuance and reversal event references. Report history includes confirmed submissions, attachments, delivery records, staff replies, internal notes and blocks. The settings database stores per-server channels, roles, cleanup days, mute duration, return URL and notification options. Report numbering starts at 1 for each server. Ordinary user and strict-user deletion requests erase the user's submitted content and attachments and anonymize staff attribution. Report state, reply routing, rate limits and blocks survive. Owner and deleted-account requests also remove the user's reports and blocks against them.
 
 Pending audit posts in `audit-delivery.sqlite` can contain message text before and after edits, deleted text and attachment names, command text, reasons and user, moderator, source and destination IDs. The bot stores the event time, target audience, send identifier and retry state with each pending post. Delivery confirmation removes the local copy. Undelivered records expire 24 hours after collection, including records awaiting confirmation. The publisher prunes overdue content on startup and during operation. Guild removal clears that server’s pending posts. Red user-data deletion removes pending records identified with the user as the subject or actor. Discord controls retention of messages already sent.
 

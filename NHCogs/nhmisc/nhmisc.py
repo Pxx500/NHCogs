@@ -22,6 +22,7 @@ from redbot.core.data_manager import cog_data_path
 
 from NHCogs.command_reply import send_followup, send_private_reply, send_reply
 from NHCogs.discord_admission import Priority, for_bot
+from NHCogs.discord_links import MESSAGE_LINK_PATTERN
 from NHCogs.gateway_capabilities import (
     GatewayCapabilityUnavailable,
     complete_guild_members,
@@ -73,7 +74,6 @@ from .activity_storage import (
     UserStats,
 )
 from .bot_proxy_store import BotProxyStore
-from .discord_links import MESSAGE_LINK_PATTERN
 from .dm_menu import DMMenu
 from .forum_autopin import ForumAutopinService, ForumChannelConverter, is_forum_channel
 from .gate_increment_store import (
@@ -736,11 +736,6 @@ class NHMisc(commands.Cog):
         self._activity_guild_locks: dict[int, asyncio.Lock] = {}
 
     async def cog_load(self) -> None:
-        legacy_log_config = getattr(self._support, "_legacy_log_config", None)
-        if legacy_log_config is not None and callable(
-            getattr(self.config, "migrate_from_red_config", None)
-        ):
-            await self.config.migrate_from_red_config(legacy_log_config)
         self._store_cleanup = AsyncExitStack()
         for buffered, interval in ((self._activity_store, 1.5), (self._role_analytics_store, 1.0)):
             buffered.open(flush_interval=interval)

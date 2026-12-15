@@ -104,9 +104,12 @@ def _identity(bot, guild, user_id, saved=None) -> str:
 
 def deleted_lines(ctx, rows) -> Iterator[str]:
     for row in rows:
+        target = _identity(ctx.bot, ctx.guild, row["target_id"])
+        if row["group_size"]:
+            target = text("group_members", count=row["group_size"])
         yield text(
             "deleted_line", date=_date(row["deleted_at"]), number=row["case_number"],
-            action=_label("action", row["action"]), target=_identity(ctx.bot, ctx.guild, row["target_id"]),
+            action=_label("action", row["action"]), target=target,
             moderator=_identity(ctx.bot, ctx.guild, row["actor_id"]), reason=_reason(row),
         )
 
@@ -143,13 +146,21 @@ def _deadline(value):
 
 def _history_fields(ctx, case: dict) -> Iterator[tuple[str, str, bool]]:
     if case["action"] == "warning" and case["status"] == "active" and not case.get("deleted_at"):
-        yield text("revoke"), text("unwarn", prefix=ctx.clean_prefix, number=case["case_number"]), False
+        if case.get("members"):
+            usage = text("group_unwarn", prefix=ctx.clean_prefix, number=case["case_number"])
+        elif case.get("group_member"):
+            usage = text("member_unwarn", prefix=ctx.clean_prefix, number=case["case_number"], user=case["target_id"])
+        else:
+            usage = text("unwarn", prefix=ctx.clean_prefix, number=case["case_number"])
+        yield text("revoke"), usage, False
     if case["status"] == "unresolved":
         yield _label("status", "unresolved"), text("unlinked"), False
     for event in case["events"]:
         if event["number"] == case["case_number"] and event["event_type"] == case["action"]:
             if event["modified_at"]:
                 yield text("modified"), f"<t:{int(event['modified_at'])}:f>", False
+            continue
+        if case.get("members") and event["event_type"] in ("unwarned", "unban"):
             continue
         if event["event_type"] in ("rejoined", "voice_restored"):
             yield _label("action", event["event_type"]), f"<t:{int(event['occurred_at'])}:f>", False
@@ -199,9 +210,79 @@ def _publication_fields(case):
         yield text("publications"), "\n".join(lines), False
 
 
+def for_member(case, user_id):
+    """Select a member's history while retaining the shared case number and corrections."""
+    if not case.get("members"):
+        return case if case["target_id"] == user_id else None
+    member = next((row for row in case["members"] if row["target_id"] == user_id), None)
+    if member is None:
+        return None
+    event_ids = {member["original_event_id"], member["lifted_event_id"]}
+    events = [e for e in case["events"] if e["event_id"] in event_ids or e["event_type"] in ("reason", "deleted")]
+    visible = {e["event_id"] for e in events}
+    return dict(case, members=[], group_member=True, target_id=user_id, events=events,
+                publications=[p for p in case["publications"] if p["event_id"] in visible],
+                started_at=member["started_at"], status="lifted" if member["lifted_event_id"] else "active")
+
+
+def _member_mentions(members):
+    return " ".join(f"<@{m['target_id']}>" if m["target_id"] else text("unknown") for m in members)
+
+
+def _group_fields(ctx, case):
+    active = []
+    lifted = {}
+    for member in case["members"]:
+        if member["target_id"] is None:
+            continue
+        if member["lifted_event_id"] is None:
+            active.append(member)
+        else:
+            lifted.setdefault(member["lifted_event_id"], []).append(member)
+    if active:
+        yield text("group_active", count=len(active)), _member_mentions(active), False
+    for event in case["events"]:
+        members = lifted.get(event["event_id"])
+        if members:
+            yield text("group_lifted", count=len(members)), text(
+                "group_lift_detail", members=_member_mentions(members),
+                date=f"<t:{int(event['occurred_at'])}:f>",
+                moderator=_identity(ctx.bot, ctx.guild, event["actor_id"]), reason=_reason(event),
+            ), False
+
+
+def _group_post(bot, guild, case, post, event):
+    action = event["event_type"]
+    issued = action == case["action"]
+    key = "original_event_id" if issued else "lifted_event_id"
+    members = [m for m in case["members"] if m[key] == event["event_id"]]
+    entry = dict(case, action=action, started_at=event["occurred_at"], reason=event["reason"],
+                 moderator_id=event["actor_id"], target_id=event["target_id"])
+    if issued or (members and event["target_id"] is None):
+        fields = [(text("group_members", count=len(members)), _member_mentions(members), False)]
+    else:
+        fields = []
+    if issued:
+        fields.extend(_sanction_fields(bot, guild, entry))
+    else:
+        fields.extend(_event_fields(bot, guild, event))
+    grouped = issued or action == "reason" or (action == "unwarned" and event["target_id"] is None)
+    embeds = list(_embeds(bot, guild, entry, fields, grouped=grouped))
+    if not issued and not event["reason"]:
+        embeds[0].description = None
+    if post["kind"] != "original":
+        embeds[0].url = _original_link(case, post)
+    return embeds
+
+
 def case_embeds(ctx, case: dict) -> Iterator[discord.Embed]:
-    fields = (*_sanction_fields(ctx.bot, ctx.guild, case), *_history_fields(ctx, case))
-    yield from _embeds(ctx.bot, ctx.guild, case, fields)
+    grouped = bool(case.get("members"))
+    fields = list(_group_fields(ctx, case)) if grouped else []
+    if case.get("group_member"):
+        fields.append((text("member_status"), _label("status", case["status"]), True))
+    fields.extend(_sanction_fields(ctx.bot, ctx.guild, case))
+    fields.extend(_history_fields(ctx, case))
+    yield from _embeds(ctx.bot, ctx.guild, case, fields, grouped=grouped)
 
 
 def _event_fields(bot, guild, event):
@@ -214,12 +295,15 @@ def _event_fields(bot, guild, event):
         yield text("new_until"), _deadline(event["expires_at"]), True
 
 
+def original_post(case, number):
+    return next((p for p in case["publications"] if p["number"] == number and p["kind"] == "original"), None)
+
+
 def _original_link(case, post):
-    for original in case["publications"]:
-        if (original["number"] == post["number"] and original["kind"] == "original"
-                and original["channel_id"] == post["channel_id"] and original["message_id"]
-                and original["state"] not in ("absent", "missing")):
-            return f"https://discord.com/channels/{post['guild_id']}/{post['channel_id']}/{original['message_id']}"
+    original = original_post(case, post["number"])
+    if (original and original["channel_id"] == post["channel_id"] and original["message_id"]
+            and original["state"] not in ("absent", "missing")):
+        return f"https://discord.com/channels/{post['guild_id']}/{post['channel_id']}/{original['message_id']}"
     return None
 
 
@@ -227,7 +311,9 @@ def transparency_payload(bot, guild, case: dict, post) -> dict | None:
     event = case if case["status"] == "unresolved" else next(
         e for e in case["events"] if e["event_id"] == post["event_id"]
     )
-    if post["kind"] == "original":
+    if case.get("members"):
+        embeds = _group_post(bot, guild, case, post, event)
+    elif post["kind"] == "original":
         # A late send or reason correction must still show the terms at issuance
         original = dict(case, expires_at=event["expires_at"], pre_rejoin_expiry=None)
         embeds = list(_embeds(bot, guild, original, _sanction_fields(bot, guild, original)))
@@ -245,15 +331,15 @@ def transparency_payload(bot, guild, case: dict, post) -> dict | None:
     return {"embed": embeds[0]} if len(embeds) == 1 else {"embeds": embeds}
 
 
-def _embeds(bot, guild, case: dict, fields) -> Iterator[discord.Embed]:
+def _embeds(bot, guild, case: dict, fields, *, grouped=False) -> Iterator[discord.Embed]:
     original = next(
         (event for event in case["events"] if event["number"] == case["case_number"]),
         case,
     )
-    name = _identity(bot, guild, case["target_id"], original["last_known_username"])
+    name = None if grouped else _identity(bot, guild, case["target_id"], original["last_known_username"])
     number = case["case_number"]
     title = text(
-        "title", number=number, action=_label("action", case["action"]),
+        "title", number=number, action=_label("group_action" if grouped else "action", case["action"]),
         icon=ICONS.get(case["action"], ""),
     ).strip()
     description = text("reason", reason=case["reason"] or text("no_reason"))
@@ -264,7 +350,8 @@ def _embeds(bot, guild, case: dict, fields) -> Iterator[discord.Embed]:
         embed = discord.Embed(
             title=title, description=part, timestamp=datetime.fromtimestamp(case["started_at"], timezone.utc)
         )
-        embed.set_author(name=name)
+        if name:
+            embed.set_author(name=name)
     for label, value, inline in fields:
         for part in _parts(value, FIELD_LIMIT):
             if len(embed.fields) >= FIELD_COUNT or len(embed) + len(label) + len(part) > EMBED_LIMIT:

@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
 from typing import Any, Literal
 from urllib.parse import urlsplit
+from weakref import WeakValueDictionary
 
 import discord
 from redbot.core import Config, commands, modlog
@@ -39,7 +40,7 @@ from ..operational_errors import OperationalFailure
 from ..operational_support import stored_user_id
 from ..ranked_donut_chart import render_ranked_donut_chart
 from ..settings_store import GallerySettings, ReactionPresetSettings, resolve_settings_store
-from . import case_messages, mute_commands, profiles, removal_commands
+from . import case_messages, mute_commands, profiles, reaction_review, removal_commands
 from . import cleanup as cleanup_operations
 from .audit import (
     BOT_EVENTS,
@@ -80,7 +81,7 @@ log = logging.getLogger("red.NHModeration")
 SQLITE_INTEGER_BITS = 63
 MAX_MENTION_LENGTH = 24
 CASE_COMMANDS = {
-    "case", "read", "delcase", "reason", "warn", "unwarn", "mywarnings", "duration",
+    "case", "read", "delcase", "reason", "warn", "warnflags", "masswarn", "unwarn", "mywarnings", "duration",
     "mute", "unmute", "voiceban", "voiceunban", "mutes", "userinfo", "names",
     *removal_commands.REMOVAL_COMMANDS,
 }
@@ -197,6 +198,8 @@ class NHModeration(commands.Cog):
         self._gallery_waiters: set[asyncio.Task] = set()
         self.notices = ChannelNotices(self.bot, self.config)
         self._reaction_presets: dict[int, ReactionPresetSettings] = {}
+        self._reaction_review_view = None
+        self._reaction_reviews = WeakValueDictionary()
         self._reaction_lock = asyncio.Lock()
         self._reaction_permission_notices: set[int] = set()
         self._pending_reaction_checks: dict[int, bool] = {}
@@ -255,6 +258,8 @@ class NHModeration(commands.Cog):
         if reports_active:
             await self.reports.start()
         if self.cases_active:
+            self._reaction_review_view = reaction_review.ReactionAlertView()
+            self.bot.add_view(self._reaction_review_view)
             self._expiry_task = asyncio.create_task(self.sanctions.run(), name="nhmoderation-expiry")
             self._publication_task = asyncio.create_task(
                 self.case_publications.run(), name="nhmoderation-case-publications"
@@ -268,6 +273,9 @@ class NHModeration(commands.Cog):
 
     async def _stop_workers(self) -> None:
         self.cases_active = False
+        if self._reaction_review_view:
+            self._reaction_review_view.stop()
+            self._reaction_review_view = None
         self.sanctions.events.clear()
         await self.reports.stop()
         await self.audit.stop_delivery()
@@ -472,10 +480,11 @@ class NHModeration(commands.Cog):
             return
         if not await self._settings_store.claim_reaction_alert(guild.id, message.id):
             return
+        view = reaction_review.ReactionAlertView() if self.sanctions.enabled(guild.id) else None
         try:
             await destination.send(
                 catalog_text("nhmoderation.check_reaction_alert.flagged_a_message", alert_emoji=settings.alert_emoji, alert_people=settings.alert_people, jump_url=message.jump_url),
-                allowed_mentions=discord.AllowedMentions.none(),
+                allowed_mentions=discord.AllowedMentions.none(), view=view,
             )
         except discord.RateLimited:
             await self._settings_store.clear_reaction_alerts(guild.id, message.id)
@@ -485,6 +494,10 @@ class NHModeration(commands.Cog):
             if HTTPStatus.BAD_REQUEST <= error.status < HTTPStatus.INTERNAL_SERVER_ERROR:
                 await self._settings_store.clear_reaction_alerts(guild.id, message.id)
             raise
+        finally:
+            # One persistent view handles all alerts, including those sent before a restart
+            if view:
+                view.stop()
 
     @commands.Cog.listener()
     async def on_message_edit(
@@ -740,6 +753,9 @@ class NHModeration(commands.Cog):
                  or command.qualified_name in CASE_COMMANDS or command.qualified_name == "nhmod mute makerole")
             and isinstance(error, commands.MissingRequiredArgument)
         ):
+            if command.qualified_name == "unwarn":
+                await send_command_feedback(ctx, case_text("unwarn_usage", prefix=ctx.clean_prefix))
+                return
             if command.qualified_name == "cleanup before":
                 await send_command_feedback(ctx, catalog_text("cleanup.cog.before_usage", prefix=ctx.clean_prefix))
                 return
@@ -2643,13 +2659,61 @@ class NHModeration(commands.Cog):
         else:
             await send_reply(ctx, case_text("warned"), allowed_mentions=discord.AllowedMentions.none())
 
-    @commands.command(name="unwarn", usage="<case_id> [reason]")
+    @commands.command(name="masswarn", usage="<users...> [points] [reason]")
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("nhmoderation.help.masswarn")
+    async def masswarn(self, ctx: commands.Context, user: str, *, arguments: str = "") -> None:
+        targets, arguments = removal_commands.parse_group_targets(user, arguments)
+        points, reason = warning_arguments(arguments)
+        requests = {uid: f"command:{ctx.message.id}:{uid}" for uid in targets}
+        number, count = await self.sanctions.warn_group(
+            ctx.guild, ctx.author, requests, f"masswarn:{ctx.message.id}", reason, points=points,
+        )
+        summary = case_text("group_result", count=count, skipped=len(targets) - count)
+        if number and channel_is_private(ctx.guild, ctx.channel):
+            await send_private_reply(
+                ctx, case_text("group_summary", number=number, summary=summary),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        else:
+            await send_reply(ctx, summary, allowed_mentions=discord.AllowedMentions.none())
+
+    @commands.command(name="warnflags", usage="[message_link] [reason]")
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("nhmoderation.help.warnflags")
+    async def warnflags(self, ctx: commands.Context, *, arguments: str = "") -> None:
+        self._require_private_channel(ctx)
+        await reaction_review.warnflags(self, ctx, arguments)
+
+    @commands.command(name="unwarn", usage="<case_id> [user|all] [reason]")
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
     @message_doc("nhmoderation.help.unwarn")
     async def unwarn(self, ctx: commands.Context, case_id: str, *, reason: str = "") -> None:
-        await self.sanctions.amend(ctx, _case_number(case_id), "unwarned", reason.strip() or None)
-        await send_reply(ctx, case_text("revoked"), allowed_mentions=discord.AllowedMentions.none())
+        if not self.sanctions.enabled(ctx.guild.id):
+            raise commands.UserFeedbackCheckFailure(case_text("not_ready"))
+        number = _case_number(case_id)
+        case = await self.history.case_detail(ctx.guild.id, number)
+        if case and case.get("members"):
+            if case["action"] != "warning":
+                raise commands.UserFeedbackCheckFailure(case_text("not_warning"))
+            if case["status"] != "active":
+                raise commands.UserFeedbackCheckFailure(case_text("no_active"))
+            parts = reason.split(maxsplit=1)
+            if not parts:
+                raise commands.UserFeedbackCheckFailure(case_text("group_unwarn", prefix=ctx.clean_prefix, number=number))
+            if parts[0].lower() == "all":
+                targets = [m["target_id"] for m in case["members"] if m["target_id"] and not m["lifted_event_id"]]
+            else:
+                targets = [removal_commands.parse_user_id(parts[0])]
+            _, count = await self.sanctions.unwarn_group(ctx, number, targets, parts[1] if len(parts) > 1 else None)
+        else:
+            await self.sanctions.amend(ctx, number, "unwarned", reason.strip() or None)
+            count = 1
+        reply = case_text("revoked") if count == 1 else case_text("group_revoked", count=count)
+        await send_reply(ctx, reply, allowed_mentions=discord.AllowedMentions.none())
 
     @commands.command(name="duration", usage="<case_id> <duration> [reason]")
     @commands.guild_only()
@@ -2682,18 +2746,24 @@ class NHModeration(commands.Cog):
             feedback = "my_sent"
         await send_reply(ctx, case_text(feedback), allowed_mentions=discord.AllowedMentions.none())
 
-    @commands.command(name="case", usage="<case_id>")
+    @commands.command(name="case", usage="<case_id> [user]")
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
     @message_doc("nhmoderation.help.case")
     async def case(self, ctx: commands.Context, *, case_id: str) -> None:
         self._require_private_channel(ctx)
-        await self._show_case(ctx, case_id, deleted=False)
+        parts = case_id.split(maxsplit=1)
+        user_id = removal_commands.parse_user_id(parts[1]) if len(parts) > 1 else None
+        await self._show_case(ctx, parts[0], deleted=False, user_id=user_id)
 
-    async def _show_case(self, ctx, case_id: str, *, deleted: bool) -> None:
+    async def _show_case(self, ctx, case_id: str, *, deleted: bool, user_id: int | None = None) -> None:
         detail = await self.history.case_detail(ctx.guild.id, _case_number(case_id), deleted=deleted)
         if not detail:
             raise commands.UserFeedbackCheckFailure(case_text("no_match" if deleted else "not_found"))
+        if user_id is not None:
+            detail = case_messages.for_member(detail, user_id)
+            if detail is None:
+                raise commands.UserFeedbackCheckFailure(case_text("not_found"))
         for embed in case_messages.case_embeds(ctx, detail):
             await send_private_reply(ctx, embed=embed, allowed_mentions=discord.AllowedMentions.none())
 
@@ -2722,8 +2792,9 @@ class NHModeration(commands.Cog):
             if not await self.history.correct_reason(case, ctx.author.id, reason):
                 raise commands.UserFeedbackCheckFailure(case_text("changed"))
         self.case_publications.wake()
-        post = next((p for p in case["publications"] if p["number"] == number), None)
-        if not post or not post["channel_id"] or not post["message_id"]:
+        post = case_messages.original_post(case, number)
+        pending_group = case.get("members") and post and post["state"] in ("creating", "sending", "uncertain")
+        if not post or not post["channel_id"] or not (post["message_id"] or pending_group):
             status = "reason_missing"
         elif post["channel_id"] != await self.transparency_channel_id(ctx.guild):
             status = "reason_paused"

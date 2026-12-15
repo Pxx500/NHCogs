@@ -139,7 +139,7 @@ class DetectionCaseStoreTests(unittest.TestCase):
                 )
             }
 
-        self.assertEqual(version, 12)
+        self.assertEqual(version, 13)
         self.assertIn("detection_cases", tables)
         self.assertIn("detection_attachments", tables)
         self.assertIn("public_daily_stats", tables)
@@ -148,6 +148,7 @@ class DetectionCaseStoreTests(unittest.TestCase):
         self.assertIn("joinwatch_live_state", tables)
         self.assertNotIn("joinwatch_cutover", tables)
         self.assertNotIn("joinwatch_live_backup", tables)
+        self.assertNotIn("joinwatch_history", tables)
 
     def test_user_context_redaction_keeps_active_evidence_and_operations(self):
         now = datetime(2026, 10, 4, 12, tzinfo=timezone.utc)
@@ -209,7 +210,7 @@ class DetectionCaseStoreTests(unittest.TestCase):
         self.assertEqual(snapshot.messages[0].message_id, 40)
         self.assertEqual(snapshot.signals[0].signal.detector, "firstpost")
         self.assertEqual(snapshot.operations[0].status, OperationStatus.PENDING)
-        self.assertEqual(version, 12)
+        self.assertEqual(version, 13)
 
     def test_initialize_preserves_timeline_publications_from_previous_schema(self):
         now = datetime(2026, 7, 14, 12, tzinfo=timezone.utc)
@@ -341,6 +342,7 @@ class DetectionCaseStoreTests(unittest.TestCase):
             columns = {row[1] for row in connection.execute("PRAGMA table_info(public_wave_enrollments)")}
             if "rolled_back" in columns:
                 connection.execute("ALTER TABLE public_wave_enrollments DROP COLUMN rolled_back")
+            self._create_history_snapshot_table(connection)
             connection.execute("PRAGMA user_version = 5")
         self.assertEqual(self.store.get_daily_stats(100, enrolled_at.date()).wave_guests, 214)
         reopened = DetectionCaseStore(self.database_path)
@@ -442,15 +444,6 @@ class DetectionCaseStoreTests(unittest.TestCase):
             self.store.save_joinwatch_wave(guild_id, wave)
         self.store.record_wave_enrollment(100, now, "enrollment")
         kept = self.store.all_observations(200)
-        snapshot = json.dumps({
-            "version": 1, "revision": 1, "import_revision": 0, "sources": [],
-            "observations": {"20": {"first_joined_at": joined.isoformat(), "imported": False}},
-        })
-        with closing(sqlite3.connect(self.database_path)) as connection, connection:
-            connection.executemany(
-                "INSERT INTO joinwatch_history (guild_id, history) VALUES (?, ?)",
-                ((100, snapshot), (200, snapshot)),
-            )
 
         self.store.clear_joinwatch_auxiliary(100)
         self.store.clear_joinwatch_auxiliary(100)
@@ -458,15 +451,6 @@ class DetectionCaseStoreTests(unittest.TestCase):
         self.assertEqual(self.store.all_observations(100)["observations"], {})
         self.assertEqual(self.store.get_joinwatch_waves(100), {})
         self.assertEqual(self.store.all_observations(200), kept)
-        with closing(sqlite3.connect(self.database_path)) as connection:
-            cleared = connection.execute(
-                "SELECT history FROM joinwatch_history WHERE guild_id = ?", (100,)
-            ).fetchone()
-            retained_snapshot = connection.execute(
-                "SELECT history FROM joinwatch_history WHERE guild_id = ?", (200,)
-            ).fetchone()
-        self.assertIsNone(cleared)
-        self.assertEqual(retained_snapshot[0], snapshot)
         self.assertEqual(self.store.get_joinwatch_waves(200), {"wave": wave})
         self.assertEqual(self.store.get_daily_stats(100, now.date()).wave_guests, 1)
         self.assertEqual(self.store.get_case(case.case_id).case.case_id, case.case_id)
@@ -476,7 +460,6 @@ class DetectionCaseStoreTests(unittest.TestCase):
         case = self.store.append_message(self.message(40, now), ()).case
         self.store.record_wave_enrollment(100, now, "enrollment")
         with closing(sqlite3.connect(self.database_path)) as connection, connection:
-            connection.execute("DROP TABLE joinwatch_history")
             connection.execute("DROP TABLE joinwatch_waves")
             connection.execute("PRAGMA user_version = 4")
         reopened = DetectionCaseStore(self.database_path)
@@ -488,19 +471,23 @@ class DetectionCaseStoreTests(unittest.TestCase):
         self.assertFalse(reopened.record_wave_enrollment(100, now, "enrollment"))
         self.assertEqual(reopened.get_case(case.case_id).case.case_id, case.case_id)
 
+    @staticmethod
+    def _create_history_snapshot_table(connection):
+        connection.execute("CREATE TABLE joinwatch_history (guild_id INTEGER PRIMARY KEY, history TEXT NOT NULL)")
+
     def _rewind_joinwatch_history(self, documents: dict[int, str]) -> None:
         with closing(sqlite3.connect(self.database_path)) as connection, connection:
             connection.execute("DROP TABLE IF EXISTS joinwatch_observations")
             connection.execute("DROP TABLE IF EXISTS joinwatch_history_sources")
             connection.execute("DROP TABLE IF EXISTS joinwatch_history_meta")
-            connection.execute("DELETE FROM joinwatch_history")
+            self._create_history_snapshot_table(connection)
             connection.executemany(
                 "INSERT INTO joinwatch_history (guild_id, history) VALUES (?, ?)",
                 tuple(documents.items()),
             )
             connection.execute("PRAGMA user_version = 7")
 
-    def test_joinwatch_history_copy_is_idempotent_and_keeps_the_json_document(self):
+    def test_joinwatch_history_upgrade_copies_rows_before_dropping_the_json_document(self):
         joined = "2026-10-01T12:00:00+00:00"
         document = {
             "version": 1,
@@ -525,19 +512,13 @@ class DetectionCaseStoreTests(unittest.TestCase):
         later = datetime(2026, 10, 4, tzinfo=timezone.utc)
         self.assertTrue(copied.record_first_join(100, 22, later))
         copied.initialize()
-        with closing(sqlite3.connect(self.database_path)) as connection:
-            connection.execute("PRAGMA user_version = 7")
-        DetectionCaseStore(self.database_path).initialize()
 
         with closing(sqlite3.connect(self.database_path)) as connection:
-            retained = connection.execute(
-                "SELECT history FROM joinwatch_history WHERE guild_id = ?",
-                (100,),
-            ).fetchone()[0]
+            legacy = connection.execute("SELECT name FROM sqlite_master WHERE name = 'joinwatch_history'").fetchone()
             version = connection.execute("PRAGMA user_version").fetchone()[0]
         history = copied.all_observations(100)
-        self.assertEqual(retained, payload)
-        self.assertEqual(version, 12)
+        self.assertIsNone(legacy)
+        self.assertEqual(version, 13)
         self.assertEqual(history["revision"], 5)
         self.assertEqual(history["import_revision"], 2)
         self.assertEqual(history["sources"], document["sources"])
@@ -643,51 +624,42 @@ class DetectionCaseStoreTests(unittest.TestCase):
                 self.store.import_observations(100, incoming)
         self.assertEqual(self.store.all_observations(100), before)
 
-    def test_delete_observation_removes_the_account_from_the_frozen_document(self):
+    def test_version_12_drops_only_the_old_snapshot_and_preserves_live_history(self):
         joined = datetime(2026, 10, 1, 12, tzinfo=timezone.utc)
-        document = {
-            "version": 1,
-            "revision": 4,
-            "import_revision": 2,
-            "sources": [],
-            "observations": {
-                "20": {"first_joined_at": joined.isoformat(), "imported": True},
-                "21": {"first_joined_at": joined.isoformat(), "imported": False},
-                "22": {"first_joined_at": joined.isoformat(), "imported": True},
-            },
-        }
-        other = {
-            "version": 1,
-            "revision": 1,
-            "import_revision": 0,
-            "sources": [],
-            "observations": {"20": {"first_joined_at": joined.isoformat(), "imported": True}},
-        }
-        with closing(sqlite3.connect(self.database_path)) as connection, connection:
-            connection.executemany(
-                "INSERT INTO joinwatch_history (guild_id, history) VALUES (?, ?)",
-                ((100, json.dumps(document)), (200, json.dumps(other))),
-            )
-        self.assertTrue(self.store.record_first_join(100, 20, joined))
+        self.store.record_first_join(100, 20, joined)
+        snapshot = json.dumps(self.store.all_observations(100))
+        self.store.record_first_join(100, 21, joined)
         before = self.store.all_observations(100)
+        with closing(sqlite3.connect(self.database_path)) as connection, connection:
+            self._create_history_snapshot_table(connection)
+            connection.execute("INSERT INTO joinwatch_history VALUES (?, ?)", (100, snapshot))
+            connection.execute("PRAGMA user_version = 12")
+
+        reopened = DetectionCaseStore(self.database_path)
+        reopened.initialize()
+        reopened.initialize()
+        self.assertEqual(reopened.all_observations(100), before)
+        with closing(sqlite3.connect(self.database_path)) as connection:
+            self.assertIsNone(connection.execute(
+                "SELECT name FROM sqlite_master WHERE name = 'joinwatch_history'"
+            ).fetchone())
+
+    def test_delete_observation_is_guild_scoped_and_idempotent(self):
+        joined = datetime(2026, 10, 1, 12, tzinfo=timezone.utc)
+        self.store.record_first_join(100, 20, joined)
+        self.store.record_first_join(100, 21, joined)
+        self.store.record_first_join(200, 20, joined)
+        before = self.store.all_observations(100)
+        other = self.store.all_observations(200)
 
         self.store.delete_observation(100, 20)
-        self.store.delete_observation(100, 21)
-        self.store.delete_observation(100, 21)
+        self.store.delete_observation(100, 20)
 
         history = self.store.all_observations(100)
-        self.assertNotIn("20", history["observations"])
+        self.assertEqual(set(history["observations"]), {"21"})
         self.assertEqual(history["revision"], before["revision"] + 1)
         self.assertEqual(history["import_revision"], before["import_revision"] + 1)
-        with closing(sqlite3.connect(self.database_path)) as connection:
-            retained = json.loads(connection.execute(
-                "SELECT history FROM joinwatch_history WHERE guild_id = ?", (100,)
-            ).fetchone()[0])
-            untouched = json.loads(connection.execute(
-                "SELECT history FROM joinwatch_history WHERE guild_id = ?", (200,)
-            ).fetchone()[0])
-        self.assertEqual(set(retained["observations"]), {"22"})
-        self.assertEqual(untouched, other)
+        self.assertEqual(self.store.all_observations(200), other)
 
     def test_case_subject_identity_survives_store_restart(self):
         now = datetime(2026, 7, 14, 12, tzinfo=timezone.utc)
@@ -878,7 +850,7 @@ class DetectionCaseStoreTests(unittest.TestCase):
         self.assertIn("description", columns)
         self.assertIn("spoiler", columns)
         self.assertEqual(row, ("legacy.png", None, 0))
-        self.assertEqual(version, 12)
+        self.assertEqual(version, 13)
 
     def test_projection_endpoint_survives_store_restart(self):
         now = datetime(2026, 7, 14, 12, tzinfo=timezone.utc)

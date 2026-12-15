@@ -59,7 +59,7 @@ def parse_ban_arguments(arguments: str, default_days: int) -> tuple[int, str | N
     return default_days, arguments.strip() or None
 
 
-def parse_massban_targets(first: str, arguments: str) -> tuple[list[int], str]:
+def parse_group_targets(first: str, arguments: str) -> tuple[list[int], str]:
     targets = [parse_user_id(first)]
     while parts := arguments.split(maxsplit=1):
         token = parts[0]
@@ -91,27 +91,34 @@ def parse_invite_url(value: str) -> str:
 async def resolve_target(ctx: commands.Context, user_id: int, action: str) -> discord.Member | discord.Object:
     if action == "unban":
         return discord.Object(id=user_id)
-    member = ctx.guild.get_member(user_id)
+    member = await resolve_member(ctx.bot, ctx.guild, user_id)
+    if member is not None:
+        return member
+    if action in {"ban", "warning"}:
+        return discord.Object(id=user_id)
+    raise commands.UserFeedbackCheckFailure(message("removal.member_required"))
+
+
+async def resolve_member(bot, guild, user_id: int, *, priority=Priority.ENFORCEMENT) -> discord.Member | None:
+    member = guild.get_member(user_id)
     if member is not None:
         return member
     try:
-        return await for_bot(ctx.bot).run(Priority.ENFORCEMENT, ctx.guild.fetch_member, user_id)
+        return await for_bot(bot).run(priority, guild.fetch_member, user_id)
     except discord.NotFound as error:
         if error.code == UNKNOWN_MEMBER_CODE:
-            if action in {"ban", "warning"}:
-                return discord.Object(id=user_id)
-            raise commands.UserFeedbackCheckFailure(message("removal.member_required")) from error
+            return None
         raise commands.UserFeedbackCheckFailure(message("removal.member_lookup_failed")) from error
-    except discord.HTTPException as error:
+    except (discord.HTTPException, discord.RateLimited) as error:
         raise commands.UserFeedbackCheckFailure(message("removal.member_lookup_failed")) from error
 
 
 async def _execute(ctx, sanctions, action: str, user_id: int, *, reason: str | None,
-                   days: int = 0, expires_at: float | None = None) -> None:
+                   days: int = 0, expires_at: float | None = None, group_key: str | None = None) -> None:
     target = await resolve_target(ctx, user_id, action)
     await sanctions.execute(
         guild=ctx.guild, target=target, actor=ctx.author, action=action, reason=reason,
-        expires_at=expires_at, days=days, request_id=f"command:{ctx.message.id}:{user_id}",
+        expires_at=expires_at, days=days, request_id=f"command:{ctx.message.id}:{user_id}", group_key=group_key,
     )
 
 
@@ -138,15 +145,17 @@ async def run_removal(cog, ctx, action: str, user: str, arguments: str, *, durat
 
 
 async def run_massban(cog, ctx, user: str, arguments: str) -> None:
-    targets, arguments = parse_massban_targets(user, arguments)
+    targets, arguments = parse_group_targets(user, arguments)
     default_days = await current_setting(cog, ctx.guild, "ban_days")
     days, reason = parse_ban_arguments(arguments, default_days)
     failures = []
-    for user_id in targets:
-        try:
-            await _execute(ctx, cog.sanctions, "ban", user_id, reason=reason, days=days)
-        except commands.UserFeedbackCheckFailure as error:
-            failures.append((user_id, user_facing_command_message(error)))
+    group_key = f"massban:{ctx.message.id}"
+    async with cog.sanctions.massban(ctx.guild, group_key):
+        for user_id in targets:
+            try:
+                await _execute(ctx, cog.sanctions, "ban", user_id, reason=reason, days=days, group_key=group_key)
+            except commands.UserFeedbackCheckFailure as error:
+                failures.append((user_id, user_facing_command_message(error)))
     await send_reply(
         ctx, message("removal.massban_summary", succeeded=len(targets) - len(failures), failed=len(failures)),
         allowed_mentions=discord.AllowedMentions.none(),

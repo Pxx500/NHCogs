@@ -12,7 +12,7 @@ import discord
 
 from ..command_reply import channel_is_private
 from ..discord_admission import Priority, for_bot
-from .case_messages import text, transparency_payload
+from .case_messages import original_post, text, transparency_payload
 
 log = logging.getLogger("red.NHModeration")
 UNKNOWN_MESSAGE = 10008
@@ -111,6 +111,7 @@ class CasePublications:
     def __init__(self, cog):
         self.cog = cog
         self._wake = asyncio.Event()
+        self.collecting: set[str] = set()
 
     def wake(self):
         self._wake.set()
@@ -151,7 +152,7 @@ class CasePublications:
 
     async def _current_case(self, guild, post):
         case = await self.cog.history.case_detail(guild.id, post["number"])
-        if not case:
+        if not case or case.get("group_key") in self.collecting:
             return None
         for current in case["publications"]:
             # Let an earlier send finish first so later entries can link to the original
@@ -165,11 +166,14 @@ class CasePublications:
 
     async def _create(self, guild, post):
         case = await self._current_case(guild, post)
-        if not case:
-            return "paused"
         channel_id = post["channel_id"]
-        if await self.cog.transparency_channel_id(guild) != channel_id:
+        if not case or await self.cog.transparency_channel_id(guild) != channel_id:
             return "paused"
+        if post["kind"] == "reason":
+            original = original_post(case, post["number"])
+            if not original or not original["message_id"]:
+                # An uncertain send can still receive a Discord receipt
+                return "paused" if original and original["state"] == "uncertain" else "missing"
         channel = guild.get_channel(channel_id)
         if not channel or channel.guild.id != guild.id:
             return "post_failed"
