@@ -9,12 +9,18 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import mock
 
-from tests.harness import _Bot, _isolated_honeypot_modules, _operational_support, moderator_context
+from tests.harness import (
+    _Bot,
+    _isolated_honeypot_modules,
+    _operational_support,
+    _OverviewEmbed,
+    moderator_context,
+)
 from tests.test_captcha_views import interaction
 from tests.test_daily_stats import _Embed
 from tests.test_joinwatch_verification import _runtime
 from tests.test_joinwatch_waves import _fixture
-from tests.test_settings_commands import _OverviewEmbed, _ScalarSetting
+from tests.test_settings_commands import _ScalarSetting
 
 
 class CaptchaCommandTests(unittest.IsolatedAsyncioTestCase):

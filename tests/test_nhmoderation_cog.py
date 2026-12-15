@@ -10,18 +10,12 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import mock
 
-from tests.harness import _isolated_honeypot_modules, _operational_support, moderator_context
-
-
-class _OverviewEmbed:
-    def __init__(self, *, title=None, description=None, color=None):
-        self.title = title
-        self.description = description
-        self.color = color
-        self.fields = []
-
-    def add_field(self, *, name, value, inline=True):
-        self.fields.append(SimpleNamespace(name=name, value=value, inline=inline))
+from tests.harness import (
+    _isolated_honeypot_modules,
+    _operational_support,
+    _OverviewEmbed,
+    moderator_context,
+)
 
 
 @contextmanager

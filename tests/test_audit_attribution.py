@@ -8,8 +8,8 @@ from time import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from tests.harness import _operational_support, moderator_context
-from tests.test_nhmoderation_cog import _OverviewEmbed, loaded_nhmoderation
+from tests.harness import _operational_support, _OverviewEmbed, moderator_context
+from tests.test_nhmoderation_cog import loaded_nhmoderation
 
 
 class _AuditEmbed(_OverviewEmbed):

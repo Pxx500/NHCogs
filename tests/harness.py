@@ -19,6 +19,17 @@ PACKAGE_DIR = Path(__file__).resolve().parents[1] / "NHCogs" / "honeypot"
 _MISSING = object()
 
 
+class _OverviewEmbed:
+    def __init__(self, *, title=None, description=None, color=None):
+        self.title = title
+        self.description = description
+        self.color = color
+        self.fields = []
+
+    def add_field(self, *, name, value, inline=True):
+        self.fields.append(SimpleNamespace(name=name, value=value, inline=inline))
+
+
 def moderator_context(*, guild, channel=None, author=None, **options):
     """Provide an invocation and a separate live cache for queued moderator replies."""
     if channel is None:

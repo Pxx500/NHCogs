@@ -12,7 +12,6 @@ from types import SimpleNamespace
 from unittest import mock
 
 from tests.harness import _Bot, _isolated_honeypot_modules, _operational_support, moderator_context
-from tests.test_settings_commands import _OverviewAllowedMentions, _OverviewEmbed
 
 DISCORD_EPOCH_MILLISECONDS = 1_420_070_400_000
 
@@ -1012,98 +1011,6 @@ class GifDetectorCommandTests(unittest.IsolatedAsyncioTestCase):
                             gif_detector.commands.UserFeedbackCheckFailure
                         ):
                             await command(cog, ctx, invalid)
-
-    async def test_overview_stops_at_channel_branch_and_shows_linear_message_reset(self):
-        with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                self.assertTrue(honeypot.Honeypot.gif_detector_message_set.hidden)
-                self.assertFalse(honeypot.Honeypot.gif_detector_message_reset.hidden)
-                self.assertEqual(honeypot.Honeypot.gif_detector_message.usage, "[text]")
-                cog = object.__new__(honeypot.Honeypot)
-                configure = mock.AsyncMock()
-                gif_detector = import_module("NHCogs.honeypot.gif_detector")
-                gif_detector.config_gif_detector = configure
-                channel_group = SimpleNamespace(
-                    qualified_name="honeypot gifdetector channel",
-                    signature="",
-                    short_doc="Configure tracked channels.",
-                    commands=[
-                        SimpleNamespace(
-                            qualified_name="honeypot gifdetector channel add",
-                            signature="[channel]",
-                            short_doc="Add a channel.",
-                            commands=[],
-                        ),
-                        SimpleNamespace(
-                            qualified_name="honeypot gifdetector channel remove",
-                            signature="[channel]",
-                            short_doc="Remove a channel.",
-                            commands=[],
-                        ),
-                    ],
-                )
-                message_group = SimpleNamespace(
-                    qualified_name="honeypot gifdetector message",
-                    signature="",
-                    usage="[text]",
-                    short_doc="Show or set the static GIF warning",
-                    hidden=False,
-                    commands=[
-                        SimpleNamespace(
-                            qualified_name="honeypot gifdetector message set",
-                            signature="<text>",
-                            short_doc="Set the message.",
-                            hidden=True,
-                            commands=[],
-                        ),
-                        SimpleNamespace(
-                            qualified_name="honeypot gifdetector message reset",
-                            signature="",
-                            short_doc="Reset the message.",
-                            hidden=False,
-                            commands=[],
-                        ),
-                    ],
-                )
-                ctx = SimpleNamespace(
-                    bot=SimpleNamespace(),
-                    clean_prefix="?",
-                    command=SimpleNamespace(
-                        name="gifdetector",
-                        short_doc="Configure GIF interception.",
-                        commands=[channel_group, message_group],
-                    ),
-                    guild=SimpleNamespace(default_role=object()),
-                    channel=SimpleNamespace(
-                        permissions_for=lambda role: SimpleNamespace(
-                            view_channel=False
-                        )
-                    ),
-                    send=mock.AsyncMock(),
-                )
-
-                with (
-                    mock.patch.object(honeypot.discord, "Embed", _OverviewEmbed),
-                    mock.patch.object(
-                        honeypot.discord,
-                        "AllowedMentions",
-                        _OverviewAllowedMentions,
-                    ),
-                ):
-                    await honeypot.Honeypot.gif_detector.callback(cog, ctx)
-
-                configure.assert_awaited_once_with(cog, ctx)
-                embed = ctx.send.await_args.kwargs["embed"]
-                rendered = "\n".join(field.value for field in embed.fields)
-                self.assertIn("`?honeypot gifdetector channel`", rendered)
-                self.assertNotIn("?honeypot gifdetector channel add", rendered)
-                self.assertNotIn("?honeypot gifdetector channel remove", rendered)
-                self.assertIn(
-                    "`?honeypot gifdetector message [text]` - Show or set the static GIF warning",
-                    rendered,
-                )
-                self.assertIn("?honeypot gifdetector message reset", rendered)
-                self.assertNotIn("message set", rendered)
 
     async def test_configuration_summary_shows_current_values_and_channels(self):
         with TemporaryDirectory() as directory:

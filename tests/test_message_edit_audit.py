@@ -7,8 +7,8 @@ from time import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from tests.harness import _operational_support
-from tests.test_nhmoderation_cog import _OverviewEmbed, loaded_nhmoderation
+from tests.harness import _operational_support, _OverviewEmbed
+from tests.test_nhmoderation_cog import loaded_nhmoderation
 
 _BOT_MEMBER = object()
 
