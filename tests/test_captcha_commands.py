@@ -134,42 +134,36 @@ class CaptchaCommandTests(unittest.IsolatedAsyncioTestCase):
             await cog.joinwatch_raid(ctx, False)
             self.assertIsNone(cog._case_store.raid_until(123))
 
-    async def test_raid_threshold_can_be_set_and_inspected_privately(self):
-        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
-            threshold = _ScalarSetting(5)
-            cog = honeypot.Honeypot(_Bot(), _operational_support())
-            cog.config = SimpleNamespace(guild=lambda _: SimpleNamespace(joinwatch_raid_threshold=threshold))
-            ctx = moderator_context(guild=SimpleNamespace(id=10), command=cog.joinwatch_raid_threshold,
-                                  clean_prefix="!", send=mock.AsyncMock())
-            cog._channel_is_private = mock.Mock(return_value=False)
-            await cog.joinwatch_raid_threshold(ctx, 10)
-            self.assertEqual(threshold.value, 5)
-            cog._channel_is_private.return_value = True
-            with self.assertRaises(honeypot.commands.UserFeedbackCheckFailure):
-                await cog.joinwatch_raid_threshold(ctx, 1)
-            await cog.joinwatch_raid_threshold(ctx, 7)
-            await cog.joinwatch_raid_threshold(ctx)
-            self.assertEqual(ctx.send.await_args.args[0],
-                             "Raid start threshold: 7 matching accounts\n`!honeypot joinwatch raidthreshold [accounts]`")
-
-    async def test_raid_window_can_be_set_and_inspected_privately(self):
-        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
-            window = _ScalarSetting(120)
-            cog = honeypot.Honeypot(_Bot(), _operational_support())
-            cog.config = SimpleNamespace(guild=lambda _: SimpleNamespace(joinwatch_raid_join_window_minutes=window))
-            ctx = moderator_context(guild=SimpleNamespace(id=10), command=cog.joinwatch_raid_window,
-                                  clean_prefix="!", send=mock.AsyncMock())
-            cog._channel_is_private = mock.Mock(return_value=False)
-            await cog.joinwatch_raid_window(ctx, 30)
-            self.assertEqual(window.value, 120)
-            cog._channel_is_private.return_value = True
-            for invalid in (0, 1441):
-                with self.assertRaises(honeypot.commands.UserFeedbackCheckFailure):
-                    await cog.joinwatch_raid_window(ctx, invalid)
-            await cog.joinwatch_raid_window(ctx, 30)
-            await cog.joinwatch_raid_window(ctx)
-            self.assertEqual(ctx.send.await_args.args[0],
-                             "Raid join window: 30 minutes\n`!honeypot joinwatch raidwindow [minutes]`")
+    async def test_raid_settings_require_privacy_and_validate_before_saving(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as hp:
+            cog = hp.Honeypot(_Bot(), _operational_support())
+            threshold, window = _ScalarSetting(5), _ScalarSetting(120)
+            cog.config = SimpleNamespace(guild=lambda _: SimpleNamespace(
+                joinwatch_raid_threshold=threshold, joinwatch_raid_join_window_minutes=window,
+            ))
+            for command, setting, valid, invalid, expected, usage in (
+                (cog.joinwatch_raid_threshold, threshold, 7, (1,), "7 matching accounts", "raidthreshold [accounts]"),
+                (cog.joinwatch_raid_window, window, 30, (0, 1441), "30 minutes", "raidwindow [minutes]"),
+            ):
+                with self.subTest(command=usage):
+                    ctx = moderator_context(guild=SimpleNamespace(id=10), command=command,
+                                            clean_prefix="?", send=mock.AsyncMock())
+                    original = setting.value
+                    cog._channel_is_private = mock.Mock(return_value=False)
+                    await command(ctx, valid)
+                    self.assertEqual(setting.value, original)
+                    cog._channel_is_private.return_value = True
+                    for value in invalid:
+                        with self.assertRaises(hp.commands.UserFeedbackCheckFailure):
+                            await command(ctx, value)
+                        self.assertEqual(setting.value, original)
+                    await command(ctx, valid)
+                    self.assertEqual(setting.value, valid)
+                    ctx.send.reset_mock()
+                    await command(ctx)
+                    reply = ctx.send.await_args.args[0]
+                    self.assertIn(expected, reply)
+                    self.assertIn(f"?honeypot joinwatch {usage}", reply)
 
     async def test_doctor_denies_public_channel_before_reading_configuration(self):
         with TemporaryDirectory() as directory:

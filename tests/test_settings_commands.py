@@ -449,50 +449,21 @@ class JoinwatchCommandTests(unittest.IsolatedAsyncioTestCase):
                         self.assertIn("Member cache is incomplete", output)
                         self.assertIn("manual (12)", output)
 
-    async def test_max_age_enforces_practical_upper_boundary(self):
-        with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                setting = SimpleNamespace(set=mock.AsyncMock())
-                cog = object.__new__(honeypot.Honeypot)
-                cog.config = SimpleNamespace(
-                    guild=mock.Mock(
-                        return_value=SimpleNamespace(joinwatch_min_age_hours=setting)
-                    )
-                )
-                ctx = SimpleNamespace(bot=SimpleNamespace(), guild=object(), send=mock.AsyncMock())
-
-                await honeypot.Honeypot.max_age.callback(cog, ctx, 1_000_000)
-
-                setting.set.assert_awaited_once_with(1_000_000)
-
-                setting.set.reset_mock()
-                ctx.send.reset_mock()
-
-                await honeypot.Honeypot.max_age.callback(cog, ctx, 1_000_001)
-
-                setting.set.assert_not_awaited()
-                ctx.send.assert_awaited_once_with(
-                    "Hours must be between 1 and 1000000"
-                )
-
-    async def test_max_age_rejects_zero_at_lower_boundary(self):
-        with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                setting = SimpleNamespace(set=mock.AsyncMock())
-                cog = object.__new__(honeypot.Honeypot)
-                cog.config = SimpleNamespace(
-                    guild=mock.Mock(
-                        return_value=SimpleNamespace(joinwatch_min_age_hours=setting)
-                    )
-                )
-                ctx = SimpleNamespace(bot=SimpleNamespace(), guild=object(), send=mock.AsyncMock())
-
-                await honeypot.Honeypot.max_age.callback(cog, ctx, 0)
-
-                setting.set.assert_not_awaited()
-                ctx.send.assert_awaited_once_with(
-                    "Hours must be between 1 and 1000000"
-                )
+    async def test_max_age_accepts_only_hours_in_range(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as hp:
+            age = _ScalarSetting(24)
+            cog = object.__new__(hp.Honeypot)
+            cog.config = SimpleNamespace(guild=lambda _: SimpleNamespace(joinwatch_min_age_hours=age))
+            ctx = SimpleNamespace(bot=SimpleNamespace(), guild=object(), send=mock.AsyncMock())
+            for hours in (1, 1_000_000):
+                await cog.max_age(ctx, hours)
+                self.assertEqual(age.value, hours)
+            for hours in (0, 1_000_001):
+                with self.subTest(hours=hours):
+                    ctx.send.reset_mock()
+                    await cog.max_age(ctx, hours)
+                    self.assertEqual(age.value, 1_000_000)
+                    ctx.send.assert_awaited_once_with("Hours must be between 1 and 1000000")
 
 
 class GroupOverviewTests(unittest.IsolatedAsyncioTestCase):
