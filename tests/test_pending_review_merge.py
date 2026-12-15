@@ -90,30 +90,6 @@ class CaseReviewProjectionTests(unittest.TestCase):
         self.assertIn("Joined server <t:", projection.description)
         self.assertEqual(projection.thumbnail_url, subject.avatar_url)
 
-    def test_terminal_summary_uses_short_status_and_omits_expiry(self):
-        snapshot = self.snapshot()
-        snapshot = cases.CaseSnapshot(
-            cases.CaseRecord(
-                **{
-                    **snapshot.case.__dict__,
-                    "status": cases.CaseStatus.RESOLVED,
-                    "resolution": "ignore",
-                }
-            ),
-            snapshot.messages,
-            snapshot.attachments,
-            snapshot.signals,
-            snapshot.operations,
-        )
-
-        projection = case_review.render_case(snapshot)
-        visible = projection.description + "\n" + "\n".join(
-            field.value for field in projection.fields
-        )
-
-        self.assertIn("Status: Closed", visible)
-        self.assertNotIn("Expires:", visible)
-
     def snapshot(
         self,
         *,
@@ -148,11 +124,6 @@ class CaseReviewProjectionTests(unittest.TestCase):
             f"case/{message_sequence}/{position}-{filename}", "captured",
             None, None, {"matched": detector_matched}, None, {}, None,
         )
-
-    def test_review_lists_channels_in_first_occurrence_order(self):
-        projection = case_review.render_case(self.snapshot())
-
-        self.assertEqual(projection.channel_ids, (20, 10))
 
     def test_review_warns_when_any_message_may_be_public(self):
         projection = case_review.render_case(
@@ -370,8 +341,13 @@ class CaseReviewProjectionTests(unittest.TestCase):
         self.assertEqual(len(effects), 1)
         self.assertEqual(effects[0].value, "Kick planned (dry run)")
 
-    def test_review_summary_uses_only_relative_discord_expiry(self):
+    def test_open_review_shows_channels_in_order_and_relative_expiry_without_case_id(self):
         projection = case_review.render_case(self.snapshot())
+        self.assertEqual(projection.channel_ids, (20, 10))
+        self.assertIn("<@2> (2)", projection.description)
+        self.assertIn("Status: Open", projection.description)
+        self.assertIn("Messages: 3", projection.description)
+        self.assertNotIn("case-1", projection.description)
         visible = "\n".join(
             (projection.description,)
             + tuple(field.value for field in projection.fields)
@@ -496,6 +472,8 @@ class CaseReviewProjectionTests(unittest.TestCase):
             field.value for page in projection.pages for field in page
         )
 
+        self.assertIn("Status: Closed", visible)
+        self.assertNotIn("Expires:", visible)
         self.assertEqual(projection.moderator_id, 99)
         self.assertEqual(projection.resolved_at, resolved_at)
         self.assertIn("<@99>", visible)
@@ -662,69 +640,17 @@ class CaseReviewProjectionTests(unittest.TestCase):
         )
         self.assertEqual(len(resolution.value.splitlines()), 1)
 
-    def test_review_keeps_user_id_but_hides_case_uuid(self):
-        projection = case_review.render_case(self.snapshot())
-
-        self.assertIn("<@2> (2)", projection.description)
-        self.assertIn("Status: Open", projection.description)
-        self.assertIn("Messages: 3", projection.description)
-        self.assertIn("Expires:", projection.description)
-        self.assertNotIn("case-1", projection.description)
-
-    def test_honeypot_signal_uses_concise_reason(self):
+    def test_honeypot_shortens_only_the_generic_detection_reason(self):
         snapshot = self.snapshot(channels=(20,))
-        snapshot = cases.CaseSnapshot(
-            snapshot.case,
-            snapshot.messages,
-            snapshot.attachments,
-            (
-                cases.SignalRecord(
-                    "case-1",
-                    1,
-                    cases.DetectionSignal(
-                        "honeypot",
-                        "Message posted in a configured honeypot channel",
-                        cases.ActionIntent.REVIEW,
-                        True,
-                        {},
-                    ),
-                ),
-            ),
-            snapshot.operations,
-        )
-
-        projection = case_review.render_case(snapshot)
-
-        self.assertEqual(
-            projection.signal_lines,
-            ("<#20>: Posted in honeypot channel",),
-        )
-
-    def test_honeypot_signal_preserves_specific_detection_reason(self):
-        snapshot = self.snapshot(channels=(20,))
-        snapshot = cases.CaseSnapshot(
-            snapshot.case,
-            snapshot.messages,
-            snapshot.attachments,
-            (
-                cases.SignalRecord(
-                    "case-1",
-                    1,
-                    cases.DetectionSignal(
-                        "honeypot",
-                        "Matched suspicious content rule",
-                        cases.ActionIntent.BAN,
-                        True,
-                        {},
-                    ),
-                ),
-            ),
-            snapshot.operations,
-        )
-
-        projection = case_review.render_case(snapshot)
-
-        self.assertIn("Matched suspicious content rule", projection.signal_lines[0])
+        for reason, action, expected in (
+            ("Message posted in a configured honeypot channel", cases.ActionIntent.REVIEW, "Posted in honeypot channel"),
+            ("Matched suspicious content rule", cases.ActionIntent.BAN, "Matched suspicious content rule"),
+        ):
+            with self.subTest(reason=reason):
+                signal = cases.DetectionSignal("honeypot", reason, action, True, {})
+                record = cases.SignalRecord("case-1", 1, signal)
+                projection = case_review.render_case(replace(snapshot, signals=(record,)))
+                self.assertEqual(projection.signal_lines, (f"<#20>: {expected}",))
 
     def test_pending_automatic_action_owns_moderation_controls(self):
         snapshot = self.snapshot(channels=(20,))

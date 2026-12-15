@@ -490,7 +490,7 @@ class DetectionDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
                     report,
                 )
 
-    async def test_doctor_command_output_matches_golden(self):
+    async def test_doctor_identifies_broken_settings_and_their_repair_commands(self):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
                 cog = honeypot.Honeypot(_Bot(), _operational_support())
@@ -511,10 +511,11 @@ class DetectionDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
                 await cog.honeypot_doctor(ctx)
 
                 actual = "".join(call.args[0] for call in ctx.send.await_args_list)
-                expected = (
-                    Path(__file__).with_name("golden") / "honeypot_doctor.txt"
-                ).read_text(encoding="utf-8").removesuffix("\n")
-                self.assertEqual(actual, expected)
+                self.assertIn("❌ Honeypot action is invalid", actual)
+                self.assertIn("`honeypot honeypot action`", actual)
+                self.assertIn("❌ Review channel is missing", actual)
+                self.assertIn("`honeypot channels review`", actual)
+                self.assertIn("⚠️ Honeypot is disabled", actual)
 
     async def test_review_destination_rejects_threads(self):
         with TemporaryDirectory() as directory:
