@@ -1773,7 +1773,7 @@ class CustomCommandsRawTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_raw_uses_one_exact_transcript_when_a_response_has_a_code_fence(self):
         responses = (
-            types.SimpleNamespace(content="before  "),
+            types.SimpleNamespace(content="before ż "),
             types.SimpleNamespace(content="```py\nvalue = 1\n```  "),
         )
         stored = types.SimpleNamespace(name="ben", responses=responses, access=AccessRules())
@@ -1797,6 +1797,7 @@ class CustomCommandsRawTests(unittest.IsolatedAsyncioTestCase):
         for index, response in enumerate(responses, start=1):
             encoded = response.content.encode()
             marker = f"===== Response {index}: {len(encoded)} bytes =====\n".encode()
+            self.assertIn(marker, transcript)
             start = transcript.index(marker) + len(marker)
             self.assertEqual(transcript[start : start + len(encoded)], encoded)
 

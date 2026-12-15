@@ -12,7 +12,7 @@ from unittest import mock
 
 from tests.harness import SQLiteLiveMap, _isolated_honeypot_modules, moderator_context
 from tests.honeypot_sanction_fakes import FakeSanctions
-from tests.operations.test_role_apply import RoleApplyHandlerTests
+from tests.operations import test_role_apply
 from tests.test_joinwatch_rejoin import _Embed
 from tests.test_manual_punishment import _CommandTree, _source_message
 
@@ -209,7 +209,7 @@ def _case_runtime(honeypot, directory):
 async def _apply_case(honeypot, runtime, operation):
     store = runtime.cog._case_store
     claimed = store.claim_operation(operation.operation_id, runtime.now)
-    context = RoleApplyHandlerTests._handler_context(honeypot, runtime.cog, claimed, runtime.now)
+    context = test_role_apply.RoleApplyHandlerTests._handler_context(honeypot, runtime.cog, claimed, runtime.now)
     handler = importlib.import_module(f"{honeypot.__package__}.operations.role_apply")
     outcome = await handler.role_apply_handler(runtime.cog, context)
     store.complete_operation(claimed.operation_id, claimed.claim_token, runtime.now, outcome.result)
@@ -217,12 +217,12 @@ async def _apply_case(honeypot, runtime, operation):
 
 async def _release_case(honeypot, runtime, case):
     store = runtime.cog._case_store
-    RoleApplyHandlerTests._finish_case(honeypot, runtime.cog, case.case_id, runtime.now,
+    test_role_apply.RoleApplyHandlerTests._finish_case(honeypot, runtime.cog, case.case_id, runtime.now,
         final_operations=(("role_release", f"role-release:{case.case_id}:51"),))
     operation = next(item for item in store.get_case(case.case_id).operations
                      if item.operation_type == honeypot.OperationType.ROLE_RELEASE)
     claimed = store.claim_operation(operation.operation_id, runtime.now)
-    context = RoleApplyHandlerTests._handler_context(honeypot, runtime.cog, claimed, runtime.now)
+    context = test_role_apply.RoleApplyHandlerTests._handler_context(honeypot, runtime.cog, claimed, runtime.now)
     handler = importlib.import_module(f"{honeypot.__package__}.operations.role_release")
     await handler.role_release_handler(runtime.cog, context)
 
@@ -1003,7 +1003,7 @@ class VerificationLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 f"role-apply:{appended.case.case_id}:51",
             )
             claimed = store.claim_operation(operation.operation_id, runtime.now)
-            context = RoleApplyHandlerTests._handler_context(
+            context = test_role_apply.RoleApplyHandlerTests._handler_context(
                 honeypot, runtime.cog, claimed, runtime.now
             )
             handler = importlib.import_module(f"{honeypot.__package__}.operations.role_apply")
@@ -1026,7 +1026,7 @@ class VerificationLifecycleTests(unittest.IsolatedAsyncioTestCase):
                     f"role-release:{appended.case.case_id}:51",
                 )
                 claimed = store.claim_operation(release.operation_id, runtime.now)
-                context = RoleApplyHandlerTests._handler_context(
+                context = test_role_apply.RoleApplyHandlerTests._handler_context(
                     honeypot, runtime.cog, claimed, runtime.now
                 )
                 release_handler = importlib.import_module(
@@ -1062,7 +1062,7 @@ class VerificationLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 ),
                 (),
             )
-            RoleApplyHandlerTests._record_role_ownership(
+            test_role_apply.RoleApplyHandlerTests._record_role_ownership(
                 honeypot, runtime.cog, appended.case.case_id, runtime.now, role_id=51
             )
             release = store.ensure_operation(
@@ -1071,7 +1071,7 @@ class VerificationLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 f"role-release:{appended.case.case_id}:51",
             )
             claimed = store.claim_operation(release.operation_id, runtime.now)
-            context = RoleApplyHandlerTests._handler_context(
+            context = test_role_apply.RoleApplyHandlerTests._handler_context(
                 honeypot, runtime.cog, claimed, runtime.now
             )
             handler = importlib.import_module(f"{honeypot.__package__}.operations.role_release")

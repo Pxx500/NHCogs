@@ -1951,11 +1951,11 @@ class GifDetectorRuntimeEdgeCaseTests(unittest.IsolatedAsyncioTestCase):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
                 cog = honeypot.Honeypot(_Bot(), _operational_support())
-                cog.bot.get_channel = mock.Mock()
+                cog.bot.get_channel = mock.Mock(side_effect=AssertionError("Unexpected channel lookup"))
                 payload = SimpleNamespace(
                     guild_id=1,
                     channel_id=10,
-                    message_id=30,
+                    message_id=_snowflake_for(datetime.now(timezone.utc)),
                     data={
                         "embeds": [
                             {

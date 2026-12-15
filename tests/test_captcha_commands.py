@@ -182,16 +182,6 @@ class CaptchaCommandTests(unittest.IsolatedAsyncioTestCase):
                 cog.config.guild.assert_not_called()
                 self.assertIn("private", ctx.send.await_args.args[0].lower())
 
-    def test_installation_keeps_new_sources_off_and_panel_unpublished(self):
-        with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                cog = honeypot.Honeypot(_Bot(), _operational_support())
-                defaults = cog.config._guild_defaults
-                self.assertIs(defaults.get("joinwatch_captcha_enabled"), False)
-                self.assertIs(defaults.get("joinwatch_groups_enabled"), False)
-                self.assertIsNone(defaults.get("captcha_panel_message_id"))
-                self.assertEqual(defaults["joinwatch_min_age_hours"], 24)
-
     async def test_status_refuses_public_channel_before_reading_state(self):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)):

@@ -7,6 +7,7 @@ test("renders text-only and mixed multi-embed payloads in order", () => {
     content: "first",
     embeds: [{ title: "second" }, { description: "third" }],
   });
+  assert.ok(html.includes("first"));
   assert.ok(
     html.indexOf("first") < html.indexOf("second") &&
       html.indexOf("second") < html.indexOf("third"),
