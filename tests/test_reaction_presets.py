@@ -148,6 +148,7 @@ class ReactionPresetTests(unittest.IsolatedAsyncioTestCase):
         staff = SimpleNamespace(id=21, send=mock.AsyncMock())
         staff.permissions_for = lambda role: perms if role is actor else _permissions(view_channel=False)
         guild.get_channel = {20: channel, 21: staff}.get
+        guild.get_channel_or_thread = guild.get_channel
         cog.bot.get_cog = lambda name: cog
         cog.bot.get_guild = lambda key: guild
         cog.bot.cog_disabled_in_guild = mock.AsyncMock(return_value=False)

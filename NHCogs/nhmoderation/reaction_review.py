@@ -26,14 +26,17 @@ def text(key, **values):
     return message(f"nhmoderation.flags.{key}", **values)
 
 
-def staff_channel(cog, guild, channel_id, actor_id):
+def staff_channel(cog, guild, channel_id, actor_id, *, require_alert=False):
     if not guild or guild.unavailable or cog.bot.get_cog("NHModeration") is not cog:
         return False
-    channel = guild.get_channel(channel_id)
+    channel = guild.get_channel_or_thread(channel_id)
     member = guild.get_member(actor_id)
-    settings = cog._reaction_presets.get(guild.id)
+    if require_alert:
+        settings = cog._reaction_presets.get(guild.id)
+        if not settings or settings.alert_channel != channel_id:
+            return False
     return bool(
-        settings and settings.alert_channel == channel_id and channel and member
+        channel and member
         and channel_is_private(guild, channel) and channel.permissions_for(member).manage_messages
     )
 
@@ -93,9 +96,10 @@ async def show_preview(cog, guild, actor, post, reason, *, ctx=None, interaction
     preview = text("preview", count=len(members), emoji=post.emoji, url=url, reason=reason)
     mentions = " ".join(f"<@{member_id}>" for member_id in members)
     pages = list(pack([f"{preview}\n{mentions}"]))
+    require_alert = interaction is not None or post.alert_id is not None
 
     async def send_page(content, **kwargs):
-        if not staff_channel(cog, guild, channel_id, actor.id):
+        if not staff_channel(cog, guild, channel_id, actor.id, require_alert=require_alert):
             raise commands.UserFeedbackCheckFailure(text("denied"))
         if ctx:
             return await send_private_reply(ctx, content, allowed_mentions=NO_MENTIONS, suppress_embeds=True, **kwargs)
@@ -140,7 +144,8 @@ class WarningPrompt(discord.ui.View):
         return (
             interaction.guild_id == self.guild_id and interaction.channel_id == self.channel_id
             and interaction.user.id == self.actor_id
-            and staff_channel(self.cog, guild, self.channel_id, self.actor_id)
+            and staff_channel(self.cog, guild, self.channel_id, self.actor_id,
+                              require_alert=self.ephemeral or self.post.alert_id is not None)
             and self.post.available(self.cog, guild)
         )
 
@@ -252,18 +257,21 @@ async def read_alert(cog, guild, channel, alert_id):
 
 async def warnflags(cog, ctx, arguments):
     guild = ctx.guild
+    parts = arguments.split(maxsplit=1)
     if not staff_channel(cog, guild, ctx.channel.id, ctx.author.id):
         raise commands.UserFeedbackCheckFailure(text("denied"))
-    parts = arguments.split(maxsplit=1)
+    settings = cog._reaction_presets.get(guild.id)
+    if not settings:
+        raise commands.UserFeedbackCheckFailure(text("unavailable"))
     if parts:
         link = parts[0]
         if link.startswith("<") and link.endswith(">"):
             link = link[1:-1]
-        post = parse_post(guild, link, cog._reaction_presets[guild.id].alert_emoji)
+        post = parse_post(guild, link, settings.alert_emoji)
     else:
         reference = ctx.message.reference
-        if not reference or reference.channel_id != ctx.channel.id or not reference.message_id:
-            raise commands.UserFeedbackCheckFailure(text("usage", prefix=ctx.clean_prefix))
+        if settings.alert_channel != ctx.channel.id or reference.channel_id != ctx.channel.id or not reference.message_id:
+            raise commands.UserFeedbackCheckFailure(text("invalid"))
         post = await read_alert(cog, guild, ctx.channel, reference.message_id)
     reason = parts[1] if len(parts) > 1 else text("reason")
     await show_preview(cog, guild, ctx.author, post, reason, ctx=ctx)
@@ -292,7 +300,7 @@ class ReactionAlertView(discord.ui.View):
         guild = bot.get_guild(interaction.guild_id)
         actor = interaction.user
         channel_id = interaction.channel_id
-        if not cog or not staff_channel(cog, guild, channel_id, actor.id):
+        if not cog or not staff_channel(cog, guild, channel_id, actor.id, require_alert=True):
             await interaction.response.send_message(text("denied"), ephemeral=True)
             return
         await interaction.response.defer()
@@ -309,7 +317,8 @@ class ReactionAlertView(discord.ui.View):
                 mark = text("marked_valid" if valid else "marked_false", moderator=actor.id)
 
                 async def update():
-                    if not staff_channel(cog, guild, channel_id, actor.id) or not post.available(cog, guild):
+                    if not (staff_channel(cog, guild, channel_id, actor.id, require_alert=True)
+                            and post.available(cog, guild)):
                         raise commands.UserFeedbackCheckFailure(text("denied"))
                     await alert.edit(content=f"{alert.content}\n{mark}", view=None, allowed_mentions=NO_MENTIONS)
 

@@ -2684,6 +2684,9 @@ class NHModeration(commands.Cog):
     @commands.has_permissions(manage_messages=True)
     @message_doc("nhmoderation.help.warnflags")
     async def warnflags(self, ctx: commands.Context, *, arguments: str = "") -> None:
+        if not arguments.strip() and not ctx.message.reference:
+            await send_command_feedback(ctx, reaction_review.text("usage", prefix=ctx.clean_prefix))
+            return
         self._require_private_channel(ctx)
         await reaction_review.warnflags(self, ctx, arguments)
 

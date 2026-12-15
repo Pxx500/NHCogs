@@ -73,6 +73,33 @@ class RemovalCommandTests(unittest.IsolatedAsyncioTestCase):
     def last_sanction(self):
         return self.cog.sanctions.execute.await_args.kwargs
 
+    async def test_warnflags_shows_usage_and_only_previews_links_in_private_channels(self):
+        ctx = self.context(private=True)
+        ctx.message.reference = None
+        self.cog.bot = ctx.bot
+        ctx.bot.get_cog = lambda name: self.cog
+        self.cog.sanctions.enabled = Mock(return_value=True)
+        self.cog._reaction_presets = {}
+        ctx.guild.get_channel = ctx.guild.get_channel_or_thread
+        await self.invoke("warnflags", ctx)
+        self.assertIn("?warnflags <message_link> [reason]", ctx.send.await_args.args[0])
+        link = "https://discord.com/channels/10/21/200"
+        source = SimpleNamespace(id=21, fetch_message=AsyncMock(return_value=SimpleNamespace(reactions=[])))
+        ctx.guild.get_channel = {20: ctx.channel, 21: source}.get
+        self.cog._reaction_presets[10] = self.module.ReactionPresetSettings(
+            enabled=True, channels=frozenset({21}), alert_channel=22, alert_emoji="flag",
+        )
+        await self.invoke("warnflags", ctx, link)
+        source.fetch_message.assert_awaited_once_with(200)
+        self.assertIn("No one", ctx.send.await_args.args[0])
+
+        ctx.channel.permissions_for = lambda _: SimpleNamespace(view_channel=True, manage_messages=True)
+        await self.invoke("warnflags", ctx, link)
+        self.assertNotIn("No one", ctx.send.await_args.args[0])
+        source.fetch_message.assert_awaited_once()
+        await self.invoke("warnflags", ctx)
+        self.assertIn("?warnflags <message_link> [reason]", ctx.send.await_args.args[0])
+
     async def test_warnflags_usage_and_alert_reply_through_parser(self):
         ctx = self.context(private=True)
         self.cog.bot = ctx.bot
