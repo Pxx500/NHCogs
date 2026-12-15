@@ -7,101 +7,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from tests.harness import moderator_context
+from tests.harness import command_stubs, moderator_context, permission_context
 from tests.storage_loader import load_shared_storage
 
 PACKAGE_PATH = Path(__file__).parents[1] / "NHCogs" / "custom_commands"
-
-
-class _Command:
-    def __init__(self, callback, *, parent=None, **attrs):
-        self.callback = callback
-        self.parent = parent
-        self.name = attrs.get("name", callback.__name__)
-        self.aliases = attrs.get("aliases", [])
-        self.hidden = attrs.get("hidden", False)
-        self.commands = []
-        self.qualified_name = (
-            f"{parent.qualified_name} {self.name}" if parent is not None else self.name
-        )
-        self.signature = ""
-        doc = (callback.__doc__ or "").strip().splitlines()
-        self.short_doc = doc[0] if doc else ""
-        if parent is not None:
-            parent.commands.append(self)
-
-    def command(self, **attrs):
-        return lambda callback: _Command(callback, parent=self, **attrs)
-
-    def group(self, **attrs):
-        return lambda callback: _Command(callback, parent=self, **attrs)
-
-    async def can_run(self, ctx):
-        return await _can_run(self, ctx)
-
-
-async def _can_run(command, ctx):
-    while command is not None:
-        callback = command.callback
-        direct_permissions = _installed_direct_permissions(callback)
-        if direct_permissions is not None and not _passes_permissions(
-            ctx, direct_permissions
-        ):
-            return False
-        mod_permissions = getattr(callback, "mod_or_permissions", None)
-        if mod_permissions is not None and not _passes_permissions(
-            ctx,
-            mod_permissions,
-            "is_red_mod",
-            "is_red_admin",
-        ):
-            return False
-        admin_permissions = getattr(callback, "admin_or_permissions", None)
-        if admin_permissions is not None and not _passes_permissions(
-            ctx,
-            admin_permissions,
-            "is_red_admin",
-        ):
-            return False
-        command = getattr(command, "parent", None)
-    return True
-
-
-def _installed_direct_permissions(callback):
-    for name in ("has_permissions", "direct_permissions", "required_permissions"):
-        payload = getattr(callback, name, None)
-        if payload is not None:
-            return payload
-    return None
-
-
-def _passes_permissions(ctx, permissions, *privilege_flags):
-    if any(getattr(ctx, flag, False) for flag in privilege_flags):
-        return True
-    guild_permissions = ctx.author.guild_permissions
-    return all(
-        getattr(guild_permissions, name, False) is required
-        for name, required in permissions.items()
-    )
-
-
-def _tag_permissions(*names, permissions):
-    def decorator(target):
-        callback = target.callback if isinstance(target, _Command) else target
-        for name in names:
-            setattr(callback, name, permissions)
-        return target
-
-    return decorator
-
-
-def _tag(name, value=True):
-    def decorator(target):
-        callback = target.callback if isinstance(target, _Command) else target
-        setattr(callback, name, value)
-        return target
-
-    return decorator
 
 
 def load_cog_module():  # noqa: PLR0915
@@ -215,7 +124,7 @@ def load_cog_module():  # noqa: PLR0915
     discord.SelectOption = SelectOption
     def app_command(**attrs):
         def decorate(callback):
-            command = _Command(callback, **attrs)
+            command = commands.command(**attrs)(callback)
             command.autocomplete = lambda _name: lambda complete: complete
             return command
         return decorate
@@ -248,14 +157,7 @@ def load_cog_module():  # noqa: PLR0915
         format_dt=lambda value: value.isoformat(),
     )
 
-    class Cog:
-        @staticmethod
-        def listener(_event=None):
-            return _tag("listener")
-
-    commands = types.ModuleType("redbot.core.commands")
-    commands.Cog = Cog
-    commands.Context = object
+    commands = command_stubs()
     commands.Parameter = inspect.Parameter
     commands.MemberConverter = object
     commands.UserFeedbackCheckFailure = type(
@@ -265,22 +167,6 @@ def load_cog_module():  # noqa: PLR0915
     )
     commands.UserInputError = type("UserInputError", (Exception,), {})
     commands.RESERVED_COMMAND_NAMES = set()
-    commands.command = lambda **attrs: lambda callback: _Command(callback, **attrs)
-    commands.group = commands.command
-    commands.guild_only = lambda: _tag("guild_only")
-    commands.mod_or_permissions = lambda **permissions: _tag(
-        "mod_or_permissions",
-        permissions,
-    )
-    commands.admin_or_permissions = lambda **permissions: _tag(
-        "admin_or_permissions",
-        permissions,
-    )
-    commands.has_permissions = lambda **permissions: _tag_permissions(
-        "has_permissions",
-        "direct_permissions",
-        permissions=permissions,
-    )
 
     core = types.ModuleType("redbot.core")
     core.commands = commands
@@ -487,16 +373,8 @@ class CommandUsageChartTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_command_rejects_members_without_manage_messages(self):
         command = cog.CustomCommands.comchart
-        denied = types.SimpleNamespace(
-            author=types.SimpleNamespace(
-                guild_permissions=types.SimpleNamespace(manage_messages=False)
-            )
-        )
-        allowed = types.SimpleNamespace(
-            author=types.SimpleNamespace(
-                guild_permissions=types.SimpleNamespace(manage_messages=True)
-            )
-        )
+        denied = permission_context(manage_messages=False)
+        allowed = permission_context(manage_messages=True)
 
         self.assertIsNone(command.parent)
         self.assertFalse(await command.can_run(denied))
@@ -970,7 +848,7 @@ class CustomCommandsSurfaceTests(unittest.TestCase):
         )
         for name in ("create", "edit", "cooldown", "delete"):
             self.assertEqual(
-                children[name].callback.direct_permissions,
+                children[name].callback.has_permissions,
                 {"manage_messages": True},
             )
 

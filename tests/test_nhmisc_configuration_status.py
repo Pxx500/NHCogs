@@ -384,7 +384,7 @@ class ConfigurationStatusTests(unittest.IsolatedAsyncioTestCase):
             }
         )
         self.cog._forum_autopin = types.SimpleNamespace(
-            get_forum_ids=mock.AsyncMock(return_value=(88, 89))
+            get_forum_ids=mock.AsyncMock(return_value=(88, 89, 505))
         )
 
         await nhmisc.NHMisc.nhmisc_forumautopin.callback(self.cog, self.ctx)
@@ -392,21 +392,12 @@ class ConfigurationStatusTests(unittest.IsolatedAsyncioTestCase):
         embed = configuration_embed(self.ctx)
         current = field_map(embed)["Current configuration"]
         self.assertEqual(embed.title, "Forum autopin")
-        self.assertIn("Configured forums: 2", current)
+        self.assertIn("Configured forums: 3", current)
+        self.assertIn("Configured forum is missing", current)
+        self.assertNotIn("505", current)
         self.assertIn("<#88>", current)
         self.assertIn("<#89>", current)
         self.ctx.send_help.assert_not_awaited()
-
-    async def test_forumautopin_group_hides_a_missing_forum_id(self):
-        self.cog._forum_autopin = types.SimpleNamespace(
-            get_forum_ids=mock.AsyncMock(return_value=(505,))
-        )
-
-        await nhmisc.NHMisc.nhmisc_forumautopin.callback(self.cog, self.ctx)
-
-        current = field_map(configuration_embed(self.ctx))["Current configuration"]
-        self.assertIn("Configured forum is missing", current)
-        self.assertNotIn("505", current)
 
     async def test_stickyroles_group_summarizes_configured_roles(self):
         self.ctx.author.guild_permissions.manage_guild = True
@@ -416,7 +407,7 @@ class ConfigurationStatusTests(unittest.IsolatedAsyncioTestCase):
         }
         self.guild.get_role = roles.get
         self.cog._sticky_roles = types.SimpleNamespace(
-            get_sticky_roles=mock.AsyncMock(return_value=frozenset(roles))
+            get_sticky_roles=mock.AsyncMock(return_value=frozenset({100, 200, 606}))
         )
 
         await nhmisc.NHMisc.nhmisc_stickyroles.callback(self.cog, self.ctx)
@@ -424,7 +415,9 @@ class ConfigurationStatusTests(unittest.IsolatedAsyncioTestCase):
         embed = configuration_embed(self.ctx)
         current = field_map(embed)["Current configuration"]
         self.assertEqual(embed.title, "Sticky roles")
-        self.assertIn("Configured roles: 2", current)
+        self.assertIn("Configured roles: 3", current)
+        self.assertIn("Configured role is missing", current)
+        self.assertNotIn("606", current)
         self.assertIn("<@&100>", current)
         self.assertIn("<@&200>", current)
         self.assertNotIn("(`100`)", current)
@@ -507,19 +500,6 @@ class ConfigurationStatusTests(unittest.IsolatedAsyncioTestCase):
         await self.cog.on_member_join(member)
         self.assertEqual([call.args[0].id for call in member.add_roles.await_args_list], [20])
         self.assertEqual(await self.cog._manual_sticky_roles(self.guild), {20})
-
-    async def test_stickyroles_group_hides_a_missing_role_id(self):
-        self.ctx.author.guild_permissions.manage_guild = True
-        self.guild.get_role = lambda _role_id: None
-        self.cog._sticky_roles = types.SimpleNamespace(
-            get_sticky_roles=mock.AsyncMock(return_value=frozenset({606}))
-        )
-
-        await nhmisc.NHMisc.nhmisc_stickyroles.callback(self.cog, self.ctx)
-
-        current = field_map(configuration_embed(self.ctx))["Current configuration"]
-        self.assertIn("Configured role is missing", current)
-        self.assertNotIn("606", current)
 
     async def test_sticky_debuglogging_group_uses_the_process_log(self):
         self.ctx.author.guild_permissions.manage_guild = True

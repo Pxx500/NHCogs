@@ -11,6 +11,7 @@ from unittest import mock
 from matplotlib.figure import Figure
 from PIL import Image
 
+from tests.harness import command_stubs, permission_context
 from tests.storage_loader import load_shared_storage
 
 ROOT_PACKAGE_NAME = "nhmisc_chatchart_test_root"
@@ -21,96 +22,6 @@ PACKAGE_PATH = ROOT_PACKAGE_PATH / "nhmisc"
 
 class UserFeedbackCheckFailure(Exception):
     pass
-
-
-class FakeCommand:
-    def __init__(self, callback, parent=None, **attrs):
-        self.callback = callback
-        self.parent = parent
-        self.attrs = attrs
-
-    def command(self, **attrs):
-        return lambda callback: FakeCommand(callback, parent=self, **attrs)
-
-    def group(self, **attrs):
-        return lambda callback: FakeCommand(callback, parent=self, **attrs)
-
-    async def can_run(self, ctx):
-        return await _can_run(self, ctx)
-
-
-async def _can_run(command, ctx):
-    while command is not None:
-        callback = command.callback
-        direct_permissions = _installed_direct_permissions(callback)
-        if direct_permissions is not None and not _passes_permissions(
-            ctx, direct_permissions
-        ):
-            return False
-        mod_permissions = getattr(callback, "mod_or_permissions", None)
-        if mod_permissions is not None and not _passes_permissions(
-            ctx,
-            mod_permissions,
-            "is_red_mod",
-            "is_red_admin",
-        ):
-            return False
-        admin_permissions = getattr(callback, "admin_or_permissions", None)
-        if admin_permissions is not None and not _passes_permissions(
-            ctx,
-            admin_permissions,
-            "is_red_admin",
-        ):
-            return False
-        command = getattr(command, "parent", None)
-    return True
-
-
-def _installed_direct_permissions(callback):
-    for name in ("has_permissions", "direct_permissions", "required_permissions"):
-        payload = getattr(callback, name, None)
-        if payload is not None:
-            return payload
-    return None
-
-
-def _passes_permissions(ctx, permissions, *privilege_flags):
-    if any(getattr(ctx, flag, False) for flag in privilege_flags):
-        return True
-    guild_permissions = ctx.author.guild_permissions
-    return all(
-        getattr(guild_permissions, name, False) is required
-        for name, required in permissions.items()
-    )
-
-
-def _tag_permissions(*names, permissions):
-    def decorator(target):
-        callback = target.callback if isinstance(target, FakeCommand) else target
-        for name in names:
-            setattr(callback, name, permissions)
-        return target
-
-    return decorator
-
-
-def _tag(name, value=True):
-    def decorator(target):
-        callback = target.callback if isinstance(target, FakeCommand) else target
-        setattr(callback, name, value)
-        return target
-
-    return decorator
-
-
-def _command(**attrs):
-    return lambda callback: FakeCommand(callback, **attrs)
-
-
-class FakeCog:
-    @staticmethod
-    def listener(event_name=None):
-        return _tag("listener_event", event_name)
 
 
 class FakeFile:
@@ -158,28 +69,8 @@ def load_nhmisc_module():
     )
     discord.Embed = object
 
-    commands = types.ModuleType("redbot.core.commands")
-    commands.Cog = FakeCog
-    commands.Context = object
+    commands = command_stubs()
     commands.UserFeedbackCheckFailure = UserFeedbackCheckFailure
-    commands.BucketType = types.SimpleNamespace(user="user", guild="guild")
-    commands.command = _command
-    commands.group = _command
-    commands.guild_only = lambda: _tag("guild_only")
-    commands.admin_or_permissions = lambda **permissions: _tag(
-        "admin_or_permissions", permissions
-    )
-    commands.mod_or_permissions = lambda **permissions: _tag(
-        "mod_or_permissions", permissions
-    )
-    commands.has_permissions = lambda **permissions: _tag_permissions(
-        "has_permissions",
-        "required_permissions",
-        permissions=permissions,
-    )
-    commands.cooldown = lambda rate, per, bucket: _tag(
-        "cooldown", (rate, per, bucket)
-    )
 
     class FakeConfig:
         @staticmethod
@@ -257,16 +148,8 @@ class FakeContext:
 class ChatChartCommandTests(unittest.IsolatedAsyncioTestCase):
     async def test_chatchart_rejects_members_without_manage_messages(self):
         command = nhmisc.NHMisc.nhmisc_chatchart
-        denied = types.SimpleNamespace(
-            author=types.SimpleNamespace(
-                guild_permissions=types.SimpleNamespace(manage_messages=False)
-            )
-        )
-        allowed = types.SimpleNamespace(
-            author=types.SimpleNamespace(
-                guild_permissions=types.SimpleNamespace(manage_messages=True)
-            )
-        )
+        denied = permission_context(manage_messages=False)
+        allowed = permission_context(manage_messages=True)
 
         self.assertFalse(await command.can_run(denied))
         self.assertTrue(await command.can_run(allowed))
@@ -275,7 +158,7 @@ class ChatChartCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await child.can_run(denied))
         self.assertTrue(await child.can_run(allowed))
         self.assertEqual(
-            command.attrs["usage"],
+            command.usage,
             "[channel_or_thread] <days> [amount]",
         )
 

@@ -1,9 +1,4 @@
-"""Shared isolation harness and Red/discord stubs for the Honeypot test suite.
-
-Extracted verbatim from `tests/test_detection_pipeline.py`. Names keep their
-leading underscore even though they are now imported across test modules; a
-rename belongs in its own commit.
-"""
+"""Shared Red command stubs and isolated Discord fixtures for NHCogs tests."""
 
 import ast
 import asyncio
@@ -204,9 +199,10 @@ def _load_module(name: str, path: Path):
     return module
 
 
-def _listener(*args, **kwargs):
+def _listener(event_name=None):
     def apply(function):
         function.__cog_listener__ = True
+        function.listener_event = event_name
         return function
 
     return apply
@@ -445,6 +441,10 @@ def _command_decorator(kind, *, parent=None, **options):
             invoke_without_command=options.get("invoke_without_command", False),
         )
         command.usage = options.get("usage")
+        command.aliases = options.get("aliases", [])
+        command.signature = ""
+        doc = (function.__doc__ or "").strip().splitlines()
+        command.short_doc = doc[0] if doc else ""
         command.extras = options.get("extras", {})
         command.hidden = bool(options.get("hidden", False))
         if parent is not None:
@@ -452,6 +452,36 @@ def _command_decorator(kind, *, parent=None, **options):
         return command
 
     return apply
+
+
+def _command_attribute(name, value):
+    def decorate(target):
+        callback = target.callback if isinstance(target, _CommandStub) else target
+        setattr(callback, name, value)
+        return target
+
+    return decorate
+
+
+def command_stubs():
+    commands = ModuleType("redbot.core.commands")
+    commands.Cog = _Cog
+    commands.Context = object
+    commands.Group = _GroupStub
+    commands.command = lambda *args, **kwargs: _command_decorator("command", **kwargs)
+    commands.group = lambda *args, **kwargs: _command_decorator("group", **kwargs)
+    commands.guild_only = lambda: _command_attribute("guild_only", True)
+    commands.has_permissions = lambda **permissions: _command_attribute("has_permissions", permissions)
+    commands.mod_or_permissions = lambda **permissions: _command_attribute("mod_or_permissions", permissions)
+    commands.admin_or_permissions = lambda **permissions: _command_attribute("admin_or_permissions", permissions)
+    commands.BucketType = SimpleNamespace(user="user", guild="guild")
+    commands.cooldown = lambda rate, per, bucket: _command_attribute("cooldown", (rate, per, bucket))
+    return commands
+
+
+def permission_context(*, manage_messages):
+    permissions = SimpleNamespace(manage_messages=manage_messages)
+    return SimpleNamespace(author=SimpleNamespace(guild_permissions=permissions))
 
 
 def _member_source_files(path: Path) -> list[Path]:
@@ -816,56 +846,18 @@ def _isolated_honeypot_modules(data_path: Path):
     class _BadArgument(Exception):
         pass
 
-    def _guild_only():
-        def apply(function):
-            function.guild_only = True
-            return function
-
-        return apply
-
-    def _mod_or_permissions(**permissions):
-        def apply(function):
-            function.mod_or_permissions = permissions
-            return function
-
-        return apply
-
-    def _admin_or_permissions(**permissions):
-        def apply(function):
-            function.admin_or_permissions = permissions
-            return function
-
-        return apply
-
-    def _has_permissions(**permissions):
-        def apply(function):
-            function.has_permissions = permissions
-            return function
-
-        return apply
-
-    commands = SimpleNamespace(
-        BadArgument=_BadArgument,
-        Cog=_Cog,
-        Context=object,
-        Converter=_Converter,
-        MemberConverter=_Converter,
-        UserInputError=_BadArgument,
-        Greedy=list,
-        Group=_GroupStub,
-        RawUserIdConverter=_RawUserIdConverter,
-        UserFeedbackCheckFailure=Exception,
-        group=lambda *args, **kwargs: _command_decorator("group", **kwargs),
-        command=lambda *args, **kwargs: _command_decorator("command", **kwargs),
-        guild_only=_guild_only,
-        has_permissions=_has_permissions,
-        admin_or_permissions=_admin_or_permissions,
-        mod_or_permissions=_mod_or_permissions,
-        bot_has_permissions=lambda **kwargs: (lambda function: function),
-        bot_has_guild_permissions=lambda **kwargs: (lambda function: function),
-        permissions_check=lambda predicate: (lambda function: function),
-        check=lambda predicate: (lambda function: function),
-    )
+    commands = command_stubs()
+    commands.BadArgument = _BadArgument
+    commands.Converter = _Converter
+    commands.MemberConverter = _Converter
+    commands.UserInputError = _BadArgument
+    commands.Greedy = list
+    commands.RawUserIdConverter = _RawUserIdConverter
+    commands.UserFeedbackCheckFailure = Exception
+    commands.bot_has_permissions = lambda **kwargs: (lambda function: function)
+    commands.bot_has_guild_permissions = lambda **kwargs: (lambda function: function)
+    commands.permissions_check = lambda predicate: (lambda function: function)
+    commands.check = lambda predicate: (lambda function: function)
     redbot = ModuleType("redbot")
     redbot.core = ModuleType("redbot.core")
     redbot.core.Config = SimpleNamespace(get_conf=lambda *args, **kwargs: _Config())

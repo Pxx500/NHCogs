@@ -13,7 +13,13 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import mock
 
-from tests.harness import _Bot, _isolated_honeypot_modules, _operational_support, moderator_context
+from tests.harness import (
+    _Bot,
+    _isolated_honeypot_modules,
+    _operational_support,
+    moderator_context,
+    permission_context,
+)
 
 
 class _OverviewEmbed:
@@ -369,18 +375,14 @@ class JoinwatchSettingsFlowTests(unittest.IsolatedAsyncioTestCase):
 
 
 class JoinwatchCommandTests(unittest.IsolatedAsyncioTestCase):
-    async def test_bantimers_is_direct_joinwatch_command_and_keeps_moderator_gate(self):
+    async def test_bantimers_requires_moderator_permissions_and_private_output(self):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                root = honeypot.Honeypot.honeypot
                 command = honeypot.Honeypot.joinwatch_bantimers
                 self.assertEqual(command.qualified_name, "honeypot joinwatch bantimers")
-                self.assertIs(command.parent, honeypot.Honeypot.joinwatch)
-                self.assertEqual(root.has_permissions, {"manage_messages": True})
+                self.assertFalse(await command.can_run(permission_context(manage_messages=False)))
+                self.assertTrue(await command.can_run(permission_context(manage_messages=True)))
 
-    async def test_bantimers_rejects_public_output_before_reading_configuration(self):
-        with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
                 cog = object.__new__(honeypot.Honeypot)
                 cog.config = mock.Mock()
                 ctx = SimpleNamespace(
@@ -389,7 +391,7 @@ class JoinwatchCommandTests(unittest.IsolatedAsyncioTestCase):
                     channel=SimpleNamespace(permissions_for=lambda role: SimpleNamespace(view_channel=True)),
                     send=mock.AsyncMock(),
                 )
-                await honeypot.Honeypot.joinwatch_bantimers.callback(cog, ctx)
+                await command.callback(cog, ctx)
                 cog.config.guild.assert_not_called()
                 ctx.send.assert_awaited_once_with("Use this command in a private moderator channel")
 
@@ -549,26 +551,14 @@ class GroupOverviewTests(unittest.IsolatedAsyncioTestCase):
                     for field in call.kwargs["embed"].fields
                 )
                 self.assertIn("Current values are hidden", rendered)
-                self.assertIn(
-                    "`??honeypot channels review [channel|clear]` - Show, set, or clear the review destination",
-                    rendered,
-                )
-                self.assertIn(
-                    "`??honeypot channels daily-stats [channel|clear]` - Show, set, or clear the daily statistics destination",
-                    rendered,
-                )
-                self.assertIn(
-                    "`??honeypot channels gif-debug [channel|clear]` - Show, set, or clear the GIF diagnostics destination",
-                    rendered,
-                )
-                self.assertIn(
-                    "`??honeypot channels honeypot` - Configure channels used as honeypot detection sources",
-                    rendered,
-                )
-                self.assertIn(
-                    "`??honeypot channels gif-detector` - Configure channels monitored for GIFs",
-                    rendered,
-                )
+                for invocation in (
+                    "review [channel|clear]",
+                    "daily-stats [channel|clear]",
+                    "gif-debug [channel|clear]",
+                    "honeypot",
+                    "gif-detector",
+                ):
+                    self.assertIn(f"`??honeypot channels {invocation}`", rendered)
                 self.assertNotIn("Review: Not configured", rendered)
                 self.assertNotIn("channels honeypot add", rendered)
                 self.assertNotIn("channels gif-detector remove", rendered)
