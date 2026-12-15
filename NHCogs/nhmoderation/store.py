@@ -11,6 +11,7 @@ from ..storage import SQLiteConnectionManager, apply_migrations
 from .case_ledger import (
     migrate_actions,
     migrate_event_posts,
+    migrate_group_cases,
     migrate_recovery,
     migrate_transparency_posts,
     queue_revision,
@@ -272,7 +273,7 @@ def _migration_7(connection: sqlite3.Connection) -> None:
 MIGRATIONS = (
     _migration_1, _migration_2, _migration_3, _migration_4, _migration_5, _migration_6, _migration_7,
     migrate_actions, profile_settings_migration, migrate_reports, migrate_recovery, migrate_transparency_posts,
-    migrate_event_posts,
+    migrate_event_posts, migrate_group_cases,
 )
 
 
@@ -758,15 +759,21 @@ class ModerationStore:
                 """SELECT case_number, started_at, action, status, reason
                    FROM moderation_cases
                    WHERE guild_id = ? AND target_id = ? AND deleted_at IS NULL
+                   UNION ALL
+                   SELECT m.case_number, m.started_at, c.action,
+                          CASE WHEN m.lifted_event_id IS NULL THEN 'active' ELSE 'lifted' END, c.reason
+                   FROM moderation_case_members m JOIN moderation_cases c USING (guild_id, case_number)
+                   WHERE m.guild_id = ? AND m.target_id = ? AND c.deleted_at IS NULL
                    ORDER BY started_at DESC, case_number DESC""",
-                (guild_id, target_id),
+                (guild_id, target_id, guild_id, target_id),
             ).fetchall()
 
     def deleted_cases(self, guild_id: int) -> list[sqlite3.Row]:
         with self.database.connection() as db:
             return db.execute(
                 """SELECT c.case_number, c.action, c.target_id, c.deleted_at,
-                          e.actor_id, e.reason
+                          (SELECT COUNT(*) FROM moderation_case_members m WHERE m.guild_id = c.guild_id
+                           AND m.case_number = c.case_number) AS group_size, e.actor_id, e.reason
                    FROM moderation_cases c JOIN moderation_case_events e
                      ON e.guild_id = c.guild_id AND e.number = c.case_number
                    WHERE c.guild_id = ? AND c.deleted_at IS NOT NULL AND e.event_type = 'deleted'
@@ -811,7 +818,14 @@ class ModerationStore:
                    JOIN moderation_publications p USING (guild_id, number)
                    WHERE n.guild_id = ? AND n.case_number = ? ORDER BY p.number, p.event_id""", key,
             ).fetchall()
-            return dict(row, events=events, publications=publications)
+            detail = dict(row, events=events, publications=publications)
+            if row["group_key"] is not None:
+                detail["members"] = db.execute(
+                    """SELECT target_id, original_event_id, lifted_event_id, started_at
+                       FROM moderation_case_members WHERE guild_id = ? AND case_number = ?
+                       ORDER BY member_id""", key,
+                ).fetchall()
+            return detail
 
     def correct_reason(
         self, guild_id: int, number: int, revision: int, actor: int, reason: str,
@@ -834,7 +848,20 @@ class ModerationStore:
                    WHERE guild_id = ? AND case_number = ?""",
                 (reason, guild_id, number),
             )
-            queue_revision(db, guild_id, number)
+            if db.execute(
+                "SELECT 1 FROM moderation_cases WHERE guild_id = ? AND case_number = ? AND group_key IS NOT NULL",
+                (guild_id, number),
+            ).fetchone():
+                db.execute(
+                    """INSERT INTO moderation_publications
+                       (event_id, guild_id, number, kind, channel_id, state, desired_revision)
+                       SELECT ?, guild_id, number, 'reason', channel_id,
+                              CASE WHEN channel_id IS NULL THEN 'paused' ELSE 'creating' END, 1
+                       FROM moderation_publications WHERE guild_id = ? AND number = ? AND kind = 'original'""",
+                    (recorded.lastrowid, guild_id, number),
+                )
+            else:
+                queue_revision(db, guild_id, number)
             return True
 
     def delete_case(
@@ -846,7 +873,9 @@ class ModerationStore:
             changed = db.execute(
                 """UPDATE moderation_cases SET deleted_at = ?, revision = revision + 1
                    WHERE guild_id = ? AND case_number = ? AND revision = ?
-                     AND status IN ('completed', 'lifted', 'inactive') AND deleted_at IS NULL""",
+                     AND status IN ('completed', 'lifted', 'inactive') AND deleted_at IS NULL
+                     AND NOT EXISTS (SELECT 1 FROM moderation_operations o WHERE o.guild_id = moderation_cases.guild_id
+                         AND o.group_key = moderation_cases.group_key AND o.state = 'pending')""",
                 (now, guild_id, number, revision),
             )
             if not changed.rowcount:
@@ -909,7 +938,8 @@ class ModerationStore:
                 JOIN moderation_observations o USING (observation_id)
                 JOIN moderation_cases c ON c.guild_id = o.guild_id
                     AND c.case_number = CAST(o.source_key AS INTEGER)
-                    AND CAST(c.case_number AS TEXT) = o.source_key
+                    AND (CAST(c.case_number AS TEXT) = o.source_key OR
+                         (o.source_kind = 'nhmoderation' AND o.source_key GLOB c.case_number || ':member:[0-9]*'))
                 WHERE link.action_id = moderation_actions.action_id
                     AND o.source_kind IN ('red_modlog', 'nhmoderation') AND c.deleted_at IS NOT NULL
             )""",
@@ -1043,6 +1073,25 @@ class ModerationStore:
         with self.database.transaction() as connection:
             self._clear_case_names(connection, user_id)
             connection.execute(
+                """UPDATE moderation_case_events SET reason = NULL, previous_reason = NULL
+                   WHERE event_id IN (SELECT lifted_event_id FROM moderation_case_members WHERE target_id = ?)
+                      OR (event_type IN ('warning','ban','reason') AND (guild_id, number) IN (
+                          SELECT guild_id, case_number FROM moderation_case_members WHERE target_id = ?))""",
+                (user_id, user_id),
+            )
+            connection.execute(
+                """UPDATE moderation_cases SET reason = NULL WHERE (guild_id, case_number) IN (
+                       SELECT guild_id, case_number FROM moderation_case_members WHERE target_id = ?)""",
+                (user_id,),
+            )
+            connection.execute("UPDATE moderation_case_members SET target_id = NULL WHERE target_id = ?", (user_id,))
+            connection.execute(
+                """UPDATE moderation_cases AS c SET status = 'inactive', revision = revision + 1
+                   WHERE group_key IS NOT NULL AND status = 'active' AND NOT EXISTS (
+                       SELECT 1 FROM moderation_case_members m WHERE m.guild_id = c.guild_id
+                       AND m.case_number = c.case_number AND m.target_id IS NOT NULL AND m.lifted_event_id IS NULL)"""
+            )
+            connection.execute(
                 """UPDATE moderation_operations SET actor_id = NULLIF(actor_id, :user),
                    joined_at = CASE WHEN target_id = :user THEN NULL ELSE joined_at END,
                    request_id = CASE WHEN target_id = :user THEN 'deleted:' || rowid ELSE request_id END,
@@ -1132,6 +1181,7 @@ class ModerationStore:
         with self.database.transaction() as connection:
             connection.execute("DELETE FROM moderation_operations WHERE guild_id = ?", (guild_id,))
             connection.execute("DELETE FROM moderation_name_tracking WHERE guild_id = ?", (guild_id,))
+            connection.execute("DELETE FROM moderation_case_members WHERE guild_id = ?", (guild_id,))
             connection.execute("DELETE FROM moderation_case_numbers WHERE guild_id = ?", (guild_id,))
             connection.execute("DELETE FROM moderation_cases WHERE guild_id = ?", (guild_id,))
             connection.execute("DELETE FROM moderation_case_imports WHERE guild_id = ?", (guild_id,))

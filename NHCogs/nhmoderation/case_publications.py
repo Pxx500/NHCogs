@@ -111,6 +111,7 @@ class CasePublications:
     def __init__(self, cog):
         self.cog = cog
         self._wake = asyncio.Event()
+        self.collecting: set[str] = set()
 
     def wake(self):
         self._wake.set()
@@ -151,7 +152,7 @@ class CasePublications:
 
     async def _current_case(self, guild, post):
         case = await self.cog.history.case_detail(guild.id, post["number"])
-        if not case:
+        if not case or case.get("group_key") in self.collecting:
             return None
         for current in case["publications"]:
             # Let an earlier send finish first so later entries can link to the original

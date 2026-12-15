@@ -204,7 +204,108 @@ class RemovalCommandTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((call["action"], call["days"], call["reason"]), ("tempban", days, reason))
                 self.assertEqual(call["expires_at"], now.timestamp() + seconds)
 
+    async def group_context(self):
+        ctx = self.context(private=True)
+        ctx.author.top_role = 8
+        members = {uid: SimpleNamespace(id=uid, top_role=1) for uid in (FIRST, SECOND, THIRD)}
+        members[ctx.author.id] = ctx.author
+        ctx.guild.get_member = members.get
+        ctx.guild.owner_id = 100
+        ctx.guild.me = SimpleNamespace(id=99, top_role=10)
+        ctx.guild.ban = AsyncMock()
+        ctx.guild.unban = AsyncMock()
+        ctx.bot.get_user = lambda user_id: None
+        ctx.bot.is_owner = AsyncMock(return_value=False)
+        self.cog.bot = ctx.bot
+        self.cog.cases_active = True
+        self.cog.transparency_channel_id = AsyncMock(return_value=51)
+        self.cog.case_publications = self.module.CasePublications(self.cog)
+        self.cog.history = self.module.NHModerationHistory(self.path.parent / "moderation.sqlite")
+        snapshot = import_module("NHCogs.nhmoderation.case_import").RedSnapshot
+        self.cog.history._store.import_red_cases(snapshot(
+            guild_id=10, bot_id=99, digest="first", imported_at=self.cog.history.utc_now(),
+            cases={}, log_settings={"mod_log": 51, "latest_case_number": 9534},
+            warnings={}, mutes={}, mod={},
+        ))
+        self.cog.history.database.open()
+        self.addCleanup(self.cog.history.database.close)
+        await self.cog.history.initialize()
+        self.cog.sanctions = self.module.Sanctions(self.cog)
+        return ctx
+
+    async def test_group_warning_commands_render_history_and_linked_unwarns(self):
+        ctx = await self.group_context()
+        await self.invoke("masswarn", ctx, f"{FIRST} <@{SECOND}> {THIRD} {FIRST} 2 False report")
+        self.assertIn("Case #9535", ctx.send.await_args.args[0])
+        ledger = self.cog.history.ledger
+        original, = await self.cog.history.pending_publications()
+        self.assertTrue(ledger.claim_post(original, "receipt"))
+        await self.cog.case_publications.receipt(10, 51, "receipt", 101)
+        ctx.message.id += 1
+        await self.invoke("unwarn", ctx, "9535")
+        self.assertIn("?unwarn 9535 <user|all>", ctx.send.await_args.args[0])
+        self.assertEqual(len(ledger.active(10, "warning")), 3)
+        await self.invoke("unwarn", ctx, f"9535 <@{FIRST}> Approved")
+        await self.invoke("read", ctx, str(FIRST))
+        self.assertIn("Lifted", ctx.send.await_args.args[0])
+        await self.invoke("read", ctx, str(SECOND))
+        self.assertIn("Active", ctx.send.await_args.args[0])
+        await self.invoke("case", ctx, "9535")
+        embed = ctx.send.await_args.kwargs["embed"]
+        self.assertIn("Group Warning", embed.title)
+        self.assertEqual([f.name for f in embed.fields[:2]], ["Active (2)", "Lifted (1)"])
+        await self.invoke("case", ctx, f"9535 {SECOND}")
+        individual = str(ctx.send.await_args.kwargs["embed"].to_dict())
+        self.assertIn(str(SECOND), individual)
+        self.assertNotIn(str(FIRST), individual)
+        self.assertNotIn("Approved", individual)
+        ctx.message.id += 1
+        await self.invoke("unwarn", ctx, "9535 all Resolved")
+        detail = await self.cog.history.case_detail(10, 9535)
+        posts = [self.module.case_messages.transparency_payload(ctx.bot, ctx.guild, detail, row)["embed"]
+                 for row in detail["publications"]]
+        self.assertEqual([e.title.split(" | ")[0] for e in posts], ["Case #9535"] * 3)
+        self.assertEqual(posts[0].fields[0].name, "Members (3)")
+        self.assertIn(str(FIRST), posts[1].author.name)
+        self.assertNotIn(str(FIRST), posts[2].fields[0].value)
+        self.assertEqual(posts[2].fields[0].name, "Members (2)")
+        self.assertEqual([e.url for e in posts[1:]], ["https://discord.com/channels/10/51/101"] * 2)
+
+    async def test_massban_keeps_only_confirmed_bans_and_never_publishes_mid_command(self):
+        ctx = await self.group_context()
+        attempts = []
+        async def ban(target, **kwargs):
+            attempts.append(target.id)
+            if target.id == SECOND:
+                post, = await self.cog.history.pending_publications()
+                self.assertIsNone(await self.cog.case_publications._current_case(ctx.guild, post))
+                raise self.unknown_member()
+        ctx.guild.ban.side_effect = ban
+        await self.invoke("massban", ctx, f"{FIRST} {SECOND} {THIRD} 0 Raid")
+        self.assertEqual(attempts, [FIRST, SECOND, THIRD])
+        detail = await self.cog.history.case_detail(10, 9535)
+        self.assertEqual([m["target_id"] for m in detail["members"]], [FIRST, THIRD])
+        post, = await self.cog.history.pending_publications()
+        self.assertIsNotNone(await self.cog.case_publications._current_case(ctx.guild, post))
+        ctx.message.id += 1
+        await self.invoke("unban", ctx, f"{FIRST} Appeal")
+        detail = await self.cog.history.case_detail(10, 9535)
+        self.assertEqual([p["kind"] for p in detail["publications"]], ["original", "unban"])
+        self.assertEqual(detail["status"], "active")
+        self.assertFalse(await self.cog.history.member_cases(10, SECOND, "ban"))
+
+    async def test_group_command_usage_through_parser(self):
+        for command, expected in (("masswarn", "<users...> [points] [reason]"), ("case", "<case_id> [user]"),
+                                  ("unwarn", "<case_id> <user|all> [reason]")):
+            ctx = self.context(private=True)
+            await self.invoke(command, ctx)
+            self.assertIn(f"?{command} {expected}", ctx.send.await_args.args[0])
+
     async def test_massban_deduplicates_and_preserves_partial_failure(self):
+        self.cog.history = SimpleNamespace(ledger=Mock(), rebuild=AsyncMock())
+        self.cog.case_publications = self.module.CasePublications(self.cog)
+        self.cog.sanctions = self.module.Sanctions(self.cog)
+        self.cog.sanctions.execute = AsyncMock()
         for private in (False, True):
             with self.subTest(private=private):
                 ctx = self.context(private=private)
@@ -215,6 +316,8 @@ class RemovalCommandTests(unittest.IsolatedAsyncioTestCase):
                 await self.invoke("massban", ctx, f"{FIRST} <@!{FIRST}> {SECOND} <@{THIRD}> 0 raid")
                 calls = [call.kwargs for call in self.cog.sanctions.execute.await_args_list]
                 self.assertEqual([call["target"].id for call in calls], [FIRST, SECOND, THIRD])
+                self.assertEqual({call["group_key"] for call in calls}, {"massban:100"})
+                self.assertFalse(self.cog.case_publications.collecting)
                 self.assertEqual([(call["action"], call["days"], call["reason"]) for call in calls], [("ban", 0, "raid")] * 3)
                 self.assertIsInstance(calls[1]["target"], self.module.discord.Object)
                 self.assertIsInstance(calls[2]["target"], self.module.discord.Object)
@@ -318,7 +421,7 @@ class RemovalCommandTests(unittest.IsolatedAsyncioTestCase):
 
     def test_only_manage_messages_is_required_from_the_caller(self):
         for attribute in (
-            "kick", "ban", "tempban", "massban", "unban", "nhmod_ban", "nhmod_ban_days",
+            "kick", "ban", "tempban", "massban", "masswarn", "unwarn", "case", "unban", "nhmod_ban", "nhmod_ban_days",
             "nhmod_ban_replies", "nhmod_ban_replies_add", "nhmod_ban_replies_remove",
             "nhmod_invite", "nhmod_dm", "nhmod_dm_enabled", "nhmod_dm_showmoderator",
         ):

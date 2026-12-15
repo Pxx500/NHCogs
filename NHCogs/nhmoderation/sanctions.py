@@ -6,6 +6,7 @@ import asyncio
 import logging
 import re
 import sqlite3
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
@@ -20,6 +21,7 @@ from ..discord_admission import Priority, for_bot
 from .case_ledger import BAN_SCOPE, LIFTS, CaseConflict, Decision
 from .case_messages import text
 from .mute_commands import parse_duration
+from .removal_commands import resolve_member
 from .sanction_events import SanctionEvents
 
 log = logging.getLogger("red.NHModeration")
@@ -212,14 +214,33 @@ class Sanctions:
             )
         except CaseConflict as exc:
             raise commands.UserFeedbackCheckFailure(text("changed")) from exc
+        if decision.action == "ban" and decision.group_key in self.cog.case_publications.collecting:
+            return number
         self.cog.case_publications.wake()
         self._wake.set()
         if decision.action in (*BAN_SCOPE, "unban"):
-            try:
-                await self.cog.history.rebuild(guild.id, full=False)
-            except Exception as error:
-                await self.cog._report_background_error(guild, "refresh ban statistics", error)
+            await self._refresh_bans(guild)
         return number
+
+    async def _refresh_bans(self, guild):
+        try:
+            await self.cog.history.rebuild(guild.id, full=False)
+        except Exception as error:
+            await self.cog._report_background_error(guild, "refresh ban statistics", error)
+
+    @asynccontextmanager
+    async def massban(self, guild, key):
+        # Each successful HTTP action commits immediately. Only delivery and statistics wait.
+        publisher = self.cog.case_publications
+        if key in publisher.collecting:
+            raise commands.UserFeedbackCheckFailure(text("changed"))
+        publisher.collecting.add(key)
+        try:
+            yield
+        finally:
+            publisher.collecting.discard(key)
+            publisher.wake()
+            await self._refresh_bans(guild)
 
     async def operation_state(self, guild_id, request_id, target_id):
         row = await asyncio.to_thread(self.ledger.operation, guild_id, request_id)
@@ -241,7 +262,7 @@ class Sanctions:
 
     async def execute(
         self, *, guild, target, actor, action, request_id, reason=None, expires_at=None,
-        days=0, points=None,
+        days=0, points=None, group_key=None,
     ):
         if not self.enabled(guild.id):
             raise commands.UserFeedbackCheckFailure(text("not_ready"))
@@ -252,7 +273,8 @@ class Sanctions:
             target = guild.get_member(target.id) or target
             actor = guild.get_member(actor.id) or actor
             await check_hierarchy(self.cog.bot, guild, actor, target)
-            decision = Decision(guild.id, request_id, target.id, actor.id, action, time(), reason, expires_at, points)
+            decision = Decision(guild.id, request_id, target.id, actor.id, action, time(), reason, expires_at, points,
+                                group_key=group_key)
             if action == "warning":
                 return await self.commit(guild, replace(decision, points=points or 0))
             if action == "kick":
@@ -265,7 +287,7 @@ class Sanctions:
         current = await self.active_case(guild.id, target.id, scope)
         if current and action in BAN_SCOPE and not await self._is_banned(guild, target):
             await self.commit(guild, Decision(
-                guild.id, f"absent:{current['case_number']}", target.id, None, "unban", time(),
+                guild.id, f"absent:{current['case_number']}:{target.id}", target.id, None, "unban", time(),
                 case_number=current["case_number"], expected_revision=current["revision"],
             ))
             current = None
@@ -347,6 +369,60 @@ class Sanctions:
         except Exception as error:
             await self.cog._report_background_error(guild, "record accepted moderation action", error)
             raise SanctionUnconfirmed(text("unconfirmed")) from error
+
+    async def _commit_warnings(self, guild, decisions):
+        if not self.enabled(guild.id):
+            raise commands.UserFeedbackCheckFailure(text("not_ready"))
+        channel_id = await self.cog.transparency_channel_id(guild)
+        try:
+            result = await asyncio.to_thread(self.ledger.apply_warnings, decisions, channel_id)
+        except CaseConflict as exc:
+            raise commands.UserFeedbackCheckFailure(text("changed")) from exc
+        self.cog.case_publications.wake()
+        return result
+
+    async def warn_group(
+        self, guild, actor, requests, group_key, reason, *, points=0, members_only=False, authorized=None,
+    ):
+        if not self.enabled(guild.id):
+            raise commands.UserFeedbackCheckFailure(text("not_ready"))
+        decisions = []
+        now = time()
+        for target_id, request_id in requests.items():
+            try:
+                member = await resolve_member(self.cog.bot, guild, target_id)
+                if member is None and members_only:
+                    continue
+                await check_hierarchy(
+                    self.cog.bot, guild, guild.get_member(actor.id) or actor, member or discord.Object(id=target_id),
+                )
+            except commands.UserFeedbackCheckFailure:
+                continue
+            decisions.append(Decision(guild.id, request_id, target_id, actor.id, "warning", now,
+                                      reason, points=points, group_key=group_key))
+        if authorized is not None and not authorized():
+            raise commands.UserFeedbackCheckFailure(text("denied"))
+        if not decisions:
+            return None, 0
+        return await self._commit_warnings(guild, decisions)
+
+    async def unwarn_group(self, ctx, number, target_ids, reason):
+        case = await self.cog.history.case_detail(ctx.guild.id, number)
+        if not case or case["action"] != "warning" or not case.get("members"):
+            raise commands.UserFeedbackCheckFailure(text("not_warning"))
+        active = {m["target_id"] for m in case["members"] if m["target_id"] and not m["lifted_event_id"]}
+        if not target_ids or not active.issuperset(target_ids):
+            raise commands.UserFeedbackCheckFailure(text("no_active"))
+        decisions = []
+        now = time()
+        for target_id in target_ids:
+            member = await resolve_member(self.cog.bot, ctx.guild, target_id)
+            await check_hierarchy(self.cog.bot, ctx.guild, ctx.author, member or discord.Object(id=target_id))
+            decisions.append(Decision(
+                ctx.guild.id, f"command:{ctx.message.id}:{target_id}", target_id, ctx.author.id, "unwarned",
+                now, reason, case_number=number, expected_revision=case["revision"],
+            ))
+        return await self._commit_warnings(ctx.guild, decisions)
 
     async def amend(self, ctx, number, action, reason, duration=None):
         if not self.enabled(ctx.guild.id):

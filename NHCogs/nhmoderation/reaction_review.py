@@ -14,6 +14,7 @@ from ..discord_admission import Priority, for_bot
 from ..discord_links import MESSAGE_LINK_PATTERN
 from ..messages import message
 from .case_messages import pack
+from .case_messages import text as case_text
 from .reactions import emoji_key, flaggers
 from .removal_commands import SQLITE_ID_LIMIT, resolve_member
 from .sanctions import SanctionRejected, check_hierarchy
@@ -174,27 +175,12 @@ class WarningPrompt(discord.ui.View):
         current = await self.post.voters(self.cog, guild)
         if not self.authorized(interaction):
             return text("denied")
-        warned = 0
-        for user_id in self.members:
-            if user_id not in current:
-                continue
-            try:
-                key = self.post.request_id(user_id)
-                if await self.cog.sanctions.completed_case(guild.id, key, user_id) is not None:
-                    continue
-                member = await resolve_member(self.cog.bot, guild, user_id)
-                if not self.authorized(interaction):
-                    break
-                if member is None:
-                    continue
-                await self.cog.sanctions.execute(
-                    guild=guild, target=member, actor=guild.get_member(self.actor_id),
-                    action="warning", request_id=key, reason=self.reason, points=0,
-                )
-            except commands.UserFeedbackCheckFailure:
-                continue
-            warned += 1
-        return text("result", count=warned, skipped=len(self.members) - warned)
+        requests = {uid: self.post.request_id(uid) for uid in self.members if uid in current}
+        _, warned = await self.cog.sanctions.warn_group(
+            guild, guild.get_member(self.actor_id), requests, f"warnflags:{interaction.id}", self.reason,
+            members_only=True, authorized=lambda: self.authorized(interaction),
+        )
+        return case_text("group_result", count=warned, skipped=len(self.members) - warned)
 
     async def on_timeout(self):
         self.closed = True

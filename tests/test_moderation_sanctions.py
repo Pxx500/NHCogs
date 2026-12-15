@@ -122,7 +122,7 @@ class SanctionTests(IsolatedAsyncioTestCase):
         self.cog._settings_store = self.module.resolve_settings_store(NS(), self.path.parent)
         await self.cog._settings_store.initialize()
         await self.cog._settings_store.claim_reaction_alert(10, 23)
-        click = NS(client=self.bot, guild_id=10, channel_id=24, user=self.actor,
+        click = NS(id=123, client=self.bot, guild_id=10, channel_id=24, user=self.actor,
                    response=AsyncMock(), edit_original_response=AsyncMock())
 
         async def preview():
@@ -144,7 +144,112 @@ class SanctionTests(IsolatedAsyncioTestCase):
             rows = self.service.ledger.active(10, "warning")
             self.assertEqual(sorted(row["target_id"] for row in rows), [42, 43])
             self.assertTrue(all(row["points"] == 0 and row["reason"] == "False flag" for row in rows))
-            self.assertEqual(len(await self.history.pending_publications()), 2)
+            self.assertEqual({row["case_number"] for row in rows}, {9439})
+            self.assertEqual(len(await self.history.pending_publications()), 1)
+
+    async def test_group_warning_has_one_number_and_a_separate_lift_per_decision(self):
+        members = [self.target, NS(id=43, top_role=1), NS(id=44, top_role=2)]
+        self.guild.get_member = {member.id: member for member in [self.actor, *members]}.get
+        keys = {member.id: f"test:{member.id}" for member in members}
+        number, count = await self.service.warn_group(self.guild, self.actor, keys, "test", "Spam", points=2)
+        self.assertEqual((number, count), (9439, 3))
+        original, = await self.history.pending_publications()
+        self.assertTrue(self.service.ledger.claim_post(original, "receipt"))
+        await self.cog.case_publications.receipt(10, 51, "receipt", 101)
+        self.assertEqual(await self.service.warn_group(self.guild, self.actor, keys, "test", "Spam", points=2), (None, 0))
+        await self.service.unwarn_group(self.ctx, number, [42], "Appeal accepted")
+        state = await self.history.case_detail(10, number)
+        self.assertEqual(state["status"], "active")
+        self.assertFalse(await self.history.delete_case(state, 21, "early"))
+        self.assertEqual((await self.history.member_cases(10, 42, "warn"))[0]["status"], "lifted")
+        self.assertEqual((await self.history.member_cases(10, 43, "warn"))[0]["status"], "active")
+        self.assertFalse(self.service.ledger.active(10, "warning", 42))
+        self.assertEqual(self.service.ledger.active(10, "warning", 43)[0]["points"], 2)
+        self.ctx.message.id += 1
+        await self.service.unwarn_group(self.ctx, number, [43, 44], "Reviewed")
+        detail = await self.history.case_detail(10, number)
+        self.assertEqual(detail["status"], "lifted")
+        self.assertEqual([p["state"] for p in detail["publications"]], ["updated", "creating", "creating"])
+        self.assertEqual([p["number"] for p in detail["publications"]], [number] * 3)
+        self.assertFalse(self.service.ledger.active(10, "warning"))
+        self.assertEqual(await self.execute("warning", "next"), 9440)
+        self.assertTrue(await self.history.delete_case(detail, 21, "Test"))
+        self.assertFalse(await self.history.member_cases(10, 43, "warn"))
+
+    async def test_massban_recovers_in_one_case_with_independent_unbans_and_statistics(self):
+        group = "massban:100"
+        first = await self.execute("ban", "first", group_key=group)
+        other = NS(id=43, top_role=1)
+        self.guild.ban.side_effect = OSError()
+        with self.assertRaises(self.service.Unconfirmed):
+            await self.service.execute(guild=self.guild, actor=self.actor, target=other, action="ban",
+                                       request_id="second", group_key=group)
+        reopened = self.module.NHModerationHistory(self.path)
+        await reopened.initialize()
+        self.service.ledger = reopened.ledger
+        pending, = reopened.ledger.pending_operations(10)
+        await self.service._settle_pending(self.guild, pending)
+        self.assertEqual(await self.service.completed_case(10, "second", 43), first)
+        self.assertEqual(len(await reopened.pending_publications()), 1)
+        self.assertEqual(await self.execute("unban", "lift"), first)
+        self.assertFalse(await self.service.active_case(10, 42, "ban"))
+        self.assertEqual((await self.service.active_case(10, 43, "ban"))["case_number"], first)
+        self.assertEqual((await reopened.case_detail(10, first))["status"], "active")
+        await self.service.observe(self.guild, target_id=43, action="unban", request_id="manual", occurred_at=time())
+        detail = await reopened.case_detail(10, first)
+        self.assertEqual(detail["status"], "lifted")
+        self.assertEqual([p["kind"] for p in detail["publications"]], ["original", "unban", "unban"])
+        query = self.module.BanChartQuery(10, include_automation=True)
+        self.assertEqual((await reopened.get_ban_chart(query)).total_count, 2)
+        self.assertTrue(await reopened.delete_case(detail, 21, "test"))
+        self.assertEqual((await reopened.get_ban_chart(query)).total_count, 0)
+
+    async def test_late_massban_success_and_group_reason_append_without_changing_original(self):
+        group = "massban:100"
+        number = await self.execute("ban", "first", group_key=group, reason="Spam")
+        original, = await self.history.pending_publications()
+        ledger = self.service.ledger
+        self.assertTrue(ledger.claim_post(original, "receipt"))
+        await self.cog.case_publications.receipt(10, 51, "receipt", 101)
+        other = NS(id=43, top_role=1)
+        self.guild.ban.side_effect = OSError()
+        with self.assertRaises(self.service.Unconfirmed):
+            await self.service.execute(guild=self.guild, actor=self.actor, target=other, action="ban",
+                                       request_id="second", group_key=group, reason="Spam")
+        pending, = ledger.pending_operations(10)
+        await self.service._settle_pending(self.guild, pending)
+        await self.service._settle_pending(self.guild, pending)
+        detail = await self.history.case_detail(10, number)
+        self.assertTrue(await self.history.correct_reason(detail, 21, "Raid"))
+        detail = await self.history.case_detail(10, number)
+        self.assertEqual([p["kind"] for p in detail["publications"]], ["original", "ban", "reason"])
+        self.assertEqual(detail["publications"][0]["state"], "updated")
+        self.assertEqual([m["original_event_id"] for m in detail["members"]],
+                         [p["event_id"] for p in detail["publications"][:2]])
+        self.assertEqual(detail["events"][0]["reason"], "Spam")
+        self.assertEqual(detail["reason"], "Raid")
+        await self.history.delete_user_data(42, requester="discord_deleted_user")
+        self.assertFalse(await self.history.member_cases(10, 42, "ban"))
+        self.assertEqual((await self.service.active_case(10, 43, "ban"))["case_number"], number)
+        await self.history.delete_guild_data(10)
+        with self.history.database.connection() as db:
+            self.assertFalse(db.execute("SELECT * FROM moderation_case_members").fetchall())
+            self.assertFalse(db.execute("PRAGMA foreign_key_check").fetchall())
+
+    async def test_group_warning_rollback_and_independent_retry(self):
+        keys = {42: "test:42", 43: "test:43"}
+        self.guild.get_member = {21: self.actor, 42: self.target, 43: NS(id=43, top_role=1)}.get
+        with self.history.database.connection() as db:
+            db.execute("""CREATE TEMP TRIGGER fail_second BEFORE INSERT ON moderation_case_members
+                          WHEN NEW.target_id = 43 BEGIN SELECT RAISE(ABORT, 'fail second'); END""")
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "fail second"):
+            await self.service.warn_group(self.guild, self.actor, keys, "group", "Spam")
+        self.assertFalse(await self.history.pending_publications())
+        self.assertFalse(self.service.ledger.active(10, "warning"))
+        self.assertIsNone(self.service.ledger.operation(10, "test:42"))
+        with self.history.database.connection() as db:
+            db.execute("DROP TRIGGER fail_second")
+        self.assertEqual(await self.service.warn_group(self.guild, self.actor, keys, "group", "Spam"), (9439, 2))
 
     async def test_warnings_reserve_numbers_and_lift_once(self):
         first, retry, second = await asyncio.gather(
