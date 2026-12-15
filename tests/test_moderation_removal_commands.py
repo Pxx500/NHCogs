@@ -73,6 +73,42 @@ class RemovalCommandTests(unittest.IsolatedAsyncioTestCase):
     def last_sanction(self):
         return self.cog.sanctions.execute.await_args.kwargs
 
+    async def test_warnflags_usage_and_alert_reply_through_parser(self):
+        ctx = self.context(private=True)
+        self.cog.bot = ctx.bot
+        ctx.bot.user = SimpleNamespace(id=50)
+        ctx.bot.get_cog = lambda name: self.cog
+        self.cog.sanctions.enabled = Mock(return_value=True)
+        self.cog._settings_store = SimpleNamespace(has_reaction_alert=AsyncMock(return_value=True))
+        self.cog._reaction_presets = {10: self.module.ReactionPresetSettings(
+            enabled=True, channels=frozenset({21}), alert_channel=20, alert_emoji="flag",
+        )}
+        link = "https://discord.com/channels/10/21/200"
+        source = SimpleNamespace(id=21, fetch_message=AsyncMock(return_value=SimpleNamespace(
+            id=200, jump_url=link, reactions=[],
+        )))
+        ctx.guild.get_channel = {20: ctx.channel, 21: source}.get
+        ctx.message.reference = None
+        await self.invoke("warnflags", ctx)
+        self.assertIn("?warnflags <message_link> [reason]", ctx.send.await_args.args[0])
+        self.assertIn("reply", ctx.send.await_args.args[0].lower())
+        await self.invoke("warnflags", ctx, link.replace("/10/", "/90/"))
+        await self.invoke("warnflags", ctx, link.replace("/21/", "/20/"))
+        ctx.message.reference = SimpleNamespace(channel_id=20, message_id=100)
+        alert = SimpleNamespace(id=100, author=ctx.author, content=f"flag 10 people flagged a message {link}", webhook_id=None)
+        ctx.channel.fetch_message = AsyncMock(return_value=alert)
+        await self.invoke("warnflags", ctx)
+        source.fetch_message.assert_not_awaited()
+        alert.author = ctx.bot.user
+        await self.invoke("warnflags", ctx)
+        source.fetch_message.assert_awaited_once_with(200)
+        self.assertIn("No one", ctx.send.await_args.args[0])
+        alert.content += "\nValid report · <@30>"
+        await self.invoke("warnflags", ctx)
+        self.assertIn("already been reviewed", ctx.send.await_args.args[0])
+        source.fetch_message.assert_awaited_once()
+        self.cog.sanctions.execute.assert_not_awaited()
+
     async def test_ban_days_and_reason_through_parser(self):
         ctx = self.context()
         await self.cog.config.guild(ctx.guild).set_raw("ban_days", value=4)

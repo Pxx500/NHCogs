@@ -12,6 +12,7 @@ from uuid import uuid4
 import discord
 
 from NHCogs.discord_admission import Priority, for_bot
+from NHCogs.discord_links import MESSAGE_LINK_PATTERN
 from NHCogs.messages import message as discord_text
 
 from .bot_proxy import (
@@ -30,7 +31,6 @@ from .bot_proxy_workflow import (
     _get_channel_or_thread,
     _moderator_mention,
 )
-from .discord_links import MESSAGE_LINK_PATTERN
 
 CHANNEL_MENTION_PATTERN = re.compile(r"^<#(\d+)>$")
 LOG_CONTENT_PREVIEW_LENGTH = 300

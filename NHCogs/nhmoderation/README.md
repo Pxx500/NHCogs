@@ -150,6 +150,8 @@ The ledger stores execution attempts and the intended revision before an externa
 | Command | Behavior |
 | --- | --- |
 | `[p]warn <user> [points] [reason]` | Warn a user by ID or mention. Points default to zero. Use `0` before a reason starting with a number |
+| `[p]warnflags <message_link> [reason]` | Preview zero-point warnings for members who falsely flagged a post in a configured reaction channel |
+| `[p]warnflags` | Reply to the bot's reaction alert to preview warnings with the default reason `False report` |
 | `[p]unwarn <case_id> [reason]` | Remove an active warning by its original case number, including when the user has left |
 | `[p]mywarnings` | Receive your active warnings and point total for this server by DM, independently of notification settings |
 | `[p]duration <case_id> <duration> [reason]` | In a private channel, change the deadline of an active server role mute or ban |
@@ -414,6 +416,10 @@ Give the bot View Channel, Read Message History and Add Reactions. To limit memb
 The bot reacts after phrase and gallery filtering. It skips messages from all bots, system notices and threads. Automatic reactions work without the Message Content intent.
 
 To flag posts for review, choose an alert channel and a flag emoji. For example, run `[p]nhmod reactions alert channel #auto-mod` and `[p]nhmod reactions alert emoji 🚩`. When automatic reactions are on, the bot watches only the configured reaction channels. By default, 10 distinct people flagging the same message trigger one alert with its link. For example, `[p]nhmod reactions alert threshold 5` sends the alert on the fifth flag. Normal and super reactions from the same person count once. The bot needs the server reaction events intent and permission to send messages in the alert channel. Alerts mention no one.
+
+With moderation cases active, moderators with Manage Messages can review alerts in the configured private alert channel. **Mark as valid** records the reviewer on the alert and closes it. **Mark as false positive** also opens a private preview of the members, post and reason. Choose **Warn all** within 60 seconds or **Skip warnings** to leave just the verdict. The review buttons work across restarts.
+
+Use `[p]warnflags` in the same channel for alerts without buttons or paste the original message link with an optional reason. A link also works below the alert threshold. Only the moderator who opened a preview can confirm. The bot checks current reactions again, skips bots, departed members and anyone outside the moderator's or bot's role hierarchy, and excludes new or withdrawn flags. Each eligible member gets one standard zero-point warning case per post, even if multiple moderators confirm. The bot cannot reconstruct reactions that were removed before review.
 
 ## Message phrase filter
 

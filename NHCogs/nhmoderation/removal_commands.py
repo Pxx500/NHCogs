@@ -91,16 +91,23 @@ def parse_invite_url(value: str) -> str:
 async def resolve_target(ctx: commands.Context, user_id: int, action: str) -> discord.Member | discord.Object:
     if action == "unban":
         return discord.Object(id=user_id)
-    member = ctx.guild.get_member(user_id)
+    member = await resolve_member(ctx.bot, ctx.guild, user_id)
+    if member is not None:
+        return member
+    if action in {"ban", "warning"}:
+        return discord.Object(id=user_id)
+    raise commands.UserFeedbackCheckFailure(message("removal.member_required"))
+
+
+async def resolve_member(bot, guild, user_id: int) -> discord.Member | None:
+    member = guild.get_member(user_id)
     if member is not None:
         return member
     try:
-        return await for_bot(ctx.bot).run(Priority.ENFORCEMENT, ctx.guild.fetch_member, user_id)
+        return await for_bot(bot).run(Priority.ENFORCEMENT, guild.fetch_member, user_id)
     except discord.NotFound as error:
         if error.code == UNKNOWN_MEMBER_CODE:
-            if action in {"ban", "warning"}:
-                return discord.Object(id=user_id)
-            raise commands.UserFeedbackCheckFailure(message("removal.member_required")) from error
+            return None
         raise commands.UserFeedbackCheckFailure(message("removal.member_lookup_failed")) from error
     except discord.HTTPException as error:
         raise commands.UserFeedbackCheckFailure(message("removal.member_lookup_failed")) from error

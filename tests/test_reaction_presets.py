@@ -135,6 +135,83 @@ class ReactionPresetTests(unittest.IsolatedAsyncioTestCase):
                 await restarted._settings_store.clear_reaction_alerts(guild.id)
                 self.assertFalse(await restarted._settings_store.has_reaction_alert(guild.id, 30))
 
+    async def _review_world(self, module):
+        cog, _, guild, channel = self._world(module)
+        guild.default_role = object()
+        guild.unavailable = False
+        actor = SimpleNamespace(id=40, top_role=8)
+        voter = SimpleNamespace(id=60, top_role=1, bot=False)
+        guild.me.top_role = 10
+        guild.owner_id = 123
+        guild.get_member = {40: actor, 60: voter}.get
+        perms = _permissions(manage_messages=False)
+        staff = SimpleNamespace(id=21, send=mock.AsyncMock())
+        staff.permissions_for = lambda role: perms if role is actor else _permissions(view_channel=False)
+        guild.get_channel = {20: channel, 21: staff}.get
+        cog.bot.get_cog = lambda name: cog
+        cog.bot.get_guild = lambda key: guild
+        cog.bot.cog_disabled_in_guild = mock.AsyncMock(return_value=False)
+        cog.sanctions = SimpleNamespace(enabled=lambda gid: True, completed_case=mock.AsyncMock(return_value=None),
+                                        execute=mock.AsyncMock())
+        settings = module.ReactionPresetSettings(True, frozenset({20}), (), 21, "flag")
+        await cog._update_reactions(10, lambda _: settings)
+
+        async def users(**kwargs):
+            yield voter
+
+        reaction = SimpleNamespace(emoji="flag", normal_count=1, burst_count=0, users=users)
+        post = SimpleNamespace(id=30, jump_url="https://discord.com/channels/10/20/30", reactions=[reaction])
+        channel.fetch_message = mock.AsyncMock(return_value=post)
+        alert = SimpleNamespace(id=31, author=cog.bot.user, webhook_id=None, edit=mock.AsyncMock())
+        staff.send.return_value = alert
+        staff.fetch_message = mock.AsyncMock(return_value=alert)
+        interaction = SimpleNamespace(
+            client=cog.bot, user=actor, guild_id=10, channel_id=21, message=alert,
+            response=mock.AsyncMock(), followup=mock.AsyncMock(), edit_original_response=mock.AsyncMock(),
+        )
+        await cog._publish_reaction_alert(guild, settings, post)
+        alert.content = staff.send.await_args.args[0]
+        return cog, channel, staff, perms, interaction
+
+    async def test_private_alert_review_requires_manage_messages_and_separate_warning_confirmation(self):
+        with loaded_nhmoderation() as module:
+            cog, channel, staff, perms, interaction = await self._review_world(module)
+            alert = interaction.message
+            sent = staff.send.await_args.kwargs["view"]
+            self.assertEqual([b.label for b in sent.children], ["Mark as valid", "Mark as false positive"])
+            # Route a previous alert through a fresh view, as happens after a reload
+            fresh = module.reaction_review.ReactionAlertView()
+            await fresh.children[1].callback(interaction)
+            alert.edit.assert_not_awaited()
+            channel.fetch_message.assert_not_awaited()
+            perms.manage_messages = True
+            with mock.patch.object(module.discord, "ReactionType", SimpleNamespace(normal=0, burst=1), create=True):
+                await fresh.children[1].callback(interaction)
+                self.assertIn("False positive", alert.edit.await_args.kwargs["content"])
+                response = interaction.followup.send.await_args
+                self.assertTrue(response.kwargs["ephemeral"])
+                self.assertIn("<@60>", response.args[0])
+                cog.sanctions.execute.assert_not_awaited()
+                await response.kwargs["view"].children[1].callback(interaction)
+                cog.sanctions.execute.assert_not_awaited()
+
+            alert.content = alert.edit.await_args.kwargs["content"]
+            await fresh.children[0].callback(interaction)
+            alert.edit.assert_awaited_once()
+            self.assertIn("already been reviewed", interaction.followup.send.await_args.args[0])
+
+    async def test_valid_report_closes_the_alert_without_reading_reactions(self):
+        with loaded_nhmoderation() as module:
+            cog, channel, _, perms, interaction = await self._review_world(module)
+            perms.manage_messages = True
+            alert = interaction.message
+            fresh = module.reaction_review.ReactionAlertView()
+            await fresh.children[0].callback(interaction)
+            self.assertIn("Valid report", alert.edit.await_args.kwargs["content"])
+            self.assertIsNone(alert.edit.await_args.kwargs["view"])
+            channel.fetch_message.assert_not_awaited()
+            cog.sanctions.execute.assert_not_awaited()
+
     async def test_alert_threshold_command_and_delivery(self):
         with loaded_nhmoderation() as module:
             subject, ctx, guild, channel = self._world(module)

@@ -22,6 +22,7 @@ from redbot.core.data_manager import cog_data_path
 
 from NHCogs.command_reply import send_followup, send_private_reply, send_reply
 from NHCogs.discord_admission import Priority, for_bot
+from NHCogs.discord_links import MESSAGE_LINK_PATTERN
 from NHCogs.gateway_capabilities import (
     GatewayCapabilityUnavailable,
     complete_guild_members,
@@ -73,7 +74,6 @@ from .activity_storage import (
     UserStats,
 )
 from .bot_proxy_store import BotProxyStore
-from .discord_links import MESSAGE_LINK_PATTERN
 from .dm_menu import DMMenu
 from .forum_autopin import ForumAutopinService, ForumChannelConverter, is_forum_channel
 from .gate_increment_store import (

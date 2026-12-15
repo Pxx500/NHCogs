@@ -88,6 +88,64 @@ class SanctionTests(IsolatedAsyncioTestCase):
         self.history.database.open()
         self.assertIsNotNone(await self.history.case_detail(10, number))
 
+    async def test_warnflags_confirms_only_reviewed_flags_once(self):
+        second = NS(id=43, top_role=3, bot=False)
+        third = NS(id=44, top_role=3, bot=False)
+        newcomers = NS(id=45, top_role=3, bot=False)
+        self.target.bot = self.actor.bot = False
+        self.me.bot = True
+        normal = [self.target, second, third, self.actor, self.me]
+        burst = [self.target]
+
+        async def users(*, type, limit):
+            for member in normal if type == "normal" else burst:
+                yield member
+
+        reaction = NS(emoji="<:renamed:123>", normal_count=5, burst_count=1, users=users)
+        url = "https://discord.com/channels/10/22/23"
+        post = NS(id=23, jump_url=url, reactions=[NS(emoji="other"), reaction])
+        source = NS(id=22, fetch_message=AsyncMock(return_value=post))
+        self.guild.default_role = object()
+        perms = NS(manage_messages=True, view_channel=True)
+        staff = NS(id=24, permissions_for=lambda member: perms if member is self.actor else NS(view_channel=False))
+        self.guild.get_channel = {22: source, 24: staff}.get
+        self.guild.get_channel_or_thread = self.guild.get_channel
+        self.guild.get_member = {member.id: member for member in [*normal, newcomers]}.get
+        self.bot.get_cog = lambda name: self.cog
+        self.ctx.bot = self.bot
+        self.ctx.channel = staff
+        self.ctx.send = AsyncMock()
+        self.cog._reaction_reviews = {}
+        self.cog._reaction_presets = {10: self.module.ReactionPresetSettings(
+            enabled=True, channels=frozenset({22}), alert_channel=24, alert_emoji="<:flag:123>",
+        )}
+        self.cog._settings_store = self.module.resolve_settings_store(NS(), self.path.parent)
+        await self.cog._settings_store.initialize()
+        await self.cog._settings_store.claim_reaction_alert(10, 23)
+        click = NS(client=self.bot, guild_id=10, channel_id=24, user=self.actor,
+                   response=AsyncMock(), edit_original_response=AsyncMock())
+
+        async def preview():
+            await self.cog.warnflags.callback(self.cog, self.ctx, arguments=url + " False flag")
+            return self.ctx.send.await_args.kwargs["view"]
+
+        with patch.object(self.module.discord, "ReactionType", NS(normal="normal", burst="burst"), create=True):
+            view = await preview()
+            self.assertFalse(self.service.ledger.active(10, "warning"))
+            self.assertFalse(self.ctx.send.await_args.kwargs["allowed_mentions"].users)
+            perms.manage_messages = False
+            await view.children[0].callback(click)
+            self.assertFalse(self.service.ledger.active(10, "warning"))
+            perms.manage_messages = True
+            first, other = await preview(), await preview()
+            normal.remove(third)
+            normal.append(newcomers)
+            await asyncio.gather(first.children[0].callback(click), other.children[0].callback(click))
+            rows = self.service.ledger.active(10, "warning")
+            self.assertEqual(sorted(row["target_id"] for row in rows), [42, 43])
+            self.assertTrue(all(row["points"] == 0 and row["reason"] == "False flag" for row in rows))
+            self.assertEqual(len(await self.history.pending_publications()), 2)
+
     async def test_warnings_reserve_numbers_and_lift_once(self):
         first, retry, second = await asyncio.gather(
             self.execute("warning", "a", points=3), self.execute("warning", "a", points=3),

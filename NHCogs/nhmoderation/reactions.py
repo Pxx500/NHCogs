@@ -98,11 +98,16 @@ async def _add_in_order(bot, message: discord.Message, emojis: tuple[str, ...]) 
 
 
 async def reached_alert_threshold(bot, message: discord.Message, token: str, threshold: int) -> bool:
+    return len(await flaggers(bot, message, token, threshold=threshold)) >= threshold
+
+
+async def flaggers(bot, message: discord.Message, token: str, *, threshold: int | None = None) -> set[int]:
+    """Read distinct human flags, stopping early only for threshold checks."""
     key = emoji_key(token)
+    voters: set[int] = set()
     for reaction in message.reactions:
-        if emoji_key(str(reaction.emoji)) != key or reaction.count < threshold:
+        if emoji_key(str(reaction.emoji)) != key or (threshold is not None and reaction.count < threshold):
             continue
-        voters: set[int] = set()
         for kind, count in ((discord.ReactionType.normal, reaction.normal_count),
                             (discord.ReactionType.burst, reaction.burst_count)):
             if not count:
@@ -111,10 +116,11 @@ async def reached_alert_threshold(bot, message: discord.Message, token: str, thr
             while True:
                 has_more = await for_bot(bot).run(Priority.REPLY, _read_voter_page, users, voters, threshold)
                 if len(voters) == threshold:
-                    return True
+                    return voters
                 if not has_more:
                     break
-    return False
+    return voters
+
 
 async def _read_voter_page(users, voters, threshold):
     # discord.py fetches at most 100 voters per page
