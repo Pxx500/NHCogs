@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from tests.harness import command_stubs, permission_context
 from tests.storage_loader import load_shared_storage
 
 ROOT_PACKAGE_NAME = "nhmisc_forum_autopin_test_root"
@@ -16,96 +17,6 @@ PACKAGE_PATH = ROOT_PACKAGE_PATH / "nhmisc"
 
 class UserFeedbackCheckFailure(Exception):
     pass
-
-
-class FakeCommand:
-    def __init__(self, callback, parent=None, **attrs):
-        self.callback = callback
-        self.parent = parent
-        self.attrs = attrs
-
-    def command(self, **attrs):
-        return lambda callback: FakeCommand(callback, parent=self, **attrs)
-
-    def group(self, **attrs):
-        return lambda callback: FakeCommand(callback, parent=self, **attrs)
-
-    async def can_run(self, ctx):
-        return await _can_run(self, ctx)
-
-
-async def _can_run(command, ctx):
-    while command is not None:
-        callback = command.callback
-        direct_permissions = _installed_direct_permissions(callback)
-        if direct_permissions is not None and not _passes_permissions(
-            ctx, direct_permissions
-        ):
-            return False
-        mod_permissions = getattr(callback, "mod_or_permissions", None)
-        if mod_permissions is not None and not _passes_permissions(
-            ctx,
-            mod_permissions,
-            "is_red_mod",
-            "is_red_admin",
-        ):
-            return False
-        admin_permissions = getattr(callback, "admin_or_permissions", None)
-        if admin_permissions is not None and not _passes_permissions(
-            ctx,
-            admin_permissions,
-            "is_red_admin",
-        ):
-            return False
-        command = getattr(command, "parent", None)
-    return True
-
-
-def _installed_direct_permissions(callback):
-    for name in ("has_permissions", "direct_permissions", "required_permissions"):
-        payload = getattr(callback, name, None)
-        if payload is not None:
-            return payload
-    return None
-
-
-def _passes_permissions(ctx, permissions, *privilege_flags):
-    if any(getattr(ctx, flag, False) for flag in privilege_flags):
-        return True
-    guild_permissions = ctx.author.guild_permissions
-    return all(
-        getattr(guild_permissions, name, False) is required
-        for name, required in permissions.items()
-    )
-
-
-def _tag_permissions(*names, permissions):
-    def decorator(target):
-        callback = target.callback if isinstance(target, FakeCommand) else target
-        for name in names:
-            setattr(callback, name, permissions)
-        return target
-
-    return decorator
-
-
-def _tag(name, value=True):
-    def decorator(target):
-        callback = target.callback if isinstance(target, FakeCommand) else target
-        setattr(callback, name, value)
-        return target
-
-    return decorator
-
-
-def _command(**attrs):
-    return lambda callback: FakeCommand(callback, **attrs)
-
-
-class FakeCog:
-    @staticmethod
-    def listener(event_name=None):
-        return _tag("listener_event", event_name)
 
 
 class FakeTextChannel:
@@ -159,28 +70,8 @@ def load_nhmisc_modules():
     discord.TextChannel = FakeTextChannel
     discord.ForumChannel = FakeForumChannel
 
-    commands = types.ModuleType("redbot.core.commands")
-    commands.Cog = FakeCog
-    commands.Context = object
+    commands = command_stubs()
     commands.UserFeedbackCheckFailure = UserFeedbackCheckFailure
-    commands.BucketType = types.SimpleNamespace(user="user", guild="guild")
-    commands.command = _command
-    commands.group = _command
-    commands.guild_only = lambda: _tag("guild_only")
-    commands.admin_or_permissions = lambda **permissions: _tag(
-        "admin_or_permissions", permissions
-    )
-    commands.mod_or_permissions = lambda **permissions: _tag(
-        "mod_or_permissions", permissions
-    )
-    commands.has_permissions = lambda **permissions: _tag_permissions(
-        "has_permissions",
-        "required_permissions",
-        permissions=permissions,
-    )
-    commands.cooldown = lambda rate, per, bucket: _tag(
-        "cooldown", (rate, per, bucket)
-    )
 
     class FakeConfig:
         @staticmethod
@@ -415,16 +306,8 @@ class ForumAutopinCommandTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_group_rejects_members_without_manage_messages(self):
         command = nhmisc.NHMisc.nhmisc_forumautopin
-        denied = types.SimpleNamespace(
-            author=types.SimpleNamespace(
-                guild_permissions=types.SimpleNamespace(manage_messages=False)
-            )
-        )
-        allowed = types.SimpleNamespace(
-            author=types.SimpleNamespace(
-                guild_permissions=types.SimpleNamespace(manage_messages=True)
-            )
-        )
+        denied = permission_context(manage_messages=False)
+        allowed = permission_context(manage_messages=True)
 
         self.assertFalse(await command.can_run(denied))
         self.assertTrue(await command.can_run(allowed))
@@ -433,86 +316,41 @@ class ForumAutopinCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await child.can_run(denied))
         self.assertTrue(await child.can_run(allowed))
 
-    async def test_add_rejects_forum_without_pin_messages_permission(self):
+    async def test_missing_permissions_are_named_and_prevent_registration(self):
+        permissions = {
+            "pin_messages": "Pin Messages",
+            "read_message_history": "Read Message History",
+            "view_channel": "View Channel",
+        }
+        for missing in (("pin_messages",), ("read_message_history",), ("view_channel",), tuple(permissions)):
+            with self.subTest(missing=missing):
+                cog = self.make_cog()
+                guild = FakeGuild()
+                grants = make_permissions(**dict.fromkeys(missing, False))
+                forum = FakeForumChannel(42, guild=guild, permissions=grants)
+                with self.assertRaises(UserFeedbackCheckFailure) as caught:
+                    await cog.nhmisc_forumautopin_add(make_context(guild), forum)
+                for key in missing:
+                    self.assertIn(permissions[key], str(caught.exception))
+                self.assertEqual(cog.config.store_for(guild)["forum_autopin_channel_ids"], [])
+
+    async def test_add_and_remove_are_idempotent_and_preserve_other_forums(self):
         cog = self.make_cog()
         guild = FakeGuild()
-        forum = FakeForumChannel(
-            42, guild=guild, permissions=make_permissions(pin_messages=False)
-        )
-        ctx = make_context(guild)
-
-        with self.assertRaises(UserFeedbackCheckFailure) as caught:
-            await nhmisc.NHMisc.nhmisc_forumautopin_add.callback(cog, ctx, forum)
-
-        self.assertIn("Pin Messages", str(caught.exception))
-        self.assertEqual(cog.config.store_for(guild)["forum_autopin_channel_ids"], [])
-
-    async def test_add_rejects_forum_without_read_message_history(self):
-        cog = self.make_cog()
-        guild = FakeGuild()
-        forum = FakeForumChannel(
-            42, guild=guild, permissions=make_permissions(read_message_history=False)
-        )
-        ctx = make_context(guild)
-
-        with self.assertRaises(UserFeedbackCheckFailure) as caught:
-            await nhmisc.NHMisc.nhmisc_forumautopin_add.callback(cog, ctx, forum)
-
-        self.assertIn("Read Message History", str(caught.exception))
-
-    async def test_add_stores_forum_and_is_idempotent(self):
-        cog = self.make_cog()
-        guild = FakeGuild()
+        config = cog.config.store_for(guild)
+        config["forum_autopin_channel_ids"] = [11]
         forum = FakeForumChannel(42, guild=guild, permissions=make_permissions())
-        ctx = make_context(guild)
-
-        await nhmisc.NHMisc.nhmisc_forumautopin_add.callback(cog, ctx, forum)
-        self.assertEqual(
-            cog.config.store_for(guild)["forum_autopin_channel_ids"], [42]
-        )
-        self.assertEqual(
-            ctx.send.await_args_list[-1].args[0],
-            "Forum autopin is now enabled for <#42>",
-        )
-
-        await nhmisc.NHMisc.nhmisc_forumautopin_add.callback(cog, ctx, forum)
-        self.assertEqual(
-            cog.config.store_for(guild)["forum_autopin_channel_ids"], [42]
-        )
-        self.assertEqual(
-            ctx.send.await_args_list[-1].args[0],
-            "Forum autopin is already enabled for <#42>",
-        )
-
-    async def test_remove_deletes_only_the_requested_forum(self):
-        cog = self.make_cog()
-        guild = FakeGuild()
-        cog.config.store_for(guild)["forum_autopin_channel_ids"] = [11, 42]
-        forum = FakeForumChannel(42, guild=guild, permissions=make_permissions())
-        ctx = make_context(guild)
-
-        await nhmisc.NHMisc.nhmisc_forumautopin_remove.callback(cog, ctx, forum)
-
-        self.assertEqual(
-            cog.config.store_for(guild)["forum_autopin_channel_ids"], [11]
-        )
-        self.assertEqual(
-            ctx.send.await_args_list[-1].args[0],
-            "Forum autopin is disabled for <#42>",
-        )
-
-    async def test_remove_reports_forum_that_was_not_configured(self):
-        cog = self.make_cog()
-        guild = FakeGuild()
-        forum = FakeForumChannel(42, guild=guild, permissions=make_permissions())
-        ctx = make_context(guild)
-
-        await nhmisc.NHMisc.nhmisc_forumautopin_remove.callback(cog, ctx, forum)
-
-        self.assertEqual(
-            ctx.send.await_args_list[-1].args[0],
-            "Forum autopin is not enabled for <#42>",
-        )
+        for command, expected, feedback in (
+            (cog.nhmisc_forumautopin_add, [11, 42], "now enabled"),
+            (cog.nhmisc_forumautopin_add, [11, 42], "already enabled"),
+            (cog.nhmisc_forumautopin_remove, [11], "disabled"),
+            (cog.nhmisc_forumautopin_remove, [11], "not enabled"),
+        ):
+            with self.subTest(feedback=feedback):
+                ctx = make_context(guild)
+                await command(ctx, forum)
+                self.assertEqual(config["forum_autopin_channel_ids"], expected)
+                self.assertIn(f"{feedback} for <#42>", ctx.send.await_args.args[0])
 
     async def test_list_reports_when_nothing_is_configured(self):
         cog = self.make_cog()
@@ -565,29 +403,6 @@ class ForumAutopinCommandTests(unittest.IsolatedAsyncioTestCase):
                 "ForumChannelConverter",
             )
 
-    async def test_add_names_every_missing_permission(self):
-        cog = self.make_cog()
-        guild = FakeGuild()
-        forum = FakeForumChannel(
-            42,
-            guild=guild,
-            permissions=make_permissions(
-                view_channel=False,
-                read_message_history=False,
-                pin_messages=False,
-            ),
-        )
-
-        with self.assertRaises(UserFeedbackCheckFailure) as caught:
-            await nhmisc.NHMisc.nhmisc_forumautopin_add.callback(
-                cog, make_context(guild), forum
-            )
-
-        message = str(caught.exception)
-        self.assertIn("View Channel", message)
-        self.assertIn("Read Message History", message)
-        self.assertIn("Pin Messages", message)
-
     async def test_add_reports_when_permissions_cannot_be_checked(self):
         cog = self.make_cog()
         guild = FakeGuild()
@@ -601,7 +416,7 @@ class ForumAutopinCommandTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIn("cannot check permissions", str(caught.exception))
 
-    async def test_list_labels_a_media_channel_that_is_not_a_forum_class(self):
+    async def test_list_includes_media_channels_once_in_sorted_forum_order(self):
         cog = self.make_cog()
         guild = FakeGuild()
         media = types.SimpleNamespace(
@@ -611,13 +426,16 @@ class ForumAutopinCommandTests(unittest.IsolatedAsyncioTestCase):
             guild=guild,
         )
         guild.channels[16] = media
-        cog.config.store_for(guild)["forum_autopin_channel_ids"] = [16]
+        guild.channels[42] = FakeForumChannel(42, guild=guild)
+        cog.config.store_for(guild)["forum_autopin_channel_ids"] = [42, 16, 42]
 
         ctx = make_context(guild)
         await nhmisc.NHMisc.nhmisc_forumautopin_list.callback(cog, ctx)
 
-        self.assertIn("<#16>", ctx.send.await_args.args[0])
-        self.assertNotIn("Missing forum", ctx.send.await_args.args[0])
+        listing = ctx.send.await_args.args[0]
+        self.assertEqual(listing.count("<#42>"), 1)
+        self.assertLess(listing.index("<#16>"), listing.index("<#42>"))
+        self.assertNotIn("Missing forum", listing)
 
 
 class ForumChannelResolutionTests(unittest.IsolatedAsyncioTestCase):
@@ -635,31 +453,18 @@ class ForumChannelResolutionTests(unittest.IsolatedAsyncioTestCase):
             ),
         )
 
-    async def test_mention_and_id_resolve_a_cached_forum(self):
+    async def test_converter_resolves_cached_forum_by_mention_id_link_or_name(self):
         guild = FakeGuild()
         forum = FakeForumChannel(1303124711202623550, guild=guild, name="areas-of-interest")
         guild.channels[forum.id] = forum
         ctx = self.context(guild)
-
-        for argument in (forum.mention, str(forum.id)):
-            channel, failure = await forum_autopin.resolve_forum_channel(ctx, argument)
-            self.assertIs(channel, forum)
-            self.assertIsNone(failure)
-
-    async def test_channel_url_and_name_resolve_a_cached_forum(self):
-        guild = FakeGuild()
-        forum = FakeForumChannel(88, guild=guild, name="areas-of-interest")
-        guild.channels[88] = forum
-        ctx = self.context(guild)
-
+        converter = forum_autopin.ForumChannelConverter()
         for argument in (
-            f"https://discord.com/channels/{guild.id}/88",
-            "areas-of-interest",
-            "Areas-Of-Interest",
+            forum.mention, str(forum.id), f"https://discord.com/channels/{guild.id}/{forum.id}",
+            forum.name, "Areas-Of-Interest",
         ):
-            channel, failure = await forum_autopin.resolve_forum_channel(ctx, argument)
-            self.assertIs(channel, forum)
-            self.assertIsNone(failure)
+            with self.subTest(argument=argument):
+                self.assertIs(await converter.convert(ctx, argument), forum)
 
     async def test_uncached_type_value_is_accepted_after_fetch(self):
         guild = FakeGuild()
@@ -786,50 +591,18 @@ class ForumAutopinServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(thread.fetch_calls, 2)
         self.assertEqual(alerts.messages, [])
 
-    async def test_forbidden_pin_alerts_once_per_forum(self):
+    async def test_forbidden_pins_alert_once_until_a_successful_pin(self):
         service, config, alerts = make_service()
         guild = FakeGuild()
         config.store_for(guild)["forum_autopin_channel_ids"] = [42]
-        forum = FakeForumChannel(42, guild=guild)
-        guild.channels[42] = forum
+        guild.channels[42] = forum = FakeForumChannel(42, guild=guild)
 
-        for _ in range(3):
-            thread = FakeThread(
-                guild,
-                parent_id=42,
-                results=[FakeMessage(pin_error=discord.Forbidden())],
-            )
-            await service.handle_thread_create(thread)
-
-        self.assertEqual(len(alerts.messages), 1)
+        for fails, expected_alerts in ((True, 1), (True, 1), (False, 1), (True, 2)):
+            message = FakeMessage(pin_error=discord.Forbidden() if fails else None)
+            await service.handle_thread_create(FakeThread(guild, parent_id=42, results=[message]))
+            self.assertEqual(len(alerts.messages), expected_alerts)
         self.assertIn("pin messages", alerts.messages[0])
         self.assertIn(forum.mention, alerts.messages[0])
-
-    async def test_successful_pin_rearms_the_permission_alert(self):
-        service, config, alerts = make_service()
-        guild = FakeGuild()
-        config.store_for(guild)["forum_autopin_channel_ids"] = [42]
-        guild.channels[42] = FakeForumChannel(42, guild=guild)
-
-        await service.handle_thread_create(
-            FakeThread(
-                guild,
-                parent_id=42,
-                results=[FakeMessage(pin_error=discord.Forbidden())],
-            )
-        )
-        await service.handle_thread_create(
-            FakeThread(guild, parent_id=42, results=[FakeMessage()])
-        )
-        await service.handle_thread_create(
-            FakeThread(
-                guild,
-                parent_id=42,
-                results=[FakeMessage(pin_error=discord.Forbidden())],
-            )
-        )
-
-        self.assertEqual(len(alerts.messages), 2)
 
     async def test_forbidden_fetch_alerts_about_read_permissions(self):
         service, config, alerts = make_service()
@@ -871,13 +644,6 @@ class ForumAutopinServiceTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIn("`42`", alerts.messages[0])
 
-    async def test_get_forum_ids_is_sorted_and_deduplicated(self):
-        service, config, _ = make_service()
-        guild = FakeGuild()
-        config.store_for(guild)["forum_autopin_channel_ids"] = [42, 11, 42]
-
-        self.assertEqual(await service.get_forum_ids(guild), [11, 42])
-
 
 class ForumAutopinChannelDeleteTests(unittest.IsolatedAsyncioTestCase):
     async def test_deleted_forum_is_dropped_from_configuration(self):
@@ -893,16 +659,9 @@ class ForumAutopinChannelDeleteTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("announcements", alerts.messages[0])
         self.assertEqual(alerts.pings, [False])
 
-    async def test_unconfigured_channel_delete_is_ignored(self):
-        service, config, alerts = make_service()
-        guild = FakeGuild()
-        config.store_for(guild)["forum_autopin_channel_ids"] = [11]
-        channel = FakeForumChannel(42, guild=guild)
-
-        self.assertFalse(await service.handle_channel_delete(channel))
-
+        self.assertFalse(await service.handle_channel_delete(forum))
         self.assertEqual(config.store_for(guild)["forum_autopin_channel_ids"], [11])
-        self.assertEqual(alerts.messages, [])
+        self.assertEqual(len(alerts.messages), 1)
 
     async def test_deleting_a_forum_clears_its_pending_alert_state(self):
         service, config, alerts = make_service()

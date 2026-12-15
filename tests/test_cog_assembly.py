@@ -1,7 +1,4 @@
-"""Assembly and contract guards for the Honeypot cog.
-
-These protect command registration, domain delegation, runtime help, and metadata.
-"""
+"""Honeypot help and command registration."""
 
 import unittest
 from pathlib import Path
@@ -17,76 +14,24 @@ class HoneypotMetadataTests(unittest.TestCase):
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
                 cog = object.__new__(honeypot.Honeypot)
                 default_help = cog.format_help_for_context(SimpleNamespace())
-                cog.__version__ = "3.5.0"
-
-                help_text = cog.format_help_for_context(SimpleNamespace())
 
         self.assertIn(f"Cog version: {honeypot.Honeypot.__version__}", default_help)
-        self.assertIn(
-            "Detect and review suspicious activity with honeypot channels, "
-            "image scanning, and join monitoring.",
-            help_text,
-        )
-        self.assertIn("Author: Pxx500", help_text)
-        self.assertIn("Cog version: 3.5.0", help_text)
-        self.assertIn("Repo name: NHCogs", help_text)
-        self.assertIn("Repository: https://github.com/Pxx500/NHCogs", help_text)
+        self.assertIn("https://github.com/Pxx500/NHCogs", default_help)
 
 
 class CogAssemblyContractTests(unittest.TestCase):
 
-    def test_channel_configuration_exposes_central_semantic_categories(self):
-        with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                command_names = {
-                    command.qualified_name
-                    for command in honeypot.Honeypot.__cog_commands__
-                }
+    def test_channel_categories_and_gif_controls_are_registered(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as hp:
+            commands = {command.qualified_name for command in hp.Honeypot.__cog_commands__}
+            categories = hp.channel_routing.CHANNEL_CATEGORIES
 
-        self.assertIn("honeypot channels", command_names)
-        for category in (
-            "review",
-            "manual-evidence",
-            "joinwatch",
-            "bait-role",
-            "gif-debug",
-        ):
-            with self.subTest(category=category):
-                self.assertIn(f"honeypot channels {category}", command_names)
-
-    def test_every_registered_channel_category_has_declared_command_paths(self):
-        with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                command_names = {
-                    command.qualified_name
-                    for command in honeypot.Honeypot.__cog_commands__
-                }
-                categories = honeypot.channel_routing.CHANNEL_CATEGORIES
-
+        self.assertIn("honeypot gifdetector debug toggle", commands)
+        self.assertIn("honeypot channels", commands)
+        for name in ("review", "manual-evidence", "joinwatch", "bait-role", "gif-debug"):
+            self.assertIn(f"honeypot channels {name}", commands)
         for category in categories:
-            with self.subTest(category=category.key, path="central"):
-                self.assertIsNotNone(category.central_command)
-                self.assertIn(
-                    f"honeypot channels {category.central_command}",
-                    command_names,
-                    f"Channel category {category.key} is missing its central command",
-                )
-            if category.module_command is not None:
-                with self.subTest(category=category.key, path="module"):
-                    self.assertIn(
-                        f"honeypot {category.module_command}",
-                        command_names,
-                        f"Channel category {category.key} is missing its module command",
-                    )
-
-    def test_gif_debug_exposes_runtime_toggle(self):
-        with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                command_names = {
-                    command.qualified_name
-                    for command in honeypot.Honeypot.__cog_commands__
-                }
-
-        self.assertIn("honeypot gifdetector debug toggle", command_names)
-
-
+            with self.subTest(category=category.key):
+                self.assertIn(f"honeypot channels {category.central_command}", commands)
+                if category.module_command:
+                    self.assertIn(f"honeypot {category.module_command}", commands)

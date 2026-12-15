@@ -270,7 +270,10 @@ class DetectionPipelineLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 cog = honeypot.Honeypot(_Bot(), _operational_support())
 
                 self.assertEqual(dict(honeypot.settings.DEFAULTS), EXPECTED_GUILD_DEFAULTS)
-                self.assertEqual(cog.config._guild_defaults, EXPECTED_GUILD_DEFAULTS)
+                defaults = cog.config._guild_defaults
+                self.assertEqual(defaults, EXPECTED_GUILD_DEFAULTS)
+                self.assertIs(defaults["joinwatch_captcha_enabled"], False)
+                self.assertIs(defaults["joinwatch_groups_enabled"], False)
 
     async def test_guild_settings_never_raise_for_non_mapping_config(self):
         with TemporaryDirectory() as directory:

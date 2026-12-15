@@ -766,7 +766,7 @@ class AchievementStoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(result)
         self.assertEqual(await self.store.get_active_stargates(1, 2), (active.award,))
 
-    async def test_gate_revoke_can_leave_an_ordinal_gap(self):
+    async def _grant_gates_with_gaps(self):
         first = await self.store.grant_stargate(
             1, 2, source_channel_id=10, source_message_id=100
         )
@@ -776,8 +776,7 @@ class AchievementStoreTests(unittest.IsolatedAsyncioTestCase):
         last = await self.store.grant_stargate(
             1, 2, source_channel_id=30, source_message_id=300
         )
-        connection = sqlite3.connect(self.path)
-        try:
+        with closing(sqlite3.connect(self.path)) as connection, connection:
             connection.execute(
                 "UPDATE achievement_awards SET ordinal = 5 WHERE award_id = ?",
                 (last.award.award_id,),
@@ -786,11 +785,12 @@ class AchievementStoreTests(unittest.IsolatedAsyncioTestCase):
                 "UPDATE achievement_awards SET ordinal = 3 WHERE award_id = ?",
                 (middle.award.award_id,),
             )
-            connection.commit()
-        finally:
-            connection.close()
         reviewed = await self.store.get_active_stargates(1, 2)
 
+        return first, middle, last, reviewed
+
+    async def test_gate_revoke_can_leave_an_ordinal_gap(self):
+        first, middle, _, reviewed = await self._grant_gates_with_gaps()
         result = await self.store.revoke_stargate(
             1,
             2,
@@ -809,30 +809,7 @@ class AchievementStoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.store.get_gate_projection(1, 2), 2)
 
     async def test_gate_revoke_compacts_every_surviving_award_and_proof(self):
-        first = await self.store.grant_stargate(
-            1, 2, source_channel_id=10, source_message_id=100
-        )
-        middle = await self.store.grant_stargate(
-            1, 2, source_channel_id=20, source_message_id=200
-        )
-        last = await self.store.grant_stargate(
-            1, 2, source_channel_id=30, source_message_id=300
-        )
-        connection = sqlite3.connect(self.path)
-        try:
-            connection.execute(
-                "UPDATE achievement_awards SET ordinal = 5 WHERE award_id = ?",
-                (last.award.award_id,),
-            )
-            connection.execute(
-                "UPDATE achievement_awards SET ordinal = 3 WHERE award_id = ?",
-                (middle.award.award_id,),
-            )
-            connection.commit()
-        finally:
-            connection.close()
-        reviewed = await self.store.get_active_stargates(1, 2)
-
+        first, middle, last, reviewed = await self._grant_gates_with_gaps()
         result = await self.store.revoke_stargate(
             1,
             2,

@@ -107,57 +107,24 @@ class GateProofBatchParserTests(unittest.TestCase):
             ((1, 20, 30), (2, 21, 31)),
         )
 
-    def test_non_batch_message_uses_existing_flow(self):
-        self.assertIsNone(
-            nhmisc._parse_gate_proof_batch(
-                "Here are the old proof links",
-                expected_guild_id=10,
-            )
-        )
-
-    def test_alternative_syntax_is_not_batch_format(self):
+    def test_non_batch_syntax_uses_normal_review(self):
         for content in (
+            "Here are the old proof links",
             "1: https://discord.com/channels/10/20/30",
             "1st: https://discord.com/channels/10/20/30",
         ):
             with self.subTest(content=content):
-                self.assertIsNone(
-                    nhmisc._parse_gate_proof_batch(
-                        content,
-                        expected_guild_id=10,
-                    )
-                )
+                self.assertIsNone(nhmisc._parse_gate_proof_batch(content, expected_guild_id=10))
 
-    def test_malformed_line_rejects_intended_batch(self):
-        with self.assertRaisesRegex(ValueError, "line 2"):
-            nhmisc._parse_gate_proof_batch(
-                "\n".join(
-                    (
-                        "1 https://discord.com/channels/10/20/30",
-                        "2  https://discord.com/channels/10/21/31",
-                    )
-                ),
-                expected_guild_id=10,
-            )
-
-    def test_duplicate_gate_rejects_batch(self):
-        with self.assertRaisesRegex(ValueError, "Gate 1 appears more than once"):
-            nhmisc._parse_gate_proof_batch(
-                "\n".join(
-                    (
-                        "1 https://discord.com/channels/10/20/30",
-                        "1 https://discord.com/channels/10/21/31",
-                    )
-                ),
-                expected_guild_id=10,
-            )
-
-    def test_foreign_guild_link_rejects_batch(self):
-        with self.assertRaisesRegex(ValueError, "current server"):
-            nhmisc._parse_gate_proof_batch(
-                "1 https://discord.com/channels/99/20/30",
-                expected_guild_id=10,
-            )
+    def test_invalid_batches_report_the_offending_input(self):
+        first = "1 https://discord.com/channels/10/20/30"
+        for content, error in (
+            (first + "\n2  https://discord.com/channels/10/21/31", "line 2"),
+            (first + "\n1 https://discord.com/channels/10/21/31", "Gate 1 appears more than once"),
+            ("1 https://discord.com/channels/99/20/30", "current server"),
+        ):
+            with self.subTest(content=content), self.assertRaisesRegex(ValueError, error):
+                nhmisc._parse_gate_proof_batch(content, expected_guild_id=10)
 
 
 def _load_achievement_views():
@@ -761,89 +728,29 @@ class GateProofEntryPointTests(unittest.IsolatedAsyncioTestCase):
         guild.get_channel_or_thread.assert_not_called()
         guild.fetch_channel.assert_not_awaited()
 
-    async def test_text_command_opens_the_shared_normal_review(self):
+    async def test_proof_command_selects_batch_or_normal_review(self):
         guild = SimpleNamespace(id=1)
-        source_message = SimpleNamespace(guild=guild)
-        sent_message = SimpleNamespace()
-        ctx = moderator_context(
-            guild=guild,
-            author=SimpleNamespace(id=99),
-            send=mock.AsyncMock(return_value=sent_message),
-        )
-        view = SimpleNamespace(render_embed=mock.Mock(return_value="normal"), message=None)
-        cog = object.__new__(nhmisc.NHMisc)
-        cog._require_private_achievement_channel = mock.Mock()
-        cog._achievement_store = SimpleNamespace(
-            is_bootstrapped=mock.AsyncMock(return_value=True)
-        )
-        cog._resolve_gate_proof_message_link = mock.AsyncMock(
-            return_value=source_message
-        )
-        cog._build_gate_proof_batch_view = mock.AsyncMock(return_value=None)
-        cog._build_normal_gate_proof_view = mock.AsyncMock(return_value=view)
+        source = SimpleNamespace(guild=guild)
+        for mode in ("batch", "normal"):
+            with self.subTest(mode=mode):
+                ctx = moderator_context(guild=guild, author=SimpleNamespace(id=99), send=mock.AsyncMock())
+                view = SimpleNamespace(render_embed=mock.Mock(return_value=mode), message=None)
+                cog = object.__new__(nhmisc.NHMisc)
+                cog._require_private_achievement_channel = mock.Mock()
+                cog._achievement_store = SimpleNamespace(is_bootstrapped=mock.AsyncMock(return_value=True))
+                cog._resolve_gate_proof_message_link = mock.AsyncMock(return_value=source)
+                cog._build_gate_proof_batch_view = mock.AsyncMock(return_value=view if mode == "batch" else None)
+                cog._build_normal_gate_proof_view = mock.AsyncMock(return_value=view)
 
-        await nhmisc.NHMisc.achievement_proof(
-            cog,
-            ctx,
-            "https://discord.com/channels/1/20/30",
-        )
+                await nhmisc.NHMisc.achievement_proof(cog, ctx, "https://discord.com/channels/1/20/30")
 
-        cog._build_gate_proof_batch_view.assert_awaited_once_with(
-            guild,
-            source_message,
-            99,
-        )
-        cog._build_normal_gate_proof_view.assert_awaited_once_with(
-            guild,
-            source_message,
-            99,
-        )
-        ctx.send.assert_awaited_once_with(
-            embed="normal",
-            view=view,
-            allowed_mentions="no-mentions",
-        )
-        self.assertIs(view.message, sent_message)
-
-    async def test_text_command_opens_the_shared_batch_review(self):
-        guild = SimpleNamespace(id=1)
-        source_message = SimpleNamespace(guild=guild)
-        sent_message = SimpleNamespace()
-        ctx = moderator_context(
-            guild=guild,
-            author=SimpleNamespace(id=99),
-            send=mock.AsyncMock(return_value=sent_message),
-        )
-        view = SimpleNamespace(render_embed=mock.Mock(return_value="batch"), message=None)
-        cog = object.__new__(nhmisc.NHMisc)
-        cog._require_private_achievement_channel = mock.Mock()
-        cog._achievement_store = SimpleNamespace(
-            is_bootstrapped=mock.AsyncMock(return_value=True)
-        )
-        cog._resolve_gate_proof_message_link = mock.AsyncMock(
-            return_value=source_message
-        )
-        cog._build_gate_proof_batch_view = mock.AsyncMock(return_value=view)
-        cog._build_normal_gate_proof_view = mock.AsyncMock()
-
-        await nhmisc.NHMisc.achievement_proof(
-            cog,
-            ctx,
-            "https://discord.com/channels/1/20/30",
-        )
-
-        cog._build_gate_proof_batch_view.assert_awaited_once_with(
-            guild,
-            source_message,
-            99,
-        )
-        cog._build_normal_gate_proof_view.assert_not_awaited()
-        ctx.send.assert_awaited_once_with(
-            embed="batch",
-            view=view,
-            allowed_mentions="no-mentions",
-        )
-        self.assertIs(view.message, sent_message)
+                cog._build_gate_proof_batch_view.assert_awaited_once_with(guild, source, 99)
+                if mode == "batch":
+                    cog._build_normal_gate_proof_view.assert_not_awaited()
+                else:
+                    cog._build_normal_gate_proof_view.assert_awaited_once_with(guild, source, 99)
+                ctx.send.assert_awaited_once_with(embed=mode, view=view, allowed_mentions="no-mentions")
+                self.assertIs(view.message, ctx.send.return_value)
 
     async def test_text_command_offers_fallback_for_an_invalid_batch(self):
         guild = SimpleNamespace(id=1)
@@ -1650,153 +1557,56 @@ class GateProofConfirmationTests(unittest.IsolatedAsyncioTestCase):
         )
         cog._achievement_store.apply_stargate_proof_batch.assert_not_awaited()
 
-    async def test_batch_confirmation_adds_only_missing_proofs_when_requested(self):
-        author = SimpleNamespace(id=10, bot=False)
-        guild = SimpleNamespace(id=1, get_member=lambda _user_id: author)
-        content = "\n".join(
-            (
-                "1 https://discord.com/channels/1/50/60",
-                "2 https://discord.com/channels/1/51/61",
-            )
-        )
-        source_message = SimpleNamespace(
-            id=30,
-            channel=SimpleNamespace(id=20),
-            guild=guild,
-            content=content,
-            webhook_id=None,
-            author=author,
-            jump_url="https://discord.com/channels/1/20/30",
-        )
-        entries = nhmisc._parse_gate_proof_batch(content, expected_guild_id=1)
-        entries = tuple(
-            nhmisc.GateProofBatchEntry(
-                10,
-                entry.ordinal,
-                entry.source_guild_id,
-                entry.source_channel_id,
-                entry.source_message_id,
-            )
-            for entry in entries
-        )
-        old_proof = nhmisc.StargateProof(1, 70, 80)
-        view = SimpleNamespace(
-            source_message=source_message,
-            members={10: author},
-            entries=entries,
-            existing_proofs={(10, 1): old_proof},
-            stop=mock.Mock(),
-            render_embed=mock.Mock(),
-        )
-        interaction = SimpleNamespace(
-            user=SimpleNamespace(id=99),
-            response=SimpleNamespace(defer=mock.AsyncMock()),
-            edit_original_response=mock.AsyncMock(),
-            delete_original_response=mock.AsyncMock(),
-        )
-        store = SimpleNamespace(
-            apply_stargate_proof_batch=mock.AsyncMock(return_value=(object(),)),
-        )
-        cog = object.__new__(nhmisc.NHMisc)
-        cog._achievement_store = store
-        cog._fetch_gate_increment_source = mock.AsyncMock(
-            return_value=source_message
-        )
-        cog._require_private_moderation_log_channel = mock.AsyncMock(
-            return_value=SimpleNamespace(id=40)
-        )
-        cog._send_moderation_log = mock.AsyncMock(return_value=True)
+    async def test_batch_confirmation_preserves_reviewed_proofs_and_replacement_mode(self):
+        old = nhmisc.StargateProof(1, 70, 80)
+        first = nhmisc.StargateProofAssignment(10, nhmisc.StargateProof(1, 50, 60))
+        second = nhmisc.StargateProofAssignment(10, nhmisc.StargateProof(2, 51, 61))
+        line = "1 https://discord.com/channels/1/50/60"
+        for overwrite, content, assignments, expected in (
+            (True, line, (first,), {(10, 1): old}),
+            (False, line + "\n2 https://discord.com/channels/1/51/61", (first, second), {(10, 1): old, (10, 2): None}),
+        ):
+            with self.subTest(overwrite=overwrite):
+                author = SimpleNamespace(id=10, bot=False)
+                source = SimpleNamespace(
+                    id=30, channel=SimpleNamespace(id=20), author=author,
+                    guild=SimpleNamespace(id=1, get_member=mock.Mock(return_value=author)),
+                    content=content, webhook_id=None, jump_url="https://discord.com/channels/1/20/30",
+                )
+                entries = nhmisc._parse_gate_proof_batch(content, expected_guild_id=1)
+                view = SimpleNamespace(
+                    source_message=source,
+                    members={10: author},
+                    entries=tuple(
+                        nhmisc.GateProofBatchEntry(
+                            10, entry.ordinal, entry.source_guild_id,
+                            entry.source_channel_id, entry.source_message_id,
+                        )
+                        for entry in entries
+                    ),
+                    existing_proofs={(10, 1): old},
+                    stop=mock.Mock(),
+                    render_embed=mock.Mock(),
+                )
+                interaction = SimpleNamespace(
+                    user=SimpleNamespace(id=99),
+                    response=SimpleNamespace(defer=mock.AsyncMock()),
+                    edit_original_response=mock.AsyncMock(),
+                    delete_original_response=mock.AsyncMock(),
+                )
+                apply_batch = mock.AsyncMock(return_value=(object(),))
+                cog = object.__new__(nhmisc.NHMisc)
+                cog._achievement_store = SimpleNamespace(apply_stargate_proof_batch=apply_batch)
+                cog._fetch_gate_increment_source = mock.AsyncMock(return_value=source)
+                cog._require_private_moderation_log_channel = mock.AsyncMock(return_value=SimpleNamespace(id=40))
+                cog._send_moderation_log = mock.AsyncMock(return_value=True)
 
-        await cog._confirm_gate_proof_batch(
-            interaction,
-            view,
-            replace_existing=False,
-        )
+                await cog._confirm_gate_proof_batch(interaction, view, replace_existing=overwrite)
 
-        store.apply_stargate_proof_batch.assert_awaited_once_with(
-            1,
-            (
-                nhmisc.StargateProofAssignment(
-                    10, nhmisc.StargateProof(1, 50, 60)
-                ),
-                nhmisc.StargateProofAssignment(
-                    10, nhmisc.StargateProof(2, 51, 61)
-                ),
-            ),
-            expected_proofs={(10, 1): old_proof, (10, 2): None},
-            replace_existing=False,
-        )
-        interaction.delete_original_response.assert_awaited_once_with()
-
-    async def test_batch_confirmation_replaces_reviewed_proofs_when_requested(self):
-        author = SimpleNamespace(id=10, bot=False)
-        guild = SimpleNamespace(id=1, get_member=lambda _user_id: author)
-        content = "1 https://discord.com/channels/1/50/60"
-        source_message = SimpleNamespace(
-            id=30,
-            channel=SimpleNamespace(id=20),
-            guild=guild,
-            content=content,
-            webhook_id=None,
-            author=author,
-            jump_url="https://discord.com/channels/1/20/30",
-        )
-        entries = nhmisc._parse_gate_proof_batch(content, expected_guild_id=1)
-        entries = tuple(
-            nhmisc.GateProofBatchEntry(
-                10,
-                entry.ordinal,
-                entry.source_guild_id,
-                entry.source_channel_id,
-                entry.source_message_id,
-            )
-            for entry in entries
-        )
-        old_proof = nhmisc.StargateProof(1, 70, 80)
-        view = SimpleNamespace(
-            source_message=source_message,
-            members={10: author},
-            entries=entries,
-            existing_proofs={(10, 1): old_proof},
-            stop=mock.Mock(),
-            render_embed=mock.Mock(),
-        )
-        interaction = SimpleNamespace(
-            user=SimpleNamespace(id=99),
-            response=SimpleNamespace(defer=mock.AsyncMock()),
-            edit_original_response=mock.AsyncMock(),
-            delete_original_response=mock.AsyncMock(),
-        )
-        store = SimpleNamespace(
-            apply_stargate_proof_batch=mock.AsyncMock(return_value=(object(),)),
-        )
-        cog = object.__new__(nhmisc.NHMisc)
-        cog._achievement_store = store
-        cog._fetch_gate_increment_source = mock.AsyncMock(
-            return_value=source_message
-        )
-        cog._require_private_moderation_log_channel = mock.AsyncMock(
-            return_value=SimpleNamespace(id=40)
-        )
-        cog._send_moderation_log = mock.AsyncMock(return_value=True)
-
-        await cog._confirm_gate_proof_batch(
-            interaction,
-            view,
-            replace_existing=True,
-        )
-
-        store.apply_stargate_proof_batch.assert_awaited_once_with(
-            1,
-            (
-                nhmisc.StargateProofAssignment(
-                    10, nhmisc.StargateProof(1, 50, 60)
-                ),
-            ),
-            expected_proofs={(10, 1): old_proof},
-            replace_existing=True,
-        )
-        interaction.delete_original_response.assert_awaited_once_with()
+                apply_batch.assert_awaited_once_with(
+                    1, assignments, expected_proofs=expected, replace_existing=overwrite
+                )
+                interaction.delete_original_response.assert_awaited_once_with()
 
 
 if __name__ == "__main__":

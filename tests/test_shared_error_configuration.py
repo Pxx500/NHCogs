@@ -8,9 +8,8 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import mock
 
-from tests.harness import _isolated_honeypot_modules
+from tests.harness import _isolated_honeypot_modules, _OverviewEmbed
 from tests.test_forum_autopin import FakeConfigRoot
-from tests.test_settings_commands import _OverviewEmbed
 
 
 @contextmanager

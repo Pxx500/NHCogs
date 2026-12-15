@@ -1,5 +1,4 @@
 import asyncio
-import unittest
 from datetime import datetime, timedelta, timezone
 from importlib import import_module
 from pathlib import Path
@@ -7,7 +6,8 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import mock
 
-from tests.harness import _Bot, _isolated_honeypot_modules, _operational_support
+from tests import detection_case_fixtures as cases
+from tests.harness import CaseExpiryTestCase, _Bot, _isolated_honeypot_modules, _operational_support
 
 
 class _StatsContext:
@@ -59,102 +59,19 @@ class _Member:
         self.additions.append((role.id, reason))
 
 
-class RoleApplyHandlerTests(unittest.IsolatedAsyncioTestCase):
+class RoleApplyHandlerTests(CaseExpiryTestCase):
     @staticmethod
-    def _append_case(honeypot, cog, created_at, *, message_id=40):
-        cog._case_store.initialize()
-        return cog._case_store.append_message(
-            honeypot.NewMessage(
-                guild_id=10,
-                user_id=20,
-                channel_id=30,
-                message_id=message_id,
-                content="evidence",
-                created_at=created_at,
-                jump_url=f"https://discord.test/messages/{message_id}",
-                attachments=(),
-            ),
-            (),
+    def _cog_with_member(honeypot, member, role):
+        guild = SimpleNamespace(
+            id=10,
+            get_member=lambda _user_id: member,
+            get_role=lambda _role_id: role,
         )
-
-    @staticmethod
-    def _claim_role_apply(honeypot, cog, case_id, now, *, role_id=55):
-        operation = cog._case_store.ensure_operation(
-            case_id,
-            honeypot.OperationType.ROLE_APPLY,
-            f"role-apply:{case_id}:{role_id}",
-        )
-        claimed = cog._case_store.claim_operation(operation.operation_id, now)
-        if claimed is None:
-            raise AssertionError("role apply operation was not claimable")
-        return operation, claimed
-
-    @staticmethod
-    def _finish_case(
-        honeypot, cog, case_id, now, *, final_operations=()
-    ):
-        lease = cog._case_store.claim_resolution(case_id, now)
-        if lease is None:
-            raise AssertionError("case resolution was not claimable")
-        if not cog._case_store.finish_resolution(
-            lease,
-            honeypot.CaseStatus.EXPIRED,
-            "expired",
-            None,
-            now,
-            final_operations=final_operations,
-        ):
-            raise AssertionError("case resolution did not finish")
-
-    @staticmethod
-    def _persisted_operation(cog, case_id, operation_id):
-        snapshot = cog._case_store.get_case(case_id)
-        return next(
-            operation
-            for operation in snapshot.operations
-            if operation.operation_id == operation_id
-        )
-
-    @staticmethod
-    def _record_role_ownership(honeypot, cog, case_id, now, *, role_id=55):
-        operation = cog._case_store.ensure_operation(
-            case_id,
-            honeypot.OperationType.ROLE_APPLY,
-            f"role-apply:{case_id}:{role_id}",
-        )
-        claimed = cog._case_store.claim_operation(operation.operation_id, now)
-        if not cog._case_store.start_role_apply_effect(
-            claimed.operation_id, claimed.claim_token, now
-        ):
-            raise AssertionError("role ownership effect did not start")
-        result = cog._case_store.record_operation_role_ownership(
-            claimed.operation_id,
-            claimed.claim_token,
-            case_id,
-            10,
-            20,
-            role_id=role_id,
-            now=now,
-        )
-        if result != "owned":
-            raise AssertionError(f"unexpected ownership result: {result}")
-        if not cog._case_store.complete_operation(
-            claimed.operation_id, claimed.claim_token, now
-        ):
-            raise AssertionError("role ownership operation did not complete")
-
-    @staticmethod
-    def _handler_context(honeypot, cog, claimed, now):
-        return honeypot.OperationContext(
-            operation=claimed,
-            snapshot=cog._case_store.get_case(claimed.case_id),
-            lease=honeypot.OperationLease(
-                operation_id=claimed.operation_id,
-                claim_token=claimed.claim_token,
-            ),
-            now=now,
-        )
-
+        bot = _Bot()
+        bot.get_guild = lambda _guild_id: guild
+        cog = honeypot.Honeypot(bot, _operational_support())
+        cog.config = _Config()
+        return cog
 
     async def test_superseding_moderation_wins_before_terminal_case(self):
         with TemporaryDirectory() as directory:
@@ -179,10 +96,10 @@ class RoleApplyHandlerTests(unittest.IsolatedAsyncioTestCase):
                         "ban",
                     )
                 )
-                operation, claimed = self._claim_role_apply(
+                operation, claimed = cases.claim_role_apply(
                     honeypot, cog, appended.case.case_id, now
                 )
-                self._finish_case(
+                cases.finish_case(
                     honeypot,
                     cog,
                     appended.case.case_id,
@@ -194,7 +111,7 @@ class RoleApplyHandlerTests(unittest.IsolatedAsyncioTestCase):
 
                 await cog._execute_detection_case_operation(claimed, now)
 
-                persisted = self._persisted_operation(
+                persisted = cases.persisted_operation(
                     cog, appended.case.case_id, operation.operation_id
                 )
                 self.assertIs(persisted.status, honeypot.OperationStatus.SUCCEEDED)
@@ -206,10 +123,10 @@ class RoleApplyHandlerTests(unittest.IsolatedAsyncioTestCase):
                 now = datetime.now(timezone.utc)
                 cog = honeypot.Honeypot(_Bot(), _operational_support())
                 appended = self._append_case(honeypot, cog, now)
-                operation, claimed = self._claim_role_apply(
+                operation, claimed = cases.claim_role_apply(
                     honeypot, cog, appended.case.case_id, now
                 )
-                self._finish_case(
+                cases.finish_case(
                     honeypot,
                     cog,
                     appended.case.case_id,
@@ -221,7 +138,7 @@ class RoleApplyHandlerTests(unittest.IsolatedAsyncioTestCase):
 
                 await cog._execute_detection_case_operation(claimed, now)
 
-                persisted = self._persisted_operation(
+                persisted = cases.persisted_operation(
                     cog, appended.case.case_id, operation.operation_id
                 )
                 self.assertIs(persisted.status, honeypot.OperationStatus.SUCCEEDED)
@@ -233,24 +150,15 @@ class RoleApplyHandlerTests(unittest.IsolatedAsyncioTestCase):
                 now = datetime.now(timezone.utc)
                 role = SimpleNamespace(id=55)
                 member = _Member(20)
-                guild = SimpleNamespace(
-                    id=10,
-                    get_member=lambda _user_id: member,
-                    get_role=lambda _role_id: role,
-                )
-                bot = _Bot()
-                bot.get_guild = lambda _guild_id: guild
-                cog = honeypot.Honeypot(bot, _operational_support())
-                config = _Config()
-                cog.config = config
+                cog = self._cog_with_member(honeypot, member, role)
                 appended = self._append_case(honeypot, cog, now)
-                operation, claimed = self._claim_role_apply(
+                operation, claimed = cases.claim_role_apply(
                     honeypot, cog, appended.case.case_id, now
                 )
 
                 await cog._execute_detection_case_operation(claimed, now)
 
-                persisted = self._persisted_operation(
+                persisted = cases.persisted_operation(
                     cog, appended.case.case_id, operation.operation_id
                 )
                 self.assertIs(persisted.status, honeypot.OperationStatus.SUCCEEDED)
@@ -263,7 +171,7 @@ class RoleApplyHandlerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(
                     cog._case_store.owned_role_ids(appended.case.case_id), (55,)
                 )
-                self.assertEqual(config.stats, {"pending_mutes": 1})
+                self.assertEqual(cog.config.stats, {"pending_mutes": 1})
 
     async def test_current_dry_run_plans_role_apply_created_while_live(self):
         with TemporaryDirectory() as directory:
@@ -276,30 +184,28 @@ class RoleApplyHandlerTests(unittest.IsolatedAsyncioTestCase):
                     roles=[],
                     add_roles=mock.AsyncMock(),
                 )
-                guild = SimpleNamespace(
-                    id=10,
-                    get_member=lambda _user_id: member,
-                    get_role=lambda _role_id: role,
-                )
-                bot = _Bot()
-                bot.get_guild = lambda _guild_id: guild
-                cog = honeypot.Honeypot(bot, _operational_support())
-                config = _Config()
-                cog.config = config
+                cog = self._cog_with_member(honeypot, member, role)
                 appended = self._append_case(honeypot, cog, now)
-                _, claimed = self._claim_role_apply(
+                _, claimed = cases.claim_role_apply(
                     honeypot, cog, appended.case.case_id, now
                 )
-                config.settings["dry_run"] = True
+                cog.config.settings["dry_run"] = True
 
                 outcome = await role_apply.role_apply_handler(
                     cog,
-                    self._handler_context(honeypot, cog, claimed, now),
+                    cases.handler_context(honeypot, cog, claimed, now),
                 )
 
                 self.assertEqual(outcome.result, "planned_role_apply")
                 self.assertFalse(outcome.role_was_added)
                 member.add_roles.assert_not_awaited()
+
+    def _new_case_after_expiry(self, honeypot, cog, now):
+        prior = self._append_case(honeypot, cog, now)
+        cases.record_role_ownership(honeypot, cog, prior.case.case_id, now)
+        cases.finish_case(honeypot, cog, prior.case.case_id, now + timedelta(seconds=1))
+        current = self._append_case(honeypot, cog, now + timedelta(seconds=2), message_id=41)
+        return prior, current
 
     async def test_conflicting_durable_ownership_marks_added_role_ambiguous(self):
         with TemporaryDirectory() as directory:
@@ -307,33 +213,9 @@ class RoleApplyHandlerTests(unittest.IsolatedAsyncioTestCase):
                 now = datetime.now(timezone.utc)
                 role = SimpleNamespace(id=55)
                 member = _Member(20)
-                guild = SimpleNamespace(
-                    id=10,
-                    get_member=lambda _user_id: member,
-                    get_role=lambda _role_id: role,
-                )
-                bot = _Bot()
-                bot.get_guild = lambda _guild_id: guild
-                cog = honeypot.Honeypot(bot, _operational_support())
-                config = _Config()
-                cog.config = config
-                prior = self._append_case(honeypot, cog, now)
-                self._record_role_ownership(
-                    honeypot, cog, prior.case.case_id, now
-                )
-                self._finish_case(
-                    honeypot,
-                    cog,
-                    prior.case.case_id,
-                    now + timedelta(seconds=1),
-                )
-                current = self._append_case(
-                    honeypot,
-                    cog,
-                    now + timedelta(seconds=2),
-                    message_id=41,
-                )
-                operation, claimed = self._claim_role_apply(
+                cog = self._cog_with_member(honeypot, member, role)
+                _, current = self._new_case_after_expiry(honeypot, cog, now)
+                operation, claimed = cases.claim_role_apply(
                     honeypot,
                     cog,
                     current.case.case_id,
@@ -345,7 +227,7 @@ class RoleApplyHandlerTests(unittest.IsolatedAsyncioTestCase):
                 )
 
                 snapshot = cog._case_store.get_case(current.case.case_id)
-                persisted = self._persisted_operation(
+                persisted = cases.persisted_operation(
                     cog, current.case.case_id, operation.operation_id
                 )
                 self.assertIs(persisted.status, honeypot.OperationStatus.SUCCEEDED)
@@ -355,7 +237,7 @@ class RoleApplyHandlerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(
                     cog._case_store.owned_role_ids(current.case.case_id), ()
                 )
-                self.assertEqual(config.stats, {"pending_mutes": 1})
+                self.assertEqual(cog.config.stats, {"pending_mutes": 1})
 
     async def test_attention_failure_preserves_ambiguous_added_outcome(self):
         with TemporaryDirectory() as directory:
@@ -363,32 +245,9 @@ class RoleApplyHandlerTests(unittest.IsolatedAsyncioTestCase):
                 now = datetime.now(timezone.utc)
                 role = SimpleNamespace(id=55)
                 member = _Member(20)
-                guild = SimpleNamespace(
-                    id=10,
-                    get_member=lambda _user_id: member,
-                    get_role=lambda _role_id: role,
-                )
-                bot = _Bot()
-                bot.get_guild = lambda _guild_id: guild
-                cog = honeypot.Honeypot(bot, _operational_support())
-                cog.config = _Config()
-                prior = self._append_case(honeypot, cog, now)
-                self._record_role_ownership(
-                    honeypot, cog, prior.case.case_id, now
-                )
-                self._finish_case(
-                    honeypot,
-                    cog,
-                    prior.case.case_id,
-                    now + timedelta(seconds=1),
-                )
-                current = self._append_case(
-                    honeypot,
-                    cog,
-                    now + timedelta(seconds=2),
-                    message_id=41,
-                )
-                _, claimed = self._claim_role_apply(
+                cog = self._cog_with_member(honeypot, member, role)
+                _, current = self._new_case_after_expiry(honeypot, cog, now)
+                _, claimed = cases.claim_role_apply(
                     honeypot,
                     cog,
                     current.case.case_id,
@@ -407,7 +266,7 @@ class RoleApplyHandlerTests(unittest.IsolatedAsyncioTestCase):
                     )
                     outcome = await handler(
                         cog,
-                        self._handler_context(
+                        cases.handler_context(
                             honeypot,
                             cog,
                             claimed,
@@ -428,17 +287,9 @@ class RoleApplyHandlerTests(unittest.IsolatedAsyncioTestCase):
                 now = datetime.now(timezone.utc)
                 role = SimpleNamespace(id=55)
                 member = _Member(20)
-                guild = SimpleNamespace(
-                    id=10,
-                    get_member=lambda _user_id: member,
-                    get_role=lambda _role_id: role,
-                )
-                bot = _Bot()
-                bot.get_guild = lambda _guild_id: guild
-                cog = honeypot.Honeypot(bot, _operational_support())
-                cog.config = _Config()
+                cog = self._cog_with_member(honeypot, member, role)
                 appended = self._append_case(honeypot, cog, now)
-                _, claimed = self._claim_role_apply(
+                _, claimed = cases.claim_role_apply(
                     honeypot, cog, appended.case.case_id, now
                 )
                 failure = RuntimeError("ownership write failed")
@@ -453,7 +304,7 @@ class RoleApplyHandlerTests(unittest.IsolatedAsyncioTestCase):
                         honeypot.OperationType.ROLE_APPLY
                     )
                     outcome = await handler(
-                        cog, self._handler_context(honeypot, cog, claimed, now)
+                        cog, cases.handler_context(honeypot, cog, claimed, now)
                     )
                 finally:
                     cog._case_store.record_operation_role_ownership = real_record
@@ -479,13 +330,13 @@ class RoleApplyHandlerTests(unittest.IsolatedAsyncioTestCase):
                 config = _Config()
                 cog.config = config
                 appended = self._append_case(honeypot, cog, now)
-                operation, claimed = self._claim_role_apply(
+                operation, claimed = cases.claim_role_apply(
                     honeypot, cog, appended.case.case_id, now
                 )
 
                 await cog._execute_detection_case_operation(claimed, now)
 
-                persisted = self._persisted_operation(
+                persisted = cases.persisted_operation(
                     cog, appended.case.case_id, operation.operation_id
                 )
                 self.assertIs(persisted.status, honeypot.OperationStatus.FAILED)
@@ -516,7 +367,7 @@ class RoleApplyHandlerTests(unittest.IsolatedAsyncioTestCase):
                 bot.get_guild = lambda _guild_id: guild
                 cog = honeypot.Honeypot(bot, _operational_support())
                 appended = self._append_case(honeypot, cog, now)
-                _, claimed = self._claim_role_apply(
+                _, claimed = cases.claim_role_apply(
                     honeypot, cog, appended.case.case_id, now
                 )
                 handler = cog._detection_operation_handlers.resolve(
@@ -527,7 +378,7 @@ class RoleApplyHandlerTests(unittest.IsolatedAsyncioTestCase):
                     RuntimeError, "detection case member lookup failed"
                 ) as captured:
                     await handler(
-                        cog, self._handler_context(honeypot, cog, claimed, now)
+                        cog, cases.handler_context(honeypot, cog, claimed, now)
                     )
 
                 self.assertIs(captured.exception.__cause__, lookup_error)
@@ -548,13 +399,13 @@ class RoleApplyHandlerTests(unittest.IsolatedAsyncioTestCase):
                 config = _Config()
                 cog.config = config
                 appended = self._append_case(honeypot, cog, now)
-                operation, claimed = self._claim_role_apply(
+                operation, claimed = cases.claim_role_apply(
                     honeypot, cog, appended.case.case_id, now
                 )
 
                 await cog._execute_detection_case_operation(claimed, now)
 
-                persisted = self._persisted_operation(
+                persisted = cases.persisted_operation(
                     cog, appended.case.case_id, operation.operation_id
                 )
                 self.assertIs(persisted.status, honeypot.OperationStatus.FAILED)
@@ -571,24 +422,15 @@ class RoleApplyHandlerTests(unittest.IsolatedAsyncioTestCase):
                 role = SimpleNamespace(id=55)
                 member = _Member(20)
                 member.roles.append(role)
-                guild = SimpleNamespace(
-                    id=10,
-                    get_member=lambda _user_id: member,
-                    get_role=lambda _role_id: role,
-                )
-                bot = _Bot()
-                bot.get_guild = lambda _guild_id: guild
-                cog = honeypot.Honeypot(bot, _operational_support())
-                config = _Config()
-                cog.config = config
+                cog = self._cog_with_member(honeypot, member, role)
                 appended = self._append_case(honeypot, cog, now)
-                operation, claimed = self._claim_role_apply(
+                operation, claimed = cases.claim_role_apply(
                     honeypot, cog, appended.case.case_id, now
                 )
 
                 await cog._execute_detection_case_operation(claimed, now)
 
-                persisted = self._persisted_operation(
+                persisted = cases.persisted_operation(
                     cog, appended.case.case_id, operation.operation_id
                 )
                 self.assertIs(persisted.status, honeypot.OperationStatus.SUCCEEDED)
@@ -596,7 +438,7 @@ class RoleApplyHandlerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(
                     cog._case_store.owned_role_ids(appended.case.case_id), ()
                 )
-                self.assertEqual(config.stats, {})
+                self.assertEqual(cog.config.stats, {})
 
     async def test_concurrent_handoff_to_current_case_reports_already_owned(self):
         with TemporaryDirectory() as directory:
@@ -605,33 +447,9 @@ class RoleApplyHandlerTests(unittest.IsolatedAsyncioTestCase):
                 role = SimpleNamespace(id=55)
                 member = _Member(20)
                 member.roles.append(role)
-                guild = SimpleNamespace(
-                    id=10,
-                    get_member=lambda _user_id: member,
-                    get_role=lambda _role_id: role,
-                )
-                bot = _Bot()
-                bot.get_guild = lambda _guild_id: guild
-                cog = honeypot.Honeypot(bot, _operational_support())
-                config = _Config()
-                cog.config = config
-                prior = self._append_case(honeypot, cog, now)
-                self._record_role_ownership(
-                    honeypot, cog, prior.case.case_id, now
-                )
-                self._finish_case(
-                    honeypot,
-                    cog,
-                    prior.case.case_id,
-                    now + timedelta(seconds=1),
-                )
-                current = self._append_case(
-                    honeypot,
-                    cog,
-                    now + timedelta(seconds=2),
-                    message_id=41,
-                )
-                operation, claimed = self._claim_role_apply(
+                cog = self._cog_with_member(honeypot, member, role)
+                _, current = self._new_case_after_expiry(honeypot, cog, now)
+                operation, claimed = cases.claim_role_apply(
                     honeypot,
                     cog,
                     current.case.case_id,
@@ -653,7 +471,7 @@ class RoleApplyHandlerTests(unittest.IsolatedAsyncioTestCase):
                     claimed, now + timedelta(seconds=2)
                 )
 
-                persisted = self._persisted_operation(
+                persisted = cases.persisted_operation(
                     cog, current.case.case_id, operation.operation_id
                 )
                 self.assertIs(persisted.status, honeypot.OperationStatus.SUCCEEDED)
@@ -661,7 +479,7 @@ class RoleApplyHandlerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(
                     cog._case_store.owned_role_ids(current.case.case_id), (55,)
                 )
-                self.assertEqual(config.stats, {})
+                self.assertEqual(cog.config.stats, {})
 
     async def test_terminal_owner_is_transferred_to_current_case(self):
         with TemporaryDirectory() as directory:
@@ -670,33 +488,9 @@ class RoleApplyHandlerTests(unittest.IsolatedAsyncioTestCase):
                 role = SimpleNamespace(id=55)
                 member = _Member(20)
                 member.roles.append(role)
-                guild = SimpleNamespace(
-                    id=10,
-                    get_member=lambda _user_id: member,
-                    get_role=lambda _role_id: role,
-                )
-                bot = _Bot()
-                bot.get_guild = lambda _guild_id: guild
-                cog = honeypot.Honeypot(bot, _operational_support())
-                config = _Config()
-                cog.config = config
-                prior = self._append_case(honeypot, cog, now)
-                self._record_role_ownership(
-                    honeypot, cog, prior.case.case_id, now
-                )
-                self._finish_case(
-                    honeypot,
-                    cog,
-                    prior.case.case_id,
-                    now + timedelta(seconds=1),
-                )
-                current = self._append_case(
-                    honeypot,
-                    cog,
-                    now + timedelta(seconds=2),
-                    message_id=41,
-                )
-                operation, claimed = self._claim_role_apply(
+                cog = self._cog_with_member(honeypot, member, role)
+                prior, current = self._new_case_after_expiry(honeypot, cog, now)
+                operation, claimed = cases.claim_role_apply(
                     honeypot,
                     cog,
                     current.case.case_id,
@@ -707,7 +501,7 @@ class RoleApplyHandlerTests(unittest.IsolatedAsyncioTestCase):
                     claimed, now + timedelta(seconds=2)
                 )
 
-                persisted = self._persisted_operation(
+                persisted = cases.persisted_operation(
                     cog, current.case.case_id, operation.operation_id
                 )
                 self.assertIs(persisted.status, honeypot.OperationStatus.SUCCEEDED)
@@ -718,7 +512,7 @@ class RoleApplyHandlerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(
                     cog._case_store.owned_role_ids(prior.case.case_id), ()
                 )
-                self.assertEqual(config.stats, {})
+                self.assertEqual(cog.config.stats, {})
 
     async def test_started_previous_release_blocks_role_handoff(self):
         with TemporaryDirectory() as directory:
@@ -727,22 +521,13 @@ class RoleApplyHandlerTests(unittest.IsolatedAsyncioTestCase):
                 role = SimpleNamespace(id=55)
                 member = _Member(20)
                 member.roles.append(role)
-                guild = SimpleNamespace(
-                    id=10,
-                    get_member=lambda _user_id: member,
-                    get_role=lambda _role_id: role,
-                )
-                bot = _Bot()
-                bot.get_guild = lambda _guild_id: guild
-                cog = honeypot.Honeypot(bot, _operational_support())
-                config = _Config()
-                cog.config = config
+                cog = self._cog_with_member(honeypot, member, role)
                 prior = self._append_case(honeypot, cog, now)
-                self._record_role_ownership(
+                cases.record_role_ownership(
                     honeypot, cog, prior.case.case_id, now
                 )
                 release_key = f"role-release:{prior.case.case_id}:{role.id}"
-                self._finish_case(
+                cases.finish_case(
                     honeypot,
                     cog,
                     prior.case.case_id,
@@ -773,7 +558,7 @@ class RoleApplyHandlerTests(unittest.IsolatedAsyncioTestCase):
                     now + timedelta(seconds=2),
                     message_id=41,
                 )
-                operation, claimed = self._claim_role_apply(
+                operation, claimed = cases.claim_role_apply(
                     honeypot,
                     cog,
                     current.case.case_id,
@@ -784,7 +569,7 @@ class RoleApplyHandlerTests(unittest.IsolatedAsyncioTestCase):
                     claimed, now + timedelta(seconds=2)
                 )
 
-                persisted = self._persisted_operation(
+                persisted = cases.persisted_operation(
                     cog, current.case.case_id, operation.operation_id
                 )
                 self.assertIs(persisted.status, honeypot.OperationStatus.FAILED)
@@ -795,7 +580,7 @@ class RoleApplyHandlerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(
                     cog._case_store.owned_role_ids(prior.case.case_id), (55,)
                 )
-                self.assertEqual(config.stats, {"pending_mute_failures": 1})
+                self.assertEqual(cog.config.stats, {"pending_mute_failures": 1})
 
     async def test_retry_add_resolves_failure_before_pending_mute_stat(self):
         with TemporaryDirectory() as directory:
@@ -803,18 +588,9 @@ class RoleApplyHandlerTests(unittest.IsolatedAsyncioTestCase):
                 now = datetime.now(timezone.utc)
                 role = SimpleNamespace(id=55)
                 member = _Member(20)
-                guild = SimpleNamespace(
-                    id=10,
-                    get_member=lambda _user_id: member,
-                    get_role=lambda _role_id: role,
-                )
-                bot = _Bot()
-                bot.get_guild = lambda _guild_id: guild
-                cog = honeypot.Honeypot(bot, _operational_support())
-                config = _Config()
-                cog.config = config
+                cog = self._cog_with_member(honeypot, member, role)
                 appended = self._append_case(honeypot, cog, now)
-                operation, first = self._claim_role_apply(
+                operation, first = cases.claim_role_apply(
                     honeypot, cog, appended.case.case_id, now
                 )
                 retry_at = now + timedelta(seconds=1)
@@ -833,7 +609,7 @@ class RoleApplyHandlerTests(unittest.IsolatedAsyncioTestCase):
 
                 await cog._execute_detection_case_operation(retry, retry_at)
 
-                persisted = self._persisted_operation(
+                persisted = cases.persisted_operation(
                     cog, appended.case.case_id, operation.operation_id
                 )
                 self.assertIs(persisted.status, honeypot.OperationStatus.SUCCEEDED)
@@ -843,7 +619,7 @@ class RoleApplyHandlerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(
                     cog._case_store.owned_role_ids(appended.case.case_id), (55,)
                 )
-                self.assertEqual(config.stats, {})
+                self.assertEqual(cog.config.stats, {})
 
     async def test_add_failure_is_persisted_without_claiming_role(self):
         with TemporaryDirectory() as directory:
@@ -857,24 +633,15 @@ class RoleApplyHandlerTests(unittest.IsolatedAsyncioTestCase):
                         raise failure
 
                 member = FailingMember(20)
-                guild = SimpleNamespace(
-                    id=10,
-                    get_member=lambda _user_id: member,
-                    get_role=lambda _role_id: role,
-                )
-                bot = _Bot()
-                bot.get_guild = lambda _guild_id: guild
-                cog = honeypot.Honeypot(bot, _operational_support())
-                config = _Config()
-                cog.config = config
+                cog = self._cog_with_member(honeypot, member, role)
                 appended = self._append_case(honeypot, cog, now)
-                operation, claimed = self._claim_role_apply(
+                operation, claimed = cases.claim_role_apply(
                     honeypot, cog, appended.case.case_id, now
                 )
 
                 await cog._execute_detection_case_operation(claimed, now)
 
-                persisted = self._persisted_operation(
+                persisted = cases.persisted_operation(
                     cog, appended.case.case_id, operation.operation_id
                 )
                 self.assertIs(persisted.status, honeypot.OperationStatus.FAILED)
@@ -885,7 +652,7 @@ class RoleApplyHandlerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(
                     cog._case_store.owned_role_ids(appended.case.case_id), ()
                 )
-                self.assertEqual(config.stats, {"pending_mute_failures": 1})
+                self.assertEqual(cog.config.stats, {"pending_mute_failures": 1})
 
     async def test_add_cancellation_propagates_without_settlement(self):
         with TemporaryDirectory() as directory:
@@ -898,30 +665,21 @@ class RoleApplyHandlerTests(unittest.IsolatedAsyncioTestCase):
                         raise asyncio.CancelledError
 
                 member = CancelledMember(20)
-                guild = SimpleNamespace(
-                    id=10,
-                    get_member=lambda _user_id: member,
-                    get_role=lambda _role_id: role,
-                )
-                bot = _Bot()
-                bot.get_guild = lambda _guild_id: guild
-                cog = honeypot.Honeypot(bot, _operational_support())
-                config = _Config()
-                cog.config = config
+                cog = self._cog_with_member(honeypot, member, role)
                 appended = self._append_case(honeypot, cog, now)
-                operation, claimed = self._claim_role_apply(
+                operation, claimed = cases.claim_role_apply(
                     honeypot, cog, appended.case.case_id, now
                 )
 
                 with self.assertRaises(asyncio.CancelledError):
                     await cog._execute_detection_case_operation(claimed, now)
 
-                persisted = self._persisted_operation(
+                persisted = cases.persisted_operation(
                     cog, appended.case.case_id, operation.operation_id
                 )
                 self.assertIs(persisted.status, honeypot.OperationStatus.RUNNING)
                 self.assertEqual(member.roles, [])
-                self.assertEqual(config.stats, {})
+                self.assertEqual(cog.config.stats, {})
 
     async def test_nested_release_failure_does_not_fail_parent_apply(self):
         with TemporaryDirectory() as directory:
@@ -962,14 +720,14 @@ class RoleApplyHandlerTests(unittest.IsolatedAsyncioTestCase):
                 )
                 member.guild = guild
                 bot.get_guild = lambda _guild_id: guild
-                operation, claimed = self._claim_role_apply(
+                operation, claimed = cases.claim_role_apply(
                     honeypot, cog, appended.case.case_id, now
                 )
 
                 await cog._execute_detection_case_operation(claimed, now)
 
                 snapshot = cog._case_store.get_case(appended.case.case_id)
-                parent = self._persisted_operation(
+                parent = cases.persisted_operation(
                     cog, appended.case.case_id, operation.operation_id
                 )
                 release = next(
@@ -1025,7 +783,7 @@ class RoleApplyHandlerTests(unittest.IsolatedAsyncioTestCase):
                 )
                 member.guild = guild
                 bot.get_guild = lambda _guild_id: guild
-                operation, claimed = self._claim_role_apply(
+                operation, claimed = cases.claim_role_apply(
                     honeypot, cog, appended.case.case_id, now
                 )
 
@@ -1033,7 +791,7 @@ class RoleApplyHandlerTests(unittest.IsolatedAsyncioTestCase):
                     await cog._execute_detection_case_operation(claimed, now)
 
                 snapshot = cog._case_store.get_case(appended.case.case_id)
-                parent = self._persisted_operation(
+                parent = cases.persisted_operation(
                     cog, appended.case.case_id, operation.operation_id
                 )
                 release = next(

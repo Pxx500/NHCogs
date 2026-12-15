@@ -11,7 +11,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
 
-from tests.harness import moderator_context
+from tests.harness import command_stubs, moderator_context, permission_context
 from tests.test_forum_autopin import make_support
 
 ROOT_PACKAGE_NAME = "nhmisc_role_analytics_commands_test_root"
@@ -22,96 +22,6 @@ PACKAGE_PATH = ROOT_PACKAGE_PATH / "nhmisc"
 
 class UserFeedbackCheckFailure(Exception):
     pass
-
-
-class FakeCommand:
-    def __init__(self, callback, parent=None, **attrs):
-        self.callback = callback
-        self.parent = parent
-        self.attrs = attrs
-
-    def command(self, **attrs):
-        return lambda callback: FakeCommand(callback, parent=self, **attrs)
-
-    def group(self, **attrs):
-        return lambda callback: FakeCommand(callback, parent=self, **attrs)
-
-    async def can_run(self, ctx):
-        return await _can_run(self, ctx)
-
-
-async def _can_run(command, ctx):
-    while command is not None:
-        callback = command.callback
-        direct_permissions = _installed_direct_permissions(callback)
-        if direct_permissions is not None and not _passes_permissions(
-            ctx, direct_permissions
-        ):
-            return False
-        mod_permissions = getattr(callback, "mod_or_permissions", None)
-        if mod_permissions is not None and not _passes_permissions(
-            ctx,
-            mod_permissions,
-            "is_red_mod",
-            "is_red_admin",
-        ):
-            return False
-        admin_permissions = getattr(callback, "admin_or_permissions", None)
-        if admin_permissions is not None and not _passes_permissions(
-            ctx,
-            admin_permissions,
-            "is_red_admin",
-        ):
-            return False
-        command = getattr(command, "parent", None)
-    return True
-
-
-def _installed_direct_permissions(callback):
-    for name in ("has_permissions", "direct_permissions", "required_permissions"):
-        payload = getattr(callback, name, None)
-        if payload is not None:
-            return payload
-    return None
-
-
-def _passes_permissions(ctx, permissions, *privilege_flags):
-    if any(getattr(ctx, flag, False) for flag in privilege_flags):
-        return True
-    guild_permissions = ctx.author.guild_permissions
-    return all(
-        getattr(guild_permissions, name, False) is required
-        for name, required in permissions.items()
-    )
-
-
-def _tag_permissions(*names, permissions):
-    def decorator(target):
-        callback = target.callback if isinstance(target, FakeCommand) else target
-        for name in names:
-            setattr(callback, name, permissions)
-        return target
-
-    return decorator
-
-
-def _tag(name, value=True):
-    def decorator(target):
-        callback = target.callback if isinstance(target, FakeCommand) else target
-        setattr(callback, name, value)
-        return target
-
-    return decorator
-
-
-def _command(**attrs):
-    return lambda callback: FakeCommand(callback, **attrs)
-
-
-class FakeCog:
-    @staticmethod
-    def listener(event_name=None):
-        return _tag("listener_event", event_name)
 
 
 class FakeFile:
@@ -154,28 +64,8 @@ def load_nhmisc_module():
     discord.TextChannel = FakeTextChannel
     discord.Thread = type("Thread", (), {})
 
-    commands = types.ModuleType("redbot.core.commands")
-    commands.Cog = FakeCog
-    commands.Context = object
+    commands = command_stubs()
     commands.UserFeedbackCheckFailure = UserFeedbackCheckFailure
-    commands.BucketType = types.SimpleNamespace(user="user", guild="guild")
-    commands.command = _command
-    commands.group = _command
-    commands.guild_only = lambda: _tag("guild_only")
-    commands.admin_or_permissions = lambda **permissions: _tag(
-        "admin_or_permissions", permissions
-    )
-    commands.mod_or_permissions = lambda **permissions: _tag(
-        "mod_or_permissions", permissions
-    )
-    commands.has_permissions = lambda **permissions: _tag_permissions(
-        "has_permissions",
-        "required_permissions",
-        permissions=permissions,
-    )
-    commands.cooldown = lambda rate, per, bucket: _tag(
-        "cooldown", (rate, per, bucket)
-    )
 
     class FakeConfig:
         @staticmethod
@@ -423,16 +313,8 @@ class RoleAnalyticsCommandTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.gather(writer_task, return_exceptions=True)
 
     async def test_commands_reject_members_without_manage_messages(self):
-        denied = types.SimpleNamespace(
-            author=types.SimpleNamespace(
-                guild_permissions=types.SimpleNamespace(manage_messages=False)
-            )
-        )
-        allowed = types.SimpleNamespace(
-            author=types.SimpleNamespace(
-                guild_permissions=types.SimpleNamespace(manage_messages=True)
-            )
-        )
+        denied = permission_context(manage_messages=False)
+        allowed = permission_context(manage_messages=True)
         for command_name in (
             "rolesync",
             "rolesync_discord",
@@ -958,41 +840,30 @@ class RoleAnalyticsCommandTests(unittest.IsolatedAsyncioTestCase):
         cog._achievement_discord_snapshot.assert_not_called()
         cog._upload_achievement_sync_backup.assert_not_awaited()
 
-    async def test_rolesync_discord_rejects_a_public_error_channel(self):
-        cog = self.make_cog()
-        guild = FakeGuild(public=True)
-        ctx = make_context(guild)
-        await bind_error_channel(cog, ctx)
-        cog._achievement_discord_snapshot = mock.AsyncMock()
-
-        with self.assertRaisesRegex(
-            UserFeedbackCheckFailure,
-            "hidden from",
+    async def test_export_commands_refuse_public_or_unwritable_destinations_before_reading_data(self):
+        no_upload = types.SimpleNamespace(view_channel=True, send_messages=True, attach_files=False)
+        for guild, reason in (
+            (FakeGuild(public=True), "hidden from"),
+            (FakeGuild(bot_permissions=no_upload), "attach files"),
         ):
-            await nhmisc.NHMisc.rolesync_discord.callback(cog, ctx)
+            with self.subTest(command="rolesync discord", reason=reason):
+                cog = self.make_cog()
+                ctx = make_context(guild)
+                await bind_error_channel(cog, ctx)
+                cog._achievement_discord_snapshot = mock.AsyncMock()
 
-        cog._achievement_discord_snapshot.assert_not_called()
-        cog._upload_achievement_sync_backup.assert_not_awaited()
-        cog._achievement_store.bootstrap_guild.assert_not_awaited()
+                with self.assertRaisesRegex(UserFeedbackCheckFailure, reason):
+                    await cog.rolesync_discord(ctx)
+                cog._achievement_discord_snapshot.assert_not_called()
+                cog._upload_achievement_sync_backup.assert_not_awaited()
+                cog._achievement_store.bootstrap_guild.assert_not_awaited()
 
-    async def test_rolesync_discord_requires_attach_files_in_the_error_channel(self):
-        cog = self.make_cog()
-        guild = FakeGuild(
-            bot_permissions=types.SimpleNamespace(
-                view_channel=True,
-                send_messages=True,
-                attach_files=False,
-            )
-        )
-        ctx = make_context(guild)
-        await bind_error_channel(cog, ctx)
-        cog._achievement_discord_snapshot = mock.AsyncMock()
-
-        with self.assertRaisesRegex(UserFeedbackCheckFailure, "attach files"):
-            await nhmisc.NHMisc.rolesync_discord.callback(cog, ctx)
-
-        cog._achievement_discord_snapshot.assert_not_called()
-        cog._upload_achievement_sync_backup.assert_not_awaited()
+            with self.subTest(command="roleusers", reason=reason):
+                cog = self.make_cog()
+                ctx = make_context(guild)
+                with self.assertRaisesRegex(UserFeedbackCheckFailure, "Role export is unavailable"):
+                    await cog.roleusers(ctx, expression="10")
+                cog._role_analytics_store.matching_user_ids.assert_not_awaited()
 
     async def test_rolesync_discord_aborts_when_database_plan_changes(self):
         cog = self.make_cog()
@@ -1045,29 +916,6 @@ class RoleAnalyticsCommandTests(unittest.IsolatedAsyncioTestCase):
             await nhmisc.NHMisc.rolesync_discord.callback(cog, ctx)
 
         cog._achievement_store.bootstrap_guild.assert_not_awaited()
-
-    async def test_roleusers_refuses_public_channel_before_querying(self):
-        cog = self.make_cog()
-        ctx = make_context(FakeGuild(public=True))
-
-        with self.assertRaises(UserFeedbackCheckFailure):
-            await nhmisc.NHMisc.roleusers.callback(cog, ctx, expression="10")
-
-        cog._role_analytics_store.matching_user_ids.assert_not_awaited()
-
-    async def test_roleusers_refuses_missing_bot_permission_before_querying(self):
-        permissions = types.SimpleNamespace(
-            view_channel=True,
-            send_messages=True,
-            attach_files=False,
-        )
-        cog = self.make_cog()
-        ctx = make_context(FakeGuild(bot_permissions=permissions))
-
-        with self.assertRaises(UserFeedbackCheckFailure):
-            await nhmisc.NHMisc.roleusers.callback(cog, ctx, expression="10")
-
-        cog._role_analytics_store.matching_user_ids.assert_not_awaited()
 
     async def test_roleusers_sends_csv_with_resolved_current_names(self):
         cog = self.make_cog()

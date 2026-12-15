@@ -73,42 +73,20 @@ class ConsoleDumpCommandTests(unittest.IsolatedAsyncioTestCase):
             send=mock.AsyncMock(),
         )
 
-    async def test_no_arguments_show_complete_usage_in_one_response(self):
-        with TemporaryDirectory() as directory:
-            with _isolated_console_dump_modules(Path(directory)) as console_dump:
-                cog = console_dump.ConsoleDump(_Bot(), _operational_support())
-                cog._console_log_buffer = SimpleNamespace(snapshot=mock.Mock())
-                ctx = self._context(console_dump)
-
-                await cog.console_dump(ctx)
-
-                ctx.send.assert_awaited_once_with(console_dump.CONSOLE_DUMP_USAGE)
-                response = ctx.send.await_args.args[0]
-                self.assertIn("consoledump <bot|honeypot> <hours 1-24>", response)
-                self.assertIn("Scope:", response)
-                self.assertIn("Hours:", response)
-                self.assertIn("Level (optional):", response)
-                self.assertIn("Examples:", response)
-                cog._console_log_buffer.snapshot.assert_not_called()
-
-    async def test_invalid_arguments_show_the_same_complete_usage(self):
-        invalid_arguments = (
-            ("other", "1", None),
-            ("bot", "0", None),
-            ("honeypot", "25", None),
-            ("bot", "one", None),
-            ("bot", "1", "verbose"),
-        )
-        with TemporaryDirectory() as directory:
-            with _isolated_console_dump_modules(Path(directory)) as console_dump:
-                cog = console_dump.ConsoleDump(_Bot(), _operational_support())
-                cog._console_log_buffer = SimpleNamespace(snapshot=mock.Mock())
-                for scope, hours, level in invalid_arguments:
-                    with self.subTest(scope=scope, hours=hours, level=level):
-                        ctx = self._context(console_dump)
-                        await cog.console_dump(ctx, scope, hours, level)
-                        ctx.send.assert_awaited_once_with(console_dump.CONSOLE_DUMP_USAGE)
-                cog._console_log_buffer.snapshot.assert_not_called()
+    async def test_missing_or_invalid_arguments_show_usage_without_reading_logs(self):
+        with TemporaryDirectory() as directory, _isolated_console_dump_modules(Path(directory)) as console_dump:
+            cog = console_dump.ConsoleDump(_Bot(), _operational_support())
+            cog._console_log_buffer = SimpleNamespace(
+                snapshot=mock.Mock(side_effect=AssertionError("Read logs before validating arguments"))
+            )
+            for args in ((), ("other", "1"), ("bot", "0"), ("honeypot", "25"), ("bot", "one"), ("bot", "1", "verbose")):
+                with self.subTest(args=args):
+                    ctx = self._context(console_dump)
+                    await cog.console_dump(ctx, *args)
+                    ctx.send.assert_awaited_once()
+                    usage = ctx.send.await_args.args[0]
+                    self.assertIn("consoledump <bot|honeypot> <hours 1-24>", usage)
+                    self.assertIn("Level", usage)
 
     async def test_command_rejects_unauthorized_public_and_non_text_destinations(self):
         cases = (

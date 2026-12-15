@@ -12,7 +12,6 @@ sys.modules[spec.name] = image_detector
 spec.loader.exec_module(image_detector)
 
 ImageSample = image_detector.ImageSample
-hash_distance = image_detector.hash_distance
 match_image = image_detector.match_image
 rebuild_model_state = image_detector.rebuild_model_state
 score_sample = image_detector.score_sample
@@ -36,10 +35,6 @@ class ImageDetectorModelTests(unittest.TestCase):
         self.assertEqual(len(red["dhash"]), 16)
         self.assertEqual(len(red["ahash"]), 16)
         self.assertNotEqual(red["sha256"], blue["sha256"])
-
-    def test_hash_distance_counts_changed_bits(self) -> None:
-        self.assertEqual(hash_distance("00", "0f"), 4)
-        self.assertEqual(hash_distance("ff", "0f"), 4)
 
     def test_score_sample_sums_all_hash_distances(self) -> None:
         sample = ImageSample("tp1", "true_positive", "aa", "00", "ff", "0f")

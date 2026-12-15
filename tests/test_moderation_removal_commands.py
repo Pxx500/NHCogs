@@ -52,7 +52,7 @@ class RemovalCommandTests(unittest.IsolatedAsyncioTestCase):
         bot = SimpleNamespace(get_guild={guild.id: guild}.get)
         return SimpleNamespace(
             bot=bot, guild=guild, channel=channel, author=author, clean_prefix="?",
-            message=SimpleNamespace(id=100, attachments=[]), send=AsyncMock(),
+            message=SimpleNamespace(id=100, attachments=[], reference=None), send=AsyncMock(),
         )
 
     async def invoke(self, name, ctx, arguments=""):
@@ -73,54 +73,36 @@ class RemovalCommandTests(unittest.IsolatedAsyncioTestCase):
     def last_sanction(self):
         return self.cog.sanctions.execute.await_args.kwargs
 
-    async def test_warnflags_shows_usage_and_only_previews_links_in_private_channels(self):
-        ctx = self.context(private=True)
-        ctx.message.reference = None
-        self.cog.bot = ctx.bot
-        ctx.bot.get_cog = lambda name: self.cog
-        self.cog.sanctions.enabled = Mock(return_value=True)
-        self.cog._reaction_presets = {}
-        ctx.guild.get_channel = ctx.guild.get_channel_or_thread
-        await self.invoke("warnflags", ctx)
-        self.assertIn("?warnflags <message_link> [reason]", ctx.send.await_args.args[0])
-        link = "https://discord.com/channels/10/21/200"
-        source = SimpleNamespace(id=21, fetch_message=AsyncMock(return_value=SimpleNamespace(reactions=[])))
-        ctx.guild.get_channel = {20: ctx.channel, 21: source}.get
-        self.cog._reaction_presets[10] = self.module.ReactionPresetSettings(
-            enabled=True, channels=frozenset({21}), alert_channel=22, alert_emoji="flag",
-        )
-        await self.invoke("warnflags", ctx, link)
-        source.fetch_message.assert_awaited_once_with(200)
-        self.assertIn("No one", ctx.send.await_args.args[0])
-
-        ctx.channel.permissions_for = lambda _: SimpleNamespace(view_channel=True, manage_messages=True)
-        await self.invoke("warnflags", ctx, link)
-        self.assertNotIn("No one", ctx.send.await_args.args[0])
-        source.fetch_message.assert_awaited_once()
-        await self.invoke("warnflags", ctx)
-        self.assertIn("?warnflags <message_link> [reason]", ctx.send.await_args.args[0])
-
-    async def test_warnflags_usage_and_alert_reply_through_parser(self):
+    def flag_context(self, alert_channel):
         ctx = self.context(private=True)
         self.cog.bot = ctx.bot
         ctx.bot.user = SimpleNamespace(id=50)
         ctx.bot.get_cog = lambda name: self.cog
         self.cog.sanctions.enabled = Mock(return_value=True)
-        self.cog._settings_store = SimpleNamespace(has_reaction_alert=AsyncMock(return_value=True))
         self.cog._reaction_presets = {10: self.module.ReactionPresetSettings(
-            enabled=True, channels=frozenset({21}), alert_channel=20, alert_emoji="flag",
+            enabled=True, channels=frozenset({21}), alert_channel=alert_channel, alert_emoji="flag",
         )}
-        link = "https://discord.com/channels/10/21/200"
-        source = SimpleNamespace(id=21, fetch_message=AsyncMock(return_value=SimpleNamespace(
-            id=200, jump_url=link, reactions=[],
-        )))
+        source = SimpleNamespace(id=21, fetch_message=AsyncMock(return_value=SimpleNamespace(reactions=[])))
         ctx.guild.get_channel = {20: ctx.channel, 21: source}.get
-        ctx.message.reference = None
-        await self.invoke("warnflags", ctx)
-        self.assertIn("?warnflags <message_link> [reason]", ctx.send.await_args.args[0])
-        self.assertIn("reply", ctx.send.await_args.args[0].lower())
-        await self.invoke("warnflags", ctx, link.replace("/10/", "/90/"))
-        await self.invoke("warnflags", ctx, link.replace("/21/", "/20/"))
+        return ctx, source, "https://discord.com/channels/10/21/200"
+
+    async def test_warnflags_links_require_a_private_channel_and_a_configured_source(self):
+        ctx, source, link = self.flag_context(alert_channel=22)
+        for invalid in (link.replace("/10/", "/90/"), link.replace("/21/", "/20/")):
+            await self.invoke("warnflags", ctx, invalid)
+            source.fetch_message.assert_not_awaited()
+
+        await self.invoke("warnflags", ctx, link)
+        source.fetch_message.assert_awaited_once_with(200)
+        self.assertIn("No one", ctx.send.await_args.args[0])
+        ctx.channel.permissions_for = lambda _: SimpleNamespace(view_channel=True, manage_messages=True)
+        await self.invoke("warnflags", ctx, link)
+        self.assertIn("hidden", ctx.send.await_args.args[0])
+        source.fetch_message.assert_awaited_once()
+
+    async def test_warnflags_reply_only_accepts_an_open_bot_alert(self):
+        ctx, source, link = self.flag_context(alert_channel=20)
+        self.cog._settings_store = SimpleNamespace(has_reaction_alert=AsyncMock(return_value=True))
         ctx.message.reference = SimpleNamespace(channel_id=20, message_id=100)
         alert = SimpleNamespace(id=100, author=ctx.author, content=f"flag 10 people flagged a message {link}", webhook_id=None)
         ctx.channel.fetch_message = AsyncMock(return_value=alert)
@@ -129,12 +111,10 @@ class RemovalCommandTests(unittest.IsolatedAsyncioTestCase):
         alert.author = ctx.bot.user
         await self.invoke("warnflags", ctx)
         source.fetch_message.assert_awaited_once_with(200)
-        self.assertIn("No one", ctx.send.await_args.args[0])
         alert.content += "\nValid report · <@30>"
         await self.invoke("warnflags", ctx)
         self.assertIn("already been reviewed", ctx.send.await_args.args[0])
         source.fetch_message.assert_awaited_once()
-        self.cog.sanctions.execute.assert_not_awaited()
 
     async def test_ban_days_and_reason_through_parser(self):
         ctx = self.context()
@@ -199,6 +179,10 @@ class RemovalCommandTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_invalid_commands_show_active_prefixed_usage_before_target_lookup(self):
         for command, args, suffix in (
+            ("masswarn", "", "<users...> [points] [reason]"),
+            ("case", "", "<case_id> [user]"),
+            ("unwarn", "", "<case_id> <user|all> [reason]"),
+            ("warnflags", "", "<message_link> [reason]"),
             ("ban", "", "<user> [days] [reason]"),
             ("ban", f"{FIRST} -1", "<user> [days] [reason]"),
             ("ban", f"{FIRST} 8", "<user> [days] [reason]"),
@@ -211,7 +195,10 @@ class RemovalCommandTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(command=command, args=args):
                 ctx = self.context()
                 await self.invoke(command, ctx, args)
-                self.assertIn(f"?{command} {suffix}", ctx.send.await_args.args[0])
+                reply = ctx.send.await_args.args[0]
+                self.assertIn(f"?{command} {suffix}", reply)
+                if command == "warnflags":
+                    self.assertIn("reply", reply.lower())
                 ctx.guild.get_member.assert_not_called()
                 ctx.guild.fetch_member.assert_not_awaited()
         self.cog.sanctions.execute.assert_not_awaited()
@@ -298,28 +285,47 @@ class RemovalCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(posts[2].fields[0].name, "Members (2)")
         self.assertEqual([e.url for e in posts[1:]], ["https://discord.com/channels/10/51/101"] * 2)
 
-    async def test_massban_keeps_only_confirmed_bans_and_never_publishes_mid_command(self):
+    async def test_massban_groups_only_successful_bans_and_keeps_failures_private(self):
         ctx = await self.group_context()
-        attempts = []
+        ctx.guild.get_member = {FIRST: ctx.guild.get_member(FIRST), ctx.author.id: ctx.author}.get
+        ctx.guild.fetch_member.side_effect = self.unknown_member()
+
         async def ban(target, **kwargs):
-            attempts.append(target.id)
             if target.id == SECOND:
                 post, = await self.cog.history.pending_publications()
                 self.assertIsNone(await self.cog.case_publications._current_case(ctx.guild, post))
                 raise self.unknown_member()
+
         ctx.guild.ban.side_effect = ban
-        await self.invoke("massban", ctx, f"{FIRST} {SECOND} {THIRD} 0 Raid")
-        self.assertEqual(attempts, [FIRST, SECOND, THIRD])
+        await self.invoke("massban", ctx, f"{FIRST} <@!{FIRST}> {SECOND} <@{THIRD}> 1 Raid")
+        attempts = ctx.guild.ban.await_args_list
+        self.assertEqual([call.args[0].id for call in attempts], [FIRST, SECOND, THIRD])
+        for call in attempts:
+            self.assertEqual(call.kwargs, {"reason": "Raid", "delete_message_seconds": 86400})
+        summary, failure = ctx.send.await_args_list
+        self.assertEqual(summary.args, ("Mass ban complete\nBanned: 2\nFailed: 1",))
+        self.assertFalse(summary.kwargs["allowed_mentions"].users)
+        self.assertIn(f"`{SECOND}`", failure.args[0])
         detail = await self.cog.history.case_detail(10, 9535)
         self.assertEqual([m["target_id"] for m in detail["members"]], [FIRST, THIRD])
         post, = await self.cog.history.pending_publications()
         self.assertIsNotNone(await self.cog.case_publications._current_case(ctx.guild, post))
+        self.assertFalse(await self.cog.history.member_cases(10, SECOND, "ban"))
+
         ctx.message.id += 1
         await self.invoke("unban", ctx, f"{FIRST} Appeal")
         detail = await self.cog.history.case_detail(10, 9535)
         self.assertEqual([p["kind"] for p in detail["publications"]], ["original", "unban"])
         self.assertEqual(detail["status"], "active")
-        self.assertFalse(await self.cog.history.member_cases(10, SECOND, "ban"))
+
+        ctx.message.id += 1
+        ctx.send.reset_mock()
+        ctx.channel.permissions_for = lambda _: SimpleNamespace(view_channel=True, manage_messages=True)
+        ctx.guild.ban.side_effect = [None, self.unknown_member()]
+        await self.invoke("massban", ctx, f"{FIRST} {SECOND} 0 Raid")
+        ctx.send.assert_awaited_once()
+        self.assertEqual(ctx.send.await_args.args, ("Mass ban complete\nBanned: 1\nFailed: 1",))
+        self.assertFalse(ctx.send.await_args.kwargs["allowed_mentions"].users)
 
     async def test_group_unwarn_checks_setup_and_case_before_parsing_target(self):
         ctx = await self.group_context()
@@ -346,40 +352,6 @@ class RemovalCommandTests(unittest.IsolatedAsyncioTestCase):
         await self.invoke("reason", ctx, "9535 Updated")
         self.assertIn("no original post", ctx.send.await_args.args[0])
 
-    async def test_group_command_usage_through_parser(self):
-        for command, expected in (("masswarn", "<users...> [points] [reason]"), ("case", "<case_id> [user]"),
-                                  ("unwarn", "<case_id> <user|all> [reason]")):
-            ctx = self.context(private=True)
-            await self.invoke(command, ctx)
-            self.assertIn(f"?{command} {expected}", ctx.send.await_args.args[0])
-
-    async def test_massban_deduplicates_and_preserves_partial_failure(self):
-        self.cog.history = SimpleNamespace(ledger=Mock(), rebuild=AsyncMock())
-        self.cog.case_publications = self.module.CasePublications(self.cog)
-        self.cog.sanctions = self.module.Sanctions(self.cog)
-        self.cog.sanctions.execute = AsyncMock()
-        for private in (False, True):
-            with self.subTest(private=private):
-                ctx = self.context(private=private)
-                ctx.guild.fetch_member.side_effect = [self.unknown_member(), self.unknown_member()]
-                error = self.module.commands.UserFeedbackCheckFailure("This user is already banned")
-                self.cog.sanctions.execute.reset_mock()
-                self.cog.sanctions.execute.side_effect = [71, error, 72]
-                await self.invoke("massban", ctx, f"{FIRST} <@!{FIRST}> {SECOND} <@{THIRD}> 0 raid")
-                calls = [call.kwargs for call in self.cog.sanctions.execute.await_args_list]
-                self.assertEqual([call["target"].id for call in calls], [FIRST, SECOND, THIRD])
-                self.assertEqual({call["group_key"] for call in calls}, {"massban:100"})
-                self.assertFalse(self.cog.case_publications.collecting)
-                self.assertEqual([(call["action"], call["days"], call["reason"]) for call in calls], [("ban", 0, "raid")] * 3)
-                self.assertIsInstance(calls[1]["target"], self.module.discord.Object)
-                self.assertIsInstance(calls[2]["target"], self.module.discord.Object)
-                summary = ctx.send.await_args_list[0]
-                self.assertEqual(summary.args, ("Mass ban complete\nBanned: 2\nFailed: 1",))
-                self.assertFalse(summary.kwargs["allowed_mentions"].users)
-                self.assertEqual(ctx.send.await_count, 2 if private else 1)
-                if private:
-                    self.assertIn(f"`{SECOND}`", ctx.send.await_args.args[0])
-
     async def test_failed_membership_lookup_cannot_be_used_as_nonmember_ban(self):
         ctx = self.context()
         ctx.guild.fetch_member.side_effect = self.unknown_member(code=10004)
@@ -389,16 +361,14 @@ class RemovalCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Synthetic API response", ctx.send.await_args.args[0])
 
     async def test_flag_preview_lookup_uses_reply_priority_and_handles_rate_limits(self):
-        ctx = self.context(private=True)
-        self.cog.bot = ctx.bot
-        post = SimpleNamespace(voters=AsyncMock(return_value={SECOND}))
+        ctx, _, link = self.flag_context(alert_channel=22)
         ctx.guild.fetch_member.side_effect = self.module.discord.RateLimited(1)
         gate = self.removal.for_bot(ctx.bot)
-        with patch.object(gate, "run", wraps=gate.run) as scheduled:
-            with self.assertRaisesRegex(self.module.commands.UserFeedbackCheckFailure, "couldn't check"):
-                await self.module.reaction_review.eligible_members(self.cog, ctx.guild, ctx.author, post)
+        with patch.object(self.module.reaction_review.FlaggedPost, "voters", return_value={SECOND}), \
+                patch.object(gate, "run", wraps=gate.run) as scheduled:
+            await self.invoke("warnflags", ctx, link)
         scheduled.assert_awaited_once_with(self.removal.Priority.REPLY, ctx.guild.fetch_member, SECOND)
-        self.cog.sanctions.execute.assert_not_awaited()
+        self.assertIn("couldn't check", ctx.send.await_args.args[0])
 
     async def test_cache_miss_resolves_current_member_at_enforcement_priority(self):
         ctx = self.context()

@@ -1,9 +1,4 @@
-import json
 import unittest
-from collections.abc import Mapping
-from dataclasses import fields, is_dataclass
-from datetime import datetime
-from enum import Enum
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -11,33 +6,8 @@ from tests.detection_case_fixtures import DetectionCaseBuilder
 from tests.test_detection_cases import detection_cases_under_test as cases
 from tests.test_pending_review_merge import case_review
 
-GOLDEN_DIR = Path(__file__).with_name("golden")
-CASE_ID_PLACEHOLDER = "{{CASE_ID}}"
 
-
-def _json_value(value):
-    if is_dataclass(value):
-        return {field.name: _json_value(getattr(value, field.name)) for field in fields(value)}
-    if isinstance(value, Enum):
-        return value.value
-    if isinstance(value, datetime):
-        return value.isoformat()
-    if isinstance(value, Mapping):
-        return {str(key): _json_value(item) for key, item in value.items()}
-    if isinstance(value, (tuple, list)):
-        return [_json_value(item) for item in value]
-    return value
-
-
-def _projection_bytes(snapshot):
-    value = {
-        "case": _json_value(case_review.render_case(snapshot)),
-        "timeline": _json_value(case_review.render_timeline(snapshot)),
-    }
-    return (json.dumps(value, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode()
-
-
-class ProjectionGoldenTests(unittest.TestCase):
+class PersistedCaseProjectionTests(unittest.TestCase):
     def setUp(self):
         self.temp_dir = TemporaryDirectory()
         self.addCleanup(self.temp_dir.cleanup)
@@ -46,25 +16,19 @@ class ProjectionGoldenTests(unittest.TestCase):
             Path(self.temp_dir.name) / "cases.sqlite3",
         )
 
-    def assertGolden(self, name):
+    def projections(self):
         snapshot = self.builder.snapshot()
-        actual = _projection_bytes(snapshot)
-        path = GOLDEN_DIR / f"{name}.json"
-        expected = path.read_bytes().replace(
-            CASE_ID_PLACEHOLDER.encode(),
-            snapshot.case.case_id.encode(),
-        )
-        self.assertEqual(actual, expected)
-        self.assertNotIn(snapshot.case.case_id, case_review.render_case(snapshot).description)
-        self.assertNotIn(b"internal-stack-token", actual)
-
-    def test_pending_one_message_without_attachments(self):
-        self.builder.add_message(
-            content="pending text only",
-            signals=(self.builder.signal("spam", "Repeated message"),),
-        )
-
-        self.assertGolden("pending_one_message")
+        review = case_review.render_case(snapshot)
+        timeline = case_review.render_timeline(snapshot)
+        visible = "\n".join([
+            review.title,
+            review.description,
+            *(field.value for page in review.pages for field in page),
+            *timeline.case_notes,
+        ])
+        self.assertNotIn(snapshot.case.case_id, visible)
+        self.assertNotIn("internal-stack-token", visible)
+        return review, timeline
 
     def test_multi_message_multi_channel_signal_grouping(self):
         self.builder.add_message(
@@ -83,7 +47,14 @@ class ProjectionGoldenTests(unittest.TestCase):
             delete_status=cases.DeleteStatus.ALREADY_GONE,
         )
 
-        self.assertGolden("multi_channel_signals")
+        review, timeline = self.projections()
+        self.assertEqual(review.channel_ids, (300, 301))
+        self.assertEqual(review.description.count("Repeated message"), 1)
+        self.assertLess(review.description.index("Suspicious domain"), review.description.index("New account"))
+        first, second = timeline.messages
+        self.assertEqual(first.signal_reasons, ("Repeated message", "Suspicious domain"))
+        self.assertEqual(second.signal_reasons, ("New account",))
+        self.assertEqual((first.delete_status, second.delete_status), ("Deleted", "Already gone"))
 
     def test_successful_captured_and_published_attachments(self):
         result = self.builder.add_message(
@@ -104,7 +75,13 @@ class ProjectionGoldenTests(unittest.TestCase):
         self.assertEqual(len(publications), 1)
         self.assertEqual(publications[0].attachment_keys, attachment_keys)
 
-        self.assertGolden("captured_published_attachments")
+        review, timeline = self.projections()
+        self.assertFalse(review.incomplete_evidence)
+        self.assertEqual(tuple(item.key for item in review.feedback_items), attachment_keys)
+        first, second = timeline.messages[0].attachments
+        self.assertEqual(first.description, "first image")
+        self.assertTrue(second.spoiler)
+        self.assertEqual((first.evidence_path, second.evidence_path), ("evidence/one.png", "evidence/two.png"))
 
     def test_capture_failed_evidence_missing(self):
         result = self.builder.add_message(
@@ -130,7 +107,15 @@ class ProjectionGoldenTests(unittest.TestCase):
         )
         self.builder.fail_capture(result.message.sequence, "internal capture exception")
 
-        self.assertGolden("capture_failed")
+        review, timeline = self.projections()
+        self.assertTrue(review.incomplete_evidence)
+        self.assertEqual([item.filename for item in review.feedback_items], ["publish-failed.png"])
+        self.assertIn("missing.png", timeline.case_notes[0])
+        warnings = next(field.value for field in review.fields if field.name == "Warnings:")
+        self.assertIn("publish-failed.png", warnings)
+        self.assertIn("missing.png", warnings)
+        self.assertNotIn("internal capture exception", warnings)
+        self.assertNotIn("evidence upload failed", warnings)
 
     def test_pending_image_review_awaiting_classification(self):
         result = self.builder.add_message(
@@ -142,26 +127,30 @@ class ProjectionGoldenTests(unittest.TestCase):
         self.builder.scan(result.message.sequence, 0, matched=True)
         self.builder.complete_operation("moderation_action", "banned")
 
-        self.assertGolden("awaiting_classification")
+        review, _ = self.projections()
+        self.assertIn("Awaiting classification", review.description)
+        self.assertEqual(review.moderation_status, "Banned")
+        self.assertFalse(review.moderation_actions)
+        self.assertTrue(review.feedback_items[0].detector_matched)
+        self.assertIsNone(review.feedback_items[0].decision)
 
-    def test_failed_operation_warning(self):
+    def test_open_case_becomes_a_closed_kick_with_moderator_attribution(self):
         self.builder.add_message(
-            content="publication will fail",
+            content="pending text only",
             signals=(self.builder.signal("spam", "Repeated message"),),
         )
-        self.builder.fail_operation("review_publish")
+        pending, timeline = self.projections()
+        self.assertIn("Status: Open", pending.description)
+        self.assertEqual(pending.moderation_actions, ("ban", "kick", "ignore"))
+        self.assertFalse(pending.feedback_items)
+        self.assertEqual(timeline.messages[0].content, "pending text only")
 
-        self.assertGolden("failed_operation_warning")
-
-    def test_resolved_terminal_with_moderator_attribution(self):
-        self.builder.add_message(
-            content="resolved case",
-            signals=(self.builder.signal("spam", "Repeated message"),),
-            delete_status=cases.DeleteStatus.DELETED,
-        )
         self.builder.resolve("kick", 9001)
-
-        self.assertGolden("resolved_moderator")
+        closed, _ = self.projections()
+        self.assertIn("Status: Closed", closed.description)
+        self.assertNotIn("Expires:", closed.description)
+        self.assertEqual(closed.moderator_id, 9001)
+        self.assertIn("Kick (<@9001>)", [field.value for field in closed.fields])
 
     def test_long_content_pagination_boundary(self):
         result = self.builder.add_message(
@@ -200,4 +189,15 @@ class ProjectionGoldenTests(unittest.TestCase):
                 signals=(self.builder.signal("spam", f"Signal in {channel_id}"),),
             )
 
-        self.assertGolden("long_content_pagination")
+        review, timeline = self.projections()
+        self.assertTrue(review.needs_attention)
+        self.assertIn("+2 additional messages", review.description)
+        self.assertEqual([message.channel_id for message in timeline.messages], list(range(300, 305)))
+        self.assertEqual(timeline.messages[0].content, "A" * 4500)
+        self.assertEqual(len(timeline.case_notes), 3)
+        self.assertTrue(any("publication failed" in note for note in timeline.case_notes))
+        self.assertTrue(any("mute" in note for note in timeline.case_notes))
+        self.assertTrue(any("Moderation action failed" in note for note in timeline.case_notes))
+        for page in review.pages:
+            self.assertLessEqual(len(page), 25)
+            self.assertTrue(all(len(field.value) <= 1024 for field in page))

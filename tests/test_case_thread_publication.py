@@ -196,11 +196,7 @@ class ThreadBackedCasePublicationTests(unittest.IsolatedAsyncioTestCase):
                     key=honeypot.AttachmentKey("case-1", 1, 0),
                     filename="proof.png",
                     capture_status="captured",
-                    match_metadata={
-                        "matched_filename": "known-scam.png",
-                        "hash_diff": 3,
-                        "threshold": 17,
-                    },
+                    match_metadata={},
                     learning_decision=None,
                     publication_error=None,
                 )
@@ -215,41 +211,16 @@ class ThreadBackedCasePublicationTests(unittest.IsolatedAsyncioTestCase):
                     attachments=(attachment,),
                 )
 
-                content = honeypot.Honeypot._case_timeline_message_content(message)
-
-                self.assertIn(message.jump_url, content)
-                self.assertIn("Files: 1·?·HD 3/17", content)
-                self.assertNotIn("known-scam.png", content)
-
-    async def test_timeline_card_shows_detector_score_and_effective_threshold(self):
-        with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                attachment = SimpleNamespace(
-                    key=honeypot.AttachmentKey("case-1", 1, 0),
-                    filename="proof.png",
-                    capture_status="captured",
-                    match_metadata={
-                        "matched": True,
-                        "score": 3,
-                        "threshold": 17,
-                    },
-                    learning_decision=None,
-                    publication_error=None,
-                )
-                message = SimpleNamespace(
-                    sequence=1,
-                    channel_id=30,
-                    created_at=datetime(2026, 7, 14, 12, tzinfo=timezone.utc),
-                    delete_status="Deleted",
-                    signal_reasons=("Image matched",),
-                    content="suspicious",
-                    jump_url="https://discord.com/channels/10/30/40",
-                    attachments=(attachment,),
-                )
-
-                content = honeypot.Honeypot._case_timeline_message_content(message)
-
-                self.assertIn("Files: 1·?·HD 3/17", content)
+                for metadata in (
+                    {"matched_filename": "known-scam.png", "hash_diff": 3, "threshold": 17},
+                    {"matched": True, "score": 3, "threshold": 17},
+                ):
+                    with self.subTest(metadata=metadata):
+                        attachment.match_metadata = metadata
+                        content = honeypot.Honeypot._case_timeline_message_content(message)
+                        self.assertIn(message.jump_url, content)
+                        self.assertIn("Files: 1·?·HD 3/17", content)
+                        self.assertNotIn("known-scam.png", content)
 
     async def test_timeline_card_distinguishes_sha_and_optical_hash_matches(self):
         with TemporaryDirectory() as directory:

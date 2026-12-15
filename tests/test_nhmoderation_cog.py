@@ -4,23 +4,18 @@ import sqlite3
 import sys
 import unittest
 from contextlib import closing, contextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import mock
 
-from tests.harness import _isolated_honeypot_modules, _operational_support, moderator_context
-
-
-class _OverviewEmbed:
-    def __init__(self, *, title=None, description=None, color=None):
-        self.title = title
-        self.description = description
-        self.color = color
-        self.fields = []
-
-    def add_field(self, *, name, value, inline=True):
-        self.fields.append(SimpleNamespace(name=name, value=value, inline=inline))
+from tests.harness import (
+    _isolated_honeypot_modules,
+    _operational_support,
+    _OverviewEmbed,
+    moderator_context,
+)
 
 
 @contextmanager
@@ -1128,27 +1123,45 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
                 name="Test guild",
                 get_member=lambda user_id: SimpleNamespace(display_name="Moderator"),
             )
-            ctx = SimpleNamespace(bot=SimpleNamespace(), guild=guild, channel=object(), send=mock.AsyncMock())
-            chart = object()
+            for arguments, days, amount, automation in (
+                ("", 30, 10, False),
+                ("7 5", 7, 5, False),
+                ("all 15 --automation", None, 15, True),
+            ):
+                with self.subTest(arguments=arguments), mock.patch.object(module, "render_ranked_donut_chart") as render:
+                    ctx = SimpleNamespace(bot=SimpleNamespace(), guild=guild, channel=object(), send=mock.AsyncMock())
+                    subject.history.get_ban_chart.reset_mock()
+                    subject._mark_operational_recovered.reset_mock()
+                    before = datetime.now(timezone.utc)
+                    await subject.banchart(ctx, arguments=arguments)
 
-            with mock.patch.object(
-                module, "render_ranked_donut_chart", return_value=chart
-            ) as renderer:
-                await module.NHModeration.banchart.callback(
-                    subject, ctx, arguments="30 10"
-                )
+                    subject.history.get_ban_chart.assert_awaited_once()
+                    query = subject.history.get_ban_chart.await_args.args[0]
+                    self.assertEqual(query.guild_id, 10)
+                    self.assertEqual(query.amount, amount)
+                    self.assertEqual(query.include_automation, automation)
+                    if days is None:
+                        self.assertIsNone(query.since)
+                    else:
+                        self.assertLessEqual(before, query.since + timedelta(days=days))
+                        self.assertLessEqual(query.since + timedelta(days=days), datetime.now(timezone.utc))
+                    render.assert_called_once()
+                    ctx.send.assert_awaited_once()
+                    self.assertIs(ctx.send.await_args.kwargs["file"], render.return_value)
+                    subject._mark_operational_recovered.assert_awaited_once_with(guild, "banchart")
 
-            query = subject.history.get_ban_chart.await_args.args[0]
-            self.assertEqual(query.guild_id, 10)
-            self.assertEqual(query.amount, 10)
-            self.assertFalse(query.include_automation)
-            renderer.assert_called_once()
-            ctx.send.assert_awaited_once()
-            self.assertIs(ctx.send.await_args.kwargs["file"], chart)
-            subject._mark_operational_recovered.assert_awaited_once_with(
-                guild,
-                "banchart",
+    async def test_invalid_banchart_arguments_stop_before_querying_history(self):
+        with loaded_nhmoderation() as module:
+            subject = object.__new__(module.NHModeration)
+            subject.history = SimpleNamespace(
+                status=mock.AsyncMock(return_value=SimpleNamespace(migration_state="complete")),
+                get_ban_chart=mock.AsyncMock(),
             )
+            ctx = SimpleNamespace(guild=SimpleNamespace(id=10))
+            for arguments, detail in (("30 10 --source", "--source"), ("0", "Days"), ("30 21", "Amount")):
+                with self.subTest(arguments=arguments), self.assertRaisesRegex(module.commands.UserFeedbackCheckFailure, detail):
+                    await subject.banchart(ctx, arguments=arguments)
+            subject.history.get_ban_chart.assert_not_awaited()
 
     async def test_banchart_rejects_running_and_pending_migrations(self):
         with loaded_nhmoderation() as module:

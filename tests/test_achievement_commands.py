@@ -234,34 +234,6 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
         ):
             await cog._achievements_slash(interaction)
 
-    async def test_achievement_interactions_do_not_emit_routine_info_logs(self):
-        guild = SimpleNamespace(id=1)
-        target = SimpleNamespace(id=123)
-        interaction = SimpleNamespace(
-            guild=guild,
-            user=SimpleNamespace(id=99),
-            response=SimpleNamespace(defer=mock.AsyncMock()),
-            edit_original_response=mock.AsyncMock(),
-        )
-        cog = object.__new__(nhmisc.NHMisc)
-        cog._achievement_store = SimpleNamespace(
-            is_bootstrapped=mock.AsyncMock(return_value=True),
-            get_profile=mock.AsyncMock(return_value=object()),
-            list_definitions=mock.AsyncMock(return_value=()),
-        )
-        cog._build_achievements_embed = mock.Mock(return_value=object())
-
-        views = ModuleType("_gatecount_root.nhmisc.achievement_views")
-        views.AchievementProfileView = mock.Mock()
-        with (
-            mock.patch.dict(sys.modules, {views.__name__: views}),
-            mock.patch.object(nhmisc.log, "info") as info,
-        ):
-            await cog._achievements_slash(interaction, target)
-
-        info.assert_not_called()
-        self.assertIn("view", interaction.edit_original_response.await_args.kwargs)
-
     async def test_achievements_user_action_defers_before_waiting_for_store(self):
         target = SimpleNamespace(id=123)
         await self._assert_deferred_before_store_wait(
@@ -282,118 +254,49 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
             ephemeral=True,
         )
 
-    async def test_achievements_slash_edits_private_response_with_publish_view(self):
-        guild = SimpleNamespace(id=1)
-        target = SimpleNamespace(id=123)
-        profile = object()
-        definitions = (object(),)
-        embed = object()
-        interaction = SimpleNamespace(
-            guild=guild,
-            user=SimpleNamespace(id=99),
-            data={"id": "456"},
-            response=SimpleNamespace(defer=mock.AsyncMock()),
-            edit_original_response=mock.AsyncMock(),
-        )
-        cog = object.__new__(nhmisc.NHMisc)
-        cog._achievement_store = SimpleNamespace(
-            is_bootstrapped=mock.AsyncMock(return_value=True),
-            get_profile=mock.AsyncMock(return_value=profile),
-            list_definitions=mock.AsyncMock(return_value=definitions),
-        )
-        cog._build_achievements_embed = mock.Mock(return_value=embed)
-
-        class FakeAchievementProfileView:
+    async def test_achievement_profile_is_private_and_can_be_published_by_its_requester(self):
+        class ProfileView:
             def __init__(self, embed, requester_id, command_mention):
                 self.embed = embed
                 self.requester_id = requester_id
                 self.command_mention = command_mention
 
-        package = ModuleType("_gatecount_root.nhmisc")
-        package.__path__ = []
-        views = ModuleType("_gatecount_root.nhmisc.achievement_views")
-        views.AchievementProfileView = FakeAchievementProfileView
+        for source, mention in (("slash", "</achievements:456>"), ("context", "`/achievements`")):
+            with self.subTest(source=source):
+                interaction = SimpleNamespace(
+                    guild=SimpleNamespace(id=1),
+                    user=SimpleNamespace(id=99),
+                    response=SimpleNamespace(defer=mock.AsyncMock()),
+                    edit_original_response=mock.AsyncMock(),
+                )
+                target = SimpleNamespace(id=123)
+                cog = object.__new__(nhmisc.NHMisc)
+                cog._achievement_store = SimpleNamespace(
+                    is_bootstrapped=mock.AsyncMock(return_value=True),
+                    get_profile=mock.AsyncMock(return_value=object()),
+                    list_definitions=mock.AsyncMock(return_value=(object(),)),
+                )
+                embed = object()
+                cog._build_achievements_embed = mock.Mock(return_value=embed)
+                views = ModuleType("_gatecount_root.nhmisc.achievement_views")
+                views.AchievementProfileView = ProfileView
+                with mock.patch.dict(sys.modules, {views.__name__: views}), mock.patch.object(nhmisc.log, "info") as info:
+                    if source == "slash":
+                        interaction.data = {"id": "456"}
+                        await cog._achievements_slash(interaction, target)
+                    else:
+                        await cog._achievements_user_context_action(interaction, target)
 
-        with mock.patch.dict(
-            sys.modules,
-            {
-                "_gatecount_root.nhmisc": package,
-                "_gatecount_root.nhmisc.achievement_views": views,
-            },
-        ):
-            await cog._achievements_slash(interaction, target)
-
-        interaction.response.defer.assert_awaited_once_with(
-            ephemeral=True,
-            thinking=True,
-        )
-        interaction.edit_original_response.assert_awaited_once()
-        self.assertIs(
-            interaction.edit_original_response.await_args.kwargs["embed"],
-            embed,
-        )
-        view = interaction.edit_original_response.await_args.kwargs["view"]
-        self.assertIs(view.embed, embed)
-        self.assertEqual(view.requester_id, 99)
-        self.assertEqual(view.command_mention, "</achievements:456>")
-        cog._achievement_store.get_profile.assert_awaited_once_with(1, 123)
-        cog._achievement_store.list_definitions.assert_awaited_once_with(1)
-
-    async def test_achievements_user_action_uses_publish_view_with_fallback_mention(self):
-        guild = SimpleNamespace(id=1)
-        target = SimpleNamespace(id=123)
-        profile = object()
-        definitions = (object(),)
-        embed = object()
-        interaction = SimpleNamespace(
-            guild=guild,
-            user=SimpleNamespace(id=99),
-            response=SimpleNamespace(defer=mock.AsyncMock()),
-            edit_original_response=mock.AsyncMock(),
-        )
-        cog = object.__new__(nhmisc.NHMisc)
-        cog._achievement_store = SimpleNamespace(
-            is_bootstrapped=mock.AsyncMock(return_value=True),
-            get_profile=mock.AsyncMock(return_value=profile),
-            list_definitions=mock.AsyncMock(return_value=definitions),
-        )
-        cog._build_achievements_embed = mock.Mock(return_value=embed)
-
-        class FakeAchievementProfileView:
-            def __init__(self, embed, requester_id, command_mention):
-                self.embed = embed
-                self.requester_id = requester_id
-                self.command_mention = command_mention
-
-        package = ModuleType("_gatecount_root.nhmisc")
-        package.__path__ = []
-        views = ModuleType("_gatecount_root.nhmisc.achievement_views")
-        views.AchievementProfileView = FakeAchievementProfileView
-
-        with mock.patch.dict(
-            sys.modules,
-            {
-                "_gatecount_root.nhmisc": package,
-                "_gatecount_root.nhmisc.achievement_views": views,
-            },
-        ):
-            await cog._achievements_user_context_action(interaction, target)
-
-        interaction.response.defer.assert_awaited_once_with(
-            ephemeral=True,
-            thinking=True,
-        )
-        interaction.edit_original_response.assert_awaited_once()
-        self.assertIs(
-            interaction.edit_original_response.await_args.kwargs["embed"],
-            embed,
-        )
-        view = interaction.edit_original_response.await_args.kwargs["view"]
-        self.assertIs(view.embed, embed)
-        self.assertEqual(view.requester_id, 99)
-        self.assertEqual(view.command_mention, "`/achievements`")
-        cog._achievement_store.get_profile.assert_awaited_once_with(1, 123)
-        cog._achievement_store.list_definitions.assert_awaited_once_with(1)
+                info.assert_not_called()
+                interaction.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
+                interaction.edit_original_response.assert_awaited_once()
+                sent = interaction.edit_original_response.await_args.kwargs
+                self.assertIs(sent["embed"], embed)
+                self.assertIs(sent["view"].embed, embed)
+                self.assertEqual(sent["view"].requester_id, 99)
+                self.assertEqual(sent["view"].command_mention, mention)
+                cog._achievement_store.get_profile.assert_awaited_once_with(1, 123)
+                cog._achievement_store.list_definitions.assert_awaited_once_with(1)
 
     async def test_achievements_slash_timeout_finishes_with_private_error(self):
         async def blocked_is_bootstrapped(_guild_id):
@@ -1879,6 +1782,52 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
             view.render_embed.call_args.kwargs["notice"].lower(),
         )
 
+    async def _revoke_solo_gate(self, *, remove_role, revoke=None):
+        default_role = SimpleNamespace(id=0, position=0)
+        solo_role = SimpleNamespace(
+            id=nhmisc.SINGLEPLAYER_GATE_COMPLETED_ROLE_ID,
+            managed=False,
+            position=2,
+        )
+        member = SimpleNamespace(
+            id=10,
+            top_role=SimpleNamespace(position=1),
+            roles=[default_role, solo_role],
+            remove_roles=mock.AsyncMock(side_effect=remove_role),
+        )
+        guild = SimpleNamespace(
+            id=1,
+            me=SimpleNamespace(
+                guild_permissions=SimpleNamespace(manage_roles=True),
+                top_role=SimpleNamespace(position=10),
+            ),
+            default_role=default_role,
+            get_role=lambda role_id: solo_role if role_id == solo_role.id else default_role,
+        )
+        store = SimpleNamespace(
+            shared_boolean_keys=mock.AsyncMock(return_value=("solo_gater",)),
+            revoke_booleans=mock.AsyncMock(return_value=1, side_effect=revoke),
+            list_definitions=mock.AsyncMock(
+                return_value=(nhmisc.SOLO_GATER_DEFINITION,)
+            ),
+        )
+        view = SimpleNamespace(
+            members=(member,),
+            selected_keys={"solo_gater"},
+            definitions=(nhmisc.SOLO_GATER_DEFINITION,),
+            stop=mock.Mock(),
+            render_embed=mock.Mock(),
+        )
+        cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = SimpleNamespace()
+        cog._achievement_store = store
+        cog._send_moderation_log = mock.AsyncMock(return_value=True)
+        interaction = self._interaction(guild)
+
+        cog._send_error_notice = mock.AsyncMock()
+        await cog._confirm_achievement_revoke(interaction, view)
+        return cog, member, solo_role, interaction
+
     async def test_revoke_updates_database_before_removing_projected_role(self):
         effects = []
 
@@ -1889,53 +1838,14 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
             effects.append("database")
             return 1
 
-        default_role = SimpleNamespace(id=0, position=0)
-        solo_role = SimpleNamespace(
-            id=nhmisc.SINGLEPLAYER_GATE_COMPLETED_ROLE_ID,
-            managed=False,
-            position=2,
+        cog, member, solo_role, interaction = await self._revoke_solo_gate(
+            remove_role=record_role_edit, revoke=record_revocation,
         )
-        member = SimpleNamespace(
-            id=10,
-            top_role=SimpleNamespace(position=1),
-            roles=[default_role, solo_role],
-            remove_roles=mock.AsyncMock(side_effect=record_role_edit),
-        )
-        guild = SimpleNamespace(
-            id=1,
-            me=SimpleNamespace(
-                guild_permissions=SimpleNamespace(manage_roles=True),
-                top_role=SimpleNamespace(position=10),
-            ),
-            default_role=default_role,
-            get_role=lambda role_id: solo_role if role_id == solo_role.id else default_role,
-        )
-        store = SimpleNamespace(
-            shared_boolean_keys=mock.AsyncMock(return_value=("solo_gater",)),
-            revoke_booleans=mock.AsyncMock(side_effect=record_revocation),
-            list_definitions=mock.AsyncMock(
-                return_value=(nhmisc.SOLO_GATER_DEFINITION,)
-            ),
-        )
-        view = SimpleNamespace(
-            members=(member,),
-            selected_keys={"solo_gater"},
-            definitions=(nhmisc.SOLO_GATER_DEFINITION,),
-            stop=mock.Mock(),
-            render_embed=mock.Mock(),
-        )
-        cog = object.__new__(nhmisc.NHMisc)
-        cog.bot = SimpleNamespace()
-        cog._achievement_store = store
-        cog._send_moderation_log = mock.AsyncMock(return_value=True)
-        interaction = self._interaction(guild)
-
-        await cog._confirm_achievement_revoke(interaction, view)
 
         self.assertEqual(member.remove_roles.await_args.args, (solo_role,))
         self.assertEqual(effects, ["database", "discord"])
-        store.revoke_booleans.assert_awaited_once_with(
-            guild.id,
+        cog._achievement_store.revoke_booleans.assert_awaited_once_with(
+            interaction.guild.id,
             (member.id,),
             ("solo_gater",),
         )
@@ -1946,50 +1856,7 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Members: <@10>", audit)
 
     async def test_revoke_partial_failure_is_recorded_without_a_ping(self):
-        default_role = SimpleNamespace(id=0, position=0)
-        solo_role = SimpleNamespace(
-            id=nhmisc.SINGLEPLAYER_GATE_COMPLETED_ROLE_ID,
-            managed=False,
-            position=2,
-        )
-        member = SimpleNamespace(
-            id=10,
-            top_role=SimpleNamespace(position=1),
-            roles=[default_role, solo_role],
-            remove_roles=mock.AsyncMock(side_effect=nhmisc.discord.Forbidden()),
-        )
-        guild = SimpleNamespace(
-            id=1,
-            me=SimpleNamespace(
-                guild_permissions=SimpleNamespace(manage_roles=True),
-                top_role=SimpleNamespace(position=10),
-            ),
-            default_role=default_role,
-            get_role=lambda role_id: solo_role if role_id == solo_role.id else default_role,
-        )
-        store = SimpleNamespace(
-            shared_boolean_keys=mock.AsyncMock(return_value=("solo_gater",)),
-            revoke_booleans=mock.AsyncMock(return_value=1),
-            list_definitions=mock.AsyncMock(
-                return_value=(nhmisc.SOLO_GATER_DEFINITION,)
-            ),
-        )
-        view = SimpleNamespace(
-            members=(member,),
-            selected_keys={"solo_gater"},
-            definitions=(nhmisc.SOLO_GATER_DEFINITION,),
-            stop=mock.Mock(),
-            render_embed=mock.Mock(),
-        )
-        cog = object.__new__(nhmisc.NHMisc)
-        cog.bot = SimpleNamespace()
-        cog._achievement_store = store
-        cog._send_moderation_log = mock.AsyncMock(return_value=True)
-        cog._send_error_notice = mock.AsyncMock(return_value=None)
-        interaction = self._interaction(guild)
-
-        await cog._confirm_achievement_revoke(interaction, view)
-
+        cog, _, _, _ = await self._revoke_solo_gate(remove_role=nhmisc.discord.Forbidden())
         cog._send_error_notice.assert_awaited_once()
         self.assertFalse(cog._send_error_notice.await_args.kwargs["ping"])
         self.assertIn("partially failed", cog._send_error_notice.await_args.args[1])

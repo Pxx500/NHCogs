@@ -321,51 +321,55 @@ class DetectionPurgeTests(DetectionPipelineTestCase):
                     cog._hot_purge_users.get(message.guild.id, {}),
                 )
 
+    async def _purge_with_error(self, honeypot, error):
+        cog = honeypot.Honeypot(_Bot(), _operational_support())
+        await asyncio.to_thread(cog._case_store.initialize)
+        prior = self._message(
+            honeypot, attachment_count=0, message_id=299, channel_id=399
+        )
+        message = self._message(honeypot, attachment_count=0)
+        prior.created_at = datetime.now(timezone.utc)
+        message.created_at = prior.created_at
+        prior.guild = message.guild
+        prior.author = message.author
+        cached_delete = mock.AsyncMock(side_effect=error)
+        cached_channel = SimpleNamespace(
+            get_partial_message=lambda message_id: SimpleNamespace(
+                delete=cached_delete
+            )
+        )
+        message.guild.get_channel = lambda channel_id: (
+            cached_channel if channel_id == prior.channel.id else None
+        )
+        cog.bot.get_guild = lambda guild_id: message.guild
+        config = {
+            "enabled": True,
+            "dry_run": False,
+            "review_channel": None,
+            "spam_enabled": True,
+            "spam_action": "review",
+            "imagescan_detector_enabled": False,
+        }
+        self._configure_public_boundary(cog, config)
+        del cog._purge_detection_case_cached_messages
+        cog._is_forward_purge_active.return_value = False
+        cog._spam_suspicion_reasons = mock.AsyncMock(
+            side_effect=[[], ["duplicate"]]
+        )
+        cog._scan_all_case_message_images = mock.AsyncMock()
+        cog._publish_detection_case = mock.AsyncMock()
+
+        await cog.on_message(prior)
+        await cog.on_message(message)
+
+        return cog, message, prior, cached_delete
+
     async def test_cached_purge_not_found_is_persisted_as_already_gone(self):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                cog = honeypot.Honeypot(_Bot(), _operational_support())
-                await asyncio.to_thread(cog._case_store.initialize)
-                prior = self._message(
-                    honeypot, attachment_count=0, message_id=299, channel_id=399
+                cog, message, prior, cached_delete = await self._purge_with_error(
+                    honeypot, honeypot.discord.NotFound("already deleted")
                 )
-                message = self._message(honeypot, attachment_count=0)
-                prior.created_at = datetime.now(timezone.utc)
-                message.created_at = prior.created_at
-                prior.guild = message.guild
-                prior.author = message.author
-                cached_delete = mock.AsyncMock(
-                    side_effect=honeypot.discord.NotFound("already deleted")
-                )
-                cached_channel = SimpleNamespace(
-                    get_partial_message=lambda message_id: SimpleNamespace(
-                        delete=cached_delete
-                    )
-                )
-                message.guild.get_channel = lambda channel_id: (
-                    cached_channel if channel_id == prior.channel.id else None
-                )
-                cog.bot.get_guild = lambda guild_id: message.guild
-                config = {
-                    "enabled": True,
-                    "dry_run": False,
-                    "review_channel": None,
-                    "spam_enabled": True,
-                    "spam_action": "review",
-                    "imagescan_detector_enabled": False,
-                }
-                self._configure_public_boundary(cog, config)
-                del cog._purge_detection_case_cached_messages
-                cog._is_forward_purge_active.return_value = False
-                cog._spam_suspicion_reasons = mock.AsyncMock(
-                    side_effect=[[], ["duplicate"]]
-                )
-                cog._scan_all_case_message_images = mock.AsyncMock()
-                cog._publish_detection_case = mock.AsyncMock()
-
-                await cog.on_message(prior)
-                await cog.on_message(message)
-
                 snapshot = await asyncio.to_thread(
                     active_case, cog._case_store,
                     message.guild.id,
@@ -392,145 +396,63 @@ class DetectionPurgeTests(DetectionPipelineTestCase):
                 }
                 self.assertNotIn(prior.id, remaining_ids)
 
-    async def test_cached_purge_missing_channel_is_terminal_and_moderator_visible(self):
-        with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                cog = honeypot.Honeypot(_Bot(), _operational_support())
-                await asyncio.to_thread(cog._case_store.initialize)
-                message = self._message(honeypot, attachment_count=0)
-                appended = await asyncio.to_thread(
-                    cog._case_store.append_message,
-                    honeypot.review_publication._new_case_message(message),
-                    (),
-                )
-                operation = await asyncio.to_thread(
-                    cog._case_store.ensure_operation,
-                    appended.case.case_id,
-                    "cached_purge",
-                    f"cached_purge:{appended.case.case_id}:399:299",
-                    appended.message.sequence,
-                )
-                now = datetime.now(timezone.utc)
-                operation = await asyncio.to_thread(
-                    cog._case_store.claim_operation, operation.operation_id, now
-                )
-                message.guild.get_channel = lambda channel_id: None
-                message.guild.get_thread = lambda channel_id: None
-                cog.bot.get_guild = lambda guild_id: message.guild
-
-                await cog._execute_detection_case_operation(operation, now)
-
-                snapshot = await asyncio.to_thread(
-                    cog._case_store.get_case, appended.case.case_id
-                )
-                stored = next(
-                    item for item in snapshot.operations if item.operation_id == operation.operation_id
-                )
-                projection = honeypot.render_case(snapshot)
-                self.assertEqual(stored.status.value, "abandoned")
-                self.assertEqual(stored.result, "channel_unavailable")
-                self.assertIsNone(stored.retry_at)
-                self.assertTrue(snapshot.case.needs_attention)
-                self.assertTrue(
-                    any(
-                        "<#399>" in line
-                        and "Could not delete: channel unavailable" in line
-                        for line in projection.cached_purge_lines
+    async def test_cached_purge_reports_unusable_channels_without_retry(self):
+        for channel, result, detail in (
+            (None, "channel_unavailable", "channel unavailable"),
+            (SimpleNamespace(id=399), "unsupported_channel", "unsupported channel"),
+        ):
+            with self.subTest(result=result), TemporaryDirectory() as directory:
+                with _isolated_honeypot_modules(Path(directory)) as honeypot:
+                    cog = honeypot.Honeypot(_Bot(), _operational_support())
+                    await asyncio.to_thread(cog._case_store.initialize)
+                    message = self._message(honeypot, attachment_count=0)
+                    appended = await asyncio.to_thread(
+                        cog._case_store.append_message,
+                        honeypot.review_publication._new_case_message(message),
+                        (),
                     )
-                )
-
-    async def test_cached_purge_unsupported_channel_is_terminal_and_moderator_visible(self):
-        with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                cog = honeypot.Honeypot(_Bot(), _operational_support())
-                await asyncio.to_thread(cog._case_store.initialize)
-                message = self._message(honeypot, attachment_count=0)
-                appended = await asyncio.to_thread(
-                    cog._case_store.append_message,
-                    honeypot.review_publication._new_case_message(message),
-                    (),
-                )
-                operation = await asyncio.to_thread(
-                    cog._case_store.ensure_operation,
-                    appended.case.case_id,
-                    "cached_purge",
-                    f"cached_purge:{appended.case.case_id}:399:299",
-                    appended.message.sequence,
-                )
-                now = datetime.now(timezone.utc)
-                operation = await asyncio.to_thread(
-                    cog._case_store.claim_operation, operation.operation_id, now
-                )
-                unsupported_channel = SimpleNamespace(id=399)
-                message.guild.get_channel = lambda channel_id: unsupported_channel
-                cog.bot.get_guild = lambda guild_id: message.guild
-
-                await cog._execute_detection_case_operation(operation, now)
-
-                snapshot = await asyncio.to_thread(
-                    cog._case_store.get_case, appended.case.case_id
-                )
-                stored = next(
-                    item for item in snapshot.operations if item.operation_id == operation.operation_id
-                )
-                projection = honeypot.render_case(snapshot)
-                self.assertEqual(stored.status.value, "abandoned")
-                self.assertEqual(stored.result, "unsupported_channel")
-                self.assertIsNone(stored.retry_at)
-                self.assertTrue(snapshot.case.needs_attention)
-                self.assertTrue(
-                    any(
-                        "<#399>" in line
-                        and "Could not delete: unsupported channel" in line
-                        for line in projection.cached_purge_lines
+                    operation = await asyncio.to_thread(
+                        cog._case_store.ensure_operation,
+                        appended.case.case_id,
+                        "cached_purge",
+                        f"cached_purge:{appended.case.case_id}:399:299",
+                        appended.message.sequence,
                     )
-                )
+                    now = datetime.now(timezone.utc)
+                    operation = await asyncio.to_thread(
+                        cog._case_store.claim_operation, operation.operation_id, now
+                    )
+                    message.guild.get_channel = mock.Mock(return_value=channel)
+                    message.guild.get_thread = lambda channel_id: None
+                    cog.bot.get_guild = mock.Mock(return_value=message.guild)
+
+                    await cog._execute_detection_case_operation(operation, now)
+
+                    snapshot = await asyncio.to_thread(
+                        cog._case_store.get_case, appended.case.case_id
+                    )
+                    stored = next(
+                        item for item in snapshot.operations if item.operation_id == operation.operation_id
+                    )
+                    projection = honeypot.render_case(snapshot)
+                    self.assertEqual(stored.status.value, "abandoned")
+                    self.assertEqual(stored.result, result)
+                    self.assertIsNone(stored.retry_at)
+                    self.assertTrue(snapshot.case.needs_attention)
+                    self.assertTrue(
+                        any(
+                            "<#399>" in line
+                            and f"Could not delete: {detail}" in line
+                            for line in projection.cached_purge_lines
+                        )
+                    )
 
     async def test_cached_purge_forbidden_requires_staff_attention(self):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                cog = honeypot.Honeypot(_Bot(), _operational_support())
-                await asyncio.to_thread(cog._case_store.initialize)
-                prior = self._message(
-                    honeypot, attachment_count=0, message_id=299, channel_id=399
+                cog, message, _, cached_delete = await self._purge_with_error(
+                    honeypot, honeypot.discord.Forbidden("missing permissions")
                 )
-                message = self._message(honeypot, attachment_count=0)
-                prior.created_at = datetime.now(timezone.utc)
-                message.created_at = prior.created_at
-                prior.guild = message.guild
-                prior.author = message.author
-                cached_delete = mock.AsyncMock(
-                    side_effect=honeypot.discord.Forbidden("missing permissions")
-                )
-                cached_channel = SimpleNamespace(
-                    get_partial_message=lambda message_id: SimpleNamespace(
-                        delete=cached_delete
-                    )
-                )
-                message.guild.get_channel = lambda channel_id: (
-                    cached_channel if channel_id == prior.channel.id else None
-                )
-                cog.bot.get_guild = lambda guild_id: message.guild
-                config = {
-                    "enabled": True,
-                    "dry_run": False,
-                    "review_channel": None,
-                    "spam_enabled": True,
-                    "spam_action": "review",
-                    "imagescan_detector_enabled": False,
-                }
-                self._configure_public_boundary(cog, config)
-                del cog._purge_detection_case_cached_messages
-                cog._is_forward_purge_active.return_value = False
-                cog._spam_suspicion_reasons = mock.AsyncMock(
-                    side_effect=[[], ["duplicate"]]
-                )
-                cog._scan_all_case_message_images = mock.AsyncMock()
-                cog._publish_detection_case = mock.AsyncMock()
-
-                await cog.on_message(prior)
-                await cog.on_message(message)
-
                 snapshot = await asyncio.to_thread(
                     active_case, cog._case_store,
                     message.guild.id,
@@ -557,48 +479,9 @@ class DetectionPurgeTests(DetectionPipelineTestCase):
     async def test_cached_purge_exhausted_transient_retries_require_attention(self):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                cog = honeypot.Honeypot(_Bot(), _operational_support())
-                await asyncio.to_thread(cog._case_store.initialize)
-                prior = self._message(
-                    honeypot, attachment_count=0, message_id=299, channel_id=399
+                cog, message, _, cached_delete = await self._purge_with_error(
+                    honeypot, honeypot.discord.HTTPException()
                 )
-                message = self._message(honeypot, attachment_count=0)
-                prior.created_at = datetime.now(timezone.utc)
-                message.created_at = prior.created_at
-                prior.guild = message.guild
-                prior.author = message.author
-                cached_delete = mock.AsyncMock(
-                    side_effect=honeypot.discord.HTTPException()
-                )
-                cached_channel = SimpleNamespace(
-                    get_partial_message=lambda message_id: SimpleNamespace(
-                        delete=cached_delete
-                    )
-                )
-                message.guild.get_channel = lambda channel_id: (
-                    cached_channel if channel_id == prior.channel.id else None
-                )
-                cog.bot.get_guild = lambda guild_id: message.guild
-                config = {
-                    "enabled": True,
-                    "dry_run": False,
-                    "review_channel": None,
-                    "spam_enabled": True,
-                    "spam_action": "review",
-                    "imagescan_detector_enabled": False,
-                }
-                self._configure_public_boundary(cog, config)
-                del cog._purge_detection_case_cached_messages
-                cog._is_forward_purge_active.return_value = False
-                cog._spam_suspicion_reasons = mock.AsyncMock(
-                    side_effect=[[], ["duplicate"]]
-                )
-                cog._scan_all_case_message_images = mock.AsyncMock()
-                cog._publish_detection_case = mock.AsyncMock()
-
-                await cog.on_message(prior)
-                await cog.on_message(message)
-
                 first_snapshot = await asyncio.to_thread(
                     active_case, cog._case_store,
                     message.guild.id,

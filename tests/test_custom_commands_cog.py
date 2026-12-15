@@ -7,101 +7,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from tests.harness import moderator_context
+from tests.harness import command_stubs, moderator_context, permission_context
 from tests.storage_loader import load_shared_storage
 
 PACKAGE_PATH = Path(__file__).parents[1] / "NHCogs" / "custom_commands"
-
-
-class _Command:
-    def __init__(self, callback, *, parent=None, **attrs):
-        self.callback = callback
-        self.parent = parent
-        self.name = attrs.get("name", callback.__name__)
-        self.aliases = attrs.get("aliases", [])
-        self.hidden = attrs.get("hidden", False)
-        self.commands = []
-        self.qualified_name = (
-            f"{parent.qualified_name} {self.name}" if parent is not None else self.name
-        )
-        self.signature = ""
-        doc = (callback.__doc__ or "").strip().splitlines()
-        self.short_doc = doc[0] if doc else ""
-        if parent is not None:
-            parent.commands.append(self)
-
-    def command(self, **attrs):
-        return lambda callback: _Command(callback, parent=self, **attrs)
-
-    def group(self, **attrs):
-        return lambda callback: _Command(callback, parent=self, **attrs)
-
-    async def can_run(self, ctx):
-        return await _can_run(self, ctx)
-
-
-async def _can_run(command, ctx):
-    while command is not None:
-        callback = command.callback
-        direct_permissions = _installed_direct_permissions(callback)
-        if direct_permissions is not None and not _passes_permissions(
-            ctx, direct_permissions
-        ):
-            return False
-        mod_permissions = getattr(callback, "mod_or_permissions", None)
-        if mod_permissions is not None and not _passes_permissions(
-            ctx,
-            mod_permissions,
-            "is_red_mod",
-            "is_red_admin",
-        ):
-            return False
-        admin_permissions = getattr(callback, "admin_or_permissions", None)
-        if admin_permissions is not None and not _passes_permissions(
-            ctx,
-            admin_permissions,
-            "is_red_admin",
-        ):
-            return False
-        command = getattr(command, "parent", None)
-    return True
-
-
-def _installed_direct_permissions(callback):
-    for name in ("has_permissions", "direct_permissions", "required_permissions"):
-        payload = getattr(callback, name, None)
-        if payload is not None:
-            return payload
-    return None
-
-
-def _passes_permissions(ctx, permissions, *privilege_flags):
-    if any(getattr(ctx, flag, False) for flag in privilege_flags):
-        return True
-    guild_permissions = ctx.author.guild_permissions
-    return all(
-        getattr(guild_permissions, name, False) is required
-        for name, required in permissions.items()
-    )
-
-
-def _tag_permissions(*names, permissions):
-    def decorator(target):
-        callback = target.callback if isinstance(target, _Command) else target
-        for name in names:
-            setattr(callback, name, permissions)
-        return target
-
-    return decorator
-
-
-def _tag(name, value=True):
-    def decorator(target):
-        callback = target.callback if isinstance(target, _Command) else target
-        setattr(callback, name, value)
-        return target
-
-    return decorator
 
 
 def load_cog_module():  # noqa: PLR0915
@@ -215,7 +124,7 @@ def load_cog_module():  # noqa: PLR0915
     discord.SelectOption = SelectOption
     def app_command(**attrs):
         def decorate(callback):
-            command = _Command(callback, **attrs)
+            command = commands.command(**attrs)(callback)
             command.autocomplete = lambda _name: lambda complete: complete
             return command
         return decorate
@@ -248,14 +157,7 @@ def load_cog_module():  # noqa: PLR0915
         format_dt=lambda value: value.isoformat(),
     )
 
-    class Cog:
-        @staticmethod
-        def listener(_event=None):
-            return _tag("listener")
-
-    commands = types.ModuleType("redbot.core.commands")
-    commands.Cog = Cog
-    commands.Context = object
+    commands = command_stubs()
     commands.Parameter = inspect.Parameter
     commands.MemberConverter = object
     commands.UserFeedbackCheckFailure = type(
@@ -265,22 +167,6 @@ def load_cog_module():  # noqa: PLR0915
     )
     commands.UserInputError = type("UserInputError", (Exception,), {})
     commands.RESERVED_COMMAND_NAMES = set()
-    commands.command = lambda **attrs: lambda callback: _Command(callback, **attrs)
-    commands.group = commands.command
-    commands.guild_only = lambda: _tag("guild_only")
-    commands.mod_or_permissions = lambda **permissions: _tag(
-        "mod_or_permissions",
-        permissions,
-    )
-    commands.admin_or_permissions = lambda **permissions: _tag(
-        "admin_or_permissions",
-        permissions,
-    )
-    commands.has_permissions = lambda **permissions: _tag_permissions(
-        "has_permissions",
-        "direct_permissions",
-        permissions=permissions,
-    )
 
     core = types.ModuleType("redbot.core")
     core.commands = commands
@@ -370,86 +256,60 @@ def _not_found(code):
     return error
 
 
-async def _two_expired_next_clicks(next_button):
-    release = asyncio.Event()
-    first_started = asyncio.Event()
-    second_started = asyncio.Event()
-
-    async def first_edit(**_kwargs):
-        first_started.set()
-        await second_started.wait()
-        await release.wait()
-        raise _not_found(10062)
-
-    async def second_edit(**_kwargs):
-        second_started.set()
-        await release.wait()
-        raise _not_found(10062)
-
-    first = asyncio.create_task(
-        next_button.callback(
-            types.SimpleNamespace(
-                response=types.SimpleNamespace(edit_message=first_edit)
-            )
-        )
-    )
-    await first_started.wait()
-    second = asyncio.create_task(
-        next_button.callback(
-            types.SimpleNamespace(
-                response=types.SimpleNamespace(edit_message=second_edit)
-            )
-        )
-    )
-    await second_started.wait()
-    release.set()
-    await first
-    await second
-
-
 class PagerAcknowledgementTests(unittest.IsolatedAsyncioTestCase):
-    async def test_older_success_cannot_rewind_a_newer_success(self):
+    async def test_overlapping_clicks_continue_from_the_latest_accepted_page(self):
         for view_type in (cog.CommandListView, cog.RawResponseView):
-            with self.subTest(view=view_type.__name__):
-                await self._reversed_acknowledgements(view_type)
+            # Page indices are zero-based. Both clicks start before either edit finishes.
+            for start, older_ok, newer_ok, expected in (
+                (0, True, True, 2),
+                (0, False, True, 2),
+                (0, True, False, 1),
+                (0, False, False, 0),
+                (1, False, False, 1),
+            ):
+                for first in ("older", "newer"):
+                    with self.subTest(view=view_type.__name__, start=start, older=older_ok, newer=newer_ok, first=first):
+                        await self._overlap(view_type, start, older_ok, newer_ok, expected, first=first)
 
-    async def _reversed_acknowledgements(self, view_type):
-        pages = tuple(cog.discord.Embed(title=f"page {index}") for index in range(4))
+    async def _overlap(self, view_type, start, older_ok, newer_ok, expected, *, first):
+        pages = tuple(cog.discord.Embed(title=f"page {i}") for i in range(4))
         view = view_type(types.SimpleNamespace(), requester_id=1, pages=pages)
-        applied = asyncio.Event()
-        release = asyncio.Event()
-        displayed = []
+        previous, next_button = view.children[0], view.children[-1]
 
-        async def older_edit(*, embed, **_kwargs):
-            displayed.append(embed)
-            applied.set()
-            await release.wait()
+        async def click(edit):
+            response = types.SimpleNamespace(edit_message=edit)
+            await next_button.callback(types.SimpleNamespace(response=response))
 
-        async def newer_edit(*, embed, **_kwargs):
-            displayed.append(embed)
+        async def pending_click(accepted, page):
+            started = asyncio.Event()
+            release = asyncio.Event()
 
-        older = asyncio.create_task(view._next(types.SimpleNamespace(
-            response=types.SimpleNamespace(edit_message=older_edit),
-        )))
-        try:
-            await applied.wait()
-            await view._next(types.SimpleNamespace(
-                response=types.SimpleNamespace(edit_message=newer_edit),
-            ))
-        finally:
+            async def edit(*, embed, **_kwargs):
+                started.set()
+                self.assertIs(embed, pages[page])
+                await release.wait()
+                if not accepted:
+                    raise _not_found(10062)
+
+            task = asyncio.create_task(click(edit))
+            self.addCleanup(task.cancel)
+            await asyncio.wait_for(started.wait(), timeout=2)
+            return task, release
+
+        if start:
+            await click(mock.AsyncMock())
+        older = await pending_click(older_ok, start + 1)
+        newer = await pending_click(newer_ok, start + 2)
+        for task, release in ((older, newer) if first == "older" else (newer, older)):
             release.set()
-            await older
+            await task
 
-        self.assertIs(displayed[-1], pages[2])
-        self.assertEqual(view._page, 2)
-        self.assertEqual(view._accepted_page, 2)
-        self.assertFalse(view._previous_button.disabled)
-        self.assertFalse(view._next_button.disabled)
-        await view._next(types.SimpleNamespace(
-            response=types.SimpleNamespace(edit_message=newer_edit),
-        ))
-        self.assertIs(displayed[-1], pages[3])
-        self.assertTrue(view._next_button.disabled)
+        self.assertEqual(previous.disabled, expected == 0)
+        self.assertFalse(next_button.disabled)
+        follow = mock.AsyncMock()
+        await click(follow)
+        self.assertIs(follow.await_args.kwargs["embed"], pages[expected + 1])
+        self.assertEqual(next_button.disabled, expected + 1 == len(pages) - 1)
 
 
 class CommandUsageChartTests(unittest.IsolatedAsyncioTestCase):
@@ -487,24 +347,13 @@ class CommandUsageChartTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_command_rejects_members_without_manage_messages(self):
         command = cog.CustomCommands.comchart
-        denied = types.SimpleNamespace(
-            author=types.SimpleNamespace(
-                guild_permissions=types.SimpleNamespace(manage_messages=False)
-            )
-        )
-        allowed = types.SimpleNamespace(
-            author=types.SimpleNamespace(
-                guild_permissions=types.SimpleNamespace(manage_messages=True)
-            )
-        )
+        denied = permission_context(manage_messages=False)
+        allowed = permission_context(manage_messages=True)
 
         self.assertIsNone(command.parent)
         self.assertFalse(await command.can_run(denied))
         self.assertTrue(await command.can_run(allowed))
         self.assertTrue(command.callback.guild_only)
-        listed = cog.CustomCommands.cc_list
-        self.assertIs(listed.parent, cog.CustomCommands.customcom)
-        self.assertTrue(await listed.can_run(denied))
 
     def context(self, *, private=True):
         channel = types.SimpleNamespace(
@@ -835,14 +684,22 @@ class CustomCommandSlashTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(page, 1)
 
     async def test_catalog_renders_unabridged_response_links_in_excerpts(self):
-        url = "https://example.org/image.png?sig=" + "a" * 256 + "&end=1"
+        url = "https://cdn.discordapp.com/attachments/123/456/image.png?sig=" + "a" * 256 + "&end=1#image"
         for content, expected in (
             (f"See [full image]({url}) here.", f"See [full image]({url}) here."),
             (f"See {url} here.", f"See [image.png]({url}) here."),
+            (url, f"[image.png]({url})"),
             (f"<{url}>", f"[image.png]({url})"),
+            ("https://example.org/boiler%20setup.gif?ex=123#image",
+             "[boiler setup.gif](https://example.org/boiler%20setup.gif?ex=123#image)"),
             ("https://example.org/?q=abc", "[example.org](https://example.org/?q=abc)"),
+            ("https://example.org/IMG_20250906_195602.jpg?sig=a_b",
+             "[IMG_20250906_195602.jpg](https://example.org/IMG_20250906_195602.jpg?sig=a_b)"),
+            ("https://example.org/Good_Practices_With_AE", "[Good_Practices_With_AE](https://example.org/Good_Practices_With_AE)"),
+            ("https://example.org/unknown_2.png", "[unknown_2.png](https://example.org/unknown_2.png)"),
         ):
-            for offset in (None, max(0, content.find("&end"))):
+            offsets = (None, content.index("&end")) if "&end" in content else (None,)
+            for offset in offsets:
                 with self.subTest(content=content, offset=offset):
                     preview = sys.modules[f"{cog.__package__}.catalog"].command_preview(content, offset)
                     view = cog.CommandResults(self.subject, self.interaction, "", [("sample", preview)], "", catalog=True)
@@ -850,13 +707,6 @@ class CustomCommandSlashTests(unittest.IsolatedAsyncioTestCase):
                     if offset and content.startswith("See "):
                         excerpt = "…" + expected.removeprefix("See ")
                     self.assertEqual(view.children[1].content, "**sample**\u2003" + excerpt)
-
-    async def test_catalog_link_labels_keep_literal_underscores(self):
-        for label in ("IMG_20250906_195602.jpg", "Good_Practices_With_AE", "unknown_2.png"):
-            with self.subTest(label=label):
-                target = f"https://example.org/{label}?sig=a_b"
-                view = cog.CommandResults(self.subject, self.interaction, "", [("sample", target)], "", catalog=True)
-                self.assertEqual(view.children[1].content, f"**sample**\u2003[{label}]({target})")
 
     async def test_catalog_oversize_unicode_destination_keeps_only_the_filename(self):
         target = "https://example.org/a.png?" + "🔥" * 1970
@@ -925,30 +775,10 @@ class CustomCommandSlashTests(unittest.IsolatedAsyncioTestCase):
 
 
 class CustomCommandsSurfaceTests(unittest.TestCase):
-    def test_transient_views_expire_after_thirty_seconds(self):
-        views = (
-            cog.CommandListView(
-                object(),
-                requester_id=200,
-                pages=(cog.discord.Embed(description="page"),),
-            ),
-            cog.RawResponseView(
-                object(),
-                requester_id=200,
-                pages=(cog.discord.Embed(description="page"),),
-            ),
-            cog.DeleteConfirmationView(
-                object(),
-                command=types.SimpleNamespace(name="ben"),
-                opener_id=200,
-            ),
-        )
-
-        self.assertEqual([view.timeout for view in views], [30, 30, 30])
-
     def test_management_and_read_only_paths_preserve_customcom_interface(self):
         root = cog.CustomCommands.customcom
         self.assertEqual(root.name, "customcom")
+        self.assertIs(cog.CustomCommands.cc_list.parent, root)
         self.assertEqual(root.aliases, ["cc"])
         children = {command.name: command for command in root.commands}
         self.assertEqual(
@@ -970,7 +800,7 @@ class CustomCommandsSurfaceTests(unittest.TestCase):
         )
         for name in ("create", "edit", "cooldown", "delete"):
             self.assertEqual(
-                children[name].callback.direct_permissions,
+                children[name].callback.has_permissions,
                 {"manage_messages": True},
             )
 
@@ -1181,47 +1011,31 @@ class CustomCommandsListTests(unittest.IsolatedAsyncioTestCase):
         )
         return subject, ctx, message
 
-    async def test_commands_is_a_standalone_public_list_command(self):
-        command = getattr(cog.CustomCommands, "public_commands", None)
-        self.assertIsNotNone(command)
-        self.assertEqual(command.name, "commands")
-        self.assertIsNone(command.parent)
-        self.assertTrue(command.callback.guild_only)
-        subject, ctx, message = self._subject_and_ctx()
+    async def test_public_commands_and_cc_list_share_the_same_paginated_list(self):
+        public = cog.CustomCommands.public_commands
+        self.assertEqual(public.name, "commands")
+        self.assertIsNone(public.parent)
+        self.assertTrue(public.callback.guild_only)
+        for command in (public, cog.CustomCommands.cc_list):
+            with self.subTest(command=command.qualified_name):
+                self.assertTrue(await command.can_run(permission_context(manage_messages=False)))
+                subject, ctx, message = self._subject_and_ctx()
+                await command.callback(subject, ctx)
 
-        await command.callback(subject, ctx)
-
-        subject.catalog.list_commands.assert_awaited_once_with(100)
-        sent = ctx.send.await_args.kwargs
-        self.assertEqual(sent["embed"].title, "Custom Command List")
-        self.assertEqual(len(sent["embed"].description.splitlines()), 15)
-        self.assertIs(sent["view"].message, message)
-
-    async def test_list_sends_fifteen_single_line_entries_per_page(self):
-        subject, ctx, message = self._subject_and_ctx()
-
-        await cog.CustomCommands.cc_list.callback(subject, ctx)
-
-        ctx.send.assert_awaited_once()
-        sent = ctx.send.await_args.kwargs
-        first_page = sent["embed"]
-        self.assertEqual(first_page.title, "Custom Command List")
-        self.assertEqual(len(first_page.description.splitlines()), 15)
-        self.assertEqual(first_page.footer, "Page 1/2")
-        self.assertTrue(
-            first_page.description.startswith(
-                r"**/cc command00** - \*\*first\*\* second "
-            )
-        )
-        self.assertNotIn("simple", first_page.description)
-        self.assertNotIn("random", first_page.description)
-        self.assertNotIn("·", first_page.description)
-        self.assertEqual(
-            [(item.label, item.emoji) for item in sent["view"].children],
-            [("Previous", None), ("X", None), ("Next", None)],
-        )
-        self.assertIs(sent["view"].message, message)
-        self.assertIsNone(sent["allowed_mentions"])
+                subject.catalog.list_commands.assert_awaited_once_with(100)
+                ctx.send.assert_awaited_once()
+                sent = ctx.send.await_args.kwargs
+                first = sent["embed"]
+                self.assertEqual(first.title, "Custom Command List")
+                self.assertEqual(first.footer, "Page 1/2")
+                self.assertEqual(len(first.description.splitlines()), 15)
+                self.assertTrue(first.description.startswith(r"**/cc command00** - \*\*first\*\* second "))
+                self.assertNotIn("simple", first.description)
+                self.assertNotIn("random", first.description)
+                self.assertNotIn("·", first.description)
+                self.assertEqual([item.label for item in sent["view"].children], ["Previous", "X", "Next"])
+                self.assertIs(sent["view"].message, message)
+                self.assertIsNone(sent["allowed_mentions"])
 
     async def test_list_buttons_navigate_and_close_the_message(self):
         subject, ctx, message = self._subject_and_ctx()
@@ -1306,123 +1120,6 @@ class CustomCommandsListTests(unittest.IsolatedAsyncioTestCase):
             "Page 1/2",
         )
 
-    async def test_older_expired_list_click_does_not_rewind_a_newer_page(self):
-        subject, ctx, _message = self._subject_and_ctx(command_count=31)
-        await cog.CustomCommands.cc_list.callback(subject, ctx)
-        view = ctx.send.await_args.kwargs["view"]
-        next_button = view.children[2]
-        started = asyncio.Event()
-        release = asyncio.Event()
-
-        async def stale_edit(**_kwargs):
-            started.set()
-            await release.wait()
-            raise _not_found(10062)
-
-        stale = types.SimpleNamespace(
-            response=types.SimpleNamespace(edit_message=stale_edit)
-        )
-        fresh = types.SimpleNamespace(
-            response=types.SimpleNamespace(edit_message=mock.AsyncMock())
-        )
-        older = asyncio.create_task(next_button.callback(stale))
-        await started.wait()
-        await next_button.callback(fresh)
-        release.set()
-        await older
-
-        self.assertEqual(
-            fresh.response.edit_message.await_args.kwargs["embed"].footer,
-            "Page 3/3",
-        )
-        self.assertFalse(view.children[0].disabled)
-        self.assertTrue(next_button.disabled)
-
-    async def test_two_overlapping_expired_next_clicks_stay_on_the_original_page(self):
-        subject, ctx, _message = self._subject_and_ctx(command_count=31)
-        await cog.CustomCommands.cc_list.callback(subject, ctx)
-        view = ctx.send.await_args.kwargs["view"]
-
-        await _two_expired_next_clicks(view.children[2])
-
-        self.assertTrue(view.children[0].disabled)
-        self.assertFalse(view.children[2].disabled)
-        follow = types.SimpleNamespace(
-            response=types.SimpleNamespace(edit_message=mock.AsyncMock())
-        )
-        await view.children[2].callback(follow)
-        self.assertEqual(
-            follow.response.edit_message.await_args.kwargs["embed"].footer,
-            "Page 2/3",
-        )
-
-    async def test_two_overlapping_expired_next_clicks_stay_on_the_accepted_page(self):
-        subject, ctx, _message = self._subject_and_ctx(command_count=60)
-        await cog.CustomCommands.cc_list.callback(subject, ctx)
-        view = ctx.send.await_args.kwargs["view"]
-        accepted = types.SimpleNamespace(
-            response=types.SimpleNamespace(edit_message=mock.AsyncMock())
-        )
-        await view.children[2].callback(accepted)
-        self.assertEqual(
-            accepted.response.edit_message.await_args.kwargs["embed"].footer,
-            "Page 2/4",
-        )
-
-        await _two_expired_next_clicks(view.children[2])
-
-        follow = types.SimpleNamespace(
-            response=types.SimpleNamespace(edit_message=mock.AsyncMock())
-        )
-        await view.children[2].callback(follow)
-        self.assertEqual(
-            follow.response.edit_message.await_args.kwargs["embed"].footer,
-            "Page 3/4",
-        )
-
-    async def test_older_success_after_a_newer_expired_click_stays_visible(self):
-        subject, ctx, _message = self._subject_and_ctx(command_count=60)
-        await cog.CustomCommands.cc_list.callback(subject, ctx)
-        view = ctx.send.await_args.kwargs["view"]
-        next_button = view.children[2]
-        older_started = asyncio.Event()
-        release_older = asyncio.Event()
-
-        async def older_edit(**_kwargs):
-            older_started.set()
-            await release_older.wait()
-
-        async def newer_edit(**_kwargs):
-            raise _not_found(10062)
-
-        older = asyncio.create_task(
-            next_button.callback(
-                types.SimpleNamespace(
-                    response=types.SimpleNamespace(edit_message=older_edit)
-                )
-            )
-        )
-        await older_started.wait()
-        newer = asyncio.create_task(
-            next_button.callback(
-                types.SimpleNamespace(
-                    response=types.SimpleNamespace(edit_message=newer_edit)
-                )
-            )
-        )
-        await newer
-        release_older.set()
-        await older
-
-        follow = types.SimpleNamespace(
-            response=types.SimpleNamespace(edit_message=mock.AsyncMock())
-        )
-        await next_button.callback(follow)
-        self.assertEqual(
-            follow.response.edit_message.await_args.kwargs["embed"].footer,
-            "Page 3/4",
-        )
-
     async def test_unrelated_list_not_found_is_still_reported(self):
         subject, ctx, message = self._subject_and_ctx()
         subject.support = types.SimpleNamespace(
@@ -1497,22 +1194,6 @@ class CustomCommandsListTests(unittest.IsolatedAsyncioTestCase):
 
         message.edit.assert_awaited_once_with(view=None)
         subject._report_view_timeout_error.assert_not_awaited()
-
-    async def test_list_timeout_edit_failure_is_reported(self):
-        subject, ctx, message = self._subject_and_ctx()
-        failure = RuntimeError("message edit failed")
-        message.edit.side_effect = failure
-        subject._report_view_timeout_error = mock.AsyncMock()
-        await cog.CustomCommands.cc_list.callback(subject, ctx)
-        view = ctx.send.await_args.kwargs["view"]
-
-        await view.on_timeout()
-
-        subject._report_view_timeout_error.assert_awaited_once_with(
-            message,
-            action="expire custom command list",
-            error=failure,
-        )
 
     async def test_list_keeps_escaped_long_entries_within_embed_limits(self):
         stored = tuple(
@@ -1612,18 +1293,6 @@ class CustomCommandsMessageListenerTests(unittest.IsolatedAsyncioTestCase):
 
 
 class CustomCommandsRawTests(unittest.IsolatedAsyncioTestCase):
-    async def test_raw_view_accepts_discord_message_component_updates(self):
-        view = cog.RawResponseView(
-            object(),
-            requester_id=200,
-            pages=(cog.discord.Embed(description="page"),),
-        )
-        components = [object()]
-
-        cog.discord.ui.ViewStore.update_from_message(view, components)
-
-        self.assertIs(view.refreshed_components, components)
-
     async def test_raw_uses_an_invoker_owned_button_view_and_exact_code_block(self):
         stored = types.SimpleNamespace(
             name="ben",
@@ -1655,6 +1324,9 @@ class CustomCommandsRawTests(unittest.IsolatedAsyncioTestCase):
             ["Previous", "Next"],
         )
         view = call.kwargs["view"]
+        components = [object()]
+        cog.discord.ui.ViewStore.update_from_message(view, components)
+        self.assertIs(view.refreshed_components, components)
         previous, next_button = view.children
         self.assertTrue(previous.disabled)
         self.assertFalse(next_button.disabled)
@@ -1668,36 +1340,6 @@ class CustomCommandsRawTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(edited["embed"].description, "```\nsecond response\n```")
         self.assertFalse(previous.disabled)
         self.assertTrue(next_button.disabled)
-
-    async def test_raw_timeout_reports_a_failed_message_edit(self):
-        subject = object.__new__(cog.CustomCommands)
-        subject.bot = types.SimpleNamespace()
-        subject.support = types.SimpleNamespace(
-            report_operational_error=mock.AsyncMock()
-        )
-        view = cog.RawResponseView(
-            subject,
-            requester_id=200,
-            pages=(cog.discord.Embed(description="page"),),
-        )
-        failure = RuntimeError("message edit failed")
-        view.message = types.SimpleNamespace(
-            id=300,
-            guild=types.SimpleNamespace(id=100),
-            channel=types.SimpleNamespace(id=200),
-            edit=mock.AsyncMock(side_effect=failure),
-        )
-
-        await view.on_timeout()
-
-        subject.support.report_operational_error.assert_awaited_once_with(
-            guild_id=100,
-            source="CustomCommands",
-            action="expire raw custom command response browser",
-            error=failure,
-            channel_id=200,
-            message_id=300,
-        )
 
     async def test_raw_pagination_error_is_reported_to_the_user(self):
         subject = object.__new__(cog.CustomCommands)
@@ -1773,7 +1415,7 @@ class CustomCommandsRawTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_raw_uses_one_exact_transcript_when_a_response_has_a_code_fence(self):
         responses = (
-            types.SimpleNamespace(content="before  "),
+            types.SimpleNamespace(content="before ż "),
             types.SimpleNamespace(content="```py\nvalue = 1\n```  "),
         )
         stored = types.SimpleNamespace(name="ben", responses=responses, access=AccessRules())
@@ -1797,6 +1439,7 @@ class CustomCommandsRawTests(unittest.IsolatedAsyncioTestCase):
         for index, response in enumerate(responses, start=1):
             encoded = response.content.encode()
             marker = f"===== Response {index}: {len(encoded)} bytes =====\n".encode()
+            self.assertIn(marker, transcript)
             start = transcript.index(marker) + len(marker)
             self.assertEqual(transcript[start : start + len(encoded)], encoded)
 
@@ -1852,33 +1495,30 @@ class CustomCommandsDeleteViewTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(edited["view"])
 
 
-class CustomCommandsDeleteTimeoutTests(unittest.IsolatedAsyncioTestCase):
-    async def test_delete_timeout_reports_a_failed_message_edit(self):
+class CustomCommandsTimeoutTests(unittest.IsolatedAsyncioTestCase):
+    async def test_expiring_controls_report_failed_edits_with_message_context(self):
         subject = object.__new__(cog.CustomCommands)
         subject.bot = types.SimpleNamespace()
-        subject.support = types.SimpleNamespace(
-            report_operational_error=mock.AsyncMock()
-        )
+        subject.support = types.SimpleNamespace(report_operational_error=mock.AsyncMock())
+        pages = (cog.discord.Embed(description="page"),)
         command = types.SimpleNamespace(name="ben")
-        view = cog.DeleteConfirmationView(subject, command=command, opener_id=200)
-        failure = RuntimeError("message edit failed")
-        view.message = types.SimpleNamespace(
-            id=300,
-            guild=types.SimpleNamespace(id=100),
-            channel=types.SimpleNamespace(id=200),
-            edit=mock.AsyncMock(side_effect=failure),
-        )
-
-        await view.on_timeout()
-
-        subject.support.report_operational_error.assert_awaited_once_with(
-            guild_id=100,
-            source="CustomCommands",
-            action="expire custom command delete prompt",
-            error=failure,
-            channel_id=200,
-            message_id=300,
-        )
+        for view, action in (
+            (cog.CommandListView(subject, requester_id=200, pages=pages), "expire custom command list"),
+            (cog.RawResponseView(subject, requester_id=200, pages=pages), "expire raw custom command response browser"),
+            (cog.DeleteConfirmationView(subject, command=command, opener_id=200), "expire custom command delete prompt"),
+        ):
+            with self.subTest(view=type(view).__name__):
+                self.assertEqual(view.timeout, 30)
+                failure = RuntimeError("message edit failed")
+                view.message = types.SimpleNamespace(
+                    id=300, guild=types.SimpleNamespace(id=100), channel=types.SimpleNamespace(id=200),
+                    edit=mock.AsyncMock(side_effect=failure),
+                )
+                subject.support.report_operational_error.reset_mock()
+                await view.on_timeout()
+                subject.support.report_operational_error.assert_awaited_once_with(
+                    guild_id=100, source="CustomCommands", action=action, error=failure, channel_id=200, message_id=300,
+                )
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@
 import asyncio
 import unittest
 from collections import deque
+from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 from importlib import import_module
 from pathlib import Path
@@ -11,7 +12,6 @@ from types import SimpleNamespace
 from unittest import mock
 
 from tests.harness import _Bot, _isolated_honeypot_modules, _operational_support, moderator_context
-from tests.test_settings_commands import _OverviewAllowedMentions, _OverviewEmbed
 
 DISCORD_EPOCH_MILLISECONDS = 1_420_070_400_000
 
@@ -166,6 +166,155 @@ class GifDetectorAnimationTests(unittest.TestCase):
                 )
 
 
+class RemoteMediaAdmissionTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        hp = stack.enter_context(_isolated_honeypot_modules(Path(directory.name)))
+        self.detector = import_module("NHCogs.honeypot.gif_detector")
+        self.cog = hp.Honeypot(_Bot(), _operational_support())
+        self.cog.config.register_guild(gif_detector_enabled=True, gif_detector_channels=[10])
+        self.cog.bot.cog_disabled_in_guild = mock.AsyncMock(return_value=False)
+        self.cog._is_protected_member = mock.AsyncMock(return_value=False)
+        self.inspect = mock.AsyncMock(return_value=True)
+        self.cog._gif_detector_remote_inspector.inspect = self.inspect
+        self.admit = stack.enter_context(mock.patch.object(self.detector, "_admit_message"))
+        self.channel = SimpleNamespace(id=10, parent_id=None, fetch_message=mock.AsyncMock())
+        self.message = SimpleNamespace(
+            id=30,
+            guild=SimpleNamespace(id=1),
+            channel=self.channel,
+            author=SimpleNamespace(id=20, bot=False),
+            webhook_id=None,
+            embeds=[],
+            attachments=[],
+            content="https://media.example.test/reaction.webp",
+        )
+
+    async def inspect_message(self):
+        await self.detector.schedule_remote_media_fallback(self.cog, self.message)
+        await asyncio.gather(*self.cog._gif_detector_tasks)
+
+    def assert_admitted(self, current):
+        self.admit.assert_awaited_once_with(
+            self.cog, current, event_source="create", evidence_source="remote_media",
+        )
+
+    async def test_animated_urls_use_the_refetched_message(self):
+        for url in (self.message.content, "https://cdn.discordapp.com/attachments/1/2/TEST.avif?hm=old"):
+            with self.subTest(url=url):
+                self.message.content = url
+                current = SimpleNamespace(**vars(self.message))
+                self.channel.fetch_message.return_value = current
+                self.admit.reset_mock()
+                self.inspect.reset_mock()
+
+                await self.inspect_message()
+
+                self.inspect.assert_awaited_once_with(url)
+                self.assert_admitted(current)
+                self.assertIs(self.admit.await_args.args[1], current)
+
+    async def test_signed_thumbnail_takes_priority_over_unsigned_url(self):
+        url = "https://cdn.discordapp.com/a/anim.webp"
+        signed = url + "?ex=future&is=issued&hm=signature"
+        self.message.content = url
+        self.message.embeds = [SimpleNamespace(
+            url=url, image=None, thumbnail=SimpleNamespace(url=signed, proxy_url=None), video=None,
+        )]
+        current = SimpleNamespace(**vars(self.message))
+        self.channel.fetch_message.return_value = current
+
+        await self.inspect_message()
+
+        self.inspect.assert_awaited_once_with(signed)
+        self.assert_admitted(current)
+
+    async def test_only_a_refreshed_signature_preserves_attachment_identity(self):
+        def attachment(url):
+            return SimpleNamespace(filename="anim.webp", content_type="image/webp", url=url, proxy_url=None)
+
+        base = "https://media.discordapp.net/a/anim.webp?format=webp&width=320"
+        original = base + "&ex=old&is=old&hm=old"
+        self.message.content = ""
+        self.message.attachments = [attachment(original)]
+        current = SimpleNamespace(**vars(self.message))
+        self.channel.fetch_message.return_value = current
+        current.attachments = [attachment(base + "&ex=new&is=new&hm=new")]
+
+        await self.inspect_message()
+        self.assert_admitted(current)
+
+        for changed in (
+            base.replace("anim.webp", "other.webp"),
+            base.replace("format=webp", "format=png"),
+            base.replace("320", "640"),
+            base.replace("anim.webp", "anim.webp;other"),
+            base + "&EX=resource-a",
+        ):
+            with self.subTest(changed=changed):
+                current.attachments = [attachment(changed)]
+                self.admit.reset_mock()
+                self.channel.fetch_message.reset_mock()
+                await self.inspect_message()
+                self.channel.fetch_message.assert_awaited_once_with(self.message.id)
+                self.admit.assert_not_awaited()
+
+    async def test_static_embed_skips_refetch_and_admission(self):
+        url = "https://media.example.test/still.webp"
+        self.message.content = ""
+        self.message.embeds = [SimpleNamespace(type="image", image=SimpleNamespace(url=url))]
+        self.inspect.return_value = False
+
+        await self.inspect_message()
+
+        self.inspect.assert_awaited_once_with(url)
+        self.channel.fetch_message.assert_not_awaited()
+        self.admit.assert_not_awaited()
+
+    async def test_edited_or_deleted_source_stops_admission_without_reporting_failure(self):
+        current = SimpleNamespace(**vars(self.message))
+        current.content = "edited away"
+        self.channel.fetch_message.return_value = current
+        self.cog._record_operational_failure = mock.AsyncMock()
+
+        await self.inspect_message()
+        self.channel.fetch_message.assert_awaited_once_with(self.message.id)
+        self.channel.fetch_message.side_effect = self.detector.discord.NotFound("deleted")
+        await self.inspect_message()
+
+        self.assertEqual(self.channel.fetch_message.await_count, 2)
+        self.admit.assert_not_awaited()
+        self.cog._record_operational_failure.assert_not_awaited()
+
+    async def test_protected_member_skips_remote_inspection(self):
+        self.cog._is_protected_member.return_value = True
+        await self.inspect_message()
+        self.inspect.assert_not_awaited()
+
+    async def test_concurrent_events_share_one_inspection(self):
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def inspect(url):
+            started.set()
+            await release.wait()
+            return False
+
+        self.inspect.side_effect = inspect
+        await self.detector.schedule_remote_media_fallback(self.cog, self.message)
+        try:
+            await asyncio.wait_for(started.wait(), timeout=2)
+            await self.detector.schedule_remote_media_fallback(self.cog, self.message)
+        finally:
+            release.set()
+            await asyncio.gather(*self.cog._gif_detector_tasks)
+
+        self.inspect.assert_awaited_once_with(self.message.content)
+
+
 class GifDetectorRuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def test_webp_fallback_is_scheduled_after_main_detection(self):
         with TemporaryDirectory() as directory:
@@ -236,564 +385,6 @@ class GifDetectorRuntimeTests(unittest.IsolatedAsyncioTestCase):
                     await cog.on_message(message)
 
                 fallback.assert_not_awaited()
-
-    async def test_animated_avif_url_uses_remote_admission_path(self):
-        with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                gif_detector = import_module("NHCogs.honeypot.gif_detector")
-                cog = honeypot.Honeypot(_Bot(), _operational_support())
-                cog.config.register_guild(
-                    gif_detector_enabled=True,
-                    gif_detector_channels=[10],
-                )
-                cog.bot.cog_disabled_in_guild = mock.AsyncMock(return_value=False)
-                cog._is_protected_member = mock.AsyncMock(return_value=False)
-                cog._gif_detector_remote_inspector.inspect = mock.AsyncMock(
-                    return_value=True
-                )
-                url = "https://cdn.discordapp.com/attachments/1/2/TEST.avif?hm=old"
-                guild = SimpleNamespace(id=1)
-                current_message = SimpleNamespace(
-                    id=30,
-                    guild=guild,
-                    channel=None,
-                    author=SimpleNamespace(id=20, bot=False),
-                    webhook_id=None,
-                    embeds=[],
-                    attachments=[],
-                    content=url,
-                )
-                channel = SimpleNamespace(
-                    id=10,
-                    parent_id=None,
-                    fetch_message=mock.AsyncMock(return_value=current_message),
-                )
-                current_message.channel = channel
-                message = SimpleNamespace(**vars(current_message))
-
-                with mock.patch.object(
-                    gif_detector,
-                    "_admit_message",
-                    new=mock.AsyncMock(),
-                ) as admit:
-                    await gif_detector.schedule_remote_media_fallback(cog, message)
-                    await asyncio.gather(*tuple(cog._gif_detector_tasks))
-
-                cog._gif_detector_remote_inspector.inspect.assert_awaited_once_with(url)
-                admit.assert_awaited_once_with(
-                    cog,
-                    current_message,
-                    event_source="create",
-                    evidence_source="remote_media",
-                )
-
-    async def test_animated_webp_fallback_reuses_existing_admission_path(self):
-        with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                gif_detector = import_module("NHCogs.honeypot.gif_detector")
-                cog = honeypot.Honeypot(_Bot(), _operational_support())
-                cog.config.register_guild(
-                    gif_detector_enabled=True,
-                    gif_detector_channels=[10],
-                )
-                cog.bot.cog_disabled_in_guild = mock.AsyncMock(return_value=False)
-                cog._is_protected_member = mock.AsyncMock(return_value=False)
-                cog._gif_detector_remote_inspector.inspect = mock.AsyncMock(
-                    return_value=True
-                )
-                guild = SimpleNamespace(id=1)
-                current_message = SimpleNamespace(
-                    id=30,
-                    guild=guild,
-                    channel=None,
-                    author=SimpleNamespace(id=20, bot=False),
-                    webhook_id=None,
-                    embeds=[],
-                    attachments=[],
-                    content="https://media.example.test/reaction.webp",
-                )
-                channel = SimpleNamespace(
-                    id=10,
-                    parent_id=None,
-                    fetch_message=mock.AsyncMock(return_value=current_message),
-                )
-                current_message.channel = channel
-                message = SimpleNamespace(
-                    id=30,
-                    guild=guild,
-                    channel=channel,
-                    author=SimpleNamespace(id=20, bot=False),
-                    webhook_id=None,
-                    embeds=[],
-                    attachments=[],
-                    content="https://media.example.test/reaction.webp",
-                )
-
-                with mock.patch.object(
-                    gif_detector,
-                    "_admit_message",
-                    new=mock.AsyncMock(),
-                ) as admit:
-                    await gif_detector.schedule_remote_media_fallback(cog, message)
-                    await asyncio.gather(*tuple(cog._gif_detector_tasks))
-
-                cog._gif_detector_remote_inspector.inspect.assert_awaited_once_with(
-                    "https://media.example.test/reaction.webp"
-                )
-                admit.assert_awaited_once_with(
-                    cog,
-                    current_message,
-                    event_source="create",
-                    evidence_source="remote_media",
-                )
-
-    async def test_webp_fallback_prioritizes_signed_discord_candidate(self):
-        with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                gif_detector = import_module("NHCogs.honeypot.gif_detector")
-                cog = honeypot.Honeypot(_Bot(), _operational_support())
-                cog.config.register_guild(
-                    gif_detector_enabled=True,
-                    gif_detector_channels=[10],
-                )
-                cog.bot.cog_disabled_in_guild = mock.AsyncMock(return_value=False)
-                cog._is_protected_member = mock.AsyncMock(return_value=False)
-                unsigned_url = "https://cdn.discordapp.com/a/anim.webp"
-                signed_url = (
-                    "https://cdn.discordapp.com/a/anim.webp"
-                    "?ex=future&is=issued&hm=signature"
-                )
-
-                async def inspect(url):
-                    return True if url == signed_url else None
-
-                cog._gif_detector_remote_inspector.inspect = mock.AsyncMock(
-                    side_effect=inspect
-                )
-                guild = SimpleNamespace(id=1)
-                embed = SimpleNamespace(
-                    url=unsigned_url,
-                    image=None,
-                    thumbnail=SimpleNamespace(url=signed_url, proxy_url=None),
-                    video=None,
-                )
-                current_message = SimpleNamespace(
-                    id=30,
-                    guild=guild,
-                    channel=None,
-                    author=SimpleNamespace(id=20, bot=False),
-                    webhook_id=None,
-                    embeds=[embed],
-                    attachments=[],
-                    content=unsigned_url,
-                )
-                channel = SimpleNamespace(
-                    id=10,
-                    parent_id=None,
-                    fetch_message=mock.AsyncMock(return_value=current_message),
-                )
-                current_message.channel = channel
-                message = SimpleNamespace(**vars(current_message))
-                message.channel = channel
-
-                with mock.patch.object(
-                    gif_detector,
-                    "_admit_message",
-                    new=mock.AsyncMock(),
-                ) as admit:
-                    await gif_detector.schedule_remote_media_fallback(cog, message)
-                    await asyncio.gather(*tuple(cog._gif_detector_tasks))
-
-                self.assertEqual(
-                    [
-                        call.args[0]
-                        for call in cog._gif_detector_remote_inspector.inspect.await_args_list
-                    ],
-                    [signed_url],
-                )
-                admit.assert_awaited_once_with(
-                    cog,
-                    current_message,
-                    event_source="create",
-                    evidence_source="remote_media",
-                )
-
-    async def test_webp_fallback_accepts_refreshed_signature_for_same_attachment(self):
-        with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                gif_detector = import_module("NHCogs.honeypot.gif_detector")
-                cog = honeypot.Honeypot(_Bot(), _operational_support())
-                cog.config.register_guild(
-                    gif_detector_enabled=True,
-                    gif_detector_channels=[10],
-                )
-                cog.bot.cog_disabled_in_guild = mock.AsyncMock(return_value=False)
-                cog._is_protected_member = mock.AsyncMock(return_value=False)
-                cog._gif_detector_remote_inspector.inspect = mock.AsyncMock(
-                    return_value=True
-                )
-                original_url = (
-                    "https://media.discordapp.net/a/anim.webp"
-                    "?format=webp&width=320&ex=old&is=old&hm=old"
-                )
-                refreshed_url = (
-                    "https://media.discordapp.net/a/anim.webp"
-                    "?format=webp&width=320&ex=new&is=new&hm=new"
-                )
-                guild = SimpleNamespace(id=1)
-                current_message = SimpleNamespace(
-                    id=30,
-                    guild=guild,
-                    channel=None,
-                    author=SimpleNamespace(id=20, bot=False),
-                    webhook_id=None,
-                    embeds=[],
-                    attachments=[
-                        SimpleNamespace(
-                            filename="anim.webp",
-                            content_type="image/webp",
-                            url=refreshed_url,
-                            proxy_url=None,
-                        )
-                    ],
-                    content="",
-                )
-                channel = SimpleNamespace(
-                    id=10,
-                    parent_id=None,
-                    fetch_message=mock.AsyncMock(return_value=current_message),
-                )
-                current_message.channel = channel
-                message = SimpleNamespace(
-                    id=30,
-                    guild=guild,
-                    channel=channel,
-                    author=SimpleNamespace(id=20, bot=False),
-                    webhook_id=None,
-                    embeds=[],
-                    attachments=[
-                        SimpleNamespace(
-                            filename="anim.webp",
-                            content_type="image/webp",
-                            url=original_url,
-                            proxy_url=None,
-                        )
-                    ],
-                    content="",
-                )
-
-                with mock.patch.object(
-                    gif_detector,
-                    "_admit_message",
-                    new=mock.AsyncMock(),
-                ) as admit:
-                    await gif_detector.schedule_remote_media_fallback(cog, message)
-                    await asyncio.gather(*tuple(cog._gif_detector_tasks))
-
-                admit.assert_awaited_once_with(
-                    cog,
-                    current_message,
-                    event_source="create",
-                    evidence_source="remote_media",
-                )
-
-    async def test_webp_fallback_rejects_changed_discord_attachment_resource(self):
-        with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                gif_detector = import_module("NHCogs.honeypot.gif_detector")
-                cog = honeypot.Honeypot(_Bot(), _operational_support())
-                cog.config.register_guild(
-                    gif_detector_enabled=True,
-                    gif_detector_channels=[10],
-                )
-                cog.bot.cog_disabled_in_guild = mock.AsyncMock(return_value=False)
-                cog._is_protected_member = mock.AsyncMock(return_value=False)
-                cog._gif_detector_remote_inspector.inspect = mock.AsyncMock(
-                    return_value=True
-                )
-                guild = SimpleNamespace(id=1)
-                current_message = SimpleNamespace(
-                    id=30,
-                    guild=guild,
-                    channel=None,
-                    author=SimpleNamespace(id=20, bot=False),
-                    webhook_id=None,
-                    embeds=[],
-                    attachments=[
-                        SimpleNamespace(
-                            filename="anim.webp",
-                            content_type="image/webp",
-                            url="",
-                            proxy_url=None,
-                        )
-                    ],
-                    content="",
-                )
-                channel = SimpleNamespace(
-                    id=10,
-                    parent_id=None,
-                    fetch_message=mock.AsyncMock(return_value=current_message),
-                )
-                current_message.channel = channel
-                message = SimpleNamespace(
-                    id=30,
-                    guild=guild,
-                    channel=channel,
-                    author=SimpleNamespace(id=20, bot=False),
-                    webhook_id=None,
-                    embeds=[],
-                    attachments=[
-                        SimpleNamespace(
-                            filename="anim.webp",
-                            content_type="image/webp",
-                            url=(
-                                "https://media.discordapp.net/a/anim.webp"
-                                "?format=webp&width=320&ex=old&is=old&hm=old"
-                            ),
-                            proxy_url=None,
-                        )
-                    ],
-                    content="",
-                )
-
-                for changed in (
-                    "https://media.discordapp.net/a/other.webp?format=webp&width=320",
-                    "https://media.discordapp.net/a/anim.webp?format=png&width=320",
-                    "https://media.discordapp.net/a/anim.webp?format=webp&width=640",
-                    "https://media.discordapp.net/a/anim.webp;other?format=webp&width=320",
-                    "https://media.discordapp.net/a/anim.webp"
-                    "?format=webp&width=320&EX=resource-a",
-                ):
-                    with self.subTest(changed=changed):
-                        current_message.attachments[0].url = changed
-                        with mock.patch.object(
-                            gif_detector,
-                            "_admit_message",
-                            new=mock.AsyncMock(),
-                        ) as admit:
-                            await gif_detector.schedule_remote_media_fallback(cog, message)
-                            await asyncio.gather(*tuple(cog._gif_detector_tasks))
-
-                        admit.assert_not_awaited()
-
-    async def test_static_webp_does_not_enter_admission_path(self):
-        with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                gif_detector = import_module("NHCogs.honeypot.gif_detector")
-                cog = honeypot.Honeypot(_Bot(), _operational_support())
-                cog.config.register_guild(
-                    gif_detector_enabled=True,
-                    gif_detector_channels=[10],
-                )
-                cog.bot.cog_disabled_in_guild = mock.AsyncMock(return_value=False)
-                cog._is_protected_member = mock.AsyncMock(return_value=False)
-                cog._gif_detector_remote_inspector.inspect = mock.AsyncMock(
-                    return_value=False
-                )
-                message = SimpleNamespace(
-                    id=30,
-                    guild=SimpleNamespace(id=1),
-                    channel=SimpleNamespace(id=10, parent_id=None),
-                    author=SimpleNamespace(id=20, bot=False),
-                    webhook_id=None,
-                    embeds=[
-                        SimpleNamespace(
-                            type="image",
-                            image=SimpleNamespace(
-                                url="https://media.example.test/still.webp"
-                            ),
-                        )
-                    ],
-                    attachments=[],
-                    content="",
-                )
-
-                with mock.patch.object(
-                    gif_detector,
-                    "_admit_message",
-                    new=mock.AsyncMock(),
-                ) as admit:
-                    await gif_detector.schedule_remote_media_fallback(cog, message)
-                    await asyncio.gather(*tuple(cog._gif_detector_tasks))
-
-                admit.assert_not_awaited()
-
-    async def test_webp_removed_during_inspection_is_not_admitted(self):
-        with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                gif_detector = import_module("NHCogs.honeypot.gif_detector")
-                cog = honeypot.Honeypot(_Bot(), _operational_support())
-                cog.config.register_guild(
-                    gif_detector_enabled=True,
-                    gif_detector_channels=[10],
-                )
-                cog.bot.cog_disabled_in_guild = mock.AsyncMock(return_value=False)
-                cog._is_protected_member = mock.AsyncMock(return_value=False)
-                cog._gif_detector_remote_inspector.inspect = mock.AsyncMock(
-                    return_value=True
-                )
-                channel = SimpleNamespace(
-                    id=10,
-                    parent_id=None,
-                    fetch_message=mock.AsyncMock(),
-                )
-                message = SimpleNamespace(
-                    id=30,
-                    guild=SimpleNamespace(id=1),
-                    channel=channel,
-                    author=SimpleNamespace(id=20, bot=False),
-                    webhook_id=None,
-                    embeds=[],
-                    attachments=[],
-                    content="https://media.example.test/reaction.webp",
-                )
-                channel.fetch_message.return_value = SimpleNamespace(
-                    id=30,
-                    guild=message.guild,
-                    channel=channel,
-                    author=message.author,
-                    webhook_id=None,
-                    embeds=[],
-                    attachments=[],
-                    content="edited away",
-                )
-
-                with mock.patch.object(
-                    gif_detector,
-                    "_admit_message",
-                    new=mock.AsyncMock(),
-                ) as admit:
-                    await gif_detector.schedule_remote_media_fallback(cog, message)
-                    await asyncio.gather(*tuple(cog._gif_detector_tasks))
-
-                admit.assert_not_awaited()
-
-    async def test_webp_deleted_during_inspection_is_not_admitted_or_reported(self):
-        with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                gif_detector = import_module("NHCogs.honeypot.gif_detector")
-                cog = honeypot.Honeypot(_Bot(), _operational_support())
-                cog.config.register_guild(
-                    gif_detector_enabled=True,
-                    gif_detector_channels=[10],
-                )
-                cog.bot.cog_disabled_in_guild = mock.AsyncMock(return_value=False)
-                cog._is_protected_member = mock.AsyncMock(return_value=False)
-                cog._gif_detector_remote_inspector.inspect = mock.AsyncMock(
-                    return_value=True
-                )
-
-                class SourceGone(Exception):
-                    pass
-
-                channel = SimpleNamespace(
-                    id=10,
-                    parent_id=None,
-                    fetch_message=mock.AsyncMock(side_effect=SourceGone()),
-                )
-                message = SimpleNamespace(
-                    id=30,
-                    guild=SimpleNamespace(id=1),
-                    channel=channel,
-                    author=SimpleNamespace(id=20, bot=False),
-                    webhook_id=None,
-                    embeds=[],
-                    attachments=[],
-                    content="https://media.example.test/reaction.webp",
-                )
-
-                with (
-                    mock.patch.object(gif_detector.discord, "NotFound", SourceGone),
-                    mock.patch.object(
-                        gif_detector,
-                        "_admit_message",
-                        new=mock.AsyncMock(),
-                    ) as admit,
-                    mock.patch.object(
-                        cog,
-                        "_record_operational_failure",
-                        new=mock.AsyncMock(),
-                    ) as report,
-                ):
-                    await gif_detector.schedule_remote_media_fallback(cog, message)
-                    await asyncio.gather(*tuple(cog._gif_detector_tasks))
-
-                admit.assert_not_awaited()
-                report.assert_not_awaited()
-
-    async def test_ineligible_webp_message_is_rejected_before_remote_inspection(self):
-        with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                gif_detector = import_module("NHCogs.honeypot.gif_detector")
-                cog = honeypot.Honeypot(_Bot(), _operational_support())
-                cog.config.register_guild(
-                    gif_detector_enabled=True,
-                    gif_detector_channels=[10],
-                )
-                cog.bot.cog_disabled_in_guild = mock.AsyncMock(return_value=False)
-                cog._is_protected_member = mock.AsyncMock(return_value=True)
-                cog._gif_detector_remote_inspector.inspect = mock.AsyncMock(
-                    return_value=True
-                )
-                message = SimpleNamespace(
-                    id=30,
-                    guild=SimpleNamespace(id=1),
-                    channel=SimpleNamespace(id=10, parent_id=None),
-                    author=SimpleNamespace(id=20, bot=False),
-                    webhook_id=None,
-                    embeds=[],
-                    attachments=[],
-                    content="https://media.example.test/reaction.webp",
-                )
-
-                await gif_detector.schedule_remote_media_fallback(cog, message)
-                await asyncio.gather(*tuple(cog._gif_detector_tasks))
-
-                cog._gif_detector_remote_inspector.inspect.assert_not_awaited()
-
-    async def test_concurrent_webp_events_share_one_remote_inspection(self):
-        with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                gif_detector = import_module("NHCogs.honeypot.gif_detector")
-                cog = honeypot.Honeypot(_Bot(), _operational_support())
-                cog.config.register_guild(
-                    gif_detector_enabled=True,
-                    gif_detector_channels=[10],
-                )
-                cog.bot.cog_disabled_in_guild = mock.AsyncMock(return_value=False)
-                cog._is_protected_member = mock.AsyncMock(return_value=False)
-                started = asyncio.Event()
-                release = asyncio.Event()
-
-                async def inspect(url):
-                    started.set()
-                    await release.wait()
-                    return False
-
-                cog._gif_detector_remote_inspector.inspect = mock.AsyncMock(
-                    side_effect=inspect
-                )
-                message = SimpleNamespace(
-                    id=30,
-                    guild=SimpleNamespace(id=1),
-                    channel=SimpleNamespace(id=10, parent_id=None),
-                    author=SimpleNamespace(id=20, bot=False),
-                    webhook_id=None,
-                    embeds=[],
-                    attachments=[],
-                    content="https://media.example.test/reaction.webp",
-                )
-
-                await gif_detector.schedule_remote_media_fallback(cog, message)
-                await started.wait()
-                await gif_detector.schedule_remote_media_fallback(cog, message)
-                release.set()
-                await asyncio.gather(*tuple(cog._gif_detector_tasks))
-
-                self.assertEqual(
-                    cog._gif_detector_remote_inspector.inspect.await_count,
-                    1,
-                )
 
     async def test_new_hit_prunes_expired_rate_state_for_its_guild(self):
         with TemporaryDirectory() as directory:
@@ -1421,98 +1012,6 @@ class GifDetectorCommandTests(unittest.IsolatedAsyncioTestCase):
                         ):
                             await command(cog, ctx, invalid)
 
-    async def test_overview_stops_at_channel_branch_and_shows_linear_message_reset(self):
-        with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                self.assertTrue(honeypot.Honeypot.gif_detector_message_set.hidden)
-                self.assertFalse(honeypot.Honeypot.gif_detector_message_reset.hidden)
-                self.assertEqual(honeypot.Honeypot.gif_detector_message.usage, "[text]")
-                cog = object.__new__(honeypot.Honeypot)
-                configure = mock.AsyncMock()
-                gif_detector = import_module("NHCogs.honeypot.gif_detector")
-                gif_detector.config_gif_detector = configure
-                channel_group = SimpleNamespace(
-                    qualified_name="honeypot gifdetector channel",
-                    signature="",
-                    short_doc="Configure tracked channels.",
-                    commands=[
-                        SimpleNamespace(
-                            qualified_name="honeypot gifdetector channel add",
-                            signature="[channel]",
-                            short_doc="Add a channel.",
-                            commands=[],
-                        ),
-                        SimpleNamespace(
-                            qualified_name="honeypot gifdetector channel remove",
-                            signature="[channel]",
-                            short_doc="Remove a channel.",
-                            commands=[],
-                        ),
-                    ],
-                )
-                message_group = SimpleNamespace(
-                    qualified_name="honeypot gifdetector message",
-                    signature="",
-                    usage="[text]",
-                    short_doc="Show or set the static GIF warning",
-                    hidden=False,
-                    commands=[
-                        SimpleNamespace(
-                            qualified_name="honeypot gifdetector message set",
-                            signature="<text>",
-                            short_doc="Set the message.",
-                            hidden=True,
-                            commands=[],
-                        ),
-                        SimpleNamespace(
-                            qualified_name="honeypot gifdetector message reset",
-                            signature="",
-                            short_doc="Reset the message.",
-                            hidden=False,
-                            commands=[],
-                        ),
-                    ],
-                )
-                ctx = SimpleNamespace(
-                    bot=SimpleNamespace(),
-                    clean_prefix="?",
-                    command=SimpleNamespace(
-                        name="gifdetector",
-                        short_doc="Configure GIF interception.",
-                        commands=[channel_group, message_group],
-                    ),
-                    guild=SimpleNamespace(default_role=object()),
-                    channel=SimpleNamespace(
-                        permissions_for=lambda role: SimpleNamespace(
-                            view_channel=False
-                        )
-                    ),
-                    send=mock.AsyncMock(),
-                )
-
-                with (
-                    mock.patch.object(honeypot.discord, "Embed", _OverviewEmbed),
-                    mock.patch.object(
-                        honeypot.discord,
-                        "AllowedMentions",
-                        _OverviewAllowedMentions,
-                    ),
-                ):
-                    await honeypot.Honeypot.gif_detector.callback(cog, ctx)
-
-                configure.assert_awaited_once_with(cog, ctx)
-                embed = ctx.send.await_args.kwargs["embed"]
-                rendered = "\n".join(field.value for field in embed.fields)
-                self.assertIn("`?honeypot gifdetector channel`", rendered)
-                self.assertNotIn("?honeypot gifdetector channel add", rendered)
-                self.assertNotIn("?honeypot gifdetector channel remove", rendered)
-                self.assertIn(
-                    "`?honeypot gifdetector message [text]` - Show or set the static GIF warning",
-                    rendered,
-                )
-                self.assertIn("?honeypot gifdetector message reset", rendered)
-                self.assertNotIn("message set", rendered)
-
     async def test_configuration_summary_shows_current_values_and_channels(self):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
@@ -1745,46 +1244,6 @@ class GifDetectorRuntimeEdgeCaseTests(unittest.IsolatedAsyncioTestCase):
                     event_source="raw-edit",
                 )
 
-    async def test_late_raw_webp_attachment_uses_its_cdn_url_as_candidate(self):
-        with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                gif_detector = import_module("NHCogs.honeypot.gif_detector")
-                cog = honeypot.Honeypot(_Bot(), _operational_support())
-                message_id = _snowflake_for(datetime.now(timezone.utc))
-                message = SimpleNamespace(
-                    id=message_id,
-                    embeds=[],
-                    attachments=[],
-                    content="",
-                )
-                payload = SimpleNamespace(
-                    message_id=message_id,
-                    data={
-                        "attachments": [
-                            {
-                                "filename": "reaction.webp",
-                                "content_type": "image/webp",
-                                "url": "https://cdn.discordapp.com/attachments/1/2/reaction",
-                            }
-                        ]
-                    },
-                    message=message,
-                )
-
-                with mock.patch.object(
-                    gif_detector,
-                    "schedule_remote_media_fallback",
-                    new=mock.AsyncMock(),
-                ) as fallback:
-                    await cog.on_raw_message_edit(payload)
-
-                fallback.assert_awaited_once_with(
-                    cog,
-                    message,
-                    candidate="https://cdn.discordapp.com/attachments/1/2/reaction",
-                    event_source="raw-edit",
-                )
-
     async def test_late_raw_animated_image_attachment_uses_extensionless_cdn_candidate(
         self,
     ):
@@ -1800,16 +1259,14 @@ class GifDetectorRuntimeEdgeCaseTests(unittest.IsolatedAsyncioTestCase):
                     content="",
                 )
                 cases = (
-                    ("reaction.avifs", "image/avif-sequence"),
-                    ("reaction.apng", "image/apng"),
+                    ("reaction.webp", "image/webp", "reaction"),
+                    ("reaction.avifs", "image/avif-sequence", "reaction.avifs.bin"),
+                    ("reaction.apng", "image/apng", "reaction.apng.bin"),
                 )
 
-                for filename, content_type in cases:
+                for filename, content_type, resource in cases:
                     with self.subTest(filename=filename):
-                        candidate = (
-                            "https://cdn.discordapp.com/attachments/1/2/"
-                            f"{filename}.bin"
-                        )
+                        candidate = f"https://cdn.discordapp.com/attachments/1/2/{resource}"
                         payload = SimpleNamespace(
                             message_id=message_id,
                             data={
@@ -1951,11 +1408,11 @@ class GifDetectorRuntimeEdgeCaseTests(unittest.IsolatedAsyncioTestCase):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
                 cog = honeypot.Honeypot(_Bot(), _operational_support())
-                cog.bot.get_channel = mock.Mock()
+                cog.bot.get_channel = mock.Mock(side_effect=AssertionError("Unexpected channel lookup"))
                 payload = SimpleNamespace(
                     guild_id=1,
                     channel_id=10,
-                    message_id=30,
+                    message_id=_snowflake_for(datetime.now(timezone.utc)),
                     data={
                         "embeds": [
                             {

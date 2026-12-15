@@ -7,23 +7,21 @@ they are grouped here rather than given a module apiece.
 import logging
 import typing
 import unittest
+from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import mock
 
-from tests.harness import _Bot, _isolated_honeypot_modules, _operational_support, moderator_context
-
-
-class _OverviewEmbed:
-    def __init__(self, *, title=None, description=None):
-        self.title = title
-        self.description = description
-        self.fields = []
-
-    def add_field(self, *, name, value, inline):
-        self.fields.append(SimpleNamespace(name=name, value=value, inline=inline))
+from tests.harness import (
+    _Bot,
+    _isolated_honeypot_modules,
+    _operational_support,
+    _OverviewEmbed,
+    moderator_context,
+    permission_context,
+)
 
 
 class _OverviewAllowedMentions:
@@ -32,43 +30,6 @@ class _OverviewAllowedMentions:
     @classmethod
     def none(cls):
         return cls.marker
-
-
-def _registered_command_tree(honeypot, root):
-    registered = [
-        value
-        for value in vars(honeypot.Honeypot).values()
-        if getattr(value, "kind", None) in {"command", "group"}
-    ]
-
-    def build(command):
-        children = [
-            build(candidate)
-            for candidate in registered
-            if getattr(candidate, "parent", None) is command
-        ]
-        doc = (command.callback.__doc__ or "").strip().splitlines()
-        signature = getattr(command, "usage", None) or getattr(command, "signature", "") or ""
-        return SimpleNamespace(
-            name=command.name,
-            qualified_name=command.qualified_name,
-            signature=signature,
-            short_doc=doc[0] if doc else "",
-            hidden=bool(getattr(command, "hidden", False)),
-            commands=children,
-        )
-
-    return build(root)
-
-
-def _leaf_command_names(command):
-    if not command.commands:
-        return [command.qualified_name]
-    return [
-        leaf
-        for child in command.commands
-        for leaf in _leaf_command_names(child)
-    ]
 
 
 class _ListSetting:
@@ -369,18 +330,14 @@ class JoinwatchSettingsFlowTests(unittest.IsolatedAsyncioTestCase):
 
 
 class JoinwatchCommandTests(unittest.IsolatedAsyncioTestCase):
-    async def test_bantimers_is_direct_joinwatch_command_and_keeps_moderator_gate(self):
+    async def test_bantimers_requires_moderator_permissions_and_private_output(self):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                root = honeypot.Honeypot.honeypot
                 command = honeypot.Honeypot.joinwatch_bantimers
                 self.assertEqual(command.qualified_name, "honeypot joinwatch bantimers")
-                self.assertIs(command.parent, honeypot.Honeypot.joinwatch)
-                self.assertEqual(root.has_permissions, {"manage_messages": True})
+                self.assertFalse(await command.can_run(permission_context(manage_messages=False)))
+                self.assertTrue(await command.can_run(permission_context(manage_messages=True)))
 
-    async def test_bantimers_rejects_public_output_before_reading_configuration(self):
-        with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
                 cog = object.__new__(honeypot.Honeypot)
                 cog.config = mock.Mock()
                 ctx = SimpleNamespace(
@@ -389,7 +346,7 @@ class JoinwatchCommandTests(unittest.IsolatedAsyncioTestCase):
                     channel=SimpleNamespace(permissions_for=lambda role: SimpleNamespace(view_channel=True)),
                     send=mock.AsyncMock(),
                 )
-                await honeypot.Honeypot.joinwatch_bantimers.callback(cog, ctx)
+                await command.callback(cog, ctx)
                 cog.config.guild.assert_not_called()
                 ctx.send.assert_awaited_once_with("Use this command in a private moderator channel")
 
@@ -447,574 +404,254 @@ class JoinwatchCommandTests(unittest.IsolatedAsyncioTestCase):
                         self.assertIn("Member cache is incomplete", output)
                         self.assertIn("manual (12)", output)
 
-    async def test_max_age_enforces_practical_upper_boundary(self):
-        with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                setting = SimpleNamespace(set=mock.AsyncMock())
-                cog = object.__new__(honeypot.Honeypot)
-                cog.config = SimpleNamespace(
-                    guild=mock.Mock(
-                        return_value=SimpleNamespace(joinwatch_min_age_hours=setting)
-                    )
-                )
-                ctx = SimpleNamespace(bot=SimpleNamespace(), guild=object(), send=mock.AsyncMock())
-
-                await honeypot.Honeypot.max_age.callback(cog, ctx, 1_000_000)
-
-                setting.set.assert_awaited_once_with(1_000_000)
-
-                setting.set.reset_mock()
-                ctx.send.reset_mock()
-
-                await honeypot.Honeypot.max_age.callback(cog, ctx, 1_000_001)
-
-                setting.set.assert_not_awaited()
-                ctx.send.assert_awaited_once_with(
-                    "Hours must be between 1 and 1000000"
-                )
-
-    async def test_max_age_rejects_zero_at_lower_boundary(self):
-        with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                setting = SimpleNamespace(set=mock.AsyncMock())
-                cog = object.__new__(honeypot.Honeypot)
-                cog.config = SimpleNamespace(
-                    guild=mock.Mock(
-                        return_value=SimpleNamespace(joinwatch_min_age_hours=setting)
-                    )
-                )
-                ctx = SimpleNamespace(bot=SimpleNamespace(), guild=object(), send=mock.AsyncMock())
-
-                await honeypot.Honeypot.max_age.callback(cog, ctx, 0)
-
-                setting.set.assert_not_awaited()
-                ctx.send.assert_awaited_once_with(
-                    "Hours must be between 1 and 1000000"
-                )
+    async def test_max_age_accepts_only_hours_in_range(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as hp:
+            cog = object.__new__(hp.Honeypot)
+            for hours in (0, 1, 1_000_000, 1_000_001):
+                with self.subTest(hours=hours):
+                    age = _ScalarSetting(24)
+                    config = SimpleNamespace(joinwatch_min_age_hours=age)
+                    cog.config = SimpleNamespace(guild=mock.Mock(return_value=config))
+                    ctx = SimpleNamespace(bot=SimpleNamespace(), guild=object(), send=mock.AsyncMock())
+                    await cog.max_age(ctx, hours)
+                    if hours in (0, 1_000_001):
+                        self.assertEqual(age.value, 24)
+                        ctx.send.assert_awaited_once_with("Hours must be between 1 and 1000000")
+                    else:
+                        self.assertEqual(age.value, hours)
 
 
 class GroupOverviewTests(unittest.IsolatedAsyncioTestCase):
-    def test_detector_categories_and_image_import_are_discoverable(self):
-        with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                tree = _registered_command_tree(honeypot, honeypot.Honeypot.honeypot)
-                leaves = _leaf_command_names(tree)
-                categories = {child.name for child in tree.commands}
-                self.assertTrue({"spam", "imagescan", "honeypot", "joinwatch"} <= categories)
-                self.assertIn(honeypot.Honeypot.imagescan_import_tp_zip.qualified_name, leaves)
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        directory = stack.enter_context(TemporaryDirectory())
+        self.hp = stack.enter_context(_isolated_honeypot_modules(Path(directory)))
+        stack.enter_context(mock.patch.object(self.hp.discord, "Embed", _OverviewEmbed))
+        stack.enter_context(mock.patch.object(self.hp.discord, "AllowedMentions", _OverviewAllowedMentions))
+        self.cog = object.__new__(self.hp.Honeypot)
 
-    async def test_channels_overview_lists_categories_and_active_prefix_commands(self):
-        with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                cog = object.__new__(honeypot.Honeypot)
-                configured = mock.AsyncMock(
-                    return_value=dict(honeypot.settings.DEFAULTS)
-                )
-                cog.config = SimpleNamespace(
-                    guild=mock.Mock(return_value=SimpleNamespace(all=configured))
-                )
-                cog._format_channel_setting = mock.Mock(
-                    return_value="Not configured"
-                )
-                cog._send_group_overview = honeypot.Honeypot._send_group_overview.__get__(
-                    cog, honeypot.Honeypot
-                )
-                ctx = SimpleNamespace(
-                    bot=SimpleNamespace(),
-                    guild=SimpleNamespace(default_role=object()),
-                    clean_prefix="??",
-                    command=_registered_command_tree(
-                        honeypot, honeypot.Honeypot.channels
-                    ),
-                    channel=SimpleNamespace(
-                        permissions_for=lambda role: SimpleNamespace(view_channel=True)
-                    ),
-                    send=mock.AsyncMock(),
-                )
+    def context(self, command, *, private=False):
+        return moderator_context(
+            guild=SimpleNamespace(id=10, default_role=object()),
+            channel=SimpleNamespace(permissions_for=lambda _: SimpleNamespace(view_channel=not private)),
+            clean_prefix="??", command=command, send=mock.AsyncMock(),
+        )
 
-                with (
-                    mock.patch.object(honeypot.discord, "Embed", _OverviewEmbed),
-                    mock.patch.object(
-                        honeypot.discord,
-                        "AllowedMentions",
-                        _OverviewAllowedMentions,
-                    ),
-                ):
-                    await honeypot.Honeypot.channels.callback(cog, ctx)
+    def rendered(self, ctx):
+        parts = []
+        for call in ctx.send.await_args_list:
+            parts.extend(call.args)
+            if "embed" in call.kwargs:
+                parts.extend(field.value for field in call.kwargs["embed"].fields)
+        return "\n".join(parts)
 
-                configured.assert_not_awaited()
-                rendered = "\n".join(
-                    field.value
-                    for call in ctx.send.await_args_list
-                    for field in call.kwargs["embed"].fields
-                )
-                self.assertIn("Current values are hidden", rendered)
-                self.assertIn(
-                    "`??honeypot channels review [channel|clear]` - Show, set, or clear the review destination",
-                    rendered,
-                )
-                self.assertIn(
-                    "`??honeypot channels daily-stats [channel|clear]` - Show, set, or clear the daily statistics destination",
-                    rendered,
-                )
-                self.assertIn(
-                    "`??honeypot channels gif-debug [channel|clear]` - Show, set, or clear the GIF diagnostics destination",
-                    rendered,
-                )
-                self.assertIn(
-                    "`??honeypot channels honeypot` - Configure channels used as honeypot detection sources",
-                    rendered,
-                )
-                self.assertIn(
-                    "`??honeypot channels gif-detector` - Configure channels monitored for GIFs",
-                    rendered,
-                )
-                self.assertNotIn("Review: Not configured", rendered)
-                self.assertNotIn("channels honeypot add", rendered)
-                self.assertNotIn("channels gif-detector remove", rendered)
+    async def test_public_channels_overview_lists_commands_without_reading_configuration(self):
+        ctx = self.context(self.hp.Honeypot.channels)
+        self.cog.config = SimpleNamespace(guild=mock.Mock(side_effect=AssertionError("Public config read")))
+        await self.cog.channels(ctx)
 
-    async def test_channels_overview_uses_names_without_repeating_channel_ids(self):
-        with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                channel = SimpleNamespace(
-                    id=77,
-                    name="automod-filter",
-                    mention="<#77>",
-                )
-                guild = SimpleNamespace(
-                    id=10,
-                    default_role=object(),
-                    get_channel=mock.Mock(
-                        side_effect=lambda channel_id: (
-                            channel if channel_id == channel.id else None
-                        )
-                    )
-                )
-                configured = dict(honeypot.settings.DEFAULTS)
-                configured["review_channel"] = channel.id
-                cog = object.__new__(honeypot.Honeypot)
-                cog.bot = SimpleNamespace(get_channel=mock.Mock(return_value=None))
-                cog.config = SimpleNamespace(
-                    guild=mock.Mock(
-                        return_value=SimpleNamespace(
-                            all=mock.AsyncMock(return_value=configured)
-                        )
-                    )
-                )
-                cog._send_group_overview = honeypot.Honeypot._send_group_overview.__get__(
-                    cog, honeypot.Honeypot
-                )
-                ctx = moderator_context(
-                    guild=guild,
-                    clean_prefix="!",
-                    command=_registered_command_tree(
-                        honeypot, honeypot.Honeypot.channels
-                    ),
-                    channel=SimpleNamespace(
-                        permissions_for=lambda role: SimpleNamespace(view_channel=False)
-                    ),
-                    send=mock.AsyncMock(),
-                )
+        rendered = self.rendered(ctx)
+        self.assertIn("Current values are hidden", rendered)
+        for invocation in (
+            "review [channel|clear]", "daily-stats [channel|clear]", "gif-debug [channel|clear]",
+            "honeypot", "gif-detector",
+        ):
+            self.assertIn(f"`??honeypot channels {invocation}`", rendered)
+        self.assertNotIn("Review: Not configured", rendered)
+        self.assertNotIn("channels honeypot add", rendered)
+        self.assertNotIn("channels gif-detector remove", rendered)
 
-                with (
-                    mock.patch.object(honeypot.discord, "Embed", _OverviewEmbed),
-                    mock.patch.object(
-                        honeypot.discord,
-                        "AllowedMentions",
-                        _OverviewAllowedMentions,
-                    ),
-                ):
-                    await honeypot.Honeypot.channels.callback(cog, ctx)
+    async def test_private_channels_overview_uses_names_without_repeating_channel_ids(self):
+        ctx = self.context(self.hp.Honeypot.channels, private=True)
+        ctx.guild.get_channel = {77: SimpleNamespace(id=77, name="automod-filter", mention="<#77>")}.get
+        settings = dict(self.hp.settings.DEFAULTS, review_channel=77)
+        self.cog.bot = SimpleNamespace(get_channel=mock.Mock(return_value=None))
+        self.cog.config = SimpleNamespace(guild=lambda _: SimpleNamespace(all=mock.AsyncMock(return_value=settings)))
+        await self.cog.channels(ctx)
 
-                rendered = "\n".join(
-                    text
-                    for call in ctx.send.await_args_list
-                    for text in (
-                        *call.args,
-                        *(
-                            field.value
-                            for field in call.kwargs.get(
-                                "embed", SimpleNamespace(fields=[])
-                            ).fields
-                        ),
-                    )
-                )
-                self.assertIn("Review: #automod-filter", rendered)
-                self.assertNotIn("<#77>", rendered)
-                self.assertNotIn("(77)", rendered)
-                self.assertIn("Destinations", rendered)
-                self.assertIn("GIF debug logging: false", rendered)
+        rendered = self.rendered(ctx)
+        self.assertIn("Review: #automod-filter", rendered)
+        self.assertNotIn("<#77>", rendered)
+        self.assertNotIn("(77)", rendered)
+        self.assertIn("Destinations", rendered)
+        self.assertIn("GIF debug logging: false", rendered)
+
+    async def test_gif_overview_stops_at_channel_branch_and_lists_message_reset(self):
+        ctx = self.context(self.hp.Honeypot.gif_detector, private=True)
+        with mock.patch.object(self.hp.gif_detector, "config_gif_detector", new_callable=mock.AsyncMock) as configure:
+            await self.cog.gif_detector(ctx)
+        configure.assert_awaited_once_with(self.cog, ctx)
+        rendered = self.rendered(ctx)
+        self.assertIn("`??honeypot gifdetector channel`", rendered)
+        self.assertNotIn("gifdetector channel add", rendered)
+        self.assertNotIn("gifdetector channel remove", rendered)
+        self.assertIn("`??honeypot gifdetector message [text]`", rendered)
+        self.assertIn("??honeypot gifdetector message reset", rendered)
+        self.assertNotIn("message set", rendered)
 
     async def test_gif_scope_paths_share_permission_validation(self):
-        with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                values = []
-                guild_config = SimpleNamespace(
-                    gif_detector_channels=_ListSetting(values)
-                )
-                cog = object.__new__(honeypot.Honeypot)
-                cog.config = SimpleNamespace(
-                    guild=mock.Mock(return_value=guild_config)
-                )
-                cog._missing_channel_permissions = mock.Mock(
-                    return_value="I need `Manage Messages` in #gifs."
-                )
-                target = SimpleNamespace(
-                    id=12,
-                    parent_id=10,
-                    parent=SimpleNamespace(id=10, mention="#gifs"),
-                    mention="#thread",
-                )
-                ctx = SimpleNamespace(
-                    bot=SimpleNamespace(),
-                    guild=object(),
-                    channel=target,
-                    send=mock.AsyncMock(),
-                )
+        honeypot = self.hp
+        values = []
+        guild_config = SimpleNamespace(
+            gif_detector_channels=_ListSetting(values)
+        )
+        cog = self.cog
+        cog.config = SimpleNamespace(
+            guild=mock.Mock(return_value=guild_config)
+        )
+        cog._missing_channel_permissions = mock.Mock(
+            return_value="I need `Manage Messages` in #gifs."
+        )
+        target = SimpleNamespace(
+            id=12,
+            parent_id=10,
+            parent=SimpleNamespace(id=10, mention="#gifs"),
+            mention="#thread",
+        )
+        ctx = SimpleNamespace(
+            bot=SimpleNamespace(),
+            guild=object(),
+            channel=target,
+            send=mock.AsyncMock(),
+        )
 
-                for command in (
-                    honeypot.Honeypot.gif_detector_channel_add,
-                    honeypot.Honeypot.channels_gif_detector_add,
+        for command in (
+            honeypot.Honeypot.gif_detector_channel_add,
+            honeypot.Honeypot.channels_gif_detector_add,
+        ):
+            with self.subTest(command=command.qualified_name):
+                with self.assertRaises(
+                    honeypot.commands.UserFeedbackCheckFailure
                 ):
-                    with self.subTest(command=command.qualified_name):
-                        with self.assertRaises(
-                            honeypot.commands.UserFeedbackCheckFailure
-                        ):
-                            await command.callback(cog, ctx, target)
+                    await command.callback(cog, ctx, target)
 
-                self.assertEqual(values, [])
-                self.assertEqual(cog._missing_channel_permissions.call_count, 2)
+        self.assertEqual(values, [])
+        self.assertEqual(cog._missing_channel_permissions.call_count, 2)
 
     async def test_deleted_channel_cleanup_clears_all_registered_references(self):
-        with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                deleted_id = 44
-                settings = {}
-                for category in honeypot.channel_routing.CHANNEL_CATEGORIES:
-                    if category.cardinality == "single":
-                        value = deleted_id if category.key == "gif_debug" else 99
-                        settings[category.config_field] = _ScalarSetting(value)
-                    else:
-                        values = (
-                            [11, deleted_id, 55, deleted_id]
-                            if category.key == "honeypot_scope"
-                            else [11, 55]
-                        )
-                        settings[category.config_field] = _ListSetting(values)
-                cog = SimpleNamespace(
-                    config=SimpleNamespace(
-                        guild=mock.Mock(return_value=SimpleNamespace(**settings))
-                    )
+        honeypot = self.hp
+        deleted_id = 44
+        settings = {}
+        for category in honeypot.channel_routing.CHANNEL_CATEGORIES:
+            if category.cardinality == "single":
+                value = deleted_id if category.key == "gif_debug" else 99
+                settings[category.config_field] = _ScalarSetting(value)
+            else:
+                values = (
+                    [11, deleted_id, 55, deleted_id]
+                    if category.key == "honeypot_scope"
+                    else [11, 55]
                 )
-                channel = SimpleNamespace(
-                    id=deleted_id,
-                    guild=SimpleNamespace(id=123),
-                )
+                settings[category.config_field] = _ListSetting(values)
+        cog = SimpleNamespace(
+            config=SimpleNamespace(
+                guild=mock.Mock(return_value=SimpleNamespace(**settings))
+            )
+        )
+        channel = SimpleNamespace(
+            id=deleted_id,
+            guild=SimpleNamespace(id=123),
+        )
 
-                await honeypot.channel_routing.clear_deleted_channel(cog, channel)
+        await honeypot.channel_routing.clear_deleted_channel(cog, channel)
 
-                self.assertIsNone(settings["gif_detector_debug_channel"].value)
-                self.assertEqual(settings["review_channel"].value, 99)
-                self.assertEqual(settings["honeypot_channels"].values, [11, 55])
-                self.assertEqual(settings["gif_detector_channels"].values, [11, 55])
-
-    async def test_public_group_shows_runtime_syntax_without_reading_config(self):
-        with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                cog = object.__new__(honeypot.Honeypot)
-                configure = mock.AsyncMock()
-                honeypot.detection.config_spam = configure
-                direct_command = SimpleNamespace(
-                    qualified_name="honeypot spam window",
-                    signature="[seconds]",
-                    short_doc="Inspect or change the detection window.",
-                )
-                nested_group = SimpleNamespace(
-                    qualified_name="honeypot spam advanced",
-                    signature="",
-                    short_doc="Advanced settings.",
-                    commands=[
-                        SimpleNamespace(
-                            qualified_name="honeypot spam advanced hidden",
-                            signature="",
-                            short_doc="Grandchild command.",
-                        )
-                    ],
-                )
-                ctx = SimpleNamespace(
-                    bot=SimpleNamespace(),
-                    clean_prefix="??",
-                    command=SimpleNamespace(
-                        name="spam",
-                        short_doc="Configure duplicate-message spam detection.",
-                        commands=[direct_command, nested_group],
-                    ),
-                    guild=SimpleNamespace(default_role=object()),
-                    channel=SimpleNamespace(
-                        permissions_for=lambda role: SimpleNamespace(view_channel=True)
-                    ),
-                    send=mock.AsyncMock(),
-                )
-
-                with (
-                    mock.patch.object(honeypot.discord, "Embed", _OverviewEmbed),
-                    mock.patch.object(
-                        honeypot.discord,
-                        "AllowedMentions",
-                        _OverviewAllowedMentions,
-                    ),
-                ):
-                    await honeypot.Honeypot.spam.callback(cog, ctx)
-
-                configure.assert_not_awaited()
-                ctx.send.assert_awaited_once()
-                kwargs = ctx.send.await_args.kwargs
-                embed = kwargs["embed"]
-                rendered = "\n".join(field.value for field in embed.fields)
-                self.assertIn("??honeypot spam window [seconds]", rendered)
-                self.assertIn("??honeypot spam advanced hidden", rendered)
-                self.assertIs(
-                    kwargs["allowed_mentions"],
-                    _OverviewAllowedMentions.marker,
-                )
+        self.assertIsNone(settings["gif_detector_debug_channel"].value)
+        self.assertEqual(settings["review_channel"].value, 99)
+        self.assertEqual(settings["honeypot_channels"].values, [11, 55])
+        self.assertEqual(settings["gif_detector_channels"].values, [11, 55])
 
     async def test_private_nested_group_reuses_parent_configuration(self):
-        with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                cog = object.__new__(honeypot.Honeypot)
-                configure = mock.AsyncMock()
-                honeypot.joinwatch_commands.config_joinwatch = configure
-                ctx = SimpleNamespace(
-                    bot=SimpleNamespace(),
-                    clean_prefix="!",
-                    command=SimpleNamespace(
-                        name="autorole",
-                        short_doc="Configure automatic young-account role assignment.",
-                        commands=[
-                            SimpleNamespace(
-                                qualified_name="honeypot joinwatch autorole timer",
-                                signature="[minutes]",
-                                short_doc="Inspect or change the timer.",
-                            )
-                        ],
-                    ),
-                    guild=SimpleNamespace(default_role=object()),
-                    channel=SimpleNamespace(
-                        permissions_for=lambda role: SimpleNamespace(view_channel=False)
-                    ),
-                    send=mock.AsyncMock(),
-                )
-
-                with (
-                    mock.patch.object(honeypot.discord, "Embed", _OverviewEmbed),
-                    mock.patch.object(
-                        honeypot.discord,
-                        "AllowedMentions",
-                        _OverviewAllowedMentions,
-                    ),
-                ):
-                    await honeypot.Honeypot.joinwatch_autorole.callback(cog, ctx)
-
-                configure.assert_awaited_once_with(cog, ctx)
-                embed = ctx.send.await_args.kwargs["embed"]
-                rendered = "\n".join(field.value for field in embed.fields)
-                self.assertIn(
-                    "!honeypot joinwatch autorole timer [minutes]",
-                    rendered,
-                )
-                self.assertNotIn("Current values are hidden", rendered)
+        ctx = self.context(self.hp.Honeypot.joinwatch_autorole, private=True)
+        with mock.patch.object(self.hp.joinwatch_commands, "config_joinwatch", new_callable=mock.AsyncMock) as configure:
+            await self.cog.joinwatch_autorole(ctx)
+        configure.assert_awaited_once_with(self.cog, ctx)
+        rendered = self.rendered(ctx)
+        self.assertIn("??honeypot joinwatch autorole timer", rendered)
+        self.assertNotIn("Current values are hidden", rendered)
 
     async def test_long_group_overview_keeps_every_command_within_embed_limits(self):
-        with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                cog = object.__new__(honeypot.Honeypot)
-                commands = [
-                    SimpleNamespace(
-                        qualified_name=f"honeypot section command-{index}",
-                        signature="<value>",
-                        short_doc="Configure a deliberately verbose command option safely.",
-                    )
-                    for index in range(100)
-                ]
-                ctx = SimpleNamespace(
-                    bot=SimpleNamespace(),
-                    clean_prefix="!",
-                    command=SimpleNamespace(
-                        name="section",
-                        short_doc="Configure a large command section.",
-                        commands=commands,
-                    ),
-                    guild=SimpleNamespace(default_role=object()),
-                    channel=SimpleNamespace(
-                        permissions_for=lambda role: SimpleNamespace(view_channel=True)
-                    ),
-                    send=mock.AsyncMock(),
-                )
+        commands = [
+            SimpleNamespace(
+                qualified_name=f"honeypot section command-{index}", signature="<value>",
+                short_doc="Configure a deliberately verbose command option safely.",
+            )
+            for index in range(100)
+        ]
+        ctx = self.context(SimpleNamespace(name="section", commands=commands))
+        await self.cog._send_group_overview(ctx)
 
-                with (
-                    mock.patch.object(honeypot.discord, "Embed", _OverviewEmbed),
-                    mock.patch.object(
-                        honeypot.discord,
-                        "AllowedMentions",
-                        _OverviewAllowedMentions,
-                    ),
-                ):
-                    await honeypot.Honeypot._send_group_overview(cog, ctx)
-
-                self.assertGreater(ctx.send.await_count, 1)
-                rendered = ""
-                for call in ctx.send.await_args_list:
-                    embed = call.kwargs["embed"]
-                    self.assertLessEqual(len(embed.fields), 25)
-                    text_length = len(embed.title or "") + len(embed.description or "")
-                    text_length += sum(
-                        len(field.name) + len(field.value) for field in embed.fields
-                    )
-                    self.assertLessEqual(text_length, 6000)
-                    rendered += "\n".join(field.value for field in embed.fields)
-                for index in range(100):
-                    self.assertIn(
-                        f"!honeypot section command-{index} <value>",
-                        rendered,
-                    )
+        self.assertGreater(ctx.send.await_count, 1)
+        for call in ctx.send.await_args_list:
+            embed = call.kwargs["embed"]
+            self.assertLessEqual(len(embed.fields), 25)
+            size = len(embed.title or "") + len(embed.description or "")
+            for field in embed.fields:
+                self.assertLessEqual(len(field.value), 1024)
+                size += len(field.name) + len(field.value)
+            self.assertLessEqual(size, 6000)
+        rendered = self.rendered(ctx)
+        for index in range(100):
+            self.assertEqual(rendered.count(f"??honeypot section command-{index} <value>"), 1)
 
     async def test_root_overview_lists_direct_categories_without_deep_commands(self):
-        with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                cog = object.__new__(honeypot.Honeypot)
-                command = _registered_command_tree(
-                    honeypot,
-                    honeypot.Honeypot.honeypot,
-                )
-                ctx = SimpleNamespace(
-                    bot=SimpleNamespace(),
-                    clean_prefix="!",
-                    command=command,
-                    guild=SimpleNamespace(default_role=object()),
-                    channel=SimpleNamespace(
-                        permissions_for=lambda role: SimpleNamespace(view_channel=True)
-                    ),
-                    send=mock.AsyncMock(),
-                )
+        ctx = self.context(self.hp.Honeypot.honeypot)
+        await self.cog.honeypot(ctx)
 
-                with (
-                    mock.patch.object(honeypot.discord, "Embed", _OverviewEmbed),
-                    mock.patch.object(
-                        honeypot.discord,
-                        "AllowedMentions",
-                        _OverviewAllowedMentions,
-                    ),
-                    mock.patch.object(
-                        honeypot.detection,
-                        "config_all",
-                        mock.AsyncMock(),
-                    ),
-                ):
-                    await honeypot.Honeypot.honeypot(cog, ctx)
-
-                rendered = "\n".join(
-                    field.value
-                    for call in ctx.send.await_args_list
-                    for field in call.kwargs["embed"].fields
-                )
-                descriptions = "\n".join(
-                    call.kwargs["embed"].description or ""
-                    for call in ctx.send.await_args_list
-                )
-                direct_names = [child.qualified_name for child in command.commands]
-                deep_names = [
-                    leaf
-                    for child in command.commands
-                    for leaf in _leaf_command_names(child)
-                    if leaf not in direct_names
-                ]
-                self.assertGreater(len(deep_names), 0)
-                for qualified_name in direct_names:
-                    self.assertIn(f"!{qualified_name}", rendered)
-                for qualified_name in deep_names:
-                    self.assertNotIn(f"!{qualified_name}", rendered)
-                self.assertIn("Run a category below", descriptions)
+        rendered = self.rendered(ctx)
+        categories = {child.name for child in ctx.command.commands}
+        self.assertTrue({"spam", "imagescan", "honeypot", "joinwatch"} <= categories)
+        for child in ctx.command.commands:
+            self.assertIn(f"??{child.qualified_name}", rendered)
+            for nested in child.commands:
+                self.assertNotIn(f"??{nested.qualified_name}", rendered)
+        self.assertIn("Run a category below", ctx.send.await_args.kwargs["embed"].description)
 
     async def test_stats_leaf_command_renders_public_safety_counts(self):
-        with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                self.assertEqual(
-                    honeypot.Honeypot.honeypot_stats.qualified_name,
-                    "honeypot stats show",
-                )
-                cog = object.__new__(honeypot.Honeypot)
-                cog.config = SimpleNamespace(
-                    guild=lambda _guild: SimpleNamespace(
-                        stats=mock.AsyncMock(return_value={
-                            "detections": 7,
-                            "kicked": 2,
-                            "banned": 3,
-                            "reviewed": 4,
-                            "joinwatch_auto_roles": 5,
-                            "joinwatch_auto_role_punishments": 6,
-                        })
-                    )
-                )
-                ctx = SimpleNamespace(bot=SimpleNamespace(), guild=object(), send=mock.AsyncMock())
+        honeypot = self.hp
+        self.assertEqual(
+            honeypot.Honeypot.honeypot_stats.qualified_name,
+            "honeypot stats show",
+        )
+        cog = self.cog
+        cog.config = SimpleNamespace(
+            guild=lambda _guild: SimpleNamespace(
+                stats=mock.AsyncMock(return_value={
+                    "detections": 7,
+                    "kicked": 2,
+                    "banned": 3,
+                    "reviewed": 4,
+                    "joinwatch_auto_roles": 5,
+                    "joinwatch_auto_role_punishments": 6,
+                })
+            )
+        )
+        ctx = SimpleNamespace(bot=SimpleNamespace(), guild=object(), send=mock.AsyncMock())
 
-                await honeypot.Honeypot.honeypot_stats.callback(cog, ctx)
+        await honeypot.Honeypot.honeypot_stats.callback(cog, ctx)
 
-                rendered = ctx.send.await_args.args[0]
-                self.assertIn("Detected activity: 7", rendered)
-                self.assertIn("Moderation actions: 5", rendered)
-                self.assertIn("Sent for review: 4", rendered)
-                self.assertIn("Automated protections: 11", rendered)
+        rendered = ctx.send.await_args.args[0]
+        self.assertIn("Detected activity: 7", rendered)
+        self.assertIn("Moderation actions: 5", rendered)
+        self.assertIn("Sent for review: 4", rendered)
+        self.assertIn("Automated protections: 11", rendered)
 
-    async def test_every_applicable_bare_group_sends_an_overview(self):
-        with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                cog = object.__new__(honeypot.Honeypot)
-                groups = sorted(
-                    (
-                        value
-                        for value in vars(honeypot.Honeypot).values()
-                        if getattr(value, "kind", None) == "group"
-                        and value is not honeypot.Honeypot.channels
-                        and value is not honeypot.Honeypot.gif_detector_message
-                    ),
-                    key=lambda group: group.qualified_name,
-                )
-                with (
-                    mock.patch.object(honeypot.discord, "Embed", _OverviewEmbed),
-                    mock.patch.object(
-                        honeypot.discord,
-                        "AllowedMentions",
-                        _OverviewAllowedMentions,
-                    ),
-                ):
-                    for group in groups:
-                        with self.subTest(group=group.qualified_name):
-                            ctx = SimpleNamespace(
-                                bot=SimpleNamespace(),
-                                clean_prefix="!",
-                                command=SimpleNamespace(
-                                    name=group.name,
-                                    short_doc="Group purpose.",
-                                    commands=[
-                                        SimpleNamespace(
-                                            qualified_name=(
-                                                f"{group.qualified_name} child"
-                                            ),
-                                            signature="",
-                                            short_doc="Child purpose.",
-                                        )
-                                    ],
-                                ),
-                                guild=SimpleNamespace(default_role=object()),
-                                channel=SimpleNamespace(
-                                    permissions_for=lambda role: SimpleNamespace(
-                                        view_channel=True
-                                    )
-                                ),
-                                send=mock.AsyncMock(),
-                            )
-
-                            await group.callback(cog, ctx)
-
-                            ctx.send.assert_awaited_once()
-                            self.assertIn("embed", ctx.send.await_args.kwargs)
+    async def test_public_groups_render_registered_commands_without_reading_settings(self):
+        hp = self.hp.Honeypot
+        self.cog.config = SimpleNamespace(guild=mock.Mock(side_effect=AssertionError("Public config read")))
+        for group in hp.__cog_commands__:
+            if group.kind != "group" or group in (hp.honeypot, hp.channels, hp.gif_detector_message):
+                continue
+            with self.subTest(group=group.qualified_name):
+                ctx = self.context(group)
+                await group.callback(self.cog, ctx)
+                ctx.send.assert_awaited_once()
+                self.assertIs(ctx.send.await_args.kwargs["allowed_mentions"], _OverviewAllowedMentions.marker)
+                rendered = self.rendered(ctx)
+                if group is hp.debug_imagescan:
+                    self.assertIn("??honeypot debug imagescan importtpzip", rendered)
+                for child in group.commands:
+                    if not child.hidden:
+                        self.assertIn(f"??{child.qualified_name}", rendered)
+                    else:
+                        self.assertNotIn(f"??{child.qualified_name}", rendered)

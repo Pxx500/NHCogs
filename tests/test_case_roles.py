@@ -210,51 +210,6 @@ class CaseRoleTests(CaseExpiryTestCase):
                     )
                 )
 
-    async def test_terminal_case_fences_late_role_apply(self):
-        with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                now = datetime.now(timezone.utc)
-                cog = honeypot.Honeypot(_Bot(), _operational_support())
-                appended = self._append_case(honeypot, cog, now)
-                role = SimpleNamespace(id=77)
-                member = SimpleNamespace(
-                    roles=[], add_roles=mock.AsyncMock(), id=appended.case.user_id
-                )
-                guild = SimpleNamespace(
-                    id=appended.case.guild_id,
-                    get_member=lambda user_id: member,
-                    get_role=lambda role_id: role,
-                )
-                cog.bot.get_guild = lambda guild_id: guild
-                operation = cog._case_store.ensure_operation(
-                    appended.case.case_id,
-                    "role_apply",
-                    f"role-apply:{appended.case.case_id}:{role.id}",
-                )
-                running = cog._case_store.claim_operation(operation.operation_id, now)
-                lease = cog._case_store.claim_resolution(
-                    appended.case.case_id, now + timedelta(seconds=1)
-                )
-                self.assertTrue(
-                    cog._case_store.finish_resolution(
-                        lease,
-                        honeypot.CaseStatus.EXPIRED,
-                        "expired",
-                        None,
-                        now + timedelta(seconds=1),
-                    )
-                )
-
-                await cog._execute_detection_case_operation(running, now)
-
-                member.add_roles.assert_not_awaited()
-                stored = next(
-                    item
-                    for item in cog._case_store.get_case(appended.case.case_id).operations
-                    if item.operation_id == operation.operation_id
-                )
-                self.assertEqual(stored.result, "case_terminal")
-
     async def test_role_apply_compensates_when_case_resolves_during_discord_add(self):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
