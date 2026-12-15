@@ -175,6 +175,10 @@ class SanctionTests(IsolatedAsyncioTestCase):
         self.assertEqual(await self.execute("warning", "next"), 9440)
         self.assertTrue(await self.history.delete_case(detail, 21, "Test"))
         self.assertFalse(await self.history.member_cases(10, 43, "warn"))
+        await self.history.delete_user_data(42, requester="discord_deleted_user")
+        deleted = await self.history.case_detail(10, number, deleted=True)
+        self.assertEqual(deleted["events"][-1]["event_type"], "deleted")
+        self.assertIsNone(deleted["events"][-1]["reason"])
 
     async def test_massban_recovers_in_one_case_with_independent_unbans_and_statistics(self):
         group = "massban:100"

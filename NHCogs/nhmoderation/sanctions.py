@@ -390,7 +390,7 @@ class Sanctions:
         now = time()
         for target_id, request_id in requests.items():
             try:
-                member = await resolve_member(self.cog.bot, guild, target_id)
+                member = await resolve_member(self.cog.bot, guild, target_id, priority=Priority.REPLY)
                 if member is None and members_only:
                     continue
                 await check_hierarchy(
@@ -407,6 +407,8 @@ class Sanctions:
         return await self._commit_warnings(guild, decisions)
 
     async def unwarn_group(self, ctx, number, target_ids, reason):
+        if not self.enabled(ctx.guild.id):
+            raise commands.UserFeedbackCheckFailure(text("not_ready"))
         case = await self.cog.history.case_detail(ctx.guild.id, number)
         if not case or case["action"] != "warning" or not case.get("members"):
             raise commands.UserFeedbackCheckFailure(text("not_warning"))
@@ -416,7 +418,7 @@ class Sanctions:
         decisions = []
         now = time()
         for target_id in target_ids:
-            member = await resolve_member(self.cog.bot, ctx.guild, target_id)
+            member = await resolve_member(self.cog.bot, ctx.guild, target_id, priority=Priority.REPLY)
             await check_hierarchy(self.cog.bot, ctx.guild, ctx.author, member or discord.Object(id=target_id))
             decisions.append(Decision(
                 ctx.guild.id, f"command:{ctx.message.id}:{target_id}", target_id, ctx.author.id, "unwarned",

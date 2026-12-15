@@ -855,9 +855,9 @@ class ModerationStore:
                 db.execute(
                     """INSERT INTO moderation_publications
                        (event_id, guild_id, number, kind, channel_id, state, desired_revision)
-                       SELECT ?, guild_id, number, 'reason', channel_id,
-                              CASE WHEN channel_id IS NULL THEN 'paused' ELSE 'creating' END, 1
-                       FROM moderation_publications WHERE guild_id = ? AND number = ? AND kind = 'original'""",
+                       SELECT ?, guild_id, number, 'reason', channel_id, 'creating', 1
+                       FROM moderation_publications WHERE guild_id = ? AND number = ? AND kind = 'original'
+                         AND channel_id IS NOT NULL AND state NOT IN ('post_failed','missing','absent')""",
                     (recorded.lastrowid, guild_id, number),
                 )
             else:
@@ -1075,7 +1075,7 @@ class ModerationStore:
             connection.execute(
                 """UPDATE moderation_case_events SET reason = NULL, previous_reason = NULL
                    WHERE event_id IN (SELECT lifted_event_id FROM moderation_case_members WHERE target_id = ?)
-                      OR (event_type IN ('warning','ban','reason') AND (guild_id, number) IN (
+                      OR (event_type IN ('warning','ban','reason','deleted') AND (guild_id, number) IN (
                           SELECT guild_id, case_number FROM moderation_case_members WHERE target_id = ?))""",
                 (user_id, user_id),
             )

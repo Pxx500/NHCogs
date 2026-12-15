@@ -294,6 +294,31 @@ class RemovalCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(detail["status"], "active")
         self.assertFalse(await self.cog.history.member_cases(10, SECOND, "ban"))
 
+    async def test_group_unwarn_checks_setup_and_case_before_parsing_target(self):
+        ctx = await self.group_context()
+        await self.invoke("massban", ctx, f"{FIRST} {SECOND} Raid")
+        for args in ("9535", "9535 Appeal"):
+            await self.invoke("unwarn", ctx, args)
+            self.assertEqual(ctx.send.await_args.args[0], self.module.case_text("not_warning"))
+        self.cog.cases_active = False
+        with patch.object(self.cog.history, "case_detail") as lookup:
+            await self.invoke("unwarn", ctx, "9535 all")
+            lookup.assert_not_awaited()
+        self.assertEqual(ctx.send.await_args.args[0], self.module.case_text("not_ready"))
+
+    async def test_group_reason_waits_for_original_and_avoids_orphaned_updates(self):
+        ctx = await self.group_context()
+        await self.invoke("masswarn", ctx, f"{FIRST} {SECOND} Spam")
+        await self.invoke("reason", ctx, "9535 Raid")
+        self.assertIn("post update", ctx.send.await_args.args[0])
+        original, correction = await self.cog.history.pending_publications()
+        publisher = self.cog.case_publications
+        self.assertIsNone(await publisher._current_case(ctx.guild, correction))
+        await self.cog.history.finish_publication(original, "post_failed")
+        self.assertEqual(await publisher._create(ctx.guild, correction), "missing")
+        await self.invoke("reason", ctx, "9535 Updated")
+        self.assertIn("no original post", ctx.send.await_args.args[0])
+
     async def test_group_command_usage_through_parser(self):
         for command, expected in (("masswarn", "<users...> [points] [reason]"), ("case", "<case_id> [user]"),
                                   ("unwarn", "<case_id> <user|all> [reason]")):
@@ -335,6 +360,18 @@ class RemovalCommandTests(unittest.IsolatedAsyncioTestCase):
         self.cog.sanctions.execute.assert_not_awaited()
         self.assertIn("couldn't check", ctx.send.await_args.args[0])
         self.assertNotIn("Synthetic API response", ctx.send.await_args.args[0])
+
+    async def test_flag_preview_lookup_uses_reply_priority_and_handles_rate_limits(self):
+        ctx = self.context(private=True)
+        self.cog.bot = ctx.bot
+        post = SimpleNamespace(voters=AsyncMock(return_value={SECOND}))
+        ctx.guild.fetch_member.side_effect = self.module.discord.RateLimited(1)
+        gate = self.removal.for_bot(ctx.bot)
+        with patch.object(gate, "run", wraps=gate.run) as scheduled:
+            with self.assertRaisesRegex(self.module.commands.UserFeedbackCheckFailure, "couldn't check"):
+                await self.module.reaction_review.eligible_members(self.cog, ctx.guild, ctx.author, post)
+        scheduled.assert_awaited_once_with(self.removal.Priority.REPLY, ctx.guild.fetch_member, SECOND)
+        self.cog.sanctions.execute.assert_not_awaited()
 
     async def test_cache_miss_resolves_current_member_at_enforcement_priority(self):
         ctx = self.context()

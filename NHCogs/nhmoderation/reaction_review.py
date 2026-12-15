@@ -70,7 +70,7 @@ class FlaggedPost:
 async def eligible_members(cog, guild, actor, post):
     eligible = []
     for user_id in sorted(await post.voters(cog, guild)):
-        member = await resolve_member(cog.bot, guild, user_id)
+        member = await resolve_member(cog.bot, guild, user_id, priority=Priority.REPLY)
         if member is None:
             continue
         try:
@@ -93,29 +93,35 @@ async def show_preview(cog, guild, actor, post, reason, *, ctx=None, interaction
     preview = text("preview", count=len(members), emoji=post.emoji, url=url, reason=reason)
     mentions = " ".join(f"<@{member_id}>" for member_id in members)
     pages = list(pack([f"{preview}\n{mentions}"]))
-    view = WarningPrompt(cog, post, reason, members, guild_id=guild.id, channel_id=channel_id, actor_id=actor.id)
-    for index, content in enumerate(pages):
-        controls = view if index == len(pages) - 1 else None
+
+    async def send_page(content, **kwargs):
         if not staff_channel(cog, guild, channel_id, actor.id):
             raise commands.UserFeedbackCheckFailure(text("denied"))
         if ctx:
-            view.prompt = await send_private_reply(
-                ctx, content, view=controls, allowed_mentions=NO_MENTIONS, suppress_embeds=True,
-            )
-        else:
-            view.prompt = await send_followup(
-                interaction, content, view=controls, allowed_mentions=NO_MENTIONS,
-                ephemeral=True, suppress_embeds=True, wait=True,
-            )
+            return await send_private_reply(ctx, content, allowed_mentions=NO_MENTIONS, suppress_embeds=True, **kwargs)
+        return await send_followup(
+            interaction, content, allowed_mentions=NO_MENTIONS, ephemeral=True, suppress_embeds=True, wait=True, **kwargs,
+        )
+
+    for content in pages[:-1]:
+        await send_page(content)
+    view = WarningPrompt(cog, post, reason, members, guild_id=guild.id, channel_id=channel_id,
+                         actor_id=actor.id, ephemeral=interaction is not None)
+    try:
+        view.prompt = await send_page(pages[-1], view=view)
+    finally:
+        if view.prompt is None:
+            view.stop()
 
 
 class WarningPrompt(discord.ui.View):
-    def __init__(self, cog, post, reason, members, *, guild_id, channel_id, actor_id):
+    def __init__(self, cog, post, reason, members, *, guild_id, channel_id, actor_id, ephemeral):
         super().__init__(timeout=60)
         self.cog = cog
         self.guild_id = guild_id
         self.channel_id = channel_id
         self.actor_id = actor_id
+        self.ephemeral = ephemeral
         self.post = post
         self.reason = reason
         self.members = members
@@ -184,13 +190,17 @@ class WarningPrompt(discord.ui.View):
 
     async def on_timeout(self):
         self.closed = True
-        if self.prompt:
-            try:
-                await for_bot(self.cog.bot).run_message(
-                    Priority.REPLY, self.channel_id, self.prompt.edit, content=text("expired"), view=None,
-                )
-            except discord.NotFound:
-                pass
+        if self.prompt is None:
+            return
+        gate = for_bot(self.cog.bot)
+        try:
+            if self.ephemeral:
+                await gate.run_interaction_reply(self.prompt.edit, content=text("expired"), view=None)
+            else:
+                await gate.run_message(Priority.REPLY, self.channel_id, self.prompt.edit, content=text("expired"), view=None)
+        except (discord.HTTPException, discord.RateLimited):
+            # Controls have already expired even if Discord cannot update the message
+            pass
 
     async def on_error(self, interaction, error, item):
         await self.cog._report_background_error(interaction.guild, "warn reaction flags", error)
@@ -308,7 +318,7 @@ class ReactionAlertView(discord.ui.View):
                 await show_preview(cog, guild, actor, replace(post, alert_id=None), text("reason"), interaction=interaction)
         except commands.UserFeedbackCheckFailure as error:
             await send_followup(interaction, str(error), ephemeral=True, allowed_mentions=NO_MENTIONS)
-        except discord.HTTPException:
+        except (discord.HTTPException, discord.RateLimited):
             await send_followup(interaction, text("unreadable"), ephemeral=True)
 
     async def on_error(self, interaction, error, item):

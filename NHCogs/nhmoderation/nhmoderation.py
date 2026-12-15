@@ -2692,9 +2692,15 @@ class NHModeration(commands.Cog):
     @commands.has_permissions(manage_messages=True)
     @message_doc("nhmoderation.help.unwarn")
     async def unwarn(self, ctx: commands.Context, case_id: str, *, reason: str = "") -> None:
+        if not self.sanctions.enabled(ctx.guild.id):
+            raise commands.UserFeedbackCheckFailure(case_text("not_ready"))
         number = _case_number(case_id)
         case = await self.history.case_detail(ctx.guild.id, number)
         if case and case.get("members"):
+            if case["action"] != "warning":
+                raise commands.UserFeedbackCheckFailure(case_text("not_warning"))
+            if case["status"] != "active":
+                raise commands.UserFeedbackCheckFailure(case_text("no_active"))
             parts = reason.split(maxsplit=1)
             if not parts:
                 raise commands.UserFeedbackCheckFailure(case_text("group_unwarn", prefix=ctx.clean_prefix, number=number))
@@ -2786,8 +2792,9 @@ class NHModeration(commands.Cog):
             if not await self.history.correct_reason(case, ctx.author.id, reason):
                 raise commands.UserFeedbackCheckFailure(case_text("changed"))
         self.case_publications.wake()
-        post = next((p for p in case["publications"] if p["number"] == number), None)
-        if not post or not post["channel_id"] or not post["message_id"]:
+        post = case_messages.original_post(case, number)
+        pending_group = case.get("members") and post and post["state"] in ("creating", "sending", "uncertain")
+        if not post or not post["channel_id"] or not (post["message_id"] or pending_group):
             status = "reason_missing"
         elif post["channel_id"] != await self.transparency_channel_id(ctx.guild):
             status = "reason_paused"

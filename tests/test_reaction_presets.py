@@ -200,6 +200,27 @@ class ReactionPresetTests(unittest.IsolatedAsyncioTestCase):
             alert.edit.assert_awaited_once()
             self.assertIn("already been reviewed", interaction.followup.send.await_args.args[0])
 
+    async def test_long_false_positive_preview_only_attaches_buttons_to_last_followup(self):
+        with loaded_nhmoderation() as module:
+            cog, _, staff, perms, interaction = await self._review_world(module)
+            perms.manage_messages = True
+            review = module.reaction_review
+            members = list(range(125000000000000001, 125000000000000151))
+            with mock.patch.object(review, "eligible_members", return_value=members):
+                await staff.send.await_args.kwargs["view"].children[1].callback(interaction)
+            pages = interaction.followup.send.await_args_list
+            self.assertGreater(len(pages), 1)
+            self.assertTrue(all("view" not in page.kwargs for page in pages[:-1]))
+            self.assertTrue(all(page.kwargs["ephemeral"] and len(page.args[0]) <= 2000 for page in pages))
+            prompt = pages[-1].kwargs["view"]
+            gate = mock.Mock(run_interaction_reply=mock.AsyncMock())
+            with mock.patch.object(review, "for_bot", return_value=gate):
+                await prompt.on_timeout()
+            gate.run_interaction_reply.assert_awaited_once_with(
+                interaction.followup.send.return_value.edit, content=review.text("expired"), view=None,
+            )
+            cog.sanctions.execute.assert_not_awaited()
+
     async def test_valid_report_closes_the_alert_without_reading_reactions(self):
         with loaded_nhmoderation() as module:
             cog, channel, _, perms, interaction = await self._review_world(module)

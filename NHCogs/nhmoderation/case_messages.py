@@ -295,12 +295,15 @@ def _event_fields(bot, guild, event):
         yield text("new_until"), _deadline(event["expires_at"]), True
 
 
+def original_post(case, number):
+    return next((p for p in case["publications"] if p["number"] == number and p["kind"] == "original"), None)
+
+
 def _original_link(case, post):
-    for original in case["publications"]:
-        if (original["number"] == post["number"] and original["kind"] == "original"
-                and original["channel_id"] == post["channel_id"] and original["message_id"]
-                and original["state"] not in ("absent", "missing")):
-            return f"https://discord.com/channels/{post['guild_id']}/{post['channel_id']}/{original['message_id']}"
+    original = original_post(case, post["number"])
+    if (original and original["channel_id"] == post["channel_id"] and original["message_id"]
+            and original["state"] not in ("absent", "missing")):
+        return f"https://discord.com/channels/{post['guild_id']}/{post['channel_id']}/{original['message_id']}"
     return None
 
 

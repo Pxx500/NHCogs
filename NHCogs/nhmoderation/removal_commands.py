@@ -99,17 +99,17 @@ async def resolve_target(ctx: commands.Context, user_id: int, action: str) -> di
     raise commands.UserFeedbackCheckFailure(message("removal.member_required"))
 
 
-async def resolve_member(bot, guild, user_id: int) -> discord.Member | None:
+async def resolve_member(bot, guild, user_id: int, *, priority=Priority.ENFORCEMENT) -> discord.Member | None:
     member = guild.get_member(user_id)
     if member is not None:
         return member
     try:
-        return await for_bot(bot).run(Priority.ENFORCEMENT, guild.fetch_member, user_id)
+        return await for_bot(bot).run(priority, guild.fetch_member, user_id)
     except discord.NotFound as error:
         if error.code == UNKNOWN_MEMBER_CODE:
             return None
         raise commands.UserFeedbackCheckFailure(message("removal.member_lookup_failed")) from error
-    except discord.HTTPException as error:
+    except (discord.HTTPException, discord.RateLimited) as error:
         raise commands.UserFeedbackCheckFailure(message("removal.member_lookup_failed")) from error
 
 
