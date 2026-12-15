@@ -406,19 +406,19 @@ class JoinwatchCommandTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_max_age_accepts_only_hours_in_range(self):
         with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as hp:
-            age = _ScalarSetting(24)
             cog = object.__new__(hp.Honeypot)
-            cog.config = SimpleNamespace(guild=lambda _: SimpleNamespace(joinwatch_min_age_hours=age))
-            ctx = SimpleNamespace(bot=SimpleNamespace(), guild=object(), send=mock.AsyncMock())
-            for hours in (1, 1_000_000):
-                await cog.max_age(ctx, hours)
-                self.assertEqual(age.value, hours)
-            for hours in (0, 1_000_001):
+            for hours in (0, 1, 1_000_000, 1_000_001):
                 with self.subTest(hours=hours):
-                    ctx.send.reset_mock()
+                    age = _ScalarSetting(24)
+                    config = SimpleNamespace(joinwatch_min_age_hours=age)
+                    cog.config = SimpleNamespace(guild=mock.Mock(return_value=config))
+                    ctx = SimpleNamespace(bot=SimpleNamespace(), guild=object(), send=mock.AsyncMock())
                     await cog.max_age(ctx, hours)
-                    self.assertEqual(age.value, 1_000_000)
-                    ctx.send.assert_awaited_once_with("Hours must be between 1 and 1000000")
+                    if hours in (0, 1_000_001):
+                        self.assertEqual(age.value, 24)
+                        ctx.send.assert_awaited_once_with("Hours must be between 1 and 1000000")
+                    else:
+                        self.assertEqual(age.value, hours)
 
 
 class GroupOverviewTests(unittest.IsolatedAsyncioTestCase):

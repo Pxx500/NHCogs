@@ -76,7 +76,9 @@ class ConsoleDumpCommandTests(unittest.IsolatedAsyncioTestCase):
     async def test_missing_or_invalid_arguments_show_usage_without_reading_logs(self):
         with TemporaryDirectory() as directory, _isolated_console_dump_modules(Path(directory)) as console_dump:
             cog = console_dump.ConsoleDump(_Bot(), _operational_support())
-            cog._console_log_buffer = SimpleNamespace(snapshot=mock.Mock())
+            cog._console_log_buffer = SimpleNamespace(
+                snapshot=mock.Mock(side_effect=AssertionError("Read logs before validating arguments"))
+            )
             for args in ((), ("other", "1"), ("bot", "0"), ("honeypot", "25"), ("bot", "one"), ("bot", "1", "verbose")):
                 with self.subTest(args=args):
                     ctx = self._context(console_dump)
@@ -85,7 +87,6 @@ class ConsoleDumpCommandTests(unittest.IsolatedAsyncioTestCase):
                     usage = ctx.send.await_args.args[0]
                     self.assertIn("consoledump <bot|honeypot> <hours 1-24>", usage)
                     self.assertIn("Level", usage)
-            cog._console_log_buffer.snapshot.assert_not_called()
 
     async def test_command_rejects_unauthorized_public_and_non_text_destinations(self):
         cases = (
