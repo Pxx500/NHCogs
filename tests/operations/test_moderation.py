@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import mock
 
+from tests import detection_case_fixtures as cases
 from tests.harness import _isolated_honeypot_modules, _operational_support
 from tests.honeypot_sanction_fakes import SanctionBot, unknown_member
 
@@ -97,75 +98,24 @@ class ModerationActionHandlerTests(unittest.IsolatedAsyncioTestCase):
         return operation, claimed
 
     @staticmethod
-    def _handler_context(honeypot, cog, claimed, now):
-        return honeypot.OperationContext(
-            operation=claimed,
-            snapshot=cog._case_store.get_case(claimed.case_id),
-            lease=honeypot.OperationLease(
-                operation_id=claimed.operation_id,
-                claim_token=claimed.claim_token,
-            ),
-            now=now,
-        )
-
-    @staticmethod
     def _handler(honeypot):
         operations = import_module("NHCogs.honeypot.operations")
         return operations.OperationHandlerRegistry().resolve(
             honeypot.OperationType.MODERATION_ACTION
         )
 
-    @staticmethod
-    def _persisted_operation(cog, case_id, operation_id):
-        snapshot = cog._case_store.get_case(case_id)
-        return next(
-            operation
-            for operation in snapshot.operations
-            if operation.operation_id == operation_id
-        )
-
-    async def test_dry_run_ban_returns_exact_planned_result(self):
-        with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                now = datetime.now(timezone.utc)
-                cog = honeypot.Honeypot(SanctionBot(), _operational_support())
-                cog.config = _Config({"dry_run": True})
-                appended = self._append_case(
-                    honeypot, cog, now, honeypot.ActionIntent.BAN
-                )
-                _, claimed = self._claim_moderation(
-                    honeypot, cog, appended, now
-                )
-                handler = self._handler(honeypot)
-
-                self.assertIsNotNone(handler)
-                outcome = await handler(
-                    cog,
-                    self._handler_context(honeypot, cog, claimed, now),
-                )
-
-                self.assertEqual(outcome.result, "planned_ban")
-
-    async def test_dry_run_kick_returns_exact_planned_result(self):
-        with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                now = datetime.now(timezone.utc)
-                cog = honeypot.Honeypot(SanctionBot(), _operational_support())
-                cog.config = _Config({"dry_run": True})
-                appended = self._append_case(
-                    honeypot, cog, now, honeypot.ActionIntent.KICK
-                )
-                _, claimed = self._claim_moderation(
-                    honeypot, cog, appended, now
-                )
-                handler = self._handler(honeypot)
-
-                outcome = await handler(
-                    cog,
-                    self._handler_context(honeypot, cog, claimed, now),
-                )
-
-                self.assertEqual(outcome.result, "planned_kick")
+    async def test_dry_run_returns_the_planned_moderation_action(self):
+        for action, expected in (("BAN", "planned_ban"), ("KICK", "planned_kick")):
+            with self.subTest(action=action), TemporaryDirectory() as directory:
+                with _isolated_honeypot_modules(Path(directory)) as hp:
+                    now = datetime.now(timezone.utc)
+                    cog = hp.Honeypot(SanctionBot(), _operational_support())
+                    cog.config = _Config({"dry_run": True})
+                    appended = self._append_case(hp, cog, now, hp.ActionIntent[action])
+                    _, claimed = self._claim_moderation(hp, cog, appended, now)
+                    handler = self._handler(hp)
+                    outcome = await handler(cog, cases.handler_context(hp, cog, claimed, now))
+                    self.assertEqual(outcome.result, expected)
 
     async def test_missing_source_raises_exact_error(self):
         with TemporaryDirectory() as directory:
@@ -180,7 +130,7 @@ class ModerationActionHandlerTests(unittest.IsolatedAsyncioTestCase):
                     honeypot, cog, appended, now
                 )
                 handler = self._handler(honeypot)
-                context = self._handler_context(honeypot, cog, claimed, now)
+                context = cases.handler_context(honeypot, cog, claimed, now)
                 context = replace(
                     context,
                     snapshot=replace(context.snapshot, messages=()),
@@ -215,7 +165,7 @@ class ModerationActionHandlerTests(unittest.IsolatedAsyncioTestCase):
                 ):
                     await handler(
                         cog,
-                        self._handler_context(honeypot, cog, claimed, now),
+                        cases.handler_context(honeypot, cog, claimed, now),
                     )
 
     async def test_missing_guild_raises_exact_error(self):
@@ -238,7 +188,7 @@ class ModerationActionHandlerTests(unittest.IsolatedAsyncioTestCase):
                 ):
                     await handler(
                         cog,
-                        self._handler_context(honeypot, cog, claimed, now),
+                        cases.handler_context(honeypot, cog, claimed, now),
                     )
 
     async def test_departed_kick_target_returns_exact_missing_result(self):
@@ -268,7 +218,7 @@ class ModerationActionHandlerTests(unittest.IsolatedAsyncioTestCase):
 
                 await cog._execute_detection_case_operation(claimed, now)
 
-                persisted = self._persisted_operation(
+                persisted = cases.persisted_operation(
                     cog,
                     appended.case.case_id,
                     operation.operation_id,
@@ -321,7 +271,7 @@ class ModerationActionHandlerTests(unittest.IsolatedAsyncioTestCase):
 
                 await cog._execute_detection_case_operation(claimed, now)
 
-                persisted = self._persisted_operation(
+                persisted = cases.persisted_operation(
                     cog,
                     appended.case.case_id,
                     operation.operation_id,
@@ -361,7 +311,7 @@ class ModerationActionHandlerTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(honeypot.discord.Forbidden):
                     await handler(
                         cog,
-                        self._handler_context(honeypot, cog, claimed, now),
+                        cases.handler_context(honeypot, cog, claimed, now),
                     )
                 bot.test_sanctions.execute.assert_not_awaited()
 
@@ -403,7 +353,7 @@ class ModerationActionHandlerTests(unittest.IsolatedAsyncioTestCase):
 
                 await cog._execute_detection_case_operation(claimed, now)
 
-                persisted = self._persisted_operation(
+                persisted = cases.persisted_operation(
                     cog,
                     appended.case.case_id,
                     operation.operation_id,
@@ -456,7 +406,7 @@ class ModerationActionHandlerTests(unittest.IsolatedAsyncioTestCase):
                 due = cog._case_store.claim_due_operations(
                     now + timedelta(days=1)
                 )
-                persisted = self._persisted_operation(
+                persisted = cases.persisted_operation(
                     cog,
                     appended.case.case_id,
                     operation.operation_id,
@@ -502,7 +452,7 @@ class ModerationActionHandlerTests(unittest.IsolatedAsyncioTestCase):
 
                 await cog._execute_detection_case_operation(claimed, now)
 
-                persisted = self._persisted_operation(
+                persisted = cases.persisted_operation(
                     cog,
                     appended.case.case_id,
                     operation.operation_id,
@@ -540,7 +490,7 @@ class ModerationActionHandlerTests(unittest.IsolatedAsyncioTestCase):
                 _, claimed = self._claim_moderation(
                     honeypot, cog, appended, now
                 )
-                context = self._handler_context(
+                context = cases.handler_context(
                     honeypot, cog, claimed, now
                 )
                 context = replace(
@@ -596,7 +546,7 @@ class ModerationActionHandlerTests(unittest.IsolatedAsyncioTestCase):
 
                 await cog._execute_detection_case_operation(claimed, now)
 
-                persisted = self._persisted_operation(
+                persisted = cases.persisted_operation(
                     cog,
                     appended.case.case_id,
                     operation.operation_id,
@@ -653,7 +603,7 @@ class ModerationActionHandlerTests(unittest.IsolatedAsyncioTestCase):
 
                 await cog._execute_detection_case_operation(claimed, now)
 
-                failed = self._persisted_operation(
+                failed = cases.persisted_operation(
                     cog,
                     appended.case.case_id,
                     operation.operation_id,
@@ -668,7 +618,7 @@ class ModerationActionHandlerTests(unittest.IsolatedAsyncioTestCase):
                     retried, failed.retry_at
                 )
 
-                resolved = self._persisted_operation(
+                resolved = cases.persisted_operation(
                     cog,
                     appended.case.case_id,
                     operation.operation_id,
@@ -711,7 +661,7 @@ class ModerationActionHandlerTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(asyncio.CancelledError):
                     await cog._execute_detection_case_operation(claimed, now)
 
-                persisted = self._persisted_operation(
+                persisted = cases.persisted_operation(
                     cog,
                     appended.case.case_id,
                     operation.operation_id,

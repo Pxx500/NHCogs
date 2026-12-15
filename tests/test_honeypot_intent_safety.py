@@ -10,6 +10,7 @@ from unittest import mock
 
 import tests.operations.test_moderation as moderation_fixtures
 import tests.operations.test_role_apply as role_fixtures
+from tests import detection_case_fixtures as cases
 from tests.harness import _Bot, _isolated_honeypot_modules, _operational_support
 from tests.honeypot_sanction_fakes import unknown_member
 
@@ -98,7 +99,7 @@ class HoneypotIntentSafetyTests(unittest.IsolatedAsyncioTestCase):
             await cog._execute_detection_case_operation(claimed, now)
 
             guild.ban.assert_awaited_once()
-            current = moderation_fixtures.ModerationActionHandlerTests._persisted_operation(
+            current = cases.persisted_operation(
                 cog, appended.case.case_id, operation.operation_id,
             )
             self.assertEqual(current.status, honeypot.OperationStatus.SUCCEEDED)
@@ -118,7 +119,7 @@ class HoneypotIntentSafetyTests(unittest.IsolatedAsyncioTestCase):
             cog.config = role_fixtures._Config()
             cog._punitive_effect_allowed = mock.AsyncMock(return_value=True)
             appended = role_fixtures.RoleApplyHandlerTests._append_case(honeypot, cog, now)
-            operation, claimed = role_fixtures.RoleApplyHandlerTests._claim_role_apply(
+            operation, claimed = cases.claim_role_apply(
                 honeypot, cog, appended.case.case_id, now,
             )
 
@@ -127,7 +128,7 @@ class HoneypotIntentSafetyTests(unittest.IsolatedAsyncioTestCase):
             guild.fetch_member.assert_awaited_once_with(20)
             self.assertEqual(member.additions, [(55, "Detection case pending moderator review")])
             self.assertEqual(cog._case_store.owned_role_ids(appended.case.case_id), (55,))
-            current = role_fixtures.RoleApplyHandlerTests._persisted_operation(
+            current = cases.persisted_operation(
                 cog, appended.case.case_id, operation.operation_id,
             )
             self.assertEqual(current.status, honeypot.OperationStatus.SUCCEEDED)

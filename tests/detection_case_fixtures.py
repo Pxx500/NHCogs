@@ -234,3 +234,74 @@ def publish_evidence(
             (case_id, batch_index, channel_id, message_id, encoded_keys),
         )
         return result.rowcount == 1
+
+
+def claim_role_apply(honeypot, cog, case_id, now, *, role_id=55):
+    operation = cog._case_store.ensure_operation(
+        case_id,
+        honeypot.OperationType.ROLE_APPLY,
+        f"role-apply:{case_id}:{role_id}",
+    )
+    claimed = cog._case_store.claim_operation(operation.operation_id, now)
+    if claimed is None:
+        raise AssertionError("role apply operation was not claimable")
+    return operation, claimed
+
+
+def finish_case(honeypot, cog, case_id, now, *, final_operations=()):
+    lease = cog._case_store.claim_resolution(case_id, now)
+    if lease is None:
+        raise AssertionError("case resolution was not claimable")
+    if not cog._case_store.finish_resolution(
+        lease,
+        honeypot.CaseStatus.EXPIRED,
+        "expired",
+        None,
+        now,
+        final_operations=final_operations,
+    ):
+        raise AssertionError("case resolution did not finish")
+
+
+def persisted_operation(cog, case_id, operation_id):
+    snapshot = cog._case_store.get_case(case_id)
+    return next(
+        operation
+        for operation in snapshot.operations
+        if operation.operation_id == operation_id
+    )
+
+
+def record_role_ownership(honeypot, cog, case_id, now, *, role_id=55):
+    _, claimed = claim_role_apply(honeypot, cog, case_id, now, role_id=role_id)
+    if not cog._case_store.start_role_apply_effect(
+        claimed.operation_id, claimed.claim_token, now
+    ):
+        raise AssertionError("role ownership effect did not start")
+    result = cog._case_store.record_operation_role_ownership(
+        claimed.operation_id,
+        claimed.claim_token,
+        case_id,
+        10,
+        20,
+        role_id=role_id,
+        now=now,
+    )
+    if result != "owned":
+        raise AssertionError(f"unexpected ownership result: {result}")
+    if not cog._case_store.complete_operation(
+        claimed.operation_id, claimed.claim_token, now
+    ):
+        raise AssertionError("role ownership operation did not complete")
+
+
+def handler_context(honeypot, cog, claimed, now):
+    return honeypot.OperationContext(
+        operation=claimed,
+        snapshot=cog._case_store.get_case(claimed.case_id),
+        lease=honeypot.OperationLease(
+            operation_id=claimed.operation_id,
+            claim_token=claimed.claim_token,
+        ),
+        now=now,
+    )

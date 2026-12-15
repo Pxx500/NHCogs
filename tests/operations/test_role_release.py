@@ -5,6 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
+from tests import detection_case_fixtures as cases
 from tests.harness import _Bot, _isolated_honeypot_modules, _operational_support
 
 
@@ -85,6 +86,20 @@ class RoleReleaseHandlerTests(unittest.IsolatedAsyncioTestCase):
             now,
         )
 
+    def _claim_owned_release(self, honeypot, guild, role, now):
+        bot = _Bot()
+        bot.get_guild = lambda guild_id: guild
+        cog = honeypot.Honeypot(bot, _operational_support())
+        cog.config = _Config()
+        case_id = self._append_case(honeypot, cog, now).case.case_id
+        self._record_ownership(honeypot, cog, case_id, role.id, now)
+        operation = cog._case_store.ensure_operation(
+            case_id, honeypot.OperationType.ROLE_RELEASE, f"role-release:{case_id}:{role.id}",
+        )
+        claimed = cog._case_store.claim_operation(operation.operation_id, now)
+        self.assertIsNotNone(claimed)
+        return cog, claimed
+
     async def test_registered_unowned_release_completes_as_ownership_transferred(self):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
@@ -132,29 +147,11 @@ class RoleReleaseHandlerTests(unittest.IsolatedAsyncioTestCase):
                     get_role=lambda role_id: role,
                 )
                 member.guild = guild
-                bot = _Bot()
-                bot.get_guild = lambda guild_id: guild
-                cog = honeypot.Honeypot(bot, _operational_support())
-                cog.config = _Config()
-                appended = self._append_case(honeypot, cog, now)
-                self._record_ownership(
-                    honeypot, cog, appended.case.case_id, role.id, now
-                )
-                operation = cog._case_store.ensure_operation(
-                    appended.case.case_id,
-                    honeypot.OperationType.ROLE_RELEASE,
-                    f"role-release:{appended.case.case_id}:{role.id}",
-                )
-                claimed = cog._case_store.claim_operation(operation.operation_id, now)
+                cog, claimed = self._claim_owned_release(honeypot, guild, role, now)
 
                 await cog._execute_detection_case_operation(claimed, now)
 
-                snapshot = cog._case_store.get_case(appended.case.case_id)
-                persisted = next(
-                    item
-                    for item in snapshot.operations
-                    if item.operation_id == operation.operation_id
-                )
+                persisted = cases.persisted_operation(cog, claimed.case_id, claimed.operation_id)
                 self.assertIs(persisted.status, honeypot.OperationStatus.SUCCEEDED)
                 self.assertIsNone(persisted.result)
                 self.assertEqual(member.roles, [])
@@ -168,7 +165,7 @@ class RoleReleaseHandlerTests(unittest.IsolatedAsyncioTestCase):
                     ],
                 )
                 self.assertEqual(
-                    cog._case_store.owned_role_ids(appended.case.case_id), ()
+                    cog._case_store.owned_role_ids(claimed.case_id), ()
                 )
 
     async def test_missing_role_or_member_or_membership_still_releases_ownership(self):
@@ -243,29 +240,11 @@ class RoleReleaseHandlerTests(unittest.IsolatedAsyncioTestCase):
                     get_member=lambda user_id: None,
                     get_role=lambda role_id: role,
                 )
-                bot = _Bot()
-                bot.get_guild = lambda guild_id: guild
-                cog = honeypot.Honeypot(bot, _operational_support())
-                cog.config = _Config()
-                appended = self._append_case(honeypot, cog, now)
-                self._record_ownership(
-                    honeypot, cog, appended.case.case_id, role.id, now
-                )
-                operation = cog._case_store.ensure_operation(
-                    appended.case.case_id,
-                    honeypot.OperationType.ROLE_RELEASE,
-                    f"role-release:{appended.case.case_id}:{role.id}",
-                )
-                claimed = cog._case_store.claim_operation(operation.operation_id, now)
+                cog, claimed = self._claim_owned_release(honeypot, guild, role, now)
 
                 await cog._execute_detection_case_operation(claimed, now)
 
-                snapshot = cog._case_store.get_case(appended.case.case_id)
-                persisted = next(
-                    item
-                    for item in snapshot.operations
-                    if item.operation_id == operation.operation_id
-                )
+                persisted = cases.persisted_operation(cog, claimed.case_id, claimed.operation_id)
                 self.assertIs(persisted.status, honeypot.OperationStatus.FAILED)
                 self.assertIsNone(persisted.result)
                 self.assertIsNotNone(persisted.retry_at)
@@ -274,7 +253,7 @@ class RoleReleaseHandlerTests(unittest.IsolatedAsyncioTestCase):
                     "RuntimeError: detection case member lookup is unavailable",
                 )
                 self.assertEqual(
-                    cog._case_store.owned_role_ids(appended.case.case_id),
+                    cog._case_store.owned_role_ids(claimed.case_id),
                     (role.id,),
                 )
 
@@ -294,29 +273,8 @@ class RoleReleaseHandlerTests(unittest.IsolatedAsyncioTestCase):
                     fetch_member=fetch_member,
                     get_role=lambda role_id: role,
                 )
-                bot = _Bot()
-                bot.get_guild = lambda guild_id: guild
-                cog = honeypot.Honeypot(bot, _operational_support())
-                cog.config = _Config()
-                appended = self._append_case(honeypot, cog, now)
-                self._record_ownership(
-                    honeypot, cog, appended.case.case_id, role.id, now
-                )
-                operation = cog._case_store.ensure_operation(
-                    appended.case.case_id,
-                    honeypot.OperationType.ROLE_RELEASE,
-                    f"role-release:{appended.case.case_id}:{role.id}",
-                )
-                claimed = cog._case_store.claim_operation(operation.operation_id, now)
-                context = honeypot.OperationContext(
-                    operation=claimed,
-                    snapshot=cog._case_store.get_case(appended.case.case_id),
-                    lease=honeypot.OperationLease(
-                        operation_id=claimed.operation_id,
-                        claim_token=claimed.claim_token,
-                    ),
-                    now=now,
-                )
+                cog, claimed = self._claim_owned_release(honeypot, guild, role, now)
+                context = cases.handler_context(honeypot, cog, claimed, now)
                 handler = cog._detection_operation_handlers.resolve(
                     honeypot.OperationType.ROLE_RELEASE
                 )
@@ -336,12 +294,7 @@ class RoleReleaseHandlerTests(unittest.IsolatedAsyncioTestCase):
 
                 await cog._execute_detection_case_operation(claimed, now)
 
-                snapshot = cog._case_store.get_case(appended.case.case_id)
-                persisted = next(
-                    item
-                    for item in snapshot.operations
-                    if item.operation_id == operation.operation_id
-                )
+                persisted = cases.persisted_operation(cog, claimed.case_id, claimed.operation_id)
                 self.assertIs(persisted.status, honeypot.OperationStatus.FAILED)
                 self.assertIsNone(persisted.result)
                 self.assertIsNotNone(persisted.retry_at)
@@ -350,7 +303,7 @@ class RoleReleaseHandlerTests(unittest.IsolatedAsyncioTestCase):
                     "RuntimeError: detection case member lookup failed",
                 )
                 self.assertEqual(
-                    cog._case_store.owned_role_ids(appended.case.case_id),
+                    cog._case_store.owned_role_ids(claimed.case_id),
                     (role.id,),
                 )
 
@@ -371,29 +324,11 @@ class RoleReleaseHandlerTests(unittest.IsolatedAsyncioTestCase):
                     get_role=lambda role_id: role,
                 )
                 member.guild = guild
-                bot = _Bot()
-                bot.get_guild = lambda guild_id: guild
-                cog = honeypot.Honeypot(bot, _operational_support())
-                cog.config = _Config()
-                appended = self._append_case(honeypot, cog, now)
-                self._record_ownership(
-                    honeypot, cog, appended.case.case_id, role.id, now
-                )
-                operation = cog._case_store.ensure_operation(
-                    appended.case.case_id,
-                    honeypot.OperationType.ROLE_RELEASE,
-                    f"role-release:{appended.case.case_id}:{role.id}",
-                )
-                claimed = cog._case_store.claim_operation(operation.operation_id, now)
+                cog, claimed = self._claim_owned_release(honeypot, guild, role, now)
 
                 await cog._execute_detection_case_operation(claimed, now)
 
-                snapshot = cog._case_store.get_case(appended.case.case_id)
-                persisted = next(
-                    item
-                    for item in snapshot.operations
-                    if item.operation_id == operation.operation_id
-                )
+                persisted = cases.persisted_operation(cog, claimed.case_id, claimed.operation_id)
                 self.assertIs(persisted.status, honeypot.OperationStatus.FAILED)
                 self.assertIsNone(persisted.result)
                 self.assertIsNotNone(persisted.retry_at)
@@ -403,7 +338,7 @@ class RoleReleaseHandlerTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(member.roles, [role])
                 self.assertEqual(
-                    cog._case_store.owned_role_ids(appended.case.case_id),
+                    cog._case_store.owned_role_ids(claimed.case_id),
                     (role.id,),
                 )
 
@@ -483,20 +418,7 @@ class RoleReleaseHandlerTests(unittest.IsolatedAsyncioTestCase):
                     get_role=lambda role_id: role,
                 )
                 member.guild = guild
-                bot = _Bot()
-                bot.get_guild = lambda guild_id: guild
-                cog = honeypot.Honeypot(bot, _operational_support())
-                cog.config = _Config()
-                appended = self._append_case(honeypot, cog, now)
-                self._record_ownership(
-                    honeypot, cog, appended.case.case_id, role.id, now
-                )
-                operation = cog._case_store.ensure_operation(
-                    appended.case.case_id,
-                    honeypot.OperationType.ROLE_RELEASE,
-                    f"role-release:{appended.case.case_id}:{role.id}",
-                )
-                claimed = cog._case_store.claim_operation(operation.operation_id, now)
+                cog, claimed = self._claim_owned_release(honeypot, guild, role, now)
                 real_start = cog._case_store.start_role_release_effect
 
                 def reject_mismatched_claim(
@@ -514,12 +436,7 @@ class RoleReleaseHandlerTests(unittest.IsolatedAsyncioTestCase):
 
                 await cog._execute_detection_case_operation(claimed, now)
 
-                snapshot = cog._case_store.get_case(appended.case.case_id)
-                persisted = next(
-                    item
-                    for item in snapshot.operations
-                    if item.operation_id == operation.operation_id
-                )
+                persisted = cases.persisted_operation(cog, claimed.case_id, claimed.operation_id)
                 self.assertIs(persisted.status, honeypot.OperationStatus.FAILED)
                 self.assertIsNone(persisted.result)
                 self.assertIsNotNone(persisted.retry_at)
@@ -530,7 +447,7 @@ class RoleReleaseHandlerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(member.roles, [role])
                 self.assertEqual(member.removals, [])
                 self.assertEqual(
-                    cog._case_store.owned_role_ids(appended.case.case_id),
+                    cog._case_store.owned_role_ids(claimed.case_id),
                     (role.id,),
                 )
 
@@ -678,34 +595,16 @@ class RoleReleaseHandlerTests(unittest.IsolatedAsyncioTestCase):
                     get_role=lambda role_id: role,
                 )
                 member.guild = guild
-                bot = _Bot()
-                bot.get_guild = lambda guild_id: guild
-                cog = honeypot.Honeypot(bot, _operational_support())
-                cog.config = _Config()
-                appended = self._append_case(honeypot, cog, now)
-                self._record_ownership(
-                    honeypot, cog, appended.case.case_id, role.id, now
-                )
-                operation = cog._case_store.ensure_operation(
-                    appended.case.case_id,
-                    honeypot.OperationType.ROLE_RELEASE,
-                    f"role-release:{appended.case.case_id}:{role.id}",
-                )
-                claimed = cog._case_store.claim_operation(operation.operation_id, now)
+                cog, claimed = self._claim_owned_release(honeypot, guild, role, now)
 
                 with self.assertRaises(asyncio.CancelledError):
                     await cog._execute_detection_case_operation(claimed, now)
 
-                snapshot = cog._case_store.get_case(appended.case.case_id)
-                persisted = next(
-                    item
-                    for item in snapshot.operations
-                    if item.operation_id == operation.operation_id
-                )
+                persisted = cases.persisted_operation(cog, claimed.case_id, claimed.operation_id)
                 self.assertIs(persisted.status, honeypot.OperationStatus.RUNNING)
                 self.assertEqual(member.roles, [role])
                 self.assertEqual(
-                    cog._case_store.owned_role_ids(appended.case.case_id),
+                    cog._case_store.owned_role_ids(claimed.case_id),
                     (role.id,),
                 )
 

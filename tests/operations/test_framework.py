@@ -1,29 +1,11 @@
-import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from tests.harness import _Bot, _isolated_honeypot_modules, _operational_support
+from tests.harness import CaseExpiryTestCase, _Bot, _isolated_honeypot_modules, _operational_support
 
 
-class OperationFrameworkTests(unittest.IsolatedAsyncioTestCase):
-    @staticmethod
-    def _append_case(honeypot, cog, created_at, *, message_id=40):
-        cog._case_store.initialize()
-        return cog._case_store.append_message(
-            honeypot.NewMessage(
-                guild_id=10,
-                user_id=20,
-                channel_id=30,
-                message_id=message_id,
-                content="evidence",
-                created_at=created_at,
-                jump_url=f"https://discord.test/messages/{message_id}",
-                attachments=(),
-            ),
-            (),
-        )
-
+class OperationFrameworkTests(CaseExpiryTestCase):
     async def test_registered_operation_handler_completes_through_shared_settlement(
         self,
     ):
