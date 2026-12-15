@@ -1142,53 +1142,24 @@ class DetectionCaptureTests(DetectionPipelineTestCase):
                     ["phash-image-1", "phash-image-2", "phash-image-3"],
                 )
 
-    async def test_too_large_capture_is_not_fallback_read_by_scanner(self):
-        with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                cog = honeypot.Honeypot(_Bot(), _operational_support())
-                message = self._message(honeypot, attachment_count=1)
-                message.attachments[0].read = mock.AsyncMock(
-                    side_effect=AssertionError("too-large evidence must not be read")
-                )
-                capture = honeypot.detection_runtime.CaptureResult(
-                    0,
-                    honeypot.detection_runtime.CaptureStatus.TOO_LARGE,
-                    None,
-                    "over budget",
-                )
+    async def test_scanner_never_reads_failed_or_oversized_evidence_again(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as hp:
+            cog = hp.Honeypot(_Bot(), _operational_support())
+            statuses = hp.detection_runtime.CaptureStatus
+            for status, error in (
+                (statuses.TOO_LARGE, "over budget"),
+                (statuses.FAILED, "capture unavailable"),
+                (statuses.TIMEOUT, "capture timed out"),
+            ):
+                with self.subTest(status=status):
+                    message = self._message(hp, attachment_count=1)
+                    message.attachments[0].read = mock.AsyncMock(side_effect=AssertionError("Unexpected read"))
+                    capture = hp.detection_runtime.CaptureResult(0, status, None, error)
 
-                scans = await cog._scan_image_attachments(
-                    message, (), 20, capture_results=(capture,)
-                )
+                    scans = await cog._scan_image_attachments(message, (), 20, capture_results=(capture,))
 
-                message.attachments[0].read.assert_not_awaited()
-                self.assertIn("over budget", scans[0]["error"])
-
-    async def test_failed_or_timed_out_capture_is_not_fallback_read_by_scanner(self):
-        with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                cog = honeypot.Honeypot(_Bot(), _operational_support())
-                for status in (
-                    honeypot.detection_runtime.CaptureStatus.FAILED,
-                    honeypot.detection_runtime.CaptureStatus.TIMEOUT,
-                ):
-                    with self.subTest(status=status.value):
-                        message = self._message(honeypot, attachment_count=1)
-                        message.attachments[0].read = mock.AsyncMock(
-                            side_effect=AssertionError(
-                                "failed evidence must not be read again"
-                            )
-                        )
-                        capture = honeypot.detection_runtime.CaptureResult(
-                            0, status, None, "capture unavailable"
-                        )
-
-                        scans = await cog._scan_image_attachments(
-                            message, (), 20, capture_results=(capture,)
-                        )
-
-                        message.attachments[0].read.assert_not_awaited()
-                        self.assertIn("capture unavailable", scans[0]["error"])
+                    message.attachments[0].read.assert_not_awaited()
+                    self.assertIn(error, scans[0]["error"])
 
     async def test_image_processing_failure_is_recorded_for_moderators(self):
         with TemporaryDirectory() as directory:

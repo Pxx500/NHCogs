@@ -30,52 +30,7 @@ def _effect_result(honeypot, label, failed_message=None):
 
 
 class DetectionActionTests(DetectionPipelineTestCase):
-    async def test_malformed_dry_run_setting_does_not_suppress_source_deletion(self):
-        with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                bot = SanctionBot()
-                bot.cog_disabled_in_guild = mock.AsyncMock(return_value=False)
-                bot.owner_ids = set()
-                bot.is_mod = mock.AsyncMock(return_value=False)
-                bot.is_admin = mock.AsyncMock(return_value=False)
-                cog = honeypot.Honeypot(bot, _operational_support())
-                await asyncio.to_thread(cog._case_store.initialize)
-                await cog._message_registry.initialize()
-                config = {
-                    "enabled": True,
-                    "dry_run": "false",
-                    "honeypot_channels": [400],
-                    "review_enabled": False,
-                    "review_channel": None,
-                }
-                stats_context = mock.MagicMock()
-                stats_context.__aenter__ = mock.AsyncMock(return_value={})
-                stats_context.__aexit__ = mock.AsyncMock(return_value=False)
-                guild_config = SimpleNamespace(
-                    all=mock.AsyncMock(return_value=config),
-                    get_raw=_mapping_get_raw(config),
-                    stats=mock.Mock(return_value=stats_context),
-                )
-                cog.config = SimpleNamespace(
-                    guild=lambda guild: guild_config,
-                    guild_from_id=lambda guild_id: SimpleNamespace(
-                        all=mock.AsyncMock(return_value=config)
-                    ),
-                )
-                message = self._message(honeypot, attachment_count=0)
-                message.guild.me = SimpleNamespace(top_role=10)
-                message.author.guild = message.guild
-                message.author.guild_permissions = SimpleNamespace(
-                    manage_guild=False
-                )
-                message.author.top_role = 1
-                message.guild.get_member = lambda user_id: message.author
-
-                await cog.on_message(message)
-
-                message.delete.assert_awaited_once()
-
-    async def test_malformed_dry_run_setting_does_not_suppress_kick(self):
+    async def test_malformed_dry_run_setting_allows_source_deletion_and_kick(self):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
                 bot = SanctionBot()
@@ -125,9 +80,9 @@ class DetectionActionTests(DetectionPipelineTestCase):
                 message.guild.get_member = lambda user_id: message.author
                 bot.get_guild = lambda guild_id: message.guild
 
-
                 await cog.on_message(message)
 
+                message.delete.assert_awaited_once()
                 message.author.kick.assert_awaited_once()
 
     async def test_dry_run_does_not_apply_review_role(self):

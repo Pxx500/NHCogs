@@ -111,11 +111,10 @@ class PunitiveEffectPolicyTests(unittest.IsolatedAsyncioTestCase):
                 cog.sanctions.execute.assert_not_awaited()
                 self.assertEqual(result.status, EffectStatus.PLANNED)
 
-    async def test_current_dry_run_blocks_ban_with_stale_settings(self):
-        await self._assert_current_dry_run_plans("ban")
-
-    async def test_current_dry_run_blocks_kick_with_stale_settings(self):
-        await self._assert_current_dry_run_plans("kick")
+    async def test_current_dry_run_blocks_stale_punishments(self):
+        for action in ("ban", "kick"):
+            with self.subTest(action=action):
+                await self._assert_current_dry_run_plans(action)
 
     async def test_successful_ban_records_its_declared_daily_origin(self):
         with TemporaryDirectory() as directory:
@@ -388,52 +387,17 @@ class UnknownKickRecoveryTests(unittest.IsolatedAsyncioTestCase):
         outcome = await handler(cog, context)
         return outcome, member, case_store
 
-    async def _assert_reclaimed_kick_is_terminal(
-        self,
-        operation_type,
-        *,
-        dry_run=False,
-        guild_available=True,
-    ):
-        with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                try:
-                    outcome, member, case_store = await self._run_reclaimed_kick(
-                        honeypot,
-                        honeypot.OperationType(operation_type),
-                        dry_run=dry_run,
-                        guild_available=guild_available,
-                    )
-                except RuntimeError as error:
-                    self.fail(f"reclaimed kick was not terminal: {error}")
-
-                self.assertEqual(outcome.result, "kick_outcome_unknown")
-                member.kick.assert_not_awaited()
-                case_store.mark_case_needs_attention.assert_called_once_with("case-1")
-
-    async def test_automatic_reclaimed_kick_stops_with_unknown_outcome(self):
-        await self._assert_reclaimed_kick_is_terminal("moderation_action")
-
-    async def test_moderator_reclaimed_kick_stops_with_unknown_outcome(self):
-        await self._assert_reclaimed_kick_is_terminal("moderator_kick")
-
-    async def test_automatic_reclaimed_kick_ignores_new_dry_run_setting(self):
-        await self._assert_reclaimed_kick_is_terminal(
-            "moderation_action", dry_run=True
-        )
-
-    async def test_automatic_reclaimed_kick_is_terminal_without_guild(self):
-        await self._assert_reclaimed_kick_is_terminal(
-            "moderation_action", guild_available=False
-        )
-
-    async def test_moderator_reclaimed_kick_ignores_new_dry_run_setting(self):
-        await self._assert_reclaimed_kick_is_terminal("moderator_kick", dry_run=True)
-
-    async def test_moderator_reclaimed_kick_is_terminal_without_guild(self):
-        await self._assert_reclaimed_kick_is_terminal(
-            "moderator_kick", guild_available=False
-        )
+    async def test_unconfirmed_kick_is_never_repeated_after_recovery(self):
+        for operation in ("moderation_action", "moderator_kick"):
+            for options in ({}, {"dry_run": True}, {"guild_available": False}):
+                with self.subTest(operation=operation, options=options), TemporaryDirectory() as directory:
+                    with _isolated_honeypot_modules(Path(directory)) as hp:
+                        outcome, member, store = await self._run_reclaimed_kick(
+                            hp, hp.OperationType(operation), **options
+                        )
+                        self.assertEqual(outcome.result, "kick_outcome_unknown")
+                        member.kick.assert_not_awaited()
+                        store.mark_case_needs_attention.assert_called_once_with("case-1")
 
     async def test_reclaimed_kick_with_missing_or_failed_reservation_remains_retryable(self):
         for state in (None, "failed"):

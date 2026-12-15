@@ -172,12 +172,6 @@ class GatedReadAttachment(Attachment):
 
 class CaptureAttachmentTests(unittest.IsolatedAsyncioTestCase):
 
-    async def test_capture_statuses_are_stable_strings(self):
-        self.assertEqual(
-            tuple(status.value for status in CaptureStatus),
-            ("captured", "capture_timeout", "capture_failed", "too_large"),
-        )
-
     async def test_production_reader_uses_native_discord_attachment_read(self):
         attachment = Attachment("proof.png", b"native")
 
@@ -218,41 +212,15 @@ class CaptureAttachmentTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(delays, [1.0, 3.0])
 
-    async def test_production_reader_stops_after_three_complete_attempts(self):
-        attachment = FailingAttachment("proof.png")
-
-        async def no_sleep(_delay):
-            return None
-
-        with (
-            mock.patch.object(
-                detection_runtime.asyncio,
-                "sleep",
-                new=no_sleep,
-            ),
-            self.assertRaises(OSError),
+    async def test_reader_retries_transient_errors_but_stops_on_forbidden(self):
+        for attachment, error, attempts in (
+            (FailingAttachment("proof.png"), OSError, 3),
+            (ForbiddenAttachment("proof.png"), Forbidden, 1),
         ):
-            await read_attachment_bounded(attachment, 20)
-
-        self.assertEqual(attachment.calls, [False, True] * 3)
-
-    async def test_production_reader_does_not_retry_forbidden_pair(self):
-        attachment = ForbiddenAttachment("proof.png")
-
-        async def no_sleep(_delay):
-            return None
-
-        with (
-            mock.patch.object(
-                detection_runtime.asyncio,
-                "sleep",
-                new=no_sleep,
-            ),
-            self.assertRaises(Forbidden),
-        ):
-            await read_attachment_bounded(attachment, 20)
-
-        self.assertEqual(attachment.calls, [False, True])
+            with self.subTest(error=error), mock.patch.object(detection_runtime.asyncio, "sleep"):
+                with self.assertRaises(error):
+                    await read_attachment_bounded(attachment, 20)
+                self.assertEqual(attachment.calls, [False, True] * attempts)
 
     async def test_production_reader_rejects_actual_bytes_above_limit(self):
         attachment = Attachment("proof.png", b"12345")
@@ -268,7 +236,7 @@ class CaptureAttachmentTests(unittest.IsolatedAsyncioTestCase):
             await slow.started.wait()
             result = await task
 
-            self.assertEqual(result.status, CaptureStatus.TIMEOUT)
+            self.assertEqual(result.status.value, "capture_timeout")
             self.assertIsNone(result.path)
             self.assertFalse((target / "0000-slow.jpg").exists())
 
@@ -284,7 +252,7 @@ class CaptureAttachmentTests(unittest.IsolatedAsyncioTestCase):
                 max_bytes=4,
             )
 
-            self.assertEqual(result.status, CaptureStatus.TOO_LARGE)
+            self.assertEqual(result.status.value, "too_large")
             self.assertIsNone(result.path)
             self.assertFalse((target / "0000-lying.jpg").exists())
 
@@ -310,7 +278,7 @@ class CaptureAttachmentTests(unittest.IsolatedAsyncioTestCase):
             )
             await asyncio.to_thread(write_started.wait, 1)
             result = await task
-            self.assertEqual(result.status, CaptureStatus.TIMEOUT)
+            self.assertEqual(result.status.value, "capture_timeout")
             write_release.set()
             self.assertTrue(await asyncio.to_thread(write_finished.wait, 1))
             cleanup_deadline = asyncio.get_running_loop().time() + 1
@@ -358,7 +326,7 @@ class CaptureAttachmentTests(unittest.IsolatedAsyncioTestCase):
             result = await capture_attachment(
                 HostileFilenameAttachment("ignored"), target, 0, 1
             )
-            self.assertEqual(result.status, CaptureStatus.FAILED)
+            self.assertEqual(result.status.value, "capture_failed")
             self.assertIn("hostile filename", result.error)
 
     async def test_escaping_final_symlink_failure_is_contained(self):

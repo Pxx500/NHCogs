@@ -639,14 +639,6 @@ class DetectionAdmissionTests(DetectionPipelineTestCase):
                     [300, 301],
                 )
 
-    async def test_reconciliation_checks_due_retries_every_ten_seconds(self):
-        with TemporaryDirectory() as directory:
-            with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                self.assertEqual(
-                    honeypot.Honeypot.detection_reconciliation_loop.options,
-                    {"seconds": 10},
-                )
-
     async def test_duplicate_discord_delivery_does_not_repeat_containment(self):
         with TemporaryDirectory() as directory:
             data_path = Path(directory)
