@@ -117,7 +117,7 @@ class SanctionTests(IsolatedAsyncioTestCase):
         self.ctx.send = AsyncMock()
         self.cog._reaction_reviews = {}
         self.cog._reaction_presets = {10: self.module.ReactionPresetSettings(
-            enabled=True, channels=frozenset({22}), alert_channel=24, alert_emoji="<:flag:123>",
+            enabled=True, channels=frozenset({22}), alert_channel=25, alert_emoji="<:flag:123>",
         )}
         self.cog._settings_store = self.module.resolve_settings_store(NS(), self.path.parent)
         await self.cog._settings_store.initialize()
