@@ -153,7 +153,7 @@ class ReactionPresetTests(unittest.IsolatedAsyncioTestCase):
         cog.bot.get_guild = lambda key: guild
         cog.bot.cog_disabled_in_guild = mock.AsyncMock(return_value=False)
         cog.sanctions = SimpleNamespace(enabled=lambda gid: True, completed_case=mock.AsyncMock(return_value=None),
-                                        execute=mock.AsyncMock())
+                                        warn_group=mock.AsyncMock())
         settings = module.ReactionPresetSettings(True, frozenset({20}), (), 21, "flag")
         await cog._update_reactions(10, lambda _: settings)
 
@@ -192,9 +192,9 @@ class ReactionPresetTests(unittest.IsolatedAsyncioTestCase):
                 response = interaction.followup.send.await_args
                 self.assertTrue(response.kwargs["ephemeral"])
                 self.assertIn("<@60>", response.args[0])
-                cog.sanctions.execute.assert_not_awaited()
                 await response.kwargs["view"].children[1].callback(interaction)
-                cog.sanctions.execute.assert_not_awaited()
+                interaction.response.edit_message.assert_awaited_once()
+                cog.sanctions.warn_group.assert_not_awaited()
 
             alert.content = alert.edit.await_args.kwargs["content"]
             await fresh.children[0].callback(interaction)
@@ -220,7 +220,7 @@ class ReactionPresetTests(unittest.IsolatedAsyncioTestCase):
             gate.run_interaction_reply.assert_awaited_once_with(
                 interaction.followup.send.return_value.edit, content=review.text("expired"), view=None,
             )
-            cog.sanctions.execute.assert_not_awaited()
+            cog.sanctions.warn_group.assert_not_awaited()
 
     async def test_valid_report_closes_the_alert_without_reading_reactions(self):
         with loaded_nhmoderation() as module:
@@ -232,7 +232,7 @@ class ReactionPresetTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Valid report", alert.edit.await_args.kwargs["content"])
             self.assertIsNone(alert.edit.await_args.kwargs["view"])
             channel.fetch_message.assert_not_awaited()
-            cog.sanctions.execute.assert_not_awaited()
+            cog.sanctions.warn_group.assert_not_awaited()
 
     async def test_alert_threshold_command_and_delivery(self):
         with loaded_nhmoderation() as module:
