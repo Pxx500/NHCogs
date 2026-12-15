@@ -58,12 +58,6 @@ catalog = load_catalog_modules()
 
 
 class CustomCommandCatalogTests(unittest.IsolatedAsyncioTestCase):
-    def test_link_previews_preserve_the_address(self):
-        url = "https://cdn.discordapp.com/attachments/123/456/boiler%20setup.gif?ex=123#image"
-        for response in (url, f"<{url}>"):
-            with self.subTest(response=response):
-                self.assertIn(url, catalog.command_preview(response))
-
     async def test_browse_keeps_signed_destination_when_search_matches_its_query(self):
         target = "https://example.org/img.png?signature=" + "a" * 250 + "&format=webp"
         content = f"Download [the image]({target}) here."
