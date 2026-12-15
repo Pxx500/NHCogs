@@ -178,50 +178,7 @@ class StickyRolePromptTests(unittest.IsolatedAsyncioTestCase):
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
-    async def test_unqualified_decision_is_ignored_until_a_targeted_decision_arrives(self):
-        bot = FakeBot()
-        channel = FakeChannel(44)
-        guild = types.SimpleNamespace(id=55)
-        requester = types.SimpleNamespace(id=66)
-        sticky_roles = types.SimpleNamespace(
-            remove_sticky_role=mock.AsyncMock(return_value=(True, 0))
-        )
-        cog = object.__new__(nhmisc.NHMisc)
-        cog.bot = bot
-        cog._sticky_roles = sticky_roles
-        task = asyncio.create_task(
-            cog._prompt_sticky_role_db_action(
-                guild=guild,
-                channel=channel,
-                role_id=505,
-                role_name="Deleted role",
-                config_exists=True,
-                saved_rows=0,
-                reason="Discord role deletion event",
-                requester=requester,
-            )
-        )
-        try:
-            await bot.wait_until_listening()
-            author = types.SimpleNamespace(id=requester.id, bot=False)
-            bot.dispatch_message(
-                types.SimpleNamespace(channel=channel, author=author, content="remove")
-            )
-            await asyncio.sleep(0)
-
-            self.assertFalse(task.done())
-            sticky_roles.remove_sticky_role.assert_not_awaited()
-
-            bot.dispatch_message(
-                types.SimpleNamespace(channel=channel, author=author, content="remove 505")
-            )
-            await task
-            sticky_roles.remove_sticky_role.assert_awaited_once_with(guild.id, 505)
-        finally:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-
-    async def test_malformed_targeted_decision_gets_one_prompt_specific_usage_error(self):
+    async def test_prompt_ignores_untargeted_input_and_recovers_after_a_malformed_reply(self):
         bot = FakeBot()
         channel = FakeChannel(44)
         guild = types.SimpleNamespace(id=55)
@@ -248,6 +205,14 @@ class StickyRolePromptTests(unittest.IsolatedAsyncioTestCase):
             await bot.wait_until_listening()
             author = types.SimpleNamespace(id=requester.id, bot=False)
             bot.dispatch_message(
+                types.SimpleNamespace(channel=channel, author=author, content="remove")
+            )
+            await asyncio.sleep(0)
+
+            self.assertFalse(task.done())
+            sticky_roles.remove_sticky_role.assert_not_awaited()
+
+            bot.dispatch_message(
                 types.SimpleNamespace(channel=channel, author=author, content="remove 606 extra")
             )
             await channel.wait_until_sent(2)
@@ -267,6 +232,7 @@ class StickyRolePromptTests(unittest.IsolatedAsyncioTestCase):
                 types.SimpleNamespace(channel=channel, author=author, content="remove 606")
             )
             await task
+            sticky_roles.remove_sticky_role.assert_awaited_once_with(guild.id, 606)
         finally:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
