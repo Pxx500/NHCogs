@@ -352,7 +352,6 @@ class RoleAnalyticsCommandTests(unittest.IsolatedAsyncioTestCase):
         with TemporaryDirectory() as directory:
             root = Path(directory)
             cog = self.make_cog()
-            cog._support._legacy_log_config = None
             cog._activity_store = nhmisc.ActivityStore(root / "activity.sqlite")
             cog._role_analytics_store = nhmisc.RoleAnalyticsStore(root / "roles.sqlite")
             cog._sticky_roles = nhmisc.StickyRoleStore(root / "sticky.sqlite")
