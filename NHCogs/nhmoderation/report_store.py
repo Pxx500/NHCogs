@@ -565,12 +565,25 @@ class ReportStore:
                 )
             )
 
+    def record_receipt(self, guild_id, number, reporter_id, message_id, now):
+        # This DM is already delivered and has no separate copy in the staff thread
+        with self.write() as con:
+            con.execute(
+                """INSERT INTO report_messages(
+                       guild_id, report_number, kind, content, created_at, sent_at,
+                       dm_message_id, delivery, mirror_id
+                   )
+                   SELECT guild_id, number, 'receipt', '', ?, ?, ?, 'confirmed', ?
+                   FROM reports WHERE guild_id=? AND number=? AND reporter_id=?""",
+                (now, now, message_id, message_id, guild_id, number, reporter_id),
+            )
+
     def dm_report(self, message_id, user_id):
         with self.database.connection() as con:
             return con.execute(
                 """SELECT r.* FROM reports r JOIN report_messages m
                         ON r.guild_id=m.guild_id AND r.number=m.report_number
-                    WHERE m.dm_message_id=? AND m.kind='moderator'
+                    WHERE m.dm_message_id=? AND m.kind IN ('moderator', 'receipt')
                         AND m.delivery='confirmed' AND r.reporter_id=?""",
                 (message_id, user_id),
             ).fetchone()

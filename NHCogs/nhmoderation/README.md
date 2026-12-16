@@ -264,7 +264,7 @@ Cleanup uses Honeypot's registry of messages observed in the last 14 days while 
 
 In a server, `[p]report` opens a private DM prompt for that server. The bot tries to delete the invoking message if it has **Manage Messages**. Write the report in DMs. Text and attachments on the server invocation are ignored.
 
-In a DM, choose **Report** in the DM Menu. If more than one server has reports configured, choose the server first. Use the original message or write a new draft. Choose **Report users** to include up to 10 Discord user IDs, or **Something else** to report an issue. Add a subject, description and attachments. You can edit the form or add more messages before submitting. A draft can contain up to 20 messages, 16,000 characters, and 10 attachments totaling 10 MiB. Preview the complete draft and select **Submit** to share it with moderators. The menu and drafts expire after five minutes of inactivity. Only one report can be open per member per server. New reports are limited to one per minute, two per hour and four per day per member per server.
+In a DM, choose **Report** in the DM Menu. If more than one server has reports configured, choose the server first. Select **Include message** to add the DM that opened the menu and its attachments, or **Start blank** to leave them out. Choose **Report users** to include up to 10 Discord user IDs, or **Something else** to report an issue. Add a subject, description and attachments. You can edit the form or add more messages before submitting. A draft can contain up to 20 messages, 16,000 characters, and 10 attachments totaling 10 MiB. Preview the complete draft and select **Submit** to share it with moderators. The menu and drafts expire after five minutes of inactivity. Only one report can be open per member per server. New reports are limited to one per minute, two per hour and four per day per member per server.
 
 The private reports channel shows one summary per report, including the reporter, linked accounts and evidence. Long reports continue in the discussion thread. Follow-ups appear there in order, combined into a single post per submission when they fit.
 
@@ -272,7 +272,11 @@ Use **Add account** to verify and link another server member by ID. **Warn** and
 
 The bot checks for the original summary when updating it or when the reporter tries to start a new report. If the summary or its channel was deleted, the bot closes the report. The usual rate limits still apply.
 
-Use **Reply** to send a DM as **Moderation team** or select **Sign with my name**. The first moderator to open a reply draft holds it for up to five minutes and keeps access during delivery. An ordinary message in the discussion thread stays internal. Reporters use **Reply** on a staff DM to send a follow-up with attachments. Select **Add more messages before sending** to compose and preview a longer reply. Use **Close** to archive the discussion, or select automatic closure after all selected actions succeed. A closing message goes to the reporter, while the internal note stays with staff. Both fields are optional.
+Use **Reply** to send a DM as **Moderation team** or select **Sign with my name**. The first moderator to open a reply draft holds it for up to five minutes and keeps access during delivery. An ordinary message in the discussion thread stays internal.
+
+Reporters can select **Reply** on the submission confirmation or the open report reminder, even before a moderator responds. Staff replies also have a **Reply** button. Select **Add more messages before sending** to collect several DMs in a draft. The bot updates the message and file counts as you go. Select **Preview** to check the draft, **Add message** to add text or files in a form, then **Submit** to send it.
+
+Use **Close** to archive the discussion, or select automatic closure after all selected actions succeed. A closing message goes to the reporter, while the internal note stays with staff. Both fields are optional.
 
 Use the settings in a private channel limited to moderators with **Manage Messages**. The destination must be a private text channel where the bot can read and post messages, embed links, upload files, and create, write to and manage threads.
 

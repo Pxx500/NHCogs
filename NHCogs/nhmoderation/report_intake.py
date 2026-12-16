@@ -12,7 +12,7 @@ from redbot.core import commands
 
 from ..discord_admission import Priority, for_bot
 from .removal_commands import parse_user_id
-from .report_views import NO_MENTIONS, report_text, tell
+from .report_views import NO_MENTIONS, ReporterReplyView, report_text, tell
 
 SESSION_SECONDS = 300
 MAX_PARTS = 20
@@ -100,9 +100,10 @@ class ReportForm(discord.ui.Modal):
             default=original.content if original else None,
         )
         self.files = discord.ui.FileUpload(required=False, min_values=0, max_values=MAX_FILES)
+        includes_source = session.parts and session.parts[0] is session.source
         for key, component in (
             ("subject", self.subject),
-            ("body", self.body),
+            ("extra_details" if includes_source else "body", self.body),
             ("attachments", self.files),
         ):
             hint = (
@@ -118,28 +119,40 @@ class ReportForm(discord.ui.Modal):
         await self.intake.action(interaction, self.session, self.generation, "details", self)
 
 
-class FollowupForm(discord.ui.Modal):
-    def __init__(self, intake, report):
-        super().__init__(
-            title=report_text("reply_form", number=report["number"]), timeout=SESSION_SECONDS
-        )
+class MessageForm(discord.ui.Modal):
+    def __init__(self, intake, title):
+        super().__init__(title=title, timeout=SESSION_SECONDS)
         self.intake = intake
-        self.report = report
         self.body = discord.ui.TextInput(
             required=False, max_length=4000, style=discord.TextStyle.paragraph
         )
         self.files = discord.ui.FileUpload(required=False, min_values=0, max_values=MAX_FILES)
-        self.more = discord.ui.Checkbox(default=False)
-        for key, component in (
-            ("reply_label", self.body),
-            ("attachments", self.files),
-            ("more_before_send", self.more),
-        ):
+        for key, component in (("reply_label", self.body), ("attachments", self.files)):
             self.add_item(discord.ui.Label(text=report_text(key), component=component))
 
+    def part(self):
+        return DraftPart(self.body.value, tuple(self.files.values))
+
+
+class FollowupForm(MessageForm):
+    def __init__(self, intake, report):
+        super().__init__(intake, report_text("reply_form", number=report["number"]))
+        self.report = report
+        self.more = discord.ui.Checkbox(default=False)
+        self.add_item(discord.ui.Label(text=report_text("more_before_send"), component=self.more))
+
     async def on_submit(self, interaction):
-        part = DraftPart(self.body.value, tuple(self.files.values))
-        await self.intake.followup(interaction, self.report, part, self.more.value)
+        await self.intake.followup(interaction, self.report, self.part(), self.more.value)
+
+
+class AddMessageForm(MessageForm):
+    def __init__(self, intake, session):
+        super().__init__(intake, report_text("add_more"))
+        self.session = session
+        self.generation = session.generation
+
+    async def on_submit(self, interaction):
+        await self.intake.action(interaction, self.session, self.generation, "append", self.part())
 
 
 class DraftControls(discord.ui.View):
@@ -293,7 +306,15 @@ class ReportIntake:
             if session.guild_id == guild_id:
                 self._forget(session)
 
-    async def _show(self, session, phase, *, editing=False, preview=""):
+    def _compose_prompt(self, session):
+        return report_text(
+            "compose",
+            target=self._target(session),
+            messages=len(session.parts),
+            files=sum(len(part.attachments) for part in session.parts),
+        )
+
+    async def _show(self, session, phase, *, preview=""):
         old_generation, old_phase = session.generation, session.phase
         old_prompt, old_view = session.prompt, session.view
         session.generation += 1
@@ -303,13 +324,14 @@ class ReportIntake:
         elif phase == "choose":
             content = report_text("choose_source", guild=self._guild_name(session))
         elif phase == "topic":
-            content = report_text("topic", guild=self._guild_name(session))
+            key = "topic_with_message" if session.parts else "topic"
+            content = report_text(key, guild=self._guild_name(session))
         elif phase == "preview":
             content = report_text("preview_choose", preview=preview)
         else:
-            content = report_text(
-                "compose_edit" if editing else "compose", target=self._target(session)
-            )
+            content = self._compose_prompt(session)
+        if old_prompt is None and phase == "topic":
+            content = report_text("draft_intro", prompt=content)
         view = DraftControls(self, session)
         try:
             session.prompt = await self._send(session.channel, content, view=view)
@@ -362,12 +384,34 @@ class ReportIntake:
             elif not self._live(session):
                 self._schedule_expiry(session)
 
-    async def _may_start(self, channel, guild, user_id):
+    async def _send_status(self, channel, guild_id, user_id, key, fields):
+        content = report_text(key, **fields)
+        if key not in {"intake_received", "exists"}:
+            await self._send(channel, content)
+            return
+        view = ReporterReplyView()
+        try:
+            message = await self._send(channel, content, view=view)
+        finally:
+            view.stop()
+        await self.reports.store.io(
+            self.reports.store.record_receipt,
+            guild_id,
+            fields["number"],
+            user_id,
+            message.id,
+            self.reports._time(),
+        )
+
+    async def _may_start(self, channel, guild, user_id, *, selection=None):
         result = await self.reports.eligibility(guild, user_id)
         if result.state == "ready":
             return True
         key, fields = self.eligibility_message(result, guild.name)
-        await self._send(channel, report_text(key, **fields))
+        await self._send_status(channel, guild.id, user_id, key, fields)
+        if result.state == "open" and selection is not None:
+            self._forget(selection)
+            await self._disable(selection)
         return False
 
     @staticmethod
@@ -508,12 +552,29 @@ class ReportIntake:
         if session.phase == "preview":
             await self._send(message.channel, report_text("preview_reply_hint"))
         elif session.phase == "compose" and (message.content or message.attachments):
-            self._touch(session)
             if not self._append(session, DraftPart.from_message(message)):
                 await self._send(
                     message.channel, report_text("draft_too_large", size=MAX_FILE_BYTES >> 20)
                 )
+            else:
+                await self._update_count(session)
+        else:
+            await self._send(message.channel, report_text("choose_first"))
         return True
+
+    async def _update_count(self, session):
+        prompt = session.prompt
+        try:
+            await for_bot(self.reports.bot).run_scoped(
+                Priority.REPLY,
+                ("edit-message", session.channel.id),
+                prompt.edit,
+                content=self._compose_prompt(session),
+                allowed_mentions=NO_MENTIONS,
+            )
+        except DISCORD_REQUEST_ERRORS:
+            # A failed counter edit does not affect the saved draft or its preview
+            pass
 
     @staticmethod
     def _append(session, part, *, replace=None):
@@ -579,6 +640,9 @@ class ReportIntake:
         session.working = True
         self._touch(session)
         try:
+            if key == "add_more":
+                await interaction.response.send_modal(AddMessageForm(self, session))
+                return
             if key in {"report_users", "report_other", "edit"}:
                 users = session.user_report if key == "edit" else key == "report_users"
                 await interaction.response.send_modal(ReportForm(self, session, users))
@@ -601,12 +665,17 @@ class ReportIntake:
             await self._show(session, "guild")
         elif key == "guild":
             guild = next((guild for guild in session.guilds if str(guild.id) == value), None)
-            if guild and await self._may_start(session.channel, guild, session.user_id):
+            if guild and await self._may_start(
+                session.channel, guild, session.user_id, selection=session
+            ):
                 session.guild_id = guild.id
                 await self._show(session, "choose")
         elif key in {"use_message", "write_new"}:
+            # Retrying after a failed prompt must honor only the latest choice
+            session.parts.clear()
             if key == "use_message" and not self._append(session, session.source):
                 await tell(interaction, "draft_too_large", size=MAX_FILE_BYTES >> 20)
+                return
             await self._show(session, "topic")
         elif key == "details":
             await self._details(interaction, session, value)
@@ -616,12 +685,27 @@ class ReportIntake:
             session.subject = ""
             session.accounts = ()
             await self._show(session, "compose" if session.number else "topic")
-        elif key == "add_more":
-            await self._show(session, "compose", editing=True)
+        elif key == "append":
+            await self._add_message(interaction, session, value)
         elif key == "preview":
             await self._preview(session, interaction)
         elif key == "submit":
             await self._submit(interaction, session)
+
+    async def _add_message(self, interaction, session, part):
+        if not part.content.strip() and not part.attachments:
+            await tell(interaction, "empty_reply")
+            return
+        previous = session.parts
+        if not self._append(session, part):
+            await tell(interaction, "draft_too_large", size=MAX_FILE_BYTES >> 20)
+            return
+        try:
+            await self._preview(session)
+        except DISCORD_REQUEST_ERRORS:
+            # The previous preview still has a Submit button
+            session.parts = previous
+            raise
 
     async def _details(self, interaction, session, value):
         try:
@@ -668,6 +752,6 @@ class ReportIntake:
             await tell(interaction, key, **fields)
             return
         try:
-            await self._send(session.channel, report_text(key, **fields))
+            await self._send_status(session.channel, session.guild_id, session.user_id, key, fields)
         except DISCORD_REQUEST_ERRORS:
             await tell(interaction, key, **fields)

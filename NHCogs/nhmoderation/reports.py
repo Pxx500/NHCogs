@@ -408,11 +408,6 @@ class Reports:
         closed = closure is not None
         header = report_text("report_subtitle", reporter=f"<@{report['reporter_id']}>")
         embed = discord.Embed(
-            title=report_text(
-                "summary_title",
-                number=report["number"],
-                status=report_text("status_closed" if closed else "status_open"),
-            ),
             description=report_text(
                 "summary_subject" if subject else "summary_body",
                 header=header,
@@ -421,6 +416,14 @@ class Reports:
             ),
             colour=0x888B99 if closed else 0x8592FF,
             url=self._receipt_url(report),
+        )
+        # A title would turn the recovery marker into a clickable link
+        embed.set_author(
+            name=report_text(
+                "summary_title",
+                number=report["number"],
+                status=report_text("status_closed" if closed else "status_open"),
+            )
         )
         if overflow:
             embed.set_footer(text=report_text("overflow"))
@@ -1277,7 +1280,9 @@ class Reports:
                 number=report["number"],
                 sender=discord.utils.escape_markdown(sender) if sender else None,
             )
-            embed = discord.Embed(description=heading)
+            embed = discord.Embed(
+                description=report_text("dm_body", heading=heading, body=body) if body else heading
+            )
 
             async def publish():
                 if not self._staff_allowed(interaction, report):
@@ -1285,7 +1290,6 @@ class Reports:
                 view = ReporterReplyView() if sender is not None else None
                 try:
                     return await channel.send(
-                        body or None,
                         embed=embed,
                         allowed_mentions=NO_MENTIONS,
                         nonce=f"nhr-dm-{entry}",
