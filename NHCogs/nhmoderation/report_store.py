@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import sqlite3
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -12,6 +13,7 @@ from ..storage import SQLiteConnectionManager, finish_thread
 
 # Discord message IDs are positive. Zero records a terminal mirror failure.
 MIRROR_UNDELIVERABLE = 0
+THREAD_TEXT_LIMIT = 4000
 LIMITS = ((60, 1), (3600, 2), (86400, 4))
 
 
@@ -293,7 +295,17 @@ class ReportStore:
                 sender=sender,
             )
 
-    def add_reporter_messages(self, report, parts, now, *, intake=False):
+    def add_reporter_messages(
+        self,
+        report,
+        parts,
+        now,
+        *,
+        intake=False,
+        subject="",
+        accounts=(),
+        included=0,
+    ):
         with self.write() as con:
             guild_id, number = report["guild_id"], report["number"]
             row = con.execute(
@@ -301,7 +313,40 @@ class ReportStore:
             ).fetchone()
             if not row or row["state"] != ("pending" if intake else "open"):
                 return ()
+            key = guild_id, number
+            # Keep consecutive submissions distinct even when the clock repeats a timestamp
+            previous = con.execute(
+                "SELECT created_at FROM report_messages WHERE guild_id=? AND report_number=? ORDER BY id DESC LIMIT 1",
+                key,
+            ).fetchone()
+            if previous and now <= previous[0]:
+                now = math.nextafter(previous[0], math.inf)
             ids = []
+            if subject:
+                ids.append(
+                    self._add(
+                        con,
+                        key,
+                        "subject",
+                        report["reporter_id"],
+                        content=subject,
+                        now=now,
+                        delivery="internal",
+                    )
+                )
+            for uid in accounts:
+                ids.append(
+                    self._add(
+                        con,
+                        key,
+                        "account",
+                        report["reporter_id"],
+                        content=str(uid),
+                        now=now,
+                        delivery="internal",
+                    )
+                )
+            included += len(ids)
             for part in parts:
                 entry = self._add(
                     con,
@@ -320,7 +365,78 @@ class ReportStore:
                     ),
                 )
                 ids.append(entry)
-            return tuple(ids)
+            if included:
+                con.executemany(
+                    "UPDATE report_messages SET mirror_id=? WHERE id=?",
+                    ((report["summary_id"], entry) for entry in ids[:included]),
+                )
+            return tuple(ids[included:])
+
+    def summary(self, report):
+        """Read the content of the starter post and case receipts, without loading uploads."""
+        key = report["guild_id"], report["number"]
+        with self.database.connection() as con:
+            rows = con.execute(
+                """SELECT id, kind, content, actor_id, delivery, mirror_id FROM report_messages
+                   WHERE guild_id=? AND report_number=? AND
+                   kind IN ('subject','account','review','close','submission')
+                   ORDER BY id""",
+                key,
+            ).fetchall()
+            operations = con.execute(
+                """SELECT m.id AS entry, o.actor_id, o.target_id, o.action, o.case_number, o.state
+                   FROM report_messages m JOIN moderation_operations o ON o.guild_id=m.guild_id
+                   AND o.request_id=? || m.id
+                   WHERE m.guild_id=? AND m.report_number=? AND m.kind='review'
+                   AND o.state IN ('done','pending') ORDER BY m.id""",
+                (self.request_id(report, ""), *key),
+            ).fetchall()
+        return rows, operations
+
+    @staticmethod
+    def request_id(report, entry):
+        return f"report:{report['summary_id']}:{entry}"
+
+    def record_actions(self, report, actor_id, targets, now, *, link=False):
+        """Queue a summary edit before enforcement so a lost response can be reconciled."""
+        key = report["guild_id"], report["number"]
+        with self.write() as con:
+            if not con.execute(
+                "SELECT 1 FROM reports WHERE guild_id=? AND number=? AND summary_id=? AND state='open'",
+                (*key, report["summary_id"]),
+            ).fetchone():
+                return {}
+            return {
+                uid: self.request_id(
+                    report,
+                    self._add(
+                        con,
+                        key,
+                        "account" if link else "review",
+                        actor_id,
+                        content=str(uid),
+                        now=now,
+                        delivery="internal",
+                    ),
+                )
+                for uid in targets
+            }
+
+    def summary_delivered(self, report, message_id, pending):
+        with self.write() as con:
+            con.execute(
+                """UPDATE report_messages SET mirror_id=?,
+                   delivery=CASE WHEN kind='review' THEN 'internal' ELSE delivery END
+                   WHERE guild_id=? AND report_number=? AND kind IN ('account','review','close')
+                   AND delivery<>'sending'""",
+                (message_id, report["guild_id"], report["number"]),
+            )
+
+            if message_id != MIRROR_UNDELIVERABLE:
+                con.executemany(
+                    "UPDATE report_messages SET delivery='pending_case', mirror_id=NULL WHERE id=?",
+                    ((entry,) for entry in pending),
+                )
 
     def finish_dm(self, entry, outcome, now, dm_id=None):
         with self.write() as con:
@@ -336,17 +452,49 @@ class ReportStore:
             ).fetchone()
             if row is None:
                 return None
+            entries = [entry]
+            content = row["content"]
+            if row["kind"] in {"submission", "reporter"}:
+                for part in con.execute(
+                    """SELECT id, content FROM report_messages WHERE guild_id=? AND report_number=?
+                       AND kind=? AND created_at=? AND id>? AND mirror_id IS NULL ORDER BY id""",
+                    (row["guild_id"], row["report_number"], row["kind"], row["created_at"], entry),
+                ):
+                    combined = "\n".join(filter(None, (content, part["content"])))
+                    if len(combined) > THREAD_TEXT_LIMIT:
+                        break
+                    content = combined
+                    entries.append(part["id"])
+            marks = ",".join("?" for _ in entries)
             files = list(
                 con.execute(
-                    "SELECT filename, content FROM report_message_files WHERE message_id=? ORDER BY position",
-                    (entry,),
+                    f"""SELECT filename, content FROM report_message_files WHERE message_id IN ({marks})
+                    ORDER BY message_id, position""",
+                    entries,
                 )
             )
-            return row, files
+            previous = con.execute(
+                """SELECT mirror_id, kind, actor_id, sender FROM report_messages
+                   WHERE guild_id=? AND report_number=? AND id<? AND kind IN ('reporter','submission','moderator','note')
+                   ORDER BY id DESC LIMIT 1""",
+                (row["guild_id"], row["report_number"], entry),
+            ).fetchone()
+            same = previous and all(
+                previous[key] == row[key] for key in ("kind", "actor_id", "sender")
+            )
+            return dict(
+                row,
+                entries=entries,
+                content=content,
+                previous=previous["mirror_id"] if same else None,
+            ), files
 
-    def record_mirror(self, entry, message_id):
+    def record_mirror(self, entries, message_id):
         with self.write() as con:
-            con.execute("UPDATE report_messages SET mirror_id=? WHERE id=?", (message_id, entry))
+            con.executemany(
+                "UPDATE report_messages SET mirror_id=? WHERE id=?",
+                ((message_id, entry) for entry in entries),
+            )
 
     def undeliverable(self, entries):
         placeholders = ", ".join("?" for _ in entries)
@@ -389,14 +537,19 @@ class ReportStore:
 
     def report_mirrors(self, guild_id, number):
         with self.database.connection() as con:
-            return [
-                row[0]
-                for row in con.execute(
-                    """SELECT id FROM report_messages WHERE guild_id=? AND report_number=?
-                        AND mirror_id IS NULL ORDER BY id""",
-                    (guild_id, number),
-                )
-            ]
+            summary = None
+            thread = []
+            for entry, kind in con.execute(
+                """SELECT id, kind FROM report_messages WHERE guild_id=? AND report_number=?
+                    AND mirror_id IS NULL ORDER BY id""",
+                (guild_id, number),
+            ):
+                if kind in {"account", "review", "close"}:
+                    # One edit includes every pending change to the starter message
+                    summary = entry
+                else:
+                    thread.append(entry)
+            return [summary, *thread] if summary else thread
 
     def pending_report_mirrors(self):
         with self.database.connection() as con:
@@ -405,6 +558,10 @@ class ReportStore:
                     """SELECT r.* FROM reports r WHERE r.state<>'pending' AND EXISTS (
                     SELECT 1 FROM report_messages m WHERE m.guild_id=r.guild_id AND m.report_number=r.number
                         AND m.mirror_id IS NULL AND m.delivery<>'sending'
+                        AND (m.delivery<>'pending_case' OR NOT EXISTS (
+                            SELECT 1 FROM moderation_operations o WHERE o.guild_id=r.guild_id
+                            AND o.request_id='report:' || r.summary_id || ':' || m.id AND o.state='pending'
+                        ))
                 ) ORDER BY r.created_at, r.number"""
                 )
             )
@@ -452,6 +609,10 @@ class ReportStore:
                 con.execute("DELETE FROM report_block_events WHERE user_id=?", (user_id,))
             elif requester not in {"user", "user_strict"}:
                 raise ValueError(f"Unknown data requester {requester!r}")
+            con.execute(
+                "DELETE FROM report_messages WHERE kind IN ('account','review') AND content=?",
+                (str(user_id),),
+            )
             con.execute(
                 "DELETE FROM report_message_files WHERE message_id IN (SELECT id FROM report_messages WHERE actor_id=?)",
                 (user_id,),
