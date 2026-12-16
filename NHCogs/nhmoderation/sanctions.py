@@ -262,7 +262,7 @@ class Sanctions:
 
     async def execute(
         self, *, guild, target, actor, action, request_id, reason=None, expires_at=None,
-        days=0, points=None, group_key=None,
+        days=0, points=None, group_key=None, authorized=None,
     ):
         if not self.enabled(guild.id):
             raise commands.UserFeedbackCheckFailure(text("not_ready"))
@@ -273,6 +273,8 @@ class Sanctions:
             target = guild.get_member(target.id) or target
             actor = guild.get_member(actor.id) or actor
             await check_hierarchy(self.cog.bot, guild, actor, target)
+            if authorized is not None and (not authorized() or guild.get_member(target.id) is None):
+                raise SanctionRejected(text("denied"))
             decision = Decision(guild.id, request_id, target.id, actor.id, action, time(), reason, expires_at, points,
                                 group_key=group_key)
             if action == "warning":
@@ -300,7 +302,8 @@ class Sanctions:
             elif action != "unban":
                 raise commands.UserFeedbackCheckFailure(text("no_active"))
         elif current:
-            if action == "ban" and current["expires_at"] is not None:
+            if (action == "ban" and current["expires_at"] is not None
+                    and not decision.request_id.startswith("report:")):
                 return await self.commit(guild, replace(
                     decision, action="duration", case_number=current["case_number"],
                     expected_revision=current["revision"], expires_at=None,

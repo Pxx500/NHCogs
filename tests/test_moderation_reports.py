@@ -2,7 +2,6 @@ import asyncio
 import io
 import json
 import unittest
-from contextlib import closing
 from importlib import import_module
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -28,10 +27,9 @@ class ReportsTests(unittest.IsolatedAsyncioTestCase):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.path = Path(temp.name) / "moderation.sqlite"
-        connect = import_module("NHCogs.storage").connect
-        with closing(connect(self.path)) as con, con:
-            self.store_module.migrate_reports(con)
-        self.store = self.store_module.ReportStore(self.store_module.SQLiteConnectionManager(self.path))
+        self.database = import_module("NHCogs.nhmoderation.store").ModerationStore(self.path)
+        self.database._initialize_sync()
+        self.store = self.store_module.ReportStore(self.database.database)
         self.now = 1800000000
         self.ids = iter(range(100, 1000))
 
@@ -48,7 +46,9 @@ class ReportsTests(unittest.IsolatedAsyncioTestCase):
         self.assertCountEqual([row.state for row in first], ["reserved", "pending"])
         self.assertEqual(first[0].number, 1)
         self.assertTrue(self.store.accept(guild, 1, self.now))
-        restarted = self.store_module.ReportStore(self.store_module.SQLiteConnectionManager(self.path))
+        restarted = self.store_module.ReportStore(
+            self.store_module.SQLiteConnectionManager(self.path)
+        )
         self.assertEqual(restarted.eligibility(guild, reporter, self.now).state, "open")
         self.assertIsNotNone(restarted.close((guild, 1), 21, self.now, outgoing="", note=""))
         self.assertEqual(
@@ -79,7 +79,9 @@ class ReportsTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertFalse(self.store.accept(7, reservation.number, self.now))
         self.store.abandon(7, reservation.number)
-        restarted = self.store_module.ReportStore(self.store_module.SQLiteConnectionManager(self.path))
+        restarted = self.store_module.ReportStore(
+            self.store_module.SQLiteConnectionManager(self.path)
+        )
         self.assertEqual(restarted.eligibility(7, 42, self.now).state, "blocked")
         self.assertEqual(restarted.eligibility(8, 42, self.now).state, "ready")
         self.assertEqual(restarted.blocked(7)[0]["reason"], "private reason")
@@ -105,6 +107,7 @@ class ReportsTests(unittest.IsolatedAsyncioTestCase):
         self.default_role = object()
         self.mod_role = object()
         self.reporter = MagicMock(spec=self.discord.Member, id=42, bot=False)
+        self.reporter.display_name = "Mira"
         self.staff = SimpleNamespace(id=21, display_name="A Moderator", bot=False)
         self.other_staff = SimpleNamespace(id=31, display_name="Second Moderator", bot=False)
         self.members = {
@@ -148,6 +151,7 @@ class ReportsTests(unittest.IsolatedAsyncioTestCase):
                 embeds=kwargs["embeds"],
                 files=files,
             )
+            self.thread.last_message_id = message.id
             self.staff_posts.append(message)
             return message
 
@@ -235,6 +239,8 @@ class ReportsTests(unittest.IsolatedAsyncioTestCase):
             response.defer.await_count or response.send_message.await_count
         )
         return SimpleNamespace(
+            id=next(self.ids),
+            edit_original_response=AsyncMock(),
             user=who,
             channel=channel,
             channel_id=channel.id,
@@ -267,12 +273,207 @@ class ReportsTests(unittest.IsolatedAsyncioTestCase):
         button = next(item for item in view.children if item.label == self.views.report_text(key))
         await button.callback(interaction)
 
-    async def publish_report(self):
-        draft = SimpleNamespace(guild_id=7, user_id=42, number=None)
+    async def publish_report(self, accounts=()):
+        draft = self.intake.Session(42, self.dm, None, (self.guild,), guild_id=7)
+        draft.accounts = accounts
         parts = (self.intake.ReportPart("a report", ()),)
         key, fields, accepted = await self.reports.submit(draft, parts)
         self.assertEqual((key, fields["number"], accepted), ("intake_received", 1, True))
         return self.store.report(7, 1)
+
+    def enable_cases(self):
+        with self.store.database.transaction() as con:
+            con.execute("INSERT INTO moderation_case_imports VALUES (7, 'test', 0, 'test')")
+        sanctions = import_module("NHCogs.nhmoderation.sanctions")
+        ledger = import_module("NHCogs.nhmoderation.case_ledger").CaseLedger(
+            self.store.database, self.database._insert_observation
+        )
+        self.bot.cog_disabled_in_guild = AsyncMock(return_value=False)
+        self.staff.top_role = 5
+        self.bot_member.top_role = 10
+        self.bot_member.guild_permissions = self.discord.Permissions.all()
+        self.guild.owner_id = 900
+        self.guild.ban = AsyncMock()
+        cog = self.reports.cog
+        cog.history = SimpleNamespace(ledger=ledger, imported_guilds={7}, rebuild=AsyncMock())
+        cog.cases_active = True
+        cog.transparency_channel_id = AsyncMock(return_value=None)
+        cog.case_publications = SimpleNamespace(collecting=set(), wake=Mock())
+        cog.sanctions = sanctions.Sanctions(cog)
+        ids = (100000000000000001, 100000000000000002)
+        for uid in ids:
+            self.members[uid] = SimpleNamespace(id=uid, display_name=str(uid), top_role=1)
+        return ids
+
+    async def test_report_group_warning_review_confirmation_and_duplicate(self):
+        targets = self.enable_cases()
+        report = await self.publish_report(targets)
+        click = self.interaction(self.staff, self.channel, self.saved_summary)
+        await self.click(self.saved_summary.view, "warning", click)
+        form = click.response.send_modal.await_args.args[0]
+        self.assertEqual(len(form.to_dict()["components"]), 5)
+        self.assertFalse(any(option.default for option in form.accounts.options))
+        form.accounts._values = list(map(str, targets))
+        form.amount._value = "2"
+        form.reason._value = "Public reason"
+        form.outgoing._value = "Reviewed"
+        form.close_after._value = True
+        await form.on_submit(click)
+        review = click.response.send_message.await_args.kwargs
+        self.assertTrue(review["ephemeral"])
+        self.assertEqual(self.store.summary(report)[1], [])
+        confirm = self.interaction(self.staff, self.channel, self.saved_summary)
+        self.assertTrue(await review["view"].interaction_check(confirm))
+        await self.click(review["view"], "confirm_warning", confirm)
+        self.assertIn("Case #1", confirm.edit_original_response.await_args.kwargs["content"])
+        self.assertEqual(self.store.report(7, 1)["state"], "closed")
+        with self.store.database.connection() as con:
+            cases = con.execute(
+                "SELECT case_number, points, reason FROM moderation_operations"
+            ).fetchall()
+        self.assertEqual(list(map(tuple, cases)), [(1, 2, "Public reason")] * 2)
+        self.assertEqual(len(self.staff_posts), 0)
+        self.assertEqual(len(self.dm_posts), 1)
+        self.assertNotIn("Public reason", self.dm_posts[0].embed.description)
+        self.assertEqual("Reviewed", self.dm_posts[0].content)
+        self.assertFalse(await review["view"].interaction_check(confirm))
+
+    async def test_report_partial_ban_only_retries_failed_target(self):
+        targets = self.enable_cases()
+        report = await self.publish_report(targets)
+        click = self.interaction(self.staff, self.channel, self.saved_summary)
+        await self.click(self.saved_summary.view, "ban", click)
+        form = click.response.send_modal.await_args.args[0]
+        fields = form.to_dict()["components"]
+        self.assertEqual(len(fields), 5)
+        select = fields[1]["component"]
+        self.assertNotIn("disabled", select)
+        self.assertTrue(select["options"][0]["default"])
+        form.accounts._values = list(map(str, targets))
+        form.amount._values = ["2"]
+        form.close_after._value = True
+        await form.on_submit(click)
+        action = click.response.send_message.await_args.kwargs["view"].action
+        self.members[targets[1]].top_role = 11
+        result = await self.reports._apply_action(click, report, action)
+        self.assertIn("Case #1", result)
+        self.assertIn(str(targets[1]), result)
+        self.guild.ban.assert_awaited_once_with(
+            self.members[targets[0]], reason=None, delete_message_seconds=172800
+        )
+        self.assertEqual(self.store.report(7, 1)["state"], "open")
+        self.assertEqual(
+            await self.reports._apply_action(click, report, action),
+            self.views.report_text("changed"),
+        )
+        await self.click(self.saved_summary.view, "ban", click)
+        remaining = click.response.send_modal.await_args.args[0].accounts.options
+        self.assertEqual([opt.value for opt in remaining], [str(targets[1])])
+        self.dm.send.assert_not_awaited()
+
+    async def test_add_account_confirmation_requires_current_member_and_permission(self):
+        target, other = self.enable_cases()
+        report = await self.publish_report()
+        click = self.interaction(self.staff, self.channel, self.saved_summary)
+        await self.click(self.saved_summary.view, "link", click)
+        form = click.response.send_modal.await_args.args[0]
+        form.account._value = str(target)
+        await form.on_submit(click)
+        action = click.response.send_message.await_args.kwargs["view"].action
+        self.assertEqual(self.reports._accounts(self.store.summary(report)[0]), ())
+        self.public = True
+        self.assertEqual(
+            await self.reports._apply_action(click, report, action),
+            self.views.report_text("forbidden"),
+        )
+        self.public = False
+        await self.reports._apply_action(click, report, action)
+        self.assertEqual(self.reports._accounts(self.store.summary(report)[0]), (target,))
+        self.assertEqual(
+            await self.reports._selection_error(click, report, action), "already_linked"
+        )
+        del self.members[other]
+        unknown = self.views.ReportAction("link", (other,))
+        self.assertEqual(await self.reports._selection_error(click, report, unknown), "unverified")
+        self.store.delete_user(target, requester="user", team_label="staff")
+        self.assertEqual(self.reports._accounts(self.store.summary(report)[0]), ())
+
+    async def test_followups_group_only_one_submission_and_survive_lost_delivery_receipt(self):
+        report = await self.publish_report()
+        part = self.intake.ReportPart
+        first = self.store.add_reporter_messages(
+            report,
+            (part("first", ()), part("second", (("proof.txt", b"proof"),))),
+            self.now,
+        )
+        self.store.add_reporter_messages(report, (part("later", ()),), self.now)
+        row, files = self.store.mirror(first[0])
+        self.assertEqual(row["content"], "first\nsecond")
+        self.assertEqual(files[0]["content"], b"proof")
+        with patch.object(self.reports.store, "record_mirror", side_effect=OSError("interrupted")):
+            with self.assertRaises(OSError):
+                await self.reports._mirror_one(report, first[0])
+
+        async def history(**kwargs):
+            for post in self.staff_posts:
+                yield post
+
+        self.thread.history = history
+        with patch.object(self.reports, "_time", return_value=self.reports._time() + 60):
+            self.assertTrue(await self.reports._mirror_report(report))
+        self.assertEqual(len(self.staff_posts), 2)
+        first_post, later = self.staff_posts
+        self.assertEqual(first_post.files, [b"proof"])
+        self.assertEqual(first_post.embeds[0].author.name, "Mira · Reporter")
+        self.assertIsNone(first_post.embeds[0].footer.text)
+        self.assertIsNone(later.embeds[0].author.name)
+        self.assertEqual(later.embeds[0].description, "later")
+        self.thread.last_message_id = 99999
+        self.store.add_reporter_messages(report, (part("after staff comment", ()),), self.now)
+        self.assertTrue(await self.reports._mirror_report(report))
+        self.assertEqual(self.staff_posts[-1].embeds[0].author.name, "Mira · Reporter")
+        self.assertEqual(self.store.report_mirrors(7, 1), [])
+
+    async def test_long_report_and_closing_dm_preserve_evidence_without_duplicate_posts(self):
+        draft = self.intake.Session(
+            42, self.dm, None, (self.guild,), guild_id=7, subject="Requests"
+        )
+        draft.accounts = tuple(range(100000000000000001, 100000000000000011))
+        part = self.intake.ReportPart
+        parts = (part("a" * 4000, ()), part("b" * 4000, (("proof.txt", b"proof"),)), part("c", ()))
+        self.assertTrue((await self.reports.submit(draft, parts))[-1])
+        self.assertEqual(len(self.staff_posts), 2)
+        self.assertEqual(self.staff_posts[0].files, [b"proof"])
+        self.assertIn("a" * 4000, self.saved_summary.embed.description)
+        self.assertTrue(self.saved_summary.embed.footer.text)
+        self.assertTrue(self.saved_summary.view.ban.disabled)
+        contact = self.interaction(self.staff, self.channel, self.saved_summary)
+        await self.reports.close_report(contact, self.store.report(7, 1), "d" * 1600, "")
+        edit = self.saved_summary.edit.await_args.kwargs
+        self.assertLessEqual(len(edit["embed"]), 6000)
+        self.assertLessEqual(len(edit["embed"].description), 4096)
+        self.assertIn("d" * 1600, edit["content"])
+        self.assertEqual(len(self.staff_posts), 2)
+        self.assertIsNone(edit["view"])
+
+    async def test_uncertain_ban_is_not_reapplied_and_summary_recovers_when_settled(self):
+        target, _ = self.enable_cases()
+        report = await self.publish_report((target,))
+        click = self.interaction(self.staff, self.channel, self.saved_summary)
+        self.guild.ban.side_effect = OSError("timeout")
+        action = self.views.ReportAction("ban", (target,), close=True)
+        result = await self.reports._apply_action(click, report, action)
+        self.assertIn(str(target), result)
+        self.assertEqual(self.store.report(7, 1)["state"], "open")
+        self.assertEqual(self.store.pending_report_mirrors(), [])
+        self.assertEqual(await self.reports._selection_error(click, report, action), "changed")
+        self.assertTrue(self.saved_summary.edit.await_args.kwargs["view"].ban.disabled)
+        with self.store.database.transaction() as con:
+            con.execute("UPDATE moderation_operations SET state='failed' WHERE state='pending'")
+        self.assertEqual(len(self.store.pending_report_mirrors()), 1)
+        self.assertTrue(await self.reports._mirror_report(report))
+        self.assertFalse(self.saved_summary.edit.await_args.kwargs["view"].ban.disabled)
+        self.guild.ban.assert_awaited_once()
 
     async def test_real_views_preserve_original_edit_and_submission_order(self):
         menu = self.menu.DMMenu(self.bot)
@@ -286,14 +487,26 @@ class ReportsTests(unittest.IsolatedAsyncioTestCase):
         await self.click(self.dm_posts[-1].view, "menu_report", start)
         self.assertFalse(self.destination_posts)
         await self.click(self.dm_posts[-1].view, "use_message", start)
-        await self.reports.intake.receive(self.dm_message("second message", (second,)))
-        await self.click(self.dm_posts[-2].view, "preview", start)
+        await self.click(self.dm_posts[-1].view, "report_users", start)
+        form = start.response.send_modal.await_args.args[0]
+        form.accounts._value = "100000000000000001, <@100000000000000001>\n100000000000000002"
+        form.subject._value = "Friend requests"
+        form.body._value = "second message"
+        form.files._values = [second]
+        await form.on_submit(start)
         self.assertTrue(any("first.png" in (post.content or "") for post in self.dm_posts))
         preview = self.dm_posts[-1].view
         await self.reports.intake.receive(self.dm_message("never reviewed"))
         await self.click(preview, "edit", start)
+        correction = start.response.send_modal.await_args.args[0]
+        self.assertEqual(correction.body.default, "second message")
+        correction.body._value = "second message corrected"
+        correction.subject._value = "Friend requests"
+        correction.accounts._value = correction.accounts.default
+        await correction.on_submit(start)
+        await self.click(self.dm_posts[-1].view, "add_more", start)
         await self.reports.intake.receive(self.dm_message("third message"))
-        await self.click(self.dm_posts[-2].view, "preview", start)
+        await self.click(self.dm_posts[-1].view, "preview", start)
         latest = self.dm_posts[-1].view
         with patch.object(self.intake, "tell", new=AsyncMock()) as feedback:
             await self.click(preview, "submit", start)
@@ -301,12 +514,19 @@ class ReportsTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.destination_posts)
         await self.click(latest, "submit", start)
         self.assertEqual(len(self.destination_posts), 1)
-        self.assertEqual(
-            [post.embeds[1].description for post in self.staff_posts],
-            ["first message", "second message", "third message"],
+        self.assertIn(
+            "first message\nsecond message corrected\nthird message",
+            self.saved_summary.embed.description,
         )
-        self.assertEqual([post.files for post in self.staff_posts], [[b"first"], [b"second"], []])
+        self.assertEqual(
+            [item.filename for item in self.saved_summary.files], ["first.png", "second.txt"]
+        )
+        self.assertEqual(self.staff_posts, [])
         self.assertIn("Submitted report #1", self.dm_posts[-1].content)
+        self.assertIn("Friend requests", self.saved_summary.embed.description)
+        self.assertEqual(self.saved_summary.embed.fields[0].value.count("unverified"), 2)
+        self.assertTrue(self.saved_summary.view.ban.disabled)
+        self.assertTrue(self.saved_summary.view.warn.disabled)
 
     async def test_staff_reply_delivery_lock_signatures_failure_and_closed_rejection(self):
         report = await self.publish_report()
@@ -316,10 +536,8 @@ class ReportsTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(self.service, "tell", new=AsyncMock()) as tell:
             await self.reports.begin_staff_reply(competing)
             tell.assert_awaited_once_with(competing, "busy", moderator="A Moderator")
-        choice = contact.response.send_message.await_args.kwargs["view"]
-        await self.click(choice, "reply_as_team", contact)
         form = contact.response.send_modal.await_args.args[0]
-        self.assertEqual(form.title, "Reply as Moderation team")
+        self.assertEqual(form.sender, "Moderation team")
         self.dm.send.side_effect = self.delayed_dm
         self.dm_started, self.dm_release = asyncio.Event(), asyncio.Event()
 
@@ -340,9 +558,8 @@ class ReportsTests(unittest.IsolatedAsyncioTestCase):
             self.dm_release.set()
             await flight
             await self.reports.begin_staff_reply(competing)
-            signed = competing.response.send_message.await_args.kwargs["view"]
-            await self.click(signed, "reply_as_self", competing)
             next_form = competing.response.send_modal.await_args.args[0]
+            next_form.signed._value = True
             locked = self.reports._reply_lock(report)
             await self.reports.send_staff_reply(contact, report, form.token, form.sender, "stale")
             self.assertIs(self.reports._reply_lock(report), locked)
@@ -355,7 +572,10 @@ class ReportsTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(self.store.report(7, 1)["state"], "open")
             self.assertIn("could not be delivered", self.staff_posts[-1].embeds[0].footer.text)
-            self.assertIn("as **Second Moderator**", self.staff_posts[-1].embeds[0].description)
+            self.assertEqual(
+                self.staff_posts[-1].embeds[0].description, "<@31> → <@42>\nSigned answer"
+            )
+            self.assertIn("as **Moderation team**", self.staff_posts[0].embeds[0].description)
             self.assertIn("**Moderation team**", self.received[0]["embed"].description)
             self.assertNotIn("A Moderator", self.received[0]["embed"].description)
             reply_dm = self.store.dm_report(self.received[0]["message"].id, self.reporter.id)
@@ -364,7 +584,7 @@ class ReportsTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.store.report(7, 1)["state"], "closed")
             self.assertIn(
                 "staff only",
-                [item.embeds[1].description for item in self.staff_posts if len(item.embeds) > 1],
+                [item.embeds[0].description.splitlines()[-1] for item in self.staff_posts],
             )
             self.thread.edit.assert_awaited_with(archived=True, locked=True)
             await self.reports.intake.reply_button(
@@ -378,13 +598,9 @@ class ReportsTests(unittest.IsolatedAsyncioTestCase):
         competing = self.interaction(self.other_staff, self.channel, self.saved_summary)
         with patch.object(self.service, "tell", new=AsyncMock()):
             await self.reports.begin_staff_reply(contact)
-            view = contact.response.send_message.await_args.kwargs["view"]
-            await self.click(view, "reply_as_self", contact)
             expired = contact.response.send_modal.await_args.args[0]
             self.reports._reply_lock(report).deadline = 0
             await self.reports.begin_staff_reply(competing)
-            view = competing.response.send_message.await_args.kwargs["view"]
-            await self.click(view, "reply_as_team", competing)
             live = competing.response.send_modal.await_args.args[0]
             await self.reports.send_staff_reply(
                 contact, report, expired.token, expired.sender, "Too late"
@@ -400,16 +616,14 @@ class ReportsTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_consecutive_successful_replies_choose_signatures_independently(self):
         report = await self.publish_report()
-        for choice in ("reply_as_self", "reply_as_team"):
+        for signed in (True, False):
             contact = self.interaction(self.staff, self.channel, self.saved_summary)
             await self.reports.begin_staff_reply(contact)
-            view = contact.response.send_message.await_args.kwargs["view"]
-            await self.click(view, choice, contact)
             form = contact.response.send_modal.await_args.args[0]
+            form.signed._value = signed
+            form.body._value = "Answer"
             with patch.object(self.service, "tell", new=AsyncMock()):
-                await self.reports.send_staff_reply(
-                    contact, report, form.token, form.sender, "Answer"
-                )
+                await form.on_submit(contact)
             self.assertIsNone(self.reports._reply_lock(report))
         self.assertIn("A Moderator", self.dm_posts[0].embed.description)
         self.assertIn("Moderation team", self.dm_posts[1].embed.description)
@@ -452,7 +666,7 @@ class ReportsTests(unittest.IsolatedAsyncioTestCase):
             gate.run_message(admission.Priority.REPLY, self.channel.id, block)
         )
         await ready.wait()
-        session = SimpleNamespace(guild_id=7, user_id=42, number=None)
+        session = self.intake.Session(42, self.dm, None, (self.guild,), guild_id=7)
         parts = (self.intake.ReportPart("private payload", ()),)
         submitting = asyncio.create_task(self.reports.submit(session, parts))
         try:
@@ -476,7 +690,9 @@ class ReportsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.eligibility(7, 42, self.now).state, "ready")
         self.public = False
         self.mixed_audience = True
-        self.channel.overwrites = {self.reporter: self.discord.PermissionOverwrite(view_channel=True)}
+        self.channel.overwrites = {
+            self.reporter: self.discord.PermissionOverwrite(view_channel=True)
+        }
         self.assertIsNone(await self.reports.destination(self.guild))
         self.channel.overwrites.clear()
         self.mixed_audience = False
@@ -487,9 +703,8 @@ class ReportsTests(unittest.IsolatedAsyncioTestCase):
         report = await self.publish_report()
         contact = self.interaction(self.staff, self.channel, self.saved_summary)
         await self.reports.begin_staff_reply(contact)
-        choice = contact.response.send_message.await_args.kwargs["view"]
-        await self.click(choice, "reply_as_self", contact)
         form = contact.response.send_modal.await_args.args[0]
+        form.signed._value = True
         await self.reports.send_staff_reply(
             contact, report, form.token, form.sender, "Staff response"
         )
@@ -506,6 +721,10 @@ class ReportsTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(restored_view.is_persistent())
         reply = self.interaction(self.reporter, self.dm, invitation)
         await self.click(restored_view, "report_reply", reply)
+        form = reply.response.send_modal.await_args.args[0]
+        self.assertIs(self.dm_posts[-1], invitation)
+        form.more._value = True
+        await form.on_submit(reply)
         self.assertIn("#1", self.dm_posts[-1].content)
         prompt = self.dm_posts[-1]
         await self.reports.intake.receive(
@@ -523,10 +742,33 @@ class ReportsTests(unittest.IsolatedAsyncioTestCase):
         await self.reports.intake.receive(self.dm_message("confirmed second part"))
         await self.click(prompt.view, "preview", reply)
         await self.click(self.dm_posts[-1].view, "submit", reply)
-        records = [part.embeds[1].description for part in self.staff_posts]
+        self.assertEqual(len(self.staff_posts), 2)
+        self.assertIn("Staff response", self.staff_posts[0].embeds[0].description)
         self.assertEqual(
-            records, ["a report", "Staff response", "confirmed first part", "confirmed second part"]
+            self.staff_posts[1].embeds[0].description, "confirmed first part\nconfirmed second part"
         )
+
+    async def test_reporter_quick_followup_sends_only_the_submitted_text_and_files(self):
+        report = await self.publish_report()
+        contact = self.interaction(self.staff, self.channel, self.saved_summary)
+        await self.reports.begin_staff_reply(contact)
+        form = contact.response.send_modal.await_args.args[0]
+        form.body._value = "Any screenshots?"
+        await form.on_submit(contact)
+        invitation = self.dm_posts[-1]
+        reply = self.interaction(self.reporter, self.dm, invitation)
+        await self.click(invitation.view, "report_reply", reply)
+        quick = reply.response.send_modal.await_args.args[0]
+        quick.body._value = "Here"
+        quick.files._values = [self.attachment("proof.png", b"proof")]
+        await quick.on_submit(reply)
+        self.assertEqual(len(self.staff_posts), 2)
+        self.assertEqual(self.staff_posts[-1].embeds[0].description, "Here")
+        self.assertEqual(self.staff_posts[-1].files, [b"proof"])
+        self.assertIs(self.dm_posts[-1], invitation)
+        await self.reports.close_report(contact, report, "", "")
+        await quick.on_submit(reply)
+        self.assertEqual(len(self.staff_posts), 2)
 
     async def test_expired_draft_and_failed_disable_cannot_affect_replacement(self):
         await self.reports.intake.start_shortcut(self.guild, self.reporter)
@@ -553,8 +795,6 @@ class ReportsTests(unittest.IsolatedAsyncioTestCase):
         report = await self.publish_report()
         contact = self.interaction(self.staff, self.channel, self.saved_summary)
         await self.reports.begin_staff_reply(contact)
-        choice = contact.response.send_message.await_args.kwargs["view"]
-        await self.click(choice, "reply_as_team", contact)
         form = contact.response.send_modal.await_args.args[0]
         mirror_side_effect = self.thread.send.side_effect
         self.thread.send.side_effect = OSError("Thread send temporarily unavailable")
@@ -581,7 +821,7 @@ class ReportsTests(unittest.IsolatedAsyncioTestCase):
         else:
             self.fail("Saved reply was not mirrored after restart")
         self.dm.send.assert_awaited_once()
-        self.assertIn("Saved message", self.staff_posts[-1].embeds[1].description)
+        self.assertIn("Saved message", self.staff_posts[-1].embeds[0].description)
 
     async def test_real_red_report_parser_discards_inline_content_and_attachment(self):
         moderation = import_module("NHCogs.nhmoderation.nhmoderation")
@@ -693,12 +933,18 @@ class ReportsTests(unittest.IsolatedAsyncioTestCase):
                 self.saved_summary.edit.assert_awaited_once()
                 self.assertIsNone(self.saved_summary.edit.await_args.kwargs["view"])
                 private_bodies = [
-                    post.embeds[1].description for post in self.staff_posts if len(post.embeds) > 1
+                    post.embeds[0].description.splitlines()[-1] for post in self.staff_posts
                 ]
                 self.assertEqual(
                     private_bodies,
-                    ["a report", *([note] if note else []), *([outgoing] if outgoing else [])],
+                    [note] if note else [],
                 )
+                closed = self.saved_summary.edit.await_args.kwargs["embed"]
+                self.assertIn("a report", closed.description)
+                if outgoing:
+                    self.assertEqual(closed.fields[-1].value, outgoing)
+                else:
+                    self.assertIn("Closed by", closed.fields[-1].value)
 
     async def test_menu_stays_off_before_cutover_and_write_new_discards_original(self):
         menu = self.menu.DMMenu(self.bot)
@@ -734,7 +980,7 @@ class ReportsTests(unittest.IsolatedAsyncioTestCase):
 
         self.channel.send.side_effect = lost_receipt
         self.channel.history = history
-        session = SimpleNamespace(guild_id=7, user_id=42, number=None)
+        session = self.intake.Session(42, self.dm, None, (self.guild,), guild_id=7)
         parts = (self.intake.ReportPart("private submission", ()),)
         key, _, accepted = await self.reports.submit(session, parts)
         self.assertEqual((key, accepted), ("intake_failed", False))
@@ -790,7 +1036,8 @@ class ReportsTests(unittest.IsolatedAsyncioTestCase):
             select._values = ["8"]
             await select.callback(interaction)
             await self.click(self.dm_posts[-1].view, "use_message", interaction)
-            await self.click(self.dm_posts[-1].view, "preview", interaction)
+            await self.click(self.dm_posts[-1].view, "report_other", interaction)
+            await interaction.response.send_modal.await_args.args[0].on_submit(interaction)
             self.assertTrue(
                 any(
                     "Preview for your report on Second Guild" in (post.content or "")
@@ -853,7 +1100,7 @@ class ReportsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             (await self.reports.submit(reply_session, parts))[0], "reporter_reply_received"
         )
-        self.assertEqual(self.staff_posts[-1].embeds[1].description, "new valid reply")
+        self.assertEqual(self.staff_posts[-1].embeds[0].description, "new valid reply")
 
     async def test_pending_report_releases_missing_or_no_longer_private_destination(self):
         for state in ("removed", "public"):
@@ -885,23 +1132,18 @@ class ReportsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.report_mirrors(7, 1), [])
         self.assertIsNone(self.dm_posts[-1].content)
 
-    async def test_reply_choice_preserves_deadline_cancels_and_releases_on_permission_loss(self):
+    async def test_reply_form_reopen_invalidates_old_form_and_rechecks_permissions(self):
         report = await self.publish_report()
         contact = self.interaction(self.staff, self.channel, self.saved_summary)
         await self.reports.begin_staff_reply(contact)
-        reply = self.reports._reply_lock(report)
-        reply.deadline = self.reports._monotonic() + 10
-        choice = contact.response.send_message.await_args.kwargs["view"]
-        await self.click(choice, "reply_as_self", contact)
-        form = contact.response.send_modal.await_args.args[0]
-        self.assertLessEqual(form.timeout, 10)
-        await self.click(choice, "cancel", contact)
-        self.assertIsNone(self.reports._reply_lock(report))
-        contact.response.edit_message.assert_awaited_once()
+        first = contact.response.send_modal.await_args.args[0]
+        self.assertEqual(first.timeout, 300)
         await self.reports.begin_staff_reply(contact)
-        choice = contact.response.send_message.await_args.kwargs["view"]
+        form = contact.response.send_modal.await_args.args[0]
+        self.assertNotEqual(first.token, form.token)
         del self.members[self.staff.id]
-        await self.click(choice, "reply_as_team", contact)
+        form.body._value = "No longer authorized"
+        await form.on_submit(contact)
         self.assertIsNone(self.reports._reply_lock(report))
         self.members[self.staff.id] = self.staff
         await self.reports.begin_staff_reply(contact)
@@ -966,7 +1208,7 @@ class ReportsTests(unittest.IsolatedAsyncioTestCase):
         self.thread.edit.assert_awaited_with(archived=True, locked=True)
         self.assertIn(
             "private closure note",
-            [part.embeds[1].description for part in self.staff_posts if len(part.embeds) > 1],
+            [part.embeds[0].description.splitlines()[-1] for part in self.staff_posts],
         )
         self.assertEqual(self.store.closures(), [])
 

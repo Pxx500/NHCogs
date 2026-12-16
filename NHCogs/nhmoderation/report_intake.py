@@ -4,15 +4,20 @@ from __future__ import annotations
 
 import asyncio
 import math
+import re
 from dataclasses import dataclass, field
 
 import discord
+from redbot.core import commands
 
 from ..discord_admission import Priority, for_bot
+from .removal_commands import parse_user_id
 from .report_views import NO_MENTIONS, report_text, tell
 
 SESSION_SECONDS = 300
 MAX_PARTS = 20
+PREVIEW_PAGE = 1800
+MAX_ACCOUNTS = 10
 MAX_TEXT = 16000
 MAX_FILES = 10
 MAX_FILE_BYTES = 10 * 1024 * 1024
@@ -44,6 +49,10 @@ class Session:
     guilds: tuple
     guild_id: int | None = None
     number: int | None = None
+    user_report: bool = False
+    form_part: DraftPart | None = None
+    subject: str = ""
+    accounts: tuple[int, ...] = ()
     phase: str = "choose"
     page: int = 0
     generation: int = 0
@@ -53,6 +62,84 @@ class Session:
     timer: asyncio.TimerHandle | None = None
     deadline: float = 0.0
     working: bool = False
+
+    @property
+    def title(self):
+        return self.subject or report_text("user_subject" if self.user_report else "other_subject")
+
+
+class ReportForm(discord.ui.Modal):
+    def __init__(self, intake, session, users):
+        super().__init__(
+            title=report_text("report_users" if users else "report_other"), timeout=SESSION_SECONDS
+        )
+        self.intake = intake
+        self.session = session
+        self.generation = session.generation
+        self.accounts = None
+        original = session.form_part
+        if users:
+            self.accounts = discord.ui.TextInput(
+                required=False,
+                max_length=500,
+                style=discord.TextStyle.paragraph,
+                default=" ".join(map(str, session.accounts)),
+            )
+            self.add_item(
+                discord.ui.Label(
+                    text=report_text("ids"),
+                    description=report_text("ids_hint"),
+                    component=self.accounts,
+                )
+            )
+        self.subject = discord.ui.TextInput(required=False, max_length=85, default=session.subject)
+        self.body = discord.ui.TextInput(
+            required=False,
+            max_length=4000,
+            style=discord.TextStyle.paragraph,
+            default=original.content if original else None,
+        )
+        self.files = discord.ui.FileUpload(required=False, min_values=0, max_values=MAX_FILES)
+        for key, component in (
+            ("subject", self.subject),
+            ("body", self.body),
+            ("attachments", self.files),
+        ):
+            hint = (
+                report_text("replace_files")
+                if key == "attachments" and original and original.attachments
+                else None
+            )
+            self.add_item(
+                discord.ui.Label(text=report_text(key), component=component, description=hint)
+            )
+
+    async def on_submit(self, interaction):
+        await self.intake.action(interaction, self.session, self.generation, "details", self)
+
+
+class FollowupForm(discord.ui.Modal):
+    def __init__(self, intake, report):
+        super().__init__(
+            title=report_text("reply_form", number=report["number"]), timeout=SESSION_SECONDS
+        )
+        self.intake = intake
+        self.report = report
+        self.body = discord.ui.TextInput(
+            required=False, max_length=4000, style=discord.TextStyle.paragraph
+        )
+        self.files = discord.ui.FileUpload(required=False, min_values=0, max_values=MAX_FILES)
+        self.more = discord.ui.Checkbox(default=False)
+        for key, component in (
+            ("reply_label", self.body),
+            ("attachments", self.files),
+            ("more_before_send", self.more),
+        ):
+            self.add_item(discord.ui.Label(text=report_text(key), component=component))
+
+    async def on_submit(self, interaction):
+        part = DraftPart(self.body.value, tuple(self.files.values))
+        await self.intake.followup(interaction, self.report, part, self.more.value)
 
 
 class DraftControls(discord.ui.View):
@@ -101,12 +188,18 @@ class DraftControls(discord.ui.View):
         elif session.phase == "choose":
             self._button("use_message", primary=True)
             self._button("write_new")
+        elif session.phase == "topic":
+            self._button("report_users", primary=True)
+            self._button("report_other")
         elif session.phase == "compose":
             self._button("preview", primary=True)
             self._button("start_over")
         elif session.phase == "preview":
             self._button("submit", primary=True)
-            self._button("edit")
+            if session.number is None:
+                self._button("edit")
+            self._button("add_more")
+            self._button("start_over")
         self._button("cancel")
 
 
@@ -200,7 +293,7 @@ class ReportIntake:
             if session.guild_id == guild_id:
                 self._forget(session)
 
-    async def _show(self, session, phase, *, editing=False):
+    async def _show(self, session, phase, *, editing=False, preview=""):
         old_generation, old_phase = session.generation, session.phase
         old_prompt, old_view = session.prompt, session.view
         session.generation += 1
@@ -209,8 +302,10 @@ class ReportIntake:
             content = report_text("pick_guild")
         elif phase == "choose":
             content = report_text("choose_source", guild=self._guild_name(session))
+        elif phase == "topic":
+            content = report_text("topic", guild=self._guild_name(session))
         elif phase == "preview":
-            content = report_text("preview_choose")
+            content = report_text("preview_choose", preview=preview)
         else:
             content = report_text(
                 "compose_edit" if editing else "compose", target=self._target(session)
@@ -235,31 +330,33 @@ class ReportIntake:
         key = "target_new" if session.number is None else "target_reply"
         return report_text(key, guild=self._guild_name(session), number=session.number)
 
-    async def _start(self, user, channel, *, guilds, source=None, guild_id=None, number=None):
-        old = self.sessions.get(user.id)
+    async def _start(self, session, *, quick_reply=None):
+        old = self.sessions.get(session.user_id)
         if old is not None and (old.working or self._live(old)):
-            await self._send(channel, report_text("active"))
+            await self._send(session.channel, report_text("active"))
             return
         if old is not None:
             self._forget(old)
-        session = Session(
-            user.id, channel, source, guilds, guild_id=guild_id, number=number, working=True
-        )
-        self.sessions[user.id] = session
+        session.working = True
+        self.sessions[session.user_id] = session
         self._touch(session)
         try:
-            if guild_id is None:
+            if quick_reply:
+                await self._submit(quick_reply, session)
+            elif session.guild_id is None:
                 await self._show(session, "guild")
-            elif number is not None or source is None:
+            elif session.number is not None:
                 await self._show(session, "compose")
             else:
-                await self._show(session, "choose")
+                await self._show(session, "choose" if session.source else "topic")
         except DISCORD_REQUEST_ERRORS:
             self._forget(session)
             raise
         finally:
             session.working = False
-            if not self._live(session):
+            if quick_reply:
+                self._forget(session)
+            elif not self._live(session):
                 self._schedule_expiry(session)
 
     async def _may_start(self, channel, guild, user_id):
@@ -301,10 +398,10 @@ class ReportIntake:
             (guild,) = guilds
             if await self._may_start(original.channel, guild, user.id):
                 await self._start(
-                    user, original.channel, guilds=guilds, source=source, guild_id=guild.id
+                    Session(user.id, original.channel, source, guilds, guild_id=guild.id)
                 )
         elif guilds:
-            await self._start(user, original.channel, guilds=guilds, source=source)
+            await self._start(Session(user.id, original.channel, source, guilds))
         else:
             await self._send(original.channel, report_text("no_servers"))
 
@@ -317,7 +414,7 @@ class ReportIntake:
                 user.create_dm,
             )
         if await self._may_start(channel, guild, user.id):
-            await self._start(user, channel, guilds=(guild,), guild_id=guild.id)
+            await self._start(Session(user.id, channel, None, (guild,), guild_id=guild.id))
 
     async def reply_button(self, interaction):
         if interaction.guild is not None or interaction.message is None:
@@ -326,7 +423,6 @@ class ReportIntake:
         if not self.reports.dm_available:
             await tell(interaction, "unavailable")
             return
-        await interaction.response.defer(ephemeral=True)
         report = await self.reports.store.io(
             self.reports.store.dm_report,
             interaction.message.id,
@@ -335,17 +431,31 @@ class ReportIntake:
         if report is None or report["state"] != "open":
             await tell(interaction, "closed" if report else "stale")
             return
+        await interaction.response.send_modal(FollowupForm(self, report))
+
+    async def followup(self, interaction, report, part, more):
+        if interaction.guild is not None or interaction.user.id != report["reporter_id"]:
+            await tell(interaction, "stale")
+            return
         guild = self.reports.bot.get_guild(report["guild_id"])
-        if guild is None:
+        if guild is None or not self.reports.dm_available:
             await tell(interaction, "unavailable")
             return
-        await self._start(
-            interaction.user,
+        await interaction.response.defer(ephemeral=True)
+        session = Session(
+            interaction.user.id,
             interaction.channel,
-            guilds=(guild,),
+            None,
+            (guild,),
             guild_id=guild.id,
             number=report["number"],
         )
+        if (part.content.strip() or part.attachments) and not self._append(session, part):
+            await tell(interaction, "draft_too_large", size=MAX_FILE_BYTES >> 20)
+        elif not more and not session.parts:
+            await tell(interaction, "empty_reply")
+        else:
+            await self._start(session, quick_reply=None if more else interaction)
 
     async def receive(self, message):
         if message.reference and message.reference.message_id:
@@ -374,23 +484,22 @@ class ReportIntake:
             return True
         if message.reference and message.reference.message_id != session.prompt.id:
             return True
-        if message.reference:
-            self._touch(session)
+        self._touch(session)
         if session.phase == "preview":
             await self._send(message.channel, report_text("preview_reply_hint"))
         elif session.phase == "compose" and (message.content or message.attachments):
             self._touch(session)
-            if self._append(session, DraftPart.from_message(message)):
-                await self._send(message.channel, report_text("draft_changed"))
-            else:
+            if not self._append(session, DraftPart.from_message(message)):
                 await self._send(
                     message.channel, report_text("draft_too_large", size=MAX_FILE_BYTES >> 20)
                 )
         return True
 
     @staticmethod
-    def _append(session, part):
-        parts = (*session.parts, part)
+    def _append(session, part, *, replace=None):
+        parts = [part if item is replace else item for item in session.parts]
+        if replace is None:
+            parts.append(part)
         attachments = [attachment for item in parts for attachment in item.attachments]
         if (
             len(parts) > MAX_PARTS
@@ -399,25 +508,29 @@ class ReportIntake:
             or sum(attachment.size for attachment in attachments) > MAX_FILE_BYTES
         ):
             return False
-        session.parts.append(part)
+        session.parts = parts
         return True
 
-    async def _preview(self, session):
-        await self._send(
-            session.channel, report_text("preview_title", target=self._target(session))
-        )
+    async def _preview(self, session, interaction=None):
+        if not session.parts:
+            await tell(interaction, "empty")
+            return
+        lines = [report_text("preview_title", target=self._target(session))]
+        if session.number is None:
+            lines.append(discord.utils.escape_markdown(session.title))
+        if session.accounts:
+            lines.append(
+                report_text("preview_accounts", accounts=", ".join(map(str, session.accounts)))
+            )
         for part in session.parts:
-            if part.content.strip():
-                for start in range(0, len(part.content), 2000):
-                    await self._send(session.channel, part.content[start : start + 2000])
-            if part.attachments:
-                names = "\n".join(
-                    f"[{discord.utils.escape_markdown(item.filename)}](<{item.url}>)"
-                    for item in part.attachments
-                )
-                for line in names.splitlines():
-                    await self._send(session.channel, line)
-        await self._show(session, "preview")
+            if part.content:
+                lines.append(part.content)
+            lines.extend(discord.utils.escape_markdown(item.filename) for item in part.attachments)
+        content = "\n".join(lines)
+        while len(content) > PREVIEW_PAGE:
+            await self._send(session.channel, content[:PREVIEW_PAGE])
+            content = content[PREVIEW_PAGE:]
+        await self._show(session, "preview", preview=content)
 
     async def _materials(self, session):
         size = 0
@@ -446,6 +559,10 @@ class ReportIntake:
         session.working = True
         self._touch(session)
         try:
+            if key in {"report_users", "report_other", "edit"}:
+                users = session.user_report if key == "edit" else key == "report_users"
+                await interaction.response.send_modal(ReportForm(self, session, users))
+                return
             await interaction.response.defer(ephemeral=True)
             await self._apply_action(interaction, session, key, value)
         except DISCORD_REQUEST_ERRORS:
@@ -470,31 +587,66 @@ class ReportIntake:
         elif key in {"use_message", "write_new"}:
             if key == "use_message" and not self._append(session, session.source):
                 await tell(interaction, "draft_too_large", size=MAX_FILE_BYTES >> 20)
-            await self._show(session, "compose")
-        elif key in {"edit", "start_over"}:
-            if key == "start_over":
-                session.parts.clear()
-            await self._show(session, "compose", editing=key == "edit")
+            await self._show(session, "topic")
+        elif key == "details":
+            await self._details(interaction, session, value)
+        elif key == "start_over":
+            session.parts.clear()
+            session.form_part = None
+            session.subject = ""
+            session.accounts = ()
+            await self._show(session, "compose" if session.number else "topic")
+        elif key == "add_more":
+            await self._show(session, "compose", editing=True)
         elif key == "preview":
-            if session.parts:
-                await self._preview(session)
-            else:
-                await tell(interaction, "empty")
+            await self._preview(session, interaction)
         elif key == "submit":
             await self._submit(interaction, session)
+
+    async def _details(self, interaction, session, value):
+        try:
+            tokens = re.split(r"[,\s]+", value.accounts.value) if value.accounts else ()
+            accounts = tuple(dict.fromkeys(parse_user_id(token) for token in tokens if token))
+        except commands.BadArgument:
+            await tell(interaction, "invalid_user")
+            return
+        if len(accounts) > MAX_ACCOUNTS:
+            await tell(interaction, "too_many")
+            return
+        original = session.form_part
+        uploads = tuple(value.files.values) or (original.attachments if original else ())
+        part = DraftPart(value.body.value, uploads)
+        if part.content.strip() or uploads:
+            if not self._append(session, part, replace=original):
+                await tell(interaction, "draft_too_large", size=MAX_FILE_BYTES >> 20)
+                return
+            session.form_part = part
+        elif original:
+            session.parts = [item for item in session.parts if item is not original]
+            session.form_part = None
+        session.user_report = value.accounts is not None
+        session.subject = value.subject.value.strip()
+        session.accounts = accounts
+        if session.parts:
+            await self._preview(session)
+        else:
+            await self._show(session, "compose")
 
     async def _submit(self, interaction, session):
         try:
             parts = await self._materials(session)
         except (*DISCORD_REQUEST_ERRORS, ValueError):
             await tell(interaction, "files_failed")
-            return False
+            return
         if self.sessions.get(session.user_id) is not session:
-            return False
+            return
         key, fields, accepted = await self.reports.submit(session, parts)
         if accepted or key == "closed":
             self._forget(session)
             await self._disable(session)
+        if session.prompt is None:
+            await tell(interaction, key, **fields)
+            return
         try:
             await self._send(session.channel, report_text(key, **fields))
         except DISCORD_REQUEST_ERRORS:
