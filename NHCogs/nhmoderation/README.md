@@ -268,7 +268,9 @@ In a DM, choose **Report** in the DM Menu. If more than one server has reports c
 
 The private reports channel shows one summary per report, including the reporter, linked accounts and evidence. Long reports continue in the discussion thread. Follow-ups appear there in order, combined into a single post per submission when they fit.
 
-Use **Add account** to verify and link another server member by ID. **Warn** and **Ban** require moderators to select current members and confirm the action privately. The case log uses the reason entered by the moderator. Selecting multiple accounts creates a group case. The summary shows case numbers and pending actions. If any action fails or remains unconfirmed, the report stays open.
+Use **Add account** to verify and link another server member by ID. **Warn** and **Ban** require moderators to select current members and confirm the action privately. The case log uses the reason entered by the moderator. Selecting multiple accounts creates a group case. The summary shows case numbers and pending actions. If any action fails or remains unconfirmed, the report stays open for review.
+
+The bot checks for the original summary when updating it or when the reporter tries to start a new report. If the summary or its channel was deleted, the bot closes the report. The usual rate limits still apply.
 
 Use **Reply** to send a DM as **Moderation team** or select **Sign with my name**. The first moderator to open a reply draft holds it for up to five minutes and keeps access during delivery. An ordinary message in the discussion thread stays internal. Reporters use **Reply** on a staff DM to send a follow-up with attachments. Select **Add more messages before sending** to compose and preview a longer reply. Use **Close** to archive the discussion, or select automatic closure after all selected actions succeed. A closing message goes to the reporter, while the internal note stays with staff. Both fields are optional.
 

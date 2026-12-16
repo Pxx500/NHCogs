@@ -422,21 +422,19 @@ class ReportStore:
                 for uid in targets
             }
 
-    def summary_delivered(self, report, message_id, pending):
+    def summary_delivered(self, report, pending):
         with self.write() as con:
             con.execute(
                 """UPDATE report_messages SET mirror_id=?,
                    delivery=CASE WHEN kind='review' THEN 'internal' ELSE delivery END
                    WHERE guild_id=? AND report_number=? AND kind IN ('account','review','close')
                    AND delivery<>'sending'""",
-                (message_id, report["guild_id"], report["number"]),
+                (report["summary_id"], report["guild_id"], report["number"]),
             )
-
-            if message_id != MIRROR_UNDELIVERABLE:
-                con.executemany(
-                    "UPDATE report_messages SET delivery='pending_case', mirror_id=NULL WHERE id=?",
-                    ((entry,) for entry in pending),
-                )
+            con.executemany(
+                "UPDATE report_messages SET delivery='pending_case', mirror_id=NULL WHERE id=?",
+                ((entry,) for entry in pending),
+            )
 
     def finish_dm(self, entry, outcome, now, dm_id=None):
         with self.write() as con:
@@ -505,7 +503,7 @@ class ReportStore:
             ).fetchone()
             return row is not None
 
-    def destination_lost(self, key, now):
+    def destination_lost(self, key, now, *, summary_only=False):
         with self.write() as con:
             con.execute(
                 """UPDATE reports SET state='closed', closed_at=?
@@ -514,8 +512,9 @@ class ReportStore:
             )
             con.execute(
                 """UPDATE report_messages SET mirror_id=?
-                    WHERE guild_id=? AND report_number=? AND mirror_id IS NULL""",
-                (MIRROR_UNDELIVERABLE, *key),
+                    WHERE guild_id=? AND report_number=? AND mirror_id IS NULL
+                    AND (NOT ? OR kind IN ('account','review','close'))""",
+                (MIRROR_UNDELIVERABLE, *key, summary_only),
             )
 
     def start_mirror(self, entry, now):

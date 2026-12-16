@@ -247,8 +247,39 @@ class Reports:
         channel = guild.get_channel(channel_id)
         return channel if report_channel_ready(guild, channel) else None
 
+    async def _summary_lost(self, report):
+        # The thread may still exist and have private notes waiting for delivery
+        key = self._key(report)
+        await self.store.io(self.store.destination_lost, key, self._time(), summary_only=True)
+        self._replies.pop(key, None)
+
+    async def _check_open_summary(self, guild, number):
+        # A deletion while the bot was offline can otherwise block the next report indefinitely
+        report = await self.store.io(self.store.report, guild.id, number)
+        if not report or report["state"] != "open":
+            return
+        async with self._lock(report):
+            try:
+                channel = self._report_channel(report)
+                await for_bot(self.bot).run_scoped(
+                    Priority.REPLY,
+                    ("fetch-message", channel.id),
+                    channel.fetch_message,
+                    report["summary_id"],
+                )
+            except (discord.NotFound, DestinationGone):
+                await self._summary_lost(report)
+            except (*DISCORD_REQUEST_ERRORS, DestinationUnavailable):
+                # A temporary outage or permission change does not establish deletion
+                pass
+
     async def eligibility(self, guild, reporter_id):
         result = await self.store.io(self.store.eligibility, guild.id, reporter_id, self._time())
+        if result.state == "open":
+            await self._check_open_summary(guild, result.number)
+            result = await self.store.io(
+                self.store.eligibility, guild.id, reporter_id, self._time()
+            )
         if result.state != "ready":
             return result
         if guild.get_member(reporter_id) is None or not await self.destination(guild):
@@ -328,7 +359,7 @@ class Reports:
                 return "reporter_reply_failed", fields, True
             return ("reporter_reply_received" if complete else "reporter_reply_retry"), fields, True
 
-    async def _live_thread(self, report):
+    def _report_channel(self, report):
         guild = self.bot.get_guild(report["guild_id"])
         if (
             guild is not None
@@ -337,7 +368,13 @@ class Reports:
         ):
             raise DestinationGone
         parent = self._parent(report["guild_id"], report["channel_id"])
-        if parent is None or not report["thread_id"]:
+        if parent is None:
+            raise DestinationUnavailable
+        return parent
+
+    async def _live_thread(self, report):
+        parent = self._report_channel(report)
+        if not report["thread_id"]:
             raise DestinationUnavailable
         guild = parent.guild
         thread = guild.get_thread(report["thread_id"])
@@ -441,7 +478,8 @@ class Reports:
             embed.add_field(name=label, value=outgoing[start : start + FIELD_LIMIT], inline=False)
         return None
 
-    async def _refresh_summary(self, report):
+    async def _refresh_summary(self, report) -> str | None:
+        """Return a notice for the moderator if the summary could not be updated."""
         rows, operations = await self.store.io(self.store.summary, report)
         closure = next((row for row in rows if row["kind"] == "close"), None)
         subject = next((row["content"] for row in rows if row["kind"] == "subject"), "")
@@ -468,15 +506,8 @@ class Reports:
         content = self._closing_content(embed, closure)
 
         async def edit():
-            guild = self.bot.get_guild(report["guild_id"])
-            if guild and not guild.unavailable and guild.get_channel(report["channel_id"]) is None:
-                raise DestinationGone
-            channel = self._parent(report["guild_id"], report["channel_id"])
-            if channel is None:
-                raise DestinationUnavailable
-            view = (
-                None if closure else self._controls(channel.guild, self._accounts(rows), operations)
-            )
+            channel = self._report_channel(report)
+            view = None if closure else self._controls(self._accounts(rows), operations)
             try:
                 await channel.get_partial_message(report["summary_id"]).edit(
                     embed=embed,
@@ -493,20 +524,19 @@ class Reports:
                 Priority.REPLY, ("edit-message", report["channel_id"]), edit
             )
         except (discord.NotFound, DestinationGone):
-            message_id = MIRROR_UNDELIVERABLE
+            await self._summary_lost(report)
+            return "summary_gone"
         except (*DISCORD_REQUEST_ERRORS, DestinationUnavailable):
-            return False
-        else:
-            message_id = report["summary_id"]
+            return "summary_pending"
         pending = [op["entry"] for op in operations if op["state"] == "pending"]
-        await self.store.io(self.store.summary_delivered, report, message_id, pending)
-        return True
+        await self.store.io(self.store.summary_delivered, report, pending)
+        return None
 
     @staticmethod
-    def _controls(guild, accounts, operations=()):
+    def _controls(accounts, operations=()):
         handled = {op["target_id"] for op in operations}
-        available = any(uid not in handled and guild.get_member(uid) for uid in accounts)
-        return StaffReportView(has_targets=available)
+        # Membership can change after publication. Resolve current members when opening the form
+        return StaffReportView(has_targets=bool(set(accounts) - handled))
 
     async def _publish_new(self, report, parts, subject, accounts):
         key = self._key(report)
@@ -532,7 +562,7 @@ class Reports:
                     if self._parent(report["guild_id"], report["channel_id"]) is None:
                         await self.store.io(self.store.start_summary, *key, None)
                         raise DestinationUnavailable
-                    view = self._controls(destination.guild, accounts)
+                    view = self._controls(accounts)
                     uploads = [
                         discord.File(io.BytesIO(data), filename=name)
                         for part in parts[:included]
@@ -757,7 +787,7 @@ class Reports:
             return pending is None
         row, files = pending
         if row["kind"] in {"account", "review", "close"}:
-            return await self._refresh_summary(report)
+            return await self._refresh_summary(report) != "summary_pending"
         return await self._send_thread_entry(report, row, files, intake)
 
     async def _send_thread_entry(self, report, row, files, intake):
@@ -874,7 +904,7 @@ class Reports:
         handled = {op["target_id"] for op in operations}
         return self._accounts(rows), handled
 
-    async def open_action(self, interaction, report, action):
+    async def open_action(self, interaction, report, action, *, review=None):
         if error := await self._action_error(interaction, report, action):
             await tell(interaction, error)
             return
@@ -889,7 +919,9 @@ class Reports:
         elif action.kind != "link" and not members:
             await tell(interaction, "no_targets")
         else:
-            await interaction.response.send_modal(ActionForm(self, report, action, members))
+            await interaction.response.send_modal(
+                ActionForm(self, report, action, members, review=review)
+            )
 
     async def _selection_error(self, interaction, report, action):
         if error := await self._action_error(interaction, report, action):
@@ -906,7 +938,7 @@ class Reports:
             return "unverified"
         return None
 
-    async def review_action(self, interaction, report, action):
+    async def review_action(self, interaction, report, action, *, previous=None):
         if error := await self._selection_error(interaction, report, action):
             await tell(interaction, error)
             return
@@ -945,12 +977,20 @@ class Reports:
             if len(action.targets) > 1:
                 status += " · " + report_text("review_group")
             embed.set_footer(text=status)
-        await interaction.response.send_message(
-            embed=embed,
-            view=ActionReview(self, report, action, interaction.user.id),
-            ephemeral=True,
-            allowed_mentions=NO_MENTIONS,
-        )
+        view = ActionReview(self, report, action, interaction.user.id)
+        if previous is None:
+            await interaction.response.send_message(
+                embed=embed,
+                view=view,
+                ephemeral=True,
+                allowed_mentions=NO_MENTIONS,
+            )
+        elif await previous.consume(interaction):
+            await interaction.response.edit_message(
+                embed=embed,
+                view=view,
+                allowed_mentions=NO_MENTIONS,
+            )
 
     async def confirm_action(self, interaction, report, action):
         await interaction.response.defer()
@@ -1012,8 +1052,8 @@ class Reports:
                     key = await self._close_locked(interaction, report, action.outgoing, "")
                     return "\n".join([*lines, report_text(key)])
                 result = "\n".join(lines)
-            if not await self._refresh_summary(report):
-                result += "\n" + report_text("summary_pending")
+            if notice := await self._refresh_summary(report):
+                result += "\n" + report_text(notice)
             return result
 
     async def _issue(self, interaction, report, action, requests):
