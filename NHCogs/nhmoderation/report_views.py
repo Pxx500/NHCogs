@@ -185,7 +185,7 @@ class BanDays(discord.ui.Select):
 
 
 class ActionForm(discord.ui.Modal):
-    def __init__(self, reports, report, action, members):
+    def __init__(self, reports, report, action, members, *, review=None):
         super().__init__(
             title=report_text(
                 "action_title", action=report_text(action.kind), number=report["number"]
@@ -194,6 +194,7 @@ class ActionForm(discord.ui.Modal):
         )
         self.reports = reports
         self.report = report
+        self.review = review
         self.kind = action.kind
         self.members = members
         if self.kind == "link":
@@ -290,7 +291,7 @@ class ActionForm(discord.ui.Modal):
             if action.outgoing and not action.close:
                 await tell(interaction, "closing_hint")
                 return
-        await self.reports.review_action(interaction, self.report, action)
+        await self.reports.review_action(interaction, self.report, action, previous=self.review)
 
 
 class ActionReview(discord.ui.View):
@@ -317,16 +318,24 @@ class ActionReview(discord.ui.View):
         if self.is_finished() or interaction.user.id != self.moderator_id:
             await tell(interaction, "stale")
             return False
+        return True
+
+    async def consume(self, interaction):
+        # A modal can outlive its review or race another moderator interaction
+        if not await self.interaction_check(interaction):
+            return False
         self.stop()
         return True
 
     async def cancel(self, interaction):
-        await interaction.response.edit_message(
-            content=report_text("cancelled"), embed=None, view=None
-        )
+        if await self.consume(interaction):
+            await interaction.response.edit_message(
+                content=report_text("cancelled"), embed=None, view=None
+            )
 
     async def edit(self, interaction):
-        await self.reports.open_action(interaction, self.report, self.action)
+        await self.reports.open_action(interaction, self.report, self.action, review=self)
 
     async def confirm(self, interaction):
-        await self.reports.confirm_action(interaction, self.report, self.action)
+        if await self.consume(interaction):
+            await self.reports.confirm_action(interaction, self.report, self.action)

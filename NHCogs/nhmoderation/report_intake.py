@@ -330,12 +330,15 @@ class ReportIntake:
         key = "target_new" if session.number is None else "target_reply"
         return report_text(key, guild=self._guild_name(session), number=session.number)
 
+    def _active_draft(self, user_id):
+        session = self.sessions.get(user_id)
+        return session is not None and (session.working or self._live(session))
+
     async def _start(self, session, *, quick_reply=None):
-        old = self.sessions.get(session.user_id)
-        if old is not None and (old.working or self._live(old)):
+        if self._active_draft(session.user_id):
             await self._send(session.channel, report_text("active"))
             return
-        if old is not None:
+        if old := self.sessions.get(session.user_id):
             self._forget(old)
         session.working = True
         self.sessions[session.user_id] = session
@@ -431,6 +434,9 @@ class ReportIntake:
         if report is None or report["state"] != "open":
             await tell(interaction, "closed" if report else "stale")
             return
+        if self._active_draft(interaction.user.id):
+            await tell(interaction, "active")
+            return
         await interaction.response.send_modal(FollowupForm(self, report))
 
     async def followup(self, interaction, report, part, more):
@@ -442,6 +448,17 @@ class ReportIntake:
             await tell(interaction, "unavailable")
             return
         await interaction.response.defer(ephemeral=True)
+        if more:
+            current = await self.reports.store.io(
+                self.reports.store.report, guild.id, report["number"]
+            )
+            if (
+                not current
+                or current["state"] != "open"
+                or current["reporter_id"] != interaction.user.id
+            ):
+                await tell(interaction, "closed")
+                return
         session = Session(
             interaction.user.id,
             interaction.channel,
@@ -455,7 +472,10 @@ class ReportIntake:
         elif not more and not session.parts:
             await tell(interaction, "empty_reply")
         else:
-            await self._start(session, quick_reply=None if more else interaction)
+            try:
+                await self._start(session, quick_reply=None if more else interaction)
+            except DISCORD_REQUEST_ERRORS:
+                await tell(interaction, "followup_failed" if more else "followup_uncertain")
 
     async def receive(self, message):
         if message.reference and message.reference.message_id:
