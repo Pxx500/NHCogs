@@ -269,12 +269,12 @@ class ReportStore:
             )
 
     @staticmethod
-    def _add(con, key, kind, actor_id, *, content, now, delivery, sender=None):
+    def _add(con, key, kind, actor_id, *, content, now, delivery, sender=None, mirror_id=None):
         return con.execute(
             """INSERT INTO report_messages(
-                guild_id, report_number, kind, actor_id, sender, content, created_at, delivery
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-            (*key, kind, actor_id, sender, content, now, delivery),
+                guild_id, report_number, kind, actor_id, sender, content, created_at, delivery, mirror_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (*key, kind, actor_id, sender, content, now, delivery, mirror_id),
         ).lastrowid
 
     def add_moderator_reply(self, key, actor_id, sender, content, *, now):
@@ -304,7 +304,6 @@ class ReportStore:
         intake=False,
         subject="",
         accounts=(),
-        included=0,
     ):
         with self.write() as con:
             guild_id, number = report["guild_id"], report["number"]
@@ -321,32 +320,28 @@ class ReportStore:
             ).fetchone()
             if previous and now <= previous[0]:
                 now = math.nextafter(previous[0], math.inf)
-            ids = []
             if subject:
-                ids.append(
-                    self._add(
-                        con,
-                        key,
-                        "subject",
-                        report["reporter_id"],
-                        content=subject,
-                        now=now,
-                        delivery="internal",
-                    )
+                self._add(
+                    con,
+                    key,
+                    "subject",
+                    report["reporter_id"],
+                    content=subject,
+                    now=now,
+                    delivery="internal",
                 )
             for uid in accounts:
-                ids.append(
-                    self._add(
-                        con,
-                        key,
-                        "account",
-                        report["reporter_id"],
-                        content=str(uid),
-                        now=now,
-                        delivery="internal",
-                    )
+                self._add(
+                    con,
+                    key,
+                    "account",
+                    report["reporter_id"],
+                    content=str(uid),
+                    now=now,
+                    delivery="internal",
+                    mirror_id=report["summary_id"],
                 )
-            included += len(ids)
+            ids = []
             for part in parts:
                 entry = self._add(
                     con,
@@ -365,12 +360,7 @@ class ReportStore:
                     ),
                 )
                 ids.append(entry)
-            if included:
-                con.executemany(
-                    "UPDATE report_messages SET mirror_id=? WHERE id=?",
-                    ((report["summary_id"], entry) for entry in ids[:included]),
-                )
-            return tuple(ids[included:])
+            return tuple(ids)
 
     def summary(self, report):
         """Read the content of the starter post and case receipts, without loading uploads."""
@@ -379,7 +369,7 @@ class ReportStore:
             rows = con.execute(
                 """SELECT id, kind, content, actor_id, delivery, mirror_id FROM report_messages
                    WHERE guild_id=? AND report_number=? AND
-                   kind IN ('subject','account','review','close','submission')
+                   kind IN ('account','review','close')
                    ORDER BY id""",
                 key,
             ).fetchall()
@@ -452,6 +442,16 @@ class ReportStore:
                 return None
             entries = [entry]
             content = row["content"]
+            subject = None
+            if row["kind"] == "submission":
+                # Publish the subject with the first batch of text and files
+                subject = con.execute(
+                    """SELECT id, content FROM report_messages WHERE guild_id=? AND report_number=?
+                       AND kind='subject' AND mirror_id IS NULL""",
+                    (row["guild_id"], row["report_number"]),
+                ).fetchone()
+                if subject:
+                    entries.append(subject["id"])
             if row["kind"] in {"submission", "reporter"}:
                 for part in con.execute(
                     """SELECT id, content FROM report_messages WHERE guild_id=? AND report_number=?
@@ -483,6 +483,7 @@ class ReportStore:
             return dict(
                 row,
                 entries=entries,
+                subject=subject["content"] if subject else None,
                 content=content,
                 previous=previous["mirror_id"] if same else None,
             ), files
