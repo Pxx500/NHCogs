@@ -3,10 +3,84 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
+from tests.harness import _operational_support, moderator_context
 from tests.test_nhmoderation_cog import loaded_nhmoderation
 
 
 class MuteRoleTests(unittest.IsolatedAsyncioTestCase):
+    async def test_voicesync_denies_only_connect_and_speak_on_voice_channels(self):
+        with loaded_nhmoderation() as module:
+            role = SimpleNamespace(id=42, managed=False, is_default=lambda: False)
+
+            def voice(channel_id, name, *, manage=True):
+                overwrite = SimpleNamespace(connect=True, speak=None, send_messages=True)
+                overwrite.update = overwrite.__dict__.update
+                return SimpleNamespace(
+                    id=channel_id, name=name, permissions_synced=True,
+                    permissions_for=lambda _: SimpleNamespace(manage_roles=manage),
+                    overwrites_for=mock.Mock(return_value=overwrite), set_permissions=mock.AsyncMock(),
+                )
+
+            locked = voice(1, "locked", manage=False)
+            rejected = voice(2, "rejected")
+            rejected.set_permissions.side_effect = module.discord.HTTPException("forbidden")
+            lounge = voice(3, "lounge")
+            other = mock.Mock()
+            guild = SimpleNamespace(
+                id=10, default_role=object(), me=object(), get_role={role.id: role}.get,
+                voice_channels=[locked, rejected, lounge], channels=[other, locked, rejected, lounge],
+                categories=[other], stage_channels=[other],
+            )
+            command = module.NHModeration.nhmod_mute_voicesync
+            self.assertEqual(command.qualified_name, "nhmod mute voicesync")
+            ctx = moderator_context(
+                guild=guild, command=command, clean_prefix="!", send=mock.AsyncMock(),
+                channel=SimpleNamespace(permissions_for=lambda _: SimpleNamespace(view_channel=False)),
+            )
+            cog = module.NHModeration(ctx.bot, _operational_support())
+            config = cog.config.guild(guild)
+            await config.set_raw("mute_role_id", value=99)
+            with self.assertRaisesRegex(module.commands.UserFeedbackCheckFailure, "!nhmod mute voicerole"):
+                await command.callback(cog, ctx)
+            await config.set_raw("voice_role_id", value=role.id)
+            await command.callback(cog, ctx)
+            other.overwrites_for.assert_not_called()
+            locked.set_permissions.assert_not_awaited()
+            lounge.overwrites_for.assert_called_once_with(role)
+            lounge.set_permissions.assert_awaited_once()
+            sent = lounge.set_permissions.await_args
+            self.assertEqual(sent.args, (role,))
+            overwrite = sent.kwargs["overwrite"]
+            self.assertIs(overwrite.connect, False)
+            self.assertIs(overwrite.speak, False)
+            self.assertIs(overwrite.send_messages, True)
+            reply = ctx.send.await_args.args[0]
+            self.assertIn("Voice ban overrides · Updated 1 · Failed 2", reply)
+            self.assertIn("#locked", reply)
+            self.assertIn("#rejected", reply)
+            guild.voice_channels = [lounge]
+            await command.callback(cog, ctx)
+            lounge.set_permissions.assert_awaited_once()
+            self.assertIn("Updated 0 · Failed 0", ctx.send.await_args.args[0])
+
+    async def test_voicesync_rejects_public_invocations_and_invalid_roles(self):
+        with loaded_nhmoderation() as module:
+            role = SimpleNamespace(id=42, managed=False, is_default=lambda: True)
+            guild = SimpleNamespace(id=10, default_role=object(), get_role={role.id: role}.get)
+            channel = SimpleNamespace(permissions_for=lambda _: SimpleNamespace(view_channel=True))
+            ctx = moderator_context(guild=guild, channel=channel, clean_prefix="!")
+            cog = module.NHModeration(ctx.bot, _operational_support())
+            config = cog.config.guild(guild)
+            await config.set_raw("voice_role_id", value=role.id)
+            with self.assertRaisesRegex(module.commands.UserFeedbackCheckFailure, "channel hidden"):
+                await cog.nhmod_mute_voicesync(ctx)
+            channel.permissions_for = lambda _: SimpleNamespace(view_channel=False)
+            for managed in (False, True):
+                role.managed = managed
+                role.is_default = lambda: not role.managed
+                with self.assertRaisesRegex(module.commands.UserFeedbackCheckFailure, "bot can manage"):
+                    await cog.nhmod_mute_voicesync(ctx)
+
     async def test_sync_applies_only_missing_denies_and_reports_uneditable_channel(self):
         with loaded_nhmoderation():
             mute_roles = importlib.import_module("NHCogs.nhmoderation.mute_roles")

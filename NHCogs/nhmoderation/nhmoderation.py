@@ -2617,25 +2617,38 @@ class NHModeration(commands.Cog):
     @commands.has_permissions(manage_messages=True)
     @message_doc("nhmoderation_mutes.help.sync")
     async def nhmod_mute_sync(self, ctx: commands.Context) -> None:
+        await self._sync_configured_role(ctx, voice_ban=False)
+
+    @nhmod_mute.command(name="voicesync", ignore_extra=False)
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("nhmoderation_mutes.help.voicesync")
+    async def nhmod_mute_voicesync(self, ctx: commands.Context) -> None:
+        await self._sync_configured_role(ctx, voice_ban=True)
+
+    async def _sync_configured_role(self, ctx, *, voice_ban: bool) -> None:
         self._require_private_channel(ctx)
         guild = ctx.guild
+        key = "voice_role_id" if voice_ban else "mute_role_id"
         async with self._mute_role_locks.setdefault(guild.id, asyncio.Lock()):
-            role_id = await self.config.guild(guild).get_raw("mute_role_id", default=None)
+            role_id = await self.config.guild(guild).get_raw(key, default=None)
             role = guild.get_role(role_id) if role_id is not None else None
             if role is None:
-                raise commands.UserFeedbackCheckFailure(mute_commands.text("missing_role", prefix=ctx.clean_prefix))
+                error = "missing_voice_role" if voice_ban else "missing_role"
+                raise commands.UserFeedbackCheckFailure(mute_commands.text(error, prefix=ctx.clean_prefix))
             if role.is_default() or role.managed:
                 raise commands.UserFeedbackCheckFailure(mute_commands.text("invalid_role"))
-            lines = await self._sync_mute_role(ctx, role)
+            lines = await self._sync_mute_role(ctx, role, voice_ban=voice_ban)
         await self._send_case_lines(ctx, lines)
 
     @staticmethod
-    async def _sync_mute_role(ctx, role) -> list[str]:
+    async def _sync_mute_role(ctx, role, *, voice_ban: bool = False) -> list[str]:
         updated, failed = await sync_mute_overwrites(
-            ctx.bot, ctx.guild, role, reason=mute_commands.text("sync_audit"),
+            ctx.bot, ctx.guild, role, voice_ban=voice_ban,
+            reason=mute_commands.text("voicesync_audit" if voice_ban else "sync_audit"),
         )
         return [
-            mute_commands.text("sync_total", updated=updated, failed=len(failed)),
+            mute_commands.text("voicesync_total" if voice_ban else "sync_total", updated=updated, failed=len(failed)),
             *(mute_commands.text("sync_failed", channel=channel) for channel in failed),
         ]
 

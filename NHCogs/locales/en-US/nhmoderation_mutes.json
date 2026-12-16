@@ -12,6 +12,7 @@
   "help.unmute": "Remove the server mute role from one or more members\n\nUse mentions or user IDs for additional members",
   "help.voice_role": "Set or clear the voice ban role",
   "help.voiceban": "Apply the voice ban role to a member until it is removed",
+  "help.voicesync": "Deny Connect and Speak for the voice ban role on all voice channels\n\nThis edits voice channels directly. Updated channels may stop syncing permissions with their categories",
   "help.voiceunban": "Remove the voice ban role from a member",
   "done.smute": "Muted {succeeded} · Failed {failed}",
   "done.sunmute": "Unmuted {succeeded} · Failed {failed}",
@@ -31,6 +32,7 @@
   "makerole_guard": "A mute role is already configured",
   "makerole_permission": "The bot needs Manage Roles to create the mute role",
   "missing_role": "Choose a mute role with `{prefix}nhmod mute role <role>`",
+  "missing_voice_role": "Choose a voice ban role with `{prefix}nhmod mute voicerole <role>`",
   "role": "Server mute role",
   "role_conflict": "Choose separate roles for server mutes and voice bans",
   "role_created": "Created and selected {role}",
@@ -42,5 +44,7 @@
   "sync_audit": "Apply server mute channel permissions",
   "sync_failed": "Could not configure {channel}",
   "sync_total": "Updated permission overrides in {updated} channels · Failed {failed}",
-  "voice_role": "Voice ban role"
+  "voice_role": "Voice ban role",
+  "voicesync_audit": "Deny Connect and Speak for the voice ban role",
+  "voicesync_total": "Voice ban overrides · Updated {updated} · Failed {failed}"
 }

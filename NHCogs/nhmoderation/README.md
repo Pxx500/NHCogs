@@ -233,8 +233,11 @@ Use the mute settings in a private channel. The bot needs Manage Roles to create
 | `[p]nhmod mute duration <duration>` | Set the default server mute duration, for example `1d 2h` |
 | `[p]nhmod mute makerole <name>` | Create and select a server mute role when one has yet to be configured, then set its channel permission overrides |
 | `[p]nhmod mute sync` | Apply missing overrides for the selected server mute role, including on newly created channels, and list channels the bot could not configure |
+| `[p]nhmod mute voicesync` | Deny Connect and Speak for the selected voice ban role on all existing voice channels and list channels the bot could not configure |
 
 Mute overrides deny sending messages, sending in threads, creating public and private threads, using application commands, adding new reactions, and speaking. They preserve the role's other overrides.
+
+Run `[p]nhmod mute voicesync` again after creating voice channels. It skips channels where both permissions are already denied and preserves other overrides. It leaves categories, text channels and Stage channels unchanged. Editing a voice channel directly can break permission sync with its category. An explicit channel allow for another role or an individual member can override a role deny.
 
 ## Profiles
 
