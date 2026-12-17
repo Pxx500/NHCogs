@@ -229,11 +229,16 @@ Use the mute settings in a private channel. The bot needs Manage Roles to create
 | `[p]nhmod mute role <role>` | Select the server mute role |
 | `[p]nhmod mute voicerole` | Show the current voice ban role |
 | `[p]nhmod mute voicerole <role\|clear>` | Select or clear the voice ban role |
+| `[p]nhmod mute voicereplies` | Show the numbered voice ban replies or the default `User banned from voice` |
+| `[p]nhmod mute voicereplies add <text>` | Add a voice ban reply of up to 1,024 characters |
+| `[p]nhmod mute voicereplies remove <number>` | Remove a reply by number. Removing the last reply restores the default |
 | `[p]nhmod mute duration` | Show the default server mute duration |
 | `[p]nhmod mute duration <duration>` | Set the default server mute duration, for example `1d 2h` |
 | `[p]nhmod mute makerole <name>` | Create and select a server mute role when one has yet to be configured, then set its channel permission overrides |
 | `[p]nhmod mute sync` | Apply missing overrides for the selected server mute role, including on newly created channels, and list channels the bot could not configure |
 | `[p]nhmod mute voicesync` | Deny Connect and Speak for the selected voice ban role on all existing voice channels and list channels the bot could not configure |
+
+Each successful `voiceban` sends one random voice ban reply in the command channel, which may be public. Mentions and link previews are suppressed. A successful `voiceunban` always sends `User unbanned from voice`. Case numbers stay in the transparency log.
 
 Mute overrides deny sending messages, sending in threads, creating public and private threads, using application commands, adding new reactions, and speaking. They preserve the role's other overrides.
 

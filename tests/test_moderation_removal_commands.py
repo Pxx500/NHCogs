@@ -37,7 +37,7 @@ class RemovalCommandTests(unittest.IsolatedAsyncioTestCase):
     def context(self, *, private=False):
         role = object()
         author = SimpleNamespace(id=30)
-        member = SimpleNamespace(id=FIRST)
+        member = Mock(spec=self.module.discord.Member, id=FIRST)
         members = {member.id: member, author.id: author}
         channel = SimpleNamespace(
             id=20,
@@ -176,6 +176,71 @@ class RemovalCommandTests(unittest.IsolatedAsyncioTestCase):
         await self.invoke("nhmod_ban_replies_remove", ctx, "1")
         await self.invoke("ban", ctx, str(FIRST))
         self.assertEqual(ctx.send.await_args.args, ("User banned",))
+
+    async def test_voiceban_has_its_own_replies_and_voiceunban_always_has_one_fixed_reply(self):
+        staff = self.context(private=True)
+        await self.invoke("nhmod_ban_replies_add", staff, "Server ban")
+        await self.invoke("voiceban", staff, f"{FIRST} private reason")
+        self.assertEqual(staff.send.await_args.args, ("User banned from voice",))
+        self.assertEqual(self.last_sanction()["reason"], "private reason")
+        self.assertEqual(self.last_sanction()["action"], "voiceban")
+        self.assertEqual(self.last_sanction()["request_id"], f"command:100:{FIRST}")
+        choices = ["Quiet @everyone", "Another"]
+        for text in choices:
+            await self.invoke("nhmod_mute_voicereplies_add", staff, text)
+        self.cog.config = self.settings().namespace("NHModeration", guild_defaults=self.removal.SETTING_DEFAULTS)
+        await self.invoke("nhmod_mute_voicereplies", staff)
+        fields = staff.send.await_args.kwargs["embed"].fields
+        self.assertEqual([f.value for f in fields[:-1]], choices)
+        self.assertIn("?nhmod mute voicereplies remove <number>", fields[-1].value)
+        for private in (True, False):
+            ctx = self.context(private=private)
+            with patch.object(self.removal.random, "choice", return_value=choices[0]) as choose:
+                await self.invoke("voiceban", ctx, str(FIRST))
+                self.assertEqual(ctx.send.await_count, 1)
+                self.assertEqual(ctx.send.await_args.args, (choices[0],))
+                self.assertFalse(ctx.send.await_args.kwargs["allowed_mentions"].everyone)
+                self.assertTrue(ctx.send.await_args.kwargs["suppress_embeds"])
+                ctx.send.reset_mock()
+                await self.invoke("voiceunban", ctx, str(FIRST))
+                self.assertEqual(self.last_sanction()["action"], "voiceunban")
+                self.assertEqual(ctx.send.await_count, 1)
+                self.assertEqual(ctx.send.await_args.args, ("User unbanned from voice",))
+                choose.assert_called_once_with(choices)
+        for _ in choices:
+            await self.invoke("nhmod_mute_voicereplies_remove", staff, "1")
+        await self.invoke("voiceban", staff, str(FIRST))
+        self.assertEqual(staff.send.await_args.args, ("User banned from voice",))
+        await self.invoke("ban", staff, str(FIRST))
+        self.assertEqual(staff.send.await_args.args, ("Server ban",))
+
+    async def test_voice_reply_settings_and_failures_stay_private(self):
+        staff, public = self.context(private=True), self.context()
+        await self.invoke("nhmod_mute_voicereplies_add", public, "Public edit")
+        self.assertIn("channel hidden", public.send.await_args.args[0])
+        await self.invoke("nhmod_mute_voicereplies_add", staff, "Success")
+        for name, args in (("nhmod_mute_voicereplies", ""), ("nhmod_mute_voicereplies_remove", "1")):
+            await self.invoke(name, public, args)
+            self.assertIn("channel hidden", public.send.await_args.args[0])
+        await self.invoke("nhmod_mute_voicereplies_add", staff, "Success")
+        await self.invoke("nhmod_mute_voicereplies_remove", staff, "2")
+        self.assertIn("?nhmod mute voicereplies", staff.send.await_args.args[0])
+        self.assertEqual(await self.cog.config.guild(staff.guild).voiceban_replies(), ["Success"])
+        self.assertEqual(await self.cog.config.guild(staff.guild).ban_replies(), [])
+        self.assertEqual(await self.cog.config.guild_from_id(99).voiceban_replies(), [])
+        for action, usage in (("add", "<text>"), ("remove", "<number>")):
+            await self.invoke("nhmod_mute_voicereplies_" + action, staff)
+            self.assertIn(f"?nhmod mute voicereplies {action} {usage}", staff.send.await_args.args[0])
+        self.cog.sanctions.execute.side_effect = self.module.commands.UserFeedbackCheckFailure("Private failure")
+        for command in ("voiceban", "voiceunban"):
+            for ctx in (staff, public):
+                ctx.send.reset_mock()
+                await self.invoke(command, ctx, str(FIRST))
+                self.assertEqual(ctx.send.await_count, 1)
+                self.assertNotIn("Success", ctx.send.await_args.args[0])
+                self.assertNotIn("User unbanned", ctx.send.await_args.args[0])
+            self.assertEqual(staff.send.await_args.args, ("Private failure",))
+            self.assertNotIn("Private failure", public.send.await_args.args[0])
 
     async def test_invalid_commands_show_active_prefixed_usage_before_target_lookup(self):
         for command, args, suffix in (
@@ -406,7 +471,7 @@ class RemovalCommandTests(unittest.IsolatedAsyncioTestCase):
         ctx = self.context(private=True)
         self.assertEqual(
             [await self.removal.current_setting(self.cog, ctx.guild, key) for key in self.removal.SETTING_DEFAULTS],
-            [0, [], None, True, True],
+            [0, [], [], None, True, True],
         )
         await self.invoke("nhmod_ban_days", ctx)
         self.assertIn("0 days (preserve messages)", ctx.send.await_args.args[0])
@@ -457,6 +522,7 @@ class RemovalCommandTests(unittest.IsolatedAsyncioTestCase):
         for attribute in (
             "kick", "ban", "tempban", "massban", "masswarn", "unwarn", "case", "unban", "nhmod_ban", "nhmod_ban_days",
             "nhmod_ban_replies", "nhmod_ban_replies_add", "nhmod_ban_replies_remove",
+            "voiceban", "voiceunban", "nhmod_mute_voicereplies", "nhmod_mute_voicereplies_add", "nhmod_mute_voicereplies_remove",
             "nhmod_invite", "nhmod_dm", "nhmod_dm_enabled", "nhmod_dm_showmoderator",
         ):
             with self.subTest(attribute=attribute):
