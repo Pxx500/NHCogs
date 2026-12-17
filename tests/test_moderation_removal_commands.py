@@ -116,6 +116,32 @@ class RemovalCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("already been reviewed", ctx.send.await_args.args[0])
         source.fetch_message.assert_awaited_once()
 
+    async def test_warnflags_reply_keeps_the_reviewer_and_credits_the_moderator_issuing_warnings(self):
+        ctx, _, link = self.flag_context(alert_channel=20)
+        self.cog._reaction_reviews = {}
+        self.cog._settings_store = SimpleNamespace(has_reaction_alert=AsyncMock(return_value=True))
+        ctx.bot.cog_disabled_in_guild = AsyncMock(return_value=False)
+        ctx.message.reference = SimpleNamespace(channel_id=20, message_id=101)
+        alert = SimpleNamespace(
+            id=101, author=ctx.bot.user, webhook_id=None, edit=AsyncMock(),
+            content=f"flag 10 people flagged a message {link}\nFalse positive · <@31>",
+        )
+        ctx.channel.fetch_message = AsyncMock(return_value=alert)
+        review = self.module.reaction_review
+        with patch.object(review, "eligible_members", return_value=[FIRST]):
+            await self.invoke("warnflags", ctx)
+        prompt = ctx.send.await_args.kwargs["view"]
+        click = SimpleNamespace(
+            id=102, guild_id=10, channel_id=20, user=ctx.author, response=AsyncMock(),
+            delete_original_response=AsyncMock(), edit_original_response=AsyncMock(),
+        )
+        self.cog.sanctions.warn_group = AsyncMock(return_value=(391, 1))
+        with patch.object(review.FlaggedPost, "voters", return_value={FIRST}):
+            await prompt.children[0].callback(click)
+        self.assertEqual(alert.edit.await_args.kwargs["content"], f"{alert.content}\nWarnings issued: 1 · <@30>")
+        click.delete_original_response.assert_awaited_once()
+        click.edit_original_response.assert_not_awaited()
+
     async def test_ban_days_and_reason_through_parser(self):
         ctx = self.context()
         await self.cog.config.guild(ctx.guild).set_raw("ban_days", value=4)

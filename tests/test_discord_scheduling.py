@@ -40,7 +40,7 @@ REVIEWED = {
     "nhmoderation/reports.py:Reports._refresh_summary.edit:channel.get_partial_message.edit": 1,
     "nhmoderation/case_publications.py:DeleteCaseView._finish.edit:self.prompt.edit": 1,
     "nhmoderation/nhmoderation.py:NHModeration._publish_reaction_alert:destination.send": 1,
-    "nhmoderation/reaction_review.py:ReactionAlertView.review.update:alert.edit": 1,
+    "nhmoderation/reaction_review.py:update_alert.update:alert.edit": 1,
     "operational_errors.py:OperationalErrorReporter.send_alert.publish:current.send": 1,
     "operational_support.py:OperationalSupport.send_configured_log_message.publish:live.send": 1,
     "operational_support.py:OperationalSupport.send_log_message.publish:channel.send": 1,
