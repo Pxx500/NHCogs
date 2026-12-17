@@ -41,7 +41,6 @@ DELIVERY_RECHECK = 10
 MIRROR_NONCE_SECONDS = 30
 MIRROR_HISTORY_PAGE = 100
 FIELD_LIMIT = 1024
-DESCRIPTION_LIMIT = 4096
 EMBED_LIMIT = 6000
 REQUIRED_DESTINATION_PERMISSIONS = (
     "view_channel",
@@ -402,18 +401,10 @@ class Reports:
             int(row["content"]) for row in rows if row["kind"] == "account" and row["content"]
         )
 
-    def _summary(
-        self, report, *, subject, accounts, body, operations=(), closure=None, overflow=False
-    ):
+    def _summary(self, report, *, accounts, operations=(), closure=None):
         closed = closure is not None
-        header = report_text("report_subtitle", reporter=f"<@{report['reporter_id']}>")
         embed = discord.Embed(
-            description=report_text(
-                "summary_subject" if subject else "summary_body",
-                header=header,
-                subject=discord.utils.escape_markdown(subject),
-                body=body,
-            ),
+            description=report_text("report_subtitle", reporter=f"<@{report['reporter_id']}>"),
             colour=0x888B99 if closed else 0x8592FF,
             url=self._receipt_url(report),
         )
@@ -425,8 +416,6 @@ class Reports:
                 status=report_text("status_closed" if closed else "status_open"),
             )
         )
-        if overflow:
-            embed.set_footer(text=report_text("overflow"))
         if accounts:
             guild = self.bot.get_guild(report["guild_id"])
             labels = [
@@ -485,27 +474,9 @@ class Reports:
         """Return a notice for the moderator if the summary could not be updated."""
         rows, operations = await self.store.io(self.store.summary, report)
         closure = next((row for row in rows if row["kind"] == "close"), None)
-        subject = next((row["content"] for row in rows if row["kind"] == "subject"), "")
-        body = "\n".join(
-            row["content"]
-            for row in rows
-            if row["kind"] == "submission"
-            and row["mirror_id"] == report["summary_id"]
-            and row["content"]
-        )
         embed = self._summary(
-            report,
-            subject=subject,
-            accounts=self._accounts(rows),
-            body=body,
-            operations=operations,
-            closure=closure,
-            overflow=any(
-                row["kind"] == "submission" and row["mirror_id"] != report["summary_id"]
-                for row in rows
-            ),
+            report, accounts=self._accounts(rows), operations=operations, closure=closure
         )
-
         content = self._closing_content(embed, closure)
 
         async def edit():
@@ -543,19 +514,7 @@ class Reports:
 
     async def _publish_new(self, report, parts, subject, accounts):
         key = self._key(report)
-        body = ""
-        header = self._summary(report, subject=subject, accounts=(), body="")
-        budget = DESCRIPTION_LIMIT - len(header.description)
-        included = 0
-        for part in parts:
-            combined = "\n".join(filter(None, (body, part.content)))
-            if len(combined) > budget:
-                break
-            body = combined
-            included += 1
-        embed = self._summary(report, subject=subject, accounts=accounts, body=body)
-        if included < len(parts):
-            embed.set_footer(text=report_text("overflow"))
+        embed = self._summary(report, accounts=accounts)
         async with self._lock(report):
             try:
 
@@ -566,15 +525,9 @@ class Reports:
                         await self.store.io(self.store.start_summary, *key, None)
                         raise DestinationUnavailable
                     view = self._controls(accounts)
-                    uploads = [
-                        discord.File(io.BytesIO(data), filename=name)
-                        for part in parts[:included]
-                        for name, data in part.files
-                    ]
                     try:
                         return await destination.send(
                             embed=embed,
-                            files=uploads,
                             allowed_mentions=NO_MENTIONS,
                             view=view,
                             nonce=report["summary_marker"],
@@ -585,8 +538,6 @@ class Reports:
                         raise
                     finally:
                         view.stop()
-                        for upload in uploads:
-                            upload.close()
 
                 summary = await for_bot(self.bot).run_message(
                     Priority.REPLY, report["channel_id"], publish
@@ -614,7 +565,6 @@ class Reports:
                     intake=True,
                     subject=subject,
                     accounts=accounts,
-                    included=included,
                 )
                 for entry in ids:
                     if not await self._mirror_one(report, entry, intake=True):
@@ -766,7 +716,7 @@ class Reports:
                 )
             )
         elif not continued and kind == "submission":
-            embed.set_author(name=report_text("mirror_submission"))
+            embed.set_author(name=row["subject"] or report_text("mirror_submission"))
         elif not continued:
             if kind == "moderator" and row["sender"] != report_text("team_name"):
                 kind = "signed"
@@ -998,6 +948,10 @@ class Reports:
     async def confirm_action(self, interaction, report, action):
         await interaction.response.defer()
         result = await self._finish(self._apply_action(interaction, report, action))
+        if result is None:
+            # The updated report is the confirmation. Retire the private review
+            await for_bot(self.bot).run_interaction_reply(interaction.delete_original_response)
+            return
         await for_bot(self.bot).run_interaction_reply(
             interaction.edit_original_response,
             content=result,
@@ -1021,6 +975,7 @@ class Reports:
             )
             if not requests:
                 return report_text("closed")
+            failed = []
             if link:
                 result = report_text(
                     "account_added", account=f"<@{action.targets[0]}>", number=report["number"]
@@ -1053,11 +1008,11 @@ class Reports:
                     )
                 elif action.close and self._staff_allowed(interaction, report):
                     key = await self._close_locked(interaction, report, action.outgoing, "")
-                    return "\n".join([*lines, report_text(key)])
+                    return "\n".join([*lines, report_text(key)]) if key else None
                 result = "\n".join(lines)
             if notice := await self._refresh_summary(report):
-                result += "\n" + report_text(notice)
-            return result
+                return result + "\n" + report_text(notice)
+            return result if failed else None
 
     async def _issue(self, interaction, report, action, requests):
         guild = interaction.guild
@@ -1179,11 +1134,12 @@ class Reports:
             return
         lock.sending = True
         try:
-            await interaction.response.defer(ephemeral=True)
+            await interaction.response.defer()
             key = await self._finish(
                 self._deliver_staff_reply(interaction, report, token, sender, body)
             )
-            await tell(interaction, key)
+            if key:
+                await tell(interaction, key)
         finally:
             self._release_reply(report, token)
 
@@ -1203,12 +1159,12 @@ class Reports:
                 return "closed"
             state = await self._send_dm(report, entry, sender, body, interaction)
             self._release_reply(report, token)
-            await self._mirror_report(report)
-            return {
-                "confirmed": "staff_reply_delivered",
-                "failed": "staff_reply_failed",
-                "uncertain": "staff_reply_uncertain",
-            }[state]
+            logged = await self._mirror_report(report)
+            if state != "confirmed":
+                return "staff_reply_failed" if state == "failed" else "staff_reply_uncertain"
+            if not logged or await self.store.io(self.store.undeliverable, (entry,)):
+                return "staff_reply_unlogged"
+            return None
 
     async def begin_close(self, interaction):
         report = await self._staff_report(interaction)
@@ -1220,9 +1176,10 @@ class Reports:
             await interaction.response.send_modal(CloseReportForm(self, report))
 
     async def close_report(self, interaction, report, outgoing, note):
-        await interaction.response.defer(ephemeral=True)
+        await interaction.response.defer()
         key = await self._finish(self._close(interaction, report, outgoing.strip(), note.strip()))
-        await tell(interaction, key)
+        if key:
+            await tell(interaction, key)
 
     async def _close(self, interaction, report, outgoing, note):
         async with self._lock(report):
@@ -1243,10 +1200,15 @@ class Reports:
         if entry is None:
             return "closed"
         self._replies.pop(key, None)
-        await self._send_dm(report, entry, None, outgoing, interaction)
-        if await self._project_close(report):
-            return "staff_close_done"
-        return "staff_close_projecting"
+        state = await self._send_dm(report, entry, None, outgoing, interaction)
+        projected = await self._project_close(report)
+        if state != "confirmed":
+            return "staff_close_failed" if state == "failed" else "staff_close_uncertain"
+        if not projected:
+            return "staff_close_projecting"
+        if await self.store.io(self.store.undeliverable, (entry,)):
+            return "staff_close_unlogged"
+        return None
 
     @staticmethod
     def _definite_http_failure(error):
