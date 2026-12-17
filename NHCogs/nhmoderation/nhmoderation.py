@@ -749,8 +749,13 @@ class NHModeration(commands.Cog):
             return
         if (
             command is not None
-            and (command.qualified_name.startswith(("nhmod audit ", "cleanup ", "nhmod reports ", "nhmod ban replies "))
-                 or command.qualified_name in CASE_COMMANDS or command.qualified_name == "nhmod mute makerole")
+            and (
+                command.qualified_name.startswith((
+                    "nhmod audit ", "cleanup ", "nhmod reports ", "nhmod ban replies ", "nhmod mute voicereplies ",
+                ))
+                or command.qualified_name in CASE_COMMANDS
+                or command.qualified_name == "nhmod mute makerole"
+            )
             and isinstance(error, commands.MissingRequiredArgument)
         ):
             if command.qualified_name == "unwarn":
@@ -2309,31 +2314,21 @@ class NHModeration(commands.Cog):
     @commands.has_permissions(manage_messages=True)
     @message_doc("removal.help.replies")
     async def nhmod_ban_replies(self, ctx: commands.Context) -> None:
-        self._require_private_channel(ctx)
-        replies = await self.config.guild(ctx.guild).ban_replies()
-        fields = [
-            (catalog_text("removal.reply_number", number=number), text)
-            for number, text in enumerate(replies, start=1)
-        ]
-        if not fields:
-            fields.append((catalog_text("removal.reply_default"), catalog_text("removal.success.ban")))
-        await send_group_overview(
-            ctx, title=catalog_text("removal.setting.ban_replies"), extra_fields=fields, private_fields=True,
-        )
+        await removal_commands.show_replies(self, ctx, "ban")
 
     @nhmod_ban_replies.command(name="add", usage="<text>")
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
     @message_doc("removal.help.replies_add")
     async def nhmod_ban_replies_add(self, ctx: commands.Context, *, text: str) -> None:
-        await removal_commands.add_ban_reply(self, ctx, text)
+        await removal_commands.add_reply(self, ctx, "ban", text)
 
     @nhmod_ban_replies.command(name="remove", usage="<number>", ignore_extra=False)
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
     @message_doc("removal.help.replies_remove")
     async def nhmod_ban_replies_remove(self, ctx: commands.Context, number: int) -> None:
-        await removal_commands.remove_ban_reply(self, ctx, number)
+        await removal_commands.remove_reply(self, ctx, "ban", number)
 
     @nhmod.command(
         name="invite", usage="<url|clear>", ignore_extra=False,
@@ -2412,14 +2407,28 @@ class NHModeration(commands.Cog):
     @commands.has_permissions(manage_messages=True)
     @message_doc("nhmoderation_mutes.help.voiceban")
     async def voiceban(self, ctx: commands.Context, member: mute_commands.MuteTarget, *, reason: str = "") -> None:
-        await self._execute_role_sanctions(ctx, [member], "voiceban", reason=reason or None)
+        await self._execute_voice_sanction(ctx, member, "voiceban", reason)
 
     @commands.command(name="voiceunban", usage="<member> [reason]")
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
     @message_doc("nhmoderation_mutes.help.voiceunban")
     async def voiceunban(self, ctx: commands.Context, member: mute_commands.MuteTarget, *, reason: str = "") -> None:
-        await self._execute_role_sanctions(ctx, [member], "voiceunban", reason=reason or None)
+        await self._execute_voice_sanction(ctx, member, "voiceunban", reason)
+
+    async def _execute_voice_sanction(self, ctx, member, action, reason) -> None:
+        try:
+            await self.sanctions.execute(
+                guild=ctx.guild, target=member, actor=ctx.author, action=action, reason=reason or None,
+                request_id=f"command:{ctx.message.id}:{member.id}",
+            )
+        except commands.UserFeedbackCheckFailure as error:
+            if channel_is_private(ctx.guild, ctx.channel):
+                await self._send_case_lines(ctx, [str(error)])
+            else:
+                await send_reply(ctx, mute_commands.text("voice_failed"), allowed_mentions=discord.AllowedMentions.none())
+            return
+        await removal_commands.send_success(self, ctx, action)
 
     async def _execute_role_sanctions(self, ctx, users, action, *, reason, expires_at=None) -> None:
         private = channel_is_private(ctx.guild, ctx.channel)
@@ -2497,6 +2506,27 @@ class NHModeration(commands.Cog):
     ) -> None:
         self._require_private_channel(ctx)
         await self._mute_role_setting(ctx, "voice_role_id", "mute_role_id", "voice_role", role)
+
+    @nhmod_mute.group(name="voicereplies", invoke_without_command=True)
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("nhmoderation_mutes.help.voicereplies")
+    async def nhmod_mute_voicereplies(self, ctx: commands.Context) -> None:
+        await removal_commands.show_replies(self, ctx, "voiceban")
+
+    @nhmod_mute_voicereplies.command(name="add", usage="<text>")
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("nhmoderation_mutes.help.voicereplies_add")
+    async def nhmod_mute_voicereplies_add(self, ctx: commands.Context, *, text: str) -> None:
+        await removal_commands.add_reply(self, ctx, "voiceban", text)
+
+    @nhmod_mute_voicereplies.command(name="remove", usage="<number>", ignore_extra=False)
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("removal.help.replies_remove")
+    async def nhmod_mute_voicereplies_remove(self, ctx: commands.Context, number: int) -> None:
+        await removal_commands.remove_reply(self, ctx, "voiceban", number)
 
     async def sticky_role_ids(self, guild: discord.Guild) -> set[int]:
         """Roles managed through moderation settings and restored by NHMisc."""
@@ -2617,25 +2647,38 @@ class NHModeration(commands.Cog):
     @commands.has_permissions(manage_messages=True)
     @message_doc("nhmoderation_mutes.help.sync")
     async def nhmod_mute_sync(self, ctx: commands.Context) -> None:
+        await self._sync_configured_role(ctx, voice_ban=False)
+
+    @nhmod_mute.command(name="voicesync", ignore_extra=False)
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("nhmoderation_mutes.help.voicesync")
+    async def nhmod_mute_voicesync(self, ctx: commands.Context) -> None:
+        await self._sync_configured_role(ctx, voice_ban=True)
+
+    async def _sync_configured_role(self, ctx, *, voice_ban: bool) -> None:
         self._require_private_channel(ctx)
         guild = ctx.guild
+        key = "voice_role_id" if voice_ban else "mute_role_id"
         async with self._mute_role_locks.setdefault(guild.id, asyncio.Lock()):
-            role_id = await self.config.guild(guild).get_raw("mute_role_id", default=None)
+            role_id = await self.config.guild(guild).get_raw(key, default=None)
             role = guild.get_role(role_id) if role_id is not None else None
             if role is None:
-                raise commands.UserFeedbackCheckFailure(mute_commands.text("missing_role", prefix=ctx.clean_prefix))
+                error = "missing_voice_role" if voice_ban else "missing_role"
+                raise commands.UserFeedbackCheckFailure(mute_commands.text(error, prefix=ctx.clean_prefix))
             if role.is_default() or role.managed:
                 raise commands.UserFeedbackCheckFailure(mute_commands.text("invalid_role"))
-            lines = await self._sync_mute_role(ctx, role)
+            lines = await self._sync_mute_role(ctx, role, voice_ban=voice_ban)
         await self._send_case_lines(ctx, lines)
 
     @staticmethod
-    async def _sync_mute_role(ctx, role) -> list[str]:
+    async def _sync_mute_role(ctx, role, *, voice_ban: bool = False) -> list[str]:
         updated, failed = await sync_mute_overwrites(
-            ctx.bot, ctx.guild, role, reason=mute_commands.text("sync_audit"),
+            ctx.bot, ctx.guild, role, voice_ban=voice_ban,
+            reason=mute_commands.text("voicesync_audit" if voice_ban else "sync_audit"),
         )
         return [
-            mute_commands.text("sync_total", updated=updated, failed=len(failed)),
+            mute_commands.text("voicesync_total" if voice_ban else "sync_total", updated=updated, failed=len(failed)),
             *(mute_commands.text("sync_failed", channel=channel) for channel in failed),
         ]
 

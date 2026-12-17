@@ -229,12 +229,20 @@ Use the mute settings in a private channel. The bot needs Manage Roles to create
 | `[p]nhmod mute role <role>` | Select the server mute role |
 | `[p]nhmod mute voicerole` | Show the current voice ban role |
 | `[p]nhmod mute voicerole <role\|clear>` | Select or clear the voice ban role |
+| `[p]nhmod mute voicereplies` | Show the numbered voice ban replies or the default `User banned from voice` |
+| `[p]nhmod mute voicereplies add <text>` | Add a voice ban reply of up to 1,024 characters |
+| `[p]nhmod mute voicereplies remove <number>` | Remove a reply by number. Removing the last reply restores the default |
 | `[p]nhmod mute duration` | Show the default server mute duration |
 | `[p]nhmod mute duration <duration>` | Set the default server mute duration, for example `1d 2h` |
 | `[p]nhmod mute makerole <name>` | Create and select a server mute role when one has yet to be configured, then set its channel permission overrides |
 | `[p]nhmod mute sync` | Apply missing overrides for the selected server mute role, including on newly created channels, and list channels the bot could not configure |
+| `[p]nhmod mute voicesync` | Deny Connect and Speak for the selected voice ban role on all existing voice channels and list channels the bot could not configure |
+
+Each successful `voiceban` sends one random voice ban reply in the command channel, which may be public. Mentions and link previews are suppressed. A successful `voiceunban` always sends `User unbanned from voice`. Case numbers stay in the transparency log.
 
 Mute overrides deny sending messages, sending in threads, creating public and private threads, using application commands, adding new reactions, and speaking. They preserve the role's other overrides.
+
+Run `[p]nhmod mute voicesync` again after creating voice channels. It skips channels where both permissions are already denied and preserves other overrides. It leaves categories, text channels and Stage channels unchanged. Editing a voice channel directly can break permission sync with its category. An explicit channel allow for another role or an individual member can override a role deny.
 
 ## Profiles
 
@@ -266,13 +274,13 @@ In a server, `[p]report` opens a private DM prompt for that server. The bot trie
 
 In a DM, choose **Report** in the DM Menu. If more than one server has reports configured, choose the server first. Select **Include message** to add the DM that opened the menu and its attachments, or **Start blank** to leave them out. Choose **Report users** to include up to 10 Discord user IDs, or **Something else** to report an issue. Add a subject, description and attachments. You can edit the form or add more messages before submitting. A draft can contain up to 20 messages, 16,000 characters, and 10 attachments totaling 10 MiB. Preview the complete draft and select **Submit** to share it with moderators. The menu and drafts expire after five minutes of inactivity. Only one report can be open per member per server. New reports are limited to one per minute, two per hour and four per day per member per server.
 
-The private reports channel shows one summary per report, including the reporter, linked accounts and evidence. Long reports continue in the discussion thread. Follow-ups appear there in order, combined into a single post per submission when they fit.
+The private reports channel shows the report number, status, reporter, linked accounts and moderation buttons. The bot opens a discussion thread for the subject, messages and attachments. Follow-ups appear there in order, combined into a single post per submission when they fit.
 
 Use **Add account** to verify and link another server member by ID. **Warn** and **Ban** require moderators to select current members and confirm the action privately. The case log uses the reason entered by the moderator. Selecting multiple accounts creates a group case. The summary shows case numbers and pending actions. If any action fails or remains unconfirmed, the report stays open for review.
 
 The bot checks for the original summary when updating it or when the reporter tries to start a new report. If the summary or its channel was deleted, the bot closes the report. The usual rate limits still apply.
 
-Use **Reply** to send a DM as **Moderation team** or select **Sign with my name**. The first moderator to open a reply draft holds it for up to five minutes and keeps access during delivery. An ordinary message in the discussion thread stays internal.
+Use **Reply** to send a DM as **Moderation team** or select **Sign with my name**. The first moderator to open a reply draft holds it for up to five minutes and keeps access during delivery. An ordinary message in the discussion thread stays internal. The thread logs delivered replies and the summary shows completed actions. Moderators receive a private notice if delivery fails, is uncertain or the log is missing.
 
 Reporters can select **Reply** on the submission confirmation or the open report reminder, even before a moderator responds. Staff replies also have a **Reply** button. Select **Add more messages before sending** to collect several DMs in a draft. The bot updates the message and file counts as you go. Select **Preview** to check the draft, **Add message** to add text or files in a form, then **Submit** to send it.
 

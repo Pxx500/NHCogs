@@ -147,6 +147,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
             unauthorized = context()
             for command_name in (
                 "nhmod_transparency",
+                "nhmod_mute_voicesync",
                 "reason",
                 "nhmod_gallery",
                 "nhmod_gallery_add",
