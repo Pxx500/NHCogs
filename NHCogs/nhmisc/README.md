@@ -257,9 +257,21 @@ a new correction message through the normal Gate increment action.
 
 ## Restore historical Gates
 
-Paste the historical batch into a moderator channel, then choose **Apps → Achievements → Restore historical Gates** on that message. Each line contains the recorded Gate number, the original completion message link, and one or more explicit member IDs. The review lists each member's stored count, resulting count and proofs to attach. Confirm the batch once. The action requires Manage Messages and a configured private moderation log.
+Paste the historical batch into a moderator channel, then choose **Apps → Achievements → Restore historical Gates** on that message. Each Gate line contains the recorded Gate number, the original completion message link, and one or more explicit member IDs. The action requires Manage Messages and a configured private moderation log.
 
-The recorded number is cumulative. Restoring Gate 3 on an empty profile creates Gates 1 through 3 and attaches the supplied proof to Gate 3. Earlier Gates keep empty proofs unless the batch supplies their links. Higher existing counts and unrelated roles are preserved. Conflicting evidence, pending increments, gaps in existing numbering and unavailable members are reported individually. Reopen the same batch to retry a failed role update without adding another Gate. Solo Gater and Quest Master are granted separately.
+Below the Gate lines, optionally enter each achievement's **total** and the members it applies to.
+
+```text
+3 https://discord.com/channels/123/456/789 111111111111111111
+Quest Master x2
+Solo Gater x1
+```
+
+This restores three Gates, two Quest Master awards and one Solo Gater award on an empty profile. The link proves Gate 3 only. Gates 1 and 2 have no proof until you supply their links. Achievement totals are independent of individual Gates. If the member already has one Quest Master award, the bot adds just one more and keeps the original proof. Higher counts and unrelated roles are preserved.
+
+Use the unique display name of a grantable achievement (case insensitive) and a total from `x1` to `x999`. When the batch includes several members, add their IDs or mentions after each total, e.g. `Quest Master x2 111111111111111111 222222222222222222`. List each achievement once per member.
+
+Review the counts before confirming. The bot applies each member's Gate history and achievement totals together, then updates their roles. Conflicting evidence, pending increments, gaps in Gate numbering and unavailable members are reported individually. Reopen the same batch to retry a failed role update without duplicating awards.
 
 ## Add Gate Proof
 

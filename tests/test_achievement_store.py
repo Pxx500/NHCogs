@@ -56,6 +56,40 @@ class AchievementStoreTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(achievement_store.GateProofConflict):
             await self.store.apply_gate_restore(1, 2, review, 6)
 
+    async def test_historical_totals_add_only_missing_copies_and_keep_proofs(self):
+        solo, quests = await self.store.list_definitions(1)
+        original = await self.store.grant_boolean(1, 2, quests.key, source_channel_id=3, source_message_id=4)
+        proof = achievement_store.StargateProof(3, 40, 50)
+        for requested in (2, 2, 1):
+            plan = await self.store.review_gate_restore(
+                1, 2, (proof,), 6, totals={solo: requested, quests: requested}
+            )
+            self.assertEqual([total.after for total in plan.totals], [2, 2])
+            await self.store.apply_gate_restore(1, 2, plan, 6)
+            profile = await self.store.get_profile(1, 2)
+            self.assertEqual(profile.stargate_count, 3)
+            self.assertEqual(profile.stargate_proofs, (proof,))
+            self.assertEqual(profile.award_counts, {solo.key: 2, quests.key: 2})
+        await self.store.revoke_booleans(1, (2,), (quests.key,))
+        same = await self.store.grant_boolean(1, 2, quests.key, source_channel_id=3, source_message_id=4)
+        self.assertEqual(same.award, original.award)
+        self.assertEqual((await self.store.get_profile(1, 2)).award_counts[quests.key], 1)
+
+    async def test_changed_achievement_totals_or_binding_block_the_whole_member_restore(self):
+        solo, quests = await self.store.list_definitions(1)
+        proofs = (achievement_store.StargateProof(3, 40, 50),)
+        plan = await self.store.review_gate_restore(1, 2, proofs, 6, totals={solo: 2, quests: 1})
+        await self.store.grant_boolean(1, 2, solo.key, source_message_id=5)
+        with self.assertRaises(achievement_store.GateProofConflict):
+            await self.store.apply_gate_restore(1, 2, plan, 6)
+        plan = await self.store.review_gate_restore(1, 2, proofs, 6, totals={solo: 2, quests: 1})
+        await self.store.bind_role(1, quests.key, role_id=90, user_ids=())
+        with self.assertRaises(achievement_store.GateProofConflict):
+            await self.store.apply_gate_restore(1, 2, plan, 6)
+        profile = await self.store.get_profile(1, 2)
+        self.assertEqual(profile.stargate_count, 0)
+        self.assertEqual(profile.award_counts, {solo.key: 1})
+
     async def test_same_proof_counts_once_and_new_proofs_survive_restart(self):
         first = await self.store.grant_boolean(
             1,

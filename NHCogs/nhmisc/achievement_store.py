@@ -95,12 +95,25 @@ class StargateProofAssignment:
 
 
 @dataclass(frozen=True, slots=True)
+class HistoricalAchievementTotal:
+    definition: AchievementDefinition
+    before: int
+    requested: int
+    highest_ordinal: int
+
+    @property
+    def after(self) -> int:
+        return max(self.before, self.requested)
+
+
+@dataclass(frozen=True, slots=True)
 class HistoricalGateRestore:
     before: int
     after: int
     proofs: tuple[StargateProof, ...]
     missing_proofs: tuple[StargateProof, ...]
     awards: tuple[AchievementAward, ...]
+    totals: tuple[HistoricalAchievementTotal, ...]
 
 
 class GateProofConflict(RuntimeError):
@@ -332,10 +345,11 @@ class AchievementStore(SQLiteStore):
 
     async def review_gate_restore(
         self, guild_id: int, user_id: int, proofs: tuple[StargateProof, ...], tier_limit: int,
+        *, totals: Mapping[AchievementDefinition, int] | None = None,
     ) -> HistoricalGateRestore:
         async with self._lock:
             return await asyncio.to_thread(
-                self._historical_gates_sync, guild_id, user_id, proofs, tier_limit, None
+                self._historical_gates_sync, guild_id, user_id, proofs, tier_limit, dict(totals or {}), None
             )
 
     async def apply_gate_restore(
@@ -343,12 +357,38 @@ class AchievementStore(SQLiteStore):
     ) -> None:
         async with self._lock:
             await asyncio.to_thread(
-                self._historical_gates_sync, guild_id, user_id, review.proofs, tier_limit, review
+                self._historical_gates_sync, guild_id, user_id, review.proofs, tier_limit,
+                {total.definition: total.requested for total in review.totals}, review,
             )
+
+    def _historical_achievement_total(
+        self, connection: sqlite3.Connection, guild_id: int, user_id: int,
+        definition: AchievementDefinition, requested: int,
+    ) -> HistoricalAchievementTotal:
+        row = connection.execute(
+            """SELECT d.*, COUNT(a.award_id) AS quantity,
+                      MAX(CASE WHEN a.state = 'pending' THEN 1 ELSE 0 END) AS pending,
+                      MAX(COALESCE(a.ordinal, 1)) FILTER (WHERE a.award_id IS NOT NULL) AS highest
+               FROM achievement_definitions d
+               LEFT JOIN achievement_awards a
+                 ON a.guild_id = d.guild_id AND a.achievement_key = d.achievement_key
+                 AND a.user_id = ? AND a.state IN ('active', 'pending')
+               WHERE d.guild_id = ? AND d.achievement_key = ?
+               GROUP BY d.guild_id, d.achievement_key""",
+            (user_id, guild_id, definition.key),
+        ).fetchone()
+        if (
+            row is None or self._definition_from_row(row) != definition
+            or not definition.grantable or definition.kind != AchievementKind.BOOLEAN
+        ):
+            raise GateProofConflict(discord_text('nhmisc_achievements.achievement_configuration_changed_start_again'))
+        if row["pending"]:
+            raise GateProofConflict(discord_text('nhmisc_achievements.achievement_store.a_gate_increment_is_pending'))
+        return HistoricalAchievementTotal(definition, row["quantity"], requested, row["highest"] or 0)
 
     def _historical_gates_sync(
         self, guild_id: int, user_id: int, proofs: tuple[StargateProof, ...],
-        tier_limit: int, expected: HistoricalGateRestore | None,
+        tier_limit: int, totals: Mapping[AchievementDefinition, int], expected: HistoricalGateRestore | None,
     ) -> HistoricalGateRestore:
         with self._connection() as connection:
             if expected is not None:
@@ -381,7 +421,11 @@ class AchievementStore(SQLiteStore):
                     proof.source_channel_id, proof.source_message_id
                 ):
                     raise GateProofConflict(discord_text('nhmisc_achievements.achievement_store.gate_already_has_another_proof', ordinal=proof.ordinal))
-            result = HistoricalGateRestore(before, after, proofs, tuple(missing), awards)
+            reviewed_totals = tuple(
+                self._historical_achievement_total(connection, guild_id, user_id, definition, requested)
+                for definition, requested in totals.items()
+            )
+            result = HistoricalGateRestore(before, after, proofs, tuple(missing), awards, reviewed_totals)
             if expected is None:
                 return result
             if result != expected:
@@ -400,6 +444,19 @@ class AchievementStore(SQLiteStore):
                 [(p.source_channel_id, p.source_message_id, guild_id, user_id,
                   STARGATE_COMPLETED_KEY, p.ordinal) for p in missing],
             )
+            # Imported totals have no individual proof. Preserve existing awards and their sources.
+            for total in reviewed_totals:
+                first = total.highest_ordinal + 1
+                missing_count = total.after - total.before
+                connection.executemany(
+                    """INSERT INTO achievement_awards
+                       (guild_id, user_id, achievement_key, ordinal, awarded_at, state)
+                       VALUES (?, ?, ?, ?, ?, 'active')""",
+                    (
+                        (guild_id, user_id, total.definition.key, None if ordinal == 1 else ordinal, now)
+                        for ordinal in range(first, first + missing_count)
+                    ),
+                )
             connection.commit()
             return result
 

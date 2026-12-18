@@ -47,6 +47,7 @@ from .achievement_store import (
     AchievementProfile,
     AchievementStore,
     GateProofConflict,
+    HistoricalGateRestore,
     StargateProof,
     StargateProofAssignment,
 )
@@ -342,6 +343,61 @@ def _parse_gate_proof_targets(targets: str, *, line_number: int) -> tuple[int, .
             discord_text('nhmisc_achievements.gate_proof_batch_line_must_use_number', line_number=line_number)
         )
     return tuple(user_ids)
+
+
+def _parse_historical_batch(
+    content: str, guild_id: int, definitions: tuple[AchievementDefinition, ...],
+) -> tuple[dict[int, list[StargateProof]], dict[int, dict[AchievementDefinition, int]]]:
+    lines = content.splitlines()
+    gate_count = 0
+    for line in lines:
+        if not _GATE_PROOF_BATCH_LINE.fullmatch(line):
+            break
+        gate_count += 1
+    entries = _parse_gate_proof_batch("\n".join(lines[:gate_count]), expected_guild_id=guild_id)
+    if not entries or any(entry.user_id is None for entry in entries):
+        raise ValueError(discord_text('nhmisc_achievements.use_one_line_per_gate_gate_number'))
+    grouped = {}
+    for entry in entries:
+        grouped.setdefault(entry.user_id, []).append(
+            StargateProof(entry.ordinal, entry.source_channel_id, entry.source_message_id)
+        )
+
+    totals = {}
+    for number, line in enumerate(lines[gate_count:], start=gate_count + 1):
+        match = re.fullmatch(r"(.+)\s+[xX×]([1-9][0-9]{0,2})(?:\s+(.+))?", line.strip())
+        if match is None:
+            raise ValueError(discord_text('nhmisc_achievements.invalid_total_line', line=number))
+        name, amount, targets = match.groups()
+        matches = [d for d in definitions if d.grantable and d.display_name.casefold() == name.strip().casefold()]
+        if len(matches) != 1:
+            raise ValueError(discord_text('nhmisc_achievements.invalid_total_name', line=number))
+        definition = matches[0]
+        if targets is None and len(grouped) != 1:
+            raise ValueError(discord_text('nhmisc_achievements.total_needs_member', line=number))
+        try:
+            recipients = tuple(grouped) if targets is None else _parse_gate_proof_targets(targets, line_number=number)
+        except ValueError as error:
+            raise ValueError(discord_text('nhmisc_achievements.invalid_total_line', line=number)) from error
+        for user_id in recipients:
+            if user_id not in grouped:
+                raise ValueError(discord_text('nhmisc_achievements.invalid_total_member', line=number))
+            selected = totals.setdefault(user_id, {})
+            if definition in selected:
+                raise ValueError(discord_text('nhmisc_achievements.duplicate_total', line=number))
+            selected[definition] = int(amount)
+    return grouped, totals
+
+
+def _historical_total_lines(user_id: int, plan: HistoricalGateRestore) -> list[str]:
+    return [
+        discord_text(
+            'nhmisc_achievements.historical_total_kept' if total.requested < total.before
+            else 'nhmisc_achievements.historical_total',
+            user_id=user_id, name=total.definition.display_name, before=total.before, after=total.after,
+        )
+        for total in plan.totals
+    ]
 
 
 def _parse_gate_proof_batch(
@@ -1344,12 +1400,13 @@ class NHMisc(commands.Cog):
         completed_count: int,
         *,
         reason: str,
+        extra_role_ids: tuple[int, ...] = (),
     ) -> bool:
         if not 0 <= completed_count <= len(GATE_TIER_ROLE_IDS):
             raise commands.UserFeedbackCheckFailure(discord_text('nhmisc_achievements.gate_projection_exceeds_configured_tiers'))
         _validate_gate_increment_configuration(guild)
         target = GATE_TIER_ROLE_IDS[completed_count - 1] if completed_count else None
-        return await self._set_gate_roles(guild, member, target, reason=reason)
+        return await self._set_gate_roles(guild, member, target, reason=reason, extra_role_ids=extra_role_ids)
 
     async def _set_gate_roles(self, guild, member, target, *, reason, extra_role_ids=()):
         # Add the target before removing old tiers, so a failed grant keeps the current tier.
@@ -2150,14 +2207,9 @@ class NHMisc(commands.Cog):
             if not await self._achievement_store.is_bootstrapped(guild.id):
                 raise ValueError(discord_text('nhmisc_achievements.achievement_data_is_still_initializing_run_rolesync'))
             _validate_gate_increment_configuration(guild)
-            entries = _parse_gate_proof_batch(source_message.content, expected_guild_id=guild.id)
-            if not entries or any(entry.user_id is None for entry in entries):
-                raise ValueError(discord_text('nhmisc_achievements.use_one_line_per_gate_gate_number'))
-            grouped = {}
-            for entry in entries:
-                grouped.setdefault(entry.user_id, []).append(
-                    StargateProof(entry.ordinal, entry.source_channel_id, entry.source_message_id)
-                )
+            grouped, totals = _parse_historical_batch(
+                source_message.content, guild.id, await self._achievement_store.list_definitions(guild.id)
+            )
             reviews = {}
             skipped = []
             lines = []
@@ -2167,11 +2219,12 @@ class NHMisc(commands.Cog):
                     if member.bot:
                         raise ValueError(discord_text('nhmisc_achievements.bot_account'))
                     plan = await self._achievement_store.review_gate_restore(
-                        guild.id, user_id, tuple(proofs), len(GATE_TIER_ROLE_IDS)
+                        guild.id, user_id, tuple(proofs), len(GATE_TIER_ROLE_IDS), totals=totals.get(user_id)
                     )
+                    self._validate_achievement_role_projection(guild, tuple(t.definition for t in plan.totals))
                     if (plan_gate_transition(tuple(r.id for r in member.roles)).current_tier or 0) > plan.after:
                         raise ValueError(discord_text('nhmisc_achievements.current_discord_gate_role_is_higher_than'))
-                except (ValueError, GateProofConflict, discord.NotFound) as error:
+                except (ValueError, GateProofConflict, discord.NotFound, commands.UserFeedbackCheckFailure) as error:
                     skipped.append(discord_text('nhmisc_achievements.skipped_2', user_id=user_id, error=error))
                     continue
                 reviews[user_id] = plan
@@ -2182,6 +2235,7 @@ class NHMisc(commands.Cog):
                     after=plan.after,
                     missing_proofs_count=len(plan.missing_proofs),
                 ))
+                lines.extend(_historical_total_lines(user_id, plan))
             from .achievement_views import HistoricalGateRestoreView
 
             view = HistoricalGateRestoreView(self, interaction.user.id, source_message, reviews, skipped) if reviews else None
@@ -2221,13 +2275,19 @@ class NHMisc(commands.Cog):
                         member = await for_bot(self.bot).run(Priority.REPLY, guild.fetch_member, user_id)
                         if member.bot or (plan_gate_transition(tuple(r.id for r in member.roles)).current_tier or 0) > plan.after:
                             raise GateProofConflict(discord_text('nhmisc_achievements.member_or_gate_role_changed'))
+                        roles = self._validate_achievement_role_projection(guild, tuple(t.definition for t in plan.totals))
                         await self._achievement_store.apply_gate_restore(guild.id, user_id, plan, len(GATE_TIER_ROLE_IDS))
                         saved = True
-                        await self._restore_gate_projection(guild, member, plan.after, reason=discord_text('nhmisc_achievements.historical_gate_restoration'))
+                        await self._restore_gate_projection(
+                            guild, member, plan.after, reason=discord_text('nhmisc_achievements.historical_gate_restoration'),
+                            extra_role_ids=tuple(role.id for role in roles),
+                        )
                     results.append(discord_text('nhmisc_achievements.gate_confirmed', user_id=user_id, after=plan.after))
                 except (GateProofConflict, discord.HTTPException, commands.UserFeedbackCheckFailure) as error:
                     status = discord_text('nhmisc_achievements.history_saved_reopen_to_retry_role') if saved else discord_text('nhmisc_achievements.skipped_3')
                     results.append(f"{user_id}: {status} ({error})")
+                if saved:
+                    results.extend(_historical_total_lines(user_id, plan))
             header = discord_text(
                 'nhmisc_achievements.historical_gate_restoration_by',
                 id=interaction.user.id,

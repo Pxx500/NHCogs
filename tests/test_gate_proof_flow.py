@@ -11,6 +11,32 @@ from tests.test_gatecount import nhmisc
 
 
 class GateProofBatchParserTests(unittest.TestCase):
+    def test_historical_totals_are_per_member_and_independent_of_gate_numbers(self):
+        solo = nhmisc.SOLO_GATER_DEFINITION
+        grouped, totals = nhmisc._parse_historical_batch(
+            "3 https://discord.com/channels/1/20/30 10 <@11>\n"
+            "2 https://discord.com/channels/1/20/31 12\n"
+            "Solo Gater x2 <@10> 11\nsolo gater ×1 12",
+            1, (solo,),
+        )
+        self.assertEqual(grouped[10], [nhmisc.StargateProof(3, 20, 30)])
+        self.assertEqual(totals, {10: {solo: 2}, 11: {solo: 2}, 12: {solo: 1}})
+
+    def test_rejects_bad_totals_before_review_and_keeps_proof_only_parser_strict(self):
+        gate = "3 https://discord.com/channels/1/20/30 10\n"
+        solo = nhmisc.SOLO_GATER_DEFINITION
+        for line in ("Solo Gater x0 10", "Solo Gater x1000 10", "Solo Gater x-2 10",
+                     "Solo Gater x2 nobody", "Solo Gater x1 12", "Unknown x2 10",
+                     "Solo Gater x1 10\nSolo Gater x2 <@10>"):
+            with self.subTest(line=line), self.assertRaises(ValueError):
+                nhmisc._parse_historical_batch(gate + line, 1, (solo,))
+        with self.assertRaises(ValueError):
+            nhmisc._parse_historical_batch("3 https://discord.com/channels/1/20/30 10 11\nSolo Gater x2", 1, (solo,))
+        with self.assertRaises(ValueError):
+            nhmisc._parse_historical_batch(gate + "Solo Gater x2 10", 1, (solo, solo))
+        with self.assertRaises(ValueError):
+            nhmisc._parse_gate_proof_batch(gate + "Solo Gater x2 10", expected_guild_id=1)
+
     def test_mentions_ids_and_flexible_spacing_expand_to_user_assignments(self):
         try:
             parsed = nhmisc._parse_gate_proof_batch(
@@ -667,6 +693,35 @@ class GateProofEntryPointTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await store.get_profile(1, 10)).stargate_proofs, (nhmisc.StargateProof(2, 30, 40),))
             self.assertEqual(member.add_roles.await_args.args, (roles[nhmisc.GATE_TIER_ROLE_IDS[1]],))
             self.assertIn("10: Gate 2 confirmed", interaction.edit_original_response.await_args.kwargs["content"])
+
+            quest = await store.create_boolean_definition(1, "Quest Master")
+            await store.bind_role(1, quest.key, role_id=77, user_ids=())
+            roles[77] = SimpleNamespace(id=77, position=1, managed=False)
+            member.roles = [roles[nhmisc.GATE_TIER_ROLE_IDS[1]]]
+            message.content = "3 https://discord.com/channels/1/30/50 10\nQuest Master x2"
+            cog._authorized_gate_role_edits = {}
+            member.remove_roles = mock.AsyncMock()
+            await cog._restore_historical_gates_action(interaction, message)
+            preview = interaction.edit_original_response.await_args.kwargs
+            self.assertIn("10: Quest Master 0 → 2", preview["content"])
+            self.assertEqual((await store.get_profile(1, 10)).award_counts, {})
+            member.add_roles.side_effect = [None, nhmisc.discord.Forbidden("missing role")]
+            await preview["view"].confirm.callback(interaction)
+            self.assertIn("history saved", interaction.edit_original_response.await_args.kwargs["content"])
+            self.assertIn("Quest Master 0 → 2", cog._send_moderation_log.await_args.args[1])
+            self.assertEqual((await store.get_profile(1, 10)).award_counts, {quest.key: 2})
+
+            member.add_roles.reset_mock(side_effect=True)
+            member.roles = [roles[nhmisc.GATE_TIER_ROLE_IDS[2]]]
+            await cog._restore_historical_gates_action(interaction, message)
+            preview = interaction.edit_original_response.await_args.kwargs
+            self.assertIn("Quest Master 2 → 2", preview["content"])
+            await preview["view"].confirm.callback(interaction)
+            self.assertEqual(member.add_roles.await_count, 1)
+            self.assertEqual(member.add_roles.await_args.args, (roles[77],))
+            profile = await store.get_profile(1, 10)
+            self.assertEqual(profile.stargate_count, 3)
+            self.assertEqual(profile.award_counts, {quest.key: 2})
 
     @staticmethod
     def _missing_member():
