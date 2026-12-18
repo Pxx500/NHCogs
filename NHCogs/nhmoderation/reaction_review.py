@@ -20,6 +20,7 @@ from .removal_commands import SQLITE_ID_LIMIT, resolve_member
 from .sanctions import SanctionRejected, check_hierarchy
 
 NO_MENTIONS = discord.AllowedMentions.none()
+DELIVERY_ERRORS = (discord.HTTPException, discord.RateLimited, OSError, asyncio.TimeoutError)
 
 
 def text(key, **values):
@@ -107,11 +108,11 @@ async def show_preview(cog, guild, actor, post, reason, *, ctx=None, interaction
             interaction, content, allowed_mentions=NO_MENTIONS, ephemeral=True, suppress_embeds=True, wait=True, **kwargs,
         )
 
-    for content in pages[:-1]:
-        await send_page(content)
     view = WarningPrompt(cog, post, reason, members, guild_id=guild.id, channel_id=channel_id,
                          actor_id=actor.id, ephemeral=interaction is not None)
     try:
+        for content in pages[:-1]:
+            view.earlier_pages.append(await send_page(content))
         view.prompt = await send_page(pages[-1], view=view)
     finally:
         if view.prompt is None:
@@ -129,6 +130,7 @@ class WarningPrompt(discord.ui.View):
         self.post = post
         self.reason = reason
         self.members = members
+        self.earlier_pages = []
         self.prompt = None
         self.closed = False
         for label, style, callback in (
@@ -150,8 +152,29 @@ class WarningPrompt(discord.ui.View):
         )
 
     async def cancel(self, interaction):
-        if await self.claim(interaction):
+        if not await self.claim(interaction):
+            return
+        if self.ephemeral:
+            await interaction.response.defer()
+            await self.dismiss(interaction)
+        else:
             await interaction.response.edit_message(content=text("cancelled"), view=None)
+
+    async def dismiss(self, interaction):
+        # A failed cleanup must not suggest that the moderator should repeat the action
+        gate = for_bot(self.cog.bot)
+        try:
+            await gate.run_interaction_reply(interaction.delete_original_response)
+        except DELIVERY_ERRORS:
+            pass
+        for page in self.earlier_pages:
+            try:
+                if self.ephemeral:
+                    await gate.run_interaction_reply(page.delete)
+                else:
+                    await gate.run_message(Priority.REPLY, self.channel_id, page.delete)
+            except DELIVERY_ERRORS:
+                pass
 
     async def claim(self, interaction):
         if self.closed or not self.authorized(interaction):
@@ -171,6 +194,9 @@ class WarningPrompt(discord.ui.View):
                 result = await self.issue(interaction)
         except commands.UserFeedbackCheckFailure as error:
             result = str(error)
+        if result is None or (not self.ephemeral and not self.authorized(interaction)):
+            await self.dismiss(interaction)
+            return
         await for_bot(self.cog.bot).run_interaction_reply(
             interaction.edit_original_response, content=result, view=None, allowed_mentions=NO_MENTIONS,
         )
@@ -178,11 +204,12 @@ class WarningPrompt(discord.ui.View):
     async def issue(self, interaction):
         guild = self.cog.bot.get_guild(self.guild_id)
         if not self.authorized(interaction) or await self.cog.bot.cog_disabled_in_guild(self.cog, guild):
-            return text("denied")
+            raise commands.UserFeedbackCheckFailure(text("denied"))
+        alert = None
         if self.post.alert_id is not None:
-            current_post = await read_alert(self.cog, guild, guild.get_channel(self.channel_id), self.post.alert_id)
+            alert, current_post = await read_alert(self.cog, guild, guild.get_channel(self.channel_id), self.post.alert_id)
             if current_post != self.post:
-                return text("unavailable")
+                raise commands.UserFeedbackCheckFailure(text("unavailable"))
         current = await self.post.voters(self.cog, guild)
         if not self.authorized(interaction):
             return text("denied")
@@ -191,7 +218,23 @@ class WarningPrompt(discord.ui.View):
             guild, guild.get_member(self.actor_id), requests, f"warnflags:{interaction.id}", self.reason,
             members_only=True, authorized=lambda: self.authorized(interaction),
         )
-        return case_text("group_result", count=warned, skipped=len(self.members) - warned)
+        skipped = len(self.members) - warned
+        if alert is None:
+            return case_text("group_result", count=warned, skipped=skipped)
+        if not warned:
+            return text("empty")
+        status = text("warned", count=warned)
+        if skipped:
+            status = text("partial", status=status, skipped=skipped)
+        if alert.content.endswith("\n" + text("marked_false", moderator=self.actor_id)):
+            content = text("with_warnings", alert=alert.content, status=status)
+        else:
+            content = text("warning_review", alert=alert.content, status=status, moderator=self.actor_id)
+        try:
+            await update_alert(self.cog, interaction, self.post, alert, content)
+        except (*DELIVERY_ERRORS, commands.UserFeedbackCheckFailure):
+            return text("update_failed", count=warned)
+        return None
 
     async def on_timeout(self):
         self.closed = True
@@ -252,7 +295,18 @@ async def read_alert(cog, guild, channel, alert_id):
         alert = await for_bot(cog.bot).run(Priority.REPLY, channel.fetch_message, alert_id)
     except (discord.HTTPException, discord.RateLimited) as error:
         raise commands.UserFeedbackCheckFailure(text("invalid")) from error
-    return await alert_post(cog, guild, alert)
+    return alert, await alert_post(cog, guild, alert)
+
+
+async def update_alert(cog, interaction, post, alert, content):
+    async def update():
+        guild = cog.bot.get_guild(interaction.guild_id)
+        if not (staff_channel(cog, guild, interaction.channel_id, interaction.user.id, require_alert=True)
+                and post.available(cog, guild)):
+            raise commands.UserFeedbackCheckFailure(text("denied"))
+        await alert.edit(content=content, view=None, allowed_mentions=NO_MENTIONS)
+
+    await for_bot(cog.bot).run_message(Priority.REPLY, interaction.channel_id, update)
 
 
 async def warnflags(cog, ctx, arguments):
@@ -272,7 +326,7 @@ async def warnflags(cog, ctx, arguments):
         reference = ctx.message.reference
         if settings.alert_channel != ctx.channel.id or reference.channel_id != ctx.channel.id or not reference.message_id:
             raise commands.UserFeedbackCheckFailure(text("invalid"))
-        post = await read_alert(cog, guild, ctx.channel, reference.message_id)
+        _, post = await read_alert(cog, guild, ctx.channel, reference.message_id)
     reason = parts[1] if len(parts) > 1 else text("reason")
     await show_preview(cog, guild, ctx.author, post, reason, ctx=ctx)
 
@@ -307,24 +361,16 @@ class ReactionAlertView(discord.ui.View):
         try:
             if not cog.sanctions.enabled(guild.id) or await bot.cog_disabled_in_guild(cog, guild):
                 raise commands.UserFeedbackCheckFailure(text("denied"))
-            gate = for_bot(bot)
             channel = guild.get_channel(channel_id)
             async with cog._reaction_reviews.setdefault(interaction.message.id, asyncio.Lock()):
-                alert = await gate.run(Priority.REPLY, channel.fetch_message, interaction.message.id)
-                post = await alert_post(cog, guild, alert)
+                alert, post = await read_alert(cog, guild, channel, interaction.message.id)
                 if "\n" in alert.content:
                     raise commands.UserFeedbackCheckFailure(text("reviewed"))
                 mark = text("marked_valid" if valid else "marked_false", moderator=actor.id)
 
-                async def update():
-                    if not (staff_channel(cog, guild, channel_id, actor.id, require_alert=True)
-                            and post.available(cog, guild)):
-                        raise commands.UserFeedbackCheckFailure(text("denied"))
-                    await alert.edit(content=f"{alert.content}\n{mark}", view=None, allowed_mentions=NO_MENTIONS)
-
-                await gate.run_message(Priority.REPLY, channel_id, update)
+                await update_alert(cog, interaction, post, alert, f"{alert.content}\n{mark}")
             if not valid:
-                await show_preview(cog, guild, actor, replace(post, alert_id=None), text("reason"), interaction=interaction)
+                await show_preview(cog, guild, actor, post, text("reason"), interaction=interaction)
         except commands.UserFeedbackCheckFailure as error:
             await send_followup(interaction, str(error), ephemeral=True, allowed_mentions=NO_MENTIONS)
         except (discord.HTTPException, discord.RateLimited):

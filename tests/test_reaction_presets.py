@@ -167,7 +167,8 @@ class ReactionPresetTests(unittest.IsolatedAsyncioTestCase):
         staff.send.return_value = alert
         staff.fetch_message = mock.AsyncMock(return_value=alert)
         interaction = SimpleNamespace(
-            client=cog.bot, user=actor, guild_id=10, channel_id=21, message=alert,
+            id=90, client=cog.bot, user=actor, guild_id=10, channel_id=21, message=alert,
+            delete_original_response=mock.AsyncMock(),
             response=mock.AsyncMock(), followup=mock.AsyncMock(), edit_original_response=mock.AsyncMock(),
         )
         await cog._publish_reaction_alert(guild, settings, post)
@@ -193,13 +194,80 @@ class ReactionPresetTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(response.kwargs["ephemeral"])
                 self.assertIn("<@60>", response.args[0])
                 await response.kwargs["view"].children[1].callback(interaction)
-                interaction.response.edit_message.assert_awaited_once()
+                interaction.delete_original_response.assert_awaited_once()
+                interaction.response.edit_message.assert_not_awaited()
                 cog.sanctions.warn_group.assert_not_awaited()
 
             alert.content = alert.edit.await_args.kwargs["content"]
             await fresh.children[0].callback(interaction)
             alert.edit.assert_awaited_once()
             self.assertIn("already been reviewed", interaction.followup.send.await_args.args[0])
+
+    async def _warning_preview(self, module, members):
+        cog, _, staff, perms, interaction = await self._review_world(module)
+        perms.manage_messages = True
+        alert = interaction.message
+        with mock.patch.object(module.reaction_review, "eligible_members", return_value=members):
+            await staff.send.await_args.kwargs["view"].children[1].callback(interaction)
+        alert.content = alert.edit.await_args.kwargs["content"]
+        prompt = interaction.followup.send.await_args.kwargs["view"]
+        click = SimpleNamespace(
+            id=91, user=interaction.user, guild_id=10, channel_id=21, message=prompt.prompt,
+            response=mock.AsyncMock(), followup=mock.AsyncMock(), edit_original_response=mock.AsyncMock(),
+            delete_original_response=mock.AsyncMock(),
+        )
+        return cog, alert, prompt, click
+
+    async def test_warn_all_updates_original_alert_and_removes_private_preview(self):
+        with loaded_nhmoderation() as module:
+            members = list(range(125000000000000001, 125000000000000151))
+            cog, alert, prompt, click = await self._warning_preview(module, members)
+            self.assertTrue(prompt.earlier_pages)
+            cog.sanctions.warn_group.return_value = (391, len(members))
+            with mock.patch.object(module.reaction_review.FlaggedPost, "voters", return_value=set(members)):
+                await prompt.children[0].callback(click)
+            edit = alert.edit.await_args.kwargs
+            self.assertEqual(edit["content"], f"{alert.content} · Warnings issued: 150")
+            self.assertIsNone(edit["view"])
+            self.assertIs(edit["allowed_mentions"], module.reaction_review.NO_MENTIONS)
+            click.response.defer.assert_awaited_once_with()
+            click.edit_original_response.assert_not_awaited()
+            click.followup.send.assert_not_awaited()
+            click.delete_original_response.assert_awaited_once()
+            for page in prompt.earlier_pages:
+                page.delete.assert_awaited()
+
+    async def test_warn_all_counts_only_issued_warnings(self):
+        with loaded_nhmoderation() as module:
+            cog, alert, prompt, click = await self._warning_preview(module, [60, 61])
+            cog.sanctions.warn_group.return_value = (391, 1)
+            with mock.patch.object(module.reaction_review.FlaggedPost, "voters", return_value={60}):
+                await prompt.children[0].callback(click)
+            self.assertEqual(alert.edit.await_args.kwargs["content"], f"{alert.content} · Warnings issued: 1 · Skipped: 1")
+            click.delete_original_response.assert_awaited_once()
+
+    async def test_warn_all_rechecks_verdict(self):
+        with loaded_nhmoderation() as module:
+            cog, alert, prompt, click = await self._warning_preview(module, [60])
+            alert.content = alert.content.splitlines()[0] + "\nValid report · <@41>"
+            await prompt.children[0].callback(click)
+            cog.sanctions.warn_group.assert_not_awaited()
+            self.assertIn("already been reviewed", click.edit_original_response.await_args.kwargs["content"])
+
+    async def test_warn_all_keeps_preview_for_zero_warnings_or_failed_alert_edit(self):
+        for count in (0, 1):
+            with self.subTest(count=count), loaded_nhmoderation() as module:
+                cog, alert, prompt, click = await self._warning_preview(module, [60])
+                cog.sanctions.warn_group.return_value = (391, count)
+                alert.edit.side_effect = OSError("unreachable")
+                with mock.patch.object(module.reaction_review.FlaggedPost, "voters", return_value={60}):
+                    await prompt.children[0].callback(click)
+                self.assertEqual(alert.edit.await_count, 1 + count)
+                result = click.edit_original_response.await_args.kwargs
+                self.assertIn("Warnings issued: 1" if count else "No one left", result["content"])
+                self.assertIsNone(result["view"])
+                click.delete_original_response.assert_not_awaited()
+                click.followup.send.assert_not_awaited()
 
     async def test_long_false_positive_preview_only_attaches_buttons_to_last_followup(self):
         with loaded_nhmoderation() as module:
