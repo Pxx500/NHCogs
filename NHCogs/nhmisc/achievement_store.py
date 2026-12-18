@@ -684,6 +684,11 @@ class AchievementStore(SQLiteStore):
                 achievement_key,
             )
 
+    async def projected_role_ids(self, guild_id: int, user_id: int) -> set[int]:
+        """Include roles reserved by unfinished Gate increments, just like role reconciliation."""
+        async with self._lock:
+            return await asyncio.to_thread(self._projected_role_ids_sync, guild_id, user_id)
+
     async def delete_user_everywhere(self, user_id: int) -> None:
         async with self._lock:
             await asyncio.to_thread(self._delete_user_everywhere_sync, user_id)
@@ -1802,6 +1807,20 @@ class AchievementStore(SQLiteStore):
                 (guild_id, achievement_key),
             ).fetchall()
         return tuple(int(row["user_id"]) for row in rows)
+
+    def _projected_role_ids_sync(self, guild_id: int, user_id: int) -> set[int]:
+        with self._connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT DISTINCT d.role_id
+                FROM achievement_awards AS a
+                JOIN achievement_definitions AS d USING (guild_id, achievement_key)
+                WHERE a.guild_id = ? AND a.user_id = ?
+                    AND a.state IN ('pending', 'active') AND d.role_id IS NOT NULL
+                """,
+                (guild_id, user_id),
+            )
+            return {int(row["role_id"]) for row in rows}
 
     def _delete_user_everywhere_sync(self, user_id: int) -> None:
         with self._connection() as connection:

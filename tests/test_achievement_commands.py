@@ -4,6 +4,8 @@ import csv
 import io
 import sys
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import ModuleType, SimpleNamespace
 from unittest import mock
 
@@ -1658,6 +1660,47 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(allowed_mentions.everyone)
         self.assertFalse(allowed_mentions.replied_user)
 
+    async def _store_with_solo_award(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = Path(directory.name) / "achievements.sqlite"
+        store = nhmisc.AchievementStore(path)
+        self.addCleanup(store.close)
+        await store.initialize()
+        await store.bootstrap_guild(
+            1, gate_tiers={}, boolean_definitions=(nhmisc.SOLO_GATER_DEFINITION,), boolean_users={},
+        )
+        await store.grant_boolean(1, 10, "solo_gater", source_channel_id=2, source_message_id=3)
+        return store, path
+
+    async def test_failed_repeat_grant_keeps_restored_role_and_undoes_only_new_role(self):
+        store, _ = await self._store_with_solo_award()
+        definitions = [nhmisc.SOLO_GATER_DEFINITION]
+        for role_id, name in ((51, "Quest Master"), (52, "Flawless")):
+            definition = await store.create_boolean_definition(1, name)
+            binding = await store.bind_role(1, definition.key, role_id=role_id, user_ids=())
+            definitions.append(binding.definition)
+        roles = [SimpleNamespace(id=d.role_id) for d in definitions]
+        guild = SimpleNamespace(id=1, default_role=SimpleNamespace(id=0),
+                                get_role={role.id: role for role in roles}.get)
+        source = SimpleNamespace(id=4, channel=SimpleNamespace(id=2), guild=guild)
+        member = SimpleNamespace(
+            id=10, roles=[guild.default_role],
+            add_roles=mock.AsyncMock(side_effect=[None, None, nhmisc.discord.Forbidden()]),
+            remove_roles=mock.AsyncMock(),
+        )
+        cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = SimpleNamespace()
+        cog._achievement_store = store
+
+        result = await cog._grant_achievements_to_member(source, member, definitions, roles)
+
+        self.assertEqual(result, ((), 0, True))
+        self.assertEqual((await store.get_profile(1, 10)).award_counts, {"solo_gater": 1})
+        self.assertEqual([call.args[0] for call in member.add_roles.await_args_list], roles)
+        member.remove_roles.assert_awaited_once()
+        self.assertEqual(member.remove_roles.await_args.args, (roles[1],))
+
     async def test_rollback_of_partial_grant_preserves_existing_award_and_unrelated_roles(self):
         roles = [SimpleNamespace(id=role_id) for role_id in (51, 52, 53)]
         definitions = [SimpleNamespace(role_id=role.id, key=str(role.id)) for role in roles]
@@ -1676,6 +1719,7 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
                 SimpleNamespace(created=created) for created in (False, True, True)
             ]),
             revoke_booleans=mock.AsyncMock(),
+            projected_role_ids=mock.AsyncMock(return_value={51}),
         )
 
         result = await cog._grant_achievements_to_member(source, member, definitions, roles)
@@ -1795,7 +1839,7 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
             view.render_embed.call_args.kwargs["notice"].lower(),
         )
 
-    async def _revoke_solo_gate(self, *, remove_role, revoke=None, remaining=0):
+    async def _revoke_solo_gate(self, *, remove_role, revoke=None, store=None):
         default_role = SimpleNamespace(id=0, position=0)
         solo_role = SimpleNamespace(
             id=nhmisc.SINGLEPLAYER_GATE_COMPLETED_ROLE_ID,
@@ -1817,12 +1861,10 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
             default_role=default_role,
             get_role=lambda role_id: solo_role if role_id == solo_role.id else default_role,
         )
-        store = SimpleNamespace(
+        store = store or SimpleNamespace(
             shared_boolean_keys=mock.AsyncMock(return_value=("solo_gater",)),
             revoke_booleans=mock.AsyncMock(return_value=1, side_effect=revoke),
-            get_profile=mock.AsyncMock(return_value=nhmisc.AchievementProfile(
-                0, (), {"solo_gater": remaining} if remaining else {},
-            )),
+            projected_role_ids=mock.AsyncMock(return_value=set()),
             list_definitions=mock.AsyncMock(
                 return_value=(nhmisc.SOLO_GATER_DEFINITION,)
             ),
@@ -1872,7 +1914,34 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
         cog._confirm_achievement_revoke.assert_awaited_once()
 
     async def test_revoke_keeps_role_with_another_award(self):
-        _, member, _, _ = await self._revoke_solo_gate(remove_role=None, remaining=1)
+        store, _ = await self._store_with_solo_award()
+        await store.grant_boolean(1, 10, "solo_gater", source_channel_id=2, source_message_id=4)
+        _, member, _, _ = await self._revoke_solo_gate(remove_role=None, store=store)
+        self.assertEqual((await store.get_profile(1, 10)).award_counts, {"solo_gater": 1})
+        member.remove_roles.assert_not_awaited()
+
+        _, member, role, _ = await self._revoke_solo_gate(remove_role=None, store=store)
+        self.assertEqual((await store.get_profile(1, 10)).award_counts, {})
+        member.remove_roles.assert_awaited_once()
+        self.assertEqual(member.remove_roles.await_args.args, (role,))
+
+    async def test_revoke_preserves_role_reserved_by_unfinished_gate(self):
+        store, path = await self._store_with_solo_award()
+        gates = nhmisc.GateIncrementStore(path)
+        self.addCleanup(gates.close)
+        await gates.initialize()
+        key = nhmisc.SourceMessageKey(1, 2, 4)
+        plan = nhmisc.GateIncrementMemberPlan(
+            10, (), nhmisc.GATE_TIER_ROLE_IDS[0], target_ordinal=1, grant_solo=True,
+        )
+        await gates.claim(key, 99, (plan,))
+        await gates.mark_member_in_progress(key, 0)
+        await gates.mark_member_failed(key, 0, "forbidden")
+
+        _, member, _, _ = await self._revoke_solo_gate(remove_role=None, store=store)
+
+        self.assertEqual((await store.get_profile(1, 10)).award_counts, {})
+        self.assertEqual(await store.projected_users_for_boolean(1, "solo_gater"), (10,))
         member.remove_roles.assert_not_awaited()
 
     async def test_revoke_updates_database_before_removing_projected_role(self):

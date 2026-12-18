@@ -3409,8 +3409,12 @@ class NHMisc(commands.Cog):
                 tuple(created_keys),
                 source_message_id=source_message.id,
             )
-            # Preserve pre-existing awards and roles even when a later grant fails.
+            if not added:
+                return (), already_count, True
+            retained = await self._achievement_store.projected_role_ids(source_message.guild.id, member.id)
             for role in added:
+                if role.id in retained:
+                    continue
                 try:
                     await for_bot(self.bot).run(Priority.BACKGROUND, member.remove_roles, role, reason=reason)
                 except discord.HTTPException:
@@ -3944,11 +3948,8 @@ class NHMisc(commands.Cog):
             )
             if not projected_roles:
                 continue
-            profile = await self._achievement_store.get_profile(interaction.guild.id, member.id)
-            role_ids = tuple(
-                definition.role_id for definition in selected_definitions
-                if definition.role_id is not None and definition.key not in profile.award_counts
-            )
+            retained = await self._achievement_store.projected_role_ids(interaction.guild.id, member.id)
+            role_ids = tuple(role.id for role in projected_roles if role.id not in retained)
             try:
                 if role_ids:
                     await self._edit_achievement_roles(

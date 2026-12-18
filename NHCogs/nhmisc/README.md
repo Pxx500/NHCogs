@@ -352,8 +352,9 @@ Each new source message can award the same achievement again, including Solo Gat
 and custom achievements selected during a Gate increment. Using the same message in
 both actions or retrying it counts only once per member and achievement.
 The revoke command lists achievements shared by all selected users. Confirmation removes
-the most recent award for each selection per user. Bound roles stay until the last award
-is revoked. Grant and revoke actions require Manage Messages.
+the most recent award for each selection per user. Revoking an award or rolling back a
+failed grant keeps the bound role while another award is active or reserved by an
+unfinished Gate increment. Grant and revoke actions require Manage Messages.
 
 Achievement creation and role commands also require Manage Messages. Achievements do
 not need Discord roles. `role bind` uses the mentioned role ID, then lets the moderator
