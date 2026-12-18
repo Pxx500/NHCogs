@@ -109,7 +109,7 @@ class JoinwatchStartupGraceTests(unittest.IsolatedAsyncioTestCase):
         for minutes in (30, 1440):
             with self.subTest(minutes=minutes), TemporaryDirectory() as directory:
                 with _isolated_honeypot_modules(Path(directory)) as honeypot:
-                    runtime, _channels = await _saved_runtime(honeypot)
+                    runtime, channels = await _saved_runtime(honeypot)
                     guild = runtime.member.guild
                     await honeypot.joinwatch_state.delete_row(runtime.cog, guild, runtime.member.id, "pending_role")
                     runtime.member.roles.clear()
@@ -128,6 +128,8 @@ class JoinwatchStartupGraceTests(unittest.IsolatedAsyncioTestCase):
                     saved = await honeypot.joinwatch_state.read_row(runtime.cog, guild, runtime.member.id, "pending_role")
                     expected = max(_Clock.current + timedelta(minutes=minutes), NOW + timedelta(hours=24))
                     self.assertEqual(datetime.fromisoformat(saved["expires_at"]), expected)
+                    channels[88].send.assert_awaited_once()
+                    self.assertIn(f"<t:{int(expected.timestamp())}:R>", channels[88].send.await_args.args[0])
                     self.assertIn(runtime.role, runtime.member.roles)
                     guild.ban.assert_not_awaited()
                     await runtime.owner.close()

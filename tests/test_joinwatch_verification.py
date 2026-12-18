@@ -170,7 +170,9 @@ def _configured_group_runtime(honeypot):
         SimpleNamespace(custom_id="honeypot:captcha:verify")
     ])])
     channels = {
-        88: SimpleNamespace(id=88, fetch_message=mock.AsyncMock(return_value=panel),
+        88: SimpleNamespace(id=88, guild=runtime.member.guild, send=mock.AsyncMock(),
+                            overwrites_for=lambda _: SimpleNamespace(view_channel=None, read_message_history=None),
+                            fetch_message=mock.AsyncMock(return_value=panel),
                             permissions_for=lambda _role: SimpleNamespace(view_channel=True, read_message_history=True)),
         89: SimpleNamespace(id=89, send=mock.AsyncMock()),
     }
@@ -754,6 +756,49 @@ class VerificationLifecycleTests(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn(runtime.role, runtime.member.roles)
             finally:
                 await runtime.owner.close()
+
+    async def test_group_enables_captcha_once_on_an_active_age_restriction(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
+            runtime, channels = _configured_group_runtime(honeypot)
+            member, owner = runtime.member, runtime.owner
+            member.roles.append(runtime.role)
+            deadline = runtime.now + timedelta(hours=1)
+            await honeypot.joinwatch_state.store_pending_role(
+                runtime.cog, member, runtime.role.id, deadline, incident={"source": "join", "captcha_enabled": False},
+            )
+            with mock.patch.object(owner.preparation, "request"):
+                await owner.schedule_group(member)
+                await owner.schedule_group(member)
+            member.add_roles.assert_not_awaited()
+            channels[88].send.assert_awaited_once()
+            self.assertIn(f"<t:{int(deadline.timestamp())}:R>", channels[88].send.await_args.args[0])
+            self.assertNotIn("ban", channels[88].send.await_args.args[0])
+
+    async def test_group_and_raid_share_one_invitation_after_successful_assignment(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
+            runtime, channels = _configured_group_runtime(honeypot)
+            member, cog = runtime.member, runtime.cog
+            runtime.raw.update(joinwatch_auto_role_random_delay_enabled=False, joinwatch_auto_role_action="kick")
+            with (
+                mock.patch.object(runtime.owner.preparation, "request"),
+                mock.patch.object(honeypot.discord.utils, "format_dt", lambda value, style: value.isoformat(), create=True),
+                mock.patch.object(honeypot.joinwatch.joinwatch_publication, "publish_joinwatch_incident"),
+            ):
+                await runtime.owner.schedule_group(member)
+                groups = honeypot.JoinwatchGroups(cog)
+                await groups._admit_raid_member(member.guild, member.id, channels[88], runtime.role, 1)
+                channels[88].send.assert_not_awaited()
+                apply_role = member.add_roles.side_effect
+                member.add_roles.side_effect = honeypot.discord.HTTPException("unavailable")
+                await honeypot.joinwatch.joinwatch_auto_role_loop(cog)
+                channels[88].send.assert_not_awaited()
+                member.add_roles.side_effect = apply_role
+                runtime.raw["joinwatch_pending_role_assignments"]["20"]["apply_at"] = runtime.now.isoformat()
+                await honeypot.joinwatch.joinwatch_auto_role_loop(cog)
+                self.assertEqual(member.add_roles.await_count, 2)
+                await groups._admit_raid_member(member.guild, member.id, channels[88], runtime.role, 1)
+                channels[88].send.assert_awaited_once()
+                self.assertNotIn("ban", channels[88].send.await_args.args[0])
 
     async def test_group_admission_refuses_missing_panel_configuration_or_deleted_channel(self):
         with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:

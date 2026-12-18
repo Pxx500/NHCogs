@@ -16,7 +16,7 @@ from NHCogs.account_snapshot import account_snapshot
 from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as discord_text
 
-from . import joinwatch_publication, joinwatch_state
+from . import captcha_commands, joinwatch_publication, joinwatch_state
 from .captcha import CaptchaPreparation, CaptchaQuestion, generate_challenge
 
 UNKNOWN_MEMBER = 10007
@@ -462,16 +462,46 @@ class JoinwatchVerification:
             if not await self.cog._punitive_effect_allowed(member.guild):
                 return VerificationResult("dry_run")
             if entry.get("source") == "raid" and active and entry.get("verification_state") == "active":
-                return self._result("enrolled", entry)
+                # On rejoin the role restoration owns the ping, even if the raid worker runs first
+                rejoined = entry.get("restore_incident") or (
+                    member.joined_at and member.joined_at > datetime.fromisoformat(entry["applied_at"])
+                )
+                return self._result("active" if rejoined else "enrolled", entry)
             if (entry.get("test") or entry.get("history_terminal") or entry.get("verification_state") in ("release_pending", "enrolling")
                     or entry.get("role_id") != role_id or entry.get("source", "join") not in ("join", "group")):
                 return VerificationResult("skipped")
             if entry.get("captcha_enabled"):
-                return self._result("existing" if active else "awaiting_role", entry)
+                # Automatic assignments send their own invitation once the role is applied
+                return self._result("active" if active else "awaiting_role", entry)
             await self.prepare_assignment(member, entry)
             await joinwatch_state.write_row(self.cog, member.guild, member.id,
                                             "pending_role" if active else "pending_assignment", entry)
-            return self._result("existing" if active else "awaiting_role", entry)
+            return self._result("existing" if active and not pending else "awaiting_role", entry)
+
+    async def invite_after_assignment(self, member, role, entry, deadline, *, ban_on_expiry):
+        """Notify only after the restriction and its live verification timer are saved."""
+        if (entry.get("test") or entry.get("history_terminal") or entry.get("punishment_started_at")
+                or entry.get("verification_state") == "release_pending" or entry.get("failures", 0) >= MAX_ATTEMPTS
+                or deadline <= datetime.now(timezone.utc)):
+            return
+        guild = member.guild
+        config = self.cog.config.guild(guild)
+        channel_id = await config.get_raw("captcha_channel")
+        channel = self.cog._get_text_channel_or_thread(guild, channel_id)
+        panel_ready = (
+            channel is not None and channel.guild.id == guild.id
+            and channel_id == await config.get_raw("captcha_panel_channel_id")
+            and await config.get_raw("captcha_panel_message_id")
+            and captcha_commands.can_read_panel_after_assignment(channel, member, role)
+        )
+        if panel_ready and await captcha_commands.send_invitation(
+            self.cog, channel, member, f"<t:{int(deadline.timestamp())}:R>", ban_on_expiry=ban_on_expiry,
+        ):
+            return
+        await self.cog._record_operational_failure(
+            guild.id, "joinwatch_invitation",
+            discord_text("honeypot_joinwatch.history_and_groups.verification_is_active_for_but_i_couldn", uid=member.id),
+        )
 
     async def prepare_assignment(self, member, incident: dict) -> None:
         """Prepare during the existing delay without changing either timestamp."""
@@ -501,12 +531,20 @@ class JoinwatchVerification:
             assignment = rows.get("pending_assignment")
             if existing or assignment:
                 entry = dict(existing or assignment)
+                newly_enabled = not entry.get("captcha_enabled")
                 reasons = set(entry.get("reasons", []))
                 reasons.add("group")
                 entry["reasons"] = sorted(reasons)
                 await self.prepare_assignment(member, entry)
                 if existing:
                     await self._save(member, entry)
+                    if newly_enabled and not assignment and await self.cog._punitive_effect_allowed(member.guild):
+                        role = member.guild.get_role(entry["role_id"])
+                        if role in member.roles:
+                            action = await self.cog.config.guild(member.guild).get_raw("joinwatch_auto_role_action")
+                            await self.invite_after_assignment(
+                                member, role, entry, datetime.fromisoformat(entry["expires_at"]), ban_on_expiry=action == "ban",
+                            )
                 else:
                     await joinwatch_state.write_row(
                         self.cog, member.guild, member.id, "pending_assignment", entry

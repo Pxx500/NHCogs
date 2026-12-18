@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import random
 import typing
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 import discord
@@ -269,16 +270,28 @@ async def _apply_joinwatch_assignment_actions(
             )
             continue
         async with joinwatch_state.member_lock(cog, guild.id, member_id):
-            current = await joinwatch_state.read_row(
-                cog, guild, member_id, "pending_assignment"
-            )
-            if current != selected_action.data:
+            rows = await joinwatch_state.rows_for_member(cog, guild, member_id)
+            current = rows.get("pending_assignment")
+            if current is None or current != selected_action.data:
                 continue
+            active = rows.get("pending_role")
+            action = selected_action
+            if (
+                current.get("restore_incident") and active and active.get("captcha_enabled")
+                and active.get("incident_id") == current.get("incident_id")
+                and active.get("role_id") == current.get("role_id")
+            ):
+                # The live incident owns CAPTCHA progress, the queued restore owns rejoin and retry timing
+                restored = {**current, **active}
+                for key in ("apply_at", "retry_count", "restore_incident", "join_count", "last_joined_at"):
+                    if key in current:
+                        restored[key] = current[key]
+                action = replace(selected_action, data=restored)
             await _apply_joinwatch_assignment_actions_locked(
                 cog,
                 guild,
                 guild_settings,
-                (selected_action,),
+                (action,),
                 now,
                 joinwatch_channel=joinwatch_channel,
             )
@@ -451,6 +464,11 @@ async def _apply_joinwatch_assignment_actions_locked(
             incident=data,
         )
         await joinwatch_state.delete_pending_assignment(cog, guild, member_id)
+        if data.get("captcha_enabled"):
+            await cog._joinwatch_verification.invite_after_assignment(
+                member, role, data, expires_at,
+                ban_on_expiry=_expiry_action(guild_settings, data) is JoinwatchAutoRoleActionOption.BAN,
+            )
         await joinwatch_publication.publish_joinwatch_incident(
             cog,
             guild,
@@ -893,7 +911,7 @@ async def _on_member_join_locked(cog, member: discord.Member, *, raid_join=False
                                 "apply_at": now.isoformat(),
                             }
                         },
-                        pending_roles={},
+                        pending_roles={member_key: active_incident} if active_incident else {},
                     )
                     await _apply_joinwatch_assignment_actions(
                         cog,
