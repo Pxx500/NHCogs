@@ -151,7 +151,7 @@ class ReactionPresetTests(unittest.IsolatedAsyncioTestCase):
             subject.bot.get_guild = lambda _: guild
             subject._settings_store.has_reaction_alert = mock.AsyncMock(return_value=False)
             channel.fetch_message = mock.AsyncMock(return_value=SimpleNamespace(reactions=[]))
-            event = SimpleNamespace(guild_id=10, channel_id=20, message_id=oldest - 1, member=None)
+            event = SimpleNamespace(guild_id=10, channel_id=20, message_id=oldest - 1, member=None, burst=False)
             with mock.patch.object(module, "datetime") as clock:
                 clock.now.return_value = now
                 self.assertEqual(module.first_active_message_id(), oldest)
@@ -190,16 +190,8 @@ class ReactionPresetTests(unittest.IsolatedAsyncioTestCase):
                 enabled=True, channels=frozenset({20}), alert_channel=21, alert_threshold=2, repost_emoji="🔁",
             )
             await subject._update_reactions(10, lambda _: settings)
-            event = SimpleNamespace(guild_id=10, channel_id=20, message_id=self.post_id, emoji="🔁", member=None)
-            people = list(range(9))
-
-            async def users(**kwargs):
-                yield SimpleNamespace(id=50, bot=True)
-                for uid in people:
-                    yield SimpleNamespace(id=uid, bot=False)
-
-            reaction = SimpleNamespace(emoji="🔁", count=10, me=True, me_burst=False, normal_count=10,
-                                       burst_count=0, users=mock.Mock(side_effect=users))
+            event = SimpleNamespace(guild_id=10, channel_id=20, message_id=self.post_id, emoji="🔁", member=None, burst=False)
+            reaction = SimpleNamespace(emoji="🔁", normal_count=10, me=True, users=mock.Mock())
             msg = SimpleNamespace(id=self.post_id, jump_url="link", reactions=[reaction])
             channel.fetch_message = mock.AsyncMock(return_value=msg)
             store = subject._settings_store
@@ -209,20 +201,18 @@ class ReactionPresetTests(unittest.IsolatedAsyncioTestCase):
                 perms.view_channel = True
                 return await claim(*args, **kwargs)
 
-            with mock.patch.object(module.discord, "ReactionType", SimpleNamespace(normal=0, burst=1), create=True):
+            await subject.on_raw_reaction_add(event)
+            destination.send.assert_not_awaited()
+            reaction.users.assert_not_called()
+            reaction.normal_count = 11
+            with mock.patch.object(store, "claim_reaction_alert", side_effect=change_visibility):
                 await subject.on_raw_reaction_add(event)
-                destination.send.assert_not_awaited()
-                reaction.users.assert_not_called()
-                people.append(9)
-                reaction.count = reaction.normal_count = 11
-                with mock.patch.object(store, "claim_reaction_alert", side_effect=change_visibility):
-                    await subject.on_raw_reaction_add(event)
-                destination.send.assert_not_awaited()
-                self.assertFalse(await store.has_reaction_alert(10, self.post_id, repost=True))
-                perms.view_channel = False
-                await subject.on_raw_reaction_add(event)
-                self.assertEqual(destination.send.await_args.args, ("🔁 10 people marked this message as a repost link",))
-                self.assertEqual(reaction.users.call_count, 2)
+            destination.send.assert_not_awaited()
+            self.assertFalse(await store.has_reaction_alert(10, self.post_id, repost=True))
+            perms.view_channel = False
+            await subject.on_raw_reaction_add(event)
+            self.assertEqual(destination.send.await_args.args, ("🔁 10 people marked this message as a repost link",))
+            reaction.users.assert_not_called()
 
     async def test_concurrent_reposts_and_flags_have_independent_alerts_after_restart(self):
         with loaded_nhmoderation() as module:
@@ -237,35 +227,29 @@ class ReactionPresetTests(unittest.IsolatedAsyncioTestCase):
                 alert_threshold=1, repost_emoji="<:repost:99>", repost_threshold=1,
             )
             await subject._update_reactions(10, lambda _: settings)
-            flag = SimpleNamespace(guild_id=10, channel_id=20, message_id=self.post_id, emoji="🚩", member=None)
+            flag = SimpleNamespace(guild_id=10, channel_id=20, message_id=self.post_id, emoji="🚩", member=None, burst=False)
             repost = SimpleNamespace(**(vars(flag) | {"emoji": "<:renamed:99>"}))
 
-            async def users(**kwargs):
-                yield SimpleNamespace(id=50, bot=True)
-                yield SimpleNamespace(id=60, bot=False)
-
-            reactions = [SimpleNamespace(emoji=event.emoji, count=2, me=True, me_burst=False, normal_count=2, burst_count=0, users=users)
-                         for event in (flag, repost)]
+            reactions = [SimpleNamespace(emoji=event.emoji, normal_count=2, me=True) for event in (flag, repost)]
             link = f"https://discord.com/channels/10/20/{self.post_id}"
             channel.fetch_message = mock.AsyncMock(return_value=SimpleNamespace(id=self.post_id, jump_url=link, reactions=reactions))
-            with mock.patch.object(module.discord, "ReactionType", SimpleNamespace(normal=0, burst=1), create=True):
-                await asyncio.gather(*(subject.on_raw_reaction_add(event) for event in (flag, repost, repost, flag)))
-                self.assertEqual(destination.send.await_count, 2)
-                sent = {call.args[0]: call.kwargs for call in destination.send.await_args_list}
-                self.assertIsNotNone(sent[f"🚩 1 person flagged a message {link}"]["view"])
-                notice = sent[f"<:repost:99> 1 person marked this message as a repost {link}"]
-                self.assertIsNone(notice["view"])
-                self.assertFalse(notice["allowed_mentions"].users)
-                restarted = module.NHModeration(subject.bot, _operational_support())
-                restarted._reaction_presets = await restarted._settings_store.load_reaction_presets()
-                self.assertEqual(restarted._reaction_presets[10], settings)
-                channel.fetch_message.reset_mock()
-                await restarted.on_raw_reaction_add(repost)
-                await restarted.on_raw_reaction_add(flag)
-                channel.fetch_message.assert_not_awaited()
-                self.assertEqual(destination.send.await_count, 2)
+            await asyncio.gather(*(subject.on_raw_reaction_add(event) for event in (flag, repost, repost, flag)))
+            self.assertEqual(destination.send.await_count, 2)
+            sent = {call.args[0]: call.kwargs for call in destination.send.await_args_list}
+            self.assertIsNotNone(sent[f"🚩 1 person flagged a message {link}"]["view"])
+            notice = sent[f"<:repost:99> 1 person marked this message as a repost {link}"]
+            self.assertIsNone(notice["view"])
+            self.assertFalse(notice["allowed_mentions"].users)
+            restarted = module.NHModeration(subject.bot, _operational_support())
+            restarted._reaction_presets = await restarted._settings_store.load_reaction_presets()
+            self.assertEqual(restarted._reaction_presets[10], settings)
+            channel.fetch_message.reset_mock()
+            await restarted.on_raw_reaction_add(repost)
+            await restarted.on_raw_reaction_add(flag)
+            channel.fetch_message.assert_not_awaited()
+            self.assertEqual(destination.send.await_count, 2)
 
-    async def test_alert_counts_people_once_and_survives_reload(self):
+    async def test_alert_uses_normal_count_without_user_lookup_and_survives_reload(self):
         with loaded_nhmoderation() as module:
             subject, ctx, guild, channel = self._world(module)
             guild.default_role = object()
@@ -282,41 +266,34 @@ class ReactionPresetTests(unittest.IsolatedAsyncioTestCase):
             await subject._set_reaction_channel(guild, channel.id, enabled=True)
             await subject.nhmod_reactions_toggle.callback(subject, ctx, True)
             payload = SimpleNamespace(guild_id=10, channel_id=20, message_id=self.post_id, emoji="🚩",
-                                      member=SimpleNamespace(bot=False))
-            normal = [SimpleNamespace(id=n, bot=n == 0) for n in range(10)]
-            burst = [normal[1]]
-
-            async def users(*, type, limit):
-                for person in (normal if type == "normal" else burst):
-                    yield person
-
-            reaction = SimpleNamespace(emoji="🚩", count=11, me=False, me_burst=False, normal_count=10, burst_count=1, users=users)
+                                      member=SimpleNamespace(bot=False), burst=False)
+            reaction = SimpleNamespace(emoji="🚩", normal_count=10, me=True, count=11, burst_count=1, users=mock.Mock())
             url = f"https://discord.com/channels/10/20/{self.post_id}"
             channel.fetch_message = mock.AsyncMock(return_value=SimpleNamespace(id=self.post_id, jump_url=url, reactions=[reaction]))
-            with mock.patch.object(module.discord, "ReactionType", SimpleNamespace(normal="normal", burst="burst"), create=True):
-                for other_channel, emoji in ((21, "🚩"), (22, "🚩"), (20, "👍")):
-                    await subject.on_raw_reaction_add(SimpleNamespace(**(vars(payload) | {"channel_id": other_channel, "emoji": emoji})))
-                channel.fetch_message.assert_not_awaited()
-                await subject.on_raw_reaction_add(payload)
-                destination.send.assert_not_awaited()
-                burst.append(SimpleNamespace(id=10, bot=False))
-                reaction.burst_count += 1
-                reaction.count += 1
-                await asyncio.gather(subject.on_raw_reaction_add(payload), subject.on_raw_reaction_add(payload))
-                destination.send.assert_awaited_once()
-                self.assertEqual(destination.send.await_args.args, (f"🚩 10 people flagged a message {url}",))
-                mentions = destination.send.await_args.kwargs["allowed_mentions"]
-                self.assertFalse(mentions.everyone or mentions.roles or mentions.users)
-                restarted = module.NHModeration(subject.bot, _operational_support())
-                restarted._reaction_presets = await restarted._settings_store.load_reaction_presets()
-                channel.fetch_message.reset_mock()
-                await restarted.on_raw_reaction_add(payload)
-                channel.fetch_message.assert_not_awaited()
-                self.assertEqual(destination.send.await_count, 1)
-                await restarted.on_guild_channel_delete(destination)
-                self.assertIsNone(restarted._reaction_presets[10].alert_channel)
-                await restarted._settings_store.clear_reaction_alerts(guild.id)
-                self.assertFalse(await restarted._settings_store.has_reaction_alert(guild.id, self.post_id))
+            for other_channel, emoji in ((21, "🚩"), (22, "🚩"), (20, "👍")):
+                await subject.on_raw_reaction_add(SimpleNamespace(**(vars(payload) | {"channel_id": other_channel, "emoji": emoji})))
+            await subject.on_raw_reaction_add(SimpleNamespace(**(vars(payload) | {"burst": True})))
+            channel.fetch_message.assert_not_awaited()
+            await subject.on_raw_reaction_add(payload)
+            destination.send.assert_not_awaited()
+            reaction.normal_count += 1
+            reaction.count += 1
+            await asyncio.gather(subject.on_raw_reaction_add(payload), subject.on_raw_reaction_add(payload))
+            destination.send.assert_awaited_once()
+            reaction.users.assert_not_called()
+            self.assertEqual(destination.send.await_args.args, (f"🚩 10 people flagged a message {url}",))
+            mentions = destination.send.await_args.kwargs["allowed_mentions"]
+            self.assertFalse(mentions.everyone or mentions.roles or mentions.users)
+            restarted = module.NHModeration(subject.bot, _operational_support())
+            restarted._reaction_presets = await restarted._settings_store.load_reaction_presets()
+            channel.fetch_message.reset_mock()
+            await restarted.on_raw_reaction_add(payload)
+            channel.fetch_message.assert_not_awaited()
+            self.assertEqual(destination.send.await_count, 1)
+            await restarted.on_guild_channel_delete(destination)
+            self.assertIsNone(restarted._reaction_presets[10].alert_channel)
+            await restarted._settings_store.clear_reaction_alerts(guild.id)
+            self.assertFalse(await restarted._settings_store.has_reaction_alert(guild.id, self.post_id))
 
     async def _review_world(self, module):
         cog, _, guild, channel = self._world(module)
@@ -516,29 +493,21 @@ class ReactionPresetTests(unittest.IsolatedAsyncioTestCase):
             await subject._update_reactions(10, lambda current: module.replace(
                 current, enabled=True, channels=frozenset({20}), alert_channel=21, alert_emoji="🚩"
             ))
-            payload = SimpleNamespace(guild_id=10, channel_id=20, message_id=self.post_id, emoji="🚩", member=None)
-            voters = [SimpleNamespace(id=n, bot=False) for n in range(4)]
-
-            async def users(**kwargs):
-                for person in voters:
-                    yield person
-
-            reaction = SimpleNamespace(emoji="🚩", count=4, me=False, me_burst=False, normal_count=4, burst_count=0, users=users)
+            payload = SimpleNamespace(guild_id=10, channel_id=20, message_id=self.post_id, emoji="🚩", member=None, burst=False)
+            reaction = SimpleNamespace(emoji="🚩", me=False, normal_count=4, users=mock.Mock())
             msg = SimpleNamespace(id=self.post_id, jump_url="link", reactions=[reaction])
             channel.fetch_message = mock.AsyncMock(return_value=msg)
-            with mock.patch.object(module.discord, "ReactionType", SimpleNamespace(normal=0, burst=1), create=True):
-                await subject.on_raw_reaction_add(payload)
-                destination.send.assert_not_awaited()
-                voters.append(SimpleNamespace(id=5, bot=False))
-                reaction.count = reaction.normal_count = 5
-                await subject.on_raw_reaction_add(payload)
-                self.assertEqual(destination.send.await_args.args, ("🚩 5 people flagged a message link",))
-                await threshold(subject, ctx, 1)
-                msg.id = payload.message_id = self.post_id + 1
-                voters[:] = voters[:1]
-                reaction.count = reaction.normal_count = 1
-                await subject.on_raw_reaction_add(payload)
-                self.assertEqual(destination.send.await_args.args, ("🚩 1 person flagged a message link",))
+            await subject.on_raw_reaction_add(payload)
+            destination.send.assert_not_awaited()
+            reaction.normal_count = 5
+            await subject.on_raw_reaction_add(payload)
+            self.assertEqual(destination.send.await_args.args, ("🚩 5 people flagged a message link",))
+            await threshold(subject, ctx, 1)
+            msg.id = payload.message_id = self.post_id + 1
+            reaction.normal_count = 1
+            await subject.on_raw_reaction_add(payload)
+            self.assertEqual(destination.send.await_args.args, ("🚩 1 person flagged a message link",))
+            reaction.users.assert_not_called()
 
     async def test_alert_destination_must_be_private_and_rejected_sends_can_retry(self):
         with loaded_nhmoderation() as module:
@@ -556,7 +525,7 @@ class ReactionPresetTests(unittest.IsolatedAsyncioTestCase):
             await subject._update_reactions(10, lambda _: module.ReactionPresetSettings(
                 True, frozenset({20}), (), 21, "🚩"
             ))
-            payload = SimpleNamespace(guild_id=10, channel_id=20, message_id=self.post_id, emoji="🚩", member=None)
+            payload = SimpleNamespace(guild_id=10, channel_id=20, message_id=self.post_id, emoji="🚩", member=None, burst=False)
             channel.fetch_message = mock.AsyncMock(return_value=SimpleNamespace(id=self.post_id, jump_url="link"))
             subject.report_operational_error = mock.AsyncMock()
             with mock.patch.object(module, "reached_alert_threshold", return_value=True):

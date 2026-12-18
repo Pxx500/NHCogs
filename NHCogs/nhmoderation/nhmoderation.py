@@ -454,7 +454,7 @@ class NHModeration(commands.Cog):
     @commands.Cog.listener()
     async def on_raw_reaction_add(self, payload: discord.RawReactionActionEvent) -> None:
         settings = self._reaction_presets.get(payload.guild_id)
-        if (not settings or not settings.enabled or payload.channel_id not in settings.channels
+        if (not settings or not settings.enabled or payload.burst or payload.channel_id not in settings.channels
                 or not settings.alert_channel or not (settings.alert_emoji or settings.repost_emoji)
                 or (payload.member and payload.member.bot)):
             return
@@ -496,7 +496,7 @@ class NHModeration(commands.Cog):
             return
         message = await for_bot(self.bot).run(Priority.REPLY, channel.fetch_message, payload.message_id)
         threshold = settings.repost_threshold if repost else settings.alert_threshold
-        if not await reached_alert_threshold(self.bot, message, str(payload.emoji), threshold):
+        if not reached_alert_threshold(message, str(payload.emoji), threshold):
             return
         await for_bot(self.bot).run_message(
             Priority.REPLY, settings.alert_channel, self._publish_reaction_alert,
