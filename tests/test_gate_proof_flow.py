@@ -12,15 +12,17 @@ from tests.test_gatecount import nhmisc
 
 
 class GateProofBatchParserTests(unittest.TestCase):
-    def test_batch_id_survives_rename_and_distinguishes_matching_names(self):
+    def test_pasted_keys_count_across_spaces_and_lines_even_with_identical_titles(self):
         solo = nhmisc.SOLO_GATER_DEFINITION
         other = replace(solo, key="achievement_123", role_id=None)
-        renamed = replace(other, display_name="Renamed", display_order=42, role_id=432)
-        self.assertEqual(other.public_id, renamed.public_id)
-        batch = f"3 https://discord.com/channels/1/20/30 10\n{other.public_id} x2"
-        for definition in (other, renamed):
+        batch = (
+            "3 https://discord.com/channels/1/20/30 10\n"
+            "achievement_123 solo_gater achievement_123\n"
+            "achievement_123"
+        )
+        for definition in (other, replace(other, display_name="Renamed")):
             _, totals = nhmisc._parse_historical_batch(batch, 1, (solo, definition))
-            self.assertEqual(totals, {10: {definition: 2}})
+            self.assertEqual(totals, {10: {definition: 3, solo: 1}})
         with self.assertRaises(ValueError):
             nhmisc._parse_historical_batch(batch, 1, (solo, replace(other, grantable=False)))
 
@@ -29,7 +31,7 @@ class GateProofBatchParserTests(unittest.TestCase):
         grouped, totals = nhmisc._parse_historical_batch(
             "3 https://discord.com/channels/1/20/30 10 <@11>\n"
             "2 https://discord.com/channels/1/20/31 12\n"
-            "#B8423556 x2 <@10> 11\n#b8423556 ×1 12",
+            "solo_gater <@10> 11\nsolo_gater 10 12\nsolo_gater 11",
             1, (solo,),
         )
         self.assertEqual(grouped[10], [nhmisc.StargateProof(3, 20, 30)])
@@ -38,17 +40,14 @@ class GateProofBatchParserTests(unittest.TestCase):
     def test_rejects_bad_totals_before_review_and_keeps_proof_only_parser_strict(self):
         gate = "3 https://discord.com/channels/1/20/30 10\n"
         solo = nhmisc.SOLO_GATER_DEFINITION
-        for line in ("#B8423556 x0 10", "#B8423556 x1000 10", "#B8423556 x-2 10",
-                     "#B8423556 x2 nobody", "#B8423556 x1 12", "Solo Gater x2 10", "#B8423557 x2 10", "solo_gater x2 10",
-                     "#B8423556 x1 10\n#B8423556 x2 <@10>"):
+        for line in ("Solo Gater", "solo_gater x2", "solo_gater 12", "unknown",
+                     "solo_gater unknown", "solo_gater 10 <@10>", "solo_gater 10 solo_gater"):
             with self.subTest(line=line), self.assertRaises(ValueError):
                 nhmisc._parse_historical_batch(gate + line, 1, (solo,))
         with self.assertRaises(ValueError):
-            nhmisc._parse_historical_batch("3 https://discord.com/channels/1/20/30 10 11\n#B8423556 x2", 1, (solo,))
+            nhmisc._parse_historical_batch("3 https://discord.com/channels/1/20/30 10 11\nsolo_gater", 1, (solo,))
         with self.assertRaises(ValueError):
-            nhmisc._parse_historical_batch(gate + "#B8423556 x2 10", 1, (solo, solo))
-        with self.assertRaises(ValueError):
-            nhmisc._parse_gate_proof_batch(gate + "#B8423556 x2 10", expected_guild_id=1)
+            nhmisc._parse_gate_proof_batch(gate + "solo_gater 10", expected_guild_id=1)
 
     def test_mentions_ids_and_flexible_spacing_expand_to_user_assignments(self):
         try:
@@ -272,35 +271,6 @@ def _load_achievement_views():
 
 
 class AchievementProfileViewTests(unittest.IsolatedAsyncioTestCase):
-    async def test_private_id_list_pages_and_returns_to_the_publishable_profile(self):
-        views, _ = _load_achievement_views()
-        solo = nhmisc.SOLO_GATER_DEFINITION
-        definitions = tuple(
-            replace(solo, key=f"achievement_{i}", display_name=f"Award {i}") for i in range(16)
-        )
-        profile = object()
-        view = views.AchievementProfileView(
-            profile, 99, "/achievements", (*definitions, replace(solo, grantable=False))
-        )
-        interaction = SimpleNamespace(response=SimpleNamespace(edit_message=mock.AsyncMock()))
-        await view.achievement_ids.callback(interaction)
-        first = interaction.response.edit_message.await_args.kwargs
-        self.assertIn(f"`{definitions[0].public_id} x1` · Award 0", first["embed"].description)
-        self.assertNotIn("achievement_", first["embed"].description)
-        self.assertEqual(first["allowed_mentions"], "no-mentions")
-        self.assertNotIn(view.send_publicly, view.children)
-        self.assertTrue(view.previous_ids.disabled)
-        await view.next_ids.callback(interaction)
-        last = interaction.response.edit_message.await_args.kwargs["embed"]
-        self.assertIn("Award 15", last.description)
-        self.assertNotIn("Solo Gater", last.description)
-        self.assertTrue(view.next_ids.disabled)
-        await view.previous_ids.callback(interaction)
-        await view.achievement_ids.callback(interaction)
-        self.assertIs(interaction.response.edit_message.await_args.kwargs["embed"], profile)
-        self.assertIn(view.send_publicly, view.children)
-        self.assertNotIn(view.next_ids, view.children)
-
     async def test_publish_sends_compact_attribution_then_removes_ephemeral(self):
         views, _fake_select = _load_achievement_views()
         embed = object()
@@ -308,7 +278,6 @@ class AchievementProfileViewTests(unittest.IsolatedAsyncioTestCase):
             embed,
             requester_id=99,
             command_mention="</achievements:123>",
-            definitions=(),
         )
         interaction = SimpleNamespace(
             client=SimpleNamespace(),
@@ -333,7 +302,6 @@ class AchievementProfileViewTests(unittest.IsolatedAsyncioTestCase):
             object(),
             requester_id=99,
             command_mention="</achievements:123>",
-            definitions=(),
         )
         interaction = SimpleNamespace(
             client=SimpleNamespace(),
@@ -742,24 +710,24 @@ class GateProofEntryPointTests(unittest.IsolatedAsyncioTestCase):
             await store.bind_role(1, quest.key, role_id=77, user_ids=())
             roles[77] = SimpleNamespace(id=77, position=1, managed=False)
             member.roles = [roles[nhmisc.GATE_TIER_ROLE_IDS[1]]]
-            message.content = f"3 https://discord.com/channels/1/30/50 10\n{quest.public_id} x2"
+            message.content = f"3 https://discord.com/channels/1/30/50 10\n{quest.key}\n{quest.key}"
             cog._authorized_gate_role_edits = {}
             member.remove_roles = mock.AsyncMock()
             await cog._restore_historical_gates_action(interaction, message)
             preview = interaction.edit_original_response.await_args.kwargs
-            self.assertIn(f"10: Quest Master (`{quest.public_id}`) 0 → 2", preview["content"])
+            self.assertIn("10: Quest Master 0 → 2", preview["content"])
             self.assertEqual((await store.get_profile(1, 10)).award_counts, {})
             member.add_roles.side_effect = [None, nhmisc.discord.Forbidden("missing role")]
             await preview["view"].confirm.callback(interaction)
             self.assertIn("history saved", interaction.edit_original_response.await_args.kwargs["content"])
-            self.assertIn(f"Quest Master (`{quest.public_id}`) 0 → 2", cog._send_moderation_log.await_args.args[1])
+            self.assertIn("Quest Master 0 → 2", cog._send_moderation_log.await_args.args[1])
             self.assertEqual((await store.get_profile(1, 10)).award_counts, {quest.key: 2})
 
             member.add_roles.reset_mock(side_effect=True)
             member.roles = [roles[nhmisc.GATE_TIER_ROLE_IDS[2]]]
             await cog._restore_historical_gates_action(interaction, message)
             preview = interaction.edit_original_response.await_args.kwargs
-            self.assertIn(f"Quest Master (`{quest.public_id}`) 2 → 2", preview["content"])
+            self.assertIn("Quest Master 2 → 2", preview["content"])
             await preview["view"].confirm.callback(interaction)
             self.assertEqual(member.add_roles.await_count, 1)
             self.assertEqual(member.add_roles.await_args.args, (roles[77],))

@@ -257,18 +257,19 @@ a new correction message through the normal Gate increment action.
 
 ## Restore historical Gates
 
-A player or moderator can post the historical batch as one message. A moderator then chooses **Apps → Achievements → Restore historical Gates** on that message. Each Gate line contains the recorded Gate number, the original completion message link, and one or more explicit member IDs. The action requires Manage Messages and a configured private moderation log.
+A player or moderator can post the historical batch in one message. A moderator then chooses **Apps → Achievements → Restore historical Gates** on that message. Each Gate line contains the recorded Gate number, the original completion message link, and one or more explicit member IDs. The action requires Manage Messages and a configured private moderation log.
 
-Open `/achievements` → **Achievement IDs** to copy a line for an achievement, even on an empty profile. Paste it below the Gate links and change `x1` to the **total** earned. For example, `#B8423556` is Solo Gater.
+Below the Gate lines, paste the exact key from `[p]achievement list` once for each award earned. Separate keys with spaces or line breaks. A moderator can share the keys players need.
 
 ```text
 3 https://discord.com/channels/123/456/789 111111111111111111
-#B8423556 x2
+solo_gater
+solo_gater
 ```
 
 This restores three Gates and two Solo Gater awards on an empty profile. The link proves Gate 3 only. Gates 1 and 2 have no proof until you supply their links. Achievement totals are independent of individual Gates. If the member already has one Solo Gater award, the bot adds just one more and keeps the original proof. Higher counts and unrelated roles are preserved.
 
-Use the public ID (including `#`, case insensitive) and a total from `x1` to `x999`. When the batch includes several members, add their IDs or mentions after each total, e.g. `#B8423556 x2 111111111111111111 222222222222222222`. List each achievement once per member. Renaming an achievement keeps its ID. Unknown or ambiguous IDs stop the import before review.
+Each key's count is the total for that member. When the batch includes several members, put the recipient IDs or mentions after the keys on each line. For example, `solo_gater solo_gater 111111111111111111 222222222222222222` requests two Solo Gater awards for each player. Both members must appear in the Gate lines. Unknown or non-grantable keys stop the import before review.
 
 Review the counts before confirming. The bot applies each member's Gate history and achievement totals together, then updates their roles. Conflicting evidence, pending increments, gaps in Gate numbering and unavailable members are reported individually. Reopen the same batch to retry a failed role update without duplicating awards.
 
@@ -345,8 +346,7 @@ Listing the configured bindings remains an explicit `achievement role list` acti
 
 `/achievements` and the user Apps action show the same member profile ephemerally, with
 the same `Send publicly` button and published attribution. Both are available to every
-server member. **Achievement IDs** lists grantable achievements privately. **Back** returns to the profile. Publishing shares only the profile.
-Repeated achievements appear on one line with a count, for example
+server member. Repeated achievements appear on one line with a count, for example
 `Quest Master ×2`. A single award shows just the name.
 
 The Grant achievements button uses the message author and mentions as its candidate
@@ -370,7 +370,7 @@ Deleting a bound Discord role automatically stops tracking it without deleting a
 `achievement rename` changes only the display name; the key and existing awards stay
 unchanged. `achievement delete` (or `achievement del`) requires an unbound, non-system
 achievement and opens a destructive confirmation. Confirming permanently deletes the
-achievement definition and every stored award for it. `achievement list` shows public IDs for historical totals alongside the
+achievement definition and every stored award for it. `achievement list` shows the
 stable keys required by these commands. Because keys are internal identifiers, `list`,
 `rename`, and `delete` are unavailable in channels visible to `@everyone`.
 

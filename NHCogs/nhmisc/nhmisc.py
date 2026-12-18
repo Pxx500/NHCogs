@@ -363,29 +363,32 @@ def _parse_historical_batch(
             StargateProof(entry.ordinal, entry.source_channel_id, entry.source_message_id)
         )
 
+    grantable = {definition.key: definition for definition in definitions if definition.grantable}
     totals = {}
     for number, line in enumerate(lines[gate_count:], start=gate_count + 1):
-        match = re.fullmatch(r"(#[a-fA-F0-9]{8})\s+[xX×]([1-9][0-9]{0,2})(?:\s+(.+))?", line.strip())
-        if match is None:
+        tokens = line.split()
+        awards = []
+        for token in tokens:
+            if token not in grantable:
+                break
+            awards.append(grantable[token])
+        if not awards:
             raise ValueError(discord_text('nhmisc_achievements.invalid_total_line', line=number))
-        public_id, amount, targets = match.groups()
-        matches = [d for d in definitions if d.grantable and d.public_id == public_id.upper()]
-        if len(matches) != 1:
-            raise ValueError(discord_text('nhmisc_achievements.invalid_total_id', line=number))
-        definition = matches[0]
-        if targets is None and len(grouped) != 1:
+        targets = " ".join(tokens[len(awards):])
+        if not targets and len(grouped) != 1:
             raise ValueError(discord_text('nhmisc_achievements.total_needs_member', line=number))
         try:
-            recipients = tuple(grouped) if targets is None else _parse_gate_proof_targets(targets, line_number=number)
+            recipients = _parse_gate_proof_targets(targets, line_number=number) if targets else tuple(grouped)
         except ValueError as error:
             raise ValueError(discord_text('nhmisc_achievements.invalid_total_line', line=number)) from error
+        if len(set(recipients)) != len(recipients):
+            raise ValueError(discord_text('nhmisc_achievements.duplicate_total_member', line=number))
         for user_id in recipients:
             if user_id not in grouped:
                 raise ValueError(discord_text('nhmisc_achievements.invalid_total_member', line=number))
             selected = totals.setdefault(user_id, {})
-            if definition in selected:
-                raise ValueError(discord_text('nhmisc_achievements.duplicate_total', line=number))
-            selected[definition] = int(amount)
+            for definition in awards:
+                selected[definition] = selected.get(definition, 0) + 1
     return grouped, totals
 
 
@@ -394,8 +397,7 @@ def _historical_total_lines(user_id: int, plan: HistoricalGateRestore) -> list[s
         discord_text(
             'nhmisc_achievements.historical_total_kept' if total.requested < total.before
             else 'nhmisc_achievements.historical_total',
-            user_id=user_id, name=total.definition.display_name, public_id=total.definition.public_id,
-            before=total.before, after=total.after,
+            user_id=user_id, name=total.definition.display_name, before=total.before, after=total.after,
         )
         for total in plan.totals
     ]
@@ -1719,7 +1721,6 @@ class NHMisc(commands.Cog):
                 embed,
                 requester_id=interaction.user.id,
                 command_mention=command_mention,
-                definitions=definitions,
             ),
             allowed_mentions=discord.AllowedMentions.none(),
         )
@@ -3131,12 +3132,11 @@ class NHMisc(commands.Cog):
                 if definition.role_id is not None
                 else discord_text('nhmisc_achievements.no_discord_role')
             )
-            value = discord_text('nhmisc_achievements.key_role', key=definition.key, role=role)
-            if definition.grantable:
-                value = discord_text(
-                    'nhmisc_achievements.public_id_and_details', public_id=definition.public_id, details=value,
-                )
-            embed.add_field(name=definition.display_name, value=value, inline=False)
+            embed.add_field(
+                name=definition.display_name,
+                value=discord_text('nhmisc_achievements.key_role', key=definition.key, role=role),
+                inline=False,
+            )
         await send_private_reply(
             ctx, embed=embed,
             allowed_mentions=discord.AllowedMentions.none(),
