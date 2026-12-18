@@ -73,6 +73,19 @@ class RemovalCommandTests(unittest.IsolatedAsyncioTestCase):
     def last_sanction(self):
         return self.cog.sanctions.execute.await_args.kwargs
 
+    async def test_repost_command_parses_one_emoji_and_shows_usage_when_missing(self):
+        ctx = self.context(private=True)
+        self.cog._reaction_presets = {}
+        self.cog._update_reactions = AsyncMock()
+        await self.invoke("nhmod_reactions_alert_repost", ctx)
+        self.assertIn("?nhmod reactions alert repost <emoji|clear>", ctx.send.await_args.args[0])
+        await self.invoke("nhmod_reactions_alert_repost", ctx, "🔁 🔂")
+        self.cog._update_reactions.assert_not_awaited()
+        await self.invoke("nhmod_reactions_alert_repost", ctx, "🔁")
+        self.assertEqual(ctx.send.await_args.args, ("Repost emoji: 🔁",))
+        await self.invoke("nhmod_reactions_alert_repost", ctx, "clear")
+        self.assertEqual(ctx.send.await_args.args, ("Repost alerts are off",))
+
     def flag_context(self, alert_channel):
         ctx = self.context(private=True)
         self.cog.bot = ctx.bot

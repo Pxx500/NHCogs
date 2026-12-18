@@ -38,13 +38,23 @@ class ReactionPresetSettings:
     alert_channel: int | None = None
     alert_emoji: str | None = None
     alert_threshold: int = DEFAULT_ALERT_THRESHOLD
+    repost_emoji: str | None = None
+    repost_threshold: int = DEFAULT_ALERT_THRESHOLD
 
     @property
     def alert_people(self) -> str:
+        return self.threshold_label(self.alert_threshold)
+
+    @property
+    def repost_people(self) -> str:
+        return self.threshold_label(self.repost_threshold)
+
+    @staticmethod
+    def threshold_label(count: int) -> str:
         return (
             discord_text("shared.settings_store.one_person")
-            if self.alert_threshold == 1
-            else discord_text("shared.settings_store.people", count=self.alert_threshold)
+            if count == 1
+            else discord_text("shared.settings_store.people", count=count)
         )
 
 
@@ -110,7 +120,33 @@ def _add_alert_threshold(connection: sqlite3.Connection) -> None:
     )
 
 
-MIGRATIONS = (_create_gallery, _create_namespaces, _create_reaction_presets, _create_reaction_alerts, _add_alert_threshold)
+def _add_repost_alerts(connection: sqlite3.Connection) -> None:
+    connection.execute("ALTER TABLE reaction_presets ADD COLUMN repost_emoji TEXT")
+    connection.execute(
+        "ALTER TABLE reaction_presets ADD COLUMN repost_threshold INTEGER NOT NULL DEFAULT 10 "
+        "CHECK (repost_threshold >= 1)"
+    )
+    # The entire row is the key. Store it once, with 0 for flags and 1 for reposts
+    connection.execute(
+        """CREATE TABLE reaction_alerts_new (
+               guild_id INTEGER NOT NULL,
+               message_id INTEGER NOT NULL,
+               alert_type INTEGER NOT NULL CHECK (alert_type IN (0, 1)),
+               PRIMARY KEY (message_id, guild_id, alert_type)
+           ) WITHOUT ROWID"""
+    )
+    connection.execute(
+        "INSERT INTO reaction_alerts_new (guild_id, message_id, alert_type) "
+        "SELECT guild_id, message_id, 0 FROM reaction_alerts"
+    )
+    connection.execute("DROP TABLE reaction_alerts")
+    connection.execute("ALTER TABLE reaction_alerts_new RENAME TO reaction_alerts")
+
+
+MIGRATIONS = (
+    _create_gallery, _create_namespaces, _create_reaction_presets, _create_reaction_alerts,
+    _add_alert_threshold, _add_repost_alerts,
+)
 
 
 def _merge_defaults(defaults: Mapping[str, Any], stored: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -698,9 +734,12 @@ class SettingsStore(SQLiteStore):
                     row["alert_channel"],
                     row["alert_emoji"],
                     row["alert_threshold"],
+                    row["repost_emoji"],
+                    row["repost_threshold"],
                 )
                 for row in connection.execute(
-                    "SELECT guild_id, enabled, channels, emojis, alert_channel, alert_emoji, alert_threshold FROM reaction_presets"
+                    "SELECT guild_id, enabled, channels, emojis, alert_channel, alert_emoji, alert_threshold, "
+                    "repost_emoji, repost_threshold FROM reaction_presets"
                 )
             }
 
@@ -717,15 +756,19 @@ class SettingsStore(SQLiteStore):
                 )
                 return
             connection.execute(
-                """INSERT INTO reaction_presets (guild_id, enabled, channels, emojis, alert_channel, alert_emoji, alert_threshold)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)
+                """INSERT INTO reaction_presets (
+                       guild_id, enabled, channels, emojis, alert_channel, alert_emoji, alert_threshold,
+                       repost_emoji, repost_threshold
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(guild_id) DO UPDATE SET
                        enabled = excluded.enabled,
                        channels = excluded.channels,
                        emojis = excluded.emojis,
                        alert_channel = excluded.alert_channel,
                        alert_emoji = excluded.alert_emoji,
-                       alert_threshold = excluded.alert_threshold""",
+                       alert_threshold = excluded.alert_threshold,
+                       repost_emoji = excluded.repost_emoji,
+                       repost_threshold = excluded.repost_threshold""",
                 (
                     guild_id,
                     int(settings.enabled),
@@ -734,36 +777,50 @@ class SettingsStore(SQLiteStore):
                     settings.alert_channel,
                     settings.alert_emoji,
                     settings.alert_threshold,
+                    settings.repost_emoji,
+                    settings.repost_threshold,
                 ),
             )
 
-    async def has_reaction_alert(self, guild_id: int, message_id: int) -> bool:
-        return await asyncio.to_thread(self._has_reaction_alert, guild_id, message_id)
+    async def prune_reaction_alerts(self, first_active_id: int) -> None:
+        await finish_thread(self._prune_reaction_alerts, first_active_id)
 
-    def _has_reaction_alert(self, guild_id: int, message_id: int) -> bool:
+    def _prune_reaction_alerts(self, first_active_id: int) -> None:
+        with self._db.transaction() as conn:
+            conn.execute("DELETE FROM reaction_alerts WHERE message_id < ?", (first_active_id,))
+
+    async def has_reaction_alert(self, guild_id: int, message_id: int, *, repost: bool = False) -> bool:
+        return await asyncio.to_thread(self._has_reaction_alert, guild_id, message_id, int(repost))
+
+    def _has_reaction_alert(self, guild_id: int, message_id: int, alert_type: int) -> bool:
         with self._db.connection() as conn:
             return conn.execute(
-                "SELECT 1 FROM reaction_alerts WHERE guild_id = ? AND message_id = ?", (guild_id, message_id)
+                "SELECT 1 FROM reaction_alerts WHERE guild_id = ? AND message_id = ? AND alert_type = ?",
+                (guild_id, message_id, alert_type),
             ).fetchone() is not None
 
-    async def claim_reaction_alert(self, guild_id: int, message_id: int) -> bool:
-        return await finish_thread(self._claim_reaction_alert, guild_id, message_id)
+    async def claim_reaction_alert(self, guild_id: int, message_id: int, *, repost: bool = False) -> bool:
+        return await finish_thread(self._claim_reaction_alert, guild_id, message_id, int(repost))
 
-    def _claim_reaction_alert(self, guild_id: int, message_id: int) -> bool:
+    def _claim_reaction_alert(self, guild_id: int, message_id: int, alert_type: int) -> bool:
         with self._db.transaction() as conn:
             return conn.execute(
-                "INSERT OR IGNORE INTO reaction_alerts VALUES (?, ?)", (guild_id, message_id)
+                "INSERT INTO reaction_alerts (guild_id, message_id, alert_type) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
+                (guild_id, message_id, alert_type),
             ).rowcount == 1
 
-    async def clear_reaction_alerts(self, guild_id: int, message_id: int | None = None) -> None:
-        await finish_thread(self._clear_reaction_alerts, guild_id, message_id)
+    async def clear_reaction_alerts(self, guild_id: int, message_id: int | None = None, *, repost: bool = False) -> None:
+        await finish_thread(self._clear_reaction_alerts, guild_id, message_id, int(repost))
 
-    def _clear_reaction_alerts(self, guild_id: int, message_id: int | None) -> None:
+    def _clear_reaction_alerts(self, guild_id: int, message_id: int | None, alert_type: int) -> None:
         with self._db.transaction() as conn:
             if message_id is None:
                 conn.execute("DELETE FROM reaction_alerts WHERE guild_id = ?", (guild_id,))
             else:
-                conn.execute("DELETE FROM reaction_alerts WHERE guild_id = ? AND message_id = ?", (guild_id, message_id))
+                conn.execute(
+                    "DELETE FROM reaction_alerts WHERE guild_id = ? AND message_id = ? AND alert_type = ?",
+                    (guild_id, message_id, alert_type),
+                )
 
 
 def resolve_settings_store(support: Any, suite_directory: Path) -> SettingsStore:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 import unittest
 from contextlib import closing
@@ -55,7 +56,7 @@ class AchievementStoreTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(achievement_store.GateProofConflict):
             await self.store.apply_gate_restore(1, 2, review, 6)
 
-    async def test_boolean_award_is_idempotent_and_keeps_original_proof(self):
+    async def test_same_proof_counts_once_and_new_proofs_survive_restart(self):
         first = await self.store.grant_boolean(
             1,
             2,
@@ -67,8 +68,8 @@ class AchievementStoreTests(unittest.IsolatedAsyncioTestCase):
             1,
             2,
             "solo_gater",
-            source_channel_id=30,
-            source_message_id=40,
+            source_channel_id=3,
+            source_message_id=4,
         )
 
         self.assertTrue(first.created)
@@ -76,6 +77,43 @@ class AchievementStoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(second.award.award_id, first.award.award_id)
         self.assertEqual(second.award.source_channel_id, 3)
         self.assertEqual(second.award.source_message_id, 4)
+
+        other = achievement_store.AchievementStore(self.path)
+        results = await asyncio.gather(*(
+            store.grant_boolean(1, 2, "solo_gater", source_channel_id=3, source_message_id=40)
+            for store in (self.store, other)
+        ))
+        self.assertEqual(sum(result.created for result in results), 1)
+        self.assertEqual(results[0].award.ordinal, 2)
+        reopened = achievement_store.AchievementStore(self.path)
+        await reopened.initialize()
+        profile = await reopened.get_profile(1, 2)
+        self.assertEqual(profile.award_counts, {"solo_gater": 2})
+        self.assertEqual(profile.stargate_count, 0)
+        self.assertEqual(await reopened.projected_users_for_boolean(1, "solo_gater"), (2,))
+        self.assertEqual(await reopened.revoke_booleans(1, (2,), ("solo_gater",)), 1)
+        self.assertEqual((await reopened.get_profile(1, 2)).award_counts, {"solo_gater": 1})
+        original = await reopened.grant_boolean(1, 2, "solo_gater", source_message_id=4)
+        self.assertEqual(original.award, first.award)
+        self.assertFalse(original.created)
+
+    async def test_role_import_preserves_repeats_and_missing_role_revokes_all(self):
+        for message_id in (5, 6):
+            await self.store.grant_boolean(1, 2, "all_quests", source_message_id=message_id)
+        result = await self.store.bind_role(1, "all_quests", role_id=99, user_ids=(2,))
+        self.assertEqual(result.imported_count, 0)
+        await self.store.apply_discord_snapshot(1, gate_tiers={}, boolean_users={"all_quests": (2,)})
+        self.assertEqual((await self.store.get_profile(1, 2)).award_counts, {"all_quests": 2})
+        await self.store.apply_discord_snapshot(1, gate_tiers={}, boolean_users={"all_quests": ()})
+        self.assertEqual((await self.store.get_profile(1, 2)).award_counts, {})
+
+    async def test_failed_grant_rollback_only_removes_that_source(self):
+        for message_id in (5, 6, 7):
+            await self.store.grant_boolean(1, 2, "all_quests", source_message_id=message_id)
+        await self.store.revoke_booleans(1, (2,), ("all_quests",), source_message_id=6)
+        retry = await self.store.grant_boolean(1, 2, "all_quests", source_message_id=7)
+        self.assertFalse(retry.created)
+        self.assertEqual((await self.store.get_profile(1, 2)).award_counts, {"all_quests": 2})
 
     async def test_database_backup_contains_committed_achievement_state(self):
         await self.store.grant_boolean(1, 2, "solo_gater")
@@ -449,7 +487,7 @@ class AchievementStoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(revoked, 1)
         self.assertTrue(replacement.created)
         self.assertNotEqual(replacement.award.award_id, original.award.award_id)
-        self.assertEqual(profile.boolean_keys, ("solo_gater",))
+        self.assertEqual(profile.award_counts, {"solo_gater": 1})
 
     async def test_shared_boolean_keys_are_an_intersection_in_registry_order(self):
         for user_id, key in (
@@ -499,7 +537,7 @@ class AchievementStoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(created)
         self.assertFalse(repeated)
         self.assertEqual(first.stargate_count, 3)
-        self.assertEqual(first.boolean_keys, ("solo_gater",))
+        self.assertEqual(first.award_counts, {"solo_gater": 1})
         self.assertEqual(second.stargate_count, 1)
         self.assertTrue(await self.store.is_bootstrapped(50))
 
@@ -525,8 +563,8 @@ class AchievementStoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(unbound.key, "solo_gater")
         self.assertIsNone(unbound.role_id)
         self.assertEqual(
-            (await reopened.get_profile(50, 10)).boolean_keys,
-            ("solo_gater",),
+            (await reopened.get_profile(50, 10)).award_counts,
+            {"solo_gater": 1},
         )
         self.assertIsNone((await reopened.list_definitions(50))[0].role_id)
 
@@ -544,8 +582,8 @@ class AchievementStoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.definition.role_id, 123)
         self.assertEqual(result.imported_count, 2)
         self.assertEqual(
-            (await self.store.get_profile(50, 10)).boolean_keys,
-            (definition.key,),
+            (await self.store.get_profile(50, 10)).award_counts,
+            {definition.key: 1},
         )
         connection = sqlite3.connect(self.path)
         try:
@@ -660,10 +698,10 @@ class AchievementStoreTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(await self.store.get_gate_projection(50, 10), 1)
         self.assertEqual(await self.store.get_gate_projection(50, 11), 2)
-        self.assertEqual((await self.store.get_profile(50, 10)).boolean_keys, ())
+        self.assertEqual((await self.store.get_profile(50, 10)).award_counts, {})
         self.assertEqual(
-            (await self.store.get_profile(50, 11)).boolean_keys,
-            ("solo_gater",),
+            (await self.store.get_profile(50, 11)).award_counts,
+            {"solo_gater": 1},
         )
         self.assertEqual(result.changed_users, 2)
 
@@ -929,8 +967,8 @@ class AchievementStoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(renamed.key, original.key)
         self.assertEqual(renamed.display_name, "All Quests")
         self.assertEqual(
-            (await self.store.get_profile(50, 10)).boolean_keys,
-            (original.key,),
+            (await self.store.get_profile(50, 10)).award_counts,
+            {original.key: 1},
         )
 
     async def test_delete_removes_definition_and_every_award_state_atomically(self):
@@ -997,8 +1035,8 @@ class AchievementStoreTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIn(definition, await self.store.list_definitions(50))
         self.assertEqual(
-            (await self.store.get_profile(50, 10)).boolean_keys,
-            (definition.key,),
+            (await self.store.get_profile(50, 10)).award_counts,
+            {definition.key: 1},
         )
 
     async def test_system_achievement_cannot_be_deleted_after_unbinding(self):
@@ -1030,7 +1068,7 @@ class AchievementStoreTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(LookupError, "does not exist"):
             await self.store.grant_boolean(50, 10, definition.key)
 
-        self.assertEqual((await self.store.get_profile(50, 10)).boolean_keys, ())
+        self.assertEqual((await self.store.get_profile(50, 10)).award_counts, {})
 
     async def test_rename_rejects_an_empty_display_name(self):
         definition = await self.store.create_boolean_definition(50, "Keep Me")

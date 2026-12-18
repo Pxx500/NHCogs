@@ -234,7 +234,6 @@ class GateIncrementCandidate:
     target_role_id: int | None
     target_ordinal: int | None = None
     highest_ordinal: int = 0
-    has_solo_gater: bool = False
     previous_state: MemberState | None = None
 
 
@@ -451,7 +450,6 @@ def _build_gate_increment_candidate(member) -> GateIncrementCandidate:
         target_role_id=target_role_id,
         target_ordinal=(transition.current_tier or 0) + 1,
         highest_ordinal=transition.current_tier or 0,
-        has_solo_gater=SINGLEPLAYER_GATE_COMPLETED_ROLE_ID in member_role_ids,
     )
 
 
@@ -519,11 +517,9 @@ def _validate_gate_increment_output_limits(
     moderator_id: int,
     plans: tuple[GateIncrementMemberPlan, ...],
     achievements: tuple[GateIncrementAchievementPlan, ...],
-    owned_keys_by_user: dict[int, set[str]] | None = None,
     *,
     snapshot: GateIncrementSnapshot | None = None,
 ) -> None:
-    owned_keys_by_user = owned_keys_by_user or {}
     public_lines = []
     log_lines = []
     if snapshot is not None:
@@ -551,7 +547,6 @@ def _validate_gate_increment_output_limits(
             if achievement.role_id is not None
             else achievement.display_name
             for achievement in achievements
-            if achievement.key not in owned_keys_by_user.get(plan.user_id, set())
         )
         awards = [f"<@&{plan.target_role_id}>"]
         log_awards = []
@@ -1713,20 +1708,25 @@ class NHMisc(commands.Cog):
             ]
             stargate_lines.append(" · ".join(proof_links))
         embed.description = "\n".join(stargate_lines)
-        active_boolean_keys = set(profile.boolean_keys)
-        boolean_lines = [
-            definition.display_name
-            for definition in definitions
-            if definition.key in active_boolean_keys
-            and definition.key != "stargate_completed"
-        ]
-        if boolean_lines:
+        fields = []
+        for definition in definitions:
+            count = profile.award_counts.get(definition.key, 0)
+            if not count:
+                continue
+            line = definition.display_name
+            if count > 1:
+                line = discord_text('nhmisc_achievements.repeated_achievement', name=line, count=count)
+            if fields and len(fields[-1]) + 1 + len(line) <= 1024:
+                fields[-1] += "\n" + line
+            else:
+                fields.append(line)
+        for value in fields:
             embed.add_field(
                 name=discord_text('nhmisc_achievements.achievements_2'),
-                value="\n".join(boolean_lines),
+                value=value,
                 inline=False,
             )
-        if profile.stargate_count == 0 and not boolean_lines:
+        if profile.stargate_count == 0 and not fields:
             embed.description = discord_text('nhmisc_achievements.no_achievements_recorded')
         return embed
 
@@ -3407,9 +3407,14 @@ class NHMisc(commands.Cog):
                 source_message.guild.id,
                 (member.id,),
                 tuple(created_keys),
+                source_message_id=source_message.id,
             )
-            # Preserve pre-existing awards and roles even when a later grant fails.
+            if not added:
+                return (), already_count, True
+            retained = await self._achievement_store.projected_role_ids(source_message.guild.id, member.id)
             for role in added:
+                if role.id in retained:
+                    continue
                 try:
                     await for_bot(self.bot).run(Priority.BACKGROUND, member.remove_roles, role, reason=reason)
                 except discord.HTTPException:
@@ -3930,7 +3935,6 @@ class NHMisc(commands.Cog):
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
-        role_ids = tuple(role.id for role in projected_roles)
         achievement_keys = tuple(
             definition.key for definition in selected_definitions
         )
@@ -3942,6 +3946,10 @@ class NHMisc(commands.Cog):
                 (member.id,),
                 achievement_keys,
             )
+            if not projected_roles:
+                continue
+            retained = await self._achievement_store.projected_role_ids(interaction.guild.id, member.id)
+            role_ids = tuple(role.id for role in projected_roles if role.id not in retained)
             try:
                 if role_ids:
                     await self._edit_achievement_roles(
@@ -5438,31 +5446,6 @@ class NHMisc(commands.Cog):
                     source_message.guild.id
                 )
             )
-            profiles = await asyncio.gather(
-                *(
-                    self._achievement_store.get_profile(
-                        source_message.guild.id,
-                        candidate.user_id,
-                    )
-                    for candidate in live_candidates
-                    if candidate.user_id in view.selected_user_ids
-                    and view.selected_custom_achievement_keys
-                )
-            )
-            selected_user_ids = tuple(
-                candidate.user_id
-                for candidate in live_candidates
-                if candidate.user_id in view.selected_user_ids
-                and view.selected_custom_achievement_keys
-            )
-            owned_keys_by_user = {
-                user_id: set(profile.boolean_keys)
-                for user_id, profile in zip(
-                    selected_user_ids,
-                    profiles,
-                    strict=True,
-                )
-            }
             await self._require_private_moderation_log_channel(source_message.guild)
         except commands.UserFeedbackCheckFailure as error:
             await interaction.edit_original_response(
@@ -5484,7 +5467,6 @@ class NHMisc(commands.Cog):
             source_message,
             live_candidates,
             live_achievements,
-            owned_keys_by_user,
         )
 
     async def _prepare_gate_increment_claim(self, interaction, view):
@@ -5514,7 +5496,6 @@ class NHMisc(commands.Cog):
             source_message,
             live_candidates,
             live_achievements,
-            owned_keys_by_user,
         ) = prepared
 
         if self._gate_increment_review_is_stale(
@@ -5564,7 +5545,6 @@ class NHMisc(commands.Cog):
                 interaction.user.id,
                 plans,
                 selected_achievements,
-                owned_keys_by_user,
                 snapshot=view.snapshot,
             )
         except commands.UserFeedbackCheckFailure as error:
@@ -5810,9 +5790,6 @@ class NHMisc(commands.Cog):
                     target_role_id=target_role_id,
                     target_ordinal=(target_ordinal if target_role_id else None),
                     highest_ordinal=max(used_ordinals, default=0),
-                    has_solo_gater=(
-                        SINGLEPLAYER_GATE_COMPLETED_ROLE_ID in member_role_ids
-                    ),
                 )
             )
             if sum(candidate.target_role_id is not None for candidate in candidates) > MAX_GATE_INCREMENT_CANDIDATES:

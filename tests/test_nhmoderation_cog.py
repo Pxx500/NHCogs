@@ -160,6 +160,8 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
                 "nhmod_reactions_alert_channel",
                 "nhmod_reactions_alert_threshold",
                 "nhmod_reactions_alert_emoji",
+                "nhmod_reactions_alert_repost",
+                "nhmod_reactions_alert_repost_threshold",
                 "nhmod_reactions_channel",
                 "nhmod_reactions_channel_add",
                 "nhmod_reactions_channel_remove",
@@ -1608,12 +1610,14 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
                     finished.set()
 
             scheduler = asyncio.create_task(work())
+            cleanup = asyncio.create_task(work())
             startup = asyncio.create_task(work())
             gateway_catchup = asyncio.create_task(work())
             invite_refresh = asyncio.create_task(work())
             sync = asyncio.create_task(work())
             await started.wait()
             subject._scheduler_task = scheduler
+            subject._reaction_cleanup_task = cleanup
             subject._startup_task = startup
             subject._gateway_catchup_task = gateway_catchup
             subject._audit_invites_task = invite_refresh
@@ -1627,12 +1631,13 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(
                 all(
                     task.done()
-                    for task in (scheduler, startup, gateway_catchup, invite_refresh, sync)
+                    for task in (scheduler, cleanup, startup, gateway_catchup, invite_refresh, sync)
                 )
             )
             self.assertEqual(subject._sync_tasks, {})
             self.assertTrue(all(task.cancelled() for task in subject._gallery_waiters))
             self.assertIsNone(subject._scheduler_task)
+            self.assertIsNone(subject._reaction_cleanup_task)
             self.assertIsNone(subject._startup_task)
             self.assertIsNone(subject._gateway_catchup_task)
             self.assertIsNone(subject._audit_invites_task)

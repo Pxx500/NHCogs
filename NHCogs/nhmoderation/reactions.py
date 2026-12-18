@@ -50,6 +50,13 @@ def parse_reaction_order(guild: discord.Guild, text: str) -> tuple[str, ...]:
     return tuple(order)
 
 
+def parse_alert_emoji(guild: discord.Guild, text: str) -> str:
+    order = parse_reaction_order(guild, text)
+    if len(order) != 1:
+        raise commands.UserFeedbackCheckFailure(catalog_text("nhmoderation.reactions_alert_emoji.choose_one"))
+    return order[0]
+
+
 def can_seed_reactions(channel: discord.abc.GuildChannel, member: discord.Member | None) -> bool:
     if member is None:
         return False
@@ -97,32 +104,32 @@ async def _add_in_order(bot, message: discord.Message, emojis: tuple[str, ...]) 
             log.debug("Discord rejected preset %s in channel %s: %s", token, channel_id, error)
 
 
-async def reached_alert_threshold(bot, message: discord.Message, token: str, threshold: int) -> bool:
-    return len(await flaggers(bot, message, token, threshold=threshold)) >= threshold
+def reached_alert_threshold(message: discord.Message, token: str, threshold: int) -> bool:
+    key = emoji_key(token)
+    return any(
+        emoji_key(str(reaction.emoji)) == key and reaction.normal_count >= threshold + int(reaction.me)
+        for reaction in message.reactions
+    )
 
 
-async def flaggers(bot, message: discord.Message, token: str, *, threshold: int | None = None) -> set[int]:
-    """Read distinct human flags, stopping early only for threshold checks."""
+async def flaggers(bot, message: discord.Message, token: str) -> set[int]:
+    """Resolve individual accounts only for moderator warning reviews."""
     key = emoji_key(token)
     voters: set[int] = set()
     for reaction in message.reactions:
-        if emoji_key(str(reaction.emoji)) != key or (threshold is not None and reaction.count < threshold):
+        if emoji_key(str(reaction.emoji)) != key:
             continue
         for kind, count in ((discord.ReactionType.normal, reaction.normal_count),
                             (discord.ReactionType.burst, reaction.burst_count)):
             if not count:
                 continue
             users = reaction.users(type=kind, limit=None)
-            while True:
-                has_more = await for_bot(bot).run(Priority.REPLY, _read_voter_page, users, voters, threshold)
-                if len(voters) == threshold:
-                    return voters
-                if not has_more:
-                    break
+            while await for_bot(bot).run(Priority.REPLY, _read_voter_page, users, voters):
+                pass
     return voters
 
 
-async def _read_voter_page(users, voters, threshold):
+async def _read_voter_page(users, voters):
     # discord.py fetches at most 100 voters per page
     for _ in range(100):
         user = await anext(users, None)
@@ -130,6 +137,4 @@ async def _read_voter_page(users, voters, threshold):
             return False
         if not user.bot:
             voters.add(user.id)
-            if len(voters) == threshold:
-                return False
     return True

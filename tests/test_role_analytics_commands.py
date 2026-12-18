@@ -1228,7 +1228,7 @@ async def _assert_nhmisc_user_absent(test, cog, user_id):
         visible = await cog._role_analytics_store.matching_user_ids(guild_id, "1", ())
         test.assertNotIn(user_id, visible)
         profile = await cog._achievement_store.get_profile(guild_id, user_id)
-        test.assertEqual(profile.boolean_keys, ())
+        test.assertEqual(profile.award_counts, {})
     operation = await cog._gate_increment_store.get_operation(
         nhmisc.SourceMessageKey(10, 20, user_id)
     )
@@ -1247,7 +1247,7 @@ async def _assert_nhmisc_user_present(test, cog, user_id):
         visible = await cog._role_analytics_store.matching_user_ids(guild_id, "1", ())
         test.assertIn(user_id, visible)
         profile = await cog._achievement_store.get_profile(guild_id, user_id)
-        test.assertIn("badge", profile.boolean_keys)
+        test.assertIn("badge", profile.award_counts)
     operation = await cog._gate_increment_store.get_operation(
         nhmisc.SourceMessageKey(10, 20, user_id)
     )

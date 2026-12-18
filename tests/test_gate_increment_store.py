@@ -245,7 +245,7 @@ class GateIncrementStoreTests(unittest.IsolatedAsyncioTestCase):
             ],
         )
 
-    async def test_claim_persists_custom_definitions_and_only_new_member_awards(self):
+    async def test_claim_reserves_repeats_and_activates_them_only_on_completion(self):
         self._insert_definitions(
             ("garden_of_grind", "Garden of Grind", 30),
             ("flawless", "Flawless", None),
@@ -287,8 +287,23 @@ class GateIncrementStoreTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIsNotNone(snapshot)
         self.assertEqual(snapshot.custom_achievements, achievements)
-        self.assertFalse(snapshot.members[0].solo_awarded)
-        self.assertEqual(snapshot.members[0].custom_achievement_keys, ("flawless",))
+        self.assertTrue(snapshot.members[0].solo_awarded)
+        self.assertEqual(snapshot.members[0].custom_achievement_keys, ("garden_of_grind", "flawless"))
+        store = achievement_store.AchievementStore(self.path)
+        profile = await store.get_profile(20, 23)
+        self.assertEqual(profile.award_counts, {"garden_of_grind": 1, "solo_gater": 1})
+        for pending in (True, False):
+            if not pending:
+                await reopened.mark_member_completed(key, 0)
+            retry = await store.grant_boolean(
+                20, 23, "garden_of_grind", source_channel_id=21, source_message_id=22
+            )
+            self.assertFalse(retry.created)
+        profile = await store.get_profile(20, 23)
+        self.assertEqual(profile.stargate_count, 1)
+        self.assertEqual(profile.award_counts["garden_of_grind"], 2)
+        self.assertEqual(profile.award_counts["solo_gater"], 2)
+        self.assertEqual(profile.award_counts["flawless"], 1)
         self.assertEqual(
             snapshot.members[1].custom_achievement_keys,
             ("garden_of_grind", "flawless"),

@@ -64,6 +64,7 @@ from .reactions import (
     add_preset_reactions,
     can_seed_reactions,
     emoji_key,
+    parse_alert_emoji,
     parse_reaction_order,
     reached_alert_threshold,
 )
@@ -75,6 +76,7 @@ from .synchronization import (
     audit_observation,
     modlog_observation,
     next_weekly_reconciliation,
+    snowflake_boundary,
 )
 
 log = logging.getLogger("red.NHModeration")
@@ -91,8 +93,15 @@ AUDIT_BATCH_SIZE = 100
 FILTER_CONFIG_EMBED_TITLE = catalog_text("nhmoderation.nhmoderation.message_filter")
 MAX_FILTER_GROUP_NAME_LENGTH = 64
 MAX_GALLERY_DELAY_SECONDS = 3600
+REACTION_ALERT_WINDOW = timedelta(days=3)
+REACTION_ALERT_CLEANUP_SECONDS = 3600
 GALLERY_URL = re.compile(r"https?://\S+", re.IGNORECASE)
 GALLERY_EXTENSIONS = {"jpg", "jpeg", "tiff", "png", "gif", "bmp", "mp4", "mov", "webm", "avi", "mkv", "webp"}
+
+
+def first_active_message_id() -> int:
+    # All Discord IDs from the millisecond exactly 72 hours ago have expired
+    return snowflake_boundary(datetime.now(timezone.utc) - REACTION_ALERT_WINDOW + timedelta(milliseconds=1))
 
 
 def has_gallery_link(content: str) -> bool:
@@ -199,10 +208,11 @@ class NHModeration(commands.Cog):
         self.notices = ChannelNotices(self.bot, self.config)
         self._reaction_presets: dict[int, ReactionPresetSettings] = {}
         self._reaction_review_view = None
+        self._reaction_cleanup_task: asyncio.Task[None] | None = None
         self._reaction_reviews = WeakValueDictionary()
         self._reaction_lock = asyncio.Lock()
         self._reaction_permission_notices: set[int] = set()
-        self._pending_reaction_checks: dict[int, bool] = {}
+        self._pending_reaction_checks: dict[tuple[int, bool], bool] = {}
         self._message_filter_groups: dict[int, dict[str, dict]] = {}
         self._message_filter_lock = asyncio.Lock()
         self._history_export_lock = asyncio.Lock()
@@ -223,6 +233,7 @@ class NHModeration(commands.Cog):
             cmd for cmd in self._registered_commands if cmd.qualified_name not in hidden
         )
         await self._settings_store.initialize()
+        await self._settings_store.prune_reaction_alerts(first_active_message_id())
         await self.config.migrate_from_red_config(self._legacy_config, merge_existing=True)
         self._galleries = await self._settings_store.load_galleries()
         self._reaction_presets = await self._settings_store.load_reaction_presets()
@@ -247,6 +258,9 @@ class NHModeration(commands.Cog):
         )
         self._scheduler_task = asyncio.create_task(
             self._weekly_scheduler(), name="nhmoderation-weekly-reconciliation"
+        )
+        self._reaction_cleanup_task = asyncio.create_task(
+            self._prune_reaction_alerts(), name="nhmoderation-reaction-cleanup"
         )
         self._startup_task = asyncio.create_task(
             self._startup_catchup(), name="nhmoderation-startup-catchup"
@@ -284,6 +298,7 @@ class NHModeration(commands.Cog):
             task
             for task in (
                 self._scheduler_task,
+                self._reaction_cleanup_task,
                 getattr(self, "_publication_task", None),
                 self._expiry_task,
                 self._startup_task,
@@ -299,6 +314,7 @@ class NHModeration(commands.Cog):
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._scheduler_task = None
+        self._reaction_cleanup_task = None
         self._publication_task = None
         self._expiry_task = None
         self._startup_task = None
@@ -427,26 +443,40 @@ class NHModeration(commands.Cog):
                 message_id=message.id,
             )
 
+    async def _prune_reaction_alerts(self) -> None:
+        while True:
+            await asyncio.sleep(REACTION_ALERT_CLEANUP_SECONDS)
+            try:
+                await self._settings_store.prune_reaction_alerts(first_active_message_id())
+            except Exception:
+                log.exception("Failed to remove expired reaction alerts")
+
     @commands.Cog.listener()
     async def on_raw_reaction_add(self, payload: discord.RawReactionActionEvent) -> None:
         settings = self._reaction_presets.get(payload.guild_id)
-        if (not settings or not settings.enabled or payload.channel_id not in settings.channels
-                or not settings.alert_channel or not settings.alert_emoji
-                or emoji_key(str(payload.emoji)) != emoji_key(settings.alert_emoji)
+        if (not settings or not settings.enabled or payload.burst or payload.channel_id not in settings.channels
+                or not settings.alert_channel or not (settings.alert_emoji or settings.repost_emoji)
                 or (payload.member and payload.member.bot)):
+            return
+        token = emoji_key(str(payload.emoji))
+        repost = settings.repost_emoji is not None and token == emoji_key(settings.repost_emoji)
+        if not repost and (not settings.alert_emoji or token != emoji_key(settings.alert_emoji)):
+            return
+        if payload.message_id < first_active_message_id():
             return
         guild = self.bot.get_guild(payload.guild_id)
         if guild is None:
             return
-        # Reactions arriving during a fetch need one fresh count for this message
-        if payload.message_id in self._pending_reaction_checks:
-            self._pending_reaction_checks[payload.message_id] = True
+        # Coalesce simultaneous reactions only within the same alert type
+        key = (payload.message_id, repost)
+        if key in self._pending_reaction_checks:
+            self._pending_reaction_checks[key] = True
             return
         try:
             while self._reaction_presets.get(guild.id) == settings:
-                self._pending_reaction_checks[payload.message_id] = False
-                await self._check_reaction_alert(guild, payload, settings, settings.alert_emoji)
-                if not self._pending_reaction_checks[payload.message_id]:
+                self._pending_reaction_checks[key] = False
+                await self._check_reaction_alert(guild, payload, settings, repost=repost)
+                if not self._pending_reaction_checks[key]:
                     break
         except discord.NotFound:
             pass
@@ -456,46 +486,54 @@ class NHModeration(commands.Cog):
                 channel_id=payload.channel_id, message_id=payload.message_id,
             )
         finally:
-            self._pending_reaction_checks.pop(payload.message_id, None)
+            self._pending_reaction_checks.pop(key, None)
 
     async def _check_reaction_alert(
-        self, guild: discord.Guild, payload: discord.RawReactionActionEvent, settings: ReactionPresetSettings, emoji: str
+        self, guild: discord.Guild, payload: discord.RawReactionActionEvent, settings: ReactionPresetSettings, *, repost: bool
     ) -> None:
         channel = guild.get_channel(payload.channel_id)
-        if channel is None or await self._settings_store.has_reaction_alert(guild.id, payload.message_id):
+        if channel is None or await self._settings_store.has_reaction_alert(guild.id, payload.message_id, repost=repost):
             return
         message = await for_bot(self.bot).run(Priority.REPLY, channel.fetch_message, payload.message_id)
-        if not await reached_alert_threshold(self.bot, message, emoji, settings.alert_threshold):
+        threshold = settings.repost_threshold if repost else settings.alert_threshold
+        if not reached_alert_threshold(message, str(payload.emoji), threshold):
             return
         await for_bot(self.bot).run_message(
             Priority.REPLY, settings.alert_channel, self._publish_reaction_alert,
-            guild, settings, message,
+            guild, settings, message, repost=repost,
         )
 
-    async def _publish_reaction_alert(self, guild, settings, message):
-        if self._reaction_presets.get(guild.id) != settings:
+    async def _publish_reaction_alert(self, guild, settings, message, *, repost=False):
+        if self._reaction_presets.get(guild.id) != settings or message.id < first_active_message_id():
             return
         destination = guild.get_channel(settings.alert_channel)
         if destination is None or not channel_is_private(guild, destination):
             return
-        if not await self._settings_store.claim_reaction_alert(guild.id, message.id):
+        content = catalog_text(
+            "nhmoderation.check_reaction_alert.repost" if repost else "nhmoderation.check_reaction_alert.flagged_a_message",
+            alert_emoji=settings.repost_emoji if repost else settings.alert_emoji,
+            alert_people=settings.repost_people if repost else settings.alert_people, jump_url=message.jump_url,
+        )
+        if not await self._settings_store.claim_reaction_alert(guild.id, message.id, repost=repost):
             return
-        view = reaction_review.ReactionAlertView() if self.sanctions.enabled(guild.id) else None
+        if (message.id < first_active_message_id() or self._reaction_presets.get(guild.id) != settings
+                or guild.get_channel(settings.alert_channel) is not destination
+                or not channel_is_private(guild, destination)):
+            await self._settings_store.clear_reaction_alerts(guild.id, message.id, repost=repost)
+            return
+        view = reaction_review.ReactionAlertView() if not repost and self.sanctions.enabled(guild.id) else None
         try:
-            await destination.send(
-                catalog_text("nhmoderation.check_reaction_alert.flagged_a_message", alert_emoji=settings.alert_emoji, alert_people=settings.alert_people, jump_url=message.jump_url),
-                allowed_mentions=discord.AllowedMentions.none(), view=view,
-            )
+            await destination.send(content, allowed_mentions=discord.AllowedMentions.none(), view=view)
         except discord.RateLimited:
-            await self._settings_store.clear_reaction_alerts(guild.id, message.id)
+            await self._settings_store.clear_reaction_alerts(guild.id, message.id, repost=repost)
             raise
         except discord.HTTPException as error:
             # A rejected request can be retried. An ambiguous delivery must not produce two alerts
             if HTTPStatus.BAD_REQUEST <= error.status < HTTPStatus.INTERNAL_SERVER_ERROR:
-                await self._settings_store.clear_reaction_alerts(guild.id, message.id)
+                await self._settings_store.clear_reaction_alerts(guild.id, message.id, repost=repost)
             raise
         finally:
-            # One persistent view handles all alerts, including those sent before a restart
+            # One persistent view handles all flag alerts, including those sent before a restart
             if view:
                 view.stop()
 
@@ -752,6 +790,7 @@ class NHModeration(commands.Cog):
             and (
                 command.qualified_name.startswith((
                     "nhmod audit ", "cleanup ", "nhmod reports ", "nhmod ban replies ", "nhmod mute voicereplies ",
+                    "nhmod reactions alert ",
                 ))
                 or command.qualified_name in CASE_COMMANDS
                 or command.qualified_name == "nhmod mute makerole"
@@ -1877,31 +1916,53 @@ class NHModeration(commands.Cog):
     @message_doc("nhmoderation.help.nhmod_reactions_alert")
     async def nhmod_reactions_alert(self, ctx: commands.Context) -> None:
         settings = self._reaction_presets.get(ctx.guild.id, ReactionPresetSettings())
-        fields = [(catalog_text("nhmoderation.reactions_alert.threshold"), settings.alert_people)]
+        fields = [
+            (catalog_text("nhmoderation.reactions_alert.threshold"), settings.alert_people),
+            (catalog_text("nhmoderation.reactions_alert.repost_threshold"), settings.repost_people),
+        ]
         private = channel_is_private(ctx.guild, ctx.channel)
         if private:
             destination = ctx.guild.get_channel(settings.alert_channel) if settings.alert_channel else None
-            fields += [(catalog_text("nhmoderation.reactions_alert.alert_channel"), catalog_text("nhmoderation.reactions_alert", name=destination.name) if destination else catalog_text("nhmoderation.reactions_alert.not_configured")),
-                       (catalog_text("nhmoderation.reactions_alert.flag_emoji"), settings.alert_emoji or catalog_text("nhmoderation.reactions_alert.not_configured"))]
+            unset = catalog_text("nhmoderation.reactions_alert.not_configured")
+            fields += [
+                (catalog_text("nhmoderation.reactions_alert.alert_channel"),
+                 catalog_text("nhmoderation.reactions_alert", name=destination.name) if destination else unset),
+                (catalog_text("nhmoderation.reactions_alert.flag_emoji"), settings.alert_emoji or unset),
+                (catalog_text("nhmoderation.reactions_alert.repost_emoji"), settings.repost_emoji or unset),
+            ]
         await send_group_overview(ctx, extra_fields=fields, private_fields=private)
 
     @nhmod_reactions_alert.command(name="threshold", usage="[count]")
     @message_doc("nhmoderation.help.nhmod_reactions_alert_threshold")
     async def nhmod_reactions_alert_threshold(self, ctx: commands.Context, count: int | None = None) -> None:
-        if count is None:
-            current = self._reaction_presets.get(ctx.guild.id, ReactionPresetSettings())
-            await send_reply(ctx,
-                catalog_text("nhmoderation.reactions_alert_threshold.alert_threshold", alert_people=current.alert_people, clean_prefix=ctx.clean_prefix, qualified_name=ctx.command.qualified_name, usage=public_usage(ctx.command)),
-                allowed_mentions=discord.AllowedMentions.none(),
+        await self._alert_threshold(ctx, count, repost=False)
+
+    @nhmod_reactions_alert.command(name="repost-threshold", usage="[count]")
+    @message_doc("nhmoderation.help.nhmod_reactions_alert_repost_threshold")
+    async def nhmod_reactions_alert_repost_threshold(self, ctx: commands.Context, count: int | None = None) -> None:
+        await self._alert_threshold(ctx, count, repost=True)
+
+    async def _alert_threshold(self, ctx, count: int | None, *, repost: bool) -> None:
+        if count is not None:
+            if count < 1:
+                raise commands.UserFeedbackCheckFailure(catalog_text("nhmoderation.reactions_alert_threshold.choose_a_threshold_of_at_least_1"))
+            if count.bit_length() > SQLITE_INTEGER_BITS:
+                raise commands.UserFeedbackCheckFailure(catalog_text("nhmoderation.reactions_alert_threshold.that_threshold_is_too_large"))
+            await self._update_reactions(
+                ctx.guild.id, lambda settings: replace(settings, repost_threshold=count)
+                if repost else replace(settings, alert_threshold=count),
             )
-            return
-        if count < 1:
-            raise commands.UserFeedbackCheckFailure(catalog_text("nhmoderation.reactions_alert_threshold.choose_a_threshold_of_at_least_1"))
-        if count.bit_length() > SQLITE_INTEGER_BITS:
-            raise commands.UserFeedbackCheckFailure(catalog_text("nhmoderation.reactions_alert_threshold.that_threshold_is_too_large"))
-        await self._update_reactions(ctx.guild.id, lambda settings: replace(settings, alert_threshold=count))
         current = self._reaction_presets.get(ctx.guild.id, ReactionPresetSettings())
-        await send_reply(ctx, catalog_text("nhmoderation.reactions_alert_threshold.alert_threshold_alert_threshold_alert_people", alert_people=current.alert_people), allowed_mentions=discord.AllowedMentions.none())
+        status = catalog_text(
+            "nhmoderation.reactions_alert_threshold.repost" if repost else "nhmoderation.reactions_alert_threshold.flag",
+            alert_people=current.repost_people if repost else current.alert_people,
+        )
+        if count is None:
+            status = catalog_text(
+                "nhmoderation.reactions_alert_threshold.usage", status=status, clean_prefix=ctx.clean_prefix,
+                qualified_name=ctx.command.qualified_name, usage=public_usage(ctx.command),
+            )
+        await send_reply(ctx, status, allowed_mentions=discord.AllowedMentions.none())
 
     @nhmod_reactions_alert.command(name="channel", usage="<channel|clear>")
     @message_doc("nhmoderation.help.nhmod_reactions_alert_channel")
@@ -1924,11 +1985,18 @@ class NHModeration(commands.Cog):
     @nhmod_reactions_alert.command(name="emoji", usage="<emoji>")
     @message_doc("nhmoderation.help.nhmod_reactions_alert_emoji")
     async def nhmod_reactions_alert_emoji(self, ctx: commands.Context, emoji: str) -> None:
-        order = parse_reaction_order(ctx.guild, emoji)
-        if len(order) != 1:
-            raise commands.UserFeedbackCheckFailure(catalog_text("nhmoderation.reactions_alert_emoji.choose_one_flag_emoji"))
-        await self._update_reactions(ctx.guild.id, lambda settings: replace(settings, alert_emoji=order[0]))
-        await send_reply(ctx, catalog_text("nhmoderation.reactions_alert_emoji.flag_emoji", emoji=order[0]), allowed_mentions=discord.AllowedMentions.none())
+        token = parse_alert_emoji(ctx.guild, emoji)
+        await self._update_reactions(ctx.guild.id, lambda settings: replace(settings, alert_emoji=token))
+        await send_reply(ctx, catalog_text("nhmoderation.reactions_alert_emoji.flag_emoji", emoji=token), allowed_mentions=discord.AllowedMentions.none())
+
+    @nhmod_reactions_alert.command(name="repost", usage="<emoji|clear>")
+    @message_doc("nhmoderation.help.nhmod_reactions_alert_repost")
+    async def nhmod_reactions_alert_repost(self, ctx: commands.Context, *, emoji: str) -> None:
+        token = None if emoji == "clear" else parse_alert_emoji(ctx.guild, emoji)
+        await self._update_reactions(ctx.guild.id, lambda settings: replace(settings, repost_emoji=token))
+        reply = (catalog_text("nhmoderation.reactions_alert_repost.emoji", emoji=token)
+                 if token else catalog_text("nhmoderation.reactions_alert_repost.off"))
+        await send_reply(ctx, reply, allowed_mentions=discord.AllowedMentions.none())
 
     @nhmod_reactions.group(name="emoji", invoke_without_command=True)
     @message_doc("nhmoderation.help.nhmod_reactions_emoji")
@@ -2000,6 +2068,9 @@ class NHModeration(commands.Cog):
             updated = update(current)
             if updated == current:
                 return
+            if (updated.alert_emoji and updated.repost_emoji
+                    and emoji_key(updated.alert_emoji) == emoji_key(updated.repost_emoji)):
+                raise commands.UserFeedbackCheckFailure(catalog_text("nhmoderation.reactions_alert_emoji.conflict"))
             await self._settings_store.save_reaction_presets(guild_id, updated)
             if updated == ReactionPresetSettings():
                 self._reaction_presets.pop(guild_id, None)

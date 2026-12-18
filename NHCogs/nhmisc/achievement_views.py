@@ -266,6 +266,7 @@ class AchievementRevokeView(discord.ui.View):
         self.members = members
         self.definitions = definitions
         self.selected_keys: set[str] = set()
+        self._confirming = False
         self.message: discord.Message | None = None
         self.achievement_select.options = [
             discord.SelectOption(
@@ -351,7 +352,14 @@ class AchievementRevokeView(discord.ui.View):
         interaction: discord.Interaction,
         _button: discord.ui.Button,
     ) -> None:
-        await self.cog._confirm_achievement_revoke(interaction, self)
+        if self._confirming or self.is_finished():
+            await interaction.response.defer()
+            return
+        self._confirming = True
+        try:
+            await self.cog._confirm_achievement_revoke(interaction, self)
+        finally:
+            self._confirming = False
 
     @discord.ui.button(
         label=discord_text('nhmisc_achievements.achievement_views.cancel'),
