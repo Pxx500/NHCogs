@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import random
 import typing
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 import discord
@@ -269,16 +270,28 @@ async def _apply_joinwatch_assignment_actions(
             )
             continue
         async with joinwatch_state.member_lock(cog, guild.id, member_id):
-            current = await joinwatch_state.read_row(
-                cog, guild, member_id, "pending_assignment"
-            )
-            if current != selected_action.data:
+            rows = await joinwatch_state.rows_for_member(cog, guild, member_id)
+            current = rows.get("pending_assignment")
+            if current is None or current != selected_action.data:
                 continue
+            active = rows.get("pending_role")
+            action = selected_action
+            if (
+                current.get("restore_incident") and active and active.get("captcha_enabled")
+                and active.get("incident_id") == current.get("incident_id")
+                and active.get("role_id") == current.get("role_id")
+            ):
+                # The live incident owns CAPTCHA progress, the queued restore owns rejoin and retry timing
+                restored = {**current, **active}
+                for key in ("apply_at", "retry_count", "restore_incident", "join_count", "last_joined_at"):
+                    if key in current:
+                        restored[key] = current[key]
+                action = replace(selected_action, data=restored)
             await _apply_joinwatch_assignment_actions_locked(
                 cog,
                 guild,
                 guild_settings,
-                (selected_action,),
+                (action,),
                 now,
                 joinwatch_channel=joinwatch_channel,
             )

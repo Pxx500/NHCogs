@@ -476,7 +476,7 @@ class JoinwatchVerification:
             await self.prepare_assignment(member, entry)
             await joinwatch_state.write_row(self.cog, member.guild, member.id,
                                             "pending_role" if active else "pending_assignment", entry)
-            return self._result("existing" if active else "awaiting_role", entry)
+            return self._result("existing" if active and not pending else "awaiting_role", entry)
 
     async def invite_after_assignment(self, member, role, entry, deadline, *, ban_on_expiry):
         """Notify only after the restriction and its live verification timer are saved."""
