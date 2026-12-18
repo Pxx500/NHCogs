@@ -343,12 +343,17 @@ Listing the configured bindings remains an explicit `achievement role list` acti
 
 `/achievements` and the user Apps action show the same member profile ephemerally, with
 the same `Send publicly` button and published attribution. Both are available to every
-server member.
+server member. Repeated achievements appear on one line with a count, for example
+`Quest Master ×2`. A single award shows just the name.
 
 The message Apps grant action uses the message author and mentions as its candidate
 list, then lets a moderator select up to 25 recipients and one or more achievements.
-The revoke command finds only revocable achievements shared by every selected user and
-opens a confirmation review. Grant and revoke actions require Manage Messages.
+Each new source message can award the same achievement again, including Solo Gater
+and custom achievements selected during a Gate increment. Using the same message in
+both actions or retrying it counts only once per member and achievement.
+The revoke command lists achievements shared by all selected users. Confirmation removes
+the most recent award for each selection per user. Bound roles stay until the last award
+is revoked. Grant and revoke actions require Manage Messages.
 
 Achievement creation and role commands also require Manage Messages. Achievements do
 not need Discord roles. `role bind` uses the mentioned role ID, then lets the moderator
@@ -765,7 +770,9 @@ In the error channel it prepares an import plan
 from the role-analytics snapshot, uploads a backup, and waits for the invoking moderator
 to type `confirm` before anything changes. This initializes achievement data from current
 Discord roles. Later uses deliberately replace achievement progress with Discord's current
-role state. In every normal sync, the achievement database has priority and Discord roles
+role state. Holding a bound role preserves all existing awards or adds one if missing.
+For a missing bound role, this confirmed import revokes all copies of that achievement.
+In every normal sync, the achievement database has priority and Discord roles
 are restored from it. Role restoration waits for a ready Role Analytics snapshot and
 checks only current members. Members who leave keep their awards. Once a returning
 member appears in the snapshot, the next reconciliation can restore their roles.

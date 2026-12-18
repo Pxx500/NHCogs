@@ -1036,9 +1036,6 @@ class GateIncrementReviewCallbackTests(unittest.IsolatedAsyncioTestCase):
         cog._achievement_store = SimpleNamespace(
             is_bootstrapped=mock.AsyncMock(return_value=True),
             list_definitions=mock.AsyncMock(return_value=(definition,)),
-            get_profile=mock.AsyncMock(
-                return_value=SimpleNamespace(boolean_keys=())
-            ),
         )
         cog._fetch_gate_increment_source = mock.AsyncMock(return_value=source)
         cog._fetch_gate_increment_candidates = mock.AsyncMock(
@@ -1630,9 +1627,6 @@ class GateIncrementReviewOutcomeTests(unittest.IsolatedAsyncioTestCase):
         cog._achievement_store = SimpleNamespace(
             is_bootstrapped=mock.AsyncMock(return_value=True),
             list_definitions=mock.AsyncMock(return_value=achievements),
-            get_profile=mock.AsyncMock(
-                return_value=SimpleNamespace(boolean_keys=())
-            ),
         )
         cog._fetch_gate_increment_source = mock.AsyncMock(return_value=source)
         cog._fetch_gate_increment_candidates = mock.AsyncMock(

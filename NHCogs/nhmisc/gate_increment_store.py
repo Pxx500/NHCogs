@@ -12,6 +12,7 @@ from pathlib import Path
 
 from NHCogs.storage import SQLiteConnectionManager, SQLiteStore
 
+from .achievement_store import record_achievement
 from .achievements_schema import initialize_achievements_schema
 
 
@@ -410,19 +411,12 @@ class GateIncrementStore(SQLiteStore):
                         boolean_keys = [achievement.key for achievement in custom_achievements]
                         if plan.grant_solo:
                             boolean_keys.append("solo_gater")
-                        connection.executemany(
-                            """
-                            INSERT OR IGNORE INTO achievement_awards (
-                                guild_id, user_id, achievement_key, awarded_at,
-                                source_channel_id, source_message_id, gate_operation_id, state
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending')
-                            """,
-                            (
-                                (key.guild_id, plan.user_id, achievement_key, now,
-                                 key.channel_id, key.message_id, operation_id)
-                                for achievement_key in boolean_keys
-                            ),
-                        )
+                        for achievement_key in boolean_keys:
+                            record_achievement(
+                                connection, key.guild_id, plan.user_id, achievement_key, now,
+                                channel_id=key.channel_id, message_id=key.message_id,
+                                gate_operation_id=operation_id,
+                            )
                         connection.execute(
                             """
                             INSERT INTO gate_increment_members (
@@ -547,7 +541,7 @@ class GateIncrementStore(SQLiteStore):
                 """
                 SELECT user_id, achievement_key
                 FROM achievement_awards
-                WHERE gate_operation_id = ? AND ordinal IS NULL
+                WHERE gate_operation_id = ? AND achievement_key != 'stargate_completed'
                 ORDER BY award_id
                 """,
                 (operation_row["operation_id"],),

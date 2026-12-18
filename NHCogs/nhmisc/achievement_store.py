@@ -111,7 +111,47 @@ class GateProofConflict(RuntimeError):
 class AchievementProfile:
     stargate_count: int
     stargate_proofs: tuple[StargateProof, ...]
-    boolean_keys: tuple[str, ...]
+    award_counts: Mapping[str, int]
+
+
+def record_achievement(
+    connection: sqlite3.Connection,
+    guild_id: int,
+    user_id: int,
+    key: str,
+    now: str,
+    *,
+    channel_id: int | None,
+    message_id: int | None,
+    gate_operation_id: int | None = None,
+) -> tuple[int, bool]:
+    """Record one award per source under the caller's write transaction."""
+    existing_id, highest = connection.execute(
+        """
+        SELECT MAX(CASE WHEN source_message_id IS ? THEN award_id END),
+               MAX(COALESCE(ordinal, 1))
+        FROM achievement_awards
+        WHERE guild_id = ? AND user_id = ? AND achievement_key = ?
+            AND state IN ('pending', 'active')
+        """,
+        (message_id, guild_id, user_id, key),
+    ).fetchone()
+    if existing_id is not None:
+        return existing_id, False
+
+    # The first award uses the unique role-holder slot. Repeats start at 2.
+    ordinal = highest + 1 if highest is not None else None
+    cursor = connection.execute(
+        """
+        INSERT INTO achievement_awards (
+            guild_id, user_id, achievement_key, ordinal, awarded_at,
+            source_channel_id, source_message_id, gate_operation_id, state
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (guild_id, user_id, key, ordinal, now, channel_id, message_id, gate_operation_id,
+         "pending" if gate_operation_id is not None else "active"),
+    )
+    return int(cursor.lastrowid), True
 
 
 class AchievementStore(SQLiteStore):
@@ -452,6 +492,8 @@ class AchievementStore(SQLiteStore):
         guild_id: int,
         user_ids: tuple[int, ...],
         achievement_keys: tuple[str, ...],
+        *,
+        source_message_id: int | None = None,
     ) -> int:
         if not user_ids or not achievement_keys:
             return 0
@@ -461,6 +503,7 @@ class AchievementStore(SQLiteStore):
                 guild_id,
                 user_ids,
                 achievement_keys,
+                source_message_id=source_message_id,
             )
 
     async def is_bootstrapped(self, guild_id: int) -> bool:
@@ -690,36 +733,13 @@ class AchievementStore(SQLiteStore):
             if not bool(definition["grantable"]):
                 connection.rollback()
                 raise ValueError(discord_text('nhmisc_achievements.achievement_store.achievement_cannot_be_granted_directly'))
+            award_id, created = record_achievement(
+                connection, guild_id, user_id, achievement_key, now,
+                channel_id=source_channel_id, message_id=source_message_id,
+            )
             row = connection.execute(
-                """
-                SELECT * FROM achievement_awards
-                WHERE guild_id = ? AND user_id = ? AND achievement_key = ?
-                    AND ordinal IS NULL AND state IN ('pending', 'active')
-                """,
-                (guild_id, user_id, achievement_key),
+                "SELECT * FROM achievement_awards WHERE award_id = ?", (award_id,)
             ).fetchone()
-            created = row is None
-            if row is None:
-                cursor = connection.execute(
-                    """
-                    INSERT INTO achievement_awards (
-                        guild_id, user_id, achievement_key, awarded_at,
-                        source_channel_id, source_message_id, state
-                    ) VALUES (?, ?, ?, ?, ?, ?, 'active')
-                    """,
-                    (
-                        guild_id,
-                        user_id,
-                        achievement_key,
-                        now,
-                        source_channel_id,
-                        source_message_id,
-                    ),
-                )
-                row = connection.execute(
-                    "SELECT * FROM achievement_awards WHERE award_id = ?",
-                    (cursor.lastrowid,),
-                ).fetchone()
             connection.commit()
         return AwardResult(created, self._award_from_row(row))
 
@@ -1035,13 +1055,14 @@ class AchievementStore(SQLiteStore):
         with self._connection() as connection:
             rows = connection.execute(
                 """
-                SELECT achievement_key, ordinal, source_channel_id,
-                    source_message_id
+                SELECT achievement_key, ordinal, source_channel_id, source_message_id,
+                    COUNT(*) AS award_count
                 FROM achievement_awards
                 WHERE guild_id = ? AND user_id = ? AND state = 'active'
-                ORDER BY award_id
+                GROUP BY achievement_key, CASE WHEN achievement_key = ? THEN ordinal END
+                ORDER BY MIN(award_id)
                 """,
-                (guild_id, user_id),
+                (guild_id, user_id, STARGATE_COMPLETED_KEY),
             ).fetchall()
         gates = [
             row
@@ -1059,12 +1080,12 @@ class AchievementStore(SQLiteStore):
             if row["source_channel_id"] is not None
             and row["source_message_id"] is not None
         )
-        boolean_keys = tuple(
-            str(row["achievement_key"])
+        counts = {
+            str(row["achievement_key"]): int(row["award_count"])
             for row in rows
-            if row["ordinal"] is None
-        )
-        return AchievementProfile(len(gates), proofs, boolean_keys)
+            if row["achievement_key"] != STARGATE_COMPLETED_KEY
+        }
+        return AchievementProfile(len(gates), proofs, counts)
 
     def _shared_boolean_keys_sync(
         self, guild_id: int, user_ids: tuple[int, ...]
@@ -1076,7 +1097,7 @@ class AchievementStore(SQLiteStore):
                 SELECT achievement_key
                 FROM achievement_awards
                 WHERE guild_id = ? AND user_id IN ({placeholders})
-                    AND ordinal IS NULL AND state = 'active'
+                    AND achievement_key != 'stargate_completed' AND state = 'active'
                 GROUP BY achievement_key
                 HAVING COUNT(DISTINCT user_id) = ?
                 ORDER BY MIN(award_id)
@@ -1090,6 +1111,8 @@ class AchievementStore(SQLiteStore):
         guild_id: int,
         user_ids: tuple[int, ...],
         achievement_keys: tuple[str, ...],
+        *,
+        source_message_id: int | None = None,
     ) -> int:
         user_placeholders = ", ".join("?" for _ in user_ids)
         key_placeholders = ", ".join("?" for _ in achievement_keys)
@@ -1100,11 +1123,16 @@ class AchievementStore(SQLiteStore):
                 f"""
                 UPDATE achievement_awards
                 SET state = 'revoked', revoked_at = ?
-                WHERE guild_id = ? AND user_id IN ({user_placeholders})
-                    AND achievement_key IN ({key_placeholders})
-                    AND ordinal IS NULL AND state = 'active'
+                WHERE award_id IN (
+                    SELECT MAX(award_id) FROM achievement_awards
+                    WHERE guild_id = ? AND user_id IN ({user_placeholders})
+                        AND achievement_key IN ({key_placeholders})
+                        AND achievement_key != 'stargate_completed' AND state = 'active'
+                        AND (? IS NULL OR source_message_id = ?)
+                    GROUP BY user_id, achievement_key
+                )
                 """,  # noqa: S608 - placeholders are generated, not user input
-                (now, guild_id, *user_ids, *achievement_keys),
+                (now, guild_id, *user_ids, *achievement_keys, source_message_id, source_message_id),
             )
             connection.commit()
         return int(cursor.rowcount)
@@ -1184,17 +1212,7 @@ class AchievementStore(SQLiteStore):
                     ),
                 )
             for achievement_key, user_ids in boolean_users.items():
-                connection.executemany(
-                    """
-                    INSERT OR IGNORE INTO achievement_awards (
-                        guild_id, user_id, achievement_key, awarded_at, state
-                    ) VALUES (?, ?, ?, ?, 'active')
-                    """,
-                    (
-                        (guild_id, user_id, achievement_key, now)
-                        for user_id in user_ids
-                    ),
-                )
+                self._import_role_holders(connection, guild_id, achievement_key, user_ids, now)
             connection.execute(
                 """
                 INSERT INTO achievement_bootstrap (guild_id, completed_at)
@@ -1425,6 +1443,25 @@ class AchievementStore(SQLiteStore):
             connection.commit()
         return preview
 
+    @staticmethod
+    def _import_role_holders(connection, guild_id, key, user_ids, now) -> int:
+        # A Discord role establishes ownership but cannot express a count.
+        cursor = connection.executemany(
+            """
+            INSERT INTO achievement_awards (
+                guild_id, user_id, achievement_key, awarded_at, state
+            )
+            SELECT ?1, ?2, ?3, ?4, 'active'
+            WHERE NOT EXISTS (
+                SELECT 1 FROM achievement_awards
+                WHERE guild_id = ?1 AND user_id = ?2 AND achievement_key = ?3
+                    AND state IN ('pending', 'active')
+            )
+            """,
+            ((guild_id, user_id, key, now) for user_id in user_ids),
+        )
+        return cursor.rowcount
+
     def _bind_role_sync(
         self,
         guild_id: int,
@@ -1472,19 +1509,7 @@ class AchievementStore(SQLiteStore):
                 """,
                 (role_id, guild_id, achievement_key),
             )
-            before = connection.total_changes
-            connection.executemany(
-                """
-                INSERT OR IGNORE INTO achievement_awards (
-                    guild_id, user_id, achievement_key, awarded_at, state
-                ) VALUES (?, ?, ?, ?, 'active')
-                """,
-                (
-                    (guild_id, user_id, achievement_key, now)
-                    for user_id in user_ids
-                ),
-            )
-            imported_count = connection.total_changes - before
+            imported_count = self._import_role_holders(connection, guild_id, achievement_key, user_ids, now)
             connection.commit()
         return RoleBindingResult(
             definition=AchievementDefinition(
@@ -1541,24 +1566,7 @@ class AchievementStore(SQLiteStore):
                 """,
                 (new_role_id, guild_id, old_role_id),
             )
-            before = connection.total_changes
-            connection.executemany(
-                """
-                INSERT OR IGNORE INTO achievement_awards (
-                    guild_id, user_id, achievement_key, awarded_at, state
-                ) VALUES (?, ?, ?, ?, 'active')
-                """,
-                (
-                    (
-                        guild_id,
-                        user_id,
-                        str(row["achievement_key"]),
-                        now,
-                    )
-                    for user_id in user_ids
-                ),
-            )
-            imported_count = connection.total_changes - before
+            imported_count = self._import_role_holders(connection, guild_id, str(row["achievement_key"]), user_ids, now)
             connection.commit()
         return RoleBindingResult(
             definition=AchievementDefinition(
@@ -1686,7 +1694,7 @@ class AchievementStore(SQLiteStore):
                     SELECT user_id
                     FROM achievement_awards
                     WHERE guild_id = ? AND achievement_key = ?
-                        AND ordinal IS NULL AND state = 'active'
+                        AND state = 'active'
                     """,
                     (guild_id, achievement_key),
                 ).fetchall()
@@ -1698,7 +1706,7 @@ class AchievementStore(SQLiteStore):
                         UPDATE achievement_awards
                         SET state = 'revoked', revoked_at = ?
                         WHERE guild_id = ? AND achievement_key = ?
-                            AND ordinal IS NULL AND state = 'active'
+                            AND state = 'active'
                             AND user_id = ?
                     """,
                     (
@@ -1769,10 +1777,10 @@ class AchievementStore(SQLiteStore):
         with self._connection() as connection:
             rows = connection.execute(
                 """
-                SELECT user_id
+                SELECT DISTINCT user_id
                 FROM achievement_awards
                 WHERE guild_id = ? AND achievement_key = ?
-                    AND ordinal IS NULL AND state = 'active'
+                    AND state = 'active'
                 ORDER BY user_id
                 """,
                 (guild_id, achievement_key),
@@ -1785,10 +1793,10 @@ class AchievementStore(SQLiteStore):
         with self._connection() as connection:
             rows = connection.execute(
                 """
-                SELECT user_id
+                SELECT DISTINCT user_id
                 FROM achievement_awards
                 WHERE guild_id = ? AND achievement_key = ?
-                    AND ordinal IS NULL AND state IN ('pending', 'active')
+                    AND state IN ('pending', 'active')
                 ORDER BY user_id
                 """,
                 (guild_id, achievement_key),

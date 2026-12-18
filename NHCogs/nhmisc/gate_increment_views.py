@@ -98,16 +98,8 @@ class GateIncrementReviewView(discord.ui.View):
             if candidate.target_role_id is None or candidate.user_id not in self.selected_user_ids:
                 continue
             lines.extend(self._candidate_lines(candidate))
-        if len(self.selected_user_ids) == 1:
-            selected = next(
-                candidate
-                for candidate in self.candidates
-                if candidate.user_id in self.selected_user_ids
-            )
-            if selected.has_solo_gater:
-                lines.extend(("", discord_text('nhmisc_achievements.gate_increment_views.solo_gater_already_assigned')))
-            elif self.solo_gater_enabled:
-                lines.extend(("", discord_text('nhmisc_achievements.gate_increment_views.solo_gater_will_be_assigned')))
+        if len(self.selected_user_ids) == 1 and self.solo_gater_enabled:
+            lines.extend(("", discord_text('nhmisc_achievements.gate_increment_views.solo_gater_will_be_assigned')))
         if self.selected_custom_achievement_keys:
             lines.extend(
                 (
@@ -353,19 +345,8 @@ class GateIncrementReviewView(discord.ui.View):
             if self.solo_gater in self.children:
                 self.remove_item(self.solo_gater)
             return
-        selected = next(
-            candidate
-            for candidate in self.candidates
-            if candidate.user_id in self.selected_user_ids
-        )
         if self.solo_gater not in self.children:
             self.add_item(self.solo_gater)
-        if selected.has_solo_gater:
-            self.solo_gater_enabled = False
-            self.solo_gater.label = discord_text('nhmisc_achievements.gate_increment_views.solo_gater_already_assigned_2')
-            self.solo_gater.disabled = True
-            self.solo_gater.style = discord.ButtonStyle.secondary
-            return
         self.solo_gater.label = (
             discord_text('nhmisc_achievements.gate_increment_views.solo_gater_2') if self.solo_gater_enabled else discord_text('nhmisc_achievements.gate_increment_views.solo_gater')
         )
