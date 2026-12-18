@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import sqlite3
 from collections.abc import Iterator, Mapping
 from contextlib import closing, contextmanager
@@ -34,6 +35,11 @@ class AchievementDefinition:
     grantable: bool = True
     revocable: bool = True
     display_order: int = 0
+
+    @property
+    def public_id(self) -> str:
+        """A copyable ID independent of the display name, order and role binding."""
+        return "#" + hashlib.sha256(self.key.encode("utf-8")).hexdigest()[:8].upper()
 
 
 @dataclass(frozen=True, slots=True)

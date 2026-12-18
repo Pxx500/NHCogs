@@ -14,17 +14,74 @@ if TYPE_CHECKING:
 
 
 class AchievementProfileView(discord.ui.View):
+    IDS_PER_PAGE = 15
+
     def __init__(
         self,
         embed: discord.Embed,
         requester_id: int,
         command_mention: str,
+        definitions: tuple[AchievementDefinition, ...],
     ) -> None:
         super().__init__(timeout=300)
         self.embed = embed
         self.requester_id = requester_id
         self.command_mention = command_mention
         self.publishing = False
+        self.grantable = tuple(d for d in definitions if d.grantable)
+        self.id_page: int | None = None
+        self.remove_item(self.previous_ids)
+        self.remove_item(self.next_ids)
+        if not self.grantable:
+            self.remove_item(self.achievement_ids)
+
+    async def _show_ids(self, interaction: discord.Interaction, page: int) -> None:
+        last_page = (len(self.grantable) - 1) // self.IDS_PER_PAGE
+        self.id_page = min(max(page, 0), last_page)
+        start = self.id_page * self.IDS_PER_PAGE
+        entries = self.grantable[start:start + self.IDS_PER_PAGE]
+        self.previous_ids.disabled = start == 0
+        self.next_ids.disabled = start + len(entries) >= len(self.grantable)
+        lines = [discord_text('nhmisc_achievements.achievement_views.ids_hint'), ""]
+        for definition in entries:
+            lines.append(discord_text(
+                'nhmisc_achievements.achievement_views.id_entry',
+                public_id=definition.public_id, name=definition.display_name[:100],
+            ))
+        embed = discord.Embed(
+            title=discord_text('nhmisc_achievements.achievement_views.ids'),
+            description="\n".join(lines),
+        )
+        await interaction.response.edit_message(embed=embed, view=self, allowed_mentions=discord.AllowedMentions.none())
+
+    @discord.ui.button(label=discord_text('nhmisc_achievements.achievement_views.ids'))
+    async def achievement_ids(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if self.id_page is None:
+            button.label = discord_text('nhmisc_achievements.achievement_views.back')
+            self.remove_item(self.send_publicly)
+            if len(self.grantable) > self.IDS_PER_PAGE:
+                self.add_item(self.previous_ids)
+                self.add_item(self.next_ids)
+            await self._show_ids(interaction, 0)
+            return
+        self.id_page = None
+        button.label = discord_text('nhmisc_achievements.achievement_views.ids')
+        self.remove_item(self.previous_ids)
+        self.remove_item(self.next_ids)
+        self.add_item(self.send_publicly)
+        await interaction.response.edit_message(embed=self.embed, view=self, allowed_mentions=discord.AllowedMentions.none())
+
+    @discord.ui.button(label=discord_text('nhmisc_achievements.achievement_views.previous'))
+    async def previous_ids(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if self.id_page is None:
+            return await interaction.response.defer()
+        await self._show_ids(interaction, self.id_page - 1)
+
+    @discord.ui.button(label=discord_text('nhmisc_achievements.achievement_views.next'))
+    async def next_ids(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if self.id_page is None:
+            return await interaction.response.defer()
+        await self._show_ids(interaction, self.id_page + 1)
 
     @discord.ui.button(
         label=discord_text('nhmisc_achievements.achievement_views.send_publicly'),

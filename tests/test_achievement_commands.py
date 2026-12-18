@@ -269,8 +269,9 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_achievement_profile_is_private_and_can_be_published_by_its_requester(self):
         class ProfileView:
-            def __init__(self, embed, requester_id, command_mention):
+            def __init__(self, embed, requester_id, command_mention, definitions):
                 self.embed = embed
+                self.definitions = definitions
                 self.requester_id = requester_id
                 self.command_mention = command_mention
 
@@ -310,6 +311,7 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
                 embed = sent["embed"]
                 self.assertEqual(embed.fields[0].value, "Solo Gater\nQuest Master ×2")
                 self.assertIs(sent["view"].embed, embed)
+                self.assertEqual(sent["view"].definitions, cog._achievement_store.list_definitions.return_value)
                 self.assertEqual(sent["view"].requester_id, 99)
                 self.assertEqual(sent["view"].command_mention, mention)
                 cog._achievement_store.get_profile.assert_awaited_once_with(1, 123)
@@ -608,6 +610,7 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
             ("All Quests", "Challenge Run"),
         )
         self.assertIn("achievement_123", embed.fields[0].value)
+        self.assertIn(unbound.public_id, embed.fields[0].value)
         self.assertIn("No Discord role", embed.fields[0].value)
         self.assertIn("<@&789>", embed.fields[1].value)
         self.assertEqual(ctx.send.await_args.kwargs["allowed_mentions"], "no-mentions")

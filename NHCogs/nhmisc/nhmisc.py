@@ -365,13 +365,13 @@ def _parse_historical_batch(
 
     totals = {}
     for number, line in enumerate(lines[gate_count:], start=gate_count + 1):
-        match = re.fullmatch(r"(.+)\s+[xX×]([1-9][0-9]{0,2})(?:\s+(.+))?", line.strip())
+        match = re.fullmatch(r"(#[a-fA-F0-9]{8})\s+[xX×]([1-9][0-9]{0,2})(?:\s+(.+))?", line.strip())
         if match is None:
             raise ValueError(discord_text('nhmisc_achievements.invalid_total_line', line=number))
-        name, amount, targets = match.groups()
-        matches = [d for d in definitions if d.grantable and d.display_name.casefold() == name.strip().casefold()]
+        public_id, amount, targets = match.groups()
+        matches = [d for d in definitions if d.grantable and d.public_id == public_id.upper()]
         if len(matches) != 1:
-            raise ValueError(discord_text('nhmisc_achievements.invalid_total_name', line=number))
+            raise ValueError(discord_text('nhmisc_achievements.invalid_total_id', line=number))
         definition = matches[0]
         if targets is None and len(grouped) != 1:
             raise ValueError(discord_text('nhmisc_achievements.total_needs_member', line=number))
@@ -394,7 +394,8 @@ def _historical_total_lines(user_id: int, plan: HistoricalGateRestore) -> list[s
         discord_text(
             'nhmisc_achievements.historical_total_kept' if total.requested < total.before
             else 'nhmisc_achievements.historical_total',
-            user_id=user_id, name=total.definition.display_name, before=total.before, after=total.after,
+            user_id=user_id, name=total.definition.display_name, public_id=total.definition.public_id,
+            before=total.before, after=total.after,
         )
         for total in plan.totals
     ]
@@ -1718,6 +1719,7 @@ class NHMisc(commands.Cog):
                 embed,
                 requester_id=interaction.user.id,
                 command_mention=command_mention,
+                definitions=definitions,
             ),
             allowed_mentions=discord.AllowedMentions.none(),
         )
@@ -3129,11 +3131,12 @@ class NHMisc(commands.Cog):
                 if definition.role_id is not None
                 else discord_text('nhmisc_achievements.no_discord_role')
             )
-            embed.add_field(
-                name=definition.display_name,
-                value=discord_text('nhmisc_achievements.key_role', key=definition.key, role=role),
-                inline=False,
-            )
+            value = discord_text('nhmisc_achievements.key_role', key=definition.key, role=role)
+            if definition.grantable:
+                value = discord_text(
+                    'nhmisc_achievements.public_id_and_details', public_id=definition.public_id, details=value,
+                )
+            embed.add_field(name=definition.display_name, value=value, inline=False)
         await send_private_reply(
             ctx, embed=embed,
             allowed_mentions=discord.AllowedMentions.none(),
