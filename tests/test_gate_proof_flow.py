@@ -604,12 +604,13 @@ class GateProofEntryPointTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await view.interaction_check(click))
         buttons = {button.label: button for button in view.children}
         actions = {
+            "Increment Gate roles": "_gate_increment_context_action",
             "Grant achievements": "_grant_achievements_context_action",
             "Add Gate Proof": "_add_gate_proof_context_action",
-            "Increment Gate roles": "_gate_increment_context_action",
             "Restore historical Gates": "_restore_historical_gates_action",
         }
-        self.assertEqual(buttons.keys(), actions.keys())
+        self.assertEqual(list(buttons), list(actions))
+        self.assertEqual([button.style for button in view.children], ["primary", "secondary", "secondary", "secondary"])
         for label, handler in actions.items():
             with mock.patch.object(cog, handler, new_callable=mock.AsyncMock) as review:
                 await buttons[label].callback(click)
