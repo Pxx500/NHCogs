@@ -710,20 +710,12 @@ class NHMisc(commands.Cog):
             callback=self._achievements_user_context_action,
         )
         self._achievements_user_context_menu.guild_only = True
-        self._grant_achievements_context_menu = discord.app_commands.ContextMenu(
-            name="Grant achievements",
-            callback=self._grant_achievements_context_action,
+        self._achievements_message_context_menu = discord.app_commands.ContextMenu(
+            name="Achievements",
+            callback=self._achievements_message_context_action,
         )
-        self._grant_achievements_context_menu.default_permissions = (
-            discord.Permissions(manage_messages=True)
-        )
-        self._grant_achievements_context_menu.guild_only = True
-        self._stargate_context_menu = discord.app_commands.ContextMenu(
-            name="Stargate",
-            callback=self._stargate_context_action,
-        )
-        self._stargate_context_menu.default_permissions = discord.Permissions(manage_messages=True)
-        self._stargate_context_menu.guild_only = True
+        self._achievements_message_context_menu.default_permissions = discord.Permissions(manage_messages=True)
+        self._achievements_message_context_menu.guild_only = True
         self._achievement_commands_registered = False
 
     def _init_activity_coordination(self) -> None:
@@ -941,8 +933,7 @@ class NHMisc(commands.Cog):
             self._gate_revoke_user_context_menu,
             self._achievements_slash_command,
             self._achievements_user_context_menu,
-            self._grant_achievements_context_menu,
-            self._stargate_context_menu,
+            self._achievements_message_context_menu,
         ):
             self.bot.tree.add_command(command, override=True)
         self._achievement_commands_registered = True
@@ -967,11 +958,7 @@ class NHMisc(commands.Cog):
             type=discord.AppCommandType.user,
         )
         self.bot.tree.remove_command(
-            self._grant_achievements_context_menu.name,
-            type=discord.AppCommandType.message,
-        )
-        self.bot.tree.remove_command(
-            self._stargate_context_menu.name,
+            self._achievements_message_context_menu.name,
             type=discord.AppCommandType.message,
         )
         self._achievement_commands_registered = False
@@ -1466,12 +1453,12 @@ class NHMisc(commands.Cog):
     async def _defer_achievement_interaction(
         interaction: discord.Interaction,
         *,
-        ephemeral: bool,
+        update_panel: bool = False,
     ) -> bool:
         try:
             await interaction.response.defer(
-                ephemeral=ephemeral,
-                thinking=True,
+                ephemeral=True,
+                thinking=not update_panel,
             )
         except discord.NotFound as error:
             if error.code != 10062:
@@ -1582,10 +1569,7 @@ class NHMisc(commands.Cog):
                 ephemeral=True,
             )
             return
-        if not await self._defer_achievement_interaction(
-            interaction,
-            ephemeral=True,
-        ):
+        if not await self._defer_achievement_interaction(interaction):
             return
         try:
             target = user or interaction.user
@@ -1621,10 +1605,7 @@ class NHMisc(commands.Cog):
                 ephemeral=True,
             )
             return
-        if not await self._defer_achievement_interaction(
-            interaction,
-            ephemeral=True,
-        ):
+        if not await self._defer_achievement_interaction(interaction):
             return
         try:
             await self._respond_with_achievement_profile(
@@ -1811,10 +1792,7 @@ class NHMisc(commands.Cog):
                 ephemeral=True,
             )
             return
-        if not await self._defer_achievement_interaction(
-            interaction,
-            ephemeral=True,
-        ):
+        if not await self._defer_achievement_interaction(interaction):
             return
         try:
             guild = interaction.guild
@@ -2074,10 +2052,7 @@ class NHMisc(commands.Cog):
                 ephemeral=True,
             )
             return
-        if not await self._defer_achievement_interaction(
-            interaction,
-            ephemeral=True,
-        ):
+        if not await self._defer_achievement_interaction(interaction, update_panel=True):
             return
         try:
             is_bootstrapped = await self._await_achievement_interaction_data(
@@ -2128,12 +2103,12 @@ class NHMisc(commands.Cog):
                 candidates,
                 definitions,
             )
-            await interaction.edit_original_response(
+            view.message = await interaction.edit_original_response(
+                content=None,
                 embed=view.render_embed(),
                 view=view,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
-            view.message = await interaction.original_response()
         except Exception as error:
             await self._handle_achievement_interaction_failure(
                 interaction,
@@ -2142,17 +2117,22 @@ class NHMisc(commands.Cog):
                 public_defer=False,
             )
 
-    async def _stargate_context_action(
+    async def _achievements_message_context_action(
         self, interaction: discord.Interaction, source_message: discord.Message
     ) -> None:
         if interaction.guild is None or not interaction.permissions.manage_messages:
             await interaction.response.send_message(discord_text('nhmisc_achievements.you_need_manage_messages_permission'), ephemeral=True)
             return
-        from .achievement_views import StargateActionsView
+        from .achievement_views import AchievementActionsView
 
         await interaction.response.send_message(
-            discord_text('nhmisc_achievements.choose_a_stargate_action_for_this_message'),
-            view=StargateActionsView(self, interaction.user.id, source_message),
+            discord_text(
+                'nhmisc_achievements.message_actions',
+                jump_url=source_message.jump_url,
+                author_id=source_message.author.id,
+            ),
+            allowed_mentions=discord.AllowedMentions.none(),
+            view=AchievementActionsView(self, interaction.user.id, source_message),
             ephemeral=True,
         )
 
@@ -2162,7 +2142,7 @@ class NHMisc(commands.Cog):
         if not interaction.guild or not interaction.permissions.manage_messages:
             await interaction.response.send_message(discord_text('nhmisc_achievements.you_need_manage_messages_permission'), ephemeral=True)
             return
-        if not await self._defer_achievement_interaction(interaction, ephemeral=True):
+        if not await self._defer_achievement_interaction(interaction, update_panel=True):
             return
         guild = interaction.guild
         try:
@@ -2285,10 +2265,7 @@ class NHMisc(commands.Cog):
                 ephemeral=True,
             )
             return
-        if not await self._defer_achievement_interaction(
-            interaction,
-            ephemeral=True,
-        ):
+        if not await self._defer_achievement_interaction(interaction, update_panel=True):
             return
         try:
             is_bootstrapped = await self._await_achievement_interaction_data(
@@ -2315,12 +2292,12 @@ class NHMisc(commands.Cog):
             except ValueError as error:
                 await interaction.edit_original_response(content=str(error))
                 return
-            await interaction.edit_original_response(
+            view.message = await interaction.edit_original_response(
+                content=None,
                 embed=view.render_embed(),
                 view=view,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
-            view.message = await interaction.original_response()
         except Exception as error:
             await self._handle_achievement_interaction_failure(
                 interaction,
@@ -2407,13 +2384,12 @@ class NHMisc(commands.Cog):
             interaction.user.id,
             error_message,
         )
-        await interaction.edit_original_response(
+        view.message = await interaction.edit_original_response(
             content=discord_text('nhmisc_achievements.gate_proof_batch_failed', error_message=error_message),
             embed=None,
             view=view,
             allowed_mentions=discord.AllowedMentions.none(),
         )
-        view.message = await interaction.original_response()
 
     async def _maybe_open_gate_proof_batch(
         self,
@@ -2436,12 +2412,12 @@ class NHMisc(commands.Cog):
         if view is None:
             return False
 
-        await interaction.edit_original_response(
+        view.message = await interaction.edit_original_response(
+            content=None,
             embed=view.render_embed(),
             view=view,
             allowed_mentions=discord.AllowedMentions.none(),
         )
-        view.message = await interaction.original_response()
         return True
 
     async def _build_gate_proof_batch_view(
@@ -5203,10 +5179,7 @@ class NHMisc(commands.Cog):
                 ephemeral=True,
             )
             return
-        if not await self._defer_achievement_interaction(
-            interaction,
-            ephemeral=True,
-        ):
+        if not await self._defer_achievement_interaction(interaction, update_panel=True):
             return
         try:
             is_bootstrapped = await self._await_achievement_interaction_data(
@@ -5256,12 +5229,12 @@ class NHMisc(commands.Cog):
         except commands.UserFeedbackCheckFailure as error:
             await interaction.edit_original_response(content=str(error))
             return
-        await interaction.edit_original_response(
+        view.message = await interaction.edit_original_response(
+            content=None,
             embed=view.render_embed(),
             view=view,
             allowed_mentions=discord.AllowedMentions.none(),
         )
-        view.message = await interaction.original_response()
 
     async def _create_gate_increment_review(
         self,

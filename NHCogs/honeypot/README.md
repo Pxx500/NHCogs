@@ -33,7 +33,7 @@ Enable the privileged Server Members and Message Content intents. Configure tech
 
 ## Command reference
 
-- `[p]` means your bot's prefix. All Honeypot text commands and the `Punish` message menu require Manage Messages and a server context
+- `[p]` means your bot's prefix. All Honeypot text commands and the `Moderation` message menu require Manage Messages and a server context
 - `<argument>` is required, `[argument]` is optional. In `[true|false]`, choose one value or omit it. Most optional configuration arguments show the current value when omitted
 - `[confirm]` means the optional literal word `confirm`, not a boolean. For example, `[p]honeypot debug imagescan cleanup_events confirm` deletes event files. Omitting `confirm` only previews the cleanup
 - Use `clear` to unset a channel or role destination where supported
@@ -133,7 +133,7 @@ Groups: `[p]honeypot review`, `[p]honeypot evidence`, `[p]honeypot punishment`, 
 
 Detected messages and attachments appear in a case summary and its timeline thread. Failed downloads are marked missing instead of blocking the case. Use Ban, Kick, Ignore, and image-review buttons to resolve it. Pending cases expire after 24 hours. Case state and pending operations survive restarts.
 
-Right-click a message and choose **Apps > Punish** to select mute, kick, ban, and configured Role n't roles. Punishments start unselected. Ban and kick exclude all other punishments. Mute and multiple Role n't roles can be combined. Mute durations use `30m`, `2h`, `3d`, or `1w`, up to 28 days. A private audit is always created before source deletion, even with evidence saving disabled. Public notifications do not disclose whether evidence was saved.
+Right-click a message and choose **Apps → Moderation** to open a private panel for that message. Use it to save evidence or select mute, kick, ban, and configured Role n't roles. Punishments start unselected. Ban and kick exclude all other punishments. Mute and multiple Role n't roles can be combined. Mute durations use `30m`, `2h`, `3d`, or `1w`, up to 28 days. A private audit is always created before source deletion, even with evidence saving disabled. Public notifications do not disclose whether evidence was saved.
 
 ### JoinWatch and bait roles
 

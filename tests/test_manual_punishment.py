@@ -441,7 +441,7 @@ class ManualPunishmentPublicationTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ManualPunishmentControllerTests(unittest.IsolatedAsyncioTestCase):
-    def test_context_action_is_registered_only_as_punish(self):
+    def test_context_action_is_registered_only_as_moderation(self):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)):
                 module = import_module("NHCogs.honeypot.manual_punishment")
@@ -450,13 +450,25 @@ class ManualPunishmentControllerTests(unittest.IsolatedAsyncioTestCase):
                     SimpleNamespace(bot=SimpleNamespace(tree=tree))
                 )
 
-                self.assertEqual(controller.context_menu.name, "Punish")
+                self.assertEqual(controller.context_menu.name, "Moderation")
+                self.assertTrue(controller.context_menu.guild_only)
+                self.assertTrue(controller.context_menu.default_permissions.manage_messages)
                 controller.register()
                 controller.register()
                 controller.unregister()
                 controller.unregister()
                 self.assertEqual(tree.add_count, 1)
                 self.assertEqual(tree.remove_count, 1)
+
+    def test_unload_removes_a_disabled_moderation_menu_from_red(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)):
+            module = import_module("NHCogs.honeypot.manual_punishment")
+            tree = _CommandTree()
+            controller = module.ManualPunishmentController(SimpleNamespace(bot=SimpleNamespace(tree=tree)))
+            controller.register()
+            tree.get_command = mock.Mock(return_value=None)
+            controller.unregister()
+            self.assertIsNone(tree.command)
 
     async def test_forum_thread_uses_parent_role_nt_configuration(self):
         with TemporaryDirectory() as directory:
@@ -517,10 +529,13 @@ class ManualPunishmentControllerTests(unittest.IsolatedAsyncioTestCase):
                     edit_original_response=mock.AsyncMock(),
                 )
 
-                await module.ManualPunishmentController(cog).open(
-                    interaction,
-                    source,
-                )
+                source.jump_url = "https://discord.com/channels/1/101/50"
+                controller = module.ManualPunishmentController(cog)
+                await controller.context_menu.callback(interaction, source)
+                panel = interaction.edit_original_response.await_args.kwargs
+                self.assertIn(source.jump_url, panel["content"])
+                self.assertIn(source.content, panel["content"])
+                self.assertIs(panel["view"].source_message, source)
 
                 self.assertEqual(events, ["defer", "config"])
                 response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)

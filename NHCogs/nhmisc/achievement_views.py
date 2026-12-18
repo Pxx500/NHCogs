@@ -1319,7 +1319,7 @@ class GateProofBatchView(discord.ui.View):
         )
 
 
-class StargateActionsView(discord.ui.View):
+class AchievementActionsView(discord.ui.View):
     def __init__(self, cog: NHMisc, opener_id: int, source_message: discord.Message) -> None:
         super().__init__(timeout=300)
         self.cog = cog
@@ -1332,15 +1332,19 @@ class StargateActionsView(discord.ui.View):
         await interaction.response.send_message(discord_text('nhmisc_achievements.achievement_views.only_the_moderator_who_opened_this_menu'), ephemeral=True)
         return False
 
-    @discord.ui.button(label=discord_text('nhmisc_achievements.achievement_views.add_gate_proof'), style=discord.ButtonStyle.secondary)
-    async def add_proof(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        await self.cog._add_gate_proof_context_action(interaction, self.source_message)
+    @discord.ui.button(label=discord_text('nhmisc_achievements.achievement_views.grant_achievements'), style=discord.ButtonStyle.primary, row=0)
+    async def grant(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self.cog._grant_achievements_context_action(interaction, self.source_message)
 
-    @discord.ui.button(label=discord_text('nhmisc_achievements.achievement_views.increment_gate_roles'), style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label=discord_text('nhmisc_achievements.achievement_views.increment_gate_roles'), style=discord.ButtonStyle.secondary, row=0)
     async def increment(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await self.cog._gate_increment_context_action(interaction, self.source_message)
 
-    @discord.ui.button(label=discord_text('nhmisc_achievements.achievement_views.restore_historical_gates'), style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label=discord_text('nhmisc_achievements.achievement_views.add_gate_proof'), style=discord.ButtonStyle.secondary, row=1)
+    async def add_proof(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self.cog._add_gate_proof_context_action(interaction, self.source_message)
+
+    @discord.ui.button(label=discord_text('nhmisc_achievements.achievement_views.restore_historical_gates'), style=discord.ButtonStyle.secondary, row=1)
     async def restore(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await self.cog._restore_historical_gates_action(interaction, self.source_message)
 

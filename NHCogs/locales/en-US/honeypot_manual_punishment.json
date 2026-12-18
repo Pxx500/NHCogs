@@ -44,7 +44,7 @@
   "commands_and_controls.private_audit_could_not_be_finalized": "Private audit could not be finalized",
   "commands_and_controls.provide_at_least_one_source_channel": "Provide at least one source channel",
   "commands_and_controls.public_notification": "Public notification {status}",
-  "commands_and_controls.punish_this_message_author_channel": "Punish this message?\n\nAuthor: {author_display_name} ({author_id})\nChannel: {channel_mention}\n\n{preview}",
+  "commands_and_controls.message_actions": "**Moderation** · [Message]({jump_url}) by <@{author_id}> in {channel_mention}\n\n{preview}",
   "commands_and_controls.punishment_details": "Punishment details",
   "commands_and_controls.reason": "Reason",
   "commands_and_controls.removed_from_role_n_t": "Removed {labels} from Role n’t {role_name}",

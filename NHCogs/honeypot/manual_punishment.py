@@ -294,7 +294,7 @@ class ManualPunishmentController:
     def __init__(self, cog: Any) -> None:
         self.cog = cog
         self.context_menu = discord.app_commands.ContextMenu(
-            name="Punish",
+            name="Moderation",
             callback=self.open,
         )
         self.context_menu.default_permissions = discord.Permissions(manage_messages=True)
@@ -320,11 +320,14 @@ class ManualPunishmentController:
             self.context_menu.name,
             type=discord.AppCommandType.message,
         )
-        if existing is self.context_menu:
-            self.cog.bot.tree.remove_command(
+        # Red hides disabled menus from get_command but still holds their callbacks
+        if existing is None or existing is self.context_menu:
+            removed = self.cog.bot.tree.remove_command(
                 self.context_menu.name,
                 type=discord.AppCommandType.message,
             )
+            if removed is not None and removed is not self.context_menu:
+                self.cog.bot.tree.add_command(removed)
         self._registered = False
 
     async def shutdown(self) -> None:
@@ -432,8 +435,12 @@ class ManualPunishmentController:
             roles=tuple(role for role, _entry in roles),
         )
         await interaction.edit_original_response(
-            content=(
-                discord_text("honeypot_manual_punishment.commands_and_controls.punish_this_message_author_channel", author_display_name=source_message.author.display_name, author_id=source_message.author.id, channel_mention=source_message.channel.mention, preview=preview)
+            content=discord_text(
+                "honeypot_manual_punishment.commands_and_controls.message_actions",
+                jump_url=source_message.jump_url,
+                author_id=source_message.author.id,
+                channel_mention=source_message.channel.mention,
+                preview=preview,
             ),
             view=view,
             allowed_mentions=discord.AllowedMentions.none(),

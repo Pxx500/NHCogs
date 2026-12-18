@@ -572,7 +572,7 @@ class GateProofViewTests(unittest.IsolatedAsyncioTestCase):
 
 
 class GateProofEntryPointTests(unittest.IsolatedAsyncioTestCase):
-    async def test_stargate_menu_opens_each_review_for_the_selected_message(self):
+    async def test_achievements_menu_opens_each_review_for_the_selected_message(self):
         views, _ = _load_achievement_views()
         cog = object.__new__(nhmisc.NHMisc)
         cog.bot = SimpleNamespace(tree=mock.Mock())
@@ -583,15 +583,20 @@ class GateProofEntryPointTests(unittest.IsolatedAsyncioTestCase):
             cog._init_gate_commands()
             cog._register_achievement_commands()
         registered = {call.args[0].name: call.args[0] for call in cog.bot.tree.add_command.call_args_list}
-        self.assertIn("Stargate", registered)
-        self.assertTrue(registered.keys().isdisjoint({"Add Gate Proof", "Increment Gate roles", "Restore historical Gates"}))
-        message = SimpleNamespace(id=100)
+        self.assertEqual(set(registered), {"Achievements", "gaterevoke", "Revoke Gate", "achievements", "View achievements"})
+        command = registered["Achievements"]
+        self.assertTrue(command.default_permissions.manage_messages)
+        self.assertTrue(command.guild_only)
+        message = SimpleNamespace(id=100, author=SimpleNamespace(id=101), jump_url="https://discord.com/channels/1/2/100")
         opener = SimpleNamespace(
             guild=object(), user=SimpleNamespace(id=99), permissions=SimpleNamespace(manage_messages=True),
             response=SimpleNamespace(send_message=mock.AsyncMock()),
         )
         with mock.patch.dict(sys.modules, {"_gatecount_root.nhmisc.achievement_views": views}):
-            await registered["Stargate"].callback(opener, message)
+            await command.callback(opener, message)
+        self.assertIn(message.jump_url, opener.response.send_message.await_args.args[0])
+        self.assertEqual(opener.response.send_message.await_args.kwargs["allowed_mentions"], "no-mentions")
+        self.assertIn("<@101>", opener.response.send_message.await_args.args[0])
         response = opener.response.send_message.await_args.kwargs
         self.assertTrue(response["ephemeral"])
         view = response["view"]
@@ -599,6 +604,7 @@ class GateProofEntryPointTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await view.interaction_check(click))
         buttons = {button.label: button for button in view.children}
         actions = {
+            "Grant achievements": "_grant_achievements_context_action",
             "Add Gate Proof": "_add_gate_proof_context_action",
             "Increment Gate roles": "_gate_increment_context_action",
             "Restore historical Gates": "_restore_historical_gates_action",
@@ -970,8 +976,7 @@ class GateProofEntryPointTests(unittest.IsolatedAsyncioTestCase):
                 send_message=mock.AsyncMock(),
                 defer=mock.AsyncMock(),
             ),
-            edit_original_response=mock.AsyncMock(),
-            original_response=mock.AsyncMock(return_value=response_message),
+            edit_original_response=mock.AsyncMock(return_value=response_message),
         )
         store = SimpleNamespace(
             is_bootstrapped=mock.AsyncMock(return_value=True),
@@ -1014,7 +1019,7 @@ class GateProofEntryPointTests(unittest.IsolatedAsyncioTestCase):
 
         interaction.response.defer.assert_awaited_once_with(
             ephemeral=True,
-            thinking=True,
+            thinking=False,
         )
         store.missing_stargate_proofs.assert_awaited_once_with(
             1,
@@ -1024,6 +1029,7 @@ class GateProofEntryPointTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(kwargs["view"].candidates), 7)
         self.assertEqual(kwargs["embed"], "gate-proof-review")
         self.assertEqual(kwargs["allowed_mentions"], "no-mentions")
+        self.assertIsNone(kwargs["content"])
         self.assertIs(kwargs["view"].message, response_message)
 
     async def test_action_detects_batch_for_author_and_includes_existing_proofs(self):
@@ -1054,8 +1060,7 @@ class GateProofEntryPointTests(unittest.IsolatedAsyncioTestCase):
                 send_message=mock.AsyncMock(),
                 defer=mock.AsyncMock(),
             ),
-            edit_original_response=mock.AsyncMock(),
-            original_response=mock.AsyncMock(return_value=response_message),
+            edit_original_response=mock.AsyncMock(return_value=response_message),
         )
         old_proof = nhmisc.StargateProof(1, 70, 80)
         profile = SimpleNamespace(stargate_count=2, stargate_proofs=(old_proof,))
@@ -1116,6 +1121,7 @@ class GateProofEntryPointTests(unittest.IsolatedAsyncioTestCase):
             (1, 2),
         )
         self.assertEqual(kwargs["view"].existing_proofs, {(10, 1): old_proof})
+        self.assertIsNone(kwargs["content"])
         self.assertIs(kwargs["view"].message, response_message)
 
     async def test_failed_batch_offers_normal_gate_proof_without_writing(self):

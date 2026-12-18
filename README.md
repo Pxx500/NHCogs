@@ -37,4 +37,25 @@ The combined extension also provides shared technical error reporting. See the
 ```
 
 
+## Message menus
+
+Right-click a server message and open **Apps**. Both panels require Manage Messages
+and are visible only to the moderator who opens them.
+
+- **Moderation** opens [evidence and punishment controls](NHCogs/honeypot/README.md#review-and-manual-punishment)
+- **Achievements** opens [achievement and Gate actions](NHCogs/nhmisc/README.md#achievements-message-menu)
+
+After installing or reloading NHCogs, the bot owner can check `[p]slash list`.
+Disable any of the previous message commands that are still enabled, enable the new
+menus and sync once. Run each applicable command separately.
+
+```ini
+[p]slash disable Punish message
+[p]slash disable "Grant achievements" message
+[p]slash disable Stargate message
+[p]slash enable Moderation message
+[p]slash enable Achievements message
+[p]slash sync
+```
+
 https://www.youtube.com/watch?v=3TNpOD6bov8&t=83s
