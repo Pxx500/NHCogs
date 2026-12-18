@@ -431,10 +431,12 @@ Paste up to 20 different emoji together or separated by spaces. You can mix Unic
 | `[p]nhmod reactions channel` | List channels and channel commands |
 | `[p]nhmod reactions channel add <channel or ID>` | Add a text channel |
 | `[p]nhmod reactions channel remove <channel or ID>` | Remove a channel, including a deleted channel by ID |
-| `[p]nhmod reactions alert` | Show the threshold and alert commands. Private channels also show the destination and flag emoji |
+| `[p]nhmod reactions alert` | Show alert thresholds and commands. Private channels also show the destination, flag emoji and repost emoji |
 | `[p]nhmod reactions alert channel <channel\|clear>` | In a private channel, choose a private text channel for alerts or use `clear` to turn them off |
-| `[p]nhmod reactions alert threshold [count]` | Show or set the number of people needed for an alert (minimum 1, default 10) |
+| `[p]nhmod reactions alert threshold [count]` | Show or set the number of people needed for a flag alert (minimum 1, default 10) |
+| `[p]nhmod reactions alert repost-threshold [count]` | Show or set the number of people needed for a repost alert (minimum 1, default 10) |
 | `[p]nhmod reactions alert emoji <emoji>` | Choose one Unicode or server emoji that flags a message |
+| `[p]nhmod reactions alert repost <emoji\|clear>` | Choose a different Unicode or server emoji for reposts or use `clear` to turn off repost alerts |
 | `[p]nhmod reactions emoji` | Show the current reaction order and editing commands |
 | `[p]nhmod reactions emoji set <emoji...>` | Replace the list in the order entered |
 | `[p]nhmod reactions emoji list` | Show the current reaction order |
@@ -446,7 +448,11 @@ The bot reacts after phrase and gallery filtering. It skips messages from all bo
 
 To flag posts for review, choose an alert channel and a flag emoji. For example, run `[p]nhmod reactions alert channel #auto-mod` and `[p]nhmod reactions alert emoji 🚩`. When automatic reactions are on, the bot watches only the configured reaction channels. By default, 10 distinct people flagging the same message trigger one alert with its link. For example, `[p]nhmod reactions alert threshold 5` sends the alert on the fifth flag. Normal and super reactions from the same person count once. The bot needs the server reaction events intent and permission to send messages in the alert channel. Alerts mention no one.
 
-With moderation cases active, moderators with Manage Messages can review alerts in the configured private alert channel. **Mark as valid** records the reviewer on the alert and closes it. **Mark as false positive** also opens a private preview of the members, post and reason. Choose **Warn all** within 60 seconds or **Skip warnings** to leave just the verdict. The review buttons work across restarts.
+To let members report a repost, run `[p]nhmod reactions alert repost 🔁`. Repost alerts are off until you choose an emoji. By default, when 10 distinct people mark a post as a repost, the bot sends a link to the private alert channel. Use `[p]nhmod reactions alert repost-threshold 5` to change this to five people. To have the bot add 🔁 to new posts, include it in the full list you pass to `[p]nhmod reactions emoji set`.
+
+The bot counts flags and reposts separately for 72 hours after a post is published. Each post can trigger one alert of each type, even across restarts. The bot checks the age from the message ID before fetching the post. It removes expired alert records on startup and once an hour. After cleanup, use `[p]warnflags <message_link>` with the original post link to review flags. Repost alerts only notify moderators.
+
+With moderation cases active, moderators with Manage Messages can review flag alerts in the configured private alert channel. **Mark as valid** records the reviewer on the alert and closes it. **Mark as false positive** also opens a private preview of the members, post and reason. Choose **Warn all** within 60 seconds or **Skip warnings** to leave just the verdict. The review buttons work across restarts.
 
 After **Warn all**, the bot updates the original alert with the number of warnings issued and any skipped members, then removes the preview. This also applies when you reply to an alert with `[p]warnflags`. If no warnings were issued or the bot could not update the alert, the preview explains what happened. When you use a post link directly, the result stays on the preview.
 

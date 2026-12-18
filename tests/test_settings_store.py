@@ -16,6 +16,7 @@ from unittest import mock
 from tests.githubtickets_loader import isolated_githubtickets_modules
 from tests.harness import _isolated_honeypot_modules
 from tests.test_forum_autopin import FakeConfigRoot, FakeGuild, make_support
+from tests.test_nhmoderation_cog import loaded_nhmoderation
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -94,7 +95,7 @@ class SettingsStoreTests(unittest.IsolatedAsyncioTestCase):
         )
         with closing(sqlite3.connect(db_path)) as conn:
             version = conn.execute("PRAGMA user_version").fetchone()[0]
-        self.assertEqual(version, 5)
+        self.assertEqual(version, 6)
         with closing(sqlite3.connect(db_path)) as conn:
             tables = {
                 row[0]
@@ -153,7 +154,67 @@ class SettingsStoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await demo.guild_from_id(7).enabled())
         with closing(sqlite3.connect(db_path)) as conn:
             version = conn.execute("PRAGMA user_version").fetchone()[0]
-        self.assertEqual(version, 5)
+        self.assertEqual(version, 6)
+
+    async def test_v5_alerts_become_numeric_flags_and_keep_their_own_threshold(self) -> None:
+        path = self.path / "settings.sqlite"
+        with closing(sqlite3.connect(path)) as conn:
+            _SETTINGS_STORE_MOD.apply_migrations(conn, _SETTINGS_STORE_MOD.MIGRATIONS[:5], label="test")
+            conn.execute("INSERT INTO reaction_presets VALUES (10, 1, '[20]', '[]', 21, '🚩', 4)")
+            conn.executemany("INSERT INTO reaction_alerts VALUES (?, ?)", [(10, 30), (11, 40)])
+            conn.commit()
+        store = SettingsStore(self.path)
+        settings = (await store.load_reaction_presets())[10]
+        self.assertEqual(settings, _SETTINGS_STORE_MOD.ReactionPresetSettings(
+            True, frozenset({20}), (), 21, "🚩", 4, None, 10,
+        ))
+        self.assertFalse(await store.claim_reaction_alert(10, 30))
+        self.assertTrue(await store.claim_reaction_alert(10, 30, repost=True))
+        with closing(sqlite3.connect(path)) as conn:
+            self.assertEqual(conn.execute(
+                "SELECT guild_id, message_id, alert_type, typeof(alert_type) FROM reaction_alerts ORDER BY 1, 2, 3"
+            ).fetchall(), [(10, 30, 0, "integer"), (10, 30, 1, "integer"), (11, 40, 0, "integer")])
+            with self.assertRaises(sqlite3.IntegrityError):
+                conn.execute("INSERT INTO reaction_alerts VALUES (10, 30, 2)")
+
+    async def test_pruning_removes_both_alert_types_across_guilds_and_reuses_the_connection(self) -> None:
+        store = SettingsStore(self.path)
+        store.open()
+        self.addCleanup(store.close)
+        await store.initialize()
+        with store._db.connection() as conn:
+            original = conn
+        for gid in (10, 11):
+            for message_id in (30, 31):
+                for repost in (False, True):
+                    await store.claim_reaction_alert(gid, message_id, repost=repost)
+        await store.prune_reaction_alerts(31)
+        await store.prune_reaction_alerts(31)
+        for gid in (10, 11):
+            for repost in (False, True):
+                self.assertFalse(await store.has_reaction_alert(gid, 30, repost=repost))
+                self.assertTrue(await store.has_reaction_alert(gid, 31, repost=repost))
+        with store._db.connection() as conn:
+            self.assertIs(conn, original)
+
+    async def test_retrying_one_reaction_alert_keeps_the_other_type_claimed(self) -> None:
+        store = SettingsStore(self.path)
+        store.open()
+        self.addCleanup(store.close)
+        await store.initialize()
+        self.assertTrue(await store.claim_reaction_alert(10, 30))
+        self.assertTrue(await store.claim_reaction_alert(10, 30, repost=True))
+        self.assertFalse(await store.claim_reaction_alert(10, 30, repost=True))
+        await store.clear_reaction_alerts(10, 30, repost=True)
+        self.assertTrue(await store.has_reaction_alert(10, 30))
+        self.assertFalse(await store.has_reaction_alert(10, 30, repost=True))
+        self.assertTrue(await store.claim_reaction_alert(10, 30, repost=True))
+        await store.clear_reaction_alerts(10, 30)
+        self.assertTrue(await store.has_reaction_alert(10, 30, repost=True))
+        self.assertTrue(await store.claim_reaction_alert(11, 31, repost=True))
+        await store.clear_reaction_alerts(10)
+        self.assertFalse(await store.has_reaction_alert(10, 30, repost=True))
+        self.assertTrue(await store.has_reaction_alert(11, 31, repost=True))
 
     async def test_crud_defaults_nested_keys_context_editing_and_persistence(self) -> None:
         store = SettingsStore(self.path)
@@ -417,7 +478,7 @@ class Stage3ACogMigrationTests(unittest.IsolatedAsyncioTestCase):
     async def test_nhmoderation_and_message_triggers_share_settings_store_and_migrate_from_red_config(
         self,
     ) -> None:
-        with _isolated_honeypot_modules(self.path):
+        with loaded_nhmoderation() as module:
             discord_mod = sys.modules["discord"]
             redbot_core = sys.modules["redbot.core"]
             discord_mod.DiscordException = type("DiscordException", (Exception,), {})
@@ -428,7 +489,7 @@ class Stage3ACogMigrationTests(unittest.IsolatedAsyncioTestCase):
             redbot_core.commands.Range = type(
                 "Range", (), {"__class_getitem__": classmethod(lambda cls, item: int)}
             )
-            NHModeration = importlib.import_module("NHCogs.nhmoderation.nhmoderation").NHModeration
+            NHModeration = module.NHModeration
             IsolatedSettingsStore = importlib.import_module("NHCogs.settings_store").SettingsStore
             MessageTriggers = importlib.import_module("NHCogs.trigger.cog").MessageTriggers
             rules_mod = importlib.import_module("NHCogs.trigger.rules")

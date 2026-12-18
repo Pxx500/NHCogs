@@ -50,6 +50,13 @@ def parse_reaction_order(guild: discord.Guild, text: str) -> tuple[str, ...]:
     return tuple(order)
 
 
+def parse_alert_emoji(guild: discord.Guild, text: str) -> str:
+    order = parse_reaction_order(guild, text)
+    if len(order) != 1:
+        raise commands.UserFeedbackCheckFailure(catalog_text("nhmoderation.reactions_alert_emoji.choose_one"))
+    return order[0]
+
+
 def can_seed_reactions(channel: discord.abc.GuildChannel, member: discord.Member | None) -> bool:
     if member is None:
         return False
@@ -106,7 +113,10 @@ async def flaggers(bot, message: discord.Message, token: str, *, threshold: int 
     key = emoji_key(token)
     voters: set[int] = set()
     for reaction in message.reactions:
-        if emoji_key(str(reaction.emoji)) != key or (threshold is not None and reaction.count < threshold):
+        if emoji_key(str(reaction.emoji)) != key:
+            continue
+        # Skip the voter lookup when even the upper bound is below the threshold
+        if threshold is not None and reaction.count - reaction.me - reaction.me_burst < threshold:
             continue
         for kind, count in ((discord.ReactionType.normal, reaction.normal_count),
                             (discord.ReactionType.burst, reaction.burst_count)):

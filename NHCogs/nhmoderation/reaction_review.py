@@ -286,7 +286,7 @@ async def alert_post(cog, guild, alert):
             raise commands.UserFeedbackCheckFailure(text("reviewed"))
     post = parse_post(guild, link, settings.alert_emoji)
     if not await cog._settings_store.has_reaction_alert(guild.id, post.message_id):
-        raise commands.UserFeedbackCheckFailure(text("invalid"))
+        raise commands.UserFeedbackCheckFailure(text("alert_expired"))
     return replace(post, alert_id=alert.id)
 
 
