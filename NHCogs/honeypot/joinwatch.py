@@ -451,6 +451,11 @@ async def _apply_joinwatch_assignment_actions_locked(
             incident=data,
         )
         await joinwatch_state.delete_pending_assignment(cog, guild, member_id)
+        if data.get("captcha_enabled"):
+            await cog._joinwatch_verification.invite_after_assignment(
+                member, role, data, expires_at,
+                ban_on_expiry=_expiry_action(guild_settings, data) is JoinwatchAutoRoleActionOption.BAN,
+            )
         await joinwatch_publication.publish_joinwatch_incident(
             cog,
             guild,
@@ -893,7 +898,7 @@ async def _on_member_join_locked(cog, member: discord.Member, *, raid_join=False
                                 "apply_at": now.isoformat(),
                             }
                         },
-                        pending_roles={},
+                        pending_roles={member_key: active_incident} if active_incident else {},
                     )
                     await _apply_joinwatch_assignment_actions(
                         cog,

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import unittest
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -169,7 +170,76 @@ def _make_runtime(honeypot, *, random_delay: bool):
     )
 
 
+def _captcha_channel(runtime):
+    channel = SimpleNamespace(
+        guild=runtime.guild, id=602, send=mock.AsyncMock(),
+        overwrites_for=lambda _: SimpleNamespace(view_channel=None, read_message_history=None),
+    )
+    runtime.guild.get_channel = {601: runtime.alert_channel, 602: channel}.get
+    runtime.cog.config.guild(runtime.guild).all.return_value.update(
+        captcha_channel=602, captcha_panel_channel_id=602, captcha_panel_message_id=702,
+    )
+    return channel
+
+
+@contextmanager
+def _without_captcha_rendering_or_staff_alerts(honeypot, cog):
+    with (
+        mock.patch.object(cog._joinwatch_verification.preparation, "request"),
+        mock.patch.object(honeypot.discord.utils, "format_dt", lambda value, style: value.isoformat(), create=True),
+        mock.patch.object(honeypot.joinwatch.joinwatch_publication, "publish_joinwatch_incident"),
+    ):
+        yield
+
+
 class JoinwatchRejoinTests(unittest.IsolatedAsyncioTestCase):
+    async def test_captcha_invites_on_immediate_application_and_rejoin_with_the_same_deadline(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
+            runtime = _make_runtime(honeypot, random_delay=False)
+            channel = _captcha_channel(runtime)
+            cog = runtime.cog
+            config = cog.config.guild(runtime.guild).all.return_value
+            config.update(joinwatch_captcha_enabled=True, joinwatch_alert_enabled=False, joinwatch_auto_role_action="ban")
+            with _without_captcha_rendering_or_staff_alerts(honeypot, cog):
+                await cog.on_member_join(runtime.member)
+                channel.send.assert_awaited_once()
+                deadline = datetime.fromisoformat(runtime.pending_roles["200"]["expires_at"])
+                self.assertEqual(runtime.pending_assignments, {})
+                await cog.on_member_join(runtime.member)
+                channel.send.assert_awaited_once()
+                runtime.member.roles.clear()
+                await cog.on_member_join(runtime.member)
+            self.assertEqual(channel.send.await_count, 2)
+            self.assertEqual(runtime.member.add_roles.await_count, 2)
+            for call in channel.send.await_args_list:
+                self.assertEqual(call.args[0], f"<@200>, please use Verify in this channel before the deadline "
+                                 f"(<t:{int(deadline.timestamp())}:R>) to avoid a ban")
+                self.assertEqual(call.kwargs["delete_after"], 25)
+                mentions = call.kwargs["allowed_mentions"]
+                self.assertEqual(mentions.users, [runtime.member])
+                self.assertFalse(mentions.roles or mentions.everyone or mentions.replied_user)
+
+    async def test_raid_worker_and_immediate_restore_send_one_rejoin_invitation(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
+            runtime = _make_runtime(honeypot, random_delay=False)
+            channel = _captcha_channel(runtime)
+            cog, member = runtime.cog, runtime.member
+            groups = honeypot.JoinwatchGroups(cog)
+            runtime.pending_roles["200"] = {
+                "role_id": runtime.role.id, "incident_id": "raid-check", "source": "raid",
+                "expires_at": (member.joined_at + timedelta(hours=1)).isoformat(),
+                "applied_at": (member.joined_at - timedelta(hours=1)).isoformat(),
+                "verification_state": "active", "captcha_enabled": True,
+            }
+            with _without_captcha_rendering_or_staff_alerts(honeypot, cog):
+                await groups._admit_raid_member(runtime.guild, member.id, channel, runtime.role, 1)
+                channel.send.assert_not_awaited()
+                await cog.on_member_join(member)
+                await groups._admit_raid_member(runtime.guild, member.id, channel, runtime.role, 1)
+            member.add_roles.assert_awaited_once()
+            channel.send.assert_awaited_once()
+            self.assertIn("to avoid a ban", channel.send.await_args.args[0])
+
     async def test_solved_rejoin_does_not_restore_timer_punishment(self):
         for random_delay in (False, True):
             with self.subTest(random_delay=random_delay), TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
@@ -230,10 +300,12 @@ class JoinwatchRejoinTests(unittest.IsolatedAsyncioTestCase):
                 await owner.close()
 
     async def test_join_alert_does_not_offer_captcha_without_enrollment(self):
-        for reason in ("autorole_disabled", "protected", "missing_permission"):
+        for reason in ("autorole_disabled", "protected", "missing_permission", "dry_run"):
             with self.subTest(reason=reason), TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
                 runtime = _make_runtime(honeypot, random_delay=False)
                 config = await runtime.cog.config.guild(runtime.guild).all()
+                channel = _captcha_channel(runtime)
+                config["dry_run"] = reason == "dry_run"
                 config["joinwatch_captcha_enabled"] = True
                 config["joinwatch_auto_role_enabled"] = reason != "autorole_disabled"
                 runtime.cog._is_protected_member = mock.AsyncMock(return_value=reason == "protected")
@@ -247,6 +319,7 @@ class JoinwatchRejoinTests(unittest.IsolatedAsyncioTestCase):
                     mock.patch.object(runtime.cog._joinwatch_verification.preparation, "request"),
                 ):
                     await runtime.cog.on_member_join(runtime.member)
+                channel.send.assert_not_awaited()
                 self.assertEqual(runtime.pending_assignments, {})
                 self.assertEqual(runtime.pending_roles, {})
                 runtime.member.add_roles.assert_not_awaited()
@@ -261,6 +334,7 @@ class JoinwatchRejoinTests(unittest.IsolatedAsyncioTestCase):
                     runtime.cog.bot.guilds = [runtime.guild]
                     config = await runtime.cog.config.guild(runtime.guild).all()
                     config["joinwatch_captcha_enabled"] = captcha_enabled
+                    channel = _captcha_channel(runtime)
                     with (
                         mock.patch.object(honeypot.discord, "Embed", _Embed),
                         mock.patch.object(
@@ -274,11 +348,16 @@ class JoinwatchRejoinTests(unittest.IsolatedAsyncioTestCase):
                         mock.patch.object(runtime.cog._joinwatch_verification.preparation, "request"),
                     ):
                         await runtime.cog.on_member_join(runtime.member)
+                        channel.send.assert_not_awaited()
                         runtime.pending_assignments["200"]["apply_at"] = (
                             datetime.now(timezone.utc) - timedelta(minutes=1)
                         ).isoformat()
                         await honeypot.joinwatch.joinwatch_auto_role_loop(runtime.cog)
+                        await honeypot.joinwatch.joinwatch_auto_role_loop(runtime.cog)
 
+                    self.assertEqual(channel.send.await_count, int(captcha_enabled))
+                    if captcha_enabled:
+                        self.assertNotIn("ban", channel.send.await_args.args[0])
                     self.assertIn(runtime.role, runtime.member.roles)
                     self.assertIn("200", runtime.pending_roles)
                     runtime.alert_channel.send.assert_awaited_once()
@@ -292,6 +371,30 @@ class JoinwatchRejoinTests(unittest.IsolatedAsyncioTestCase):
                             [field.value for field in fields if field.name == "CAPTCHA:"],
                             ["Awaiting verification"] if captcha_enabled else [],
                         )
+
+    async def test_invitation_failure_does_not_reschedule_a_successful_restriction(self):
+        for failure in ("forbidden", "inaccessible", "moved"):
+            with self.subTest(failure=failure), TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
+                runtime = _make_runtime(honeypot, random_delay=False)
+                channel = _captcha_channel(runtime)
+                cog = runtime.cog
+                cog._record_operational_failure = mock.AsyncMock()
+                config = cog.config.guild(runtime.guild).all.return_value
+                config["joinwatch_captcha_enabled"] = True
+                if failure == "forbidden":
+                    channel.send.side_effect = honeypot.discord.HTTPException("denied")
+                elif failure == "inaccessible":
+                    channel.overwrites_for = lambda _: SimpleNamespace(view_channel=False, read_message_history=None)
+                else:
+                    config["captcha_panel_channel_id"] = 603
+                with _without_captcha_rendering_or_staff_alerts(honeypot, cog):
+                    await cog.on_member_join(runtime.member)
+                self.assertEqual(channel.send.await_count, int(failure == "forbidden"))
+                self.assertEqual(runtime.pending_assignments, {})
+                self.assertTrue(runtime.pending_roles["200"]["captcha_enabled"])
+                runtime.member.add_roles.assert_awaited_once()
+                cog._record_operational_failure.assert_awaited_once()
+                self.assertEqual(cog._record_operational_failure.await_args.args[1], "joinwatch_invitation")
 
     async def test_delayed_first_application_counts_once_after_early_rejoin_then_restore(self):
         with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
@@ -361,9 +464,10 @@ class JoinwatchRejoinTests(unittest.IsolatedAsyncioTestCase):
                     "expires_at": deadline, "failures": 1, "stage": 1,
                     "captcha_enabled": True,
                 }
-                runtime.cog._joinwatch_verification = None
-                with mock.patch.object(honeypot.joinwatch.joinwatch_publication, "publish_joinwatch_incident", mock.AsyncMock()), mock.patch.object(honeypot.discord.utils, "format_dt", lambda value, style: value.isoformat(), create=True):
+                channel = _captcha_channel(runtime)
+                with _without_captcha_rendering_or_staff_alerts(honeypot, runtime.cog):
                     await runtime.cog.on_member_join(runtime.member)
+                channel.send.assert_awaited_once()
                 self.assertIn(runtime.role, runtime.member.roles)
                 entry = runtime.pending_roles["200"]
                 self.assertEqual(entry["incident_id"], "wave")

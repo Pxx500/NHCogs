@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import discord
 from redbot.core import commands
 from redbot.core.utils.chat_formatting import pagify
@@ -157,7 +159,7 @@ async def send_invitation(cog, channel, member, deadline, *, ban_on_expiry=True)
             delete_after=INVITATION_LIFETIME_SECONDS,
             allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=[member], replied_user=False),
         )
-    except discord.HTTPException:
+    except (discord.HTTPException, discord.RateLimited, OSError, asyncio.TimeoutError):
         return False
     return True
 

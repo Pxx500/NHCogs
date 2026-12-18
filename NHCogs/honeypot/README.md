@@ -85,7 +85,7 @@ Destinations are independent. Module-specific setters update the same settings a
 | `[p]honeypot channels daily-stats [channel\|clear]` | Public daily summaries |
 | `[p]honeypot channels manual-evidence [channel\|clear]` | Private manual evidence |
 | `[p]honeypot channels joinwatch [channel\|clear]` | JoinWatch alerts |
-| `[p]honeypot channels captcha [channel\|clear]` | CAPTCHA panel and wave invitations |
+| `[p]honeypot channels captcha [channel\|clear]` | CAPTCHA panel and verification invitations |
 | `[p]honeypot channels captcha-log [channel\|clear]` | Private CAPTCHA audit destination |
 | `[p]honeypot channels bait-role [channel\|clear]` | Bait-role notifications |
 | `[p]honeypot channels gif-debug [channel\|clear]` | GIF diagnostics |
@@ -187,7 +187,7 @@ Group: `[p]honeypot captcha`. Its bare invocation shows command syntax and, in a
 
 | Command | What it does |
 |---|---|
-| `[p]honeypot captcha channel [channel\|clear]` | Set the ordinary text channel for Verify and wave invitations |
+| `[p]honeypot captcha channel [channel\|clear]` | Set the ordinary text channel for Verify and verification invitations |
 | `[p]honeypot captcha logchannel [channel\|clear]` | Set a private moderator audit destination |
 | `[p]honeypot captcha panel` | Explicitly publish or refresh one persistent Verify panel |
 | `[p]captcha <user ID or mention> [more users...]` | Require verification for one or more current members from any server channel where the moderator has Manage Messages. The bot pings each newly enrolled member in the CAPTCHA channel and deletes that invitation after 25 seconds. The configured JoinWatch timer sets the verification deadline. Passing lifts the restriction from this check. Expiry triggers a ban even if the automatic JoinWatch action is kick or none. Existing checks and verified members are skipped. The target must be able to access the verification channel |
@@ -196,6 +196,8 @@ Group: `[p]honeypot captcha`. Its bare invocation shows command syntax and, in a
 | `[p]honeypot captcha resolve <member> <reason>` | Accept the member and settle only their JoinWatch restriction, recording the moderator and reason |
 
 New CAPTCHA and group sources are off after installation. Installation doesn't publish a panel, import history, start a wave, or change the account-age limit. Tests and the panel work without enabling automatic enrollment. Configure the role through `[p]honeypot joinwatch autorole role`, the CAPTCHA channel and private log, then publish the panel. `doctor` checks the configured role, channel access, bot permissions, and panel. Run controlled account tests before wider activation. Daily statistics use the existing destination without another enable switch.
+
+When JoinWatch applies a role that requires CAPTCHA, it pings the member in the CAPTCHA channel and shows the verification deadline. The invitation disappears after 25 seconds. Delayed assignments wait until the role is applied. Restoring a role after a rejoin sends a fresh invitation for the existing check. A live group match also sends an invitation if it enables CAPTCHA on an existing restriction. Repeated matches, test checks and roles assigned by hand in Discord don't send invitations. If a ping fails, the bot records the issue and the check stays active.
 
 The participant uses Verify without Manage Messages. An active JoinWatch timer grants access, including timers created before CAPTCHA was added, not merely possession of the role. New timers are activated after successful role application. Pending role assignments don't grant access to CAPTCHA. Each attempt has two independently generated shape-counting questions, displayed as lossless WebP images in embeds, and six numbered answers per question. The second question replaces the same private reply. Once verification lifts the restriction, the private task is deleted without a separate success message. Errors and remaining restrictions stay visible. An incorrect answer ends the full attempt. One more attempt starts both questions again. After two failed attempts, the participant must DM a moderator. The existing ban deadline continues. No Help button or automatic attempt reset is provided. Infrastructure failures don't consume attempts.
 
