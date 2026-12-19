@@ -216,7 +216,9 @@ async def delete_message(
 
     for attempt in range(1, attempts + 1):
         try:
-            await for_bot(bot).run(priority, message.delete)
+            await for_bot(bot).delete_message(
+                priority, message, reason=discord_text("audit.message_delete.honeypot"),
+            )
             return DeleteResult(DeleteStatus.DELETED, attempt, None)
         except discord.NotFound as error:
             return DeleteResult(DeleteStatus.ALREADY_GONE, attempt, _bounded_error(error))

@@ -58,6 +58,7 @@ class DetectionPurgeTests(DetectionPipelineTestCase):
                     id=message.channel.id,
                     fetch_message=mock.AsyncMock(return_value=message),
                     get_partial_message=lambda message_id: SimpleNamespace(
+                        id=message_id,
                         delete=cached_delete
                     ),
                 )
@@ -176,7 +177,7 @@ class DetectionPurgeTests(DetectionPipelineTestCase):
                     message.id,
                 )
 
-                retried_message = SimpleNamespace(delete=mock.AsyncMock())
+                retried_message = SimpleNamespace(id=message.id, delete=mock.AsyncMock())
                 source_channel = SimpleNamespace(
                     id=message.channel.id,
                     fetch_message=mock.AsyncMock(return_value=retried_message),
@@ -335,6 +336,7 @@ class DetectionPurgeTests(DetectionPipelineTestCase):
         cached_delete = mock.AsyncMock(side_effect=error)
         cached_channel = SimpleNamespace(
             get_partial_message=lambda message_id: SimpleNamespace(
+                id=message_id,
                 delete=cached_delete
             )
         )

@@ -36,7 +36,7 @@ class SourceDeleteHandlerTests(unittest.IsolatedAsyncioTestCase):
                     deleted_message_ids.append(40)
 
                 async def fetch_message(message_id):
-                    return SimpleNamespace(delete=delete_message)
+                    return SimpleNamespace(id=message_id, delete=delete_message)
 
                 channel = SimpleNamespace(fetch_message=fetch_message)
                 guild = SimpleNamespace(
@@ -190,7 +190,7 @@ class SourceDeleteHandlerTests(unittest.IsolatedAsyncioTestCase):
                         raise exception_type(message)
 
                     async def fetch_message(message_id):
-                        return SimpleNamespace(delete=delete_message)
+                        return SimpleNamespace(id=message_id, delete=delete_message)
 
                     channel = SimpleNamespace(fetch_message=fetch_message)
                     guild = SimpleNamespace(
@@ -264,7 +264,7 @@ class SourceDeleteHandlerTests(unittest.IsolatedAsyncioTestCase):
                         return None
 
                     async def fetch_message(message_id):
-                        return SimpleNamespace(delete=delete_message)
+                        return SimpleNamespace(id=message_id, delete=delete_message)
 
                     channel = SimpleNamespace(fetch_message=fetch_message)
                     guild = SimpleNamespace(
@@ -367,7 +367,7 @@ class SourceDeleteHandlerTests(unittest.IsolatedAsyncioTestCase):
                         return None
 
                     async def fetch_message(message_id):
-                        return SimpleNamespace(delete=delete_message)
+                        return SimpleNamespace(id=message_id, delete=delete_message)
 
                     channel = SimpleNamespace(fetch_message=fetch_message)
                     guild = SimpleNamespace(

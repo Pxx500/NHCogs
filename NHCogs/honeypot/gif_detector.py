@@ -319,7 +319,9 @@ async def _record_http_failure(cog: Any, message: Any, action: str, error: Excep
 
 async def _delete_message(cog: Any, message: Any, action: str) -> str:
     try:
-        await for_bot(cog.bot).run(Priority.ENFORCEMENT, message.delete)
+        await for_bot(cog.bot).delete_message(
+            Priority.ENFORCEMENT, message, reason=discord_text("audit.message_delete.gif"),
+        )
     except discord.NotFound:
         return "already_missing"
     except discord.HTTPException as error:

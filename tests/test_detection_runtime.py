@@ -374,7 +374,7 @@ class CaptureAttachmentTests(unittest.IsolatedAsyncioTestCase):
 
 class DeleteMessageTests(unittest.IsolatedAsyncioTestCase):
     async def test_success_reports_attempt_used(self):
-        message = SimpleNamespace(delete=mock.AsyncMock(return_value=None))
+        message = SimpleNamespace(id=70, delete=mock.AsyncMock(return_value=None))
         result = await delete_message(SimpleNamespace(), message, priority=Priority.ENFORCEMENT)
         self.assertEqual(result.status, DeleteStatus.DELETED)
         self.assertEqual(result.attempts, 1)
@@ -385,24 +385,28 @@ class DeleteMessageTests(unittest.IsolatedAsyncioTestCase):
     async def test_not_found_and_forbidden_are_terminal(self):
         for error, status in ((NotFound("gone"), DeleteStatus.ALREADY_GONE), (Forbidden("no"), DeleteStatus.FORBIDDEN)):
             with self.subTest(status=status):
-                message = SimpleNamespace(delete=mock.AsyncMock(side_effect=error))
+                message = SimpleNamespace(id=70, delete=mock.AsyncMock(side_effect=error))
                 sleep = mock.AsyncMock()
-                result = await delete_message(SimpleNamespace(), message, priority=Priority.ENFORCEMENT, attempts=3, sleep=sleep)
+                bot = SimpleNamespace()
+                result = await delete_message(bot, message, priority=Priority.ENFORCEMENT, attempts=3, sleep=sleep)
+                self.assertIsNone(await detection_runtime.for_bot(bot).deletions.reason(message.id))
                 self.assertEqual(result.status, status)
                 self.assertEqual(result.attempts, 1)
                 self.assertIn(type(error).__name__, result.error)
                 sleep.assert_not_awaited()
 
     async def test_transient_http_errors_retry_and_sleep_only_between_attempts(self):
-        message = SimpleNamespace(delete=mock.AsyncMock(side_effect=[HTTPException("one"), HTTPException("two"), None]))
+        message = SimpleNamespace(id=70, delete=mock.AsyncMock(side_effect=[HTTPException("one"), HTTPException("two"), None]))
         sleep = mock.AsyncMock()
-        result = await delete_message(SimpleNamespace(), message, priority=Priority.ENFORCEMENT, attempts=3, retry_delay=0.125, sleep=sleep)
+        bot = SimpleNamespace()
+        result = await delete_message(bot, message, priority=Priority.ENFORCEMENT, attempts=3, retry_delay=0.125, sleep=sleep)
+        self.assertEqual(await detection_runtime.for_bot(bot).deletions.reason(message.id), "Honeypot · enforcement")
         self.assertEqual(result.status, DeleteStatus.DELETED)
         self.assertEqual(result.attempts, 3)
         self.assertEqual(sleep.await_args_list, [mock.call(0.125), mock.call(0.125)])
 
     async def test_exhausted_transient_failure_is_structured_and_bounded(self):
-        message = SimpleNamespace(delete=mock.AsyncMock(side_effect=HTTPException("x" * 1_000)))
+        message = SimpleNamespace(id=70, delete=mock.AsyncMock(side_effect=HTTPException("x" * 1_000)))
         sleep = mock.AsyncMock()
         result = await delete_message(SimpleNamespace(), message, priority=Priority.ENFORCEMENT, attempts=2, retry_delay=0, sleep=sleep)
         self.assertEqual(result.status, DeleteStatus.TRANSIENT_FAILURE)
@@ -419,11 +423,11 @@ class DeleteMessageTests(unittest.IsolatedAsyncioTestCase):
                 message.delete.assert_not_awaited()
 
     async def test_unexpected_exception_propagates(self):
-        message = SimpleNamespace(delete=mock.AsyncMock(side_effect=RuntimeError("bug")))
+        message = SimpleNamespace(id=70, delete=mock.AsyncMock(side_effect=RuntimeError("bug")))
         with self.assertRaisesRegex(RuntimeError, "bug"):
             await delete_message(SimpleNamespace(), message, priority=Priority.ENFORCEMENT)
 
     async def test_cancellation_propagates(self):
-        message = SimpleNamespace(delete=mock.AsyncMock(side_effect=asyncio.CancelledError()))
+        message = SimpleNamespace(id=70, delete=mock.AsyncMock(side_effect=asyncio.CancelledError()))
         with self.assertRaises(asyncio.CancelledError):
             await delete_message(SimpleNamespace(), message, priority=Priority.ENFORCEMENT)

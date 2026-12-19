@@ -290,12 +290,16 @@ async def _delete_detection_case_publications(cog, guild_id: int, case_id: str) 
             continue
         try:
             legacy_message = await for_bot(cog.bot).run(Priority.BACKGROUND, legacy_channel.fetch_message, message_id)
-            await for_bot(cog.bot).run(Priority.BACKGROUND, legacy_message.delete)
+            await for_bot(cog.bot).delete_message(
+                Priority.BACKGROUND, legacy_message, reason=discord_text("audit.message_delete.maintenance"),
+            )
         except discord.NotFound:
             pass
     if summary is not None:
         try:
-            await for_bot(cog.bot).run(Priority.BACKGROUND, summary.delete)
+            await for_bot(cog.bot).delete_message(
+                Priority.BACKGROUND, summary, reason=discord_text("audit.message_delete.maintenance"),
+            )
         except discord.NotFound:
             pass
 
@@ -821,7 +825,9 @@ async def _retry_detection_orphan_publications(cog) -> None:
             continue
         try:
             message = await for_bot(cog.bot).run(Priority.BACKGROUND, channel.fetch_message, message_id)
-            await for_bot(cog.bot).run(Priority.BACKGROUND, message.delete)
+            await for_bot(cog.bot).delete_message(
+                Priority.BACKGROUND, message, reason=discord_text("audit.message_delete.maintenance"),
+            )
         except discord.NotFound:
             pass
         except discord.HTTPException as error:

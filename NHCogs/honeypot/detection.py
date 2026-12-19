@@ -1381,7 +1381,9 @@ async def _delete_cached_message_ref(cog, guild: discord.Guild, user_id: int, re
     if not callable(get_partial_message):
         return False
     try:
-        await for_bot(cog.bot).run(Priority.BACKGROUND, get_partial_message(ref.message_id).delete)
+        await for_bot(cog.bot).delete_message(
+            Priority.BACKGROUND, get_partial_message(ref.message_id), reason=discord_text("audit.message_delete.purge"),
+        )
         await cog._message_registry.forget(ref.message_id)
         return True
     except discord.NotFound:

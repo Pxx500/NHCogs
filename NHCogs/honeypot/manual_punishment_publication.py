@@ -291,7 +291,9 @@ async def create_private_audit(
     except (discord.HTTPException, OSError):
         for message in reversed(published):
             try:
-                await admission.run(Priority.ENFORCEMENT, message.delete)
+                await admission.delete_message(
+                    Priority.ENFORCEMENT, message, reason=discord_text("audit.message_delete.maintenance"),
+                )
             except discord.HTTPException:
                 pass
         raise
@@ -349,7 +351,9 @@ async def finalize_private_audit(
         )
         messages.append(message)
     for message in messages[len(chunks) :]:
-        await for_bot(bot).run(Priority.REPLY, message.delete)
+        await for_bot(bot).delete_message(
+            Priority.REPLY, message, reason=discord_text("audit.message_delete.maintenance"),
+        )
     audit.text_parts = tuple(messages[1 : len(chunks)])
 
 

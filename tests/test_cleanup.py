@@ -89,6 +89,10 @@ class CleanupOrchestrationTests(unittest.IsolatedAsyncioTestCase):
                 )
                 cog._message_registry.forget_many.assert_awaited_once_with((101, 102))
                 ctx.message.delete.assert_awaited_once()
+                deletions = cleanup.for_bot(ctx.bot).deletions
+                self.assertEqual(await deletions.reason(frozenset({101, 102})), "Cleanup · managed messages")
+                self.assertEqual(await deletions.reason(999), "Cleanup · managed messages")
+                self.assertIsNone(await deletions.reason(101))
                 self.assertEqual((result.requested, result.selected), (2, 2))
                 self.assertEqual((result.deleted, result.failed), (2, 0))
                 self.assertEqual(

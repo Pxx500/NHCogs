@@ -26,9 +26,15 @@ Use [`for_bot(bot)`](discord_admission.py) to get the shared scheduler. Get it f
 | Acknowledge an interaction | `interaction.response.defer(...)`, `interaction.response.send_modal(...)` or `send_interaction_reply(interaction, ...)` |
 | Send an interaction follow-up | `send_followup(interaction, ...)` |
 | Post to a channel | `gate.send_message(priority, channel, ...)` |
+| Delete a message or partial message | `gate.delete_message(priority, message, reason=label)` |
+| Delete a batch in one channel | `gate.delete_batch(priority, channel, messages, reason=label, audit_reason=reason)` |
 | Post after a live check, or reply to a particular message | `gate.run_message(priority, channel_id, operation, ...)` |
 | Serialize calls on another shared route | `gate.run_scoped(priority, (route, resource_id), operation, ...)` |
 | Run a P0 request or a call without a shared scope | `gate.run(priority, operation, ...)` |
+
+Use the deletion helpers for moderation actions. Pass a short, fixed label from the English catalog. Keep message text, matched phrases and moderator notes out of the label. For a batch, `audit_reason` goes to Discord separately. Pass `allowed` when permissions need a fresh check at admission.
+
+The scheduler tracks in-flight deletes and keeps up to 1,024 successful requests in memory for 30 seconds. The audit listener matches a single message ID or the full set of IDs for a bulk event. It waits up to two seconds when the gateway arrives first. New callers need no audit listener or storage changes.
 
 The [reply helpers](command_reply.py) handle the active Red context. Initial interaction responses and deferrals use the interaction transport immediately. Follow-ups use P1 capacity and Discord's webhook limits. `send_private_reply` checks the current channel and caller after waiting. Check access before reading sensitive data as well.
 

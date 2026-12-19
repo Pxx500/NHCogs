@@ -616,7 +616,9 @@ class ManualPunishmentController:
             return
 
         try:
-            await for_bot(self.cog.bot).run(Priority.ENFORCEMENT, source_message.delete)
+            await for_bot(self.cog.bot).delete_message(
+                Priority.ENFORCEMENT, source_message, reason=discord_text("audit.message_delete.manual"),
+            )
         except discord.HTTPException:
             await self._finalize_audit(
                 source_message,

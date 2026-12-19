@@ -411,7 +411,9 @@ class NHModeration(commands.Cog):
                 self._gallery_waiters.discard(waiter)
             if not self._can_delete_after_gallery_delay(message):
                 return False
-        await self._delete_moderated_message(message, "delete message without gallery media")
+        await self._delete_moderated_message(
+            message, "delete message without gallery media", catalog_text("audit.message_delete.gallery"),
+        )
         return True
 
     def _can_delete_after_gallery_delay(self, message: discord.Message) -> bool:
@@ -699,15 +701,15 @@ class NHModeration(commands.Cog):
     async def _filter_message(self, message: discord.Message) -> bool:
         if not self._matches_filter(message):
             return False
-        await self._delete_moderated_message(message, "delete filtered message")
+        await self._delete_moderated_message(message, "delete filtered message", catalog_text("audit.message_delete.filter"))
         return True
 
-    async def _delete_moderated_message(self, message: discord.Message, action: str) -> None:
+    async def _delete_moderated_message(self, message: discord.Message, action: str, reason: str) -> None:
         guild = message.guild
         if guild is None:
             return
         try:
-            await for_bot(self.bot).run(Priority.ENFORCEMENT, message.delete)
+            await for_bot(self.bot).delete_message(Priority.ENFORCEMENT, message, reason=reason)
         except discord.NotFound:
             pass
         except (discord.Forbidden, discord.HTTPException) as error:

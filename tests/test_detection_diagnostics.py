@@ -1291,6 +1291,7 @@ class DetectionDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
                 )
                 thread = SimpleNamespace(delete=mock.AsyncMock())
                 summary = SimpleNamespace(
+                    id=60,
                     fetch_thread=mock.AsyncMock(return_value=thread),
                     delete=mock.AsyncMock(),
                 )
@@ -1332,6 +1333,7 @@ class DetectionDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
                     )
                 )
                 summary = SimpleNamespace(
+                    id=60,
                     fetch_thread=mock.AsyncMock(return_value=thread),
                     delete=mock.AsyncMock(),
                 )

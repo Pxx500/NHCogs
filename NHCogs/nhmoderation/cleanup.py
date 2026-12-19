@@ -59,20 +59,13 @@ def _is_stale_batch_error(error: discord.HTTPException) -> bool:
     return getattr(error, "status", None) == HTTP_BAD_REQUEST
 
 
-async def _delete_if_allowed(allowed, operation, /, *args, **kwargs) -> bool:
-    if allowed is not None and not allowed():
-        return False
-    await operation(*args, **kwargs)
-    return True
-
-
 async def _delete_individually(bot, registry, messages, allowed) -> tuple[int, int, int]:
     deleted = missing = failed = 0
     for record, partial in messages:
         try:
-            if not await for_bot(bot).run_scoped(
-                Priority.BACKGROUND, ("delete-message", record.channel_id),
-                _delete_if_allowed, allowed, partial.delete,
+            if not await for_bot(bot).delete_message(
+                Priority.BACKGROUND, partial, scope=("delete-message", record.channel_id),
+                reason=discord_text("audit.message_delete.cleanup"), allowed=allowed,
             ):
                 break
         except discord.NotFound:
@@ -109,10 +102,9 @@ async def _delete_channel_records(
         batch = records[offset : offset + BULK_DELETE_LIMIT]
         messages = tuple((record, get_partial_message(record.message_id)) for record in batch)
         try:
-            if not await for_bot(bot).run_scoped(
-                Priority.BACKGROUND, ("bulk-delete", channel.id),
-                _delete_if_allowed, allowed, delete_messages,
-                tuple(partial for _, partial in messages), reason=DELETE_REASON,
+            if not await for_bot(bot).delete_batch(
+                Priority.BACKGROUND, channel, (partial for _, partial in messages),
+                reason=discord_text("audit.message_delete.cleanup"), audit_reason=DELETE_REASON, allowed=allowed,
             ):
                 break
         except discord.NotFound:
@@ -136,7 +128,7 @@ async def _delete_channel_records(
 
 async def _delete_invocation(bot, registry, message) -> None:
     try:
-        await for_bot(bot).run(Priority.BACKGROUND, message.delete)
+        await for_bot(bot).delete_message(Priority.BACKGROUND, message, reason=discord_text("audit.message_delete.cleanup"))
     except discord.NotFound:
         await registry.forget(message.id)
     except (discord.Forbidden, discord.HTTPException):

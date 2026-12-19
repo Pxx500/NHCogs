@@ -75,6 +75,12 @@ class DirectCalls(ast.NodeVisitor):
 
     def visit_Call(self, node):
         method = node.func
+        if (isinstance(method, ast.Attribute) and method.attr in {"run", "run_scoped", "run_message"}
+                and (self.path.startswith("honeypot/") or self.path in {"nhmoderation/cleanup.py", "nhmoderation/nhmoderation.py"})):
+            for arg in node.args:
+                if (isinstance(arg, ast.Attribute) and arg.attr in {"delete", "delete_messages"}
+                        and ast.unparse(arg.value) != "thread"):
+                    self.calls.append((f"{self.path}:use delete_message or delete_batch for {ast.unparse(arg)}", node.lineno))
         if isinstance(method, ast.Attribute) and method.attr in REST_METHODS:
             receiver = method.value
             if isinstance(receiver, ast.Call):

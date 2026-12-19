@@ -80,9 +80,68 @@ def start_for_bot(bot):
         fresh._busy = gate._busy.copy()
         fresh._background_tasks = gate._background_tasks
         fresh._next_start = gate._next_start
+        fresh.deletions = gate.deletions
         gate._successor = fresh
         return fresh
     return for_bot(bot)
+
+
+class MessageDeletions:
+    """Correlate gateway events with admitted deletes on this bot's event loop."""
+
+    TTL = 30
+    LIMIT = 1024
+    WAIT = 2
+
+    def __init__(self):
+        self._pending = {}
+        self._confirmed = OrderedDict()
+
+    def _expire(self, loop):
+        while self._confirmed:
+            expires, _ = next(iter(self._confirmed.values()))
+            if expires > loop.time():
+                loop.call_at(expires, self._expire, loop)
+                return
+            self._confirmed.popitem(last=False)
+
+    async def execute(self, key, reason, allowed, operation, /, *args, **kwargs):
+        if allowed is not None and not allowed():
+            return False
+        loop = asyncio.get_running_loop()
+        # Concurrent attempts can race. Only a successful request owns the event.
+        pending = self._pending.setdefault(key, set())
+        done = loop.create_future()
+        pending.add(done)
+        try:
+            await operation(*args, **kwargs)
+            expires = loop.time() + self.TTL
+            if not self._confirmed:
+                loop.call_at(expires, self._expire, loop)
+            self._confirmed[key] = (expires, reason)
+            self._confirmed.move_to_end(key)
+            if len(self._confirmed) > self.LIMIT:
+                self._confirmed.popitem(last=False)
+            return True
+        finally:
+            pending.remove(done)
+            if not pending:
+                del self._pending[key]
+            done.set_result(None)
+
+    def pending(self, key):
+        return key in self._pending
+
+    async def reason(self, key: int | frozenset[int]) -> str | None:
+        """A bulk request only explains the matching bulk event, never a single delete."""
+        if pending := self._pending.get(key):
+            # The gateway can beat the REST response. Never cancel a delete on timeout.
+            await asyncio.wait(pending.copy(), timeout=self.WAIT)
+        confirmed = self._confirmed.get(key)
+        if confirmed is None:
+            return None
+        expires, reason = confirmed
+        return reason if expires > asyncio.get_running_loop().time() else None
 
 
 class DiscordAdmission:
@@ -112,6 +171,7 @@ class DiscordAdmission:
         self._waiting_tasks = {}
         self._closed = False
         self._successor = None
+        self.deletions = MessageDeletions()
         self._sync_streak = 0
 
     def close(self):
@@ -318,6 +378,21 @@ class DiscordAdmission:
 
     async def send_message(self, priority, channel, /, *args, **kwargs):
         return await self.run_message(priority, channel.id, channel.send, *args, **kwargs)
+
+    async def delete_message(self, priority, message, /, *, reason, scope=None, allowed=None):
+        args = (self.deletions.execute, message.id, reason, allowed, message.delete)
+        if scope is not None:
+            return await self.run_scoped(priority, scope, *args)
+        return await self.run(priority, *args)
+
+    async def delete_batch(self, priority, channel, messages, /, *, reason, audit_reason, allowed=None):
+        messages = tuple(messages)
+        # discord.py uses the single-message endpoint for a one-item batch
+        key = messages[0].id if len(messages) == 1 else frozenset(message.id for message in messages)
+        return await self.run_scoped(
+            priority, ("bulk-delete", channel.id), self.deletions.execute, key, reason, allowed,
+            channel.delete_messages, messages, reason=audit_reason,
+        )
 
     async def run(self, priority, operation, /, *args, **kwargs):
         return await self._run(priority, None, operation, args, kwargs)
