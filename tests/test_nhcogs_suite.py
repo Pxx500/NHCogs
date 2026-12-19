@@ -258,6 +258,22 @@ class FakeBot:
 
 
 class NHCogsSuiteTests(unittest.IsolatedAsyncioTestCase):
+    async def test_live_update_from_scheduler_without_deletion_tracking_loads_on_first_try(self):
+        with load_suite_module() as suite:
+            bot = FakeBot()
+            previous = suite.discord_admission.DiscordAdmission()
+            del previous.deletions
+            previous.close()
+            bot._nh_discord_admission = previous
+
+            await suite.setup(bot)
+
+            current = suite.discord_admission.for_bot(bot)
+            self.assertIs(previous._successor, current)
+            self.assertIsNone(await current.deletions.reason(42))
+            self.assertIn("NHModeration", bot.cogs)
+            self.assertIn("Honeypot", bot.cogs)
+
     async def test_nhmisc_startup_failure_does_not_disable_custom_commands(self):
         for phase in ("construct", "cog_load", "before", "after"):
             with self.subTest(phase=phase), load_suite_module() as suite:

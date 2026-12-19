@@ -35,7 +35,7 @@ Use [`for_bot(bot)`](discord_admission.py) to get the shared scheduler. Get it f
 
 Use the deletion helpers for channel messages. Select a `DeletionReason` from `discord_admission`. Everyone who can read the deletion log sees that label. Bulk requests send the same label to Discord. Keep message text, matched phrases and moderator notes out of the label. Pass `allowed` when permissions need a fresh check at admission.
 
-The scheduler tracks in-flight deletes and keeps up to 1,024 successful requests in memory for 30 seconds. The audit listener matches a single message ID or the full set of IDs for a bulk event. It waits up to two seconds when the gateway arrives first. New callers need no audit listener or storage changes.
+The bot tracks in-flight deletes across scheduler reloads and keeps up to 1,024 successful requests in memory for 30 seconds. The audit listener matches a single message ID or the full set of IDs for a bulk event. It waits up to two seconds when the gateway arrives first. New callers need no audit listener or storage changes.
 
 The [reply helpers](command_reply.py) handle the active Red context. Initial interaction responses and deferrals use the interaction transport immediately. Follow-ups use P1 capacity and Discord's webhook limits. `send_private_reply` checks the current channel and caller after waiting. Check access before reading sensitive data as well.
 
