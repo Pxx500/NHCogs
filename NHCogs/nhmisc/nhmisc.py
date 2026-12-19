@@ -7,7 +7,7 @@ import logging
 import math
 import re
 import time
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Iterable
 from contextlib import AsyncExitStack, nullcontext
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
@@ -44,6 +44,7 @@ from .achievement_definitions import (
 )
 from .achievement_store import (
     AchievementDefinition,
+    AchievementKind,
     AchievementProfile,
     AchievementStore,
     GateProofConflict,
@@ -348,13 +349,13 @@ def _parse_gate_proof_targets(targets: str, *, line_number: int) -> tuple[int, .
 def _parse_historical_batch(
     content: str, guild_id: int, definitions: tuple[AchievementDefinition, ...],
 ) -> tuple[dict[int, list[StargateProof]], dict[int, dict[AchievementDefinition, int]]]:
-    lines = content.splitlines()
+    lines = [(number, line) for number, line in enumerate(content.splitlines(), start=1) if line.strip()]
     gate_count = 0
-    for line in lines:
+    for _, line in lines:
         if not _GATE_PROOF_BATCH_LINE.fullmatch(line):
             break
         gate_count += 1
-    entries = _parse_gate_proof_batch("\n".join(lines[:gate_count]), expected_guild_id=guild_id)
+    entries = _parse_gate_proof_lines(lines[:gate_count], expected_guild_id=guild_id)
     if not entries or any(entry.user_id is None for entry in entries):
         raise ValueError(discord_text('nhmisc_achievements.use_one_line_per_gate_gate_number'))
     grouped = {}
@@ -363,9 +364,13 @@ def _parse_historical_batch(
             StargateProof(entry.ordinal, entry.source_channel_id, entry.source_message_id)
         )
 
-    grantable = {definition.key: definition for definition in definitions if definition.grantable}
+    grantable = {
+        definition.key: definition
+        for definition in definitions
+        if definition.kind is AchievementKind.BOOLEAN and definition.grantable
+    }
     totals = {}
-    for number, line in enumerate(lines[gate_count:], start=gate_count + 1):
+    for number, line in lines[gate_count:]:
         tokens = line.split()
         awards = []
         for token in tokens:
@@ -411,10 +416,15 @@ def _parse_gate_proof_batch(
     lines = content.splitlines()
     if not lines or re.match(r"\d+ ", lines[0]) is None:
         return None
+    return _parse_gate_proof_lines(enumerate(lines, start=1), expected_guild_id=expected_guild_id)
 
+
+def _parse_gate_proof_lines(
+    lines: Iterable[tuple[int, str]], *, expected_guild_id: int,
+) -> tuple[GateProofBatchEntry, ...]:
     entries = []
     assignments: set[tuple[int | None, int]] = set()
-    for line_number, line in enumerate(lines, start=1):
+    for line_number, line in lines:
         match = _GATE_PROOF_BATCH_LINE.fullmatch(line)
         if match is None:
             raise ValueError(

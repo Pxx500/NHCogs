@@ -259,7 +259,7 @@ a new correction message through the normal Gate increment action.
 
 A player or moderator can post the historical batch in one message. A moderator then chooses **Apps → Achievements → Restore historical Gates** on that message. Each Gate line contains the recorded Gate number, the original completion message link, and one or more explicit member IDs. The action requires Manage Messages and a configured private moderation log.
 
-Below the Gate lines, paste the exact key from `[p]achievement list` once for each award earned. Separate keys with spaces or line breaks. A moderator can share the keys players need.
+Below the Gate lines, paste the exact key from `[p]achievement list` once for each award earned. Separate keys with spaces or line breaks. The historical import ignores blank lines. A moderator can share the keys players need.
 
 ```text
 3 https://discord.com/channels/123/456/789 111111111111111111

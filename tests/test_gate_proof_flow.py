@@ -12,6 +12,32 @@ from tests.test_gatecount import nhmisc
 
 
 class GateProofBatchParserTests(unittest.TestCase):
+    def test_historical_batch_ignores_blank_lines_around_and_between_entries(self):
+        solo = nhmisc.SOLO_GATER_DEFINITION
+        gates = "1 https://discord.com/channels/1/20/30 10\n \t\n2 https://discord.com/channels/1/20/31 10"
+        grouped, totals = nhmisc._parse_historical_batch(
+            f"\n{gates}\n\nsolo_gater\n\t\nsolo_gater\n\n", 1, (solo,),
+        )
+        self.assertEqual(grouped[10], [nhmisc.StargateProof(1, 20, 30), nhmisc.StargateProof(2, 20, 31)])
+        self.assertEqual(totals, {10: {solo: 2}})
+        with self.assertRaisesRegex(ValueError, "line 2"):
+            nhmisc._parse_gate_proof_batch(gates, expected_guild_id=1)
+        with self.assertRaises(ValueError):
+            nhmisc._parse_historical_batch("\n \t\n", 1, (solo,))
+
+    def test_historical_batch_reports_original_line_numbers_after_blank_lines(self):
+        prefix = "\n1 https://discord.com/channels/1/20/30 10\n\n"
+        with self.assertRaisesRegex(ValueError, "line 4"):
+            nhmisc._parse_historical_batch(prefix + "2 https://discord.com/channels/1/20/31 bad", 1, ())
+        with self.assertRaisesRegex(ValueError, "Line 4"):
+            nhmisc._parse_historical_batch(prefix + "unknown", 1, ())
+
+    def test_historical_batch_rejects_repeatable_kind_even_when_grantable(self):
+        solo = nhmisc.SOLO_GATER_DEFINITION
+        repeatable = replace(solo, kind=nhmisc.AchievementKind.REPEATABLE, grantable=True)
+        with self.assertRaisesRegex(ValueError, "Line 2"):
+            nhmisc._parse_historical_batch("3 https://discord.com/channels/1/20/30 10\nsolo_gater", 1, (repeatable,))
+
     def test_pasted_keys_count_across_spaces_and_lines_even_with_identical_titles(self):
         solo = nhmisc.SOLO_GATER_DEFINITION
         other = replace(solo, key="achievement_123", role_id=None)
@@ -710,7 +736,7 @@ class GateProofEntryPointTests(unittest.IsolatedAsyncioTestCase):
             await store.bind_role(1, quest.key, role_id=77, user_ids=())
             roles[77] = SimpleNamespace(id=77, position=1, managed=False)
             member.roles = [roles[nhmisc.GATE_TIER_ROLE_IDS[1]]]
-            message.content = f"3 https://discord.com/channels/1/30/50 10\n{quest.key}\n{quest.key}"
+            message.content = f"3 https://discord.com/channels/1/30/50 10\n\n{quest.key}\n{quest.key}\n\n"
             cog._authorized_gate_role_edits = {}
             member.remove_roles = mock.AsyncMock()
             await cog._restore_historical_gates_action(interaction, message)
