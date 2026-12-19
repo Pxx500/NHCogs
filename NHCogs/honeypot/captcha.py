@@ -1,4 +1,4 @@
-"""Shape-count challenges and bounded, off-loop image preparation."""
+"""CAPTCHA questions and bounded, off-loop image preparation."""
 
 from __future__ import annotations
 
@@ -11,6 +11,10 @@ from dataclasses import dataclass, field
 from PIL import Image, ImageDraw, ImageFont
 
 from NHCogs.messages import message as discord_text
+
+from . import captcha_hell
+
+TEST_MODES = {captcha_hell.FLAG: captcha_hell}
 
 SHAPES = ("triangles", "circles", "squares")
 
@@ -44,7 +48,35 @@ def generate_challenge() -> dict:
     return {"target": target, "count": count, "answer": answer, "tiles": tiles}
 
 
+def mode_for(descriptor):
+    if "tiles" in descriptor:
+        return None
+    return next((mode for mode in TEST_MODES.values() if mode.matches(descriptor)), None)
+
+
+async def test_challenges(mode, *, previous=None, count=2):
+    if mode is None:
+        return [generate_challenge() for _ in range(count)]
+    return await asyncio.to_thread(mode.generate, previous, count)
+
+
+def question_index(entry):
+    """Custom tests keep a rolling pair. Shape checks store a fixed pair per round."""
+    return 0 if entry.get("test") and mode_for(entry["challenge"][0]) else entry["stage"]
+
+
+async def advance_test(current, *, last):
+    """Promote the prepared question, retaining at most one future question."""
+    upcoming = current[1]
+    if last:
+        return [upcoming]
+    following = await test_challenges(mode_for(upcoming), previous=upcoming, count=1)
+    return [upcoming, *following]
+
+
 def render_challenge(descriptor: dict) -> CaptchaQuestion:
+    if mode := mode_for(descriptor):
+        return CaptchaQuestion(*mode.render(descriptor))
     image = Image.new("RGB", (900, 620), "#f4f6fa")
     draw = ImageDraw.Draw(image)
     font = ImageFont.load_default(size=30)
@@ -79,6 +111,12 @@ def render_challenge(descriptor: dict) -> CaptchaQuestion:
     return CaptchaQuestion(prompt, output.getvalue())
 
 
+def _render_batch(descriptors, first):
+    if first is None:
+        return tuple(render_challenge(item) for item in descriptors)
+    return (first, *(render_challenge(item) for item in descriptors[1:]))
+
+
 class CaptchaPreparation:
     """A fixed worker pool with bounded queued work and ready-image cache."""
 
@@ -87,7 +125,7 @@ class CaptchaPreparation:
         self._worker_count = workers
         self._workers: list[asyncio.Task] = []
         self._pending: dict[tuple, asyncio.Event] = {}
-        self._ready: OrderedDict[tuple, tuple[CaptchaQuestion, CaptchaQuestion]] = OrderedDict()
+        self._ready: OrderedDict[tuple, tuple[CaptchaQuestion, ...]] = OrderedDict()
         self._errors: set[tuple] = set()
         self._discarded: set[tuple] = set()
         self._cache_size = cache_size
@@ -98,10 +136,17 @@ class CaptchaPreparation:
     def closed(self) -> bool:
         return self._closed
 
-    def request(self, key: tuple, descriptors: list[dict], *, priority: int = 1) -> bool:
+    def request(self, key: tuple, descriptors: list[dict], *, priority: int = 1, first: CaptchaQuestion | None = None) -> bool:
         if self._closed:
             return False
-        if key in self._ready or key in self._pending:
+        if first is not None:
+            # The displayed board stays available even if prefetch cannot run.
+            self._remember(key, (first,))
+            if len(descriptors) == 1:
+                return True
+        elif key in self._ready:
+            return True
+        if key in self._pending:
             return True
         if self._queue.full():
             return False
@@ -110,10 +155,16 @@ class CaptchaPreparation:
         self._sequence += 1
         self._errors.discard(key)
         self._pending[key] = asyncio.Event()
-        self._queue.put_nowait((priority, self._sequence, key, descriptors))
+        self._queue.put_nowait((priority, self._sequence, key, descriptors, first))
         return True
 
-    def get(self, key: tuple) -> tuple[CaptchaQuestion, CaptchaQuestion] | None:
+    def _remember(self, key: tuple, questions: tuple[CaptchaQuestion, ...]) -> None:
+        self._ready[key] = questions
+        self._ready.move_to_end(key)
+        while len(self._ready) > self._cache_size:
+            self._ready.popitem(last=False)
+
+    def get(self, key: tuple) -> tuple[CaptchaQuestion, ...] | None:
         value = self._ready.get(key)
         if value is not None:
             self._ready.move_to_end(key)
@@ -139,20 +190,17 @@ class CaptchaPreparation:
 
     async def _work(self) -> None:
         while True:
-            _, _, key, descriptors = await self._queue.get()
+            _, _, key, descriptors, first = await self._queue.get()
             try:
                 rendered = await asyncio.to_thread(
-                    lambda descriptors=descriptors: tuple(
-                        render_challenge(item) for item in descriptors
-                    )
+                    _render_batch, descriptors, first
                 )
                 if key in self._discarded:
                     continue
-                self._ready[key] = rendered
-                while len(self._ready) > self._cache_size:
-                    self._ready.popitem(last=False)
+                self._remember(key, rendered)
             except Exception:
-                self._errors.add(key)
+                if key not in self._discarded:
+                    self._errors.add(key)
             finally:
                 self._pending.pop(key).set()
                 self._discarded.discard(key)

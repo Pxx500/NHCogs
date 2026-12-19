@@ -2259,10 +2259,10 @@ class Honeypot(commands.Cog):
     async def captcha_panel(self, ctx: commands.Context) -> None:
         return await captcha_commands.panel(self, ctx)
 
-    @captcha.command(name="test", usage="<member> [count]", ignore_extra=False)
+    @captcha.command(name="test", usage=captcha_commands.TEST_USAGE, ignore_extra=False)
     @message_doc("honeypot.help.captcha_test")
-    async def captcha_test(self, ctx: commands.Context, member: discord.Member, count: int = 1) -> None:
-        return await captcha_commands.test(self, ctx, member, count)
+    async def captcha_test(self, ctx: commands.Context, member: discord.Member, count: str = "1", mode: str = "") -> None:
+        return await captcha_commands.test(self, ctx, member, count, mode)
 
     @captcha.command(name="status", usage="<member>")
     @message_doc("honeypot.help.captcha_status")

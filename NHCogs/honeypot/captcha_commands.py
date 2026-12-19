@@ -13,6 +13,7 @@ from NHCogs.command_reply import expire_message, send_private_reply, send_reply
 from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as discord_text
 
+from .captcha import TEST_MODES
 from .captcha_views import (
     INVITATION_LIFETIME_SECONDS,
     PANEL_TEXT,
@@ -189,7 +190,23 @@ async def require(cog, ctx, member_id, *others):
         await send(ctx, page, allowed_mentions=discord.AllowedMentions.none())
 
 
-async def test(cog, ctx, member, count: int = 1) -> None:
+TEST_USAGE = "<member> [count]"
+if TEST_MODES:
+    TEST_USAGE += f" [{'|'.join(TEST_MODES)}]"
+
+
+async def test(cog, ctx, member, count="1", mode="") -> None:
+    if count in TEST_MODES and not mode:
+        count, mode = "1", count
+    test_mode = TEST_MODES.get(mode)
+    if (mode and test_mode is None) or (isinstance(count, str) and not count.isdecimal()):
+        raise commands.UserFeedbackCheckFailure(
+            discord_text("honeypot_captcha.commands.test_usage", prefix=ctx.clean_prefix, usage=TEST_USAGE)
+        )
+    try:
+        count = int(count)
+    except ValueError:
+        raise commands.UserFeedbackCheckFailure(discord_text("honeypot_captcha.commands.positive_count")) from None
     if count < 1:
         raise commands.UserFeedbackCheckFailure(discord_text("honeypot_captcha.commands.positive_count"))
     if member.bot:
@@ -198,23 +215,25 @@ async def test(cog, ctx, member, count: int = 1) -> None:
     if await cog._is_protected_member(member):
         await send_reply(ctx,
             discord_text("honeypot_captcha.commands.this_member_is_protected_from_restrictions_but"),
-            view=CaptchaPracticeView(cog, ctx.guild.id, member.id, test_count=count),
+            view=CaptchaPracticeView(cog, ctx.guild.id, member.id, test_count=count, test_mode=test_mode),
             allowed_mentions=discord.AllowedMentions.none(),
         )
         return
-    result = await cog._joinwatch_verification.enroll_test(member, moderator_id=ctx.author.id, count=count)
+    result = await cog._joinwatch_verification.enroll_test(member, moderator_id=ctx.author.id, count=count, test_mode=test_mode)
     descriptions = {
         "active": discord_text("honeypot_captcha.commands.this_member_already_has_an_active_check"),
         "pending": discord_text("honeypot_captcha.commands.this_member_has_a_pending_role_assignment"),
         "ambiguous": discord_text("honeypot_captcha.commands.this_member_already_has_a_restriction_outside"),
         "unavailable": discord_text("honeypot_captcha.commands.the_test_can_t_start_check_the"),
         "protected": discord_text("honeypot_captcha.commands.this_member_is_now_protected_from_restrictions"),
-        "preparing": discord_text("honeypot_captcha.commands.test_check_registered_the_member_can_use"),
+        "preparing": discord_text("honeypot_captcha.commands.test_not_started"),
         "enrolled": discord_text("honeypot_captcha.commands.test_registered", count=reprlib.repr(count)),
         "question": discord_text("honeypot_captcha.commands.test_check_ready_the_member_can_use"),
         "complete": discord_text("honeypot_captcha.commands.test_check_ready_the_member_can_use"),
         "dry_run": discord_text("honeypot_captcha.commands.test_is_in_dry_run_mode_no"),
     }
+    if result.status == "enrolled" and test_mode:
+        descriptions["enrolled"] = test_mode.registered(reprlib.repr(count))
     await send_reply(ctx, descriptions.get(result.status, discord_text("honeypot_captcha.commands.the_test_couldn_t_be_started")), allowed_mentions=discord.AllowedMentions.none())
 
 
