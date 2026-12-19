@@ -854,7 +854,7 @@ class GateIncrementReviewCallbackTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(events[0], "defer")
             interaction.response.defer.assert_awaited_once_with(
                 ephemeral=True,
-                thinking=True,
+                thinking=False,
             )
         finally:
             task.cancel()

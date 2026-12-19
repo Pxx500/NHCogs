@@ -187,29 +187,20 @@ only in their highest Gate tier, and tiers with no members are still displayed. 
 count is labeled with a non-pinging role mention. This command can be used by any
 server member.
 
-## Stargate message menu
+## Achievements message menu
 
-Choose **Apps → Stargate** on a completion message or historical batch. Only the
-moderator who opens the menu sees its three buttons. Each opens a review for that message.
+Right-click a message and choose **Apps → Achievements**. The private panel links to
+that message and shows its author. Choose **Grant achievements**, **Increment Gate roles**,
+**Add Gate Proof** or **Restore historical Gates** to review the action in the same panel.
+Only the moderator who opened it can use it, and each action requires Manage Messages.
 
-After updating and reloading the cog, disable any former Gate message commands still
-marked as enabled in `[p]slash list`. For an installation with both proof and increment
-enabled, run each of these commands separately:
-
-```text
-[p]slash disable "Add Gate Proof" message
-[p]slash disable "Increment Gate roles" message
-[p]slash enable Stargate message
-[p]slash sync
-```
-
-If `Restore historical Gates` was also enabled as a message command, disable it before
-enabling `Stargate`.
+The bot owner can enable the message menu with `[p]slash enable Achievements message`.
+See [message menu setup](../../README.md#message-menus) for the full update and sync steps.
 
 ## Gate Increment
 
 ```ini
-Apps → Stargate → Increment Gate roles
+Apps → Achievements → Increment Gate roles
 ```
 
 Use the completion message's Apps menu to review a one-tier Gate increment for its
@@ -266,14 +257,26 @@ a new correction message through the normal Gate increment action.
 
 ## Restore historical Gates
 
-Paste the historical batch into a moderator channel, then choose **Apps → Stargate → Restore historical Gates** on that message. Each line contains the recorded Gate number, the original completion message link, and one or more explicit member IDs. The review lists each member's stored count, resulting count and proofs to attach. Confirm the batch once. The action requires Manage Messages and a configured private moderation log.
+A player or moderator can post the historical batch in one message. A moderator then chooses **Apps → Achievements → Restore historical Gates** on that message. Each Gate line contains the recorded Gate number, the original completion message link, and one or more explicit member IDs. The action requires Manage Messages and a configured private moderation log.
 
-The recorded number is cumulative. Restoring Gate 3 on an empty profile creates Gates 1 through 3 and attaches the supplied proof to Gate 3. Earlier Gates keep empty proofs unless the batch supplies their links. Higher existing counts and unrelated roles are preserved. Conflicting evidence, pending increments, gaps in existing numbering and unavailable members are reported individually. Reopen the same batch to retry a failed role update without adding another Gate. Solo Gater and Quest Master are granted separately.
+Below the Gate lines, paste the exact key from `[p]achievement list` once for each award earned. Separate keys with spaces or line breaks. The historical import ignores blank lines. A moderator can share the keys players need.
+
+```text
+3 https://discord.com/channels/123/456/789 111111111111111111
+solo_gater
+solo_gater
+```
+
+This restores three Gates and two Solo Gater awards on an empty profile. The link proves Gate 3 only. Gates 1 and 2 have no proof until you supply their links. Achievement totals are independent of individual Gates. If the member already has one Solo Gater award, the bot adds just one more and keeps the original proof. Higher counts and unrelated roles are preserved.
+
+Each key's count is the total for that member. When the batch includes several members, put the recipient IDs or mentions after the keys on each line. For example, `solo_gater solo_gater 111111111111111111 222222222222222222` requests two Solo Gater awards for each player. Both members must appear in the Gate lines. Unknown or non-grantable keys stop the import before review.
+
+Review the counts before confirming. The bot applies each member's Gate history and achievement totals together, then updates their roles. Conflicting evidence, pending increments, gaps in Gate numbering and unavailable members are reported individually. Reopen the same batch to retry a failed role update without duplicating awards.
 
 ## Add Gate Proof
 
 ```ini
-Apps → Stargate → Add Gate Proof
+Apps → Achievements → Add Gate Proof
 [p]achievement proof <message_link>
 ```
 
@@ -321,7 +324,7 @@ without the normal review and confirmation.
 [p]achievement
 /achievements [user]
 Apps → View achievements
-Apps → Grant achievements
+Apps → Achievements → Grant achievements
 [p]achievement proof <message_link>
 [p]achievement create <display name>
 [p]achievement list
@@ -346,7 +349,7 @@ the same `Send publicly` button and published attribution. Both are available to
 server member. Repeated achievements appear on one line with a count, for example
 `Quest Master ×2`. A single award shows just the name.
 
-The message Apps grant action uses the message author and mentions as its candidate
+The Grant achievements button uses the message author and mentions as its candidate
 list, then lets a moderator select up to 25 recipients and one or more achievements.
 Each new source message can award the same achievement again, including Solo Gater
 and custom achievements selected during a Gate increment. Using the same message in
@@ -375,7 +378,7 @@ stable keys required by these commands. Because keys are internal identifiers, `
 Gate without a proof link. It previews the first 20 affected members and attaches the full
 result as CSV, or as a ZIP when needed. The command requires a complete member cache and
 is unavailable in channels visible to `@everyone`. Attach missing proofs with
-`achievement proof <message_link>` or Apps → Stargate → Add Gate Proof.
+`achievement proof <message_link>` or Apps → Achievements → Add Gate Proof.
 
 Gate increments, proof attachments and revokes, achievement grants and revokes,
 achievement definition changes, and role binding changes are recorded in the configured

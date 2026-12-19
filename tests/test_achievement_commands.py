@@ -149,6 +149,7 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
         callback,
         *,
         ephemeral,
+        thinking=True,
     ):
         store_started = asyncio.Event()
         release_store = asyncio.Event()
@@ -183,7 +184,7 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(events[0], "defer")
             interaction.response.defer.assert_awaited_once_with(
                 ephemeral=ephemeral,
-                thinking=True,
+                thinking=thinking,
             )
         finally:
             task.cancel()
@@ -263,6 +264,7 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
                 source_message,
             ),
             ephemeral=True,
+            thinking=False,
         )
 
     async def test_achievement_profile_is_private_and_can_be_published_by_its_requester(self):
