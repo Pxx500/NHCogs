@@ -14,7 +14,7 @@ import discord
 from redbot.core import commands
 from redbot.core.utils.chat_formatting import pagify
 
-from NHCogs.command_reply import send_private_reply, send_reply
+from NHCogs.command_reply import INTERACTIVE_VIEW_TIMEOUT_SECONDS, send_private_reply, send_reply
 from NHCogs.discord_admission import DeletionReason, Priority, for_bot
 from NHCogs.messages import message as discord_text
 
@@ -102,7 +102,7 @@ class PunishmentDetailsModal(discord.ui.Modal):
         source_message: Any,
         selection: PunishmentSelection,
     ) -> None:
-        super().__init__(title=discord_text("honeypot_manual_punishment.commands_and_controls.punishment_details"), timeout=300)
+        super().__init__(title=discord_text("honeypot_manual_punishment.commands_and_controls.punishment_details"), timeout=INTERACTIVE_VIEW_TIMEOUT_SECONDS)
         self.controller = controller
         self.source_message = source_message
         self.selection = selection
@@ -153,7 +153,7 @@ class PunishmentActionView(discord.ui.View):
         moderator_id: int,
         roles: tuple[Any, ...],
     ) -> None:
-        super().__init__(timeout=300)
+        super().__init__(timeout=INTERACTIVE_VIEW_TIMEOUT_SECONDS)
         self.controller = controller
         self.source_message = source_message
         self.moderator_id = moderator_id

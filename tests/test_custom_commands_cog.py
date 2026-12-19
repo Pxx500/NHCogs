@@ -1509,7 +1509,7 @@ class CustomCommandsTimeoutTests(unittest.IsolatedAsyncioTestCase):
             (cog.DeleteConfirmationView(subject, command=command, opener_id=200), "expire custom command delete prompt"),
         ):
             with self.subTest(view=type(view).__name__):
-                self.assertEqual(view.timeout, 30)
+                self.assertEqual(view.timeout, 10 * 60)
                 failure = RuntimeError("message edit failed")
                 view.message = types.SimpleNamespace(
                     id=300, guild=types.SimpleNamespace(id=100), channel=types.SimpleNamespace(id=200),

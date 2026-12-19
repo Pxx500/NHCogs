@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import discord
 from redbot.core import commands
 
-from ..command_reply import send_interaction_reply
+from ..command_reply import INTERACTIVE_VIEW_TIMEOUT_SECONDS, send_interaction_reply
 from ..messages import message
 from .removal_commands import MAX_BAN_DAYS, parse_days, parse_user_id
 from .sanctions import MAX_POINTS
@@ -130,7 +130,7 @@ class StaffReplyForm(discord.ui.Modal):
 
 class CloseReportForm(discord.ui.Modal):
     def __init__(self, reports, report):
-        super().__init__(title=report_text("close_form", number=report["number"]), timeout=300)
+        super().__init__(title=report_text("close_form", number=report["number"]), timeout=INTERACTIVE_VIEW_TIMEOUT_SECONDS)
         self.reports = reports
         self.report = report
         self.outgoing = discord.ui.TextInput(
@@ -190,7 +190,7 @@ class ActionForm(discord.ui.Modal):
             title=report_text(
                 "action_title", action=report_text(action.kind), number=report["number"]
             ),
-            timeout=300,
+            timeout=INTERACTIVE_VIEW_TIMEOUT_SECONDS,
         )
         self.reports = reports
         self.report = report
@@ -296,7 +296,7 @@ class ActionForm(discord.ui.Modal):
 
 class ActionReview(discord.ui.View):
     def __init__(self, reports, report, action, moderator_id):
-        super().__init__(timeout=300)
+        super().__init__(timeout=INTERACTIVE_VIEW_TIMEOUT_SECONDS)
         self.reports = reports
         self.report = report
         self.action = action

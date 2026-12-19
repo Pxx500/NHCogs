@@ -33,14 +33,33 @@ class CaptchaViewTests(unittest.IsolatedAsyncioTestCase):
     async def test_completed_check_closes_prompt_but_remaining_restriction_is_explained(self):
         with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)):
             views = importlib.import_module("NHCogs.honeypot.captcha_views")
+            result = importlib.import_module("NHCogs.honeypot.joinwatch_verification").VerificationResult
             completed = interaction()
-            await views.show_result(object(), completed, SimpleNamespace(status="complete"))
+            await views.show_result(object(), completed, result("complete"))
             completed.delete_original_response.assert_awaited_once()
             completed.edit_original_response.assert_not_awaited()
             restricted = interaction()
-            await views.show_result(object(), restricted, SimpleNamespace(status="complete_restricted"))
+            await views.show_result(object(), restricted, result("complete_restricted"))
             restricted.delete_original_response.assert_not_awaited()
             self.assertIn("moderator", restricted.edit_original_response.await_args.kwargs["content"])
+
+    async def test_failed_test_explains_role_status_without_claiming_success(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)):
+            views = importlib.import_module("NHCogs.honeypot.captcha_views")
+            result = importlib.import_module("NHCogs.honeypot.joinwatch_verification").VerificationResult
+            for status, expected in (
+                ("complete", "removed"),
+                ("complete_restricted", "still applies"),
+                ("release_pending", "retry removal"),
+            ):
+                with self.subTest(status=status):
+                    click = interaction()
+                    await views.show_result(object(), click, result(status, test_failed=True))
+                    click.delete_original_response.assert_not_awaited()
+                    reply = click.edit_original_response.await_args.kwargs
+                    self.assertIn("failed", reply["content"].lower())
+                    self.assertIn(expected, reply["content"].lower())
+                    self.assertEqual(reply["view"] is not None, status == "release_pending")
 
     async def test_existing_verify_retry_and_answer_buttons_use_ready_cog_after_reload(self):
         with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
@@ -112,6 +131,45 @@ class CaptchaViewTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(result["embed"])
                 self.assertIn("attempts", result["content"])
                 self.assertIn("No restrictions", result["content"])
+
+    async def test_answer_retry_and_practice_buttons_allow_twenty_minutes(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)):
+            views = importlib.import_module("NHCogs.honeypot.captcha_views")
+            cog = object()
+            result = SimpleNamespace(session_id="test", stage=1)
+            for view in (
+                views.CaptchaQuestionView(cog, 10, 20, result),
+                views.CaptchaRetryView(cog, 10, 20),
+                views.CaptchaPracticeView(cog, 10, 20),
+            ):
+                with self.subTest(view=type(view).__name__):
+                    self.assertEqual(view.timeout, 20 * 60)
+            self.assertIsNone(views.VerifyPanelView(cog).timeout)
+
+    async def test_unloaded_cog_retires_question_after_removing_buttons(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)):
+            views = importlib.import_module("NHCogs.honeypot.captcha_views")
+            view = views.CaptchaQuestionView(object(), 10, 20, SimpleNamespace(session_id="test", stage=1))
+            click = interaction(cog=None)
+            await view.children[0].callback(click)
+            self.assertIsNone(click.edit_original_response.await_args.kwargs["view"])
+            self.assertTrue(view.stopped)
+
+    async def test_handler_error_retires_private_controls_but_keeps_verify_available(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)):
+            views = importlib.import_module("NHCogs.honeypot.captcha_views")
+            cog = SimpleNamespace(_support=mock.Mock())
+            panel = views.VerifyPanelView(cog)
+            practice = views.CaptchaPracticeView(cog, 10, 20, question=({}, None))
+            practice.upcoming = asyncio.create_task(asyncio.Event().wait())
+            for view in (views.CaptchaRetryView(cog, 10, 20), practice, panel):
+                with self.subTest(view=type(view).__name__):
+                    click = interaction(cog=cog)
+                    with self.assertLogs("red.Honeypot.captcha", level="ERROR"):
+                        await view.on_error(click, RuntimeError("test error"), view.children[0])
+                    self.assertIsNone(click.edit_original_response.await_args.kwargs["view"])
+                    self.assertEqual(view.stopped, view is not panel)
+            self.assertTrue(practice.upcoming.cancelled())
 
     async def test_verify_defers_before_loading_a_question(self):
         with TemporaryDirectory() as directory:

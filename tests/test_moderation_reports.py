@@ -1084,8 +1084,8 @@ class ReportsTests(unittest.IsolatedAsyncioTestCase):
         await self.reports.intake.receive(self.dm_message("confirmed second part"))
         self.assertIn("Messages 2 · Files 0", prompt.edit.await_args.kwargs["content"])
         await self.click(prompt.view, "preview", reply)
-        self.assertNotIn("5 minutes", prompt.content)
-        self.assertNotIn("5 minutes", self.dm_posts[-1].content)
+        self.assertNotIn("10 minutes", prompt.content)
+        self.assertNotIn("10 minutes", self.dm_posts[-1].content)
         await self.click(self.dm_posts[-1].view, "submit", reply)
         self.assertEqual(len(self.staff_posts), 2)
         self.assertIn("Staff response", self.staff_posts[0].embeds[0].description)
@@ -1167,7 +1167,8 @@ class ReportsTests(unittest.IsolatedAsyncioTestCase):
         first = self.reports.intake.sessions[self.reporter.id]
         initial_view = first.view
         original_deadline = first.deadline
-        first.deadline -= 295
+        self.assertAlmostEqual(original_deadline - asyncio.get_running_loop().time(), 10 * 60, delta=2)
+        first.deadline -= 595
         await self.reports.intake.receive(self.dm_message("activity before expiry"))
         self.assertGreater(first.deadline, original_deadline - 1)
         first.deadline = 0
@@ -1248,7 +1249,7 @@ class ReportsTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.reports.is_shortcut_source(message.id))
         self.assertEqual(ctx.send.await_args.args, ("Check your DMs to continue your report",))
         self.assertEqual(self.reports.intake.sessions[self.reporter.id].parts, [])
-        self.assertIn("5 minutes", self.dm_posts[-1].content)
+        self.assertIn("10 minutes", self.dm_posts[-1].content)
         self.assertEqual(self.destination_posts, [])
         self.reports.intake.delete_user(self.reporter.id)
         public_channel.permissions_for = lambda _: SimpleNamespace(manage_messages=False)
@@ -1468,8 +1469,8 @@ class ReportsTests(unittest.IsolatedAsyncioTestCase):
             await self.click(self.dm_posts[-1].view, "use_message", interaction)
             await self.click(self.dm_posts[-1].view, "report_other", interaction)
             await interaction.response.send_modal.await_args.args[0].on_submit(interaction)
-            self.assertIn("5 minutes", self.dm_posts[0].embed.description)
-            self.assertFalse(any("5 minutes" in (post.content or "") for post in self.dm_posts))
+            self.assertIn("10 minutes", self.dm_posts[0].embed.description)
+            self.assertFalse(any("10 minutes" in (post.content or "") for post in self.dm_posts))
             self.assertTrue(
                 any(
                     "Preview for your report on Second Guild" in (post.content or "")
@@ -1569,7 +1570,7 @@ class ReportsTests(unittest.IsolatedAsyncioTestCase):
         contact = self.interaction(self.staff, self.channel, self.saved_summary)
         await self.reports.begin_staff_reply(contact)
         first = contact.response.send_modal.await_args.args[0]
-        self.assertEqual(first.timeout, 300)
+        self.assertEqual(first.timeout, 10 * 60)
         await self.reports.begin_staff_reply(contact)
         form = contact.response.send_modal.await_args.args[0]
         self.assertNotEqual(first.token, form.token)

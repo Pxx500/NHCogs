@@ -9,7 +9,12 @@ from dataclasses import dataclass, replace
 import discord
 from redbot.core import commands
 
-from ..command_reply import channel_is_private, send_followup, send_private_reply
+from ..command_reply import (
+    INTERACTIVE_VIEW_TIMEOUT_SECONDS,
+    channel_is_private,
+    send_followup,
+    send_private_reply,
+)
 from ..discord_admission import DeletionReason, Priority, for_bot
 from ..discord_links import MESSAGE_LINK_PATTERN
 from ..messages import message
@@ -121,7 +126,7 @@ async def show_preview(cog, guild, actor, post, reason, *, ctx=None, interaction
 
 class WarningPrompt(discord.ui.View):
     def __init__(self, cog, post, reason, members, *, guild_id, channel_id, actor_id, ephemeral):
-        super().__init__(timeout=60)
+        super().__init__(timeout=INTERACTIVE_VIEW_TIMEOUT_SECONDS)
         self.cog = cog
         self.guild_id = guild_id
         self.channel_id = channel_id

@@ -9,6 +9,8 @@ from redbot.core import commands
 from .discord_admission import DeletionReason, Priority, for_bot
 from .messages import message as discord_text
 
+INTERACTIVE_VIEW_TIMEOUT_SECONDS = 10 * 60
+
 _expirations: set[asyncio.Task] = set()
 
 

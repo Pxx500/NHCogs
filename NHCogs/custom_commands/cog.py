@@ -16,6 +16,7 @@ from redbot.core.utils import menus
 from redbot.core.utils.chat_formatting import pagify
 
 from NHCogs.command_reply import (
+    INTERACTIVE_VIEW_TIMEOUT_SECONDS,
     send_followup,
     send_interaction_reply,
     send_private_reply,
@@ -47,7 +48,6 @@ PREVIEW_LENGTH = 52
 COMMANDS_PER_PAGE = 15
 EMBED_PAGE_LENGTH = 3_800
 FUZZY_MATCH_THRESHOLD = 60
-INTERACTIVE_VIEW_TIMEOUT_SECONDS = 30
 COMMAND_NOT_FOUND_MESSAGE = msg("custom_commands.cog.not_found")
 DISCORD_SNOWFLAKE_MIN_DIGITS = 15
 UNKNOWN_INTERACTION_CODE = 10062

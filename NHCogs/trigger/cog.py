@@ -9,7 +9,7 @@ import discord
 from redbot.core import Config, commands
 from redbot.core.data_manager import cog_data_path
 
-from NHCogs.command_reply import send_reply
+from NHCogs.command_reply import INTERACTIVE_VIEW_TIMEOUT_SECONDS, send_reply
 from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as msg
 from NHCogs.messages import message_doc
@@ -64,7 +64,7 @@ async def listing(ctx, lines):
 
 class DeletePrompt(discord.ui.View):
     def __init__(self, cog, owner, rule):
-        super().__init__(timeout=60)
+        super().__init__(timeout=INTERACTIVE_VIEW_TIMEOUT_SECONDS)
         self.cog = cog
         self.owner = owner
         self.rule = rule

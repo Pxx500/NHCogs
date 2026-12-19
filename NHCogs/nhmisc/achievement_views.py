@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING, Any
 
 import discord
 
+from NHCogs.command_reply import INTERACTIVE_VIEW_TIMEOUT_SECONDS
 from NHCogs.discord_admission import DeletionReason, Priority, for_bot
 from NHCogs.messages import message as discord_text
 
@@ -20,7 +21,7 @@ class AchievementProfileView(discord.ui.View):
         requester_id: int,
         command_mention: str,
     ) -> None:
-        super().__init__(timeout=300)
+        super().__init__(timeout=INTERACTIVE_VIEW_TIMEOUT_SECONDS)
         self.embed = embed
         self.requester_id = requester_id
         self.command_mention = command_mention
@@ -85,7 +86,7 @@ class AchievementGrantView(discord.ui.View):
         candidates: tuple[Any, ...],
         definitions: tuple[AchievementDefinition, ...],
     ) -> None:
-        super().__init__(timeout=300)
+        super().__init__(timeout=INTERACTIVE_VIEW_TIMEOUT_SECONDS)
         self.cog = cog
         self.source_message = source_message
         self.opener_id = opener_id
@@ -260,7 +261,7 @@ class AchievementRevokeView(discord.ui.View):
         members: tuple[Any, ...],
         definitions: tuple[AchievementDefinition, ...],
     ) -> None:
-        super().__init__(timeout=300)
+        super().__init__(timeout=INTERACTIVE_VIEW_TIMEOUT_SECONDS)
         self.cog = cog
         self.opener_id = opener_id
         self.members = members
@@ -390,7 +391,7 @@ class GateRevokeView(discord.ui.View):
         member: discord.Member,
         awards: tuple[Any, ...],
     ) -> None:
-        super().__init__(timeout=300)
+        super().__init__(timeout=INTERACTIVE_VIEW_TIMEOUT_SECONDS)
         self.cog = cog
         self.opener_id = opener_id
         self.member = member
@@ -538,7 +539,7 @@ class AchievementRoleBindView(discord.ui.View):
         holder_ids: tuple[int, ...],
         definitions: tuple[AchievementDefinition, ...],
     ) -> None:
-        super().__init__(timeout=300)
+        super().__init__(timeout=INTERACTIVE_VIEW_TIMEOUT_SECONDS)
         self.cog = cog
         self.opener_id = opener_id
         self.role = role
@@ -647,7 +648,7 @@ class AchievementRoleReplaceView(discord.ui.View):
         old_holder_ids: tuple[int, ...],
         new_holder_ids: tuple[int, ...],
     ) -> None:
-        super().__init__(timeout=300)
+        super().__init__(timeout=INTERACTIVE_VIEW_TIMEOUT_SECONDS)
         self.cog = cog
         self.opener_id = opener_id
         self.definition = definition
@@ -768,7 +769,7 @@ class AchievementDeleteView(discord.ui.View):
         opener_id: int,
         preview: AchievementDeletionPreview,
     ) -> None:
-        super().__init__(timeout=300)
+        super().__init__(timeout=INTERACTIVE_VIEW_TIMEOUT_SECONDS)
         self.cog = cog
         self.opener_id = opener_id
         self.preview = preview
@@ -917,7 +918,7 @@ class GateProofView(discord.ui.View):
         opener_id: int,
         candidates: tuple[Any, ...],
     ) -> None:
-        super().__init__(timeout=300)
+        super().__init__(timeout=INTERACTIVE_VIEW_TIMEOUT_SECONDS)
         self.cog = cog
         self.source_message = source_message
         self.opener_id = opener_id
@@ -1121,7 +1122,7 @@ class GateProofBatchFallbackView(discord.ui.View):
         opener_id: int,
         error_message: str,
     ) -> None:
-        super().__init__(timeout=300)
+        super().__init__(timeout=INTERACTIVE_VIEW_TIMEOUT_SECONDS)
         self.cog = cog
         self.source_message = source_message
         self.opener_id = opener_id
@@ -1182,7 +1183,7 @@ class GateProofBatchView(discord.ui.View):
         *,
         existing_proofs: dict[tuple[int, int], Any],
     ) -> None:
-        super().__init__(timeout=300)
+        super().__init__(timeout=INTERACTIVE_VIEW_TIMEOUT_SECONDS)
         self.cog = cog
         self.source_message = source_message
         self.opener_id = opener_id
@@ -1325,7 +1326,7 @@ class GateProofBatchView(discord.ui.View):
 
 class AchievementActionsView(discord.ui.View):
     def __init__(self, cog: NHMisc, opener_id: int, source_message: discord.Message) -> None:
-        super().__init__(timeout=300)
+        super().__init__(timeout=INTERACTIVE_VIEW_TIMEOUT_SECONDS)
         self.cog = cog
         self.opener_id = opener_id
         self.source_message = source_message
@@ -1355,7 +1356,7 @@ class AchievementActionsView(discord.ui.View):
 
 class HistoricalGateRestoreView(discord.ui.View):
     def __init__(self, cog, opener_id, source_message, reviews, skipped):
-        super().__init__(timeout=300)
+        super().__init__(timeout=INTERACTIVE_VIEW_TIMEOUT_SECONDS)
         self.cog = cog
         self.opener_id = opener_id
         self.source_message = source_message

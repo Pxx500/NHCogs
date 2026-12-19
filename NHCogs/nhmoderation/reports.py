@@ -16,7 +16,7 @@ from weakref import WeakValueDictionary
 import discord
 from redbot.core import commands
 
-from ..command_reply import channel_is_private
+from ..command_reply import INTERACTIVE_VIEW_TIMEOUT_SECONDS, channel_is_private
 from ..discord_admission import DeletionReason, Priority, for_bot
 from ..storage import finish_worker
 from .report_intake import MAX_ACCOUNTS, ReportIntake
@@ -36,7 +36,6 @@ from .report_views import (
 
 log = logging.getLogger("red.NHModeration.reports")
 SHORTCUT_SOURCE_TTL = 900
-REPLY_SECONDS = 300
 DELIVERY_RECHECK = 10
 MIRROR_NONCE_SECONDS = 30
 MIRROR_HISTORY_PAGE = 100
@@ -1106,11 +1105,11 @@ class Reports:
             interaction.user.id,
             interaction.user.display_name,
             uuid4().hex,
-            self._monotonic() + REPLY_SECONDS,
+            self._monotonic() + INTERACTIVE_VIEW_TIMEOUT_SECONDS,
         )
         self._replies[self._key(report)] = lock
         try:
-            await interaction.response.send_modal(StaffReplyForm(self, report, lock, REPLY_SECONDS))
+            await interaction.response.send_modal(StaffReplyForm(self, report, lock, INTERACTIVE_VIEW_TIMEOUT_SECONDS))
         except DISCORD_REQUEST_ERRORS:
             self._release_reply(report, lock.token)
             raise

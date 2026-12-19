@@ -6,7 +6,7 @@ from itertools import chain
 
 import discord
 
-from NHCogs.command_reply import send_followup
+from NHCogs.command_reply import INTERACTIVE_VIEW_TIMEOUT_SECONDS, send_followup
 from NHCogs.messages import message as msg
 
 from .catalog import PREVIEW_LENGTH
@@ -128,7 +128,7 @@ class CommandResults(discord.ui.LayoutView):
     """Private, paged results. Resolve a selected name again at click time."""
 
     def __init__(self, cog, origin, query, entries, arguments, *, page=0, catalog=False, ping=None):
-        super().__init__(timeout=180)
+        super().__init__(timeout=INTERACTIVE_VIEW_TIMEOUT_SECONDS)
         self.cog = cog
         self.origin = origin
         self.message_interaction = origin

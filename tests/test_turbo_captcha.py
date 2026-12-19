@@ -9,6 +9,7 @@ import random
 import sys
 import threading
 import unittest
+from datetime import timedelta
 from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -158,6 +159,48 @@ class TurboTests(unittest.IsolatedAsyncioTestCase):
         await hp.Honeypot.captcha_test(rt.cog, ctx, rt.member, str(rounds), FLAG)
         return rt, await _question(rt)
 
+    async def test_failed_turbo_test_preserves_independent_role_or_retries_removal(self):
+        for retained in (True, False):
+            with self.subTest(retained=retained), TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as hp:
+                rt, current = await self._turbo(hp, 2)
+                active = rt.raw["joinwatch_pending_roles"]
+                if retained:
+                    active["20"].update(manual_role_reasons=[rt.role.id])
+                else:
+                    rt.cog._missing_role_assignment_permission.return_value = "missing"
+                for attempt in range(2):
+                    wrong = (active["20"]["challenge"][0]["answer"] + 1) % 6
+                    result = await rt.owner.submit(rt.member, current.session_id, 0, wrong)
+                    if attempt == 0:
+                        current = await _question(rt)
+                self.assertTrue(result.test_failed)
+                rt.member.remove_roles.assert_not_awaited()
+                if retained:
+                    self.assertEqual(result.status, "complete_restricted")
+                    self.assertIn(rt.role, rt.member.roles)
+                else:
+                    self.assertEqual(result.status, "release_pending")
+                    self.assertEqual(active["20"]["completion_outcome"], "failed")
+                    rt.cog._missing_role_assignment_permission.return_value = None
+                    retried = await rt.owner.start(rt.member)
+                    self.assertTrue(retried.test_failed)
+                    self.assertEqual(retried.status, "complete")
+                    rt.member.remove_roles.assert_awaited_once()
+                self.assertNotIn("20", active)
+                self.assertNotIn("20", rt.raw["joinwatch_verified_members"])
+
+    async def test_each_puzzle_gets_twenty_minutes_across_rounds(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as hp:
+            rt, current = await self._turbo(hp, 2)
+            for i in range(4):
+                answer = rt.raw["joinwatch_pending_roles"]["20"]["challenge"][0]["answer"]
+                current = await rt.owner.submit(
+                    rt.member, current.session_id, current.stage, answer,
+                    now=rt.now + timedelta(minutes=19 * (i + 1)),
+                )
+                self.assertEqual(current.status, "question" if i < 3 else "complete")
+            rt.member.remove_roles.assert_awaited_once()
+
     async def test_final_answer_needs_neither_a_queue_slot_nor_cached_images(self):
         with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as hp:
             rt, first = await self._turbo(hp, 1)
@@ -300,6 +343,24 @@ class TurboTests(unittest.IsolatedAsyncioTestCase):
                     member.remove_roles.assert_not_awaited()
             self.assertEqual(current.status, "complete")
             member.remove_roles.assert_awaited_once()
+
+    async def test_no_shadowban_and_puzzle_flags_work_in_either_order(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as hp:
+            rt = _runtime(hp)
+            self.addAsyncCleanup(rt.owner.close)
+            ctx = moderator_context(guild=rt.member.guild, send=mock.AsyncMock())
+            practice = "--no-shadowban"
+            for args, count in (((FLAG, practice), 1), (("2", practice, FLAG), 2)):
+                await hp.Honeypot.captcha_test(rt.cog, ctx, rt.member, *args)
+                invitation = ctx.send.await_args.kwargs["view"]
+                click = interaction()
+                await invitation.children[0].callback(click)
+                board = click.edit_original_response.await_args.kwargs["view"]
+                await board.on_timeout()
+                self.assertEqual(board.test_count, count)
+                self.assertIn("kind", board.question[0])
+            rt.member.add_roles.assert_not_awaited()
+            rt.member.remove_roles.assert_not_awaited()
 
     async def test_protected_practice_without_count_is_off_loop_and_non_punitive(self):
         with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as hp:

@@ -131,7 +131,7 @@ The commands below require Manage Messages in a channel hidden from `@everyone`.
 | `[p]case <case_id> <user>` | Show only this member's status and events within the case. Accept a mention or user ID |
 | `[p]reason <case_id> <reason>` | Correct the original sanction by number. Use the original number even if a reversal has its own number. View previous and new reasons, editors and dates with `[p]case`. The transparency status appears only while delivery is pending or needs attention |
 | `[p]read <user> [action]` | Accept a user mention or numeric ID. Show the newest cases first with complete reasons. Optionally filter by `warn`, `mute`, `ban` or `kick`. Long histories use consecutive text messages |
-| `[p]delcase <case_id> [reason]` | Preview a completed, lifted or inactive case and its linked events. The invoking moderator has 60 seconds to confirm permanent removal from ordinary history and statistics |
+| `[p]delcase <case_id> [reason]` | Preview a completed, lifted or inactive case and its linked events. The invoking moderator has 10 minutes to confirm permanent removal from ordinary history and statistics |
 
 Choose the original transparency channel with `[p]nhmod transparency <channel>`. The bot needs View Channel, Send Messages and Embed Links there. Publication starts paused. A correction updates SQLite immediately. For an individual case the bot edits the original post. For a group case the bot posts the new shared reason as a linked entry. Long reasons can span multiple embeds in one message. If the full post exceeds Discord's message limits, publication fails and the full reason remains available in the private case view. An interrupted initial send waits for a matching Discord receipt to avoid posting twice. The private case view includes correction history and linked events.
 
@@ -273,7 +273,7 @@ Cleanup uses Honeypot's registry of messages observed in the last 14 days while 
 
 In a server, `[p]report` opens a private DM prompt for that server. The bot tries to delete the invoking message if it has **Manage Messages**. Write the report in DMs. Text and attachments on the server invocation are ignored.
 
-In a DM, choose **Report** in the DM Menu. If more than one server has reports configured, choose the server first. Select **Include message** to add the DM that opened the menu and its attachments, or **Start blank** to leave them out. Choose **Report users** to include up to 10 Discord user IDs, or **Something else** to report an issue. Add a subject, description and attachments. You can edit the form or add more messages before submitting. A draft can contain up to 20 messages, 16,000 characters, and 10 attachments totaling 10 MiB. Preview the complete draft and select **Submit** to share it with moderators. The menu and drafts expire after five minutes of inactivity. Only one report can be open per member per server. New reports are limited to one per minute, two per hour and four per day per member per server.
+In a DM, choose **Report** in the DM Menu. If more than one server has reports configured, choose the server first. Select **Include message** to add the DM that opened the menu and its attachments, or **Start blank** to leave them out. Choose **Report users** to include up to 10 Discord user IDs, or **Something else** to report an issue. Add a subject, description and attachments. You can edit the form or add more messages before submitting. A draft can contain up to 20 messages, 16,000 characters, and 10 attachments totaling 10 MiB. Preview the complete draft and select **Submit** to share it with moderators. The menu and drafts expire after 10 minutes of inactivity. Only one report can be open per member per server. New reports are limited to one per minute, two per hour and four per day per member per server.
 
 The private reports channel shows the report number, status, reporter, linked accounts and moderation buttons. The bot opens a discussion thread for the subject, messages and attachments. Follow-ups appear there in order, combined into a single post per submission when they fit.
 
@@ -281,7 +281,7 @@ Use **Add account** to verify and link another server member by ID. **Warn** and
 
 The bot checks for the original summary when updating it or when the reporter tries to start a new report. If the summary or its channel was deleted, the bot closes the report. The usual rate limits still apply.
 
-Use **Reply** to send a DM as **Moderation team** or select **Sign with my name**. The first moderator to open a reply draft holds it for up to five minutes and keeps access during delivery. An ordinary message in the discussion thread stays internal. The thread logs delivered replies and the summary shows completed actions. Moderators receive a private notice if delivery fails, is uncertain or the log is missing.
+Use **Reply** to send a DM as **Moderation team** or select **Sign with my name**. The first moderator to open a reply draft holds it for up to 10 minutes and keeps access during delivery. An ordinary message in the discussion thread stays internal. The thread logs delivered replies and the summary shows completed actions. Moderators receive a private notice if delivery fails, is uncertain or the log is missing.
 
 Reporters can select **Reply** on the submission confirmation or the open report reminder, even before a moderator responds. Staff replies also have a **Reply** button. Select **Add more messages before sending** to collect several DMs in a draft. The bot updates the message and file counts as you go. Select **Preview** to check the draft, **Add message** to add text or files in a form, then **Submit** to send it.
 
@@ -389,7 +389,7 @@ The `nhmod` root, all maintenance commands, and BanChart require Manage Messages
 
 Set and clear require Manage Messages in the target channel. The bot needs View Channel, Send Messages and Read Message History there. Enter the notice after the channel, or start it on the next line. Markdown, line breaks, indentation and custom emoji are sent exactly as entered. Mentions in the preview and notice do not ping anyone.
 
-Only the moderator who opened the preview can use its buttons. **Approve** publishes the notice. **Reject** discards the preview. The preview expires after five minutes. Each channel keeps its own approved notice at the bottom as new messages arrive. The bot stores the approved text and its message ID until the notice is cleared, the channel is deleted or the bot leaves the server.
+Only the moderator who opened the preview can use its buttons. **Approve** publishes the notice. **Reject** discards the preview. The preview expires after 10 minutes. Each channel keeps its own approved notice at the bottom as new messages arrive. The bot stores the approved text and its message ID until the notice is cleared, the channel is deleted or the bot leaves the server.
 
 By default the bot refreshes 30 seconds after the first new message or on the fifth new message, whichever comes first. For example, `[p]nhmod notice refresh #memes 60 10` sets those limits to 60 seconds and 10 messages for that channel. New limits apply from the next batch. Approving a notice publishes it immediately.
 
@@ -455,7 +455,7 @@ Both thresholds use Discord's normal reaction count for the selected emoji. The 
 
 The bot counts flags and reposts separately for 72 hours after a post is published. Each post can trigger one alert of each type, even across restarts. The bot checks the age from the message ID before fetching the post. It removes expired alert records on startup and once an hour. After cleanup, use `[p]warnflags <message_link>` with the original post link to review flags. Repost alerts only notify moderators.
 
-With moderation cases active, moderators with Manage Messages can review flag alerts in the configured private alert channel. **Mark as valid** records the reviewer on the alert and closes it. **Mark as false positive** also opens a private preview of the members, post and reason. Choose **Warn all** within 60 seconds or **Skip warnings** to leave just the verdict. The review buttons work across restarts.
+With moderation cases active, moderators with Manage Messages can review flag alerts in the configured private alert channel. **Mark as valid** records the reviewer on the alert and closes it. **Mark as false positive** also opens a private preview of the members, post and reason. Choose **Warn all** within 10 minutes or **Skip warnings** to leave just the verdict. The review buttons work across restarts.
 
 After **Warn all**, the bot updates the original alert with the number of warnings issued and any skipped members, then removes the preview. This also applies when you reply to an alert with `[p]warnflags`. If no warnings were issued or the bot could not update the alert, the preview explains what happened. When you use a post link directly, the result stays on the preview.
 

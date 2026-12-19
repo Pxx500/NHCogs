@@ -24,6 +24,48 @@ from tests.test_settings_commands import _ScalarSetting
 
 
 class CaptchaCommandTests(unittest.IsolatedAsyncioTestCase):
+    async def test_no_shadowban_practice_leaves_live_verification_untouched(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as hp:
+            rt = _runtime(hp)
+            self.addAsyncCleanup(rt.owner.close)
+            ctx = moderator_context(guild=rt.member.guild, send=mock.AsyncMock())
+            before = copy.deepcopy(rt.raw)
+            with mock.patch.object(rt.owner, "enroll_test") as enroll:
+                await hp.Honeypot.captcha_test(rt.cog, ctx, rt.member, "--no-shadowban")
+                self.assertEqual(ctx.send.await_args.kwargs["view"].test_count, 1)
+                await hp.Honeypot.captcha_test(rt.cog, ctx, rt.member, "2", "--no-shadowban")
+                invitation = ctx.send.await_args.kwargs["view"]
+                self.assertIn("practice", ctx.send.await_args.args[0].lower())
+                self.assertNotIn("protected", ctx.send.await_args.args[0].lower())
+                stranger = interaction(user_id=21)
+                await invitation.children[0].callback(stranger)
+                self.assertNotIn("attachments", stranger.edit_original_response.await_args.kwargs)
+                click = interaction()
+                await invitation.children[0].callback(click)
+                for index in range(4):
+                    board = click.edit_original_response.await_args.kwargs["view"]
+                    self.assertEqual((board.test_round, board.stage), (index // 2 + 1, index % 2))
+                    click = interaction()
+                    await board.children[board.question[0]["answer"]].callback(click)
+                self.assertIn("passed", click.edit_original_response.await_args.kwargs["content"])
+                enroll.assert_not_awaited()
+            self.assertEqual(rt.raw, before)
+            rt.member.add_roles.assert_not_awaited()
+            rt.member.remove_roles.assert_not_awaited()
+
+    async def test_invalid_practice_flags_never_start_a_restricted_test(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as hp:
+            rt = _runtime(hp)
+            self.addAsyncCleanup(rt.owner.close)
+            ctx = moderator_context(guild=rt.member.guild, send=mock.AsyncMock(), clean_prefix="?")
+            flag = "--no-shadowban"
+            with mock.patch.object(rt.owner, "enroll_test") as enroll:
+                for args in ((flag, flag), ("2", "--no-shadowba"), ("2", flag, "extra"), (flag, "2"), ("0", flag)):
+                    with self.subTest(args=args), self.assertRaises(hp.commands.UserFeedbackCheckFailure):
+                        await hp.Honeypot.captcha_test(rt.cog, ctx, rt.member, *args)
+                enroll.assert_not_awaited()
+            ctx.send.assert_not_awaited()
+
     async def test_round_count_and_manual_role_removal_cancel_the_whole_test(self):
         with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as hp:
             runtime = _runtime(hp)
