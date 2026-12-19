@@ -867,7 +867,8 @@ class JoinwatchVerification:
         if outcome == "failed":
             return discord_text(
                 "honeypot_joinwatch.verification.test_failed",
-                current=reprlib.repr(entry["test_round"]), total=reprlib.repr(entry["test_count"]),
+                current=reprlib.repr(entry.get("test_round", 1)),
+                total=reprlib.repr(entry.get("test_count", 1)),
             )
         if outcome == "passed":
             return discord_text("honeypot_joinwatch.verification.passed")

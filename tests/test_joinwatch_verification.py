@@ -800,6 +800,37 @@ class VerificationLifecycleTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(alert.edit.await_count, 2)
             self.assertNotIn("20", rt.raw["joinwatch_verified_members"])
 
+    async def test_failed_test_without_round_fields_does_not_block_timer_startup(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as hp:
+            rt, channel, alert = _test_alert_runtime(hp)
+            self.addAsyncCleanup(rt.owner.close)
+            with mock.patch.object(hp.discord, "Embed", _Embed), mock.patch.object(
+                hp.discord, "Color", SimpleNamespace(orange=lambda: 1)
+            ):
+                await rt.owner.enroll_test(rt.member, moderator_id=99)
+                active = rt.raw["joinwatch_pending_roles"]
+                entry = dict(active["20"])
+                del entry["test_round"], entry["test_count"]
+                active["20"] = entry
+                rt.cog._missing_role_assignment_permission.return_value = "missing"
+                for _ in range(2):
+                    question = await _question(rt)
+                    wrong = (active["20"]["challenge"][0]["answer"] + 1) % 6
+                    result = await rt.owner.submit(rt.member, question.session_id, 0, wrong)
+                self.assertEqual(result.status, "release_pending")
+                await rt.owner.close()
+                rt.owner = rt.module.JoinwatchVerification(rt.cog)
+                self.addAsyncCleanup(rt.owner.close)
+                alert.edit.reset_mock()
+                await rt.owner.restore()
+            self.assertFalse(rt.owner.timers_blocked(rt.member.guild))
+            channel.send.assert_awaited_once()
+            alert.edit.assert_awaited_once()
+            fields = {f.name: f.value for f in alert.edit.await_args.kwargs["embed"].fields}
+            self.assertIn("Failed", fields["CAPTCHA:"])
+            self.assertIn("Round 1/1", fields["CAPTCHA:"])
+            self.assertIn("failed", fields["Auto-role:"])
+
     async def test_audit_updates_one_embed_through_completion_after_reload(self):
         with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
             runtime = _runtime(honeypot)
