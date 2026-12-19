@@ -57,8 +57,13 @@ def for_bot(bot):
             event = getattr(getattr(bot, "http", None), "_global_over", None)
             return event if isinstance(event, asyncio.Event) else None
 
+        # Gateway events can arrive after the scheduler that sent a delete has unloaded.
+        if not hasattr(bot, "_nh_message_deletions"):
+            bot._nh_message_deletions = MessageDeletions()
         gate = bot._nh_discord_admission = DiscordAdmission(
-            global_ready=global_ready, bucket_expiry=lambda scope: _bucket_expiry(getattr(bot, "http", None), scope)
+            global_ready=global_ready,
+            bucket_expiry=lambda scope: _bucket_expiry(getattr(bot, "http", None), scope),
+            deletions=bot._nh_message_deletions,
         )
     return gate
 
@@ -82,7 +87,6 @@ def start_for_bot(bot):
         fresh._busy = gate._busy.copy()
         fresh._background_tasks = gate._background_tasks
         fresh._next_start = gate._next_start
-        fresh.deletions = gate.deletions
         gate._successor = fresh
         return fresh
     return for_bot(bot)
@@ -170,7 +174,7 @@ class DiscordAdmission:
     """Reserve foreground capacity and pace background starts on the bot event loop."""
 
     def __init__(self, *, capacity=6, background_capacity=2, background_interval=0.05,
-                 global_ready=None, bucket_expiry=None):
+                 global_ready=None, bucket_expiry=None, deletions=None):
         if not 0 < background_capacity < capacity - 1 or background_interval < 0:
             raise ValueError("Reserve at least two foreground slots and use a nonnegative interval")
         self._global_ready = global_ready
@@ -193,7 +197,7 @@ class DiscordAdmission:
         self._waiting_tasks = {}
         self._closed = False
         self._successor = None
-        self.deletions = MessageDeletions()
+        self.deletions = deletions if deletions is not None else MessageDeletions()
         self._sync_streak = 0
 
     def close(self):
