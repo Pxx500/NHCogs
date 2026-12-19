@@ -4,7 +4,7 @@ from typing import TYPE_CHECKING, Any
 
 import discord
 
-from NHCogs.discord_admission import Priority, for_bot
+from NHCogs.discord_admission import DeletionReason, Priority, for_bot
 from NHCogs.messages import message as discord_text
 
 if TYPE_CHECKING:
@@ -172,7 +172,9 @@ class GateIncrementReviewView(discord.ui.View):
             return
         if not self.ephemeral:
             try:
-                await for_bot(self.cog.bot).run(Priority.REPLY, self.message.delete)
+                await for_bot(self.cog.bot).delete_message(
+                    Priority.REPLY, self.message, reason=DeletionReason.TEMPORARY,
+                )
                 return
             except discord.HTTPException:
                 pass
@@ -298,7 +300,9 @@ class GateIncrementReviewView(discord.ui.View):
         await interaction.response.defer()
         if self.message is not None:
             try:
-                await for_bot(self.cog.bot).run(Priority.REPLY, self.message.delete)
+                await for_bot(self.cog.bot).delete_message(
+                    Priority.REPLY, self.message, reason=DeletionReason.TEMPORARY,
+                )
             except discord.HTTPException:
                 pass
 

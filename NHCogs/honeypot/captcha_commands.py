@@ -8,7 +8,7 @@ import discord
 from redbot.core import commands
 from redbot.core.utils.chat_formatting import pagify
 
-from NHCogs.command_reply import send_private_reply, send_reply
+from NHCogs.command_reply import expire_message, send_private_reply, send_reply
 from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as discord_text
 
@@ -154,11 +154,11 @@ async def _require_member(cog, ctx, member_id, private, route) -> str:
 async def send_invitation(cog, channel, member, deadline, *, ban_on_expiry=True):
     consequence = discord_text("honeypot_captcha.commands.to_avoid_a_ban") if ban_on_expiry else ""
     try:
-        await for_bot(cog.bot).send_message(Priority.REPLY, channel,
+        invitation = await for_bot(cog.bot).send_message(Priority.REPLY, channel,
             discord_text("honeypot_captcha.commands.please_use_verify_in_this_channel_before", member_id=member.id, deadline=deadline, consequence=consequence),
-            delete_after=INVITATION_LIFETIME_SECONDS,
             allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=[member], replied_user=False),
         )
+        expire_message(cog.bot, invitation, INVITATION_LIFETIME_SECONDS)
     except (discord.HTTPException, discord.RateLimited, OSError, asyncio.TimeoutError):
         return False
     return True

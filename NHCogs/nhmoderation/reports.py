@@ -17,7 +17,7 @@ import discord
 from redbot.core import commands
 
 from ..command_reply import channel_is_private
-from ..discord_admission import Priority, for_bot
+from ..discord_admission import DeletionReason, Priority, for_bot
 from ..storage import finish_worker
 from .report_intake import MAX_ACCOUNTS, ReportIntake
 from .report_store import MIRROR_UNDELIVERABLE, ReportEligibility, ReportStore
@@ -220,10 +220,8 @@ class Reports:
         self._shortcut_sources.move_to_end(ctx.message.id)
         if ctx.guild.me is not None and ctx.channel.permissions_for(ctx.guild.me).manage_messages:
             try:
-                await for_bot(self.bot).run_scoped(
-                    Priority.REPLY,
-                    ("delete-message", ctx.channel.id),
-                    ctx.message.delete,
+                await for_bot(self.bot).delete_message(
+                    Priority.REPLY, ctx.message, reason=DeletionReason.COMMAND, scope=("delete-message", ctx.channel.id),
                 )
             except DISCORD_REQUEST_ERRORS:
                 pass
@@ -640,8 +638,8 @@ class Reports:
             pass
         try:
             message = channel.get_partial_message(summary_id)
-            await gate.run_scoped(
-                Priority.BACKGROUND, ("delete-message", channel.id), message.delete
+            await gate.delete_message(
+                Priority.BACKGROUND, message, reason=DeletionReason.TEMPORARY, scope=("delete-message", channel.id),
             )
         except discord.NotFound:
             pass

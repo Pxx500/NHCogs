@@ -85,13 +85,13 @@ class CleanupOrchestrationTests(unittest.IsolatedAsyncioTestCase):
                 )
                 channel.delete_messages.assert_awaited_once_with(
                     tuple(partials.values()),
-                    reason="NHCogs managed cleanup",
+                    reason="Channel cleanup",
                 )
                 cog._message_registry.forget_many.assert_awaited_once_with((101, 102))
                 ctx.message.delete.assert_awaited_once()
                 deletions = cleanup.for_bot(ctx.bot).deletions
-                self.assertEqual(await deletions.reason(frozenset({101, 102})), "Cleanup · managed messages")
-                self.assertEqual(await deletions.reason(999), "Cleanup · managed messages")
+                self.assertEqual(await deletions.reason(frozenset({101, 102})), "Channel cleanup")
+                self.assertEqual(await deletions.reason(999), "Channel cleanup")
                 self.assertIsNone(await deletions.reason(101))
                 self.assertEqual((result.requested, result.selected), (2, 2))
                 self.assertEqual((result.deleted, result.failed), (2, 0))
@@ -478,11 +478,12 @@ class CleanupCommandAdapterTests(unittest.IsolatedAsyncioTestCase):
                 message=SimpleNamespace(reference=SimpleNamespace(message_id=12345678901234567)),
             )
             result = SimpleNamespace(public_message="sanitized result")
-            with mock.patch.object(module.cleanup_operations, "cleanup_user", return_value=result) as operation:
+            with (mock.patch.object(module.cleanup_operations, "cleanup_user", return_value=result) as operation,
+                  mock.patch.object(module, "expire_message") as expire):
                 await module.NHModeration.cleanup_user.callback(cog, ctx, 123456, 10)
                 operation.assert_awaited_once_with(registry, ctx, 123456, 10)
             self.assertEqual(ctx.send.await_args.args, ("sanitized result",))
-            self.assertEqual(ctx.send.await_args.kwargs["delete_after"], 10)
+            expire.assert_called_once_with(bot, ctx.send.return_value, 10)
 
             with mock.patch.object(module.cleanup_operations, "cleanup_after", return_value=result) as operation:
                 await module.NHModeration.cleanup_after.callback(cog, ctx)

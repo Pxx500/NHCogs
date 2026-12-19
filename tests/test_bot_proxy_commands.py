@@ -302,7 +302,7 @@ class BotProxyCommandTests(unittest.IsolatedAsyncioTestCase):
             dashboard_message_id=50,
         )
         thread = types.SimpleNamespace(delete=mock.AsyncMock())
-        launcher = types.SimpleNamespace(delete=mock.AsyncMock())
+        launcher = types.SimpleNamespace(id=35, delete=mock.AsyncMock())
         launcher_channel = types.SimpleNamespace(
             fetch_message=mock.AsyncMock(return_value=launcher)
         )

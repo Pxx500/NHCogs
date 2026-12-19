@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 
 import discord
 
+from NHCogs.command_reply import expire_message
 from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as discord_text
 from NHCogs.storage import finish_thread
@@ -359,7 +360,8 @@ class JoinwatchWaves:
             # The same persistent Verify handler handles invitations and the main panel.
             kwargs["view"] = VerifyPanelView(self.cog)
             try:
-                message = await for_bot(self.cog.bot).send_message(Priority.REPLY, channel, content, delete_after=INVITATION_LIFETIME_SECONDS, **kwargs)
+                message = await for_bot(self.cog.bot).send_message(Priority.REPLY, channel, content, **kwargs)
+                expire_message(self.cog.bot, message, INVITATION_LIFETIME_SECONDS)
             except Exception:
                 for uid in selected:
                     record["entries"][uid].update(status="uncertain", reason="notification_outcome_unknown")

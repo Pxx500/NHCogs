@@ -194,7 +194,8 @@ def _without_captcha_rendering_or_staff_alerts(honeypot, cog):
 
 class JoinwatchRejoinTests(unittest.IsolatedAsyncioTestCase):
     async def test_captcha_invites_on_immediate_application_and_rejoin_with_the_same_deadline(self):
-        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
+        with (TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot,
+              mock.patch.object(honeypot.captcha_commands, "expire_message") as expire):
             runtime = _make_runtime(honeypot, random_delay=False)
             channel = _captcha_channel(runtime)
             cog = runtime.cog
@@ -211,10 +212,10 @@ class JoinwatchRejoinTests(unittest.IsolatedAsyncioTestCase):
                 await cog.on_member_join(runtime.member)
             self.assertEqual(channel.send.await_count, 2)
             self.assertEqual(runtime.member.add_roles.await_count, 2)
+            self.assertEqual(expire.call_args_list, [mock.call(cog.bot, channel.send.return_value, 25)] * 2)
             for call in channel.send.await_args_list:
                 self.assertEqual(call.args[0], f"<@200>, please use Verify in this channel before the deadline "
                                  f"(<t:{int(deadline.timestamp())}:R>) to avoid a ban")
-                self.assertEqual(call.kwargs["delete_after"], 25)
                 mentions = call.kwargs["allowed_mentions"]
                 self.assertEqual(mentions.users, [runtime.member])
                 self.assertFalse(mentions.roles or mentions.everyone or mentions.replied_user)

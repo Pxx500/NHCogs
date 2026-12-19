@@ -11,7 +11,7 @@ import aiohttp
 import discord
 
 from ..command_reply import channel_is_private
-from ..discord_admission import Priority, for_bot
+from ..discord_admission import DeletionReason, Priority, for_bot
 from .case_messages import original_post, text, transparency_payload
 
 log = logging.getLogger("red.NHModeration")
@@ -245,7 +245,9 @@ class CasePublications:
         if not channel or channel.guild.id != guild.id:
             return "failed"
         message = channel.get_partial_message(post["message_id"])
-        await for_bot(self.cog.bot).run_message(Priority.BACKGROUND, channel.id, message.delete)
+        await for_bot(self.cog.bot).delete_message(
+            Priority.BACKGROUND, message, reason=DeletionReason.OUTDATED, scope=("messages", channel.id),
+        )
         return "removed"
 
     async def deliver(self, post) -> str | None:

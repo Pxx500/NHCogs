@@ -2,8 +2,10 @@
 
 import asyncio
 from collections import OrderedDict
-from enum import IntEnum
+from enum import Enum, IntEnum
 from functools import partial
+
+from NHCogs.messages import message as discord_text
 
 MAX_SYNC_BEFORE_AUDIT = 4
 _INTERACTION_REPLY = object()
@@ -84,6 +86,26 @@ def start_for_bot(bot):
         gate._successor = fresh
         return fresh
     return for_bot(bot)
+
+
+class DeletionReason(Enum):
+    """Only these fixed labels may be published alongside a bot deletion."""
+
+    GALLERY = discord_text("audit.message_delete.gallery")
+    FILTER = discord_text("audit.message_delete.filter")
+    CLEANUP = discord_text("audit.message_delete.cleanup")
+    AUTOMOD = discord_text("audit.message_delete.automod")
+    GIF = discord_text("audit.message_delete.gif")
+    MODERATOR = discord_text("audit.message_delete.moderator")
+    COMMAND = discord_text("audit.message_delete.command")
+    TEMPORARY = discord_text("audit.message_delete.temporary")
+    OUTDATED = discord_text("audit.message_delete.outdated")
+
+    @classmethod
+    def public_label(cls, reason) -> str:
+        if not isinstance(reason, cls):
+            raise TypeError("Select a public DeletionReason")
+        return reason.value
 
 
 class MessageDeletions:
@@ -379,19 +401,20 @@ class DiscordAdmission:
     async def send_message(self, priority, channel, /, *args, **kwargs):
         return await self.run_message(priority, channel.id, channel.send, *args, **kwargs)
 
-    async def delete_message(self, priority, message, /, *, reason, scope=None, allowed=None):
-        args = (self.deletions.execute, message.id, reason, allowed, message.delete)
+    async def delete_message(self, priority, message, /, *, reason: DeletionReason, scope=None, allowed=None):
+        args = (self.deletions.execute, message.id, DeletionReason.public_label(reason), allowed, message.delete)
         if scope is not None:
             return await self.run_scoped(priority, scope, *args)
         return await self.run(priority, *args)
 
-    async def delete_batch(self, priority, channel, messages, /, *, reason, audit_reason, allowed=None):
+    async def delete_batch(self, priority, channel, messages, /, *, reason: DeletionReason, allowed=None):
+        label = DeletionReason.public_label(reason)
         messages = tuple(messages)
         # discord.py uses the single-message endpoint for a one-item batch
         key = messages[0].id if len(messages) == 1 else frozenset(message.id for message in messages)
         return await self.run_scoped(
-            priority, ("bulk-delete", channel.id), self.deletions.execute, key, reason, allowed,
-            channel.delete_messages, messages, reason=audit_reason,
+            priority, ("bulk-delete", channel.id), self.deletions.execute, key, label, allowed,
+            channel.delete_messages, messages, reason=label,
         )
 
     async def run(self, priority, operation, /, *args, **kwargs):

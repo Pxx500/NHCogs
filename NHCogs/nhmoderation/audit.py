@@ -620,7 +620,7 @@ class AuditLog:
         if actor in config["audit_ignored_moderators"]:
             return
         await destination.send(
-            text("audit.bulk.title"), text("audit.bulk.description") + _deleted_by(destination, actor, reason),
+            text("audit.bulk.title"), text("audit.bulk.description") + _deleted_by(actor, reason),
             [(text("audit.message_edit.channel"), source.mention),
              (text("audit.bulk.count"), str(len(payload.message_ids)))],
             extra={"bulk_item": True}, actor_id=actor,
@@ -1313,11 +1313,12 @@ def _source_is_public(guild, source):
     return getattr(source, "type", None) != discord.ChannelType.private_thread and permissions_for(guild.default_role).view_channel
 
 
-def _deleted_by(destination, actor, reason):
+def _deleted_by(actor, reason):
     if actor is None:
         return ""
-    suffix = text("audit.message_delete.actor", user=f"<@{actor}>")
-    return f"{suffix} · {reason}" if destination.private and reason else suffix
+    if reason:
+        return text("audit.message_delete.bot", user=f"<@{actor}>", reason=reason)
+    return text("audit.message_delete.actor", user=f"<@{actor}>")
 
 
 async def _send_deletion(destination: Destination, source, message_id: int, message, lookup, *, received_at,
@@ -1328,7 +1329,7 @@ async def _send_deletion(destination: Destination, source, message_id: int, mess
     limit = EMBED_DESCRIPTION_LIMIT if destination.embeds else MESSAGE_LIMIT
     if message is None:
         uncached = text("audit.message_delete.uncached", channel=source.mention, id=message_id,
-                        actor=_deleted_by(destination, bot_id, reason))
+                        actor=_deleted_by(bot_id, reason))
         await destination.audit._collect_message(destination, destination.with_emoji(uncached),
                                                  None, bot_id, received_at=received_at)
         return
@@ -1341,7 +1342,7 @@ async def _send_deletion(destination: Destination, source, message_id: int, mess
         names = ", ".join(discord.utils.escape_markdown(item.filename) for item in message.attachments)
         attachments = "\n" + text("audit.message_delete.files", names=_bounded(names, 1024))
     def description(actor):
-        heading = header + _deleted_by(destination, actor, reason)
+        heading = header + _deleted_by(actor, reason)
         return heading + "\n" + _bounded(content, limit - _units(heading) - _units(attachments) - 1) + attachments
 
     async def enrich():

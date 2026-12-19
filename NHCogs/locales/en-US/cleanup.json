@@ -29,6 +29,5 @@
   "operations.cleanup_complete_requested_selected_deleted_already_missing": "Cleanup complete: requested {requested}, selected {selected}, deleted {deleted}, already missing {missing}, failed {failed}",
   "operations.cleanup_range_contains_more_than_1000_messages": "cleanup range contains more than 1000 messages",
   "operations.count_must_be_between_1_and_1000": "count must be between 1 and 1000",
-  "operations.nhcogs_managed_cleanup": "NHCogs managed cleanup",
   "operations.older_boundary_must_precede_newer_boundary": "older boundary must precede newer boundary"
 }

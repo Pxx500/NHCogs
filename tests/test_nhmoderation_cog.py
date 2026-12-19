@@ -681,7 +681,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
                             message.delete.assert_awaited_once()
                             subject._mark_operational_recovered.assert_awaited_once_with(message.guild, action)
                             reason = await module.for_bot(bot).deletions.reason(message.id)
-                            expected = "Filter · blocked content" if action == "delete filtered message" else "Gallery · missing media"
+                            expected = "Blocked by the message filter" if action == "delete filtered message" else "Media required in this channel"
                             self.assertEqual(reason, expected)
                         else:
                             message.delete.assert_not_awaited()
@@ -823,12 +823,12 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
             message = SimpleNamespace(guild=SimpleNamespace(id=10), channel=SimpleNamespace(id=20),
                                       content="", embeds=[], components=[text])
             await subject.on_message(message)
-            subject._delete_moderated_message.assert_awaited_once_with(message, "delete filtered message", "Filter · blocked content")
+            subject._delete_moderated_message.assert_awaited_once_with(message, "delete filtered message", module.DeletionReason.FILTER)
 
             subject._delete_moderated_message.reset_mock()
             message.components = [SimpleNamespace(children=[SimpleNamespace(children=[text])])]
             await subject.on_message_edit(None, message)
-            subject._delete_moderated_message.assert_awaited_once_with(message, "delete filtered message", "Filter · blocked content")
+            subject._delete_moderated_message.assert_awaited_once_with(message, "delete filtered message", module.DeletionReason.FILTER)
 
             subject._delete_moderated_message.reset_mock()
             message.components = [SimpleNamespace(custom_id="blocked"), TextDisplay(content="allowed")]

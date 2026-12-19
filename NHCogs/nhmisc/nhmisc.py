@@ -21,7 +21,7 @@ from redbot.core import commands
 from redbot.core.data_manager import cog_data_path
 
 from NHCogs.command_reply import send_followup, send_private_reply, send_reply
-from NHCogs.discord_admission import Priority, for_bot
+from NHCogs.discord_admission import DeletionReason, Priority, for_bot
 from NHCogs.discord_links import MESSAGE_LINK_PATTERN
 from NHCogs.gateway_capabilities import (
     GatewayCapabilityUnavailable,
@@ -931,7 +931,7 @@ class NHMisc(commands.Cog):
             if channel is None:
                 channel = await for_bot(self.bot).run(Priority.BACKGROUND, self.bot.fetch_channel, record.launcher_channel_id)
             launcher = await for_bot(self.bot).run(Priority.BACKGROUND, channel.fetch_message, record.launcher_message_id)
-            await for_bot(self.bot).run(Priority.BACKGROUND, launcher.delete)
+            await for_bot(self.bot).delete_message(Priority.BACKGROUND, launcher, reason=DeletionReason.TEMPORARY)
         except discord.NotFound:
             pass
         except Exception as error:  # noqa: BLE001
@@ -4798,7 +4798,7 @@ class NHMisc(commands.Cog):
             )
             return
         try:
-            await for_bot(ctx.bot).run(Priority.REPLY, ctx.message.delete)
+            await for_bot(ctx.bot).delete_message(Priority.REPLY, ctx.message, reason=DeletionReason.COMMAND)
         except discord.HTTPException as error:
             await self.report_operational_error(
                 guild_id=ctx.guild.id,
@@ -6222,7 +6222,7 @@ class NHMisc(commands.Cog):
             return
         if view.message is not None:
             try:
-                await for_bot(self.bot).run(Priority.REPLY, view.message.delete)
+                await for_bot(self.bot).delete_message(Priority.REPLY, view.message, reason=DeletionReason.TEMPORARY)
             except discord.HTTPException:
                 pass
         await send_followup(

@@ -17,7 +17,7 @@ import discord
 from redbot.core import commands
 
 from NHCogs.command_reply import send_reply
-from NHCogs.discord_admission import Priority, for_bot
+from NHCogs.discord_admission import DeletionReason, Priority, for_bot
 from NHCogs.messages import message as discord_text
 
 from . import settings
@@ -320,7 +320,7 @@ async def _record_http_failure(cog: Any, message: Any, action: str, error: Excep
 async def _delete_message(cog: Any, message: Any, action: str) -> str:
     try:
         await for_bot(cog.bot).delete_message(
-            Priority.ENFORCEMENT, message, reason=discord_text("audit.message_delete.gif"),
+            Priority.ENFORCEMENT, message, reason=DeletionReason.GIF,
         )
     except discord.NotFound:
         return "already_missing"

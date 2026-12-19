@@ -10,7 +10,7 @@ from uuid import uuid4
 
 import discord
 
-from NHCogs.discord_admission import Priority, for_bot
+from NHCogs.discord_admission import DeletionReason, Priority, for_bot
 from NHCogs.messages import message as discord_text
 
 from .detection_cases import DeleteStatus
@@ -217,7 +217,7 @@ async def delete_message(
     for attempt in range(1, attempts + 1):
         try:
             await for_bot(bot).delete_message(
-                priority, message, reason=discord_text("audit.message_delete.honeypot"),
+                priority, message, reason=DeletionReason.AUTOMOD,
             )
             return DeleteResult(DeleteStatus.DELETED, attempt, None)
         except discord.NotFound as error:

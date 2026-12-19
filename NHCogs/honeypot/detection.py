@@ -24,7 +24,7 @@ from redbot.core import commands
 from redbot.core.utils.chat_formatting import box
 
 from NHCogs.command_reply import send_private_reply, send_reply
-from NHCogs.discord_admission import Priority, for_bot
+from NHCogs.discord_admission import DeletionReason, Priority, for_bot
 from NHCogs.messages import message as discord_text
 
 from ..gateway_capabilities import GatewayCapabilityUnavailable, available
@@ -1382,7 +1382,7 @@ async def _delete_cached_message_ref(cog, guild: discord.Guild, user_id: int, re
         return False
     try:
         await for_bot(cog.bot).delete_message(
-            Priority.BACKGROUND, get_partial_message(ref.message_id), reason=discord_text("audit.message_delete.purge"),
+            Priority.BACKGROUND, get_partial_message(ref.message_id), reason=DeletionReason.CLEANUP,
         )
         await cog._message_registry.forget(ref.message_id)
         return True

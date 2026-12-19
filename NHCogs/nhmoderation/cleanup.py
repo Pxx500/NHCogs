@@ -9,11 +9,10 @@ from datetime import datetime, timedelta, timezone
 
 import discord
 
-from NHCogs.discord_admission import Priority, for_bot
+from NHCogs.discord_admission import DeletionReason, Priority, for_bot
 from NHCogs.honeypot.message_registry import MESSAGE_REGISTRY_RETENTION_DAYS, MessageRecord
 from NHCogs.messages import message as discord_text
 
-DELETE_REASON = discord_text("cleanup.operations.nhcogs_managed_cleanup")
 BULK_DELETE_LIMIT = 100
 HTTP_BAD_REQUEST = 400
 MIN_CLEANUP_COUNT = 1
@@ -65,7 +64,7 @@ async def _delete_individually(bot, registry, messages, allowed) -> tuple[int, i
         try:
             if not await for_bot(bot).delete_message(
                 Priority.BACKGROUND, partial, scope=("delete-message", record.channel_id),
-                reason=discord_text("audit.message_delete.cleanup"), allowed=allowed,
+                reason=DeletionReason.CLEANUP, allowed=allowed,
             ):
                 break
         except discord.NotFound:
@@ -104,7 +103,7 @@ async def _delete_channel_records(
         try:
             if not await for_bot(bot).delete_batch(
                 Priority.BACKGROUND, channel, (partial for _, partial in messages),
-                reason=discord_text("audit.message_delete.cleanup"), audit_reason=DELETE_REASON, allowed=allowed,
+                reason=DeletionReason.CLEANUP, allowed=allowed,
             ):
                 break
         except discord.NotFound:
@@ -128,7 +127,7 @@ async def _delete_channel_records(
 
 async def _delete_invocation(bot, registry, message) -> None:
     try:
-        await for_bot(bot).delete_message(Priority.BACKGROUND, message, reason=discord_text("audit.message_delete.cleanup"))
+        await for_bot(bot).delete_message(Priority.BACKGROUND, message, reason=DeletionReason.CLEANUP)
     except discord.NotFound:
         await registry.forget(message.id)
     except (discord.Forbidden, discord.HTTPException):

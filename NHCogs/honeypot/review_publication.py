@@ -22,7 +22,7 @@ from uuid import UUID, uuid4
 import discord
 
 from NHCogs.account_snapshot import account_snapshot
-from NHCogs.discord_admission import Priority, for_bot
+from NHCogs.discord_admission import DeletionReason, Priority, for_bot
 from NHCogs.messages import message as discord_text
 from NHCogs.storage import finish_thread
 
@@ -291,14 +291,14 @@ async def _delete_detection_case_publications(cog, guild_id: int, case_id: str) 
         try:
             legacy_message = await for_bot(cog.bot).run(Priority.BACKGROUND, legacy_channel.fetch_message, message_id)
             await for_bot(cog.bot).delete_message(
-                Priority.BACKGROUND, legacy_message, reason=discord_text("audit.message_delete.maintenance"),
+                Priority.BACKGROUND, legacy_message, reason=DeletionReason.OUTDATED,
             )
         except discord.NotFound:
             pass
     if summary is not None:
         try:
             await for_bot(cog.bot).delete_message(
-                Priority.BACKGROUND, summary, reason=discord_text("audit.message_delete.maintenance"),
+                Priority.BACKGROUND, summary, reason=DeletionReason.OUTDATED,
             )
         except discord.NotFound:
             pass
@@ -789,7 +789,7 @@ async def _compensate_case_publication(cog, case_id: str, channel_id: int, messa
     delete = getattr(message, "delete", None)
     if callable(delete):
         try:
-            await for_bot(cog.bot).run(Priority.BACKGROUND, delete)
+            await for_bot(cog.bot).delete_message(Priority.BACKGROUND, message, reason=DeletionReason.OUTDATED)
             return
         except discord.NotFound:
             return
@@ -826,7 +826,7 @@ async def _retry_detection_orphan_publications(cog) -> None:
         try:
             message = await for_bot(cog.bot).run(Priority.BACKGROUND, channel.fetch_message, message_id)
             await for_bot(cog.bot).delete_message(
-                Priority.BACKGROUND, message, reason=discord_text("audit.message_delete.maintenance"),
+                Priority.BACKGROUND, message, reason=DeletionReason.OUTDATED,
             )
         except discord.NotFound:
             pass

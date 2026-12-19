@@ -412,7 +412,8 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 def __init__(self):
                     self.message = PartialMessage()
 
-                def get_partial_message(self, _message_id):
+                def get_partial_message(self, message_id):
+                    self.message.id = message_id
                     return self.message
 
             channel = CachedChannel()

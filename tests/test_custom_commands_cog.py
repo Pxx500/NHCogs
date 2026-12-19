@@ -998,6 +998,7 @@ class CustomCommandsListTests(unittest.IsolatedAsyncioTestCase):
             list_commands=mock.AsyncMock(return_value=stored)
         )
         message = types.SimpleNamespace(
+            id=55,
             edit=mock.AsyncMock(),
             delete=mock.AsyncMock(),
         )

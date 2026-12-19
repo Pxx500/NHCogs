@@ -400,7 +400,7 @@ class DeleteMessageTests(unittest.IsolatedAsyncioTestCase):
         sleep = mock.AsyncMock()
         bot = SimpleNamespace()
         result = await delete_message(bot, message, priority=Priority.ENFORCEMENT, attempts=3, retry_delay=0.125, sleep=sleep)
-        self.assertEqual(await detection_runtime.for_bot(bot).deletions.reason(message.id), "Honeypot · enforcement")
+        self.assertEqual(await detection_runtime.for_bot(bot).deletions.reason(message.id), "Automated moderation")
         self.assertEqual(result.status, DeleteStatus.DELETED)
         self.assertEqual(result.attempts, 3)
         self.assertEqual(sleep.await_args_list, [mock.call(0.125), mock.call(0.125)])

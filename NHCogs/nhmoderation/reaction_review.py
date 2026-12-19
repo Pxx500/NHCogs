@@ -10,7 +10,7 @@ import discord
 from redbot.core import commands
 
 from ..command_reply import channel_is_private, send_followup, send_private_reply
-from ..discord_admission import Priority, for_bot
+from ..discord_admission import DeletionReason, Priority, for_bot
 from ..discord_links import MESSAGE_LINK_PATTERN
 from ..messages import message
 from .case_messages import pack
@@ -172,7 +172,9 @@ class WarningPrompt(discord.ui.View):
                 if self.ephemeral:
                     await gate.run_interaction_reply(page.delete)
                 else:
-                    await gate.run_message(Priority.REPLY, self.channel_id, page.delete)
+                    await gate.delete_message(
+                        Priority.REPLY, page, reason=DeletionReason.TEMPORARY, scope=("messages", self.channel_id),
+                    )
             except DELIVERY_ERRORS:
                 pass
 

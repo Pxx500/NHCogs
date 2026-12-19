@@ -6,7 +6,7 @@ from typing import Any
 
 import discord
 
-from ..discord_admission import Priority, for_bot
+from ..discord_admission import DeletionReason, Priority, for_bot
 from .models import Ticket
 from .presentation import (
     automatic_review_notification,
@@ -183,7 +183,7 @@ class DiscordTicketProjection:
         self._sent_messages.pop(message_id, None)
         message = self._partial_message(channel_id, message_id)
         try:
-            await for_bot(self._bot).run(Priority.BACKGROUND, message.delete)
+            await for_bot(self._bot).delete_message(Priority.BACKGROUND, message, reason=DeletionReason.OUTDATED)
         except discord.NotFound as error:
             raise ProjectionNotFound from error
 

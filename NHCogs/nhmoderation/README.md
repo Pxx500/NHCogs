@@ -24,7 +24,7 @@ in the command channel.
 
 The edit log shows the text before and after each cached edit. Click the channel name to jump to the edited message. An empty version is labeled `No text`. Long versions are shortened to fit in one entry. The deletion log
 records cached text and attachment names. Both logs show the author mention, user ID and source channel together.
-When Gallery, Filter, Cleanup or Honeypot deletes a message, the log identifies the bot by matching the message ID to a confirmed deletion. Bulk deletions require the same set of message IDs. Private logs also show the reason, such as `Gallery · missing media`. The bot never claims a deletion based on the author and channel alone.
+When the bot deletes a message, the log matches the message ID to a confirmed deletion. Bulk deletions require the same set of message IDs. Everyone who can read the log sees a short reason next to the bot, such as `Media required in this channel`, `Blocked by the message filter` or `Channel cleanup`. These labels contain no matched phrases, detection rules or moderator notes.
 An uncached deletion shows the message ID when cache-only logging is disabled. Neither log sends attachment files. Public destinations receive deletions only from sources visible to everyone. Private threads are excluded.
 If the private edit channel is missing, public or unwritable, the bot skips the edit and writes a console diagnostic without message content.
 For other events, the bot reports a missing destination through the configured error channel. When the destination exists but the bot temporarily lacks permission to send, it queues the event and retries until delivery or expiry.
