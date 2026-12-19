@@ -170,8 +170,6 @@ class CaptchaPracticeView(CaptchaView):
             button.callback = self.answer
             self.add_item(button)
         else:
-            if stage == 0 or test_round < test_count:
-                self.upcoming = asyncio.create_task(self._prepare(question[0].get("kind")))
             for choice in range(6):
                 button = discord.ui.Button(label=str(choice + 1), style=discord.ButtonStyle.secondary, row=choice // 3, custom_id=secrets.token_urlsafe(24))
 
@@ -226,6 +224,8 @@ class CaptchaPracticeView(CaptchaView):
             )
             payload = _question_payload(question[1], next_view.stage, next_view.test_round, next_view.test_count)
         await _edit_response(interaction, **payload, view=next_view, allowed_mentions=discord.AllowedMentions.none())
+        if next_view and next_view.question and (next_view.stage == 0 or next_view.test_round < next_view.test_count):
+            next_view.upcoming = asyncio.create_task(next_view._prepare(next_view.question[0].get("kind")))
         self.stop()
 
 

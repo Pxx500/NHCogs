@@ -352,7 +352,12 @@ class JoinwatchVerification:
             entry = self._planned.get(key)
             if entry is None or entry["source"] != source or entry.get("wave_id") != wave_id:
                 return VerificationResult("unavailable")
-            if self.preparation.get(self._key(member, entry)) is None:
+            preparation_key = self._key(member, entry)
+            if self.preparation.get(preparation_key) is None:
+                if source == "test":
+                    # No background job retries an unstarted moderator test.
+                    self._planned.pop(key)
+                    self.preparation.forget(preparation_key)
                 return self._result("preparing", entry)
             settings = await self._settings(member.guild)
             if settings.get("joinwatch_auto_role_id") != entry["role_id"]:
@@ -693,19 +698,19 @@ class JoinwatchVerification:
                 return self._result("dry_run", entry)
             if choice not in range(6) or isinstance(choice, bool):
                 return self._result("stale", entry)
-            key = self._key(member, entry)
             turbo = "kind" in entry["challenge"][0]
-            await self.preparation.wait_for(key)
-            questions = self.preparation.get(key)
-            if questions is None:
-                self.preparation.request(key, entry["challenge"], priority=0)
-                return self._result("preparing", entry)
             if choice != entry["challenge"][0 if turbo else stage]["answer"]:
                 return await self._incorrect_answer(member, entry, now)
             more_rounds = entry.get("test") and entry.get("test_round", 1) < entry.get("test_count", 1)
             if turbo and (stage == 0 or more_rounds):
-                return await self._advance_puzzle(member, entry, questions[1], now)
+                return await self._advance_puzzle(member, entry, now)
             if stage == 0:
+                key = self._key(member, entry)
+                await self.preparation.wait_for(key)
+                questions = self.preparation.get(key)
+                if questions is None:
+                    self.preparation.request(key, entry["challenge"], priority=0)
+                    return self._result("preparing", entry)
                 entry["stage"] = 1
                 self.event(entry, "stage_passed", now=now)
                 await self._save(member, entry, expected=entry["incident_id"])
@@ -741,8 +746,11 @@ class JoinwatchVerification:
             "locked" if entry["failures"] == MAX_ATTEMPTS else "incorrect", entry
         )
 
-    async def _advance_puzzle(self, member, entry, upcoming, now):
+    async def _advance_puzzle(self, member, entry, now):
         old_key = self._key(member, entry)
+        await self.preparation.wait_for(old_key)
+        questions = self.preparation.get(old_key)
+        upcoming = questions[1] if questions and len(questions) > 1 else None
         if entry["stage"] == 0:
             entry["stage"] = 1
             self.event(entry, "stage_passed", now=now)
@@ -754,10 +762,7 @@ class JoinwatchVerification:
         if not await self._save(member, entry, expected=entry["incident_id"]):
             return VerificationResult("stale")
         self.preparation.forget(old_key)
-        self.preparation.request(self._key(member, entry), entry["challenge"], priority=0, first=upcoming)
-        return self._result(
-            "question", entry, question=upcoming, session_id=entry["session_id"], stage=entry["stage"]
-        )
+        return await self._show_test_question(member, entry, upcoming)
 
     def _begin_round(self, entry, now):
         entry.update(
@@ -775,13 +780,21 @@ class JoinwatchVerification:
         entry["challenge"] = [generate_challenge(), generate_challenge()]
         if not await self._save(member, entry, expected=entry["incident_id"]):
             return VerificationResult("stale")
+        return await self._show_test_question(member, entry)
+
+    async def _show_test_question(self, member, entry, upcoming=None):
         key = self._key(member, entry)
-        if self.preparation.request(key, entry["challenge"], priority=0):
-            await self.preparation.wait_for(key)
-        questions = self.preparation.get(key)
-        if questions is None:
-            return self._result("preparing", entry)
-        return self._result("question", entry, question=questions[0], session_id=entry["session_id"])
+        queued = self.preparation.request(key, entry["challenge"], priority=0, first=upcoming)
+        if upcoming is None:
+            if queued:
+                await self.preparation.wait_for(key)
+            questions = self.preparation.get(key)
+            if not questions:
+                return self._result("preparing", entry)
+            upcoming = questions[0]
+        return self._result(
+            "question", entry, question=upcoming, session_id=entry["session_id"], stage=entry["stage"]
+        )
 
     async def _interrupted_manual_assignment(self, guild, user_id):
         entry = await joinwatch_state.read_row(self.cog, guild, user_id, "pending_assignment")

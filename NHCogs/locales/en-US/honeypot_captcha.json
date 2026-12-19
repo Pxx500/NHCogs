@@ -51,7 +51,7 @@
   "commands.role_joinwatch": "Role (JoinWatch): {role_setting}",
   "commands.run_this_command_in_a_private_moderator": "Run this command in a private moderator channel",
   "commands.test_check_ready_the_member_can_use": "Test check ready. The member can use Verify",
-  "commands.test_check_registered_the_member_can_use": "Test check registered. The member can use Verify while the questions prepare",
+  "commands.test_not_started": "The CAPTCHA test couldn't start. Please try again shortly",
   "commands.positive_count": "Enter a whole number of CAPTCHA rounds greater than zero",
   "commands.test_registered": "CAPTCHA test ready · Rounds required: {count}\nThe member can use Verify to start",
   "commands.test_is_in_dry_run_mode_no": "Test is in dry-run mode. No role changes were made",

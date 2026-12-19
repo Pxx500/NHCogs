@@ -129,7 +129,14 @@ class CaptchaPreparation:
     def request(self, key: tuple, descriptors: list[dict], *, priority: int = 1, first: CaptchaQuestion | None = None) -> bool:
         if self._closed:
             return False
-        if key in self._ready or key in self._pending:
+        if first is not None:
+            # The displayed board stays available even if prefetch cannot run.
+            self._remember(key, (first,))
+            if len(descriptors) == 1:
+                return True
+        elif key in self._ready:
+            return True
+        if key in self._pending:
             return True
         if self._queue.full():
             return False
@@ -140,6 +147,12 @@ class CaptchaPreparation:
         self._pending[key] = asyncio.Event()
         self._queue.put_nowait((priority, self._sequence, key, descriptors, first))
         return True
+
+    def _remember(self, key: tuple, questions: tuple[CaptchaQuestion, ...]) -> None:
+        self._ready[key] = questions
+        self._ready.move_to_end(key)
+        while len(self._ready) > self._cache_size:
+            self._ready.popitem(last=False)
 
     def get(self, key: tuple) -> tuple[CaptchaQuestion, ...] | None:
         value = self._ready.get(key)
@@ -174,11 +187,10 @@ class CaptchaPreparation:
                 )
                 if key in self._discarded:
                     continue
-                self._ready[key] = rendered
-                while len(self._ready) > self._cache_size:
-                    self._ready.popitem(last=False)
+                self._remember(key, rendered)
             except Exception:
-                self._errors.add(key)
+                if key not in self._discarded:
+                    self._errors.add(key)
             finally:
                 self._pending.pop(key).set()
                 self._discarded.discard(key)

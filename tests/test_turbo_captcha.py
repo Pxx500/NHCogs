@@ -130,6 +130,100 @@ class TurboTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(im.n_frames, 1)
                         self.assertEqual(im.width, 1320)
 
+    async def _turbo(self, hp, rounds):
+        rt = _runtime(hp)
+        self.addAsyncCleanup(rt.owner.close)
+        rt.raw["joinwatch_pending_roles"].clear()
+        rt.member.roles.clear()
+        await rt.owner.enroll_test(rt.member, count=rounds, turbo=True)
+        return rt, await _question(rt)
+
+    async def test_final_answer_needs_neither_a_queue_slot_nor_cached_images(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as hp:
+            rt, first = await self._turbo(hp, 1)
+            owner, member = rt.owner, rt.member
+            active = rt.raw["joinwatch_pending_roles"]
+            a, b = active["20"]["challenge"]
+            with mock.patch.object(owner.preparation._queue, "full", return_value=True):
+                final = await owner.submit(member, first.session_id, 0, a["answer"])
+                self.assertEqual(final.stage, 1)
+                repeated = await owner.start(member)
+                self.assertIs(repeated.question, final.question)
+                owner.preparation.forget(owner._key(member, active["20"]))
+                result = await owner.submit(member, final.session_id, 1, b["answer"])
+            self.assertEqual(result.status, "complete")
+            member.remove_roles.assert_awaited_once()
+
+    async def test_current_question_and_wrong_answer_do_not_wait_for_prefetch(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as hp:
+            rt, first = await self._turbo(hp, 2)
+            owner, member = rt.owner, rt.member
+            a, b = rt.raw["joinwatch_pending_roles"]["20"]["challenge"]
+            captcha = importlib.import_module("NHCogs.honeypot.captcha")
+            render = captcha.render_challenge
+            gate = threading.Event()
+            entered = asyncio.Event()
+            loop = asyncio.get_running_loop()
+
+            def blocked(item):
+                loop.call_soon_threadsafe(entered.set)
+                gate.wait(5)
+                return render(item)
+
+            try:
+                with mock.patch.object(captcha, "render_challenge", side_effect=blocked):
+                    second = await owner.submit(member, first.session_id, 0, a["answer"])
+                    await asyncio.wait_for(entered.wait(), 2)
+                    repeated = await owner.start(member)
+                    self.assertIs(repeated.question, second.question)
+                    self.assertTrue((await owner.inspect(member))["ready"])
+                    wrong = owner.submit(member, second.session_id, 1, (b["answer"] + 1) % 6)
+                    self.assertEqual((await asyncio.wait_for(wrong, 2)).status, "incorrect")
+            finally:
+                gate.set()
+                await owner.preparation.wait()
+            self.assertEqual((await _question(rt)).attempts_remaining, 1)
+
+    async def test_failed_prefetch_preserves_current_board_and_accepts_answer(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as hp:
+            rt, first = await self._turbo(hp, 2)
+            owner, member = rt.owner, rt.member
+            a, b = rt.raw["joinwatch_pending_roles"]["20"]["challenge"]
+            captcha = importlib.import_module("NHCogs.honeypot.captcha")
+            with mock.patch.object(captcha, "render_challenge", side_effect=OSError):
+                second = await owner.submit(member, first.session_id, 0, a["answer"])
+                await owner.preparation.wait()
+            self.assertIs((await owner.start(member)).question, second.question)
+            result = await owner.submit(member, second.session_id, 1, b["answer"])
+            self.assertEqual((result.status, result.test_round, result.stage), ("question", 2, 0))
+
+    async def test_practice_does_not_prefetch_for_undelivered_questions(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)):
+            views = importlib.import_module("NHCogs.honeypot.captcha_views")
+            invitation = views.CaptchaPracticeView(object(), 10, 20, turbo=True)
+            click = interaction()
+            click.edit_original_response.side_effect = OSError("delivery failed")
+            with self.assertLogs(views.log, level="ERROR"), self.assertRaises(OSError):
+                await invitation.children[0].callback(click)
+            unsent = click.edit_original_response.await_args.kwargs["view"]
+            self.assertIsNone(unsent.upcoming)
+
+    async def test_full_queue_does_not_confirm_a_test_that_never_started(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as hp:
+            rt = _runtime(hp)
+            self.addAsyncCleanup(rt.owner.close)
+            rt.raw["joinwatch_pending_roles"].clear()
+            rt.member.roles.clear()
+            ctx = moderator_context(guild=rt.member.guild, send=mock.AsyncMock(), clean_prefix="?")
+            with mock.patch.object(rt.owner.preparation._queue, "full", return_value=True):
+                await hp.Honeypot.captcha_test(rt.cog, ctx, rt.member, FLAG)
+            self.assertIn("try again", ctx.send.await_args.args[0])
+            rt.member.add_roles.assert_not_awaited()
+            self.assertIsNone(await rt.owner.inspect(rt.member))
+            await hp.Honeypot.captcha_test(rt.cog, ctx, rt.member)
+            rt.member.add_roles.assert_awaited_once()
+            self.assertNotIn("kind", rt.raw["joinwatch_pending_roles"]["20"]["challenge"][0])
+
     async def test_flag_retry_prefetch_restart_and_final_release(self):
         with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as hp:
             rt = _runtime(hp)

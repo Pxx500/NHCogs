@@ -223,7 +223,7 @@ async def test(cog, ctx, member, count="1", mode="") -> None:
         "ambiguous": discord_text("honeypot_captcha.commands.this_member_already_has_a_restriction_outside"),
         "unavailable": discord_text("honeypot_captcha.commands.the_test_can_t_start_check_the"),
         "protected": discord_text("honeypot_captcha.commands.this_member_is_now_protected_from_restrictions"),
-        "preparing": discord_text("honeypot_captcha.commands.test_check_registered_the_member_can_use"),
+        "preparing": discord_text("honeypot_captcha.commands.test_not_started"),
         "enrolled": discord_text("honeypot_captcha.commands.test_turbo" if turbo else "honeypot_captcha.commands.test_registered", count=reprlib.repr(count)),
         "question": discord_text("honeypot_captcha.commands.test_check_ready_the_member_can_use"),
         "complete": discord_text("honeypot_captcha.commands.test_check_ready_the_member_can_use"),
