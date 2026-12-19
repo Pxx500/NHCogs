@@ -579,7 +579,7 @@ class ModeratorConfirmationView(discord.ui.View):
 
 class CriteriaConfirmationView(ModeratorConfirmationView):
     def __init__(self, cog, preview, owner_id):
-        super().__init__(timeout=600)
+        super().__init__(timeout=INTERACTIVE_VIEW_TIMEOUT_SECONDS)
         self.cog, self.preview, self.owner_id = cog, preview, owner_id
         self._used = False
         for label, style, confirm in (

@@ -152,6 +152,9 @@ class CaptchaView(discord.ui.View):
         self.cog._support.schedule_error(source="Honeypot", action="CAPTCHA interaction", error=error)
         await _edit_response(interaction, content=discord_text("honeypot_captcha.verification.we_couldn_t_complete_your_check_dm"), view=None, attachments=[], embed=None, allowed_mentions=discord.AllowedMentions.none())
 
+        if self.timeout is not None and interaction.user.id == self.user_id:
+            self.stop()
+
 
 class CaptchaPracticeView(CaptchaView):
     """Short-lived practice UI with no access to JoinWatch enrollment or release."""
@@ -186,6 +189,11 @@ class CaptchaPracticeView(CaptchaView):
     async def _prepare(self, previous):
         item, = await test_challenges(self.test_mode, previous=previous, count=1)
         return item, await asyncio.to_thread(render_challenge, item)
+
+    async def on_error(self, interaction, error, item) -> None:
+        await super().on_error(interaction, error, item)
+        if interaction.user.id == self.user_id:
+            await self._cancel_upcoming()
 
     async def on_timeout(self):
         await super().on_timeout()
@@ -301,6 +309,7 @@ class CaptchaQuestionView(CaptchaView):
                 return
             cog = await _current_cog(interaction)
             if cog is None:
+                self.stop()
                 return
             result = await cog._joinwatch_verification.submit(
                 interaction.user, self.session_id, self.stage, choice

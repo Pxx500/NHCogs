@@ -127,6 +127,31 @@ class CaptchaViewTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(view.timeout, 20 * 60)
             self.assertIsNone(views.VerifyPanelView(cog).timeout)
 
+    async def test_unloaded_cog_retires_question_after_removing_buttons(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)):
+            views = importlib.import_module("NHCogs.honeypot.captcha_views")
+            view = views.CaptchaQuestionView(object(), 10, 20, SimpleNamespace(session_id="test", stage=1))
+            click = interaction(cog=None)
+            await view.children[0].callback(click)
+            self.assertIsNone(click.edit_original_response.await_args.kwargs["view"])
+            self.assertTrue(view.stopped)
+
+    async def test_handler_error_retires_private_controls_but_keeps_verify_available(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)):
+            views = importlib.import_module("NHCogs.honeypot.captcha_views")
+            cog = SimpleNamespace(_support=mock.Mock())
+            panel = views.VerifyPanelView(cog)
+            practice = views.CaptchaPracticeView(cog, 10, 20, question=({}, None))
+            practice.upcoming = asyncio.create_task(asyncio.Event().wait())
+            for view in (views.CaptchaRetryView(cog, 10, 20), practice, panel):
+                with self.subTest(view=type(view).__name__):
+                    click = interaction(cog=cog)
+                    with self.assertLogs("red.Honeypot.captcha", level="ERROR"):
+                        await view.on_error(click, RuntimeError("test error"), view.children[0])
+                    self.assertIsNone(click.edit_original_response.await_args.kwargs["view"])
+                    self.assertEqual(view.stopped, view is not panel)
+            self.assertTrue(practice.upcoming.cancelled())
+
     async def test_verify_defers_before_loading_a_question(self):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)):
