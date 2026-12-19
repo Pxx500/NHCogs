@@ -212,7 +212,7 @@ class IdentityPickerView(discord.ui.View):
         *,
         page: int = 0,
     ) -> None:
-        super().__init__(timeout=30)
+        super().__init__(timeout=SESSION_TIMEOUT_SECONDS)
         self.session = session
         self.presets = presets
         self.page = page
@@ -412,7 +412,7 @@ class ConfirmDeleteCharacterView(discord.ui.View):
         session: BotProxyWorkflowSession,
         preset: CharacterPreset,
     ) -> None:
-        super().__init__(timeout=30)
+        super().__init__(timeout=SESSION_TIMEOUT_SECONDS)
         self.session = session
         self.preset = preset
         confirm = discord.ui.Button(

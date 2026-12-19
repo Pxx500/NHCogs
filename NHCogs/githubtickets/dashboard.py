@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 
 import discord
 
-from NHCogs.command_reply import send_followup
+from NHCogs.command_reply import INTERACTIVE_VIEW_TIMEOUT_SECONDS, send_followup
 from NHCogs.messages import message as catalog_text
 
 from . import presentation
@@ -83,6 +83,9 @@ async def _send_interaction_failure(
 
 
 class _DashboardView(discord.ui.View):
+    def __init__(self) -> None:
+        super().__init__(timeout=INTERACTIVE_VIEW_TIMEOUT_SECONDS)
+
     async def on_error(
         self,
         interaction: discord.Interaction,

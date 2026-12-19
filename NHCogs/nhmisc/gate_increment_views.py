@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING, Any
 
 import discord
 
+from NHCogs.command_reply import INTERACTIVE_VIEW_TIMEOUT_SECONDS
 from NHCogs.discord_admission import DeletionReason, Priority, for_bot
 from NHCogs.messages import message as discord_text
 
@@ -24,7 +25,7 @@ class GateIncrementReviewView(discord.ui.View):
         snapshot: Any = None,
         ephemeral: bool,
     ) -> None:
-        super().__init__(timeout=300)
+        super().__init__(timeout=INTERACTIVE_VIEW_TIMEOUT_SECONDS)
         self.cog = cog
         self.source_message = source_message
         self.opener_id = opener_id

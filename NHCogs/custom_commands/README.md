@@ -27,7 +27,7 @@ display as `[redacted]` and can only be found by command name.
 Enter part of a name, such as `pip`, for a shortlist with previews and a **Use**
 button beside each match. Choosing a command closes the private list. The bot
 checks access again and posts the selected response to the channel if it succeeds.
-Unused lists disappear after three minutes of inactivity.
+Unused lists disappear after 10 minutes of inactivity.
 An exact match posts a public interaction response with Discord's command header.
 Choosing a command from a private list posts a standalone channel message with a small attribution line,
 for example `pxx500 (324806409155903499) used /cc xu_tps`.
@@ -61,7 +61,7 @@ Lists and previews disable mentions. `list` and `search` show 15 commands per pa
 entry uses one logical line in the form `/cc command - short preview`, with whitespace and
 markdown normalized for compact display. The invoker navigates with Previous and Next
 and closes the list with the red X button. Temporary list, raw, and delete controls expire
-after 30 seconds.
+after 10 minutes.
 
 A moderator can set each command's access from the **Access** button in its create or
 edit thread. The modal has multi-select menus for users, roles, and channels or threads,

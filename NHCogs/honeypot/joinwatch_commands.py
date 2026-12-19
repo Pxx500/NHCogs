@@ -14,7 +14,7 @@ import discord
 from redbot.core import commands
 from redbot.core.utils.chat_formatting import box, pagify
 
-from NHCogs.command_reply import send_private_reply, send_reply
+from NHCogs.command_reply import INTERACTIVE_VIEW_TIMEOUT_SECONDS, send_private_reply, send_reply
 from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as discord_text
 
@@ -652,7 +652,7 @@ class WaveControlView(ModeratorConfirmationView):
 
 class WaveRollbackView(ModeratorConfirmationView):
     def __init__(self, cog, wave_id, owner_id, preview):
-        super().__init__(timeout=300)
+        super().__init__(timeout=INTERACTIVE_VIEW_TIMEOUT_SECONDS)
         self.cog, self.wave_id, self.owner_id, self.preview = cog, wave_id, owner_id, preview
         for label, style, confirm in (
             (discord_text("honeypot_joinwatch.commands.confirm_rollback_button"), discord.ButtonStyle.danger, True),

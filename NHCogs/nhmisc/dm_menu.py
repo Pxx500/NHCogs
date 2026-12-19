@@ -7,11 +7,10 @@ from dataclasses import dataclass
 
 import discord
 
-from ..command_reply import send_interaction_reply
+from ..command_reply import INTERACTIVE_VIEW_TIMEOUT_SECONDS, send_interaction_reply
 from ..discord_admission import Priority, for_bot
 from ..messages import message
 
-MENU_TIMEOUT = 300
 NO_MENTIONS = discord.AllowedMentions.none()
 DISCORD_REQUEST_ERRORS = (discord.HTTPException, OSError, asyncio.TimeoutError)
 
@@ -59,7 +58,7 @@ class DMMenu:
             self._schedule_retired_edit(entry)
 
         entry = Menu(
-            original, loop.time() + MENU_TIMEOUT, original.content, tuple(original.attachments)
+            original, loop.time() + INTERACTIVE_VIEW_TIMEOUT_SECONDS, original.content, tuple(original.attachments)
         )
         self.entries[original.author.id] = entry
         view = discord.ui.View(timeout=None)

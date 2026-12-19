@@ -10,6 +10,7 @@ from weakref import WeakValueDictionary
 import discord
 from redbot.core import commands
 
+from NHCogs.command_reply import INTERACTIVE_VIEW_TIMEOUT_SECONDS
 from NHCogs.discord_admission import DeletionReason, Priority, for_bot
 from NHCogs.messages import message as catalog_text
 
@@ -176,7 +177,7 @@ class ChannelNotices:
 
 class NoticePreview(discord.ui.View):
     def __init__(self, cog, channel, author_id, text):
-        super().__init__(timeout=300)
+        super().__init__(timeout=INTERACTIVE_VIEW_TIMEOUT_SECONDS)
         self.cog = cog
         self.channel = channel
         self.author_id = author_id

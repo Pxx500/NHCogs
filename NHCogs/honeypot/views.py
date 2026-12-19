@@ -2,6 +2,7 @@ from typing import TYPE_CHECKING
 
 import discord
 
+from NHCogs.command_reply import INTERACTIVE_VIEW_TIMEOUT_SECONDS
 from NHCogs.messages import message as discord_text
 
 from .case_review import (
@@ -155,7 +156,7 @@ class DetectionBulkConfirmationView(discord.ui.View):
         expected_keys: tuple[AttachmentKey, ...] = (),
     ) -> None:
         super().__init__()
-        self.timeout = 60
+        self.timeout = INTERACTIVE_VIEW_TIMEOUT_SECONDS
         self.cog = cog
         self.case_id = case_id
         self.action = action
@@ -207,7 +208,7 @@ class DetectionIndividualView(discord.ui.View):
         self, cog: "Honeypot", feedback_items: tuple[CaseFeedbackItem, ...]
     ) -> None:
         super().__init__()
-        self.timeout = 300
+        self.timeout = INTERACTIVE_VIEW_TIMEOUT_SECONDS
         self.cog = cog
         self.selected_key: AttachmentKey | None = None
         add_item = getattr(self, "add_item", None)

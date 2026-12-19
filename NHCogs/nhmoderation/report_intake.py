@@ -10,11 +10,11 @@ from dataclasses import dataclass, field
 import discord
 from redbot.core import commands
 
+from ..command_reply import INTERACTIVE_VIEW_TIMEOUT_SECONDS
 from ..discord_admission import Priority, for_bot
 from .removal_commands import parse_user_id
 from .report_views import NO_MENTIONS, ReporterReplyView, report_text, tell
 
-SESSION_SECONDS = 300
 MAX_PARTS = 20
 PREVIEW_PAGE = 1800
 MAX_ACCOUNTS = 10
@@ -71,7 +71,7 @@ class Session:
 class ReportForm(discord.ui.Modal):
     def __init__(self, intake, session, users):
         super().__init__(
-            title=report_text("report_users" if users else "report_other"), timeout=SESSION_SECONDS
+            title=report_text("report_users" if users else "report_other"), timeout=INTERACTIVE_VIEW_TIMEOUT_SECONDS
         )
         self.intake = intake
         self.session = session
@@ -121,7 +121,7 @@ class ReportForm(discord.ui.Modal):
 
 class MessageForm(discord.ui.Modal):
     def __init__(self, intake, title):
-        super().__init__(title=title, timeout=SESSION_SECONDS)
+        super().__init__(title=title, timeout=INTERACTIVE_VIEW_TIMEOUT_SECONDS)
         self.intake = intake
         self.body = discord.ui.TextInput(
             required=False, max_length=4000, style=discord.TextStyle.paragraph
@@ -236,7 +236,7 @@ class ReportIntake:
         if session.timer:
             session.timer.cancel()
         loop = asyncio.get_running_loop()
-        session.deadline = loop.time() + SESSION_SECONDS
+        session.deadline = loop.time() + INTERACTIVE_VIEW_TIMEOUT_SECONDS
         session.timer = loop.call_at(session.deadline, self._schedule_expiry, session)
 
     def _schedule_expiry(self, session):

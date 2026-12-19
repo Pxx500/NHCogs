@@ -10,7 +10,7 @@ from http import HTTPStatus
 import aiohttp
 import discord
 
-from ..command_reply import channel_is_private
+from ..command_reply import INTERACTIVE_VIEW_TIMEOUT_SECONDS, channel_is_private
 from ..discord_admission import DeletionReason, Priority, for_bot
 from .case_messages import original_post, text, transparency_payload
 
@@ -21,7 +21,7 @@ RETRY_SECONDS = 60
 
 class DeleteCaseView(discord.ui.View):
     def __init__(self, cog, ctx, case: dict, reason: str | None):
-        super().__init__(timeout=60)
+        super().__init__(timeout=INTERACTIVE_VIEW_TIMEOUT_SECONDS)
         self.cog = cog
         self.ctx = ctx
         self.case = case
