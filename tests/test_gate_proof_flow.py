@@ -685,8 +685,7 @@ class GateProofEntryPointTests(unittest.IsolatedAsyncioTestCase):
         click.permissions = SimpleNamespace(manage_messages=False)
         self.assertFalse(await view.interaction_check(click))
 
-    async def test_historical_batch_restores_roles_and_proofs_only_after_confirmation(self):
-        views, _ = _load_achievement_views()
+    def _historical_batch_context(self):
         member = SimpleNamespace(id=10, bot=False, roles=[], add_roles=mock.AsyncMock())
         roles = {role_id: SimpleNamespace(id=role_id, position=1, managed=False)
                  for role_id in nhmisc.GATE_TIER_ROLE_IDS}
@@ -711,6 +710,11 @@ class GateProofEntryPointTests(unittest.IsolatedAsyncioTestCase):
         cog._require_private_moderation_log_channel = mock.AsyncMock()
         cog._fetch_gate_increment_source = mock.AsyncMock(return_value=message)
         cog._send_moderation_log = mock.AsyncMock(return_value=True)
+        return cog, member, roles, message, interaction
+
+    async def test_historical_batch_restores_roles_and_proofs_only_after_confirmation(self):
+        views, _ = _load_achievement_views()
+        cog, member, roles, message, interaction = self._historical_batch_context()
         with TemporaryDirectory() as directory, mock.patch.dict(
             sys.modules, {"_gatecount_root.nhmisc.achievement_views": views}
         ):

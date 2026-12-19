@@ -7,7 +7,7 @@ import logging
 import math
 import re
 import time
-from collections.abc import Awaitable, Iterable
+from collections.abc import Awaitable, Collection, Iterable
 from contextlib import AsyncExitStack, nullcontext
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
@@ -346,6 +346,22 @@ def _parse_gate_proof_targets(targets: str, *, line_number: int) -> tuple[int, .
     return tuple(user_ids)
 
 
+def _historical_recipients(targets: str, members: Collection[int], line: int) -> tuple[int, ...]:
+    if not targets:
+        if len(members) != 1:
+            raise ValueError(discord_text('nhmisc_achievements.total_needs_member', line=line))
+        return tuple(members)
+    try:
+        recipients = _parse_gate_proof_targets(targets, line_number=line)
+    except ValueError as error:
+        raise ValueError(discord_text('nhmisc_achievements.invalid_total_line', line=line)) from error
+    if len(set(recipients)) != len(recipients):
+        raise ValueError(discord_text('nhmisc_achievements.duplicate_total_member', line=line))
+    if any(user_id not in members for user_id in recipients):
+        raise ValueError(discord_text('nhmisc_achievements.invalid_total_member', line=line))
+    return recipients
+
+
 def _parse_historical_batch(
     content: str, guild_id: int, definitions: tuple[AchievementDefinition, ...],
 ) -> tuple[dict[int, list[StargateProof]], dict[int, dict[AchievementDefinition, int]]]:
@@ -380,17 +396,7 @@ def _parse_historical_batch(
         if not awards:
             raise ValueError(discord_text('nhmisc_achievements.invalid_total_line', line=number))
         targets = " ".join(tokens[len(awards):])
-        if not targets and len(grouped) != 1:
-            raise ValueError(discord_text('nhmisc_achievements.total_needs_member', line=number))
-        try:
-            recipients = _parse_gate_proof_targets(targets, line_number=number) if targets else tuple(grouped)
-        except ValueError as error:
-            raise ValueError(discord_text('nhmisc_achievements.invalid_total_line', line=number)) from error
-        if len(set(recipients)) != len(recipients):
-            raise ValueError(discord_text('nhmisc_achievements.duplicate_total_member', line=number))
-        for user_id in recipients:
-            if user_id not in grouped:
-                raise ValueError(discord_text('nhmisc_achievements.invalid_total_member', line=number))
+        for user_id in _historical_recipients(targets, grouped.keys(), number):
             selected = totals.setdefault(user_id, {})
             for definition in awards:
                 selected[definition] = selected.get(definition, 0) + 1

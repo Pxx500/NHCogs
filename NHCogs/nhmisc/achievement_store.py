@@ -349,7 +349,8 @@ class AchievementStore(SQLiteStore):
     ) -> HistoricalGateRestore:
         async with self._lock:
             return await asyncio.to_thread(
-                self._historical_gates_sync, guild_id, user_id, proofs, tier_limit, dict(totals or {}), None
+                self._historical_gates_sync, guild_id, user_id, proofs, tier_limit,
+                totals=dict(totals or {}), expected=None,
             )
 
     async def apply_gate_restore(
@@ -358,7 +359,7 @@ class AchievementStore(SQLiteStore):
         async with self._lock:
             await asyncio.to_thread(
                 self._historical_gates_sync, guild_id, user_id, review.proofs, tier_limit,
-                {total.definition: total.requested for total in review.totals}, review,
+                totals={total.definition: total.requested for total in review.totals}, expected=review,
             )
 
     def _historical_achievement_total(
@@ -388,7 +389,7 @@ class AchievementStore(SQLiteStore):
 
     def _historical_gates_sync(
         self, guild_id: int, user_id: int, proofs: tuple[StargateProof, ...],
-        tier_limit: int, totals: Mapping[AchievementDefinition, int], expected: HistoricalGateRestore | None,
+        tier_limit: int, *, totals: Mapping[AchievementDefinition, int], expected: HistoricalGateRestore | None,
     ) -> HistoricalGateRestore:
         with self._connection() as connection:
             if expected is not None:
