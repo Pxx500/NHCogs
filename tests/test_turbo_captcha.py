@@ -301,6 +301,24 @@ class TurboTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(current.status, "complete")
             member.remove_roles.assert_awaited_once()
 
+    async def test_no_shadowban_and_puzzle_flags_work_in_either_order(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as hp:
+            rt = _runtime(hp)
+            self.addAsyncCleanup(rt.owner.close)
+            ctx = moderator_context(guild=rt.member.guild, send=mock.AsyncMock())
+            practice = "--no-shadowban"
+            for args, count in (((FLAG, practice), 1), (("2", practice, FLAG), 2)):
+                await hp.Honeypot.captcha_test(rt.cog, ctx, rt.member, *args)
+                invitation = ctx.send.await_args.kwargs["view"]
+                click = interaction()
+                await invitation.children[0].callback(click)
+                board = click.edit_original_response.await_args.kwargs["view"]
+                await board.on_timeout()
+                self.assertEqual(board.test_count, count)
+                self.assertIn("kind", board.question[0])
+            rt.member.add_roles.assert_not_awaited()
+            rt.member.remove_roles.assert_not_awaited()
+
     async def test_protected_practice_without_count_is_off_loop_and_non_punitive(self):
         with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as hp:
             rt = _runtime(hp)

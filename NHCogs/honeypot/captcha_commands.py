@@ -190,16 +190,25 @@ async def require(cog, ctx, member_id, *others):
         await send(ctx, page, allowed_mentions=discord.AllowedMentions.none())
 
 
+PRACTICE_FLAG = "--no-shadowban"
 TEST_USAGE = "<member> [count]"
 if TEST_MODES:
     TEST_USAGE += f" [{'|'.join(TEST_MODES)}]"
+TEST_USAGE += f" [{PRACTICE_FLAG}]"
 
 
-async def test(cog, ctx, member, count="1", mode="") -> None:
-    if count in TEST_MODES and not mode:
-        count, mode = "1", count
-    test_mode = TEST_MODES.get(mode)
-    if (mode and test_mode is None) or (isinstance(count, str) and not count.isdecimal()):
+async def test(cog, ctx, member, count="1", *flags) -> None:
+    if isinstance(count, str) and count.startswith("--"):
+        count, flags = "1", (count, *flags)
+    practice = PRACTICE_FLAG in flags
+    modes = [flag for flag in flags if flag != PRACTICE_FLAG]
+    test_mode = TEST_MODES.get(modes[0]) if modes else None
+    if (
+        flags.count(PRACTICE_FLAG) > 1
+        or len(modes) > 1
+        or (modes and test_mode is None)
+        or (isinstance(count, str) and not count.isdecimal())
+    ):
         raise commands.UserFeedbackCheckFailure(
             discord_text("honeypot_captcha.commands.test_usage", prefix=ctx.clean_prefix, usage=TEST_USAGE)
         )
@@ -212,9 +221,12 @@ async def test(cog, ctx, member, count="1", mode="") -> None:
     if member.bot:
         await send_reply(ctx, discord_text("honeypot_captcha.commands.bots_can_t_take_the_captcha_test"), allowed_mentions=discord.AllowedMentions.none())
         return
-    if await cog._is_protected_member(member):
-        await send_reply(ctx,
-            discord_text("honeypot_captcha.commands.this_member_is_protected_from_restrictions_but"),
+    if practice or await cog._is_protected_member(member):
+        invitation = (
+            discord_text("honeypot_captcha.commands.practice_invitation", member_id=member.id, count=reprlib.repr(count))
+            if practice else discord_text("honeypot_captcha.commands.this_member_is_protected_from_restrictions_but")
+        )
+        await send_reply(ctx, invitation,
             view=CaptchaPracticeView(cog, ctx.guild.id, member.id, test_count=count, test_mode=test_mode),
             allowed_mentions=discord.AllowedMentions.none(),
         )
