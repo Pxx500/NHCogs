@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import io
 import logging
+import reprlib
 import secrets
 import time
 from datetime import datetime, timezone
@@ -49,11 +50,18 @@ async def _edit_response(interaction, **payload) -> None:
              interaction.id, (time.perf_counter() - started) * 1000)
 
 
-def _question_payload(question, stage: int) -> dict:
+def _question_payload(question, stage: int, test_round: int, test_count: int) -> dict:
     embed = discord.Embed()
     embed.set_image(url="attachment://quick-check.webp")
+    if test_count > 1:
+        content = discord_text(
+            "honeypot_captcha.verification.test_round",
+            current=reprlib.repr(test_round), total=reprlib.repr(test_count), stage=stage + 1, prompt=question.prompt,
+        )
+    else:
+        content = discord_text("honeypot_captcha.verification.quick_check_of_2", stage=stage + 1, prompt=question.prompt)
     return {
-        "content": discord_text("honeypot_captcha.verification.quick_check_of_2", stage=stage + 1, prompt=question.prompt),
+        "content": content,
         "attachments": [discord.File(io.BytesIO(question.image_webp), filename="quick-check.webp")],
         "embed": embed,
     }
@@ -74,7 +82,7 @@ async def show_result(cog, interaction, result) -> None:  # noqa: PLR0912 - expl
     embed = None
     attachments = []
     if result.status == "question":
-        payload = _question_payload(result.question, result.stage)
+        payload = _question_payload(result.question, result.stage, result.test_round, result.test_count)
         content, attachments = payload["content"], payload["attachments"]
         embed = payload["embed"]
         view = CaptchaQuestionView(cog, interaction.guild.id, interaction.user.id, result)
@@ -144,10 +152,12 @@ class CaptchaView(discord.ui.View):
 class CaptchaPracticeView(CaptchaView):
     """Short-lived practice UI with no access to JoinWatch enrollment or release."""
 
-    def __init__(self, cog, guild_id: int, user_id: int, *, questions=None, stage=0, failures=0):
+    def __init__(self, cog, guild_id: int, user_id: int, *, questions=None, stage=0, failures=0,
+                 test_round=1, test_count=1):
         super().__init__(timeout=300)
         self.cog, self.guild_id, self.user_id = cog, guild_id, user_id
         self.questions, self.stage, self.failures = questions, stage, failures
+        self.test_round, self.test_count = test_round, test_count
         self._consumed = False
         if questions is None:
             button = discord.ui.Button(
@@ -182,22 +192,30 @@ class CaptchaPracticeView(CaptchaView):
         self._consumed = True
         next_view = None
         payload = {"content": discord_text("honeypot_captcha.verification.practice_passed_no_roles_or_restrictions_were"), "attachments": [], "embed": None}
-        if self.questions is None:
+        advance = self.questions is not None and self.stage == 1 and choice == self.questions[1][0]
+        if self.questions is None or (advance and self.test_round < self.test_count):
             def prepare():
                 return tuple((item["answer"], render_challenge(item)) for item in (generate_challenge(), generate_challenge()))
 
             questions = await asyncio.to_thread(prepare)
-            next_view = CaptchaPracticeView(self.cog, self.guild_id, self.user_id, questions=questions, failures=self.failures)
+            next_view = CaptchaPracticeView(
+                self.cog, self.guild_id, self.user_id, questions=questions,
+                failures=0 if advance else self.failures,
+                test_round=self.test_round + 1 if advance else self.test_round, test_count=self.test_count,
+            )
         elif choice != self.questions[self.stage][0]:
             if self.failures == 0:
                 payload["content"] = discord_text("honeypot_captcha.verification.that_answer_wasn_t_correct_you_can")
-                next_view = CaptchaPracticeView(self.cog, self.guild_id, self.user_id, failures=1)
+                next_view = CaptchaPracticeView(self.cog, self.guild_id, self.user_id, failures=1,
+                                               test_round=self.test_round, test_count=self.test_count)
             else:
                 payload["content"] = discord_text("honeypot_captcha.verification.both_practice_attempts_are_used_up_run")
         elif self.stage == 0:
-            next_view = CaptchaPracticeView(self.cog, self.guild_id, self.user_id, questions=self.questions, stage=1, failures=self.failures)
+            next_view = CaptchaPracticeView(self.cog, self.guild_id, self.user_id, questions=self.questions,
+                                           stage=1, failures=self.failures, test_round=self.test_round, test_count=self.test_count)
         if next_view is not None and next_view.questions is not None:
-            payload = _question_payload(next_view.questions[next_view.stage][1], next_view.stage)
+            payload = _question_payload(next_view.questions[next_view.stage][1], next_view.stage,
+                                        next_view.test_round, next_view.test_count)
         await _edit_response(interaction, **payload, view=next_view, allowed_mentions=discord.AllowedMentions.none())
         self.stop()
 

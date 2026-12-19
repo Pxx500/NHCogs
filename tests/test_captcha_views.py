@@ -169,7 +169,8 @@ class CaptchaViewTests(unittest.IsolatedAsyncioTestCase):
             with _isolated_honeypot_modules(Path(directory)):
                 views = importlib.import_module("NHCogs.honeypot.captcha_views")
                 started, finish = asyncio.Event(), asyncio.Event()
-                result = SimpleNamespace(status="question", session_id="next-session", stage=1, incident_id="same-incident", question=SimpleNamespace(prompt="Count circles", image_webp=b"webp"))
+                result = SimpleNamespace(status="question", session_id="next-session", stage=1, incident_id="same-incident",
+                                         test_round=1, test_count=1, question=SimpleNamespace(prompt="Count circles", image_webp=b"webp"))
 
                 async def submit(*args):
                     started.set()

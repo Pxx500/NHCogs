@@ -18,12 +18,91 @@ from tests.harness import (
 )
 from tests.test_captcha_views import interaction
 from tests.test_daily_stats import _Embed
-from tests.test_joinwatch_verification import _runtime
+from tests.test_joinwatch_verification import _question, _runtime
 from tests.test_joinwatch_waves import _fixture
 from tests.test_settings_commands import _ScalarSetting
 
 
 class CaptchaCommandTests(unittest.IsolatedAsyncioTestCase):
+    async def test_round_count_and_manual_role_removal_cancel_the_whole_test(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as hp:
+            runtime = _runtime(hp)
+            cog, member = runtime.cog, runtime.member
+            cog.bot.cog_disabled_in_guild = mock.AsyncMock(return_value=False)
+            cog._increment_stat = mock.AsyncMock()
+            ctx = moderator_context(guild=member.guild, send=mock.AsyncMock())
+            runtime.raw["joinwatch_pending_roles"].clear()
+            member.roles.clear()
+            try:
+                for count in (0, -1):
+                    with self.assertRaises(hp.commands.UserFeedbackCheckFailure):
+                        await hp.Honeypot.captcha_test(cog, ctx, member, count)
+                member.add_roles.assert_not_awaited()
+                await hp.Honeypot.captcha_test(cog, ctx, member, 999)
+                self.assertIn("999", ctx.send.await_args.args[0])
+                await hp.Honeypot.captcha_test(cog, ctx, member)
+                question = await _question(runtime)
+                self.assertEqual(question.test_count, 999)
+                self.assertIsNone(question.deadline)
+                entry = runtime.raw["joinwatch_pending_roles"]["20"]
+                self.assertEqual(len(entry["challenge"]), 2)
+                self.assertEqual(len(runtime.owner.preparation._ready), 1)
+                before = copy.copy(member)
+                member.roles = []
+                with mock.patch.object(hp.joinwatch.joinwatch_publication, "publish_joinwatch_incident"):
+                    await hp.Honeypot.on_member_update(cog, before, member)
+                self.assertIsNone(await runtime.owner.inspect(member))
+                self.assertEqual((await runtime.owner.submit(member, question.session_id, 0, 0)).status, "stale")
+                self.assertEqual((await runtime.owner.start(member)).status, "unavailable")
+                self.assertEqual((await runtime.owner.export_history(10))["incidents"][0]["outcome"], "manual")
+                await hp.Honeypot.captcha_test(cog, ctx, member)
+                self.assertEqual((await _question(runtime)).test_count, 1)
+            finally:
+                await runtime.owner.close()
+
+    async def test_two_rounds_resume_after_restart_and_release_only_after_the_last_answer(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as hp:
+            runtime = _runtime(hp)
+            cog, member = runtime.cog, runtime.member
+            ctx = moderator_context(guild=member.guild, send=mock.AsyncMock())
+            active = runtime.raw["joinwatch_pending_roles"]
+            active.clear()
+            member.roles.clear()
+            try:
+                await hp.Honeypot.captcha_test(cog, ctx, member, 2)
+                first = await _question(runtime)
+                wrong = (active["20"]["challenge"][0]["answer"] + 1) % 6
+                self.assertEqual((await runtime.owner.submit(member, first.session_id, 0, wrong)).status, "incorrect")
+                retry = await _question(runtime)
+                self.assertEqual(retry.attempts_remaining, 1)
+                for stage, item in enumerate(active["20"]["challenge"]):
+                    second = await runtime.owner.submit(member, retry.session_id, stage, item["answer"])
+                self.assertEqual((second.status, second.test_round, second.stage), ("question", 2, 0))
+                self.assertEqual(second.attempts_remaining, 2)
+                self.assertNotEqual(second.session_id, retry.session_id)
+                self.assertEqual((await runtime.owner.submit(member, retry.session_id, 1, 0)).status, "stale")
+                member.remove_roles.assert_not_awaited()
+                self.assertIn(runtime.role, member.roles)
+                await runtime.owner.close()
+                runtime.owner = cog._joinwatch_verification = runtime.module.JoinwatchVerification(cog)
+                resumed = await _question(runtime)
+                self.assertEqual((resumed.test_round, resumed.test_count), (2, 2))
+                views = importlib.import_module("NHCogs.honeypot.captcha_views")
+                click = interaction(cog=cog)
+                await views.show_result(cog, click, resumed)
+                self.assertIn("CAPTCHA 2 of 2", click.edit_original_response.await_args.kwargs["content"])
+                for item in active["20"]["challenge"]:
+                    view = click.edit_original_response.await_args.kwargs["view"]
+                    click = interaction(cog=cog)
+                    click.user = member
+                    await view.children[item["answer"]].callback(click)
+                click.delete_original_response.assert_awaited_once()
+                member.remove_roles.assert_awaited_once()
+                self.assertNotIn("20", active)
+                self.assertNotIn("20", runtime.raw["joinwatch_verified_members"])
+            finally:
+                await runtime.owner.close()
+
     async def test_wave_controls_toggle_and_finish_without_releasing_accounts(self):
         with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
             groups = importlib.import_module("NHCogs.honeypot.joinwatch_groups")
@@ -81,8 +160,8 @@ class CaptchaCommandTests(unittest.IsolatedAsyncioTestCase):
             rng = SimpleNamespace(choice=lambda choices: choices[0], randint=lambda low, high: low, randrange=lambda stop: 2, shuffle=lambda items: None)
             try:
                 with mock.patch.object(captcha.random, "SystemRandom", return_value=rng):
-                    for _ in range(2):
-                        await honeypot.captcha_commands.test(runtime.cog, ctx, runtime.member)
+                    for count in (1, 2):
+                        await honeypot.Honeypot.captcha_test(runtime.cog, ctx, runtime.member, count)
                         payload = ctx.send.await_args.kwargs
                         self.assertIn("view", payload, "Protected members should get a practice invitation")
                         invitation = payload["view"]
@@ -93,9 +172,12 @@ class CaptchaCommandTests(unittest.IsolatedAsyncioTestCase):
                         click = interaction()
                         await invitation.children[0].callback(click)
                         click.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
-                        for stage in (1, 2):
+                        for index in range(count * 2):
                             question = click.edit_original_response.await_args.kwargs
-                            self.assertIn(f"{stage} of 2", question["content"])
+                            self.assertIn("1 triangle?", question["content"])
+                            if count > 1:
+                                self.assertIn(f"CAPTCHA {index // 2 + 1} of {count}", question["content"])
+                            self.assertIn(f"{index % 2 + 1} of 2", question["content"])
                             self.assertEqual(len(question["view"].children), 6)
                             self.assertTrue(question["attachments"])
                             click = interaction()
