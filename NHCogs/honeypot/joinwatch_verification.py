@@ -20,8 +20,10 @@ from . import captcha_commands, joinwatch_publication, joinwatch_state
 from .captcha import (
     CaptchaPreparation,
     CaptchaQuestion,
-    advance_puzzles,
+    advance_test,
     generate_challenge,
+    mode_for,
+    question_index,
     test_challenges,
 )
 
@@ -261,7 +263,9 @@ class JoinwatchVerification:
             return VerificationResult("dry_run")
         return VerificationResult("eligible")
 
-    async def prepare_enrollment(self, member, *, source="wave", reasons=(), wave_id=None, turbo=False):  # noqa: PLR0911 - cancellation and enrollment refusal outcomes
+    async def prepare_enrollment(self, member, *, source="wave", reasons=(), wave_id=None, test_mode=None):  # noqa: PLR0911 - cancellation and enrollment refusal outcomes
+        if test_mode is not None and source != "test":
+            raise ValueError("Custom questions require a CAPTCHA test")
         async with joinwatch_state.member_lock(self.cog, member.guild.id, member.id):
             if source == "wave" and (member.guild.id, wave_id) in self._cancelled_waves:
                 return VerificationResult("unavailable")
@@ -293,12 +297,12 @@ class JoinwatchVerification:
                     "captcha_enabled": True,
                     "role_id": settings["joinwatch_auto_role_id"],
                     "failures": 0,
-                    "challenge": await test_challenges(turbo=source == "test" and turbo),
+                    "challenge": await test_challenges(test_mode),
                     "stage": 0,
                 }
                 self._planned[key] = entry
             elif (entry["source"] != source or entry.get("wave_id") != wave_id
-                  or ("kind" in entry["challenge"][0]) != turbo):
+                  or mode_for(entry["challenge"][0]) is not test_mode):
                 return self._result("active", entry)
             preparation_key = self._key(member, entry)
             ready = self.preparation.get(preparation_key)
@@ -448,7 +452,7 @@ class JoinwatchVerification:
             self.preparation.forget(prep_key)
             return "skipped"
 
-    async def enroll_test(self, member, *, moderator_id=None, count=1, turbo=False):
+    async def enroll_test(self, member, *, moderator_id=None, count=1, test_mode=None):
         existing = await self._entry(member)
         if existing and existing.get("test") and existing.get("failures", 0) >= MAX_ATTEMPTS:
             released = await self.release(
@@ -459,10 +463,10 @@ class JoinwatchVerification:
             )
             if released.status != "complete":
                 return released
-        return await self.enroll_member(member, source="test", moderator_id=moderator_id, test_count=count, turbo=turbo)
+        return await self.enroll_member(member, source="test", moderator_id=moderator_id, test_count=count, test_mode=test_mode)
 
-    async def enroll_member(self, member, *, source, moderator_id, test_count=1, turbo=False):
-        result = await self.prepare_enrollment(member, source=source, reasons=(source,), turbo=turbo)
+    async def enroll_member(self, member, *, source, moderator_id, test_count=1, test_mode=None):
+        result = await self.prepare_enrollment(member, source=source, reasons=(source,), test_mode=test_mode)
         if result.status == "preparing" and result.incident_id:
             await self.preparation.wait_for((member.guild.id, member.id, result.incident_id, 0))
         elif result.status != "ready":
@@ -666,7 +670,7 @@ class JoinwatchVerification:
             return self._result(
                 "question",
                 entry,
-                question=questions[0 if "kind" in entry["challenge"][0] else entry["stage"]],
+                question=questions[question_index(entry)],
                 session_id=entry["session_id"],
                 stage=entry["stage"],
             )
@@ -698,12 +702,11 @@ class JoinwatchVerification:
                 return self._result("dry_run", entry)
             if choice not in range(6) or isinstance(choice, bool):
                 return self._result("stale", entry)
-            turbo = "kind" in entry["challenge"][0]
-            if choice != entry["challenge"][0 if turbo else stage]["answer"]:
+            if choice != entry["challenge"][question_index(entry)]["answer"]:
                 return await self._incorrect_answer(member, entry, now)
             more_rounds = entry.get("test") and entry.get("test_round", 1) < entry.get("test_count", 1)
-            if turbo and (stage == 0 or more_rounds):
-                return await self._advance_puzzle(member, entry, now)
+            if entry.get("test") and (stage == 0 or more_rounds) and mode_for(entry["challenge"][0]):
+                return await self._advance_test(member, entry, now)
             if stage == 0:
                 key = self._key(member, entry)
                 await self.preparation.wait_for(key)
@@ -727,14 +730,14 @@ class JoinwatchVerification:
 
     async def _incorrect_answer(self, member, entry, now):
         old_key = self._key(member, entry)
-        previous = entry["challenge"][0].get("kind")
+        previous = entry["challenge"][question_index(entry)]
         entry["failures"] = entry.get("failures", 0) + 1
         entry["stage"] = 0
         entry.pop("session_id", None)
         entry.pop("session_expires_at", None)
         entry.pop("challenge", None)
         if entry["failures"] < MAX_ATTEMPTS:
-            entry["challenge"] = await test_challenges(turbo=bool(previous), previous=previous)
+            entry["challenge"] = await test_challenges(mode_for(previous), previous=previous)
         self.event(entry, "locked" if entry["failures"] == MAX_ATTEMPTS else "incorrect", now=now)
         await self._save(member, entry, expected=entry["incident_id"])
         self.preparation.forget(old_key)
@@ -746,7 +749,7 @@ class JoinwatchVerification:
             "locked" if entry["failures"] == MAX_ATTEMPTS else "incorrect", entry
         )
 
-    async def _advance_puzzle(self, member, entry, now):
+    async def _advance_test(self, member, entry, now):
         old_key = self._key(member, entry)
         await self.preparation.wait_for(old_key)
         questions = self.preparation.get(old_key)
@@ -756,7 +759,7 @@ class JoinwatchVerification:
             self.event(entry, "stage_passed", now=now)
         else:
             self._begin_round(entry, now)
-        entry["challenge"] = await advance_puzzles(
+        entry["challenge"] = await advance_test(
             entry["challenge"], last=entry["stage"] == 1 and entry["test_round"] == entry["test_count"]
         )
         if not await self._save(member, entry, expected=entry["incident_id"]):

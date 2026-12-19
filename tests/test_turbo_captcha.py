@@ -6,6 +6,7 @@ import importlib
 import io
 import json
 import random
+import sys
 import threading
 import unittest
 from itertools import product
@@ -111,7 +112,7 @@ def _solutions(p):  # noqa: PLR0911, PLR0912, PLR0915 - independent solver for e
 class TurboTests(unittest.IsolatedAsyncioTestCase):
     def test_solutions_and_static_attachments(self):
         with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)):
-            puzzles = importlib.import_module("NHCogs.honeypot.captcha_puzzles")
+            puzzles = importlib.import_module("NHCogs.honeypot.captcha_hell.puzzles")
             captcha = importlib.import_module("NHCogs.honeypot.captcha")
             self.assertEqual(len(puzzles.GENERATORS), 10)
             rng = random.Random(652)
@@ -130,12 +131,31 @@ class TurboTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(im.n_frames, 1)
                         self.assertEqual(im.width, 1320)
 
+    async def test_only_explicit_moderator_tests_load_the_puzzles(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as hp:
+            rt = _runtime(hp)
+            self.addAsyncCleanup(rt.owner.close)
+            mode = importlib.import_module("NHCogs.honeypot.captcha_hell")
+            self.assertIn(FLAG, hp.captcha_commands.TEST_USAGE)
+            with self.assertRaises(ValueError):
+                await rt.owner.prepare_enrollment(rt.member, source="raid", test_mode=mode)
+            self.assertEqual((await _question(rt)).status, "question")
+            rt.raw["joinwatch_pending_roles"].clear()
+            rt.member.roles.clear()
+            ctx = moderator_context(guild=rt.member.guild, send=mock.AsyncMock())
+            await hp.Honeypot.captcha_test(rt.cog, ctx, rt.member)
+            self.assertIn("CAPTCHA test ready", ctx.send.await_args.args[0])
+            self.assertNotIn(f"{mode.__name__}.puzzles", sys.modules)
+            self.assertNotIn(f"{mode.__name__}.art", sys.modules)
+            self.assertEqual(mode.english.cache_info().currsize, 0)
+
     async def _turbo(self, hp, rounds):
         rt = _runtime(hp)
         self.addAsyncCleanup(rt.owner.close)
         rt.raw["joinwatch_pending_roles"].clear()
         rt.member.roles.clear()
-        await rt.owner.enroll_test(rt.member, count=rounds, turbo=True)
+        ctx = moderator_context(guild=rt.member.guild, send=mock.AsyncMock())
+        await hp.Honeypot.captcha_test(rt.cog, ctx, rt.member, str(rounds), FLAG)
         return rt, await _question(rt)
 
     async def test_final_answer_needs_neither_a_queue_slot_nor_cached_images(self):
@@ -200,7 +220,8 @@ class TurboTests(unittest.IsolatedAsyncioTestCase):
     async def test_practice_does_not_prefetch_for_undelivered_questions(self):
         with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)):
             views = importlib.import_module("NHCogs.honeypot.captcha_views")
-            invitation = views.CaptchaPracticeView(object(), 10, 20, turbo=True)
+            mode = importlib.import_module("NHCogs.honeypot.captcha_hell")
+            invitation = views.CaptchaPracticeView(object(), 10, 20, test_mode=mode)
             click = interaction()
             click.edit_original_response.side_effect = OSError("delivery failed")
             with self.assertLogs(views.log, level="ERROR"), self.assertRaises(OSError):
@@ -289,7 +310,7 @@ class TurboTests(unittest.IsolatedAsyncioTestCase):
             before = copy.deepcopy(rt.raw)
             await hp.Honeypot.captcha_test(rt.cog, ctx, rt.member, FLAG)
             view = ctx.send.await_args.kwargs["view"]
-            puzzles = importlib.import_module("NHCogs.honeypot.captcha_puzzles")
+            puzzles = importlib.import_module("NHCogs.honeypot.captcha_hell.puzzles")
             generate = puzzles.generate
             loop_thread = threading.get_ident()
 

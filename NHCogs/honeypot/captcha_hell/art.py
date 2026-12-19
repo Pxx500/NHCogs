@@ -5,10 +5,10 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
-from NHCogs.messages import message
+from . import english
+from .puzzles import SIX
 
-from .captcha_puzzles import SIX
-
+TEXT = english()
 DARK = "#101b2c"
 SLATE = "#283955"
 GOLD = "#ffcf62"
@@ -140,9 +140,7 @@ def _wiring(p):
 
 
 def _color(i):
-    return message(
-        "honeypot_captcha.turbo." + ("red", "blue", "green", "yellow", "pink", "orange")[i]
-    )
+    return TEXT[("red", "blue", "green", "yellow", "pink", "orange")[i]]
 
 
 def _ink(p):
@@ -178,8 +176,8 @@ def _frogs(p):
         draw.rounded_rectangle((12, y, 1308, y + 130), 20, SLATE if i % 2 else "#20324b")
         _text(draw, 65, y + 65, i + 1, 52, GOLD)
         image.paste(frog, (90, y - 5), frog)
-        key = "honeypot_captcha.turbo.agree" if same else "honeypot_captcha.turbo.disagree"
-        _text(draw, 770, y + 65, message(key, a=a + 1, b=b + 1), 52)
+        key = "agree" if same else "disagree"
+        _text(draw, 770, y + 65, TEXT[key].format(a=a + 1, b=b + 1), 52)
     return image
 
 
@@ -193,12 +191,12 @@ def _logistics(p):
         draw,
         370,
         56,
-        message("honeypot_captcha.turbo.stock", row=PINS[p["start"]], count=p["initial"]),
+        TEXT["stock"].format(row=PINS[p["start"]], count=p["initial"]),
         43,
         GOLD,
     )
     for x, word, color, d in ((810, "even", MINT, -1), (1100, "odd", "#ffa0b2", 1)):
-        _text(draw, x, 56, message("honeypot_captcha.turbo." + word), 46, color)
+        _text(draw, x, 56, TEXT[word], 46, color)
         draw.line([(x + 93, 56 - 26 * d), (x + 93, 56 + 25 * d)], color, 8)
         draw.line([(x + 75, 56 + 7 * d), (x + 93, 56 + 25 * d), (x + 111, 56 + 7 * d)], color, 8)
     for k, move in enumerate(p["moves"]):
@@ -238,4 +236,4 @@ def draw_puzzle(p):
     render = {"frogs": _frogs, "logistics": _logistics, "wiring": _wiring, "ink": _ink}.get(
         kind, _grid
     )
-    return message("honeypot_captcha.turbo." + kind, **fields), render(p)
+    return TEXT[kind].format(**fields), render(p)

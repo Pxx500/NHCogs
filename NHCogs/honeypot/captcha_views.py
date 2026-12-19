@@ -153,11 +153,11 @@ class CaptchaPracticeView(CaptchaView):
     """Short-lived practice UI with no access to JoinWatch enrollment or release."""
 
     def __init__(self, cog, guild_id: int, user_id: int, *, question=None, stage=0, failures=0,
-                 test_round=1, test_count=1, turbo=False, previous=None):
+                 test_round=1, test_count=1, test_mode=None, previous=None):
         super().__init__(timeout=300)
         self.cog, self.guild_id, self.user_id = cog, guild_id, user_id
         self.question, self.stage, self.failures = question, stage, failures
-        self.turbo, self.previous = turbo, previous
+        self.test_mode, self.previous = test_mode, previous
         self.upcoming = None
         self.test_round, self.test_count = test_round, test_count
         self._consumed = False
@@ -180,7 +180,7 @@ class CaptchaPracticeView(CaptchaView):
                 self.add_item(button)
 
     async def _prepare(self, previous):
-        item, = await test_challenges(turbo=self.turbo, previous=previous, count=1)
+        item, = await test_challenges(self.test_mode, previous=previous, count=1)
         return item, await asyncio.to_thread(render_challenge, item)
 
     async def on_timeout(self):
@@ -210,7 +210,7 @@ class CaptchaPracticeView(CaptchaView):
                 next_view = CaptchaPracticeView(
                     self.cog, self.guild_id, self.user_id, failures=1,
                     test_round=self.test_round, test_count=self.test_count,
-                    turbo=self.turbo, previous=self.question[0].get("kind"),
+                    test_mode=self.test_mode, previous=self.question[0],
                 )
             else:
                 payload["content"] = discord_text("honeypot_captcha.verification.both_practice_attempts_are_used_up_run")
@@ -220,12 +220,12 @@ class CaptchaPracticeView(CaptchaView):
                 self.cog, self.guild_id, self.user_id, question=question,
                 stage=int(self.question is not None and self.stage == 0),
                 failures=0 if self.stage else self.failures,
-                test_round=self.test_round + self.stage, test_count=self.test_count, turbo=self.turbo,
+                test_round=self.test_round + self.stage, test_count=self.test_count, test_mode=self.test_mode,
             )
             payload = _question_payload(question[1], next_view.stage, next_view.test_round, next_view.test_count)
         await _edit_response(interaction, **payload, view=next_view, allowed_mentions=discord.AllowedMentions.none())
         if next_view and next_view.question and (next_view.stage == 0 or next_view.test_round < next_view.test_count):
-            next_view.upcoming = asyncio.create_task(next_view._prepare(next_view.question[0].get("kind")))
+            next_view.upcoming = asyncio.create_task(next_view._prepare(next_view.question[0]))
         self.stop()
 
 
