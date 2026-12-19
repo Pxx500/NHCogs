@@ -215,7 +215,7 @@ class ManualPunishmentPublicationTests(unittest.IsolatedAsyncioTestCase):
                 publication = module.publication
                 attachment = SimpleNamespace(to_file=mock.AsyncMock(return_value=object()))
                 source = _source_message(attachments=(attachment,))
-                primary = SimpleNamespace(delete=mock.AsyncMock())
+                primary = SimpleNamespace(id=70, delete=mock.AsyncMock())
                 channel = _private_evidence(source, SimpleNamespace())
 
                 async def first_send(**kwargs):
@@ -358,6 +358,7 @@ class ManualPunishmentPublicationTests(unittest.IsolatedAsyncioTestCase):
 
                 async def send_message(*args, **kwargs):
                     message = SimpleNamespace(
+                        id=70 + len(sent_messages),
                         edit=mock.AsyncMock(),
                         delete=mock.AsyncMock(),
                         jump_url=f"audit-{len(sent_messages)}",

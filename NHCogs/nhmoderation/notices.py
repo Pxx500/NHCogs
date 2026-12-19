@@ -10,7 +10,7 @@ from weakref import WeakValueDictionary
 import discord
 from redbot.core import commands
 
-from NHCogs.discord_admission import Priority, for_bot
+from NHCogs.discord_admission import DeletionReason, Priority, for_bot
 from NHCogs.messages import message as catalog_text
 
 MAX_NOTICE_LENGTH = 2000
@@ -74,7 +74,9 @@ class ChannelNotices:
     async def _remove_previous(self, channel, notice):
         if previous := notice.get("previous"):
             with suppress(discord.NotFound):
-                await for_bot(self.bot).run(Priority.BACKGROUND, channel.get_partial_message(previous).delete)
+                await for_bot(self.bot).delete_message(
+                    Priority.BACKGROUND, channel.get_partial_message(previous), reason=DeletionReason.OUTDATED,
+                )
             notice = {key: value for key, value in notice.items() if key not in {"previous", "guild"}}
             await self._save(channel, notice)
 
@@ -90,7 +92,7 @@ class ChannelNotices:
             await self._save(channel, notice)
         except Exception:
             with suppress(discord.NotFound):
-                await for_bot(self.bot).run(Priority.BACKGROUND, sent.delete)
+                await for_bot(self.bot).delete_message(Priority.BACKGROUND, sent, reason=DeletionReason.OUTDATED)
             raise
         self._cancel_refresh(channel.id)
         await self._remove_previous(channel, notice)
@@ -165,7 +167,9 @@ class ChannelNotices:
                 if not deleted:
                     await self._remove_previous(channel, notice)
                     with suppress(discord.NotFound):
-                        await for_bot(self.bot).run(Priority.BACKGROUND, channel.get_partial_message(notice["message"]).delete)
+                        await for_bot(self.bot).delete_message(
+                            Priority.BACKGROUND, channel.get_partial_message(notice["message"]), reason=DeletionReason.OUTDATED,
+                        )
                 await self._save(channel, None)
                 self._cancel_refresh(channel.id)
 
@@ -212,7 +216,7 @@ class NoticePreview(discord.ui.View):
             return
         self.stop()
         with suppress(discord.NotFound):
-            await for_bot(self.cog.bot).run(Priority.REPLY, self.message.delete)
+            await for_bot(self.cog.bot).delete_message(Priority.REPLY, self.message, reason=DeletionReason.TEMPORARY)
 
     @discord.ui.button(label=catalog_text("nhmoderation.approve.approve"), style=discord.ButtonStyle.success)
     async def approve(self, interaction, button):
@@ -226,4 +230,6 @@ class NoticePreview(discord.ui.View):
         if self.message is not None and not self.decided:
             self.decided = True
             with suppress(discord.NotFound):
-                await for_bot(self.cog.bot).run(Priority.BACKGROUND, self.message.delete)
+                await for_bot(self.cog.bot).delete_message(
+                    Priority.BACKGROUND, self.message, reason=DeletionReason.TEMPORARY,
+                )

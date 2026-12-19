@@ -9,7 +9,7 @@ from typing import Any
 import discord
 
 from NHCogs.command_overview import channel_is_private
-from NHCogs.discord_admission import DiscordAdmission, Priority, for_bot
+from NHCogs.discord_admission import DeletionReason, DiscordAdmission, Priority, for_bot
 from NHCogs.messages import message as discord_text
 
 DISCORD_MESSAGE_LIMIT = 2_000
@@ -291,7 +291,9 @@ async def create_private_audit(
     except (discord.HTTPException, OSError):
         for message in reversed(published):
             try:
-                await admission.run(Priority.ENFORCEMENT, message.delete)
+                await admission.delete_message(
+                    Priority.ENFORCEMENT, message, reason=DeletionReason.OUTDATED,
+                )
             except discord.HTTPException:
                 pass
         raise
@@ -349,7 +351,9 @@ async def finalize_private_audit(
         )
         messages.append(message)
     for message in messages[len(chunks) :]:
-        await for_bot(bot).run(Priority.REPLY, message.delete)
+        await for_bot(bot).delete_message(
+            Priority.REPLY, message, reason=DeletionReason.OUTDATED,
+        )
     audit.text_parts = tuple(messages[1 : len(chunks)])
 
 

@@ -1,12 +1,30 @@
 """Send Red command replies using the transport selected by the context."""
 
+import asyncio
 import typing
 
 import discord
 from redbot.core import commands
 
-from .discord_admission import Priority, for_bot
+from .discord_admission import DeletionReason, Priority, for_bot
 from .messages import message as discord_text
+
+_expirations: set[asyncio.Task] = set()
+
+
+def expire_message(bot, message, delay: float):
+    """Keep the wait outside admission and confirm the actual deletion for the audit log."""
+    async def expire():
+        await asyncio.sleep(delay)
+        try:
+            await for_bot(bot).delete_message(Priority.BACKGROUND, message, reason=DeletionReason.TEMPORARY)
+        except discord.HTTPException:
+            pass
+
+    task = asyncio.create_task(expire())
+    _expirations.add(task)
+    task.add_done_callback(_expirations.discard)
+    return task
 
 
 def channel_is_private(guild: typing.Any, channel: typing.Any) -> bool:

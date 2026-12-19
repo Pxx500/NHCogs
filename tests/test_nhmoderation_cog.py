@@ -455,6 +455,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
             ):
                 with self.subTest(channel=channel.id, attachments=attachments):
                     message = SimpleNamespace(
+                        id=70,
                         guild=guild, channel=channel, attachments=attachments, content="photo caption",
                         author=SimpleNamespace(id=60, bot=True), webhook_id=None,
                         is_system=lambda: False, delete=mock.AsyncMock(),
@@ -526,6 +527,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
             await subject.cog_load()
             try:
                 message = SimpleNamespace(
+                    id=70,
                     guild=SimpleNamespace(id=10),
                     channel=SimpleNamespace(id=20, permissions_for=lambda member: SimpleNamespace(manage_messages=False)),
                     author=SimpleNamespace(id=60, bot=True), webhook_id=None,
@@ -666,6 +668,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
                 ):
                     with self.subTest(author=author.id, content=content):
                         message = SimpleNamespace(
+                            id=70,
                             guild=SimpleNamespace(id=10), channel=channel, author=author, webhook_id=webhook,
                             interaction_metadata=None,
                             content=content, attachments=attachments, embeds=[], components=[], is_system=lambda: False,
@@ -677,6 +680,9 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
                         if action:
                             message.delete.assert_awaited_once()
                             subject._mark_operational_recovered.assert_awaited_once_with(message.guild, action)
+                            reason = await module.for_bot(bot).deletions.reason(message.id)
+                            expected = "Blocked by the message filter" if action == "delete filtered message" else "Media required in this channel"
+                            self.assertEqual(reason, expected)
                         else:
                             message.delete.assert_not_awaited()
 
@@ -685,7 +691,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
             await subject.nhmod_gallery_time.callback(subject, ctx, 5)
             guild.get_channel = lambda channel_id: channel
             guild.get_member = lambda member_id: None
-            message = SimpleNamespace(guild=guild, channel=channel, author=Member(id=63, bot=False),
+            message = SimpleNamespace(id=70, guild=guild, channel=channel, author=Member(id=63, bot=False),
                                       content="plain text", embeds=[], components=[], attachments=[], is_system=lambda: False,
                                       delete=mock.AsyncMock())
             with mock.patch.object(module.asyncio, "sleep", new_callable=mock.AsyncMock) as sleep:
@@ -817,12 +823,12 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
             message = SimpleNamespace(guild=SimpleNamespace(id=10), channel=SimpleNamespace(id=20),
                                       content="", embeds=[], components=[text])
             await subject.on_message(message)
-            subject._delete_moderated_message.assert_awaited_once_with(message, "delete filtered message")
+            subject._delete_moderated_message.assert_awaited_once_with(message, "delete filtered message", module.DeletionReason.FILTER)
 
             subject._delete_moderated_message.reset_mock()
             message.components = [SimpleNamespace(children=[SimpleNamespace(children=[text])])]
             await subject.on_message_edit(None, message)
-            subject._delete_moderated_message.assert_awaited_once_with(message, "delete filtered message")
+            subject._delete_moderated_message.assert_awaited_once_with(message, "delete filtered message", module.DeletionReason.FILTER)
 
             subject._delete_moderated_message.reset_mock()
             message.components = [SimpleNamespace(custom_id="blocked"), TextDisplay(content="allowed")]
@@ -1068,6 +1074,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
                         "phrases": ["blocked"], "mode": mode, "channels": channels,
                     }}}
                     message = SimpleNamespace(
+                        id=70,
                         guild=SimpleNamespace(id=10),
                         channel=SimpleNamespace(id=channel_id, parent_id=parent_id),
                         content="BLOCKED", components=(), embeds=(), delete=mock.AsyncMock(),

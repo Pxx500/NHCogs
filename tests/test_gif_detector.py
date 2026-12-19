@@ -427,7 +427,7 @@ class GifDetectorRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 )
                 author = SimpleNamespace(id=20, mention="@User", bot=False)
                 guild.get_member = lambda member_id: author if member_id == author.id else None
-                warning = SimpleNamespace(delete=mock.AsyncMock())
+                warning = SimpleNamespace(id=71, delete=mock.AsyncMock())
                 channel = SimpleNamespace(
                     id=10,
                     parent_id=None,
@@ -616,6 +616,7 @@ class GifDetectorRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 cog._is_protected_member = mock.AsyncMock(return_value=False)
                 events = []
                 warning = SimpleNamespace(
+                    id=71,
                     delete=mock.AsyncMock(side_effect=lambda: events.append("warning-delete"))
                 )
                 channel = SimpleNamespace(
@@ -703,7 +704,7 @@ class GifDetectorRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 cog._get_text_channel_or_thread = mock.Mock(
                     return_value=debug_channel
                 )
-                warning = SimpleNamespace(delete=mock.AsyncMock())
+                warning = SimpleNamespace(id=71, delete=mock.AsyncMock())
                 source_channel = SimpleNamespace(
                     id=10,
                     parent_id=None,
@@ -768,6 +769,7 @@ class GifDetectorRuntimeTests(unittest.IsolatedAsyncioTestCase):
                     sleep_seconds.append(seconds)
                     clock += seconds
                 warning = SimpleNamespace(
+                    id=71,
                     edit=mock.AsyncMock(
                         side_effect=lambda *args, **kwargs: events.append("edit")
                     ),
@@ -859,6 +861,7 @@ class GifDetectorRuntimeTests(unittest.IsolatedAsyncioTestCase):
 
                 warning = SimpleNamespace(edit=mock.AsyncMock(side_effect=edit))
                 message = SimpleNamespace(
+                    id=70,
                     guild=SimpleNamespace(id=1),
                     channel=SimpleNamespace(id=10, send=mock.AsyncMock(return_value=warning)),
                     author=SimpleNamespace(mention="@User"),
@@ -886,6 +889,7 @@ class GifDetectorRuntimeTests(unittest.IsolatedAsyncioTestCase):
                     events.append(f"sleep:{seconds}")
                     clock += seconds
                 warning = SimpleNamespace(
+                    id=71,
                     edit=mock.AsyncMock(side_effect=lambda **kwargs: events.append("edit")),
                     delete=mock.AsyncMock(
                         side_effect=lambda: events.append("warning-delete")
@@ -901,6 +905,7 @@ class GifDetectorRuntimeTests(unittest.IsolatedAsyncioTestCase):
                     )
                 )
                 message = SimpleNamespace(
+                    id=70,
                     guild=SimpleNamespace(id=1),
                     channel=channel,
                     author=SimpleNamespace(mention="@User"),
@@ -1308,7 +1313,7 @@ class GifDetectorRuntimeEdgeCaseTests(unittest.IsolatedAsyncioTestCase):
                 cog.bot.cog_disabled_in_guild = mock.AsyncMock(return_value=False)
                 cog._is_protected_member = mock.AsyncMock(return_value=False)
                 message_id = _snowflake_for(datetime.now(timezone.utc))
-                warning = SimpleNamespace(delete=mock.AsyncMock())
+                warning = SimpleNamespace(id=71, delete=mock.AsyncMock())
                 channel = SimpleNamespace(
                     id=10,
                     parent_id=None,
@@ -1356,7 +1361,7 @@ class GifDetectorRuntimeEdgeCaseTests(unittest.IsolatedAsyncioTestCase):
                 cog.bot.cog_disabled_in_guild = mock.AsyncMock(return_value=False)
                 cog._is_protected_member = mock.AsyncMock(return_value=False)
                 message_id = _snowflake_for(datetime.now(timezone.utc))
-                warning = SimpleNamespace(delete=mock.AsyncMock())
+                warning = SimpleNamespace(id=71, delete=mock.AsyncMock())
                 channel = SimpleNamespace(
                     id=10,
                     parent_id=None,
@@ -1470,8 +1475,9 @@ class GifDetectorRuntimeEdgeCaseTests(unittest.IsolatedAsyncioTestCase):
                     started.set()
                     await asyncio.Event().wait()
 
-                warning = SimpleNamespace(delete=mock.AsyncMock())
+                warning = SimpleNamespace(id=71, delete=mock.AsyncMock())
                 message = SimpleNamespace(
+                    id=70,
                     guild=SimpleNamespace(id=1),
                     channel=SimpleNamespace(
                         id=10,
@@ -1521,10 +1527,11 @@ class GifDetectorRuntimeEdgeCaseTests(unittest.IsolatedAsyncioTestCase):
                     clock += seconds
 
                 animated_warning = SimpleNamespace(
+                    id=71,
                     edit=mock.AsyncMock(),
                     delete=mock.AsyncMock(),
                 )
-                static_warning = SimpleNamespace(delete=mock.AsyncMock())
+                static_warning = SimpleNamespace(id=72, delete=mock.AsyncMock())
                 channel = SimpleNamespace(
                     id=10,
                     parent_id=None,
@@ -1606,6 +1613,7 @@ class GifDetectorRuntimeEdgeCaseTests(unittest.IsolatedAsyncioTestCase):
                     sleep_seconds.append(seconds)
                     clock += seconds
                 warning = SimpleNamespace(
+                    id=71,
                     edit=mock.AsyncMock(side_effect=honeypot.discord.NotFound()),
                     delete=mock.AsyncMock(),
                 )

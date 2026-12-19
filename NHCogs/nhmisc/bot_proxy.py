@@ -9,7 +9,7 @@ from enum import Enum
 from importlib import import_module
 from typing import Any
 
-from NHCogs.discord_admission import Priority, for_bot
+from NHCogs.discord_admission import DeletionReason, Priority, for_bot
 from NHCogs.messages import message as discord_text
 
 MAX_PROXY_CONTENT_LENGTH = 2000
@@ -300,7 +300,7 @@ class BotProxyPublisher:
             await self._store.record_message(message_id=message.id, **record)
         except Exception:  # noqa: BLE001
             try:
-                await for_bot(self.bot).run(Priority.REPLY, message.delete)
+                await for_bot(self.bot).delete_message(Priority.REPLY, message, reason=DeletionReason.TEMPORARY)
             except Exception:  # noqa: BLE001
                 log.exception(
                     "Failed to delete untracked Bot Proxy message %s",
@@ -356,7 +356,10 @@ class BotProxySession:
         failure: Exception | None = None
         for resource in (self._thread, launcher):
             try:
-                await for_bot(self.bot).run(Priority.BACKGROUND, resource.delete)
+                if resource is self._thread:
+                    await for_bot(self.bot).run(Priority.BACKGROUND, self._thread.delete)
+                else:
+                    await for_bot(self.bot).delete_message(Priority.BACKGROUND, launcher, reason=DeletionReason.TEMPORARY)
             except Exception as error:  # noqa: BLE001
                 if _is_discord_not_found(error):
                     continue

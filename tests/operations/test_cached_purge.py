@@ -62,7 +62,7 @@ class CachedPurgeHandlerTests(unittest.IsolatedAsyncioTestCase):
 
                 def get_partial_message(message_id):
                     resolved_message_ids.append(message_id)
-                    return SimpleNamespace(delete=delete_message)
+                    return SimpleNamespace(id=message_id, delete=delete_message)
 
                 channel = SimpleNamespace(
                     get_partial_message=get_partial_message
@@ -165,6 +165,7 @@ class CachedPurgeHandlerTests(unittest.IsolatedAsyncioTestCase):
 
                     channel = SimpleNamespace(
                         get_partial_message=lambda message_id: SimpleNamespace(
+                            id=message_id,
                             delete=delete_message
                         )
                     )

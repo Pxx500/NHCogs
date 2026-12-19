@@ -298,6 +298,9 @@ class JoinwatchWaveTests(unittest.IsolatedAsyncioTestCase):
         with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
             groups = importlib.import_module("NHCogs.honeypot.joinwatch_groups")
             waves = importlib.import_module("NHCogs.honeypot.joinwatch_waves")
+            expiry = patch.object(waves, "expire_message")
+            expire = expiry.start()
+            self.addCleanup(expiry.stop)
             cog, guild, cfg, lifecycle, ids, now, sent, _, _ = _real_lifecycle_fixture(
                 honeypot, groups, directory, count=12
             )
@@ -318,7 +321,7 @@ class JoinwatchWaveTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(
                     [user.id for _, kwargs in sent for user in kwargs["allowed_mentions"].users], ids
                 )
-                self.assertTrue(all(kwargs["delete_after"] == 25 for _, kwargs in sent))
+                self.assertEqual([call.args[2] for call in expire.call_args_list], [25, 25, 25])
                 self.assertEqual((await owner.status(guild, record["id"]))["status"], "completed")
             finally:
                 await lifecycle.close()
@@ -587,6 +590,9 @@ class JoinwatchWaveTests(unittest.IsolatedAsyncioTestCase):
             with _isolated_honeypot_modules(Path(directory)):
                 groups = importlib.import_module("NHCogs.honeypot.joinwatch_groups")
                 waves = importlib.import_module("NHCogs.honeypot.joinwatch_waves")
+                expiry = patch.object(waves, "expire_message")
+                expire = expiry.start()
+                self.addCleanup(expiry.stop)
                 cog, guild, cfg, lifecycle, ids, now, sent, _ = _fixture(groups)
                 owner = waves.JoinwatchWaves(cog)
                 preview = await owner.preview(guild, groups.GroupCriteria(3, 15, 6), 42, now=now)
@@ -603,8 +609,8 @@ class JoinwatchWaveTests(unittest.IsolatedAsyncioTestCase):
                 await owner.tick(guild, now=now + timedelta(seconds=10))
                 self.assertEqual(set(lifecycle.entries), set(ids))
                 self.assertEqual(len(sent), 2)
+                self.assertEqual([call.args[2] for call in expire.call_args_list], [25, 25])
                 for content, kwargs in sent:
-                    self.assertEqual(kwargs.get("delete_after"), 25)
                     self.assertEqual(content.splitlines()[1], "Please complete the verification below")
                     self.assertEqual(kwargs["view"].children[0].custom_id, "honeypot:captcha:verify")
                 self.assertEqual(sent[0][1]["allowed_mentions"].everyone, False)

@@ -21,7 +21,7 @@ from NHCogs.command_reply import (
     send_private_reply,
     send_reply,
 )
-from NHCogs.discord_admission import Priority, for_bot
+from NHCogs.discord_admission import DeletionReason, Priority, for_bot
 from NHCogs.messages import message as msg
 from NHCogs.messages import message_doc
 from NHCogs.storage import close_sqlite_async
@@ -150,7 +150,9 @@ class CommandListView(discord.ui.View):
                 return
             raise
         if self.message is not None:
-            await for_bot(self._cog.bot).run(Priority.REPLY, self.message.delete)
+            await for_bot(self._cog.bot).delete_message(
+                Priority.REPLY, self.message, reason=DeletionReason.TEMPORARY,
+            )
         self.stop()
 
     async def _next(self, interaction: discord.Interaction) -> None:

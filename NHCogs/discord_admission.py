@@ -2,8 +2,10 @@
 
 import asyncio
 from collections import OrderedDict
-from enum import IntEnum
+from enum import Enum, IntEnum
 from functools import partial
+
+from NHCogs.messages import message as discord_text
 
 MAX_SYNC_BEFORE_AUDIT = 4
 _INTERACTION_REPLY = object()
@@ -80,9 +82,88 @@ def start_for_bot(bot):
         fresh._busy = gate._busy.copy()
         fresh._background_tasks = gate._background_tasks
         fresh._next_start = gate._next_start
+        fresh.deletions = gate.deletions
         gate._successor = fresh
         return fresh
     return for_bot(bot)
+
+
+class DeletionReason(Enum):
+    """Only these fixed labels may be published alongside a bot deletion."""
+
+    GALLERY = discord_text("audit.message_delete.gallery")
+    FILTER = discord_text("audit.message_delete.filter")
+    CLEANUP = discord_text("audit.message_delete.cleanup")
+    AUTOMOD = discord_text("audit.message_delete.automod")
+    GIF = discord_text("audit.message_delete.gif")
+    MODERATOR = discord_text("audit.message_delete.moderator")
+    COMMAND = discord_text("audit.message_delete.command")
+    TEMPORARY = discord_text("audit.message_delete.temporary")
+    OUTDATED = discord_text("audit.message_delete.outdated")
+
+    @classmethod
+    def public_label(cls, reason) -> str:
+        if not isinstance(reason, cls):
+            raise TypeError("Select a public DeletionReason")
+        return reason.value
+
+
+class MessageDeletions:
+    """Correlate gateway events with admitted deletes on this bot's event loop."""
+
+    TTL = 30
+    LIMIT = 1024
+    WAIT = 2
+
+    def __init__(self):
+        self._pending = {}
+        self._confirmed = OrderedDict()
+
+    def _expire(self, loop):
+        while self._confirmed:
+            expires, _ = next(iter(self._confirmed.values()))
+            if expires > loop.time():
+                loop.call_at(expires, self._expire, loop)
+                return
+            self._confirmed.popitem(last=False)
+
+    async def execute(self, key, reason, allowed, operation, /, *args, **kwargs):
+        if allowed is not None and not allowed():
+            return False
+        loop = asyncio.get_running_loop()
+        # Concurrent attempts can race. Only a successful request owns the event.
+        pending = self._pending.setdefault(key, set())
+        done = loop.create_future()
+        pending.add(done)
+        try:
+            await operation(*args, **kwargs)
+            expires = loop.time() + self.TTL
+            if not self._confirmed:
+                loop.call_at(expires, self._expire, loop)
+            self._confirmed[key] = (expires, reason)
+            self._confirmed.move_to_end(key)
+            if len(self._confirmed) > self.LIMIT:
+                self._confirmed.popitem(last=False)
+            return True
+        finally:
+            pending.remove(done)
+            if not pending:
+                del self._pending[key]
+            done.set_result(None)
+
+    def pending(self, key):
+        return key in self._pending
+
+    async def reason(self, key: int | frozenset[int]) -> str | None:
+        """A bulk request only explains the matching bulk event, never a single delete."""
+        if pending := self._pending.get(key):
+            # The gateway can beat the REST response. Never cancel a delete on timeout.
+            await asyncio.wait(pending.copy(), timeout=self.WAIT)
+        confirmed = self._confirmed.get(key)
+        if confirmed is None:
+            return None
+        expires, reason = confirmed
+        return reason if expires > asyncio.get_running_loop().time() else None
 
 
 class DiscordAdmission:
@@ -112,6 +193,7 @@ class DiscordAdmission:
         self._waiting_tasks = {}
         self._closed = False
         self._successor = None
+        self.deletions = MessageDeletions()
         self._sync_streak = 0
 
     def close(self):
@@ -318,6 +400,22 @@ class DiscordAdmission:
 
     async def send_message(self, priority, channel, /, *args, **kwargs):
         return await self.run_message(priority, channel.id, channel.send, *args, **kwargs)
+
+    async def delete_message(self, priority, message, /, *, reason: DeletionReason, scope=None, allowed=None):
+        args = (self.deletions.execute, message.id, DeletionReason.public_label(reason), allowed, message.delete)
+        if scope is not None:
+            return await self.run_scoped(priority, scope, *args)
+        return await self.run(priority, *args)
+
+    async def delete_batch(self, priority, channel, messages, /, *, reason: DeletionReason, allowed=None):
+        label = DeletionReason.public_label(reason)
+        messages = tuple(messages)
+        # discord.py uses the single-message endpoint for a one-item batch
+        key = messages[0].id if len(messages) == 1 else frozenset(message.id for message in messages)
+        return await self.run_scoped(
+            priority, ("bulk-delete", channel.id), self.deletions.execute, key, label, allowed,
+            channel.delete_messages, messages, reason=label,
+        )
 
     async def run(self, priority, operation, /, *args, **kwargs):
         return await self._run(priority, None, operation, args, kwargs)

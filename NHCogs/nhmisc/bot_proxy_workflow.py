@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 import discord
 
-from NHCogs.discord_admission import Priority, for_bot
+from NHCogs.discord_admission import DeletionReason, Priority, for_bot
 from NHCogs.messages import message as discord_text
 
 from .bot_proxy import (
@@ -890,7 +890,9 @@ class BotProxyWorkflowSession:
             await self._show_input_error(str(error))
         finally:
             try:
-                await for_bot(self.manager.bot).run(Priority.REPLY, message.delete)
+                await for_bot(self.manager.bot).delete_message(
+                    Priority.REPLY, message, reason=DeletionReason.TEMPORARY,
+                )
             except Exception as error:  # noqa: BLE001
                 await self.manager.report_session_error(
                     self,
@@ -1047,7 +1049,9 @@ class BotProxyWorkflowSession:
             except Exception as error:  # noqa: BLE001
                 if preview_message is not None:
                     try:
-                        await for_bot(self.manager.bot).run(Priority.REPLY, preview_message.delete)
+                        await for_bot(self.manager.bot).delete_message(
+                            Priority.REPLY, preview_message, reason=DeletionReason.TEMPORARY,
+                        )
                     except Exception as cleanup_error:  # noqa: BLE001
                         await self.manager.report_session_error(
                             self,
@@ -1189,7 +1193,9 @@ class BotProxyWorkflowSession:
             if message is None:
                 continue
             try:
-                await for_bot(self.manager.bot).run(Priority.REPLY, message.delete)
+                await for_bot(self.manager.bot).delete_message(
+                    Priority.REPLY, message, reason=DeletionReason.TEMPORARY,
+                )
             except discord.NotFound:
                 pass
             except Exception as error:  # noqa: BLE001

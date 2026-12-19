@@ -3,6 +3,7 @@ import unittest
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 spec = spec_from_file_location("discord_admission", Path(__file__).parents[1] / "NHCogs/discord_admission.py")
 delivery = module_from_spec(spec)
@@ -10,6 +11,74 @@ spec.loader.exec_module(delivery)
 
 
 class AdmissionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_only_fixed_public_reasons_are_accepted_before_deleting(self):
+        gate = delivery.DiscordAdmission()
+        channel = SimpleNamespace(id=20, delete_messages=AsyncMock())
+        message = SimpleNamespace(id=10, delete=AsyncMock())
+        for reason in (None, "", "private moderator note"):
+            with self.assertRaises(TypeError):
+                await gate.delete_message(delivery.Priority.ENFORCEMENT, message, reason=reason)
+            with self.assertRaises(TypeError):
+                await gate.delete_batch(delivery.Priority.BACKGROUND, channel, [message], reason=reason)
+        message.delete.assert_not_awaited()
+        channel.delete_messages.assert_not_awaited()
+        for reason in delivery.DeletionReason:
+            self.assertTrue(reason.value.strip())
+            self.assertNotIn("{", reason.value)
+
+    async def test_delete_waits_for_confirmation_across_reload_and_failed_concurrent_attempt(self):
+        bot = SimpleNamespace()
+        gate = delivery.for_bot(bot)
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def hold():
+            started.set()
+            await release.wait()
+
+        message = SimpleNamespace(id=10, delete=hold)
+        task = asyncio.create_task(gate.delete_message(delivery.Priority.ENFORCEMENT, message, reason=delivery.DeletionReason.GALLERY))
+        await started.wait()
+        message.delete = AsyncMock(side_effect=OSError())
+        with self.assertRaises(OSError):
+            await gate.delete_message(delivery.Priority.ENFORCEMENT, message, reason=delivery.DeletionReason.FILTER)
+        delivery.close_for_bot(bot)
+        fresh = delivery.start_for_bot(bot)
+        waiting = asyncio.create_task(fresh.deletions.reason(10))
+        await asyncio.sleep(0)
+        self.assertFalse(waiting.done())
+        release.set()
+        await task
+        self.assertEqual(await waiting, "Media required in this channel")
+        self.assertFalse(fresh.deletions.pending(10))
+
+    async def test_unconfirmed_deletes_do_not_identify_the_bot(self):
+        gate = delivery.DiscordAdmission()
+        message = SimpleNamespace(id=10, delete=AsyncMock())
+        priority = delivery.Priority.ENFORCEMENT
+        self.assertFalse(await gate.delete_message(priority, message, reason=delivery.DeletionReason.CLEANUP, allowed=lambda: False))
+        message.delete.assert_not_awaited()
+        for error in (OSError(), asyncio.CancelledError()):
+            message.delete.side_effect = error
+            with self.assertRaises(type(error)):
+                await gate.delete_message(priority, message, reason=delivery.DeletionReason.FILTER)
+            self.assertFalse(gate.deletions.pending(10))
+            self.assertIsNone(await gate.deletions.reason(10))
+
+    async def test_one_item_batches_use_single_ids_and_confirmations_are_bounded(self):
+        gate = delivery.DiscordAdmission(background_interval=0)
+        channel = SimpleNamespace(id=20, delete_messages=AsyncMock())
+        gate.deletions.LIMIT = 2
+        for message_id in range(3):
+            await gate.delete_batch(delivery.Priority.BACKGROUND, channel, [SimpleNamespace(id=message_id)],
+                                    reason=delivery.DeletionReason.CLEANUP)
+        self.assertIsNone(await gate.deletions.reason(0))
+        self.assertEqual(await gate.deletions.reason(1), "Channel cleanup")
+        self.assertIsNone(await gate.deletions.reason(frozenset({1})))
+        gate.deletions.TTL = 0
+        await gate.delete_message(delivery.Priority.ENFORCEMENT, SimpleNamespace(id=3, delete=AsyncMock()), reason=delivery.DeletionReason.FILTER)
+        self.assertIsNone(await gate.deletions.reason(3))
+
     async def test_same_channel_audit_gets_a_turn_after_four_background_posts(self):
         resumed = asyncio.Event()
         gate = delivery.DiscordAdmission(background_interval=0, global_ready=lambda: resumed)

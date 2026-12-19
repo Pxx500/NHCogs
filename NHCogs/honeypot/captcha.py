@@ -71,7 +71,11 @@ def render_challenge(descriptor: dict) -> CaptchaQuestion:
                 draw.rectangle((x, y, x + 42, y + 42), fill="#334c81", outline="#172235", width=2)
     output = io.BytesIO()
     image.save(output, format="WEBP", lossless=True)
-    prompt = discord_text("honeypot_captcha.challenge.which_tile_contains_exactly", count=descriptor['count'], target=descriptor['target'])
+    target = descriptor["target"]
+    prompt = discord_text(
+        "honeypot_captcha.challenge.which_tile_contains_exactly",
+        count=descriptor["count"], target=target.removesuffix("s") if descriptor["count"] == 1 else target,
+    )
     return CaptchaQuestion(prompt, output.getvalue())
 
 
@@ -82,7 +86,7 @@ class CaptchaPreparation:
         self._queue = asyncio.PriorityQueue(maxsize=capacity)
         self._worker_count = workers
         self._workers: list[asyncio.Task] = []
-        self._pending: set[tuple] = set()
+        self._pending: dict[tuple, asyncio.Event] = {}
         self._ready: OrderedDict[tuple, tuple[CaptchaQuestion, CaptchaQuestion]] = OrderedDict()
         self._errors: set[tuple] = set()
         self._discarded: set[tuple] = set()
@@ -105,7 +109,7 @@ class CaptchaPreparation:
             self._workers = [asyncio.create_task(self._work()) for _ in range(self._worker_count)]
         self._sequence += 1
         self._errors.discard(key)
-        self._pending.add(key)
+        self._pending[key] = asyncio.Event()
         self._queue.put_nowait((priority, self._sequence, key, descriptors))
         return True
 
@@ -121,6 +125,11 @@ class CaptchaPreparation:
     async def wait(self) -> None:
         """Wait for already queued preparation, used by controlled enrollment."""
         await self._queue.join()
+
+    async def wait_for(self, key: tuple) -> None:
+        """Resume a participant as soon as their own images are ready."""
+        if pending := self._pending.get(key):
+            await pending.wait()
 
     def forget(self, key: tuple) -> None:
         self._ready.pop(key, None)
@@ -145,7 +154,7 @@ class CaptchaPreparation:
             except Exception:
                 self._errors.add(key)
             finally:
-                self._pending.discard(key)
+                self._pending.pop(key).set()
                 self._discarded.discard(key)
                 self._queue.task_done()
 
@@ -155,6 +164,9 @@ class CaptchaPreparation:
             worker.cancel()
         await asyncio.gather(*self._workers, return_exceptions=True)
         self._workers.clear()
+        for pending in self._pending.values():
+            pending.set()
+        self._pending.clear()
         self._ready.clear()
         self._errors.clear()
         self._discarded.clear()

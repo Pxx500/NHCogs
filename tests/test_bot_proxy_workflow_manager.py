@@ -762,7 +762,7 @@ class BotProxyWorkflowManagerTests(unittest.IsolatedAsyncioTestCase):
         )
         manager.log_publication = mock.AsyncMock()
         dashboard = SimpleNamespace(id=60, edit=mock.AsyncMock())
-        control = SimpleNamespace(delete=mock.AsyncMock())
+        control = SimpleNamespace(id=57, delete=mock.AsyncMock())
         thread = SimpleNamespace(id=50, edit=mock.AsyncMock(), send=mock.AsyncMock(return_value=control))
         draft = manager_module.BotProxyDraft(
             destination=manager_module.ProxyDestination(10, 30),
@@ -846,8 +846,8 @@ class BotProxyWorkflowManagerTests(unittest.IsolatedAsyncioTestCase):
         )
 
         session._preview_draft = copy.deepcopy(session.draft)
-        session._preview_message = SimpleNamespace(delete=mock.AsyncMock())
-        session._preview_control = SimpleNamespace(delete=mock.AsyncMock())
+        session._preview_message = SimpleNamespace(id=56, delete=mock.AsyncMock())
+        session._preview_control = SimpleNamespace(id=57, delete=mock.AsyncMock())
         session._publishing = True
         interaction.delete_original_response = mock.AsyncMock()
         publish_task = asyncio.create_task(session.confirm_publish(interaction))
@@ -963,7 +963,7 @@ class BotProxyWorkflowManagerTests(unittest.IsolatedAsyncioTestCase):
             author=SimpleNamespace(id=20),
             channel=thread,
             attachments=(object(),),
-            delete=mock.AsyncMock(),
+            id=55, delete=mock.AsyncMock(),
         )
 
         self.assertTrue(await session.handle_message(message))
@@ -1126,7 +1126,7 @@ class BotProxyWorkflowManagerTests(unittest.IsolatedAsyncioTestCase):
             author=SimpleNamespace(id=20),
             channel=thread,
             content="New content",
-            delete=mock.AsyncMock(),
+            id=55, delete=mock.AsyncMock(),
         )
 
         self.assertTrue(await session.handle_message(message))
@@ -1163,7 +1163,7 @@ class BotProxyWorkflowManagerTests(unittest.IsolatedAsyncioTestCase):
             author=SimpleNamespace(id=20),
             channel=thread,
             content="Must not be accepted",
-            delete=mock.AsyncMock(),
+            id=55, delete=mock.AsyncMock(),
         )
 
         self.assertTrue(await session.handle_message(message))
@@ -1213,7 +1213,7 @@ class BotProxyWorkflowManagerTests(unittest.IsolatedAsyncioTestCase):
             author=moderator,
             channel=thread,
             content="Rapid fire",
-            delete=mock.AsyncMock(),
+            id=55, delete=mock.AsyncMock(),
         )
 
         await session.handle_message(message)
@@ -1236,8 +1236,8 @@ class BotProxyWorkflowManagerTests(unittest.IsolatedAsyncioTestCase):
             moderation_log=mock.AsyncMock(),
             error_reporter=mock.AsyncMock(),
         )
-        preview = SimpleNamespace(delete=mock.AsyncMock())
-        control = SimpleNamespace(delete=mock.AsyncMock())
+        preview = SimpleNamespace(id=56, delete=mock.AsyncMock())
+        control = SimpleNamespace(id=57, delete=mock.AsyncMock())
         manager.publisher.preview = mock.AsyncMock(return_value=preview)
         manager.publisher.publish = mock.AsyncMock()
         manager.resolve_publish_channel = mock.AsyncMock(return_value=SimpleNamespace())
@@ -1304,8 +1304,8 @@ class BotProxyWorkflowManagerTests(unittest.IsolatedAsyncioTestCase):
         session.persistent_messaging = True
         session._publishing = True
         session._preview_draft = copy.deepcopy(draft)
-        session._preview_message = SimpleNamespace(delete=mock.AsyncMock())
-        session._preview_control = SimpleNamespace(delete=mock.AsyncMock())
+        session._preview_message = SimpleNamespace(id=56, delete=mock.AsyncMock())
+        session._preview_control = SimpleNamespace(id=57, delete=mock.AsyncMock())
         interaction = SimpleNamespace(
             user=SimpleNamespace(id=20),
             delete_original_response=mock.AsyncMock(),

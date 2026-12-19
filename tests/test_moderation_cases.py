@@ -340,7 +340,7 @@ class CaseCommandsTests(IsolatedAsyncioTestCase):
         await self.history.delete_case(detail, 42, None)
         post = (await self.history.pending_publications())[0]
         guild = SimpleNamespace(id=10, unavailable=False)
-        message = SimpleNamespace(delete=mock.AsyncMock())
+        message = SimpleNamespace(id=post["message_id"], delete=mock.AsyncMock())
         channel = SimpleNamespace(id=51, guild=guild, get_partial_message=mock.Mock(return_value=message))
         guild.get_channel_or_thread = lambda channel_id: channel
         bot = SimpleNamespace(get_guild=lambda gid: guild)

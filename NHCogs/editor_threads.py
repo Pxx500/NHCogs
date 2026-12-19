@@ -12,7 +12,7 @@ import aiohttp
 import discord
 from redbot.core import commands
 
-from NHCogs.discord_admission import Priority, for_bot
+from NHCogs.discord_admission import DeletionReason, Priority, for_bot
 from NHCogs.messages import message as discord_text
 
 EDITOR_TIMEOUT_SECONDS = 30 * 60
@@ -87,7 +87,7 @@ async def _send_record_part(support, destination, content, filename, chunk):
 
 async def _remove_recovery_copy(bot, message, thread_id):
     try:
-        await for_bot(bot).run(Priority.BACKGROUND, message.delete)
+        await for_bot(bot).delete_message(Priority.BACKGROUND, message, reason=DeletionReason.TEMPORARY)
     except discord.NotFound:
         pass
     except DELIVERY_ERRORS:

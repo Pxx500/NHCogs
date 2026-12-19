@@ -15,7 +15,7 @@ from redbot.core import commands
 from redbot.core.utils.chat_formatting import pagify
 
 from NHCogs.command_reply import send_private_reply, send_reply
-from NHCogs.discord_admission import Priority, for_bot
+from NHCogs.discord_admission import DeletionReason, Priority, for_bot
 from NHCogs.messages import message as discord_text
 
 from . import joinwatch_state
@@ -616,7 +616,9 @@ class ManualPunishmentController:
             return
 
         try:
-            await for_bot(self.cog.bot).run(Priority.ENFORCEMENT, source_message.delete)
+            await for_bot(self.cog.bot).delete_message(
+                Priority.ENFORCEMENT, source_message, reason=DeletionReason.MODERATOR,
+            )
         except discord.HTTPException:
             await self._finalize_audit(
                 source_message,

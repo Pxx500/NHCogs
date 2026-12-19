@@ -107,7 +107,7 @@ class BotProxySessionLifecycleTests(unittest.IsolatedAsyncioTestCase):
         store = SimpleNamespace(remove_active_session=mock.AsyncMock())
         thread = SimpleNamespace(edit=mock.AsyncMock(), delete=mock.AsyncMock())
         dashboard = SimpleNamespace(edit=mock.AsyncMock())
-        launcher = SimpleNamespace(delete=mock.AsyncMock())
+        launcher = SimpleNamespace(id=35, delete=mock.AsyncMock())
         session = BotProxySession(
             bot=SimpleNamespace(),
             active=active,

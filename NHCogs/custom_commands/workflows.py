@@ -9,7 +9,7 @@ from typing import Any
 import discord
 from redbot.core import commands
 
-from NHCogs.command_reply import send_followup
+from NHCogs.command_reply import expire_message, send_followup
 from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.editor_threads import (
     EDITOR_TIMEOUT_SECONDS,
@@ -820,11 +820,11 @@ class WorkflowSession:
         try:
             outcome = self.draft.process_message(message.content)
         except WorkflowInputError as error:
-            await for_bot(self._manager.bot).send_message(Priority.REPLY, self.thread,
+            feedback = await for_bot(self._manager.bot).send_message(Priority.REPLY, self.thread,
                 str(error),
                 allowed_mentions=discord.AllowedMentions.none(),
-                delete_after=15,
             )
+            expire_message(self._manager.bot, feedback, 15)
         else:
             if outcome == "added":
                 self._show_response(len(self.draft.responses) - 1)

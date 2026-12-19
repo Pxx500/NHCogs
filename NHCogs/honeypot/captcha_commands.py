@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import reprlib
 
 import discord
 from redbot.core import commands
 from redbot.core.utils.chat_formatting import pagify
 
-from NHCogs.command_reply import send_private_reply, send_reply
+from NHCogs.command_reply import expire_message, send_private_reply, send_reply
 from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as discord_text
 
@@ -154,11 +155,11 @@ async def _require_member(cog, ctx, member_id, private, route) -> str:
 async def send_invitation(cog, channel, member, deadline, *, ban_on_expiry=True):
     consequence = discord_text("honeypot_captcha.commands.to_avoid_a_ban") if ban_on_expiry else ""
     try:
-        await for_bot(cog.bot).send_message(Priority.REPLY, channel,
+        invitation = await for_bot(cog.bot).send_message(Priority.REPLY, channel,
             discord_text("honeypot_captcha.commands.please_use_verify_in_this_channel_before", member_id=member.id, deadline=deadline, consequence=consequence),
-            delete_after=INVITATION_LIFETIME_SECONDS,
             allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=[member], replied_user=False),
         )
+        expire_message(cog.bot, invitation, INVITATION_LIFETIME_SECONDS)
     except (discord.HTTPException, discord.RateLimited, OSError, asyncio.TimeoutError):
         return False
     return True
@@ -188,18 +189,20 @@ async def require(cog, ctx, member_id, *others):
         await send(ctx, page, allowed_mentions=discord.AllowedMentions.none())
 
 
-async def test(cog, ctx, member) -> None:
+async def test(cog, ctx, member, count: int = 1) -> None:
+    if count < 1:
+        raise commands.UserFeedbackCheckFailure(discord_text("honeypot_captcha.commands.positive_count"))
     if member.bot:
         await send_reply(ctx, discord_text("honeypot_captcha.commands.bots_can_t_take_the_captcha_test"), allowed_mentions=discord.AllowedMentions.none())
         return
     if await cog._is_protected_member(member):
         await send_reply(ctx,
             discord_text("honeypot_captcha.commands.this_member_is_protected_from_restrictions_but"),
-            view=CaptchaPracticeView(cog, ctx.guild.id, member.id),
+            view=CaptchaPracticeView(cog, ctx.guild.id, member.id, test_count=count),
             allowed_mentions=discord.AllowedMentions.none(),
         )
         return
-    result = await cog._joinwatch_verification.enroll_test(member, moderator_id=ctx.author.id)
+    result = await cog._joinwatch_verification.enroll_test(member, moderator_id=ctx.author.id, count=count)
     descriptions = {
         "active": discord_text("honeypot_captcha.commands.this_member_already_has_an_active_check"),
         "pending": discord_text("honeypot_captcha.commands.this_member_has_a_pending_role_assignment"),
@@ -207,7 +210,7 @@ async def test(cog, ctx, member) -> None:
         "unavailable": discord_text("honeypot_captcha.commands.the_test_can_t_start_check_the"),
         "protected": discord_text("honeypot_captcha.commands.this_member_is_now_protected_from_restrictions"),
         "preparing": discord_text("honeypot_captcha.commands.test_check_registered_the_member_can_use"),
-        "enrolled": discord_text("honeypot_captcha.commands.test_check_registered_the_member_can_use_2"),
+        "enrolled": discord_text("honeypot_captcha.commands.test_registered", count=reprlib.repr(count)),
         "question": discord_text("honeypot_captcha.commands.test_check_ready_the_member_can_use"),
         "complete": discord_text("honeypot_captcha.commands.test_check_ready_the_member_can_use"),
         "dry_run": discord_text("honeypot_captcha.commands.test_is_in_dry_run_mode_no"),

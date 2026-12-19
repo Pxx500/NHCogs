@@ -592,9 +592,13 @@ class AuditLog:
         destination = await self.destination(guild, "message_delete", event, source)
         if destination is None or not destination.allows_source(guild, source):
             return
-        lookup = partial(self.deletion_entry, guild, destination, message) if message is not None else None
+        deletions = for_bot(self.cog.bot).deletions
+        reason = await deletions.reason(payload.message_id)
+        lookup = None
+        if message is not None and not reason and not deletions.pending(payload.message_id):
+            lookup = partial(self.deletion_entry, guild, destination, message)
         await _send_deletion(destination, source, payload.message_id, message, lookup, received_at=received_at,
-                             ignored_moderators=config["audit_ignored_moderators"])
+                             reason=reason, ignored_moderators=config["audit_ignored_moderators"])
 
     @_track_intake
     async def bulk_delete(self, payload: discord.RawBulkMessageDeleteEvent) -> None:
@@ -611,22 +615,29 @@ class AuditLog:
         destination = await self.destination(guild, "message_delete", event, source)
         if destination is None or not destination.allows_source(guild, source):
             return
+        reason = await for_bot(self.cog.bot).deletions.reason(frozenset(payload.message_ids))
+        actor = getattr(guild.me, "id", None) if reason else None
+        if actor in config["audit_ignored_moderators"]:
+            return
         await destination.send(
-            text("audit.bulk.title"), text("audit.bulk.description"),
+            text("audit.bulk.title"), text("audit.bulk.description") + _deleted_by(actor, reason),
             [(text("audit.message_edit.channel"), source.mention),
              (text("audit.bulk.count"), str(len(payload.message_ids)))],
-            extra={"bulk_item": True},
+            extra={"bulk_item": True}, actor_id=actor,
         )
         if event.get("individual"):
             for message in payload.cached_messages:
                 if not await self._ignore_delete(config, event, message):
-                    await _send_deletion(destination, source, message.id, message, None, received_at=received_at, bulk=True)
+                    await _send_deletion(destination, source, message.id, message, None,
+                                         received_at=received_at, bulk=True, reason=reason)
 
     async def deletion_entry(self, guild, destination: Destination, message) -> discord.AuditLogEntry | None:
         action = discord.AuditLogAction.message_delete
 
         def matches_source(entry):
-            return getattr(getattr(entry.extra, "channel", None), "id", None) == message.channel.id
+            # Discord groups deletes by author and channel. Our own entries need an exact message ID.
+            return (entry.user_id != getattr(guild.me, "id", None)
+                    and getattr(getattr(entry.extra, "channel", None), "id", None) == message.channel.id)
 
         entry = await self.audit_entry(
             guild, destination, action, message.author.id, use_gateway=True, matches_change=matches_source,
@@ -1302,13 +1313,25 @@ def _source_is_public(guild, source):
     return getattr(source, "type", None) != discord.ChannelType.private_thread and permissions_for(guild.default_role).view_channel
 
 
+def _deleted_by(actor, reason):
+    if actor is None:
+        return ""
+    if reason:
+        return text("audit.message_delete.bot", user=f"<@{actor}>", reason=reason)
+    return text("audit.message_delete.actor", user=f"<@{actor}>")
+
+
 async def _send_deletion(destination: Destination, source, message_id: int, message, lookup, *, received_at,
-                         ignored_moderators=(), bulk=False) -> None:
+                         ignored_moderators=(), bulk=False, reason=None) -> None:
+    bot_id = getattr(destination.guild.me, "id", None) if reason else None
+    if bot_id in ignored_moderators:
+        return
     limit = EMBED_DESCRIPTION_LIMIT if destination.embeds else MESSAGE_LIMIT
     if message is None:
-        uncached = text("audit.message_delete.uncached", channel=source.mention, id=message_id)
+        uncached = text("audit.message_delete.uncached", channel=source.mention, id=message_id,
+                        actor=_deleted_by(bot_id, reason))
         await destination.audit._collect_message(destination, destination.with_emoji(uncached),
-                                                 None, None, received_at=received_at)
+                                                 None, bot_id, received_at=received_at)
         return
     header = text("audit.message_delete.heading", user=message.author.mention,
                   id=message.author.id, channel=source.mention)
@@ -1318,15 +1341,15 @@ async def _send_deletion(destination: Destination, source, message_id: int, mess
     if message.attachments:
         names = ", ".join(discord.utils.escape_markdown(item.filename) for item in message.attachments)
         attachments = "\n" + text("audit.message_delete.files", names=_bounded(names, 1024))
-    def description(actor=None):
-        heading = header if actor is None else header + text("audit.message_delete.actor", user=f"<@{actor}>")
+    def description(actor):
+        heading = header + _deleted_by(actor, reason)
         return heading + "\n" + _bounded(content, limit - _units(heading) - _units(attachments) - 1) + attachments
 
     async def enrich():
         actor = getattr(await lookup(), "user_id", None)
         return {"description": description(actor), "actor": actor}, actor in ignored_moderators
 
-    await destination.audit._collect_message(destination, description(), message.author, None, received_at=received_at,
+    await destination.audit._collect_message(destination, description(bot_id), message.author, bot_id, received_at=received_at,
                                              card={"bulk_item": True} if bulk else None,
                                              enrich=enrich if lookup else None, reserve=45)
 

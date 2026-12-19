@@ -401,7 +401,8 @@ class VerificationLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 await runtime.owner.close()
 
     async def test_batch_captcha_deduplicates_mixed_targets_and_uses_short_confirmations(self):
-        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
+        with (TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot,
+              mock.patch.object(honeypot.captcha_commands, "expire_message") as expire):
             runtime, channels = _configured_group_runtime(honeypot)
             cog, guild = runtime.cog, runtime.member.guild
             second = copy.copy(runtime.member)
@@ -417,7 +418,7 @@ class VerificationLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 with mock.patch.object(runtime.owner, "_audit", mock.AsyncMock()):
                     await honeypot.Honeypot.captcha_member(cog, ctx, 20, 404, 21, 20)
                 self.assertEqual(channels[88].send.await_count, 2)
-                self.assertEqual([call.kwargs["delete_after"] for call in channels[88].send.await_args_list], [25, 25])
+                self.assertEqual(expire.call_args_list, [mock.call(cog.bot, channels[88].send.return_value, 25)] * 2)
                 self.assertEqual(ctx.send.await_args.args[0].splitlines(), [
                     "<@20> Captcha is active, ping sent", "<@404> Couldn't find that member on this server",
                     "<@21> Captcha is active, ping sent"])
@@ -426,7 +427,8 @@ class VerificationLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 await runtime.owner.close()
 
     async def test_raid_worker_enrolls_and_invites_queued_member_once(self):
-        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
+        with (TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot,
+              mock.patch.object(honeypot.captcha_commands, "expire_message") as expire):
             runtime, channels = _configured_group_runtime(honeypot)
             cog, guild = runtime.cog, runtime.member.guild
             groups = honeypot.JoinwatchGroups(cog)
@@ -452,7 +454,7 @@ class VerificationLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(runtime.role, runtime.member.roles)
                 self.assertEqual(cog._case_store.raid_queue(guild.id), ())
                 self.assertEqual(channels[88].send.await_count, 1)
-                self.assertEqual(channels[88].send.await_args.kwargs["delete_after"], 25)
+                expire.assert_called_once_with(cog.bot, channels[88].send.return_value, 25)
             finally:
                 await runtime.owner.close()
 

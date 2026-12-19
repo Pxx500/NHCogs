@@ -170,7 +170,7 @@ class ThreadBackedCasePublicationTests(unittest.IsolatedAsyncioTestCase):
                     ),
                     ((appended.case.case_id, 10, 60, 70),),
                 )
-                recovered = SimpleNamespace(delete=mock.AsyncMock())
+                recovered = SimpleNamespace(id=70, delete=mock.AsyncMock())
                 channel = SimpleNamespace(
                     fetch_message=mock.AsyncMock(return_value=recovered)
                 )

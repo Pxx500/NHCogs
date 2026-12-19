@@ -20,8 +20,8 @@ from redbot.core.bot import Red
 from redbot.core.data_manager import cog_data_path
 from redbot.core.utils.chat_formatting import pagify
 
-from NHCogs.command_reply import send_private_reply, send_reply
-from NHCogs.discord_admission import Priority, for_bot
+from NHCogs.command_reply import expire_message, send_private_reply, send_reply
+from NHCogs.discord_admission import DeletionReason, Priority, for_bot
 from NHCogs.messages import message as catalog_text
 from NHCogs.messages import message_doc
 from NHCogs.storage import close_sqlite_async
@@ -411,7 +411,9 @@ class NHModeration(commands.Cog):
                 self._gallery_waiters.discard(waiter)
             if not self._can_delete_after_gallery_delay(message):
                 return False
-        await self._delete_moderated_message(message, "delete message without gallery media")
+        await self._delete_moderated_message(
+            message, "delete message without gallery media", DeletionReason.GALLERY,
+        )
         return True
 
     def _can_delete_after_gallery_delay(self, message: discord.Message) -> bool:
@@ -699,15 +701,15 @@ class NHModeration(commands.Cog):
     async def _filter_message(self, message: discord.Message) -> bool:
         if not self._matches_filter(message):
             return False
-        await self._delete_moderated_message(message, "delete filtered message")
+        await self._delete_moderated_message(message, "delete filtered message", DeletionReason.FILTER)
         return True
 
-    async def _delete_moderated_message(self, message: discord.Message, action: str) -> None:
+    async def _delete_moderated_message(self, message: discord.Message, action: str, reason: DeletionReason) -> None:
         guild = message.guild
         if guild is None:
             return
         try:
-            await for_bot(self.bot).run(Priority.ENFORCEMENT, message.delete)
+            await for_bot(self.bot).delete_message(Priority.ENFORCEMENT, message, reason=reason)
         except discord.NotFound:
             pass
         except (discord.Forbidden, discord.HTTPException) as error:
@@ -2186,10 +2188,8 @@ class NHModeration(commands.Cog):
             result = await operation(honeypot.message_registry, ctx, *args, **kwargs)
         except ValueError as error:
             raise commands.UserFeedbackCheckFailure(str(error)) from error
-        await send_reply(
-            ctx, result.public_message, delete_after=10,
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
+        confirmation = await send_reply(ctx, result.public_message, allowed_mentions=discord.AllowedMentions.none())
+        expire_message(ctx.bot, confirmation, 10)
 
     @commands.command(name="report", ignore_extra=True)
     @commands.guild_only()

@@ -1,4 +1,5 @@
 import asyncio
+import importlib
 import re
 import sqlite3
 import unittest
@@ -30,6 +31,7 @@ class AuditAttributionTests(unittest.IsolatedAsyncioTestCase):
             kick=object(), sticker_update=object(), thread_delete=object(), overwrite_update=object(),
         )
         stack.enter_context(patch.object(self.module.discord, "AuditLogAction", self.actions, create=True))
+        stack.enter_context(patch.object(self.module.discord, "ChannelType", SimpleNamespace(private_thread=object()), create=True))
         stack.enter_context(patch.object(self.module.discord.utils, "utcnow", self.now, create=True))
         stack.enter_context(patch.object(self.module.discord, "Permissions", type("Permissions", (), {})))
         stack.enter_context(patch.object(self.module.discord, "abc", SimpleNamespace(GuildChannel=type("Channel", (), {})), create=True))
@@ -39,6 +41,7 @@ class AuditAttributionTests(unittest.IsolatedAsyncioTestCase):
         self.can_send = True
         self.channel = SimpleNamespace(id=20, send=AsyncMock(), mention="<#20>")
         self.bot_member = SimpleNamespace(
+            id=50,
             guild_permissions=SimpleNamespace(view_audit_log=True, manage_guild=True),
         )
         self.channel.permissions_for = lambda member: SimpleNamespace(
@@ -386,6 +389,138 @@ class AuditAttributionTests(unittest.IsolatedAsyncioTestCase):
             fresh.outbox.close()
         self.assertIn("ordinary deletion", self.channel.send.await_args.args[0])
         self.assertNotIn("Deleted by", self.channel.send.await_args.args[0])
+
+    async def test_bot_and_moderator_delete_same_authors_messages_in_one_channel(self):
+        await self.set_event("message_delete")
+        self.channel.permissions_for = lambda _: SimpleNamespace(
+            view_channel=True, send_messages=True, embed_links=False, view_audit_log=True,
+        )
+        author = SimpleNamespace(id=30, bot=False, mention="<@30>", display_name="Test member")
+        source = SimpleNamespace(id=31, mention="<#31>", permissions_for=self.channel.permissions_for)
+        self.guild.get_channel_or_thread = {31: source}.get
+        self.subject._mark_operational_recovered = AsyncMock()
+
+        async def observe(actor, entry_id):
+            entry = SimpleNamespace(
+                id=entry_id, guild=self.guild, action=self.actions.message_delete,
+                created_at=self.now(), target=author, user_id=actor, extra=SimpleNamespace(channel=source, count=1),
+            )
+            self.entries.insert(0, entry)
+            await self.subject.on_audit_observed_entry(entry)
+
+        async def deleted(message_id, content):
+            message = SimpleNamespace(id=message_id, author=author, channel=source, content=content, attachments=[])
+            await self.subject.on_audit_message_delete(SimpleNamespace(
+                guild_id=10, channel_id=31, message_id=message_id, cached_message=message,
+            ))
+            await self.flush_messages()
+            return self.channel.send.await_args.args[0]
+
+        await self.subject._delete_moderated_message(
+            SimpleNamespace(id=202, guild=self.guild, delete=AsyncMock()),
+            "delete message without gallery media", self.module.DeletionReason.GALLERY,
+        )
+        await observe(50, 1001)
+        self.assertNotIn("Deleted by", await deleted(201, "No known moderator yet"))
+        await observe(40, 1002)
+        self.lookups.clear()
+        self.assertIn("Deleted by <@50> · Media required in this channel", await deleted(202, "Missing media"))
+        self.assertIn("Deleted by <@40>", await deleted(203, "Manual removal"))
+        self.assertEqual(self.lookups, [])
+
+    async def test_slow_delete_keeps_the_message_without_guessing_an_actor_or_cancelling_the_request(self):
+        await self.set_event("message_delete")
+        author = SimpleNamespace(id=30, bot=False, mention="<@30>", display_name="Test member")
+        source = SimpleNamespace(id=31, mention="<#31>")
+        self.guild.get_channel_or_thread = {31: source}.get
+        gate = self.module.for_bot(self.subject.bot)
+        gate.deletions.WAIT = 0
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def hold():
+            started.set()
+            await release.wait()
+
+        message = SimpleNamespace(id=201, author=author, channel=source, content="Example", attachments=[], delete=hold)
+        task = asyncio.create_task(gate.delete_message(self.module.Priority.ENFORCEMENT, message, reason=self.module.DeletionReason.FILTER))
+        await started.wait()
+        try:
+            await self.subject.on_audit_message_delete(SimpleNamespace(
+                guild_id=10, channel_id=31, message_id=201, cached_message=message,
+            ))
+            await self.flush_messages()
+            output = self.channel.send.await_args.args[0]
+            self.assertIn("Example", output)
+            self.assertNotIn("Deleted by", output)
+            self.assertEqual(self.lookups, [])
+        finally:
+            release.set()
+            await task
+        self.assertEqual(await gate.deletions.reason(201), "Blocked by the message filter")
+
+    async def test_bulk_cleanup_explains_only_the_matching_batch_and_its_cached_details(self):
+        await self.subject.config.guild(self.guild).set_raw("audit_events", "message_delete", value={
+            "enabled": True, "channel": self.channel.id, "bulk": True, "individual": True,
+        })
+        self.channel.permissions_for = lambda _: SimpleNamespace(
+            view_channel=True, send_messages=True, embed_links=False, view_audit_log=False,
+        )
+        source = SimpleNamespace(id=31, mention="<#31>", delete_messages=AsyncMock(),
+                                 permissions_for=self.channel.permissions_for)
+        self.guild.get_channel_or_thread = {31: source}.get
+        author = SimpleNamespace(id=30, bot=False, mention="<@30>", display_name="Test member")
+        cached = SimpleNamespace(id=201, author=author, channel=source, content="Example", attachments=[])
+        gate = self.module.for_bot(self.subject.bot)
+        await gate.delete_batch(self.module.Priority.BACKGROUND, source, [cached, SimpleNamespace(id=202)],
+                                reason=self.module.DeletionReason.CLEANUP)
+        for ids, expected in (({201, 203}, 0), ({202, 201}, 2)):
+            self.channel.send.reset_mock()
+            await self.subject.on_audit_bulk_delete(SimpleNamespace(
+                guild_id=10, channel_id=31, message_ids=ids, cached_messages=[cached],
+            ))
+            await self.flush_messages()
+            await self.flush_messages()
+            output = "\n".join(call.args[0] for call in self.channel.send.await_args_list)
+            self.assertEqual(output.count("Deleted by <@50> · Channel cleanup"), expected, output)
+
+    async def test_temporary_message_expiry_requires_a_successful_delete(self):
+        command_reply = importlib.import_module("NHCogs.command_reply")
+        bot = self.subject.bot
+        message = SimpleNamespace(id=11, delete=AsyncMock())
+        await self.module.expire_message(bot, message, 0)
+        message.delete.assert_awaited_once_with()
+        deletions = self.module.for_bot(bot).deletions
+        self.assertEqual(await deletions.reason(11), "Temporary message removed")
+        missing = SimpleNamespace(id=12, delete=AsyncMock(side_effect=command_reply.discord.NotFound()))
+        await self.module.expire_message(bot, missing, 0)
+        self.assertIsNone(await deletions.reason(12))
+
+    async def test_uncached_public_deletion_shows_the_reason_and_honors_ignored_actor(self):
+        config = self.subject.config.guild(self.guild)
+        await config.set_raw("audit_events", "message_delete", value={
+            "enabled": True, "channel": self.channel.id, "cached_only": False,
+        })
+        self.channel.permissions_for = lambda _: SimpleNamespace(
+            view_channel=True, send_messages=True, embed_links=False, view_audit_log=False,
+        )
+        self.guild.get_channel_or_thread = {31: SimpleNamespace(
+            id=31, mention="<#31>", permissions_for=self.channel.permissions_for,
+        )}.get
+        for message_id, ignored in ((201, []), (202, [50])):
+            await config.set_raw("audit_ignored_moderators", value=ignored)
+            await self.module.for_bot(self.subject.bot).delete_message(
+                self.module.Priority.ENFORCEMENT, SimpleNamespace(id=message_id, delete=AsyncMock()), reason=self.module.DeletionReason.AUTOMOD,
+            )
+            await self.subject.on_audit_message_delete(SimpleNamespace(
+                guild_id=10, channel_id=31, message_id=message_id, cached_message=None,
+            ))
+            await self.flush_messages()
+        self.channel.send.assert_awaited_once()
+        output = self.channel.send.await_args.args[0]
+        self.assertIn("Deleted by <@50> · Automated moderation", output)
+        self.assertIn("`201`", output)
+        self.assertEqual(self.lookups, [])
 
     async def test_delete_uses_only_the_matching_source_and_a_fresh_audit_count(self):
         await self.set_event("message_delete")
