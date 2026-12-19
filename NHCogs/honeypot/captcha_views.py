@@ -14,7 +14,7 @@ import discord
 
 from NHCogs.messages import message as discord_text
 
-from .captcha import render_challenge, test_challenges
+from .captcha import QUESTION_TIMEOUT, render_challenge, test_challenges
 
 VERIFY_CUSTOM_ID = "honeypot:captcha:verify"
 INVITATION_LIFETIME_SECONDS = 25
@@ -142,6 +142,10 @@ async def _start(interaction) -> None:
 class CaptchaView(discord.ui.View):
     """Keep unexpected failures private while reporting them to maintainers."""
 
+    async def on_timeout(self) -> None:
+        log.info("CAPTCHA controls expired: view=%s guild=%s user=%s",
+                 type(self).__name__, self.guild_id, self.user_id)
+
     async def on_error(self, interaction, error, item) -> None:
         log.error("CAPTCHA handler failed: interaction=%s", interaction.id,
                   exc_info=(type(error), error, error.__traceback__))
@@ -154,7 +158,7 @@ class CaptchaPracticeView(CaptchaView):
 
     def __init__(self, cog, guild_id: int, user_id: int, *, question=None, stage=0, failures=0,
                  test_round=1, test_count=1, test_mode=None, previous=None):
-        super().__init__(timeout=300)
+        super().__init__(timeout=QUESTION_TIMEOUT.total_seconds())
         self.cog, self.guild_id, self.user_id = cog, guild_id, user_id
         self.question, self.stage, self.failures = question, stage, failures
         self.test_mode, self.previous = test_mode, previous
@@ -184,6 +188,10 @@ class CaptchaPracticeView(CaptchaView):
         return item, await asyncio.to_thread(render_challenge, item)
 
     async def on_timeout(self):
+        await super().on_timeout()
+        await self._cancel_upcoming()
+
+    async def _cancel_upcoming(self):
         if self.upcoming:
             self.upcoming.cancel()
             await asyncio.gather(self.upcoming, return_exceptions=True)
@@ -204,7 +212,7 @@ class CaptchaPracticeView(CaptchaView):
         next_view = None
         payload = {"content": discord_text("honeypot_captcha.verification.practice_passed_no_roles_or_restrictions_were"), "attachments": [], "embed": None}
         if self.question is not None and choice != self.question[0]["answer"]:
-            await self.on_timeout()
+            await self._cancel_upcoming()
             if self.failures == 0:
                 payload["content"] = discord_text("honeypot_captcha.verification.that_answer_wasn_t_correct_you_can")
                 next_view = CaptchaPracticeView(
@@ -250,7 +258,7 @@ class VerifyPanelView(CaptchaView):
 
 class CaptchaRetryView(CaptchaView):
     def __init__(self, cog, guild_id: int, user_id: int, *, label: str | None = None) -> None:
-        super().__init__(timeout=300)
+        super().__init__(timeout=QUESTION_TIMEOUT.total_seconds())
         self.cog, self.guild_id, self.user_id = cog, guild_id, user_id
         button = discord.ui.Button(
             label=label if label is not None else discord_text("honeypot_captcha.verification.try_again"),
@@ -263,13 +271,14 @@ class CaptchaRetryView(CaptchaView):
         if interaction.guild is None or interaction.guild.id != self.guild_id or interaction.user.id != self.user_id:
             return
         await _start(interaction)
+        self.stop()
 
 
 class CaptchaQuestionView(CaptchaView):
     """Six opaque answer buttons bound to one participant and consumed stage."""
 
     def __init__(self, cog, guild_id: int, user_id: int, result) -> None:
-        super().__init__(timeout=300)
+        super().__init__(timeout=QUESTION_TIMEOUT.total_seconds())
         self.cog, self.guild_id, self.user_id = cog, guild_id, user_id
         self.session_id, self.stage = result.session_id, result.stage
         self._lock = asyncio.Lock()
@@ -298,3 +307,4 @@ class CaptchaQuestionView(CaptchaView):
             )
             self._consumed = True
             await show_result(cog, interaction, result)
+            self.stop()

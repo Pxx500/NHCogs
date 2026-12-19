@@ -18,6 +18,7 @@ from NHCogs.messages import message as discord_text
 
 from . import captcha_commands, joinwatch_publication, joinwatch_state
 from .captcha import (
+    QUESTION_TIMEOUT,
     CaptchaPreparation,
     CaptchaQuestion,
     advance_test,
@@ -644,14 +645,15 @@ class JoinwatchVerification:
                 return self._result("unavailable", entry)
             if entry.get("failures", 0) >= MAX_ATTEMPTS:
                 return self._result("locked", entry)
+            existing_id = entry.get("incident_id")
             entry.setdefault("incident_id", secrets.token_hex(16))
             entry.setdefault("stage", 0)
             if "challenge" not in entry:
                 entry["challenge"] = [generate_challenge(), generate_challenge()]
             key = self._key(member, entry)
             questions = self.preparation.get(key)
-            await self._save(member, entry)
             if questions is None:
+                await self._save(member, entry)
                 if self.preparation.failed(key):
                     await self._infrastructure_failure(member, entry, "preparation_failed")
                     await self._audit(member, entry, discord_text("honeypot_joinwatch.verification.image_preparation_failed"))
@@ -664,9 +666,10 @@ class JoinwatchVerification:
                 or datetime.fromisoformat(session_expiry) <= now
             ):
                 entry["session_id"] = secrets.token_hex(16)
-                entry["session_expires_at"] = (now + timedelta(minutes=5)).isoformat()
                 self.event(entry, "started", now=now)
-                await self._save(member, entry, expected=entry["incident_id"])
+            entry["session_expires_at"] = (now + QUESTION_TIMEOUT).isoformat()
+            if not await self._save(member, entry, expected=existing_id):
+                return VerificationResult("stale")
             return self._result(
                 "question",
                 entry,
@@ -714,8 +717,7 @@ class JoinwatchVerification:
                 if questions is None:
                     self.preparation.request(key, entry["challenge"], priority=0)
                     return self._result("preparing", entry)
-                entry["stage"] = 1
-                self.event(entry, "stage_passed", now=now)
+                self._begin_second_question(entry, now)
                 await self._save(member, entry, expected=entry["incident_id"])
                 return self._result(
                     "question", entry, question=questions[1], session_id=session_id, stage=1
@@ -755,8 +757,7 @@ class JoinwatchVerification:
         questions = self.preparation.get(old_key)
         upcoming = questions[1] if questions and len(questions) > 1 else None
         if entry["stage"] == 0:
-            entry["stage"] = 1
-            self.event(entry, "stage_passed", now=now)
+            self._begin_second_question(entry, now)
         else:
             self._begin_round(entry, now)
         entry["challenge"] = await advance_test(
@@ -767,13 +768,18 @@ class JoinwatchVerification:
         self.preparation.forget(old_key)
         return await self._show_test_question(member, entry, upcoming)
 
+    def _begin_second_question(self, entry, now):
+        entry["stage"] = 1
+        entry["session_expires_at"] = (now + QUESTION_TIMEOUT).isoformat()
+        self.event(entry, "stage_passed", now=now)
+
     def _begin_round(self, entry, now):
         entry.update(
             test_round=entry["test_round"] + 1,
             failures=0,
             stage=0,
             session_id=secrets.token_hex(16),
-            session_expires_at=(now + timedelta(minutes=5)).isoformat(),
+            session_expires_at=(now + QUESTION_TIMEOUT).isoformat(),
         )
         self.event(entry, "started", now=now)
 

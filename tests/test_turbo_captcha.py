@@ -9,6 +9,7 @@ import random
 import sys
 import threading
 import unittest
+from datetime import timedelta
 from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -157,6 +158,18 @@ class TurboTests(unittest.IsolatedAsyncioTestCase):
         ctx = moderator_context(guild=rt.member.guild, send=mock.AsyncMock())
         await hp.Honeypot.captcha_test(rt.cog, ctx, rt.member, str(rounds), FLAG)
         return rt, await _question(rt)
+
+    async def test_each_puzzle_gets_twenty_minutes_across_rounds(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as hp:
+            rt, current = await self._turbo(hp, 2)
+            for i in range(4):
+                answer = rt.raw["joinwatch_pending_roles"]["20"]["challenge"][0]["answer"]
+                current = await rt.owner.submit(
+                    rt.member, current.session_id, current.stage, answer,
+                    now=rt.now + timedelta(minutes=19 * (i + 1)),
+                )
+                self.assertEqual(current.status, "question" if i < 3 else "complete")
+            rt.member.remove_roles.assert_awaited_once()
 
     async def test_final_answer_needs_neither_a_queue_slot_nor_cached_images(self):
         with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as hp:

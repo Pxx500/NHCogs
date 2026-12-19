@@ -7,6 +7,7 @@ import io
 import random
 from collections import OrderedDict
 from dataclasses import dataclass, field
+from datetime import timedelta
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -14,6 +15,7 @@ from NHCogs.messages import message as discord_text
 
 from . import captcha_hell
 
+QUESTION_TIMEOUT = timedelta(minutes=20)
 TEST_MODES = {captcha_hell.FLAG: captcha_hell}
 
 SHAPES = ("triangles", "circles", "squares")

@@ -1189,6 +1189,22 @@ class VerificationLifecycleTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await runtime.owner.close()
 
+    async def test_second_question_gets_its_own_window_without_extending_the_restriction(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as hp:
+            rt = _runtime(hp)
+            self.addAsyncCleanup(rt.owner.close)
+            deadline = rt.now + timedelta(minutes=25)
+            rt.raw["joinwatch_pending_roles"]["20"]["expires_at"] = deadline.isoformat()
+            first = await _question(rt, now=rt.now)
+            second = await rt.owner.submit(
+                rt.member, first.session_id, 0, 2, now=rt.now + timedelta(minutes=19)
+            )
+            self.assertEqual(second.stage, 1)
+            self.assertEqual(second.deadline, deadline)
+            late = await rt.owner.submit(rt.member, second.session_id, 1, 2, now=deadline)
+            self.assertEqual(late.status, "stale")
+            rt.member.remove_roles.assert_not_awaited()
+
     async def test_timeout_and_restart_keep_second_stage_and_questions(self):
         with (
             TemporaryDirectory() as directory,
@@ -1203,7 +1219,7 @@ class VerificationLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 await runtime.owner.close()
                 runtime.owner = runtime.module.JoinwatchVerification(runtime.cog)
                 await runtime.owner.restore()
-                reopened = await _question(runtime, now=runtime.now + timedelta(minutes=6))
+                reopened = await _question(runtime, now=runtime.now + timedelta(minutes=20))
                 self.assertEqual(reopened.stage, 1)
                 self.assertEqual(reopened.question, second.question)
                 self.assertNotEqual(reopened.session_id, second.session_id)

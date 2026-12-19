@@ -113,6 +113,20 @@ class CaptchaViewTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("attempts", result["content"])
                 self.assertIn("No restrictions", result["content"])
 
+    async def test_answer_retry_and_practice_buttons_allow_twenty_minutes(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)):
+            views = importlib.import_module("NHCogs.honeypot.captcha_views")
+            cog = object()
+            result = SimpleNamespace(session_id="test", stage=1)
+            for view in (
+                views.CaptchaQuestionView(cog, 10, 20, result),
+                views.CaptchaRetryView(cog, 10, 20),
+                views.CaptchaPracticeView(cog, 10, 20),
+            ):
+                with self.subTest(view=type(view).__name__):
+                    self.assertEqual(view.timeout, 20 * 60)
+            self.assertIsNone(views.VerifyPanelView(cog).timeout)
+
     async def test_verify_defers_before_loading_a_question(self):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)):
