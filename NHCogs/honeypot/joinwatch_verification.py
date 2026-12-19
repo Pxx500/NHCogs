@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+import reprlib
 import secrets
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
+import aiohttp
 import discord
 
 from NHCogs.account_snapshot import account_snapshot
@@ -46,6 +48,7 @@ class VerificationResult:
     incident_id: str | None = None
     test_round: int = 1
     test_count: int = 1
+    test_failed: bool = False
 
 
 @dataclass
@@ -229,6 +232,7 @@ class JoinwatchVerification:
             incident_id=entry.get("incident_id"),
             test_round=entry.get("test_round", 1),
             test_count=entry.get("test_count", 1),
+            test_failed=entry.get("completion_outcome") == "failed",
             **kwargs,
         )
 
@@ -738,18 +742,22 @@ class JoinwatchVerification:
         entry.pop("session_id", None)
         entry.pop("session_expires_at", None)
         entry.pop("challenge", None)
-        if entry["failures"] < MAX_ATTEMPTS:
+        exhausted = entry["failures"] >= MAX_ATTEMPTS
+        if not exhausted:
             entry["challenge"] = await test_challenges(mode_for(previous), previous=previous)
-        self.event(entry, "locked" if entry["failures"] == MAX_ATTEMPTS else "incorrect", now=now)
-        await self._save(member, entry, expected=entry["incident_id"])
+        elif entry.get("test"):
+            entry.update(verification_state="release_pending", completion_outcome="failed")
+        self.event(entry, "locked" if exhausted else "incorrect", now=now)
+        if not await self._save(member, entry, expected=entry["incident_id"]):
+            return VerificationResult("stale")
         self.preparation.forget(old_key)
-        if entry["failures"] < MAX_ATTEMPTS:
-            self.preparation.request(
-                self._key(member, entry), entry["challenge"], priority=0
-            )
-        return self._result(
-            "locked" if entry["failures"] == MAX_ATTEMPTS else "incorrect", entry
-        )
+        if not exhausted:
+            self.preparation.request(self._key(member, entry), entry["challenge"], priority=0)
+            return self._result("incorrect", entry)
+        if entry.get("test"):
+            return await self._release_locked(member, entry)
+        await self._audit(member, entry, discord_text("honeypot_joinwatch.verification.failed"))
+        return self._result("locked", entry)
 
     async def _advance_test(self, member, entry, now):
         old_key = self._key(member, entry)
@@ -845,13 +853,27 @@ class JoinwatchVerification:
             entry.update(
                 {
                     "verification_state": "release_pending",
-                    "completion_outcome": outcome,
+                    "completion_outcome": "failed" if entry.get("completion_outcome") == "failed" else outcome,
                     "completion_moderator": moderator_id,
                     "completion_reason": reason,
                 }
             )
             await self._save(member, entry)
             return await self._release_locked(member, entry)
+
+    @staticmethod
+    def _completion_status(entry):
+        outcome = entry.get("completion_outcome", "manual")
+        if outcome == "failed":
+            return discord_text(
+                "honeypot_joinwatch.verification.test_failed",
+                current=reprlib.repr(entry["test_round"]), total=reprlib.repr(entry["test_count"]),
+            )
+        if outcome == "passed":
+            return discord_text("honeypot_joinwatch.verification.passed")
+        if not entry.get("history_terminal"):
+            return discord_text("honeypot_joinwatch.verification.release_pending")
+        return discord_text("honeypot_joinwatch.verification.completed", completion_outcome=outcome)
 
     async def _release_locked(self, member, entry):
         if not await self.cog._punitive_effect_allowed(member.guild):
@@ -864,16 +886,14 @@ class JoinwatchVerification:
                 await asyncio.to_thread(store.transfer_joinwatch_role_to_pending_case,
                     member.guild.id, member.id, entry["role_id"], datetime.now(timezone.utc))
         retained = await self._independent_role_reason(member, entry["role_id"])
-        if role is not None and role in member.roles and not retained:
-            if self.cog._missing_role_assignment_permission(member.guild, role):
-                await self._infrastructure_failure(member, entry, "release_failed")
-                return self._result("release_pending", entry)
-            try:
-                await for_bot(self.cog.bot).run(Priority.ENFORCEMENT, member.remove_roles, role, reason=discord_text("honeypot_joinwatch.verification.account_verification_completed"))
-            except discord.HTTPException:
-                await self._infrastructure_failure(member, entry, "release_failed")
-                await self._audit(member, entry, discord_text("honeypot_joinwatch.verification.restriction_release_failed"))
-                return self._result("release_pending", entry)
+        needs_removal = role is not None and role in member.roles and not retained
+        if needs_removal and not await self._remove_restriction(member, role, entry):
+            await self._infrastructure_failure(member, entry, "release_failed")
+            await self._audit(
+                member, entry, self._completion_status(entry),
+                role_status=discord_text("honeypot_joinwatch.verification.restriction_release_failed"),
+            )
+            return self._result("release_pending", entry)
         if not entry.get("test") and entry.get("completion_outcome") == "passed":
             await joinwatch_state.write_row(
                 self.cog,
@@ -892,11 +912,25 @@ class JoinwatchVerification:
         await self._audit(
             member,
             entry,
-            discord_text("honeypot_joinwatch.verification.completed", completion_outcome=entry.get('completion_outcome', 'manual'))
+            self._completion_status(entry)
             + (discord_text("honeypot_joinwatch.verification.an_independent_restriction_remains") if retained else ""),
             role_status=discord_text("honeypot_joinwatch.verification.role_retained_label", role_id=entry["role_id"]) if retained else discord_text("honeypot_joinwatch.verification.removed"),
         )
         return self._result("complete_restricted" if retained else "complete", entry)
+
+    async def _remove_restriction(self, member, role, entry):
+        if self.cog._missing_role_assignment_permission(member.guild, role):
+            return False
+        reason = (
+            discord_text("honeypot_joinwatch.verification.test_ended")
+            if entry.get("completion_outcome") == "failed"
+            else discord_text("honeypot_joinwatch.verification.account_verification_completed")
+        )
+        try:
+            await for_bot(self.cog.bot).run(Priority.ENFORCEMENT, member.remove_roles, role, reason=reason)
+        except (discord.HTTPException, discord.RateLimited, aiohttp.ClientError, OSError, asyncio.TimeoutError):
+            return False
+        return True
 
     async def _independent_role_reason(self, member, role_id):
         entry = await self._entry(member)
@@ -1017,7 +1051,7 @@ class JoinwatchVerification:
         if role_status is None:
             role_status = discord_text("honeypot_joinwatch.verification.not_confirmed")
             if entry.get("verification_state") == "active" or (role is not None and role in member.roles):
-                if entry.get("verification_state") != "release_pending" and entry.get("expires_at"):
+                if not entry.get("test") and entry.get("verification_state") != "release_pending" and entry.get("expires_at"):
                     deadline = int(datetime.fromisoformat(entry["expires_at"]).timestamp())
                     role_status = discord_text("honeypot_joinwatch.verification.role_applied_until", role_id=entry["role_id"], deadline=deadline)
                 else:

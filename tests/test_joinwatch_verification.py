@@ -191,6 +191,15 @@ def _configured_group_runtime(honeypot):
     return runtime, channels
 
 
+def _test_alert_runtime(honeypot):
+    runtime, channels = _configured_group_runtime(honeypot)
+    channel = channels[89]
+    alert = SimpleNamespace(id=123, channel=channel, edit=mock.AsyncMock())
+    channel.send.return_value = alert
+    channel.get_partial_message = mock.Mock(return_value=alert)
+    return runtime, channel, alert
+
+
 def _case_runtime(honeypot, directory):
     runtime = _runtime(honeypot)
     runtime.cog.bot.get_guild = lambda _guild_id: runtime.member.guild
@@ -724,6 +733,73 @@ class VerificationLifecycleTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await runtime.owner.close()
 
+    async def test_exhausted_test_releases_only_test_role_and_edits_original_alert(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as hp:
+            rt, channel, alert = _test_alert_runtime(hp)
+            self.addAsyncCleanup(rt.owner.close)
+            with mock.patch.object(hp.discord, "Embed", _Embed), mock.patch.object(
+                hp.discord, "Color", SimpleNamespace(orange=lambda: 1)
+            ):
+                await rt.owner.enroll_test(rt.member, moderator_id=99, count=3)
+                current = await _question(rt)
+                active = rt.raw["joinwatch_pending_roles"]
+                for item in active["20"]["challenge"]:
+                    current = await rt.owner.submit(rt.member, current.session_id, current.stage, item["answer"])
+                self.assertEqual(current.test_round, 2)
+                for attempt in range(2):
+                    wrong = (active["20"]["challenge"][0]["answer"] + 1) % 6
+                    result = await rt.owner.submit(rt.member, current.session_id, 0, wrong)
+                    if attempt == 0:
+                        self.assertEqual(result.status, "incorrect")
+                        rt.member.remove_roles.assert_not_awaited()
+                        alert.edit.assert_not_awaited()
+                        current = await _question(rt)
+            self.assertTrue(result.test_failed)
+            rt.member.remove_roles.assert_awaited_once()
+            self.assertNotIn("20", active)
+            self.assertNotIn("20", rt.raw["joinwatch_verified_members"])
+            channel.send.assert_awaited_once()
+            channel.get_partial_message.assert_called_once_with(123)
+            alert.edit.assert_awaited_once()
+            fields = {f.name: f.value for f in alert.edit.await_args.kwargs["embed"].fields}
+            self.assertIn("Failed", fields["CAPTCHA:"])
+            self.assertIn("2/3", fields["CAPTCHA:"])
+            self.assertEqual(fields["Auto-role:"], "Removed")
+            self.assertEqual(fields["Started by"], "<@99>")
+            history = await rt.owner.export_history(10)
+            self.assertEqual(history["incidents"][0]["outcome"], "failed")
+            self.assertEqual(history["incidents"][0]["failures"], 2)
+
+    async def test_failed_test_log_keeps_result_when_role_removal_retries_after_restart(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as hp:
+            rt, channel, alert = _test_alert_runtime(hp)
+            self.addAsyncCleanup(rt.owner.close)
+            with mock.patch.object(hp.discord, "Embed", _Embed), mock.patch.object(
+                hp.discord, "Color", SimpleNamespace(orange=lambda: 1)
+            ):
+                await rt.owner.enroll_test(rt.member, moderator_id=99)
+                remove = rt.member.remove_roles.side_effect
+                rt.member.remove_roles.side_effect = OSError("connection lost")
+                for _ in range(2):
+                    current = await _question(rt)
+                    wrong = (rt.raw["joinwatch_pending_roles"]["20"]["challenge"][0]["answer"] + 1) % 6
+                    result = await rt.owner.submit(rt.member, current.session_id, 0, wrong)
+                self.assertEqual(result.status, "release_pending")
+                before = {f.name: f.value for f in alert.edit.await_args.kwargs["embed"].fields}
+                self.assertIn("Failed", before["CAPTCHA:"])
+                self.assertIn("failed", before["Auto-role:"])
+                await rt.owner.close()
+                rt.owner = rt.module.JoinwatchVerification(rt.cog)
+                self.addAsyncCleanup(rt.owner.close)
+                rt.member.remove_roles.side_effect = remove
+                await rt.owner.restore()
+            after = {f.name: f.value for f in alert.edit.await_args.kwargs["embed"].fields}
+            self.assertEqual(after["CAPTCHA:"], before["CAPTCHA:"])
+            self.assertEqual(after["Auto-role:"], "Removed")
+            channel.send.assert_awaited_once()
+            self.assertEqual(alert.edit.await_count, 2)
+            self.assertNotIn("20", rt.raw["joinwatch_verified_members"])
+
     async def test_audit_updates_one_embed_through_completion_after_reload(self):
         with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
             runtime = _runtime(honeypot)
@@ -741,6 +817,7 @@ class VerificationLifecycleTests(unittest.IsolatedAsyncioTestCase):
                     channel.send.assert_awaited_once()
                     started = channel.send.await_args.kwargs["embed"]
                     self.assertIn("test", started.title.lower())
+                    self.assertFalse(any("until" in field.value for field in started.fields))
                     self.assertIn("<@99>", [field.value for field in started.fields])
                     await runtime.owner.close()
                     runtime.owner = runtime.module.JoinwatchVerification(runtime.cog)
@@ -1147,7 +1224,20 @@ class VerificationLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 question = await _question(runtime)
                 descriptor = runtime.raw["joinwatch_pending_roles"]["20"]["challenge"][0]
                 wrong = (descriptor["answer"] + 1) % 6
-                failed = await runtime.owner.submit(runtime.member, question.session_id, 0, wrong)
+                alert = SimpleNamespace(edit=mock.AsyncMock())
+                channel = SimpleNamespace(id=89, send=mock.AsyncMock(), get_partial_message=mock.Mock(return_value=alert))
+                runtime.cog._get_text_channel_or_thread.return_value = channel
+                runtime.cog._channel_is_private = lambda *_: True
+                active = runtime.raw["joinwatch_pending_roles"]
+                active["20"].update(alert_channel_id=89, alert_message_id=123)
+                with mock.patch.object(honeypot.discord, "Embed", _Embed), mock.patch.object(
+                    honeypot.discord, "Color", SimpleNamespace(orange=lambda: 1)
+                ):
+                    failed = await runtime.owner.submit(runtime.member, question.session_id, 0, wrong)
+                channel.send.assert_not_awaited()
+                channel.get_partial_message.assert_called_once_with(123)
+                alert.edit.assert_awaited_once()
+                self.assertIn("Failed", active["20"]["captcha_status"])
                 self.assertEqual(failed.status, "locked")
                 self.assertEqual((await runtime.owner.start(runtime.member)).status, "locked")
                 self.assertEqual(

@@ -94,6 +94,8 @@ async def show_result(cog, interaction, result) -> None:  # noqa: PLR0912 - expl
     elif result.status == "preparing":
         content = discord_text("honeypot_captcha.verification.we_re_preparing_your_check_try_again")
         view = CaptchaRetryView(cog, interaction.guild.id, interaction.user.id, label=discord_text("honeypot_captcha.verification.check_again"))
+    elif result.status == "complete" and result.test_failed:
+        content = discord_text("honeypot_captcha.verification.test_failed_removed")
     elif result.status == "complete":
         try:
             await interaction.delete_original_response()
@@ -103,9 +105,15 @@ async def show_result(cog, interaction, result) -> None:  # noqa: PLR0912 - expl
             log.warning("Could not dismiss completed CAPTCHA: interaction=%s", interaction.id, exc_info=True)
         return
     elif result.status == "complete_restricted":
-        content = discord_text("honeypot_captcha.verification.you_passed_the_check_dm_a_moderator")
+        content = (
+            discord_text("honeypot_captcha.verification.test_failed_retained")
+            if result.test_failed else discord_text("honeypot_captcha.verification.you_passed_the_check_dm_a_moderator")
+        )
     elif result.status == "release_pending":
-        content = discord_text("honeypot_captcha.verification.your_answers_are_correct_but_your_restriction")
+        content = (
+            discord_text("honeypot_captcha.verification.test_failed_pending")
+            if result.test_failed else discord_text("honeypot_captcha.verification.your_answers_are_correct_but_your_restriction")
+        )
         view = CaptchaRetryView(cog, interaction.guild.id, interaction.user.id, label=discord_text("honeypot_captcha.verification.check_again"))
     elif result.status == "dry_run":
         content = discord_text("honeypot_captcha.verification.preview_mode_leaves_your_roles_unchanged")

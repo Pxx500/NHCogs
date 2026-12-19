@@ -159,6 +159,36 @@ class TurboTests(unittest.IsolatedAsyncioTestCase):
         await hp.Honeypot.captcha_test(rt.cog, ctx, rt.member, str(rounds), FLAG)
         return rt, await _question(rt)
 
+    async def test_failed_turbo_test_preserves_independent_role_or_retries_removal(self):
+        for retained in (True, False):
+            with self.subTest(retained=retained), TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as hp:
+                rt, current = await self._turbo(hp, 2)
+                active = rt.raw["joinwatch_pending_roles"]
+                if retained:
+                    active["20"].update(manual_role_reasons=[rt.role.id])
+                else:
+                    rt.cog._missing_role_assignment_permission.return_value = "missing"
+                for attempt in range(2):
+                    wrong = (active["20"]["challenge"][0]["answer"] + 1) % 6
+                    result = await rt.owner.submit(rt.member, current.session_id, 0, wrong)
+                    if attempt == 0:
+                        current = await _question(rt)
+                self.assertTrue(result.test_failed)
+                rt.member.remove_roles.assert_not_awaited()
+                if retained:
+                    self.assertEqual(result.status, "complete_restricted")
+                    self.assertIn(rt.role, rt.member.roles)
+                else:
+                    self.assertEqual(result.status, "release_pending")
+                    self.assertEqual(active["20"]["completion_outcome"], "failed")
+                    rt.cog._missing_role_assignment_permission.return_value = None
+                    retried = await rt.owner.start(rt.member)
+                    self.assertTrue(retried.test_failed)
+                    self.assertEqual(retried.status, "complete")
+                    rt.member.remove_roles.assert_awaited_once()
+                self.assertNotIn("20", active)
+                self.assertNotIn("20", rt.raw["joinwatch_verified_members"])
+
     async def test_each_puzzle_gets_twenty_minutes_across_rounds(self):
         with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as hp:
             rt, current = await self._turbo(hp, 2)

@@ -33,14 +33,33 @@ class CaptchaViewTests(unittest.IsolatedAsyncioTestCase):
     async def test_completed_check_closes_prompt_but_remaining_restriction_is_explained(self):
         with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)):
             views = importlib.import_module("NHCogs.honeypot.captcha_views")
+            result = importlib.import_module("NHCogs.honeypot.joinwatch_verification").VerificationResult
             completed = interaction()
-            await views.show_result(object(), completed, SimpleNamespace(status="complete"))
+            await views.show_result(object(), completed, result("complete"))
             completed.delete_original_response.assert_awaited_once()
             completed.edit_original_response.assert_not_awaited()
             restricted = interaction()
-            await views.show_result(object(), restricted, SimpleNamespace(status="complete_restricted"))
+            await views.show_result(object(), restricted, result("complete_restricted"))
             restricted.delete_original_response.assert_not_awaited()
             self.assertIn("moderator", restricted.edit_original_response.await_args.kwargs["content"])
+
+    async def test_failed_test_explains_role_status_without_claiming_success(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)):
+            views = importlib.import_module("NHCogs.honeypot.captcha_views")
+            result = importlib.import_module("NHCogs.honeypot.joinwatch_verification").VerificationResult
+            for status, expected in (
+                ("complete", "removed"),
+                ("complete_restricted", "still applies"),
+                ("release_pending", "retry removal"),
+            ):
+                with self.subTest(status=status):
+                    click = interaction()
+                    await views.show_result(object(), click, result(status, test_failed=True))
+                    click.delete_original_response.assert_not_awaited()
+                    reply = click.edit_original_response.await_args.kwargs
+                    self.assertIn("failed", reply["content"].lower())
+                    self.assertIn(expected, reply["content"].lower())
+                    self.assertEqual(reply["view"] is not None, status == "release_pending")
 
     async def test_existing_verify_retry_and_answer_buttons_use_ready_cog_after_reload(self):
         with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
