@@ -210,7 +210,7 @@
   "help.captcha_panel": "Publish or refresh the persistent Verify panel",
   "help.captcha_resolve": "End a CAPTCHA test or resolve a JoinWatch check with a reason",
   "help.captcha_status": "Inspect one member's check in a private moderator channel",
-  "help.captcha_test": "Require one or more two-question CAPTCHA rounds, or offer practice to protected members",
+  "help.captcha_test": "Require two-question rounds or offer protected members practice. Add --TURBO-HELL-MODE for ten rotating puzzles",
   "help.channel": "Show, set, or clear the channel for young-account join alerts",
   "help.channel_add": "Register an existing channel as a honeypot channel",
   "help.channel_list": "List registered honeypot channels",
