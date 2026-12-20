@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections import Counter
 from datetime import datetime, timezone
 from typing import Literal
 
@@ -23,6 +24,7 @@ from . import presentation, settings
 from .coordinator import TicketActor, TicketCoordinator, TicketResult
 from .dashboard import (
     GitHubTicketsDashboard,
+    RebuildConfirmation,
     send_developer_profile,
     send_new_ticket_modal,
 )
@@ -35,6 +37,7 @@ from .models import (
     Ticket,
     TicketState,
 )
+from .pull_requests import PullRequest, PullState
 from .routing import CandidateFacts
 from .scheduler import DeadlineScheduler
 from .store import MAX_CATEGORY_NAME_LENGTH, GitHubTicketsStore
@@ -93,6 +96,7 @@ class GitHubTickets(commands.Cog):
             report_ticket_error=self._report_deadline_error,
         )
         self._startup_task: asyncio.Task[None] | None = None
+        self._prune_task: asyncio.Task[None] | None = None
         self._restoring_ticket_id: int | None = None
         self._new_ticket_command = discord.app_commands.Command(
             name=presentation.NEW_TICKET_COMMAND,
@@ -161,6 +165,10 @@ class GitHubTickets(commands.Cog):
                 pass
             except Exception:
                 pass
+        if self._prune_task is not None:
+            self._prune_task.cancel()
+            await asyncio.gather(self._prune_task, return_exceptions=True)
+            self._prune_task = None
         await self.scheduler.close()
 
     async def _restore_runtime(self) -> None:
@@ -169,6 +177,7 @@ class GitHubTickets(commands.Cog):
             try:
                 await self._restore_runtime_once()
                 self.scheduler.start()
+                self._prune_task = asyncio.create_task(self._prune_loop(), name="github-tickets-prune")
                 return
             except asyncio.CancelledError:
                 raise
@@ -180,6 +189,43 @@ class GitHubTickets(commands.Cog):
                     await self.support.report_global_error(source="GitHubTickets", action="startup restore", error=error)
                 self.scheduler.start()
                 await asyncio.sleep(1)
+
+    async def _prune_loop(self) -> None:
+        await asyncio.sleep(60)
+        while True:
+            try:
+                await self._prune_tickets()
+            except Exception as error:
+                log.exception("GitHub Tickets cleanup failed")
+                await self.support.report_global_error(
+                    source="GitHubTickets", action="check pull requests", error=error,
+                )
+            await asyncio.sleep(6 * 3600)
+
+    async def _prune_tickets(self) -> None:
+        grouped: dict[PullRequest, list[int]] = {}
+        for ticket in await self.store.list_active_tickets():
+            pull = PullRequest.parse(ticket.pr_url)
+            if pull is not None:
+                grouped.setdefault(pull, []).append(ticket.ticket_id)
+
+        pulls = self.coordinator.pulls
+        for pull, ticket_ids in grouped.items():
+            for _ in range(2):
+                delay = pulls.background_delay()
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                state = await pulls.check(pull, background=True)
+                if state is not PullState.RATE_LIMITED:
+                    break
+            else:
+                return
+            if state is not PullState.CLOSED:
+                continue
+            for ticket_id in ticket_ids:
+                result = await self.coordinator.prune_closed(ticket_id, pull)
+                if result.finished_ticket is not None:
+                    await self._log_finished_ticket(result.finished_ticket, self.bot.user.id)
 
     async def _restore_runtime_once(self) -> None:
         self._restoring_ticket_id = None
@@ -788,6 +834,57 @@ class GitHubTickets(commands.Cog):
     @message_doc("githubtickets.help.githubtickets")
     async def githubtickets(self, ctx: commands.Context) -> None:
         await self._send_group_overview(ctx)
+
+    @githubtickets.command(name="rebuild")
+    @message_doc("githubtickets.help.githubtickets_rebuild")
+    async def githubtickets_rebuild(self, ctx: commands.Context) -> None:
+        channel_id = (await self._get_guild_settings(ctx.guild.id)).ticket_channel_id
+        if channel_id is None:
+            await send_reply(ctx, presentation.TICKET_CHANNEL_NOT_CONFIGURED)
+            return
+        tickets = [
+            ticket for ticket in await self.store.list_active_tickets()
+            if ticket.guild_id == ctx.guild.id and ticket.channel_id == channel_id
+        ]
+        if not tickets:
+            await send_reply(ctx, catalog_text("githubtickets.rebuild.empty"))
+            return
+
+        async def rebuild() -> str:
+            counts: Counter[str] = Counter()
+            for ticket in tickets:
+                channel = ctx.guild.get_channel(channel_id)
+                if (
+                    channel is None or not self._can_rebuild(channel)
+                    or (await self._get_guild_settings(ctx.guild.id)).ticket_channel_id != channel_id
+                ):
+                    counts["failed"] += len(tickets) - sum(counts.values())
+                    break
+                counts[await self.coordinator.rebuild(ticket)] += 1
+            return catalog_text(
+                "githubtickets.rebuild.result", rebuilt=counts["rebuilt"] + counts["pending"],
+                skipped=counts["skipped"], pending=counts["pending"], failed=counts["failed"],
+            )
+
+        channel = ctx.guild.get_channel(channel_id)
+        if channel is None or not self._can_rebuild(channel):
+            await send_reply(ctx, catalog_text("githubtickets.rebuild.permissions"))
+            return
+        await send_reply(
+            ctx, catalog_text("githubtickets.rebuild.prompt", count=len(tickets), channel=channel.mention),
+            view=RebuildConfirmation(self.support, ctx.author.id, rebuild),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    @staticmethod
+    def _can_rebuild(channel: discord.TextChannel) -> bool:
+        permissions = channel.permissions_for(channel.guild.me)
+        return (
+            permissions.view_channel and permissions.read_message_history
+            and permissions.send_messages and permissions.create_public_threads
+            and permissions.send_messages_in_threads and permissions.manage_messages
+            and permissions.manage_threads
+        )
 
     async def _send_group_overview(
         self,

@@ -570,6 +570,43 @@ class GitHubTicketsStore(SQLiteStore):
                 updated_at,
             )
 
+    async def replace_projection(
+        self, ticket: Ticket, token: str, message_id: int, thread_id: int, now: datetime,
+    ) -> int:
+        """Switch controls and queue only the old Discord IDs for durable cleanup."""
+        async with self._lock:
+            return await finish_thread(
+                self._replace_projection_sync, ticket, token, message_id, thread_id, now,
+            )
+
+    def _replace_projection_sync(
+        self, ticket: Ticket, token: str, message_id: int, thread_id: int, now: datetime,
+    ) -> int:
+        timestamp = _serialize_datetime(now)
+        with self._db.connection() as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            changed = connection.execute(
+                """UPDATE tickets SET message_id = ?, thread_id = ?, public_token = ?,
+                       projection_sync_at = NULL, updated_at = ?, transition_version = transition_version + 1
+                   WHERE ticket_id = ? AND transition_version = ? AND state IN ('open', 'claimed')
+                       AND message_id = ? AND thread_id = ? AND pending_target_id IS NULL""",
+                (message_id, thread_id, token, timestamp, ticket.ticket_id, ticket.transition_version,
+                 ticket.message_id, ticket.thread_id),
+            )
+            if changed.rowcount != 1:
+                raise RuntimeError("Ticket changed during rebuild")
+            cleanup = connection.execute(
+                """INSERT INTO tickets (
+                       public_token, guild_id, channel_id, message_id, thread_id, author_id,
+                       pr_title, pr_url, category_display, routing_mode, state,
+                       created_at, updated_at, projection_sync_at
+                   ) VALUES (?, ?, ?, ?, ?, 0, '', '', '', 'none', 'finishing', ?, ?, ?)""",
+                (ticket.public_token, ticket.guild_id, ticket.channel_id, ticket.message_id,
+                 ticket.thread_id, timestamp, timestamp, timestamp),
+            )
+            assert cleanup.lastrowid is not None
+            return cleanup.lastrowid
+
     async def record_ticket_message(
         self,
         ticket_id: int,

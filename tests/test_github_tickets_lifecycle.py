@@ -250,6 +250,92 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(cog.scheduler._task)
             await asyncio.sleep(0.01)
 
+    async def test_newticket_checks_target_repo_before_creating_any_ticket(self):
+        with isolated_githubtickets_modules(self.data_path) as modules:
+            bot = FakeBot(ready=False)
+            cog = modules.githubtickets.GitHubTickets(bot, mock.Mock())
+            await cog.config.guild_from_id(10).set_raw("participant_role_ids", value=[99])
+            await cog.config.guild_from_id(10).set_raw("ticket_channel_id", value=20)
+            await cog.cog_load()
+            try:
+                cmd = bot.tree.get_command("newticket", type="chat_input")
+                states = modules.pull_requests.PullState
+                check = mock.AsyncMock()
+                cog.coordinator.pulls.check = check
+                cog.projection.send_ticket = mock.AsyncMock(return_value=40)
+                cog.projection.create_thread = mock.AsyncMock(return_value=50)
+                url = "https://github.com/GTNewHorizons/Test/pull/42"
+                for link, state, expected in (
+                    (url.replace("GTNewHorizons", "someone"), None, "GTNewHorizons"),
+                    (url.replace("/pull/", "/issues/"), None, "GTNewHorizons"),
+                    (url, states.NOT_FOUND, "public pull request"),
+                    (url, states.UNAVAILABLE, "verify"),
+                    (url, states.RATE_LIMITED, "limit"),
+                    (url, states.CLOSED, "closed or merged"),
+                    (url + "/files?diff=split#comment", states.OPEN, None),
+                ):
+                    with self.subTest(link=link, state=state):
+                        check.reset_mock()
+                        check.return_value = state
+                        interaction = FakeInteraction(role_ids=(99,))
+                        await cmd.callback(interaction)
+                        modal = interaction.response.modals[0]
+                        modal.pr_title.value = "Test"
+                        modal.pr_link.value = link
+                        modal.ping_behavior.value = "none"
+                        submit = FakeInteraction(role_ids=(99,))
+                        submit.client = bot
+                        submit.followup = SimpleNamespace(send=mock.AsyncMock())
+                        await modal.on_submit(submit)
+                        self.assertEqual(submit.response.defer_calls, 1)
+                        self.assertEqual(check.await_count, int(state is not None))
+                        if expected:
+                            reply = submit.followup.send.await_args
+                            self.assertIn(expected, reply.args[0])
+                            self.assertTrue(reply.kwargs["ephemeral"])
+                            self.assertEqual(await cog.store.list_active_tickets(), ())
+                            cog.projection.send_ticket.assert_not_awaited()
+                        else:
+                            ticket, = await cog.store.list_active_tickets()
+                            self.assertEqual(ticket.pr_url, url)
+                            cog.projection.send_ticket.assert_awaited_once()
+            finally:
+                await cog.cog_unload()
+
+    async def test_prune_checks_each_pr_once_and_only_removes_confirmed_closed_tickets(self):
+        with isolated_githubtickets_modules(self.data_path) as modules:
+            bot = FakeBot(ready=False)
+            bot.user = SimpleNamespace(id=42)
+            cog = modules.githubtickets.GitHubTickets(bot, mock.Mock())
+            await cog.cog_load()
+            try:
+                now = datetime.now(timezone.utc)
+                for idx, number in enumerate((1, 2, 2, 3, 4, None)):
+                    url = f"https://github.com/GTNewHorizons/Test/pull/{number}" if number else "other"
+                    ticket = await cog.store.create_ticket(modules.models.NewTicket(
+                        guild_id=10, channel_id=20, author_id=30, pr_title="Title", pr_url=url,
+                        category_display="", routing_mode=modules.models.RoutingMode.NONE,
+                        direct_target_id=None, category_ids=(), created_at=now,
+                    ))
+                    await cog.store.activate_ticket(
+                        ticket.ticket_id, message_id=100+idx, thread_id=200+idx, protection_until=None,
+                        next_action=None, next_action_at=None, updated_at=now,
+                    )
+                states = modules.pull_requests.PullState
+                cog.coordinator.pulls.check = mock.AsyncMock(
+                    side_effect=[states.OPEN, states.CLOSED, states.NOT_FOUND, states.UNAVAILABLE],
+                )
+                cog.projection.delete_message = mock.AsyncMock()
+                cog.projection.delete_thread = mock.AsyncMock()
+                cog._log_finished_ticket = mock.AsyncMock()
+                await cog._prune_tickets()
+                self.assertEqual(cog.coordinator.pulls.check.await_count, 4)
+                self.assertEqual([t.message_id for t in await cog.store.list_active_tickets()], [100, 103, 104, 105])
+                self.assertEqual(cog.projection.delete_thread.await_args_list, [mock.call(201), mock.call(202)])
+                self.assertEqual(cog._log_finished_ticket.await_count, 2)
+            finally:
+                await cog.cog_unload()
+
     async def test_application_commands_are_guild_only_and_runtime_authorized(self):
         with isolated_githubtickets_modules(self.data_path) as modules:
             bot = FakeBot(ready=False)

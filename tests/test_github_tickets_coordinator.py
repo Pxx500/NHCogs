@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import sqlite3
 import sys
 import types
 import unittest
@@ -180,6 +181,7 @@ class TicketCoordinatorTests(unittest.IsolatedAsyncioTestCase):
             wake_deadlines=self.wake_deadlines,
             clock=lambda: self.now,
         )
+        self.coordinator.pulls.check = mock.AsyncMock(return_value=coordinator_module.PullState.OPEN)
 
     def actor(self, user_id=100, *, participant=True, staff=False):
         return coordinator_module.TicketActor(
@@ -210,7 +212,7 @@ class TicketCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         return coordinator_module.TicketRequest(
             guild_id=10,
             pr_title="Improve rendering",
-            pr_url="https://example.test/pull/1",
+            pr_url="https://github.com/GTNewHorizons/Test/pull/1",
             category_display="rendering",
             routing_mode=routing_mode or models.RoutingMode.AUTOMATIC,
             direct_target_id=direct_target_id,
@@ -253,6 +255,7 @@ class TicketCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rejected.response, "You cannot use this action")
         self.assertEqual(self.projection.calls, [])
         self.assertEqual(await self.store.list_active_tickets(), ())
+        self.coordinator.pulls.check.assert_not_awaited()
 
         accepted = await self.coordinator.create_ticket(self.request(), self.actor(staff=True))
 
@@ -268,6 +271,61 @@ class TicketCoordinatorTests(unittest.IsolatedAsyncioTestCase):
             [("send_ticket", 1, None), ("create_thread", 1, 300)],
         )
         self.assertEqual(self.wake_count, 1)
+
+    async def test_rebuild_keeps_assignment_and_swaps_ids_before_deletion(self):
+        ticket = await self.create_active()
+        await self.coordinator.claim(ticket.ticket_id, self.actor(200))
+        claimed = await self.store.get_ticket(ticket.ticket_id)
+        self.projection.from_previous_bot = mock.AsyncMock(return_value=True)
+        self.projection.calls.clear()
+        self.assertEqual(await self.coordinator.rebuild(claimed), "rebuilt")
+        current = await self.store.get_ticket(ticket.ticket_id)
+        self.assertNotEqual(current.public_token, claimed.public_token)
+        self.assertEqual(
+            current, replace(claimed, message_id=301, thread_id=401, public_token=current.public_token,
+                             transition_version=claimed.transition_version + 1),
+        )
+        self.assertEqual(self.projection.calls, [
+            ("send_ticket", ticket.ticket_id, None), ("create_thread", ticket.ticket_id, 301),
+            ("delete_thread", 400), ("delete_message", 20, 300),
+        ])
+        await self.coordinator.handle_message_deleted(300)
+        await self.coordinator.handle_thread_deleted(400)
+        self.assertEqual(await self.coordinator.rebuild(claimed), "skipped")
+        self.assertEqual(await self.store.list_active_tickets(), (current,))
+
+    async def test_rebuild_skips_current_bot_and_retains_original_on_publish_failure(self):
+        ticket = await self.create_active()
+        self.projection.from_previous_bot = mock.AsyncMock(return_value=False)
+        self.projection.calls.clear()
+        self.assertEqual(await self.coordinator.rebuild(ticket), "skipped")
+        self.assertEqual(self.projection.calls, [])
+        self.projection.from_previous_bot.return_value = True
+        self.projection.errors["create_thread"] = RuntimeError("thread unavailable")
+        self.assertEqual(await self.coordinator.rebuild(ticket), "failed")
+        self.assertEqual(self.projection.calls[-1], ("delete_message", 20, 301))
+        self.assertEqual(await self.store.list_active_tickets(), (ticket,))
+
+    async def test_rebuild_retries_only_old_projection_after_cleanup_failure(self):
+        ticket = await self.create_active()
+        self.projection.from_previous_bot = mock.AsyncMock(return_value=True)
+        self.projection.errors["delete_thread"] = RuntimeError("temporary failure")
+        self.assertEqual(await self.coordinator.rebuild(ticket), "pending")
+        cleanup, = await self.store.list_projection_cleanup_tickets()
+        self.assertEqual((cleanup.message_id, cleanup.thread_id, cleanup.pr_url), (300, 400, ""))
+        self.projection.errors.clear()
+        await self.coordinator.process_due(cleanup.ticket_id)
+        self.assertEqual(await self.store.list_projection_cleanup_tickets(), ())
+        current, = await self.store.list_active_tickets()
+        self.assertEqual((current.message_id, current.thread_id), (301, 401))
+        self.assertEqual(current.next_action_at, ticket.next_action_at)
+
+    async def test_rebuild_rolls_back_if_old_projection_cannot_be_queued(self):
+        ticket = await self.create_active()
+        with self.assertRaises(sqlite3.IntegrityError) as caught:
+            await self.store.replace_projection(ticket, ticket.public_token, 301, 401, self.now)
+        self.assertIn("UNIQUE", str(caught.exception))
+        self.assertEqual(await self.store.list_active_tickets(), (ticket,))
 
     async def test_create_rejects_direct_self_review_without_writing_ticket(self):
         result = await self.coordinator.create_ticket(

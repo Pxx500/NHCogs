@@ -48,6 +48,11 @@ class DiscordTicketProjection:
         self._sent_messages[message.id] = message
         return message.id
 
+    async def from_previous_bot(self, ticket: Ticket) -> bool:
+        channel = self._cached_channel(ticket.channel_id)
+        message = await for_bot(self._bot).run(Priority.BACKGROUND, channel.fetch_message, ticket.message_id)
+        return message.author.bot and not self._is_bot_authored(message)
+
     async def find_ticket_message(self, ticket: Ticket) -> int | None:
         channel = await self._recovery_channel(ticket.channel_id)
         history = getattr(channel, "history", None)

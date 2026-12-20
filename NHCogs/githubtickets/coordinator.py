@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import secrets
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, replace
@@ -9,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 from typing import TypeVar
 
 from NHCogs.gateway_capabilities import GatewayCapabilityUnavailable
+from NHCogs.messages import message as catalog_text
 
 from . import presentation
 from .models import (
@@ -21,6 +23,7 @@ from .models import (
     TicketState,
 )
 from .projection import ProjectionNotFound, TicketProjection
+from .pull_requests import PullRequest, PullRequests, PullState
 from .routing import CandidateFacts, select_reviewer
 from .settings import GuildSettings
 from .store import GitHubTicketsStore
@@ -92,6 +95,7 @@ class TicketCoordinator:
         self._support = support
         self._store = store
         self._projection = projection
+        self.pulls = PullRequests()
         self._get_settings = get_settings
         self._get_candidates = get_candidates
         self._wake_deadlines = wake_deadlines
@@ -115,14 +119,6 @@ class TicketCoordinator:
         request: TicketRequest,
         actor: TicketActor,
     ) -> TicketResult:
-        async with self._lifecycle_lock:
-            return await self._create_ticket_locked(request, actor)
-
-    async def _create_ticket_locked(
-        self,
-        request: TicketRequest,
-        actor: TicketActor,
-    ) -> TicketResult:
         direct_target_id = (
             request.direct_target_id
             if request.routing_mode
@@ -136,12 +132,33 @@ class TicketCoordinator:
             actor_error = SELF_REVIEW_DENIED
         if actor_error is not None:
             return TicketResult(False, actor_error)
-        settings = await self._get_settings(request.guild_id)
-        if settings.ticket_channel_id is None:
-            return TicketResult(False, MISSING_TICKET_CHANNEL)
         validation_error = self._validate_request(request)
         if validation_error is not None:
             return TicketResult(False, validation_error)
+        pull = PullRequest.parse(request.pr_url)
+        if pull is None:
+            return TicketResult(False, catalog_text("githubtickets.pr.invalid"))
+        state = await self.pulls.check(pull)
+        if state is not PullState.OPEN:
+            return TicketResult(False, {
+                PullState.CLOSED: catalog_text("githubtickets.pr.closed"),
+                PullState.NOT_FOUND: catalog_text("githubtickets.pr.missing"),
+                PullState.UNAVAILABLE: catalog_text("githubtickets.pr.unavailable"),
+                PullState.RATE_LIMITED: catalog_text("githubtickets.pr.limited"),
+            }[state])
+        async with self._lifecycle_lock:
+            return await self._create_ticket_locked(
+                replace(request, pr_url=pull.link, direct_target_id=direct_target_id), actor
+            )
+
+    async def _create_ticket_locked(
+        self,
+        request: TicketRequest,
+        actor: TicketActor,
+    ) -> TicketResult:
+        settings = await self._get_settings(request.guild_id)
+        if settings.ticket_channel_id is None:
+            return TicketResult(False, MISSING_TICKET_CHANNEL)
 
         now = self._clock()
         try:
@@ -154,7 +171,7 @@ class TicketCoordinator:
                     pr_url=request.pr_url,
                     category_display=request.category_display,
                     routing_mode=request.routing_mode,
-                    direct_target_id=direct_target_id,
+                    direct_target_id=request.direct_target_id,
                     category_ids=request.category_ids,
                     created_at=now,
                 )
@@ -346,19 +363,62 @@ class TicketCoordinator:
                 or actor.user_id in (ticket.author_id, ticket.assignee_id)
             ):
                 return TicketResult(False, PERMISSION_DENIED)
-            if not await self._begin_finishing(ticket_id, self._clock()):
+            return await self._finish_locked(ticket)
+
+    async def prune_closed(self, ticket_id: int, pull: PullRequest) -> TicketResult:
+        async with self._ticket_lock(ticket_id):
+            ticket = await self._store.get_ticket(ticket_id)
+            if (
+                ticket is None or ticket.state not in (TicketState.OPEN, TicketState.CLAIMED)
+                or PullRequest.parse(ticket.pr_url) != pull
+            ):
                 return TicketResult(False, INACTIVE_TICKET)
-            finishing = await self._store.get_ticket(ticket_id)
-            if finishing is None:
-                return TicketResult(True, finished_ticket=ticket)
-            try:
-                await self._delete_remaining_projection(finishing)
-            except Exception as error:
-                await self._report_failure(finishing, "finish ticket cleanup", error)
-                await self._defer_cleanup_retry(ticket_id)
-                return TicketResult(False, ACTION_FAILED)
-            self._locks.pop(ticket_id, None)
+            return await self._finish_locked(ticket)
+
+    async def _finish_locked(self, ticket: Ticket) -> TicketResult:
+        ticket_id = ticket.ticket_id
+        if not await self._begin_finishing(ticket_id, self._clock()):
+            return TicketResult(False, INACTIVE_TICKET)
+        finishing = await self._store.get_ticket(ticket_id)
+        if finishing is None:
             return TicketResult(True, finished_ticket=ticket)
+        try:
+            await self._delete_remaining_projection(finishing)
+        except Exception as error:
+            await self._report_failure(finishing, "finish ticket cleanup", error)
+            await self._defer_cleanup_retry(ticket_id)
+            return TicketResult(False, ACTION_FAILED)
+        self._locks.pop(ticket_id, None)
+        return TicketResult(True, finished_ticket=ticket)
+
+    async def rebuild(self, snapshot: Ticket) -> str:
+        async with self._ticket_lock(snapshot.ticket_id):
+            ticket = await self._store.get_ticket(snapshot.ticket_id)
+            if (
+                ticket is None or ticket.state not in (TicketState.OPEN, TicketState.CLAIMED)
+                or ticket.message_id is None or ticket.thread_id is None
+                or ticket.message_id != snapshot.message_id or ticket.thread_id != snapshot.thread_id
+                or ticket.pending_target_id is not None
+            ):
+                return "skipped"
+            message_id = thread_id = None
+            try:
+                if not await self._projection.from_previous_bot(ticket):
+                    return "skipped"
+                replacement = replace(ticket, public_token=secrets.token_urlsafe(16))
+                message_id = await self._projection.send_ticket(
+                    replacement, reviewer_github=await self._reviewer_github(ticket),
+                )
+                thread_id = await self._projection.create_thread(replacement, message_id)
+                cleanup_id = await self._store.replace_projection(
+                    ticket, replacement.public_token, message_id, thread_id, self._clock(),
+                )
+            except Exception as error:
+                await self._discard_publication(ticket, message_id, thread_id)
+                await self._report_failure(ticket, "rebuild ticket", error)
+                return "failed"
+        result = await self.recover_projection_cleanup(cleanup_id)
+        return "rebuilt" if result.success else "pending"
 
     async def handle_message_deleted(self, message_id: int) -> None:
         ticket = await self._store.get_ticket_by_message_id(message_id)
@@ -1074,6 +1134,12 @@ class TicketCoordinator:
         message_id: object,
         thread_id: object,
     ) -> None:
+        if await self._discard_publication(ticket, message_id, thread_id):
+            await self._store.delete_ticket(ticket.ticket_id)
+
+    async def _discard_publication(
+        self, ticket: Ticket, message_id: object, thread_id: object,
+    ) -> bool:
         if isinstance(thread_id, int):
             try:
                 await self._projection.delete_thread(thread_id)
@@ -1081,7 +1147,7 @@ class TicketCoordinator:
                 pass
             except Exception as error:
                 await self._report_failure(ticket, "clean up failed ticket publication", error)
-                return
+                return False
         if isinstance(message_id, int):
             try:
                 await self._projection.delete_message(ticket.channel_id, message_id)
@@ -1089,8 +1155,8 @@ class TicketCoordinator:
                 pass
             except Exception as error:
                 await self._report_failure(ticket, "clean up failed ticket publication", error)
-                return
-        await self._store.delete_ticket(ticket.ticket_id)
+                return False
+        return True
 
     async def _defer_cleanup_retry(self, ticket_id: int) -> None:
         current = await self._store.get_ticket(ticket_id)

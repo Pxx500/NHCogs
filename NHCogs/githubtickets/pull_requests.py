@@ -1,0 +1,97 @@
+"""Verify public GTNewHorizons pull requests against the GitHub REST API."""
+
+from __future__ import annotations
+
+import asyncio
+import re
+import time
+from dataclasses import dataclass
+from enum import Enum, auto
+from http import HTTPStatus
+
+import aiohttp
+
+_INTERACTIVE_RESERVE = 10
+
+_LINK = re.compile(
+    r"https://github\.com/GTNewHorizons/([a-z0-9_.-]+)/pull/([1-9][0-9]{0,17})"
+    r"(?:/(?:files|changes|checks|commits(?:/[a-f0-9]+)?))?/?(?:[?#]\S*)?",
+    re.ASCII | re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class PullRequest:
+    repo: str
+    number: int
+
+    @classmethod
+    def parse(cls, url: str) -> PullRequest | None:
+        match = _LINK.fullmatch(url.strip())
+        if not match or match[1] in (".", ".."):
+            return None
+        return cls(match[1], int(match[2]))
+
+    @property
+    def link(self) -> str:
+        return f"https://github.com/GTNewHorizons/{self.repo}/pull/{self.number}"
+
+
+class PullState(Enum):
+    OPEN = auto()
+    CLOSED = auto()
+    NOT_FOUND = auto()
+    UNAVAILABLE = auto()
+    RATE_LIMITED = auto()
+
+
+class PullRequests:
+    """Share the anonymous quota between interactive checks and cleanup."""
+
+    def __init__(self) -> None:
+        self._lock = asyncio.Lock()
+        self._retry_at = 0.0
+        self._background_retry_at = 0.0
+
+    def background_delay(self) -> float:
+        return max(self._retry_at, self._background_retry_at) - time.time()
+
+    async def check(self, pull: PullRequest, *, background: bool = False) -> PullState:
+        async with self._lock:
+            if self._retry_at > time.time() or (background and self.background_delay() > 0):
+                return PullState.RATE_LIMITED
+            try:
+                async with aiohttp.ClientSession(
+                    timeout=aiohttp.ClientTimeout(total=8),
+                    headers={"Accept": "application/vnd.github+json", "User-Agent": "NHCogs-GitHubTickets"},
+                ) as session, session.get(
+                    f"https://api.github.com/repos/GTNewHorizons/{pull.repo}/pulls/{pull.number}",
+                    allow_redirects=False,
+                ) as response:
+                    return await self._read(response, pull)
+            except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError):
+                return PullState.UNAVAILABLE
+
+    async def _read(self, response: aiohttp.ClientResponse, pull: PullRequest) -> PullState:
+        now = time.time()
+        remaining = int(response.headers.get("X-RateLimit-Remaining", "60"))
+        reset = max(now + 1, float(response.headers.get("X-RateLimit-Reset", now + 3600)))
+        if remaining <= _INTERACTIVE_RESERVE:
+            self._background_retry_at = reset
+        if remaining == 0:
+            self._retry_at = reset
+        if response.status in (HTTPStatus.FORBIDDEN, HTTPStatus.TOO_MANY_REQUESTS):
+            delay = int(response.headers.get("Retry-After", "60"))
+            self._retry_at = max(self._retry_at, now + max(1, delay))
+            return PullState.RATE_LIMITED
+        if response.status == HTTPStatus.NOT_FOUND:
+            return PullState.NOT_FOUND
+        if response.status != HTTPStatus.OK:
+            return PullState.UNAVAILABLE
+
+        data = await response.json()
+        match data:
+            case {"base": {"repo": {"full_name": str(name)}}, "number": int(number), "state": str(state)}:
+                if name.casefold() == f"gtnewhorizons/{pull.repo}".casefold() and number == pull.number:
+                    return {"open": PullState.OPEN, "closed": PullState.CLOSED}.get(state, PullState.UNAVAILABLE)
+        return PullState.UNAVAILABLE

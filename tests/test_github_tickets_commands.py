@@ -103,6 +103,40 @@ class GitHubTicketsCommandTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.temporary_directory.cleanup)
         self.data_path = Path(self.temporary_directory.name)
 
+    async def test_rebuild_is_scoped_confirmed_and_single_use(self):
+        with isolated_githubtickets_modules(self.data_path) as modules:
+            ctx = FakeContext()
+            cog = modules.githubtickets.GitHubTickets(ctx.bot, mock.Mock())
+            channel = SimpleNamespace(
+                guild=SimpleNamespace(me=object()), mention="<#100>",
+                permissions_for=mock.Mock(return_value=mock.Mock()),
+            )
+            ctx.guild.get_channel = {100: channel}.get
+            await cog.config.guild_from_id(42).set_raw("ticket_channel_id", value=100)
+            target = SimpleNamespace(guild_id=42, channel_id=100)
+            cog.store.list_active_tickets = mock.AsyncMock(return_value=(
+                target, SimpleNamespace(guild_id=42, channel_id=101), SimpleNamespace(guild_id=24, channel_id=100),
+            ))
+            cog.coordinator.rebuild = mock.AsyncMock(return_value="rebuilt")
+            await cog.githubtickets_rebuild(ctx)
+            view = ctx.send.await_args.kwargs["view"]
+            self.assertIn("permanently deletes", ctx.send.await_args.args[0])
+            cog.coordinator.rebuild.assert_not_awaited()
+            click = SimpleNamespace(
+                client=ctx.bot, channel_id=30, user=SimpleNamespace(id=21), permissions=SimpleNamespace(manage_messages=True),
+                response=mock.AsyncMock(), message=SimpleNamespace(edit=mock.AsyncMock()),
+            )
+            self.assertFalse(await view.interaction_check(click))
+            click.user = ctx.author
+            click.permissions.manage_messages = False
+            self.assertFalse(await view.interaction_check(click))
+            click.permissions.manage_messages = True
+            self.assertTrue(await view.interaction_check(click))
+            await view.children[0].callback(click)
+            self.assertFalse(await view.interaction_check(click))
+            cog.coordinator.rebuild.assert_awaited_once_with(target)
+            self.assertIn("Rebuilt 1", click.message.edit.await_args.kwargs["content"])
+
     async def test_cog_check_guards_every_prefix_command_in_guilds(self):
         with isolated_githubtickets_modules(self.data_path) as modules:
             cog = modules.githubtickets.GitHubTickets(SimpleNamespace(), mock.Mock(report_operational_error=mock.AsyncMock(), report_global_error=mock.AsyncMock(), handle_command_error=mock.AsyncMock()))

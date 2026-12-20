@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 import discord
 
 from NHCogs.command_reply import INTERACTIVE_VIEW_TIMEOUT_SECONDS, send_followup
+from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as catalog_text
 
 from . import presentation
@@ -681,6 +682,41 @@ async def send_new_ticket_modal(
             count_automatic_candidates=count_automatic_candidates,
         )
     )
+
+
+class RebuildConfirmation(_DashboardView):
+    def __init__(self, support, owner_id: int, rebuild: Callable[[], Awaitable[str]]) -> None:
+        super().__init__()
+        self._support = support
+        self._owner_id = owner_id
+        self._rebuild = rebuild
+        self._used = False
+        for label, style, callback in (
+            (catalog_text("githubtickets.rebuild.confirm"), discord.ButtonStyle.danger, self._confirm),
+            (catalog_text("githubtickets.rebuild.cancel"), discord.ButtonStyle.secondary, self._cancel),
+        ):
+            button = discord.ui.Button(label=label, style=style)
+            button.callback = callback
+            self.add_item(button)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if self._used or interaction.user.id != self._owner_id or not interaction.permissions.manage_messages:
+            await interaction.response.send_message(presentation.CANNOT_USE_ACTION, ephemeral=True)
+            return False
+        self._used = True
+        self.stop()
+        return True
+
+    async def _cancel(self, interaction: discord.Interaction) -> None:
+        await interaction.response.edit_message(content=catalog_text("githubtickets.rebuild.cancelled"), view=None)
+
+    async def _confirm(self, interaction: discord.Interaction) -> None:
+        await interaction.response.edit_message(content=catalog_text("githubtickets.rebuild.running"), view=None)
+        result = await self._rebuild()
+        await for_bot(interaction.client).run_scoped(
+            Priority.REPLY, ("edit-message", interaction.channel_id), interaction.message.edit,
+            content=result, view=None, allowed_mentions=discord.AllowedMentions.none(),
+        )
 
 
 class ClearProfileConfirmation(_DashboardView):
