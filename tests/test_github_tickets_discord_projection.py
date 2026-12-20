@@ -216,6 +216,17 @@ class FakeBot:
 
 
 class DiscordTicketProjectionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_rebuild_only_replaces_messages_from_another_bot(self):
+        channel = FakeChannel()
+        bot = FakeBot({channel.id: channel})
+        adapter = adapter_module.DiscordTicketProjection(bot, lambda _ticket: object())
+        for author_id, is_bot, expected in ((999, True, False), (10, False, False), (10, True, True)):
+            channel.fetched_message = types.SimpleNamespace(author=types.SimpleNamespace(id=author_id, bot=is_bot))
+            self.assertEqual(await adapter.from_previous_bot(ticket(message_id=55)), expected)
+        bot.user = None
+        with self.assertRaises(adapter_module.ProjectionUnavailable):
+            await adapter.from_previous_bot(ticket(message_id=55))
+
     async def test_recovery_history_uses_lookback_but_keeps_exact_correlations(self):
         now = datetime(2026, 8, 26, 10, 0, tzinfo=timezone.utc)
         channel = FakeChannel()

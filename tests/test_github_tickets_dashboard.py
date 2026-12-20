@@ -1120,6 +1120,26 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(create_interaction.response.defer_calls, 1)
         self.assertEqual(create_calls, [])
 
+    async def test_failed_ticket_check_allows_retry_and_back(self):
+        now = datetime.now(timezone.utc)
+        store = FakeStore()
+        store.categories = [models.Category(i, 100, str(i), now) for i in (1, 2)]
+        create = mock.AsyncMock(return_value=coordinator.TicketResult(False, "Try again"))
+        modal = await self.open_ticket_modal(store, coordinator.TicketActor(10, True, False), create)
+        modal.pr_title.value = "title"
+        modal.pr_link.value = "bad link"
+        modal.categories.values = ["1", "2"]
+        modal.ping_behavior.value = models.RoutingMode.AUTOMATIC.value
+        submit = FakeInteraction()
+        await modal.on_submit(submit)
+        view = submit.response.messages[0][1]["view"]
+        await view._create(FakeInteraction())
+        await view._create(FakeInteraction())
+        self.assertEqual(create.await_count, 2)
+        back = FakeInteraction()
+        await view._back(back)
+        self.assertEqual(back.response.modals[0].pr_link.value, "bad link")
+
     async def test_confirmation_create_uses_defaults_and_prevents_double_submit(self):
         class YieldingStore(FakeStore):
             async def list_categories(self, guild_id):

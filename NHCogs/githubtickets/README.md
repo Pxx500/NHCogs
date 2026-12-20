@@ -36,6 +36,7 @@ The bot needs these permissions in the ticket channel:
 - Create Public Threads
 - Send Messages in Threads
 - Manage Threads
+- Manage Messages to remove ticket posts from a previous bot
 
 Configure at least one participant role and the ticket channel before normal use. The log
 channel and categories are optional.
@@ -56,8 +57,14 @@ channel and categories are optional.
 `/newticket`
 
 Opens an ephemeral form for a pull request title, pull request link, optional categories,
-ping behavior, and an optional direct reviewer. The bot does not call GitHub or verify the
-link. Automatic routing requires at least one category. Direct routing requires a selected
+ping behavior, and an optional direct reviewer. Use a public pull request link such as
+`https://github.com/GTNewHorizons/GT5-Unofficial/pull/123`. The bot verifies the number
+and target repository through the GitHub REST API before saving or publishing a ticket.
+Open PRs and drafts targeting GTNewHorizons qualify, including contributions from forks.
+Closed, merged, missing and unverifiable PRs do not create tickets. If GitHub is unavailable
+or rate limited, try again later. No GitHub token is required.
+
+Automatic routing requires at least one category. Direct routing requires a selected
 reviewer. When automatic routing uses multiple categories, a second ephemeral page shows
 how many eligible reviewers have every selected category. Categories can be removed there
 before creating the ticket. For Direct then automatic, the count excludes the direct
@@ -102,6 +109,7 @@ moderator channel. All overview output disables mentions.
 | Command | Description |
 |---|---|
 | `[p]githubtickets` | Show configuration and direct command categories |
+| `[p]githubtickets rebuild` | Confirm replacement of active tickets posted by a previous bot |
 | `[p]githubtickets channel [channel|clear]` | Show, set, or clear the ticket channel |
 | `[p]githubtickets logchannel [channel|clear]` | Show, set, or clear the log channel |
 | `[p]githubtickets role` | Show participant-role configuration and commands |
@@ -116,8 +124,25 @@ moderator channel. All overview output disables mentions.
 | `[p]githubtickets channel [channel|clear]` | Show, set, or clear the text channel where tickets are published |
 | `[p]githubtickets logchannel [channel|clear]` | Show, set, or clear the channel that records completed tickets |
 
-Only Mark finished is logged. A missing log channel or a failed log send never blocks ticket
-completion and is reported only in the bot logs.
+Manual and automatic completions use the same optional log channel. The bot is listed as
+the finisher for automatic cleanup. A missing log channel or failed log send never blocks
+completion.
+
+## Rebuild after switching bots
+
+Keep the existing `GitHubTickets/githubtickets.sqlite` database and stop the former bot.
+Run `[p]githubtickets rebuild` in any server channel where you have Manage Messages.
+Only you can confirm with **Rebuild tickets** while you still have that permission.
+Everyone who can see the command can see the prompt and the resulting ticket counts.
+The bot checks active records in this server's configured ticket channel. It skips posts
+by the current bot, posts by humans, tickets that changed location and pending ping deliveries.
+It cannot reconstruct tickets missing from the database.
+
+Each replacement gets new controls and an empty thread. The bot preserves the author,
+assignment, categories, exclusions, ping history and schedule without repeating notifications.
+Once the new IDs are saved, it permanently deletes the old thread, all replies and the old
+post. Failed deletions are retried. Do not clear the channel first. Deleting a tracked
+message or thread closes the ticket.
 
 ## Participant roles
 
@@ -248,7 +273,13 @@ that person or another participant successfully claims the ticket.
 - Declining or unassigning excludes that member from future pings for the same ticket
 - Ticket activity postpones only automatic pings by the configured protection period
 
-Mark finished immediately removes the local PR content, participant attribution, routing,
+Automatic cleanup first runs one minute after startup and then six hours after each pass.
+It checks each distinct supported PR once per pass and closes all linked active tickets
+only when GitHub confirms the PR is closed or merged. Unknown links, inaccessible PRs and
+API errors leave existing tickets intact. Background checks pause when GitHub reports ten
+or fewer requests remaining, reserving those requests for new tickets.
+
+Manual and automatic completion immediately remove the local PR content, participant attribution, routing,
 ping history, exclusions, and ticket-category links. Developer profiles, GitHub usernames,
 profile categories, and notification preferences remain. Deleting the Discord message and
 thread then removes the remaining technical cleanup record. If Discord cleanup fails,

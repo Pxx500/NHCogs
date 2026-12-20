@@ -15,6 +15,8 @@ class ProjectionUnavailable(RuntimeError):
 
 
 class TicketProjection(Protocol):
+    async def from_previous_bot(self, ticket: Ticket) -> bool: ...
+
     async def send_ticket(
         self,
         ticket: Ticket,
