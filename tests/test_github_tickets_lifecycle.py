@@ -272,6 +272,7 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
                     (url, states.UNAVAILABLE, "verify"),
                     (url, states.RATE_LIMITED, "limit"),
                     (url, states.CLOSED, "closed or merged"),
+                    (url, states.DRAFT, "draft. Mark it ready for review"),
                     (url + "/files?diff=split#comment", states.OPEN, None),
                 ):
                     with self.subTest(link=link, state=state):
@@ -295,6 +296,7 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
                             self.assertTrue(reply.kwargs["ephemeral"])
                             self.assertEqual(await cog.store.list_active_tickets(), ())
                             cog.projection.send_ticket.assert_not_awaited()
+                            cog.projection.create_thread.assert_not_awaited()
                         else:
                             ticket, = await cog.store.list_active_tickets()
                             self.assertEqual(ticket.pr_url, url)
@@ -331,7 +333,7 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.gather(task, unloading)
             cog.coordinator.rebuild.assert_awaited_once()
 
-    async def test_prune_checks_each_pr_once_and_only_removes_confirmed_closed_tickets(self):
+    async def test_prune_checks_each_pr_once_and_only_removes_closed_or_draft_tickets(self):
         with isolated_githubtickets_modules(self.data_path) as modules:
             bot = FakeBot(ready=False)
             bot.user = SimpleNamespace(id=42)
@@ -339,7 +341,7 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
             await cog.cog_load()
             try:
                 now = datetime.now(timezone.utc)
-                for idx, number in enumerate((1, 2, 2, 3, 4, None)):
+                for idx, number in enumerate((1, 2, 2, 3, 4, None, 5)):
                     url = f"https://github.com/GTNewHorizons/Test/pull/{number}" if number else "other"
                     if idx == 2:
                         url = url.lower()
@@ -354,16 +356,21 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
                     )
                 states = modules.pull_requests.PullState
                 cog.coordinator.pulls.check = mock.AsyncMock(
-                    side_effect=[states.OPEN, states.CLOSED, states.NOT_FOUND, states.UNAVAILABLE],
+                    side_effect=[states.OPEN, states.CLOSED, states.NOT_FOUND, states.UNAVAILABLE, states.DRAFT],
                 )
                 cog.projection.delete_message = mock.AsyncMock()
                 cog.projection.delete_thread = mock.AsyncMock()
                 cog._log_finished_ticket = mock.AsyncMock()
                 await cog._prune_tickets()
-                self.assertEqual(cog.coordinator.pulls.check.await_count, 4)
+                self.assertEqual(cog.coordinator.pulls.check.await_count, 5)
                 self.assertEqual([t.message_id for t in await cog.store.list_active_tickets()], [100, 103, 104, 105])
-                self.assertEqual(cog.projection.delete_thread.await_args_list, [mock.call(201), mock.call(202)])
-                self.assertEqual(cog._log_finished_ticket.await_count, 2)
+                self.assertEqual(cog.projection.delete_thread.await_args_list, [
+                    mock.call(201), mock.call(202), mock.call(206),
+                ])
+                self.assertEqual(cog.projection.delete_message.await_args_list, [
+                    mock.call(20, 101), mock.call(20, 102), mock.call(20, 106),
+                ])
+                self.assertEqual(cog._log_finished_ticket.await_count, 3)
             finally:
                 await cog.cog_unload()
 

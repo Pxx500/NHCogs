@@ -58,10 +58,24 @@ class PullRequest:
 
 class PullState(Enum):
     OPEN = auto()
+    DRAFT = auto()
     CLOSED = auto()
     NOT_FOUND = auto()
     UNAVAILABLE = auto()
     RATE_LIMITED = auto()
+
+    @classmethod
+    def from_payload(cls, pull: PullRequest, data: object) -> PullState:
+        match data:
+            case {"base": {"repo": {"full_name": str(name)}}, "number": int(number), "state": str(state)}:
+                if name.casefold() != f"gtnewhorizons/{pull.repo}".casefold() or number != pull.number:
+                    return cls.UNAVAILABLE
+                if state == "closed":
+                    return cls.CLOSED
+                draft = data.get("draft")
+                if state == "open" and isinstance(draft, bool):
+                    return cls.DRAFT if draft else cls.OPEN
+        return cls.UNAVAILABLE
 
 
 class PullRequests:
@@ -112,9 +126,4 @@ class PullRequests:
         if response.status != HTTPStatus.OK:
             return PullState.UNAVAILABLE
 
-        data = await response.json()
-        match data:
-            case {"base": {"repo": {"full_name": str(name)}}, "number": int(number), "state": str(state)}:
-                if name.casefold() == f"gtnewhorizons/{pull.repo}".casefold() and number == pull.number:
-                    return {"open": PullState.OPEN, "closed": PullState.CLOSED}.get(state, PullState.UNAVAILABLE)
-        return PullState.UNAVAILABLE
+        return PullState.from_payload(pull, await response.json())

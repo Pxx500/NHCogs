@@ -141,6 +141,7 @@
   "ui.enter_github_username": "Enter a GitHub username",
   "ui.enter_pr_link": "https://github.com/GTNewHorizons/repository/pull/123",
   "pr.invalid": "Paste a GitHub pull request link for a repository in GTNewHorizons",
+  "pr.draft": "That pull request is a draft. Mark it ready for review on GitHub before creating a ticket",
   "pr.closed": "That pull request is already closed or merged",
   "pr.missing": "GitHub couldn't find a public pull request at that link",
   "pr.unavailable": "GitHub couldn't verify this pull request right now. Try again later",

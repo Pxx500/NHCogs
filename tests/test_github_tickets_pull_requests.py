@@ -56,18 +56,25 @@ class PullRequestTests(unittest.IsolatedAsyncioTestCase):
             response.status = 200
             response.headers = {}
             response.json = mock.AsyncMock()
-            for name, number, state, expected in (
-                ("GTNewHorizons/Test", 42, "open", api.PullState.OPEN),
-                ("Other/Test", 42, "closed", api.PullState.UNAVAILABLE),
-                ("GTNewHorizons/Other", 42, "closed", api.PullState.UNAVAILABLE),
-                ("GTNewHorizons/Test", 41, "closed", api.PullState.UNAVAILABLE),
-                ("GTNewHorizons/Test", 42, "closed", api.PullState.CLOSED),
+            for name, number, state, draft, expected in (
+                ("GTNewHorizons/Test", 42, "open", False, api.PullState.OPEN),
+                ("GTNewHorizons/Test", 42, "open", True, api.PullState.DRAFT),
+                ("GTNewHorizons/Test", 42, "open", "false", api.PullState.UNAVAILABLE),
+                ("GTNewHorizons/Test", 42, "unknown", True, api.PullState.UNAVAILABLE),
+                ("Other/Test", 42, "open", True, api.PullState.UNAVAILABLE),
+                ("GTNewHorizons/Other", 42, "closed", True, api.PullState.UNAVAILABLE),
+                ("GTNewHorizons/Test", 41, "closed", True, api.PullState.UNAVAILABLE),
+                ("GTNewHorizons/Test", 42, "closed", True, api.PullState.CLOSED),
             ):
                 response.json.return_value = {
                     "base": {"repo": {"full_name": name}}, "head": {"repo": {"full_name": "Fork/Test"}},
-                    "number": number, "state": state, "draft": True,
+                    "number": number, "state": state, "draft": draft,
                 }
                 self.assertIs(await pulls.check(pull), expected)
+            response.json.return_value = {
+                "base": {"repo": {"full_name": "GTNewHorizons/Test"}}, "number": 42, "state": "open",
+            }
+            self.assertIs(await pulls.check(pull), api.PullState.UNAVAILABLE)
             get.assert_called_with("https://api.github.com/repos/GTNewHorizons/Test/pulls/42", allow_redirects=False)
             response.json.side_effect = TimeoutError()
             self.assertIs(await pulls.check(pull), api.PullState.UNAVAILABLE)
