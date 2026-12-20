@@ -227,10 +227,10 @@ class GitHubTickets(commands.Cog):
                     break
             else:
                 return
-            if state is not PullState.CLOSED:
+            if state not in (PullState.CLOSED, PullState.DRAFT):
                 continue
             for ticket_id in ticket_ids:
-                result = await self.coordinator.prune_closed(ticket_id, pull)
+                result = await self.coordinator.prune_ticket(ticket_id, pull)
                 if result.finished_ticket is not None:
                     await self._log_finished_ticket(result.finished_ticket, self.bot.user.id)
 

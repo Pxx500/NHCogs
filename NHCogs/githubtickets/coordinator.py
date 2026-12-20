@@ -144,6 +144,7 @@ class TicketCoordinator:
         state = await self.pulls.check(pull)
         if state is not PullState.OPEN:
             return TicketResult(False, {
+                PullState.DRAFT: catalog_text("githubtickets.pr.draft"),
                 PullState.CLOSED: catalog_text("githubtickets.pr.closed"),
                 PullState.NOT_FOUND: catalog_text("githubtickets.pr.missing"),
                 PullState.UNAVAILABLE: catalog_text("githubtickets.pr.unavailable"),
@@ -368,7 +369,7 @@ class TicketCoordinator:
                 return TicketResult(False, PERMISSION_DENIED)
             return await self._finish_locked(ticket)
 
-    async def prune_closed(self, ticket_id: int, pull: PullRequest) -> TicketResult:
+    async def prune_ticket(self, ticket_id: int, pull: PullRequest) -> TicketResult:
         async with self._ticket_lock(ticket_id):
             ticket = await self._store.get_ticket(ticket_id)
             if ticket is None or ticket.state not in (TicketState.OPEN, TicketState.CLAIMED):

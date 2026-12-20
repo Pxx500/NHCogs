@@ -60,7 +60,8 @@ Opens an ephemeral form for a pull request title, pull request link, optional ca
 ping behavior, and an optional direct reviewer. Use a public pull request link such as
 `https://github.com/GTNewHorizons/GT5-Unofficial/pull/123`. The bot verifies the number
 and target repository through the GitHub REST API before saving or publishing a ticket.
-Open PRs and drafts targeting GTNewHorizons qualify, including contributions from forks.
+Only open PRs ready for review in GTNewHorizons qualify, including contributions from forks.
+For a draft, mark the PR ready for review on GitHub before using `/newticket`.
 Closed, merged, missing and unverifiable PRs do not create tickets. If GitHub is unavailable
 or rate limited, try again later. No GitHub token is required.
 
@@ -275,7 +276,8 @@ that person or another participant successfully claims the ticket.
 
 Automatic cleanup first runs one minute after startup and then six hours after each pass.
 It checks each distinct supported PR once per pass and closes all linked active tickets
-only when GitHub confirms the PR is closed or merged. Unknown links, inaccessible PRs and
+only when GitHub confirms the PR is a draft, closed or merged. If a draft becomes ready
+for review after cleanup, use `/newticket` again. Unknown links, inaccessible PRs and
 API errors leave existing tickets intact. Background checks pause when GitHub reports ten
 or fewer requests remaining, reserving those requests for new tickets.
 
