@@ -845,18 +845,16 @@ class GitHubTickets(commands.Cog):
     @githubtickets.command(name="rebuild")
     @message_doc("githubtickets.help.githubtickets_rebuild")
     async def githubtickets_rebuild(self, ctx: commands.Context) -> None:
-        if not command_overview.channel_is_private(ctx.guild, ctx.channel):
-            raise commands.UserFeedbackCheckFailure(catalog_text("shared.operational_support.private_only"))
         channel_id = (await self._get_guild_settings(ctx.guild.id)).ticket_channel_id
         if channel_id is None:
-            await send_private_reply(ctx, presentation.TICKET_CHANNEL_NOT_CONFIGURED)
+            await send_reply(ctx, presentation.TICKET_CHANNEL_NOT_CONFIGURED)
             return
         tickets = [
             ticket for ticket in await self.store.list_active_tickets()
             if ticket.guild_id == ctx.guild.id and ticket.channel_id == channel_id
         ]
         if not tickets:
-            await send_private_reply(ctx, catalog_text("githubtickets.rebuild.empty"))
+            await send_reply(ctx, catalog_text("githubtickets.rebuild.empty"))
             return
 
         async def rebuild() -> str:
@@ -865,11 +863,11 @@ class GitHubTickets(commands.Cog):
 
         channel = ctx.guild.get_channel(channel_id)
         if channel is None or not self._can_rebuild(channel):
-            await send_private_reply(ctx, catalog_text("githubtickets.rebuild.permissions"))
+            await send_reply(ctx, catalog_text("githubtickets.rebuild.permissions"))
             return
-        await send_private_reply(
+        await send_reply(
             ctx, catalog_text("githubtickets.rebuild.prompt", count=len(tickets), channel=channel.mention),
-            view=RebuildConfirmation(self.support, ctx, rebuild),
+            view=RebuildConfirmation(self.support, ctx.author.id, rebuild),
             allowed_mentions=discord.AllowedMentions.none(),
         )
 

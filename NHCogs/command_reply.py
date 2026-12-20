@@ -69,16 +69,6 @@ async def send_private_reply(ctx, *args, check_member=None, **kwargs):
     return await _dispatch_reply(ctx, publish)
 
 
-async def edit_private_reply(ctx, message, **kwargs):
-    async def publish():
-        await _check_private_reply(ctx, None)
-        return await message.edit(**kwargs)
-
-    return await for_bot(ctx.bot).run_scoped(
-        Priority.REPLY, ("edit-message", ctx.channel.id), publish,
-    )
-
-
 async def send_reply(ctx, *args, **kwargs):
     return await _dispatch_reply(ctx, ctx.send, *args, **kwargs)
 
