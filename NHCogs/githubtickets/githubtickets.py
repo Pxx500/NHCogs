@@ -97,6 +97,8 @@ class GitHubTickets(commands.Cog):
         )
         self._startup_task: asyncio.Task[None] | None = None
         self._prune_task: asyncio.Task[None] | None = None
+        self._rebuild_lock = asyncio.Lock()
+        self._stopping = False
         self._restoring_ticket_id: int | None = None
         self._new_ticket_command = discord.app_commands.Command(
             name=presentation.NEW_TICKET_COMMAND,
@@ -134,6 +136,7 @@ class GitHubTickets(commands.Cog):
         return bool(permissions.manage_messages)
 
     async def cog_load(self) -> None:
+        self._stopping = False
         self.store.open()
         await self.store.initialize()
         await self._settings_store.initialize()
@@ -154,6 +157,7 @@ class GitHubTickets(commands.Cog):
             await close_sqlite_async(self.store.close)
 
     async def _stop_workers(self) -> None:
+        self._stopping = True
         self._unregister_application_commands()
         startup_task = self._startup_task
         self._startup_task = None
@@ -169,7 +173,9 @@ class GitHubTickets(commands.Cog):
             self._prune_task.cancel()
             await asyncio.gather(self._prune_task, return_exceptions=True)
             self._prune_task = None
-        await self.scheduler.close()
+        # Drain the in-flight ticket before closing the scheduler and SQLite
+        async with self._rebuild_lock:
+            await self.scheduler.close()
 
     async def _restore_runtime(self) -> None:
         await self.bot.wait_until_red_ready()
@@ -203,14 +209,15 @@ class GitHubTickets(commands.Cog):
             await asyncio.sleep(6 * 3600)
 
     async def _prune_tickets(self) -> None:
-        grouped: dict[PullRequest, list[int]] = {}
+        grouped: dict[str, tuple[PullRequest, list[int]]] = {}
         for ticket in await self.store.list_active_tickets():
             pull = PullRequest.parse(ticket.pr_url)
             if pull is not None:
-                grouped.setdefault(pull, []).append(ticket.ticket_id)
+                _, ids = grouped.setdefault(pull.link.casefold(), (pull, []))
+                ids.append(ticket.ticket_id)
 
         pulls = self.coordinator.pulls
-        for pull, ticket_ids in grouped.items():
+        for pull, ticket_ids in grouped.values():
             for _ in range(2):
                 delay = pulls.background_delay()
                 if delay > 0:
@@ -838,42 +845,48 @@ class GitHubTickets(commands.Cog):
     @githubtickets.command(name="rebuild")
     @message_doc("githubtickets.help.githubtickets_rebuild")
     async def githubtickets_rebuild(self, ctx: commands.Context) -> None:
+        if not command_overview.channel_is_private(ctx.guild, ctx.channel):
+            raise commands.UserFeedbackCheckFailure(catalog_text("shared.operational_support.private_only"))
         channel_id = (await self._get_guild_settings(ctx.guild.id)).ticket_channel_id
         if channel_id is None:
-            await send_reply(ctx, presentation.TICKET_CHANNEL_NOT_CONFIGURED)
+            await send_private_reply(ctx, presentation.TICKET_CHANNEL_NOT_CONFIGURED)
             return
         tickets = [
             ticket for ticket in await self.store.list_active_tickets()
             if ticket.guild_id == ctx.guild.id and ticket.channel_id == channel_id
         ]
         if not tickets:
-            await send_reply(ctx, catalog_text("githubtickets.rebuild.empty"))
+            await send_private_reply(ctx, catalog_text("githubtickets.rebuild.empty"))
             return
 
         async def rebuild() -> str:
-            counts: Counter[str] = Counter()
-            for ticket in tickets:
-                channel = ctx.guild.get_channel(channel_id)
-                if (
-                    channel is None or not self._can_rebuild(channel)
-                    or (await self._get_guild_settings(ctx.guild.id)).ticket_channel_id != channel_id
-                ):
-                    counts["failed"] += len(tickets) - sum(counts.values())
-                    break
-                counts[await self.coordinator.rebuild(ticket)] += 1
-            return catalog_text(
-                "githubtickets.rebuild.result", rebuilt=counts["rebuilt"] + counts["pending"],
-                skipped=counts["skipped"], pending=counts["pending"], failed=counts["failed"],
-            )
+            async with self._rebuild_lock:
+                return await self._rebuild_tickets(ctx.guild, channel_id, tickets)
 
         channel = ctx.guild.get_channel(channel_id)
         if channel is None or not self._can_rebuild(channel):
-            await send_reply(ctx, catalog_text("githubtickets.rebuild.permissions"))
+            await send_private_reply(ctx, catalog_text("githubtickets.rebuild.permissions"))
             return
-        await send_reply(
+        await send_private_reply(
             ctx, catalog_text("githubtickets.rebuild.prompt", count=len(tickets), channel=channel.mention),
-            view=RebuildConfirmation(self.support, ctx.author.id, rebuild),
+            view=RebuildConfirmation(self.support, ctx, rebuild),
             allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    async def _rebuild_tickets(self, guild: discord.Guild, channel_id: int, tickets: list[Ticket]) -> str:
+        counts: Counter[str] = Counter()
+        for ticket in tickets:
+            channel = guild.get_channel(channel_id)
+            if (
+                self._stopping or channel is None or not self._can_rebuild(channel)
+                or (await self._get_guild_settings(guild.id)).ticket_channel_id != channel_id
+            ):
+                counts["failed"] += len(tickets) - sum(counts.values())
+                break
+            counts[await self.coordinator.rebuild(ticket)] += 1
+        return catalog_text(
+            "githubtickets.rebuild.result", rebuilt=counts["rebuilt"] + counts["pending"],
+            skipped=counts["skipped"], pending=counts["pending"], failed=counts["failed"],
         )
 
     @staticmethod

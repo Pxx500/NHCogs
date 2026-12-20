@@ -272,6 +272,29 @@ class TicketCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(self.wake_count, 1)
 
+    async def test_creation_does_not_spend_quota_for_unconfigured_channel(self):
+        self.settings = settings_module.GuildSettings.from_mapping({})
+        result = await self.coordinator.create_ticket(self.request(), self.actor())
+        self.assertEqual(result.response, coordinator_module.MISSING_TICKET_CHANNEL)
+        self.coordinator.pulls.check.assert_not_called()
+
+    async def test_rebuild_cancellation_settles_publication_and_wakes_cleanup(self):
+        ticket = await self.create_active(routing_mode=models.RoutingMode.NONE)
+        self.projection.from_previous_bot = mock.AsyncMock(return_value=True)
+        self.projection.send_started = asyncio.Event()
+        self.projection.allow_send = asyncio.Event()
+        task = asyncio.create_task(self.coordinator.rebuild(ticket))
+        await self.projection.send_started.wait()
+        task.cancel()
+        self.projection.allow_send.set()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertEqual(self.wake_count, 1)
+        cleanup, = await self.store.list_projection_cleanup_tickets()
+        self.assertEqual((cleanup.message_id, cleanup.thread_id), (300, 400))
+        current, = await self.store.list_active_tickets()
+        self.assertEqual((current.message_id, current.thread_id), (301, 401))
+
     async def test_rebuild_keeps_assignment_and_swaps_ids_before_deletion(self):
         ticket = await self.create_active()
         await self.coordinator.claim(ticket.ticket_id, self.actor(200))
@@ -368,13 +391,14 @@ class TicketCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertGreater(self.wake_count, 0)
 
-    async def test_creation_returns_accepted_failure_for_whitespace_native_fields(self):
+    async def test_blank_title_is_rejected_before_contacting_github(self):
         request = replace(self.request(), pr_title="   ")
 
         result = await self.coordinator.create_ticket(request, self.actor())
 
         self.assertFalse(result.success)
-        self.assertEqual(result.response, "Could not create the ticket")
+        self.assertEqual(result.response, "Enter the PR title")
+        self.coordinator.pulls.check.assert_not_called()
         self.assertEqual(await self.store.list_active_tickets(), ())
         self.assertEqual(self.projection.calls, [])
 

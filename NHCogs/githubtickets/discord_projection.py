@@ -49,9 +49,12 @@ class DiscordTicketProjection:
         return message.id
 
     async def from_previous_bot(self, ticket: Ticket) -> bool:
+        bot_user = self._bot.user
+        if bot_user is None:
+            raise ProjectionUnavailable("Discord bot user is unavailable")
         channel = self._cached_channel(ticket.channel_id)
         message = await for_bot(self._bot).run(Priority.BACKGROUND, channel.fetch_message, ticket.message_id)
-        return message.author.bot and not self._is_bot_authored(message)
+        return message.author.bot and message.author.id != bot_user.id
 
     async def find_ticket_message(self, ticket: Ticket) -> int | None:
         channel = await self._recovery_channel(ticket.channel_id)

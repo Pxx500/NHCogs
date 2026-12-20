@@ -302,6 +302,35 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await cog.cog_unload()
 
+    async def test_unload_drains_current_rebuild_and_stops_before_the_next_ticket(self):
+        with isolated_githubtickets_modules(self.data_path) as modules:
+            bot = FakeBot(ready=False)
+            cog = modules.githubtickets.GitHubTickets(bot, mock.Mock())
+            await cog.cog_load()
+            await cog.config.guild_from_id(10).set_raw("ticket_channel_id", value=20)
+            started, release = asyncio.Event(), asyncio.Event()
+
+            async def replace(ticket):
+                started.set()
+                await release.wait()
+                return "rebuilt"
+
+            cog.coordinator.rebuild = mock.AsyncMock(side_effect=replace)
+            guild = mock.Mock(id=10)
+
+            async def run():
+                async with cog._rebuild_lock:
+                    return await cog._rebuild_tickets(guild, 20, [mock.Mock(), mock.Mock()])
+
+            task = asyncio.create_task(run())
+            await asyncio.wait_for(started.wait(), timeout=3)
+            unloading = asyncio.create_task(cog.cog_unload())
+            await asyncio.sleep(0)
+            self.assertFalse(unloading.done())
+            release.set()
+            await asyncio.gather(task, unloading)
+            cog.coordinator.rebuild.assert_awaited_once()
+
     async def test_prune_checks_each_pr_once_and_only_removes_confirmed_closed_tickets(self):
         with isolated_githubtickets_modules(self.data_path) as modules:
             bot = FakeBot(ready=False)
@@ -312,6 +341,8 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 now = datetime.now(timezone.utc)
                 for idx, number in enumerate((1, 2, 2, 3, 4, None)):
                     url = f"https://github.com/GTNewHorizons/Test/pull/{number}" if number else "other"
+                    if idx == 2:
+                        url = url.lower()
                     ticket = await cog.store.create_ticket(modules.models.NewTicket(
                         guild_id=10, channel_id=20, author_id=30, pr_title="Title", pr_url=url,
                         category_display="", routing_mode=modules.models.RoutingMode.NONE,

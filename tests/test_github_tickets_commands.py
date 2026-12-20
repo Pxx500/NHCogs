@@ -103,6 +103,35 @@ class GitHubTicketsCommandTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.temporary_directory.cleanup)
         self.data_path = Path(self.temporary_directory.name)
 
+    async def test_public_rebuild_does_not_read_config_or_counts(self):
+        with isolated_githubtickets_modules(self.data_path) as modules:
+            ctx = FakeContext(private=False)
+            cog = modules.githubtickets.GitHubTickets(ctx.bot, mock.Mock())
+            cog._get_guild_settings = mock.AsyncMock()
+            cog.store.list_active_tickets = mock.AsyncMock()
+            with self.assertRaises(modules.githubtickets.commands.UserFeedbackCheckFailure):
+                await cog.githubtickets_rebuild(ctx)
+            cog._get_guild_settings.assert_not_awaited()
+            cog.store.list_active_tickets.assert_not_awaited()
+
+    async def test_rebuild_result_is_withheld_if_channel_becomes_public(self):
+        with isolated_githubtickets_modules(self.data_path) as modules:
+            ctx = FakeContext()
+
+            async def rebuild():
+                ctx.channel.permissions_for = lambda _: SimpleNamespace(view_channel=True, manage_messages=True)
+                return "Private counts"
+
+            view = modules.dashboard.RebuildConfirmation(mock.Mock(), ctx, rebuild)
+            click = SimpleNamespace(
+                user=ctx.author, permissions=SimpleNamespace(manage_messages=True),
+                guild=ctx.guild, channel=ctx.channel, response=mock.AsyncMock(), message=mock.AsyncMock(),
+            )
+            self.assertTrue(await view.interaction_check(click))
+            with self.assertRaises(modules.githubtickets.commands.UserFeedbackCheckFailure):
+                await view.children[0].callback(click)
+            click.message.edit.assert_not_awaited()
+
     async def test_rebuild_is_scoped_confirmed_and_single_use(self):
         with isolated_githubtickets_modules(self.data_path) as modules:
             ctx = FakeContext()
@@ -123,6 +152,7 @@ class GitHubTicketsCommandTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("permanently deletes", ctx.send.await_args.args[0])
             cog.coordinator.rebuild.assert_not_awaited()
             click = SimpleNamespace(
+                guild=ctx.guild, channel=ctx.channel,
                 client=ctx.bot, channel_id=30, user=SimpleNamespace(id=21), permissions=SimpleNamespace(manage_messages=True),
                 response=mock.AsyncMock(), message=SimpleNamespace(edit=mock.AsyncMock()),
             )
@@ -131,6 +161,10 @@ class GitHubTicketsCommandTests(unittest.IsolatedAsyncioTestCase):
             click.permissions.manage_messages = False
             self.assertFalse(await view.interaction_check(click))
             click.permissions.manage_messages = True
+            public = FakeContext(private=False)
+            click.channel, click.guild = public.channel, public.guild
+            self.assertFalse(await view.interaction_check(click))
+            click.guild, click.channel = ctx.guild, ctx.channel
             self.assertTrue(await view.interaction_check(click))
             await view.children[0].callback(click)
             self.assertFalse(await view.interaction_check(click))

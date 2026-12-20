@@ -53,8 +53,9 @@ REVIEWED = {
     "custom_commands/cog.py:CustomCommands.cc_cooldown:self.catalog.edit": 1,
     "custom_commands/workflows.py:WorkflowSession._write_draft:self._manager.catalog.edit": 1,
     "trigger/cog.py:DeletePrompt.confirm:catalog.delete": 1,
+    "command_reply.py:edit_private_reply.publish:message.edit": 1,
     "githubtickets/coordinator.py:TicketCoordinator._create_ticket_locked:self._projection.create_thread": 1,
-    "githubtickets/coordinator.py:TicketCoordinator.rebuild:self._projection.create_thread": 1,
+    "githubtickets/coordinator.py:TicketCoordinator._replace_post:self._projection.create_thread": 1,
     "githubtickets/coordinator.py:TicketCoordinator._recover_creation:self._projection.create_thread": 1,
     "githubtickets/githubtickets.py:GitHubTickets._open_profile_dashboard:GitHubTicketsDashboard.send": 1,
 }

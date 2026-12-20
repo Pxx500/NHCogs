@@ -7,8 +7,12 @@ from datetime import datetime, timezone
 
 import discord
 
-from NHCogs.command_reply import INTERACTIVE_VIEW_TIMEOUT_SECONDS, send_followup
-from NHCogs.discord_admission import Priority, for_bot
+from NHCogs.command_reply import (
+    INTERACTIVE_VIEW_TIMEOUT_SECONDS,
+    channel_is_private,
+    edit_private_reply,
+    send_followup,
+)
 from NHCogs.messages import message as catalog_text
 
 from . import presentation
@@ -656,6 +660,8 @@ class ConfirmCategoriesView(_DashboardView):
             actor_factory=self._actor_factory,
         ):
             await interaction.delete_original_response()
+        else:
+            self._submitted = False
 
 
 async def send_new_ticket_modal(
@@ -685,10 +691,10 @@ async def send_new_ticket_modal(
 
 
 class RebuildConfirmation(_DashboardView):
-    def __init__(self, support, owner_id: int, rebuild: Callable[[], Awaitable[str]]) -> None:
+    def __init__(self, support, ctx, rebuild: Callable[[], Awaitable[str]]) -> None:
         super().__init__()
         self._support = support
-        self._owner_id = owner_id
+        self._ctx = ctx
         self._rebuild = rebuild
         self._used = False
         for label, style, callback in (
@@ -700,7 +706,11 @@ class RebuildConfirmation(_DashboardView):
             self.add_item(button)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if self._used or interaction.user.id != self._owner_id or not interaction.permissions.manage_messages:
+        if (
+            self._used or interaction.user.id != self._ctx.author.id
+            or not interaction.permissions.manage_messages
+            or not channel_is_private(interaction.guild, interaction.channel)
+        ):
             await interaction.response.send_message(presentation.CANNOT_USE_ACTION, ephemeral=True)
             return False
         self._used = True
@@ -713,9 +723,9 @@ class RebuildConfirmation(_DashboardView):
     async def _confirm(self, interaction: discord.Interaction) -> None:
         await interaction.response.edit_message(content=catalog_text("githubtickets.rebuild.running"), view=None)
         result = await self._rebuild()
-        await for_bot(interaction.client).run_scoped(
-            Priority.REPLY, ("edit-message", interaction.channel_id), interaction.message.edit,
-            content=result, view=None, allowed_mentions=discord.AllowedMentions.none(),
+
+        await edit_private_reply(
+            self._ctx, interaction.message, content=result, view=None, allowed_mentions=discord.AllowedMentions.none(),
         )
 
 

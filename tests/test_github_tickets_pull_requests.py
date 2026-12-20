@@ -27,6 +27,24 @@ class PullRequestTests(unittest.IsolatedAsyncioTestCase):
         pull = api.PullRequest.parse(url.replace("GTNewHorizons", "gtnewhorizons") + "/files#diff")
         self.assertEqual(pull.link, url)
 
+    async def test_repository_denial_does_not_block_other_prs_but_rate_limits_do(self):
+        api = self.api
+        pull = api.PullRequest("Test", 42)
+        pulls = api.PullRequests()
+        response = mock.Mock(status=403, headers={"X-RateLimit-Remaining": "50"})
+        response.json = mock.AsyncMock(return_value={"message": "Repository unavailable"})
+        self.assertIs(await pulls._read(response, pull), api.PullState.UNAVAILABLE)
+        self.assertLessEqual(pulls.background_delay(), 0)
+        response.json.return_value = {"message": "You have exceeded a secondary rate limit"}
+        self.assertIs(await pulls._read(response, pull), api.PullState.RATE_LIMITED)
+        self.assertGreater(pulls.background_delay(), 0)
+        response.status = 429
+        for retry in ("not-a-date", "12.5", "Sun, 20 Dec 2026 20:30:00 GMT"):
+            pulls = api.PullRequests()
+            response.headers = {"Retry-After": retry, "X-RateLimit-Reset": "nan", "X-RateLimit-Remaining": "bad"}
+            self.assertIs(await pulls._read(response, pull), api.PullState.RATE_LIMITED)
+            self.assertGreater(pulls.background_delay(), 0)
+
     async def test_github_checks_base_repo_and_number_and_reserves_interactive_quota(self):
         api = self.api
         pulls = api.PullRequests()

@@ -11,6 +11,7 @@ from typing import TypeVar
 
 from NHCogs.gateway_capabilities import GatewayCapabilityUnavailable
 from NHCogs.messages import message as catalog_text
+from NHCogs.storage import finish_worker
 
 from . import presentation
 from .models import (
@@ -132,6 +133,8 @@ class TicketCoordinator:
             actor_error = SELF_REVIEW_DENIED
         if actor_error is not None:
             return TicketResult(False, actor_error)
+        if (await self._get_settings(request.guild_id)).ticket_channel_id is None:
+            return TicketResult(False, MISSING_TICKET_CHANNEL)
         validation_error = self._validate_request(request)
         if validation_error is not None:
             return TicketResult(False, validation_error)
@@ -368,10 +371,10 @@ class TicketCoordinator:
     async def prune_closed(self, ticket_id: int, pull: PullRequest) -> TicketResult:
         async with self._ticket_lock(ticket_id):
             ticket = await self._store.get_ticket(ticket_id)
-            if (
-                ticket is None or ticket.state not in (TicketState.OPEN, TicketState.CLAIMED)
-                or PullRequest.parse(ticket.pr_url) != pull
-            ):
+            if ticket is None or ticket.state not in (TicketState.OPEN, TicketState.CLAIMED):
+                return TicketResult(False, INACTIVE_TICKET)
+            current = PullRequest.parse(ticket.pr_url)
+            if current is None or current.link.casefold() != pull.link.casefold():
                 return TicketResult(False, INACTIVE_TICKET)
             return await self._finish_locked(ticket)
 
@@ -401,24 +404,33 @@ class TicketCoordinator:
                 or ticket.pending_target_id is not None
             ):
                 return "skipped"
-            message_id = thread_id = None
             try:
                 if not await self._projection.from_previous_bot(ticket):
                     return "skipped"
                 replacement = replace(ticket, public_token=secrets.token_urlsafe(16))
-                message_id = await self._projection.send_ticket(
-                    replacement, reviewer_github=await self._reviewer_github(ticket),
-                )
-                thread_id = await self._projection.create_thread(replacement, message_id)
-                cleanup_id = await self._store.replace_projection(
-                    ticket, replacement.public_token, message_id, thread_id, self._clock(),
-                )
+                # Settle the current publication before cancellation releases the ticket lock
+                cleanup_id = await finish_worker(asyncio.create_task(self._replace_post(ticket, replacement)))
             except Exception as error:
-                await self._discard_publication(ticket, message_id, thread_id)
                 await self._report_failure(ticket, "rebuild ticket", error)
                 return "failed"
         result = await self.recover_projection_cleanup(cleanup_id)
         return "rebuilt" if result.success else "pending"
+
+    async def _replace_post(self, ticket: Ticket, replacement: Ticket) -> int:
+        message_id = await self._projection.send_ticket(
+            replacement, reviewer_github=await self._reviewer_github(ticket),
+        )
+        thread_id = None
+        try:
+            thread_id = await self._projection.create_thread(replacement, message_id)
+            cleanup_id = await self._store.replace_projection(
+                ticket, replacement.public_token, message_id, thread_id, self._clock(),
+            )
+        except Exception:
+            await self._discard_publication(ticket, message_id, thread_id)
+            raise
+        self._wake_deadlines()
+        return cleanup_id
 
     async def handle_message_deleted(self, message_id: int) -> None:
         ticket = await self._store.get_ticket_by_message_id(message_id)
@@ -1101,6 +1113,8 @@ class TicketCoordinator:
 
     @staticmethod
     def _validate_request(request: TicketRequest) -> str | None:
+        if not request.pr_title.strip():
+            return catalog_text("githubtickets.ui.enter_pr_title")
         if request.routing_mode in (
             RoutingMode.AUTOMATIC,
             RoutingMode.DIRECT_AUTOMATIC,

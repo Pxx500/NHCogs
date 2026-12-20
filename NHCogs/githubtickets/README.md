@@ -131,7 +131,8 @@ completion.
 ## Rebuild after switching bots
 
 Keep the existing `GitHubTickets/githubtickets.sqlite` database and stop the former bot.
-Run `[p]githubtickets rebuild` with Manage Messages and confirm with **Rebuild tickets**.
+Run `[p]githubtickets rebuild` in a channel hidden from `@everyone` with Manage Messages
+and confirm with **Rebuild tickets**. The prompt and summary include the ticket counts.
 The bot checks active records in this server's configured ticket channel. It skips posts
 by the current bot, posts by humans, tickets that changed location and pending ping deliveries.
 It cannot reconstruct tickets missing from the database.

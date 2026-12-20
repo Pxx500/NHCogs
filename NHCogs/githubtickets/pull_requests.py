@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import re
 import time
 from dataclasses import dataclass
+from email.utils import parsedate_to_datetime
 from enum import Enum, auto
 from http import HTTPStatus
 
@@ -18,6 +20,23 @@ _LINK = re.compile(
     r"(?:/(?:files|changes|checks|commits(?:/[a-f0-9]+)?))?/?(?:[?#]\S*)?",
     re.ASCII | re.IGNORECASE,
 )
+
+
+def _header_number(value: str | None, default: float) -> float:
+    try:
+        number = float(value) if value is not None else default
+    except ValueError:
+        return default
+    return number if math.isfinite(number) and number >= 0 else default
+
+
+def _retry_time(value: str | None, now: float) -> float:
+    if value:
+        try:
+            return max(now + 1, parsedate_to_datetime(value).timestamp())
+        except (ValueError, OverflowError, OSError):
+            pass
+    return now + max(1, _header_number(value, 60))
 
 
 @dataclass(frozen=True)
@@ -74,15 +93,19 @@ class PullRequests:
 
     async def _read(self, response: aiohttp.ClientResponse, pull: PullRequest) -> PullState:
         now = time.time()
-        remaining = int(response.headers.get("X-RateLimit-Remaining", "60"))
-        reset = max(now + 1, float(response.headers.get("X-RateLimit-Reset", now + 3600)))
+        remaining = _header_number(response.headers.get("X-RateLimit-Remaining"), 60)
+        reset = max(now + 1, _header_number(response.headers.get("X-RateLimit-Reset"), now + 3600))
         if remaining <= _INTERACTIVE_RESERVE:
             self._background_retry_at = reset
         if remaining == 0:
             self._retry_at = reset
         if response.status in (HTTPStatus.FORBIDDEN, HTTPStatus.TOO_MANY_REQUESTS):
-            delay = int(response.headers.get("Retry-After", "60"))
-            self._retry_at = max(self._retry_at, now + max(1, delay))
+            retry = response.headers.get("Retry-After")
+            if response.status == HTTPStatus.FORBIDDEN and remaining > 0 and retry is None:
+                body = await response.json()
+                if not isinstance(body, dict) or "rate limit" not in str(body.get("message")).casefold():
+                    return PullState.UNAVAILABLE
+            self._retry_at = max(self._retry_at, _retry_time(retry, now))
             return PullState.RATE_LIMITED
         if response.status == HTTPStatus.NOT_FOUND:
             return PullState.NOT_FOUND
