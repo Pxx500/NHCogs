@@ -32,7 +32,6 @@ class TicketControls(discord.ui.View):
         claim: TicketAction,
         decline: TicketAction,
         unassign: TicketAction,
-        mark_finished: TicketAction,
     ) -> None:
         super().__init__(timeout=None)
         self._support = support
@@ -43,13 +42,11 @@ class TicketControls(discord.ui.View):
         if claimed:
             actions = [
                 (presentation.UNASSIGN, "unassign", discord.ButtonStyle.secondary, unassign),
-                (presentation.DELETE, "mark_finished", discord.ButtonStyle.danger, mark_finished),
             ]
         else:
             actions = [
                 (presentation.ASSIGN, "claim", discord.ButtonStyle.primary, claim),
                 (presentation.DECLINE, "decline", discord.ButtonStyle.secondary, decline),
-                (presentation.DELETE, "mark_finished", discord.ButtonStyle.danger, mark_finished),
             ]
 
         for label, action_name, style, action in actions:

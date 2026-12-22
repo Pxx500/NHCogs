@@ -179,7 +179,6 @@
   "ui.could_not_complete_action": "Could not complete this action",
   "ui.could_not_create_ticket": "Could not create the ticket",
   "ui.decline": "Decline",
-  "ui.delete": "Delete",
   "ui.developer_profile": "Developer Profile",
   "ui.developer_profile_slash_description": "Manage your developer profile",
   "ui.direct_requires_reviewer": "Select a reviewer for direct pings",

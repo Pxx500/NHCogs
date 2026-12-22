@@ -54,7 +54,6 @@ DIRECT_THEN_AUTOMATIC = catalog_text("githubtickets.ui.direct_then_automatic")
 ASSIGN = catalog_text("githubtickets.ui.assign")
 DECLINE = catalog_text("githubtickets.ui.decline")
 UNASSIGN = catalog_text("githubtickets.ui.unassign")
-DELETE = catalog_text("githubtickets.ui.delete")
 TICKET_CHANNEL_NOT_CONFIGURED = catalog_text(
     "githubtickets.channel.ticket_channel_is_not_configured"
 )
