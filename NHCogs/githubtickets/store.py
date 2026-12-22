@@ -494,6 +494,15 @@ def _upgrade_to_github_teams_polling_v3(connection: sqlite3.Connection) -> None:
             updated_at TEXT NOT NULL
         );
 
+        CREATE TABLE github_org_invite_requests (
+            guild_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            github_user_id INTEGER NOT NULL,
+            github_login TEXT NOT NULL,
+            requested_at TEXT NOT NULL,
+            PRIMARY KEY (guild_id, user_id, github_user_id)
+        );
+
         CREATE INDEX idx_github_teams_guild
             ON github_teams (guild_id, name);
         CREATE INDEX idx_github_team_members_user
@@ -1357,6 +1366,46 @@ class GitHubTicketsStore(SQLiteStore):
         async with self._lock:
             return await asyncio.to_thread(self._requeue_failed_outbox_sync, now)
 
+    async def has_org_invite_request(
+        self,
+        guild_id: int,
+        user_id: int,
+        github_user_id: int,
+    ) -> bool:
+        async with self._lock:
+            return await asyncio.to_thread(
+                self._has_org_invite_request_sync, guild_id, user_id, github_user_id
+            )
+
+    async def record_org_invite_request(
+        self,
+        guild_id: int,
+        user_id: int,
+        github_user_id: int,
+        github_login: str,
+        requested_at: datetime,
+    ) -> bool:
+        async with self._lock:
+            return await asyncio.to_thread(
+                self._record_org_invite_request_sync,
+                guild_id,
+                user_id,
+                github_user_id,
+                github_login,
+                requested_at,
+            )
+
+    async def delete_org_invite_request(
+        self,
+        guild_id: int,
+        user_id: int,
+        github_user_id: int,
+    ) -> bool:
+        async with self._lock:
+            return await asyncio.to_thread(
+                self._delete_org_invite_request_sync, guild_id, user_id, github_user_id
+            )
+
     # ------------------------------------------------------------------
     # Cache & Path Coordination
     # ------------------------------------------------------------------
@@ -2202,6 +2251,10 @@ class GitHubTicketsStore(SQLiteStore):
             try:
                 cursor = connection.execute(
                     "DELETE FROM profiles WHERE guild_id = ? AND user_id = ?",
+                    (guild_id, user_id),
+                )
+                connection.execute(
+                    "DELETE FROM github_org_invite_requests WHERE guild_id = ? AND user_id = ?",
                     (guild_id, user_id),
                 )
                 connection.commit()
@@ -3342,6 +3395,7 @@ class GitHubTicketsStore(SQLiteStore):
                     "github_team_sync_state",
                     "github_pr_sync",
                     "github_outbox",
+                    "github_org_invite_requests",
                 ):
                     changed += connection.execute(
                         f"DELETE FROM {table} WHERE guild_id = ?",
@@ -3513,6 +3567,10 @@ class GitHubTicketsStore(SQLiteStore):
                     )
                 connection.execute("DELETE FROM tickets WHERE author_id = ?", (user_id,))
                 connection.execute("DELETE FROM profiles WHERE user_id = ?", (user_id,))
+                connection.execute(
+                    "DELETE FROM github_org_invite_requests WHERE user_id = ?",
+                    (user_id,),
+                )
                 connection.execute("DELETE FROM ticket_exclusions WHERE user_id = ?", (user_id,))
                 connection.execute("DELETE FROM ticket_pings WHERE target_user_id = ?", (user_id,))
 
@@ -4115,6 +4173,66 @@ class GitHubTicketsStore(SQLiteStore):
                 (timestamp, timestamp),
             )
             return cursor.rowcount
+
+    def _has_org_invite_request_sync(
+        self,
+        guild_id: int,
+        user_id: int,
+        github_user_id: int,
+    ) -> bool:
+        with self._db.connection() as connection:
+            row = connection.execute(
+                """
+                SELECT 1 FROM github_org_invite_requests
+                WHERE guild_id = ? AND user_id = ? AND github_user_id = ?
+                LIMIT 1
+                """,
+                (guild_id, user_id, github_user_id),
+            ).fetchone()
+        return row is not None
+
+    def _record_org_invite_request_sync(
+        self,
+        guild_id: int,
+        user_id: int,
+        github_user_id: int,
+        github_login: str,
+        requested_at: datetime,
+    ) -> bool:
+        with self._db.connection() as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            cursor = connection.execute(
+                """
+                INSERT OR IGNORE INTO github_org_invite_requests (
+                    guild_id, user_id, github_user_id, github_login, requested_at
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    guild_id,
+                    user_id,
+                    github_user_id,
+                    github_login,
+                    _serialize_datetime(requested_at),
+                ),
+            )
+            return cursor.rowcount > 0
+
+    def _delete_org_invite_request_sync(
+        self,
+        guild_id: int,
+        user_id: int,
+        github_user_id: int,
+    ) -> bool:
+        with self._db.connection() as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            cursor = connection.execute(
+                """
+                DELETE FROM github_org_invite_requests
+                WHERE guild_id = ? AND user_id = ? AND github_user_id = ?
+                """,
+                (guild_id, user_id, github_user_id),
+            )
+            return cursor.rowcount > 0
 
     def _update_ticket_state(
         self,

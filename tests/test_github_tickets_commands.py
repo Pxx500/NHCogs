@@ -10,6 +10,8 @@ from tests.githubtickets_loader import isolated_githubtickets_modules
 COMMAND_SIGNATURES = {
     "githubtickets channel": "[channel|clear]",
     "githubtickets logchannel": "[channel|clear]",
+    "githubtickets invite channel": "[channel|clear]",
+    "githubtickets invite ping": "[role|member|clear]",
     "githubtickets role add": "<role>",
     "githubtickets role remove": "<role>",
     "githubtickets team parent": "[slug]",

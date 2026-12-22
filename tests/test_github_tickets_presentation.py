@@ -205,6 +205,8 @@ class GitHubTicketsPresentationTests(unittest.TestCase):
             "Parent team: developers\n"
             "Ticket channel: #github-tickets\n"
             "Log channel: #github-ticket-logs\n"
+            "Invite channel: Not set\n"
+            "Invite ping: None\n"
             "Participant roles: @GT:NH Devs, @GT:NH Contributor\n"
             "Review teams: Rendering Review, ASM / Mixins Review, Performance Review\n"
             "Excluded teams: Game Balance Leads\n"

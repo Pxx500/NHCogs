@@ -95,7 +95,7 @@ The available ping behaviors are:
 
 Opens an ephemeral dashboard where a participant can:
 
-- Link or edit their GitHub username (accepts a username, `@username`, or `https://github.com/<username>` URL, verified through the GitHub API and bound to the numeric GitHub user ID so renames stay synchronized and one GitHub account cannot be linked to two Discord members in the same server)
+- Link or edit their GitHub username (accepts a username, `@username`, or `https://github.com/<username>` URL, verified through the GitHub API and bound to the numeric GitHub user ID so renames stay synchronized and one GitHub account cannot be linked to two Discord members in the same server). If an invite channel is configured and the linked account is not yet a member of the configured GitHub organization, the bot offers an optional ephemeral button to request an organization invite from moderators
 - Allow or disable automatic pings
 - View their synced GitHub review teams
 - Browse synced review teams and their linked Discord members
@@ -123,6 +123,7 @@ In a channel visible to `@everyone`, configuration values are not read. The over
 | `[p]githubtickets rebuild` | Confirm replacement of active tickets posted by a previous bot |
 | `[p]githubtickets channel [channel\|clear]` | Show, set, or clear the ticket channel |
 | `[p]githubtickets logchannel [channel\|clear]` | Show, set, or clear the log channel |
+| `[p]githubtickets invite` | Show organization invite-request configuration and commands |
 | `[p]githubtickets role` | Show participant-role configuration and commands |
 | `[p]githubtickets team` | Show GitHub review-team sync configuration and commands |
 | `[p]githubtickets maxpings <count>` | Set the maximum number of pings per ticket |
@@ -137,6 +138,16 @@ In a channel visible to `@everyone`, configuration values are not read. The over
 | `[p]githubtickets logchannel [channel\|clear]` | Show, set, or clear the channel that records completed tickets |
 
 Manual and automatic completions use the same optional log channel. The bot is listed as the finisher for automatic cleanup. A missing log channel or failed log send never blocks completion.
+
+## Organization invite requests
+
+| Command | Description |
+|---|---|
+| `[p]githubtickets invite` | Show organization invite-request configuration and commands |
+| `[p]githubtickets invite channel [channel\|clear]` | Show, set, or clear the private text channel for organization invite requests |
+| `[p]githubtickets invite ping [role\|member\|clear]` | Show, set, or clear an optional role or member to ping on organization invite requests |
+
+The invite channel must be a text channel hidden from `@everyone`. When configured, participants who link a GitHub account that is not yet a member of the configured GitHub organization receive an ephemeral prompt with a **Request organization invite** button. Nothing is posted to moderators unless the participant explicitly clicks the button. Invite ping defaults to unset (no ping), and duplicate requests for the same Discord member and GitHub account are blocked.
 
 ## Rebuild after switching bots
 

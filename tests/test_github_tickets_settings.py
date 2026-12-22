@@ -34,6 +34,9 @@ class GitHubTicketsSettingsTests(unittest.TestCase):
             {
                 "ticket_channel_id": None,
                 "log_channel_id": None,
+                "invite_channel_id": None,
+                "invite_ping_target_id": None,
+                "invite_ping_target_type": None,
                 "participant_role_ids": [],
                 "parent_team_slug": "developers",
                 "protection_seconds": 10,

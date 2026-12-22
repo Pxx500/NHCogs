@@ -332,6 +332,137 @@ class GitHubTickets(commands.Cog):
             return "not_found", None
         return "ok", user
 
+    async def _check_org_invite_eligibility(
+        self,
+        guild_id: int,
+        user_id: int,
+        github_user_id: int,
+        github_login: str,
+    ) -> str | None:
+        guild_settings = await self._get_guild_settings(guild_id)
+        guild = self.bot.get_guild(guild_id)
+        channel = (
+            guild.get_channel(guild_settings.invite_channel_id)
+            if guild is not None and guild_settings.invite_channel_id is not None
+            else None
+        )
+        if (
+            guild is None
+            or not isinstance(channel, discord.TextChannel)
+            or not command_overview.channel_is_private(guild, channel)
+            or await self.store.has_org_invite_request(guild_id, user_id, github_user_id)
+        ):
+            return None
+        await self._ensure_github_runtime(start_loops=True)
+        client = self._github_client
+        if client is None:
+            return None
+        try:
+            is_member = await client.is_org_member(github_login)
+        except GitHubRequestError:
+            return None
+        return None if is_member else client.organization
+
+    async def _send_org_invite_request(
+        self,
+        guild_id: int,
+        user_id: int,
+        github_user_id: int,
+        github_login: str,
+    ) -> str:
+        guild_settings = await self._get_guild_settings(guild_id)
+        guild = self.bot.get_guild(guild_id)
+        channel = (
+            guild.get_channel(guild_settings.invite_channel_id)
+            if guild is not None and guild_settings.invite_channel_id is not None
+            else None
+        )
+        client = self._github_client
+        if (
+            client is None
+            or guild is None
+            or not isinstance(channel, discord.TextChannel)
+            or not command_overview.channel_is_private(guild, channel)
+        ):
+            return catalog_text("githubtickets.invite.unavailable")
+        try:
+            if await client.is_org_member(github_login):
+                await self.store.delete_org_invite_request(
+                    guild_id, user_id, github_user_id
+                )
+                return catalog_text(
+                    "githubtickets.invite.already_member",
+                    organization=client.organization,
+                )
+        except GitHubRequestError:
+            return catalog_text("githubtickets.invite.unavailable")
+
+        recorded = await self.store.record_org_invite_request(
+            guild_id,
+            user_id,
+            github_user_id,
+            github_login,
+            datetime.now(timezone.utc),
+        )
+        if not recorded:
+            return catalog_text("githubtickets.invite.already_requested")
+
+        ping_mention, allowed_mentions = self._invite_ping_delivery(
+            guild, guild_settings
+        )
+        content = presentation.org_invite_notification(
+            user_id=user_id,
+            github_login=github_login,
+            ping_mention=ping_mention,
+        )
+        try:
+            await for_bot(self.bot).send_message(
+                Priority.REPLY,
+                channel,
+                content,
+                allowed_mentions=allowed_mentions,
+            )
+        except Exception as error:
+            await self.store.delete_org_invite_request(
+                guild_id, user_id, github_user_id
+            )
+            await self.support.report_operational_error(
+                guild_id=guild_id,
+                source="GitHubTickets",
+                action="send organization invite request",
+                error=error,
+                channel_id=channel.id,
+            )
+            log.exception("GitHub Tickets organization invite request send failed")
+            return catalog_text("githubtickets.invite.unavailable")
+        return catalog_text(
+            "githubtickets.invite.sent",
+            github_username=github_login,
+        )
+
+    @staticmethod
+    def _invite_ping_delivery(
+        guild: discord.Guild,
+        guild_settings: settings.GuildSettings,
+    ) -> tuple[str | None, discord.AllowedMentions]:
+        target_id = guild_settings.invite_ping_target_id
+        target_type = guild_settings.invite_ping_target_type
+        if target_id is None or target_type is None:
+            return None, discord.AllowedMentions.none()
+        if target_type == "role":
+            role = guild.get_role(target_id)
+            if role is None:
+                return None, discord.AllowedMentions.none()
+            return role.mention, discord.AllowedMentions(
+                everyone=False, roles=[role], users=False, replied_user=False
+            )
+        member = guild.get_member(target_id)
+        if member is None:
+            return None, discord.AllowedMentions.none()
+        return member.mention, discord.AllowedMentions(
+            everyone=False, roles=False, users=[member], replied_user=False
+        )
+
     async def _restore_runtime(self) -> None:
         await self.bot.wait_until_red_ready()
         while True:
@@ -516,6 +647,12 @@ class GitHubTickets(commands.Cog):
                 guild_id, member
             ),
             resolve_github_user=self._resolve_github_user,
+            check_org_invite_eligibility=lambda user_id, gh_id, gh_login: (
+                self._check_org_invite_eligibility(guild_id, user_id, gh_id, gh_login)
+            ),
+            send_org_invite_request=lambda user_id, gh_id, gh_login: (
+                self._send_org_invite_request(guild_id, user_id, gh_id, gh_login)
+            ),
         ).send(interaction)
 
     @discord.app_commands.guild_only()
@@ -990,6 +1127,12 @@ class GitHubTickets(commands.Cog):
             )
             if configured_log_channel_id == channel.id:
                 await guild_config.clear_raw("log_channel_id")
+            configured_invite_channel_id = await guild_config.get_raw(
+                "invite_channel_id",
+                default=None,
+            )
+            if configured_invite_channel_id == channel.id:
+                await guild_config.clear_raw("invite_channel_id")
         except Exception as error:
             config_error = error
         try:
@@ -1013,11 +1156,15 @@ class GitHubTickets(commands.Cog):
         guild_id = int(role.guild.id)
         guild_config = self.config.guild_from_id(guild_id)
         role_ids = list(await guild_config.get_raw("participant_role_ids", default=[]))
-        if role.id not in role_ids:
-            return
-        role_ids.remove(role.id)
-        await guild_config.set_raw("participant_role_ids", value=role_ids)
-        self._participant_roles[guild_id] = frozenset(role_ids)
+        if role.id in role_ids:
+            role_ids.remove(role.id)
+            await guild_config.set_raw("participant_role_ids", value=role_ids)
+            self._participant_roles[guild_id] = frozenset(role_ids)
+        ping_id = await guild_config.get_raw("invite_ping_target_id", default=None)
+        ping_type = await guild_config.get_raw("invite_ping_target_type", default=None)
+        if ping_id == role.id and ping_type == "role":
+            await guild_config.clear_raw("invite_ping_target_id")
+            await guild_config.clear_raw("invite_ping_target_type")
 
     @commands.Cog.listener()
     async def on_guild_remove(self, guild: discord.Guild) -> None:
@@ -1198,6 +1345,12 @@ class GitHubTickets(commands.Cog):
                 if guild_settings.log_channel_id is not None
                 else None
             ),
+            invite_channel=(
+                f"<#{guild_settings.invite_channel_id}>"
+                if guild_settings.invite_channel_id is not None
+                else None
+            ),
+            invite_ping=self._invite_ping_display(guild_settings),
             participant_roles=tuple(
                 f"<@&{role_id}>" for role_id in guild_settings.participant_role_ids
             ),
@@ -1382,6 +1535,118 @@ class GitHubTickets(commands.Cog):
             confirmation,
             allowed_mentions=discord.AllowedMentions.none(),
         )
+
+    @githubtickets.group(name="invite", invoke_without_command=True)
+    @message_doc("githubtickets.help.githubtickets_invite")
+    async def githubtickets_invite(self, ctx: commands.Context) -> None:
+        await self._send_group_overview(ctx)
+
+    @githubtickets_invite.command(name="channel", usage="[channel|clear]")
+    @message_doc("githubtickets.help.githubtickets_invite_channel")
+    async def githubtickets_invite_channel(
+        self,
+        ctx: commands.Context,
+        channel: discord.abc.GuildChannel | str | None = None,
+    ) -> None:
+        if channel is None:
+            await self._show_text_channel(
+                ctx,
+                raw_key="invite_channel_id",
+                label=catalog_text("githubtickets.invite.channel_label"),
+                missing=catalog_text("githubtickets.invite.channel_not_configured"),
+            )
+            return
+        if isinstance(channel, str):
+            if channel.casefold() != "clear":
+                raise commands.UserFeedbackCheckFailure(
+                    catalog_text(
+                        "githubtickets.configure_text_channel.provide_a_channel_or_use_clear"
+                    )
+                )
+            await self.config.guild(ctx.guild).clear_raw("invite_channel_id")
+            await send_reply(ctx, catalog_text("githubtickets.invite.channel_cleared"))
+            return
+        if not isinstance(channel, discord.TextChannel) or not command_overview.channel_is_private(
+            ctx.guild, channel
+        ):
+            await send_reply(
+                ctx,
+                catalog_text("githubtickets.invite.channel_must_be_private"),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+        await self.config.guild(ctx.guild).set_raw("invite_channel_id", value=channel.id)
+        await send_reply(
+            ctx,
+            catalog_text(
+                "githubtickets.invite.channel_set",
+                channel_mention=channel.mention,
+            ),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    @githubtickets_invite.command(name="ping", usage="[role|member|clear]")
+    @message_doc("githubtickets.help.githubtickets_invite_ping")
+    async def githubtickets_invite_ping(
+        self,
+        ctx: commands.Context,
+        target: discord.Role | discord.Member | str | None = None,
+    ) -> None:
+        if target is None:
+            if not command_overview.group_overview_is_private(ctx):
+                await send_reply(
+                    ctx,
+                    catalog_text(
+                        "githubtickets.show_text_channel.run_this_command_in_a_private_moderator"
+                    ),
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                return
+            guild_settings = await self._get_guild_settings(ctx.guild.id)
+            display = self._invite_ping_display(guild_settings)
+            text = (
+                catalog_text("githubtickets.invite.ping_current", target=display)
+                if display is not None
+                else catalog_text("githubtickets.invite.ping_not_configured")
+            )
+            await send_private_reply(
+                ctx,
+                text,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+        if isinstance(target, str):
+            if target.casefold() != "clear":
+                raise commands.UserFeedbackCheckFailure(
+                    catalog_text("githubtickets.invite.ping_invalid")
+                )
+            await self.config.guild(ctx.guild).clear_raw("invite_ping_target_id")
+            await self.config.guild(ctx.guild).clear_raw("invite_ping_target_type")
+            await send_reply(ctx, catalog_text("githubtickets.invite.ping_cleared"))
+            return
+        target_type = "role" if isinstance(target, discord.Role) else "user"
+        await self.config.guild(ctx.guild).set_raw(
+            "invite_ping_target_id", value=target.id
+        )
+        await self.config.guild(ctx.guild).set_raw(
+            "invite_ping_target_type", value=target_type
+        )
+        await send_reply(
+            ctx,
+            catalog_text("githubtickets.invite.ping_set", target=target.mention),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    @staticmethod
+    def _invite_ping_display(guild_settings: settings.GuildSettings) -> str | None:
+        if (
+            guild_settings.invite_ping_target_id is None
+            or guild_settings.invite_ping_target_type is None
+        ):
+            return None
+        if guild_settings.invite_ping_target_type == "role":
+            return f"<@&{guild_settings.invite_ping_target_id}>"
+        return f"<@{guild_settings.invite_ping_target_id}>"
 
     @githubtickets.group(name="role", invoke_without_command=True)
     @message_doc("githubtickets.help.githubtickets_role")

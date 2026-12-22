@@ -32,6 +32,8 @@ MemberActorFactory = Callable[[discord.Member], TicketActor]
 OwnerCheck = Callable[[Any], Awaitable[bool]]
 ConfigureGitHubApp = Callable[[GitHubAppCredentials], Awaitable[None]]
 ClearGitHubApp = Callable[[], Awaitable[None]]
+CheckOrgInviteEligibility = Callable[[int, int, str], Awaitable[str | None]]
+SendOrgInviteRequest = Callable[[int, int, str], Awaitable[str]]
 log = logging.getLogger("red.NHCogs.GitHubTickets")
 
 
@@ -198,6 +200,58 @@ async def send_developer_profile(
     )
 
 
+class OrgInviteRequestView(_DashboardView):
+    def __init__(
+        self,
+        support,
+        *,
+        user_id: int,
+        github_user_id: int,
+        github_login: str,
+        actor_factory: ActorFactory,
+        send_request: SendOrgInviteRequest,
+    ) -> None:
+        super().__init__()
+        self._support = support
+        self._user_id = user_id
+        self._github_user_id = github_user_id
+        self._github_login = github_login
+        self._actor_factory = actor_factory
+        self._send_request = send_request
+        self._consumed = False
+
+        button = discord.ui.Button(
+            label=catalog_text("githubtickets.invite.button"),
+            style=discord.ButtonStyle.primary,
+        )
+        button.callback = self._request_invite
+        self.add_item(button)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if self._consumed or interaction.user.id != self._user_id:
+            await interaction.response.send_message(
+                presentation.CANNOT_USE_ACTION,
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return False
+        return await _check_participant(interaction, self._actor_factory)
+
+    async def _request_invite(self, interaction: discord.Interaction) -> None:
+        self._consumed = True
+        await interaction.response.defer(ephemeral=True)
+        outcome = await self._send_request(
+            self._user_id,
+            self._github_user_id,
+            self._github_login,
+        )
+        await interaction.edit_original_response(
+            content=outcome,
+            view=None,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+
 class EditProfileModal(_DashboardModal):
     def __init__(
         self,
@@ -209,6 +263,8 @@ class EditProfileModal(_DashboardModal):
         actor_factory: ActorFactory,
         resolve_github_user: ResolveGitHubUser,
         clock: Callable[[], datetime],
+        check_org_invite_eligibility: CheckOrgInviteEligibility | None = None,
+        send_org_invite_request: SendOrgInviteRequest | None = None,
     ) -> None:
         super().__init__(title=presentation.EDIT_PROFILE)
         self._support = support
@@ -218,6 +274,8 @@ class EditProfileModal(_DashboardModal):
         self._actor_factory = actor_factory
         self._resolve_github_user = resolve_github_user
         self._clock = clock
+        self._check_org_invite_eligibility = check_org_invite_eligibility
+        self._send_org_invite_request = send_org_invite_request
 
         self.github_username = discord.ui.TextInput(
             default=profile.github_username if profile is not None else None,
@@ -298,6 +356,36 @@ class EditProfileModal(_DashboardModal):
                 presentation.GITHUB_ACCOUNT_ALREADY_LINKED,
                 ephemeral=True,
             )
+            return
+
+        if (
+            github_user_id is not None
+            and github_login is not None
+            and self._check_org_invite_eligibility is not None
+            and self._send_org_invite_request is not None
+        ):
+            organization = await self._check_org_invite_eligibility(
+                actor.user_id, github_user_id, github_login
+            )
+            if organization is not None:
+                await send_followup(
+                    interaction,
+                    catalog_text(
+                        "githubtickets.invite.prompt",
+                        github_username=github_login,
+                        organization=organization,
+                    ),
+                    view=OrgInviteRequestView(
+                        self._support,
+                        user_id=actor.user_id,
+                        github_user_id=github_user_id,
+                        github_login=github_login,
+                        actor_factory=self._actor_factory,
+                        send_request=self._send_org_invite_request,
+                    ),
+                    ephemeral=True,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
 
 
 class NewTicketModal(_DashboardModal):
@@ -787,6 +875,8 @@ class GitHubTicketsDashboard(_DashboardView):
         member_actor_factory: MemberActorFactory,
         resolve_github_user: ResolveGitHubUser,
         clock: Callable[[], datetime] = _utc_now,
+        check_org_invite_eligibility: CheckOrgInviteEligibility | None = None,
+        send_org_invite_request: SendOrgInviteRequest | None = None,
     ) -> None:
         super().__init__()
         self._support = support
@@ -797,6 +887,8 @@ class GitHubTicketsDashboard(_DashboardView):
         self._member_actor_factory = member_actor_factory
         self._resolve_github_user = resolve_github_user
         self._clock = clock
+        self._check_org_invite_eligibility = check_org_invite_eligibility
+        self._send_org_invite_request = send_org_invite_request
         for label, style, callback in (
             (presentation.EDIT_PROFILE, discord.ButtonStyle.secondary, self._edit_profile),
             (
@@ -838,6 +930,8 @@ class GitHubTicketsDashboard(_DashboardView):
                 actor_factory=self._actor_factory,
                 resolve_github_user=self._resolve_github_user,
                 clock=self._clock,
+                check_org_invite_eligibility=self._check_org_invite_eligibility,
+                send_org_invite_request=self._send_org_invite_request,
             )
         )
 

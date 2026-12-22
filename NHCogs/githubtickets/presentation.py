@@ -355,12 +355,35 @@ def duration_text(seconds: int) -> str:
     return catalog_text("githubtickets.duration_text", value=value, unit=unit)
 
 
+def org_invite_notification(
+    *,
+    user_id: int,
+    github_login: str,
+    ping_mention: str | None = None,
+) -> str:
+    github_link = _linked_title(github_login, f"https://github.com/{github_login}")
+    if ping_mention:
+        return catalog_text(
+            "githubtickets.invite.notification_with_ping",
+            ping_mention=ping_mention,
+            user_id=user_id,
+            github_link=github_link,
+        )
+    return catalog_text(
+        "githubtickets.invite.notification",
+        user_id=user_id,
+        github_link=github_link,
+    )
+
+
 def configuration_overview(
     *,
     github_organization: str | None,
     parent_team_slug: str,
     ticket_channel: str | None,
     log_channel: str | None,
+    invite_channel: str | None = None,
+    invite_ping: str | None = None,
     participant_roles: Sequence[str],
     teams: Sequence[str],
     excluded_teams: Sequence[str] = (),
@@ -385,6 +408,10 @@ def configuration_overview(
     )
     channel = ticket_channel or catalog_text("githubtickets.configuration_overview.not_set")
     log = log_channel or catalog_text("githubtickets.configuration_overview.not_set")
+    invite = invite_channel or catalog_text("githubtickets.configuration_overview.not_set")
+    invite_ping_text = invite_ping or catalog_text(
+        "githubtickets.configuration_overview.none"
+    )
     roles = (
         ", ".join(participant_roles)
         if participant_roles
@@ -402,6 +429,13 @@ def configuration_overview(
         ),
         catalog_text("githubtickets.configuration_overview.ticket_channel", channel=channel),
         catalog_text("githubtickets.configuration_overview.log_channel", log=log),
+        catalog_text(
+            "githubtickets.configuration_overview.invite_channel", invite_channel=invite
+        ),
+        catalog_text(
+            "githubtickets.configuration_overview.invite_ping",
+            invite_ping=invite_ping_text,
+        ),
         catalog_text("githubtickets.configuration_overview.participant_roles", roles=roles),
         catalog_text(
             "githubtickets.configuration_overview.review_teams", team_text=team_text

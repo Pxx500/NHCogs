@@ -330,6 +330,19 @@ class GitHubAppClient:
             login=str(data["login"]),
         )
 
+    async def is_org_member(self, login: str) -> bool:
+        normalized = normalize_github_username(login)
+        if normalized is None:
+            return False
+        status, _headers, _payload = await self._installation_request(
+            "GET",
+            f"/orgs/{quote(self._credentials.organization, safe='')}/members/{quote(normalized, safe='')}",
+            operation="check organization membership",
+            allow_statuses=frozenset({_HTTP_NOT_FOUND}),
+            read_json=False,
+        )
+        return status != _HTTP_NOT_FOUND
+
     async def get_pull_request(
         self,
         owner: str,

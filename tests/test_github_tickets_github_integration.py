@@ -876,6 +876,104 @@ class GitHubAppAndSyncTests(unittest.IsolatedAsyncioTestCase):
                 finally:
                     await cog.cog_unload()
 
+    async def test_org_invite_commands_and_opt_in_request_flow(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_path = Path(tmp)
+            with isolated_githubtickets_modules(data_path) as mods:
+                gh = mods.github_app
+                creds = gh.GitHubAppCredentials("GTNewHorizons", 1, 2, _generate_test_pem())
+                now = datetime(2026, 12, 22, 16, 0, tzinfo=timezone.utc)
+
+                def member_handler(method, url, _headers, _json):
+                    if method == "POST" and url.endswith("/access_tokens"):
+                        return FakeHTTPResponse(
+                            201,
+                            {"token": "inst-tok", "expires_at": "2026-12-22T17:00:00Z"},
+                        )
+                    if url.endswith("/orgs/GTNewHorizons/members/OrgDev"):
+                        return FakeHTTPResponse(204)
+                    if url.endswith("/orgs/GTNewHorizons/members/NewDev"):
+                        return FakeHTTPResponse(404)
+                    raise AssertionError(f"unexpected {method} {url}")
+
+                client = gh.GitHubAppClient(
+                    creds, session=FakeHTTPSession(member_handler), clock=lambda: now
+                )
+                self.assertTrue(await client.is_org_member("OrgDev"))
+                self.assertFalse(await client.is_org_member("NewDev"))
+
+                default_role = object()
+                sent_messages: list[tuple[tuple[object, ...], dict[str, object]]] = []
+
+                class FakeTextChannel(mods.githubtickets.discord.TextChannel):
+                    def __init__(self, cid: int, *, private: bool):
+                        self.id = cid
+                        self.mention = f"<#{cid}>"
+                        self._private = private
+
+                    def permissions_for(self, target):
+                        return SimpleNamespace(
+                            view_channel=not self._private if target is default_role else True,
+                            manage_messages=target is not default_role,
+                        )
+
+                    async def send(self, *args, **kwargs):
+                        sent_messages.append((args, kwargs))
+
+                public_ch = FakeTextChannel(10, private=False)
+                private_ch = FakeTextChannel(11, private=True)
+                ping_role = type("FakeRole", (mods.githubtickets.discord.Role,), {"id": 77, "mention": "<@&77>"})()
+                guild = SimpleNamespace(
+                    id=42,
+                    default_role=default_role,
+                    get_channel={10: public_ch, 11: private_ch}.get,
+                    get_role={77: ping_role}.get,
+                    get_member=lambda _uid: None,
+                )
+                bot = SimpleNamespace(guilds=(guild,), get_guild={42: guild}.get)
+                cog = mods.githubtickets.GitHubTickets(bot, FakeSupport())
+                await cog.store.initialize()
+                cog._github_client = client
+                try:
+                    ctx = SimpleNamespace(
+                        bot=bot, guild=guild, author=SimpleNamespace(id=1),
+                        channel=private_ch, send=mock.AsyncMock(),
+                    )
+                    await cog.githubtickets_invite_channel(ctx, public_ch)
+                    self.assertIn("hidden from `@everyone`", ctx.send.await_args.args[0])
+
+                    await cog.githubtickets_invite_channel(ctx, private_ch)
+                    await cog.githubtickets_invite_ping(ctx, ping_role)
+                    self.assertIn("<@&77>", ctx.send.await_args.args[0])
+
+                    self.assertIsNone(
+                        await cog._check_org_invite_eligibility(42, 500, 9001, "OrgDev")
+                    )
+                    self.assertEqual(
+                        await cog._check_org_invite_eligibility(42, 501, 9002, "NewDev"),
+                        "GTNewHorizons",
+                    )
+                    self.assertEqual(sent_messages, [])
+
+                    outcome = await cog._send_org_invite_request(42, 501, 9002, "NewDev")
+                    self.assertIn("NewDev", outcome)
+                    self.assertEqual(len(sent_messages), 1)
+                    msg_text = str(sent_messages[0][0][0])
+                    self.assertIn("<@&77>", msg_text)
+                    self.assertIn("https://github.com/NewDev", msg_text)
+                    self.assertEqual(sent_messages[0][1]["allowed_mentions"].roles, [ping_role])
+
+                    self.assertIsNone(
+                        await cog._check_org_invite_eligibility(42, 501, 9002, "NewDev")
+                    )
+                    self.assertIn(
+                        "already requested",
+                        await cog._send_org_invite_request(42, 501, 9002, "NewDev"),
+                    )
+                    self.assertEqual(len(sent_messages), 1)
+                finally:
+                    await cog.cog_unload()
+
     @staticmethod
     async def _async_value(value):
         return value
