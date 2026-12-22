@@ -82,6 +82,9 @@ class Profile:
     github_username: str | None
     automatic_pings: bool
     updated_at: datetime
+    notify_pr_reviews: bool = True
+    notify_pr_review_comments: bool = True
+    notify_author_pushes: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -214,3 +217,5 @@ class PullRequestSyncState:
     updated_at: datetime
     timeline_page: int = 1
     observed_assignee_ids: tuple[int, ...] = ()
+    last_head_sha: str | None = None
+    notified_review_ids: tuple[str, ...] = ()

@@ -21,11 +21,17 @@ from .models import (
     TICKET_LABEL,
     GitHubOutboxItem,
     GitHubOutboxOperation,
+    Profile,
     PullRequestSyncState,
     ReviewTeam,
     Ticket,
     TicketState,
 )
+from .presentation import (
+    pr_push_activity_notification,
+    pr_review_activity_notification,
+)
+from .projection import ProjectionNotFound
 from .settings import GuildSettings
 from .store import GitHubTicketsStore
 
@@ -37,7 +43,13 @@ _OUTBOX_BASE_BACKOFF_SECONDS = 5.0
 _OUTBOX_MAX_BACKOFF_SECONDS = 300.0
 _OUTBOX_RATE_LIMIT_FLOOR_SECONDS = 60.0
 _REMOVE_LABEL_TOMBSTONE_SECONDS = 120.0
+_MAX_NOTIFIED_REVIEW_IDS = 200
 _CLAIMING_REVIEW_STATES = frozenset({"approved", "changes_requested"})
+_REVIEW_ACTIVITY_PRIORITY = {
+    "commented": 1,
+    "approved": 2,
+    "changes_requested": 2,
+}
 
 log = logging.getLogger(__name__)
 
@@ -103,6 +115,7 @@ def _chronological_claim_candidates(
         if (
             event.kind != "reviewed"
             or event.actor is None
+            or event.actor.is_bot
             or event.event_id in seen_event_ids
             or event.review_state not in _CLAIMING_REVIEW_STATES
             or event.occurred_at < ticket.created_at
@@ -213,6 +226,71 @@ def _resolve_synced_teams(
     return tuple(team.team_id for team in ordered), ", ".join(team.name for team in ordered)
 
 
+def _append_notified_ids(
+    existing: Sequence[str],
+    new_ids: Iterable[str],
+) -> tuple[str, ...]:
+    combined = list(dict.fromkeys((*existing, *new_ids)))
+    return tuple(combined[-_MAX_NOTIFIED_REVIEW_IDS:])
+
+
+def _is_self_review(
+    event: TimelineEvent,
+    ticket: Ticket,
+    author_profile: Profile | None,
+) -> bool:
+    if event.actor is None:
+        return False
+    if ticket.github_author_id is not None and event.actor.user_id == ticket.github_author_id:
+        return True
+    return (
+        author_profile is not None
+        and author_profile.github_user_id is not None
+        and event.actor.user_id == author_profile.github_user_id
+    )
+
+
+def _group_review_candidates(
+    ticket: Ticket,
+    *,
+    timeline_events: Sequence[TimelineEvent],
+    prev_notified_ids: set[str],
+    author_profile: Profile | None,
+) -> dict[int, tuple[TimelineEvent, list[str]]]:
+    grouped: dict[int, tuple[TimelineEvent, list[str]]] = {}
+    for event in timeline_events:
+        if (
+            event.kind != "reviewed"
+            or event.actor is None
+            or event.actor.is_bot
+            or event.review_state not in _REVIEW_ACTIVITY_PRIORITY
+            or event.occurred_at < ticket.created_at
+            or event.event_id in prev_notified_ids
+            or _is_self_review(event, ticket, author_profile)
+        ):
+            continue
+        reviewer_id = event.actor.user_id
+        existing = grouped.get(reviewer_id)
+        if existing is None:
+            grouped[reviewer_id] = (event, [event.event_id])
+            continue
+        chosen, event_ids = existing
+        event_ids.append(event.event_id)
+        chosen_key = (
+            _REVIEW_ACTIVITY_PRIORITY[chosen.review_state or "commented"],
+            chosen.occurred_at,
+            chosen.event_id,
+        )
+        candidate_key = (
+            _REVIEW_ACTIVITY_PRIORITY[event.review_state],
+            event.occurred_at,
+            event.event_id,
+        )
+        if candidate_key >= chosen_key:
+            grouped[reviewer_id] = (event, event_ids)
+    return grouped
+
+
 def _sync_state_changed(
     previous: PullRequestSyncState | None,
     candidate: PullRequestSyncState,
@@ -226,6 +304,8 @@ def _sync_state_changed(
         or previous.last_timeline_at != candidate.last_timeline_at
         or previous.last_event_ids != candidate.last_event_ids
         or previous.observed_assignee_ids != candidate.observed_assignee_ids
+        or previous.last_head_sha != candidate.last_head_sha
+        or previous.notified_review_ids != candidate.notified_review_ids
     )
 
 
@@ -243,6 +323,7 @@ class GitHubSyncService:
         get_settings: Callable[[int], Awaitable[GuildSettings]],
         is_eligible_member: Callable[[int, int], bool],
         on_ticket_finished: Callable[[Ticket], Awaitable[None]] | None = None,
+        send_activity_ping: Callable[[int, int, str], Awaitable[None]] | None = None,
         clock: Callable[[], datetime] = _utc_now,
         search_poll_seconds: float = DEFAULT_SEARCH_POLL_SECONDS,
         active_poll_seconds: float = DEFAULT_ACTIVE_POLL_SECONDS,
@@ -256,6 +337,7 @@ class GitHubSyncService:
         self._get_settings = get_settings
         self._is_eligible_member = is_eligible_member
         self._on_ticket_finished = on_ticket_finished
+        self._send_activity_ping = send_activity_ping
         self._clock = clock
         self._search_poll_seconds = search_poll_seconds
         self._active_poll_seconds = active_poll_seconds
@@ -671,12 +753,34 @@ class GitHubSyncService:
         ticket = await self._store.get_active_ticket_by_pr(
             guild_id, snapshot.repository_id, snapshot.pr_number
         )
+        notified_review_ids: tuple[str, ...]
         if ticket is not None:
             await self._claim_earliest_candidate(
                 ticket,
                 snapshot=snapshot,
                 timeline_events=timeline_events,
                 seen_event_ids=set(),
+            )
+            pre_creation_review_ids = tuple(
+                event.event_id
+                for event in timeline_events
+                if event.kind == "reviewed" and event.occurred_at < ticket.created_at
+            )
+            notified_review_ids, retry_reviews = await self._notify_pr_reviews(
+                ticket,
+                timeline_events=timeline_events,
+                prev_notified_ids=pre_creation_review_ids,
+            )
+            if retry_reviews:
+                timeline_etag = None
+        else:
+            notified_review_ids = _append_notified_ids(
+                (),
+                (
+                    event.event_id
+                    for event in timeline_events
+                    if event.kind == "reviewed"
+                ),
             )
         now = self._clock()
         await self._store.save_pr_sync_state(
@@ -696,6 +800,8 @@ class GitHubSyncService:
                 observed_assignee_ids=tuple(
                     sorted({assignee.user_id for assignee in snapshot.assignees})
                 ),
+                last_head_sha=snapshot.head_sha,
+                notified_review_ids=notified_review_ids,
             )
         )
         return True
@@ -835,6 +941,16 @@ class GitHubSyncService:
             if sync_state is not None
             else frozenset()
         )
+        prior_assignee_id = (
+            ticket.assignee_id if ticket.state is TicketState.CLAIMED else None
+        )
+        next_notified_review_ids, retry_reviews = await self._notify_pr_reviews(
+            ticket,
+            timeline_events=timeline_events,
+            prev_notified_ids=(
+                sync_state.notified_review_ids if sync_state is not None else ()
+            ),
+        )
         if not pending_assignee_now and (snapshot is not None or timeline_events is not None):
             await self._reconcile_assignments_and_reviews(
                 ticket,
@@ -843,16 +959,32 @@ class GitHubSyncService:
                 seen_event_ids=seen_event_ids,
                 observed_assignees=observed_assignees,
             )
+            ticket = await self._store.get_ticket(ticket.ticket_id) or ticket
+
+        next_head_sha, retry_push = await self._notify_author_push(
+            ticket,
+            prior_assignee_id=prior_assignee_id,
+            snapshot=snapshot,
+            sync_state=sync_state,
+            timeline_events=timeline_events,
+            seen_event_ids=seen_event_ids,
+        )
 
         next_state = self._build_next_sync_state(
             ticket,
             sync_state=sync_state,
             snapshot=snapshot,
-            pr_etag=pr_etag,
+            pr_etag=(
+                sync_state.pr_etag
+                if retry_push and sync_state is not None
+                else pr_etag
+            ),
             timeline_etag=timeline_etag,
             timeline_page=timeline_page,
             timeline_events=timeline_events,
-            suppress_timeline_advance=pending_assignee_now,
+            suppress_timeline_advance=pending_assignee_now or retry_reviews,
+            last_head_sha=next_head_sha,
+            notified_review_ids=next_notified_review_ids,
         )
         if _sync_state_changed(sync_state, next_state):
             await self._store.save_pr_sync_state(next_state)
@@ -868,6 +1000,8 @@ class GitHubSyncService:
         timeline_page: int,
         timeline_events: tuple[TimelineEvent, ...] | None,
         suppress_timeline_advance: bool,
+        last_head_sha: str | None,
+        notified_review_ids: tuple[str, ...],
     ) -> PullRequestSyncState:
         now = self._clock()
         prev_etag = sync_state.timeline_etag if sync_state is not None else None
@@ -909,7 +1043,179 @@ class GitHubSyncService:
             updated_at=now,
             timeline_page=saved_page,
             observed_assignee_ids=observed,
+            last_head_sha=last_head_sha,
+            notified_review_ids=notified_review_ids,
         )
+
+    async def _resolve_pr_author_profile(self, ticket: Ticket) -> Profile | None:
+        if ticket.github_author_id is not None or ticket.github_author_login:
+            return await self._store.find_profile_by_github_user(
+                ticket.guild_id,
+                github_user_id=ticket.github_author_id,
+                github_login=ticket.github_author_login,
+            )
+        if ticket.author_id is not None:
+            return await self._store.get_profile(ticket.guild_id, ticket.author_id)
+        return None
+
+    async def _deliver_activity_ping(
+        self,
+        ticket: Ticket,
+        *,
+        target_user_id: int,
+        content: str,
+        action: str,
+    ) -> bool:
+        if self._send_activity_ping is None or ticket.thread_id is None:
+            return True
+        try:
+            await self._send_activity_ping(ticket.thread_id, target_user_id, content)
+        except asyncio.CancelledError:
+            raise
+        except ProjectionNotFound:
+            return True
+        except Exception as error:
+            log.exception(
+                "GitHub Tickets activity ping failed for ticket %s (%s)",
+                ticket.ticket_id,
+                action,
+            )
+            await self._support.report_operational_error(
+                guild_id=ticket.guild_id,
+                source="GitHubTickets",
+                action=action,
+                error=error,
+                channel_id=ticket.channel_id,
+                thread_id=ticket.thread_id,
+                message_id=ticket.message_id,
+            )
+            return False
+        return True
+
+    async def _notify_pr_reviews(
+        self,
+        ticket: Ticket,
+        *,
+        timeline_events: Sequence[TimelineEvent] | None,
+        prev_notified_ids: Sequence[str],
+    ) -> tuple[tuple[str, ...], bool]:
+        if not timeline_events:
+            return _append_notified_ids(prev_notified_ids, ()), False
+        author_profile = await self._resolve_pr_author_profile(ticket)
+        grouped = _group_review_candidates(
+            ticket,
+            timeline_events=timeline_events,
+            prev_notified_ids=set(prev_notified_ids),
+            author_profile=author_profile,
+        )
+        if not grouped:
+            return _append_notified_ids(prev_notified_ids, ()), False
+
+        handled_ids: list[str] = []
+        had_failure = False
+        ordered = sorted(
+            grouped.values(),
+            key=lambda item: (item[0].occurred_at, item[0].event_id),
+        )
+        for event, event_ids in ordered:
+            review_state = event.review_state or "commented"
+            opted_in = author_profile is not None and (
+                author_profile.notify_pr_reviews
+                if review_state in ("approved", "changes_requested")
+                else author_profile.notify_pr_review_comments
+            )
+            if (
+                author_profile is None
+                or not opted_in
+                or self._send_activity_ping is None
+                or ticket.thread_id is None
+                or event.actor is None
+            ):
+                handled_ids.extend(event_ids)
+                continue
+            content = pr_review_activity_notification(
+                f"<@{author_profile.user_id}>",
+                reviewer_login=event.actor.login,
+                review_state=review_state,
+                url=event.html_url or ticket.pr_url,
+            )
+            delivered = await self._deliver_activity_ping(
+                ticket,
+                target_user_id=author_profile.user_id,
+                content=content,
+                action="send PR review ping",
+            )
+            if delivered:
+                handled_ids.extend(event_ids)
+            else:
+                had_failure = True
+        return _append_notified_ids(prev_notified_ids, handled_ids), had_failure
+
+    async def _notify_author_push(
+        self,
+        ticket: Ticket,
+        *,
+        prior_assignee_id: int | None,
+        snapshot: PullRequestSnapshot | None,
+        sync_state: PullRequestSyncState | None,
+        timeline_events: Sequence[TimelineEvent] | None,
+        seen_event_ids: set[str],
+    ) -> tuple[str | None, bool]:
+        prev_head = sync_state.last_head_sha if sync_state is not None else None
+        if snapshot is None or not snapshot.head_sha:
+            return prev_head, False
+        new_head = snapshot.head_sha
+        if (
+            not prev_head
+            or new_head == prev_head
+            or prior_assignee_id is None
+            or ticket.state is not TicketState.CLAIMED
+            or ticket.assignee_id != prior_assignee_id
+            or ticket.thread_id is None
+            or self._send_activity_ping is None
+        ):
+            return new_head, False
+        reviewer_profile = await self._store.get_profile(
+            ticket.guild_id, ticket.assignee_id
+        )
+        if reviewer_profile is None or not reviewer_profile.notify_author_pushes:
+            return new_head, False
+        force_pushes = [
+            event
+            for event in (timeline_events or ())
+            if event.kind == "head_ref_force_pushed"
+            and event.occurred_at >= ticket.created_at
+            and event.event_id not in seen_event_ids
+        ]
+        if force_pushes:
+            latest_fp = max(
+                force_pushes, key=lambda item: (item.occurred_at, item.event_id)
+            )
+            if latest_fp.actor is not None and (
+                latest_fp.actor.is_bot
+                or (
+                    reviewer_profile.github_user_id is not None
+                    and latest_fp.actor.user_id == reviewer_profile.github_user_id
+                )
+            ):
+                return new_head, False
+        url = (
+            f"{ticket.pr_url.rstrip('/')}/commits/{new_head}"
+            if ticket.pr_url
+            else snapshot.url
+        )
+        content = pr_push_activity_notification(
+            f"<@{ticket.assignee_id}>",
+            url=url,
+            force_pushed=bool(force_pushes),
+        )
+        delivered = await self._deliver_activity_ping(
+            ticket,
+            target_user_id=ticket.assignee_id,
+            content=content,
+            action="send PR push ping",
+        )
+        return (new_head, False) if delivered else (prev_head, True)
 
     async def _apply_pr_snapshot_updates(
         self,

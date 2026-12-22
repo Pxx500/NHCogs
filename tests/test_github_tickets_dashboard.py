@@ -78,9 +78,10 @@ def _install_discord_stub():
             self.max_length = max_length
 
     class SelectOption:
-        def __init__(self, *, label, value, default=False):
+        def __init__(self, *, label, value, description=None, default=False):
             self.label = label
             self.value = value
+            self.description = description
             self.default = default
 
     class Select(Item):
@@ -416,10 +417,17 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
         open_interaction = FakeInteraction()
         await view.children[0].callback(open_interaction)
         modal = open_interaction.response.modals[0]
-        self.assertEqual([child.text for child in modal.children], ["GitHub username", "Allow automatic pings"])
+        self.assertEqual(
+            [child.text for child in modal.children],
+            ["GitHub username", "Ping notifications"],
+        )
 
         modal.github_username.value = "https://github.com/Pxx500/"
-        modal.automatic_pings.value = True
+        modal.ping_preferences.values = [
+            "automatic_pings",
+            "notify_pr_reviews",
+            "notify_author_pushes",
+        ]
         submit = FakeInteraction()
         await modal.on_submit(submit)
 
@@ -434,6 +442,9 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
                     "github_user_id": 777,
                     "github_username": "Pxx500-canonical",
                     "automatic_pings": True,
+                    "notify_pr_reviews": True,
+                    "notify_pr_review_comments": False,
+                    "notify_author_pushes": True,
                     "updated_at": now,
                 }
             ],

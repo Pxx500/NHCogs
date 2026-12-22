@@ -157,6 +157,33 @@ class DiscordTicketProjection:
         except discord.NotFound as error:
             raise ProjectionNotFound from error
 
+    async def send_thread_activity_ping(
+        self,
+        thread_id: int,
+        target_user_id: int,
+        content: str,
+    ) -> None:
+        partial_messageable = getattr(self._bot, "get_partial_messageable", None)
+        if not callable(partial_messageable):
+            raise ProjectionUnavailable("Discord partial messageable is unavailable")
+        thread = partial_messageable(thread_id)
+        allowed_mentions = discord.AllowedMentions(
+            everyone=False,
+            users=[discord.Object(id=target_user_id)],
+            roles=False,
+            replied_user=False,
+        )
+        try:
+            await for_bot(self._bot).run_message(
+                Priority.BACKGROUND,
+                thread_id,
+                thread.send,
+                content,
+                allowed_mentions=allowed_mentions,
+            )
+        except discord.NotFound as error:
+            raise ProjectionNotFound from error
+
     async def find_ping(
         self,
         thread_id: int,

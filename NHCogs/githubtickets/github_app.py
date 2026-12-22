@@ -125,6 +125,7 @@ class GitHubAppCredentials:
 class GitHubUser:
     user_id: int
     login: str
+    is_bot: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,6 +154,7 @@ class PullRequestSnapshot:
     requested_teams: tuple[GitHubTeam, ...]
     etag: str | None = None
     is_public: bool = True
+    head_sha: str | None = None
 
     @property
     def is_open(self) -> bool:
@@ -182,12 +184,14 @@ class TimelineEvent:
         "reviewed",
         "review_requested",
         "review_request_removed",
+        "head_ref_force_pushed",
     ]
     actor: GitHubUser | None
     occurred_at: datetime
     event_id: str
     review_state: str | None = None
     team: GitHubTeam | None = None
+    html_url: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -501,13 +505,7 @@ class GitHubAppClient:
                 return ()
             batch = _sequence(payload)
             for raw_member in batch:
-                member = _mapping(raw_member)
-                members.append(
-                    GitHubUser(
-                        user_id=_integer(member["id"]),
-                        login=str(member["login"]),
-                    )
-                )
+                members.append(_decode_user(raw_member))
             if len(batch) < _PAGE_SIZE:
                 return tuple(members)
             page += 1
@@ -838,11 +836,20 @@ def _parse_datetime(value: object) -> datetime:
     return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
 
 
+def _is_bot_user(data: Mapping[str, object], login: str) -> bool:
+    return (
+        str(data.get("type") or "").casefold() == "bot"
+        or login.casefold().endswith("[bot]")
+    )
+
+
 def _decode_user(raw: object) -> GitHubUser:
     data = _mapping(raw)
+    login = str(data["login"])
     return GitHubUser(
         user_id=_integer(data["id"]),
-        login=str(data["login"]),
+        login=login,
+        is_bot=_is_bot_user(data, login),
     )
 
 
@@ -887,6 +894,12 @@ def _decode_pull_request_snapshot(
         if isinstance(raw_labels, list)
         else ()
     )
+    head = payload.get("head")
+    head_sha = (
+        (str(head["sha"]).strip() or None)
+        if isinstance(head, Mapping) and head.get("sha")
+        else None
+    )
     return PullRequestSnapshot(
         repository_id=_integer(repository["id"]),
         pr_number=_integer(payload["number"]),
@@ -904,6 +917,7 @@ def _decode_pull_request_snapshot(
         requested_teams=requested_teams,
         etag=etag,
         is_public=not bool(repository.get("private", False)),
+        head_sha=head_sha,
     )
 
 
@@ -987,12 +1001,45 @@ def _decode_review_timeline_event(raw: Mapping[str, object]) -> TimelineEvent | 
         if raw_id is not None
         else f"reviewed:{actor.user_id}:{occurred_at.isoformat()}"
     )
+    raw_html_url = raw.get("html_url")
+    html_url = raw_html_url if isinstance(raw_html_url, str) and raw_html_url else None
     return TimelineEvent(
         kind="reviewed",
         actor=actor,
         occurred_at=occurred_at,
         event_id=event_id,
         review_state=state.casefold(),
+        html_url=html_url,
+    )
+
+
+def _decode_force_push_timeline_event(
+    raw: Mapping[str, object],
+) -> TimelineEvent | None:
+    created_at = raw.get("created_at")
+    if created_at is None:
+        return None
+    raw_actor = raw.get("actor")
+    actor = (
+        _decode_user(raw_actor)
+        if isinstance(raw_actor, Mapping)
+        and raw_actor.get("id") is not None
+        and raw_actor.get("login") is not None
+        else None
+    )
+    occurred_at = _parse_datetime(created_at)
+    raw_id = raw.get("id") or raw.get("node_id")
+    actor_token = str(actor.user_id) if actor is not None else "unknown"
+    event_id = (
+        str(raw_id)
+        if raw_id is not None
+        else f"head_ref_force_pushed:{actor_token}:{occurred_at.isoformat()}"
+    )
+    return TimelineEvent(
+        kind="head_ref_force_pushed",
+        actor=actor,
+        occurred_at=occurred_at,
+        event_id=event_id,
     )
 
 
@@ -1036,6 +1083,8 @@ def _decode_timeline_event(raw: object) -> TimelineEvent | None:
         return _decode_review_timeline_event(raw)
     if event in ("review_requested", "review_request_removed"):
         return _decode_team_review_timeline_event(raw, event)
+    if event == "head_ref_force_pushed":
+        return _decode_force_push_timeline_event(raw)
     return None
 
 
