@@ -418,8 +418,8 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
             lambda member: coordinator.TicketActor(member.id, True, False)
         )
 
-        async def default_start(_interaction):
-            return None
+        async def default_start(_interaction, *, on_linked=None):
+            del on_linked
 
         view = dashboard_module.GitHubTicketsDashboard(
             store,
@@ -1495,6 +1495,194 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual((status, token), ("expired", None))
         self.assertEqual(short_sleeps, [12.0])
+
+    async def test_server_dashboard_refreshes_in_place_on_ping_link_and_clear(self):
+        now = datetime(2026, 8, 26, 12, 0, tzinfo=timezone.utc)
+        store = FakeStore()
+        manager = dashboard_module.DeviceFlowManager()
+        session = github_app_module.DeviceFlowSession(
+            "d1",
+            "CODE-1",
+            "https://github.com/login/device",
+            now + timedelta(minutes=15),
+            5,
+        )
+        client = mock.Mock(
+            start_device_flow=mock.AsyncMock(return_value=session),
+            poll_device_flow_token=mock.AsyncMock(
+                return_value=github_app_module.DeviceFlowPollResult(
+                    "authorized", access_token="ghu_ok"
+                )
+            ),
+            get_authenticated_user=mock.AsyncMock(
+                return_value=github_app_module.GitHubUser(777, "octocat")
+            ),
+        )
+        support = mock.Mock(report_operational_error=mock.AsyncMock())
+        actor = coordinator.TicketActor(10, True, False)
+
+        async def start_flow(flow_interaction, *, on_linked=None):
+            await manager.start(
+                flow_interaction,
+                guild_id=100,
+                store=store,
+                support=support,
+                actor_factory=lambda _i: actor,
+                get_github_client=mock.AsyncMock(return_value=client),
+                clock=lambda: now,
+                on_linked=on_linked,
+                sleep=lambda _s: asyncio.sleep(0),
+            )
+
+        view, _s, _a = self.make_dashboard(store, start_device_flow=start_flow)
+        origin = FakeInteraction(user_id=10)
+        await view.send(origin)
+        self.assertEqual(view.children[0].label, "Link GitHub")
+        self.assertTrue(view.children[4].disabled)
+
+        # Ping Settings refreshes original dashboard message in place.
+        open_ping = FakeInteraction(user_id=10)
+        await view.children[1].callback(open_ping)
+        modal = open_ping.response.modals[0]
+        modal.ping_preferences.values = ["automatic_pings", "notify_pr_reviews"]
+        await modal.on_submit(FakeInteraction(user_id=10))
+        self.assertEqual(len(origin.original_edits), 1)
+        self.assertIn(
+            "Pings: Automatic review assignments, PR approvals and change requests",
+            origin.original_edits[-1]["content"],
+        )
+        self.assertIs(origin.original_edits[-1]["view"], view)
+        self.assertFalse(view.children[4].disabled)
+
+        # Link GitHub Device Flow completion refreshes dashboard and updates buttons.
+        link_click = FakeInteraction(user_id=10)
+        await view.children[0].callback(link_click)
+        await manager._tasks[(100, 10)]
+        self.assertEqual(len(origin.original_edits), 2)
+        self.assertIn("GitHub: `octocat` (verified)", origin.original_edits[-1]["content"])
+        self.assertEqual(view.children[0].label, "Change GitHub")
+        self.assertEqual(view.children[0].style, discord.ButtonStyle.secondary)
+        self.assertFalse(view.children[4].disabled)
+
+        # Clear Profile refreshes dashboard back to unlinked state.
+        clear_open = FakeInteraction(user_id=10)
+        await view.children[4].callback(clear_open)
+        confirm = clear_open.response.messages[0][1]["view"]
+        await confirm.children[0].callback(FakeInteraction(user_id=10))
+        self.assertEqual(len(origin.original_edits), 3)
+        self.assertEqual(
+            origin.original_edits[-1]["content"],
+            "Developer Profile\n"
+            "GitHub: Not linked\n"
+            "Review teams: None\n"
+            "Pings: None",
+        )
+        self.assertEqual(view.children[0].label, "Link GitHub")
+        self.assertEqual(view.children[0].style, discord.ButtonStyle.primary)
+        self.assertTrue(view.children[4].disabled)
+
+    async def test_dashboard_refresh_ignores_expired_interactions_and_logs_unexpected(self):
+        now = datetime(2026, 8, 26, 12, 0, tzinfo=timezone.utc)
+        store = FakeStore()
+        manager = dashboard_module.DeviceFlowManager()
+        session = github_app_module.DeviceFlowSession(
+            "d1",
+            "CODE-1",
+            "https://github.com/login/device",
+            now + timedelta(minutes=15),
+            5,
+        )
+        client = mock.Mock(
+            start_device_flow=mock.AsyncMock(return_value=session),
+            poll_device_flow_token=mock.AsyncMock(
+                return_value=github_app_module.DeviceFlowPollResult(
+                    "authorized", access_token="ghu_ok"
+                )
+            ),
+            get_authenticated_user=mock.AsyncMock(
+                return_value=github_app_module.GitHubUser(777, "octocat")
+            ),
+        )
+        support = mock.Mock(report_operational_error=mock.AsyncMock())
+        actor = coordinator.TicketActor(10, True, False)
+
+        async def start_flow(flow_interaction, *, on_linked=None):
+            await manager.start(
+                flow_interaction,
+                guild_id=100,
+                store=store,
+                support=support,
+                actor_factory=lambda _i: actor,
+                get_github_client=mock.AsyncMock(return_value=client),
+                clock=lambda: now,
+                on_linked=on_linked,
+                sleep=lambda _s: asyncio.sleep(0),
+            )
+
+        for error in (
+            discord.NotFound("gone", code=10008),
+            discord.HTTPException("expired", status=401, code=50027),
+        ):
+            view, _s, _a = self.make_dashboard(store, start_device_flow=start_flow)
+            origin = FakeInteraction(user_id=10)
+            origin.edit_original_response = mock.AsyncMock(side_effect=error)
+            await view.send(origin)
+
+            with mock.patch.object(dashboard_module.log, "warning") as warn_mock:
+                # Ping Settings modal must succeed cleanly.
+                open_ping = FakeInteraction(user_id=10)
+                await view.children[1].callback(open_ping)
+                modal = open_ping.response.modals[0]
+                modal.ping_preferences.values = ["automatic_pings"]
+                await modal.on_submit(FakeInteraction(user_id=10))
+
+                # Device Flow must still post linked confirmation.
+                link_click = FakeInteraction(user_id=10)
+                await view.children[0].callback(link_click)
+                await manager._tasks[(100, 10)]
+                self.assertIn(
+                    "octocat",
+                    link_click.followup.edit_message.await_args.kwargs["content"],
+                )
+
+                # Clear Profile confirmation must succeed cleanly.
+                clear_open = FakeInteraction(user_id=10)
+                await view.children[4].callback(clear_open)
+                confirm = clear_open.response.messages[0][1]["view"]
+                await confirm.children[0].callback(FakeInteraction(user_id=10))
+                warn_mock.assert_not_called()
+
+        # Unexpected HTTP error logs a warning instead of crashing.
+        view, _s, _a = self.make_dashboard(store, start_device_flow=start_flow)
+        origin = FakeInteraction(user_id=10)
+        origin.edit_original_response = mock.AsyncMock(
+            side_effect=discord.HTTPException("boom", status=500, code=50000)
+        )
+        await view.send(origin)
+        with mock.patch.object(dashboard_module.log, "warning") as warn_mock:
+            await view.refresh(10)
+            warn_mock.assert_called_once()
+
+        # DeviceFlowManager catches arbitrary on_linked exceptions without failing verification.
+        broken_flow = FakeInteraction(user_id=10)
+        with mock.patch.object(dashboard_module.log, "warning") as warn_mock:
+            await manager.start(
+                broken_flow,
+                guild_id=100,
+                store=store,
+                support=support,
+                actor_factory=lambda _i: actor,
+                get_github_client=mock.AsyncMock(return_value=client),
+                clock=lambda: now,
+                on_linked=mock.AsyncMock(side_effect=RuntimeError("boom")),
+                sleep=lambda _s: asyncio.sleep(0),
+            )
+            await manager._tasks[(100, 10)]
+            self.assertIn(
+                "octocat",
+                broken_flow.followup.edit_message.await_args.kwargs["content"],
+            )
+            warn_mock.assert_called_once()
 
 
 if __name__ == "__main__":

@@ -4,7 +4,7 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Protocol
 
 import discord
 
@@ -25,7 +25,13 @@ from .store import GitHubTicketsStore
 
 CreateTicket = Callable[[TicketRequest, TicketActor], Awaitable[TicketResult]]
 GetGitHubClient = Callable[[], Awaitable[GitHubAppClient | None]]
-StartDeviceFlow = Callable[[discord.Interaction], Awaitable[None]]
+class StartDeviceFlow(Protocol):
+    def __call__(
+        self,
+        interaction: discord.Interaction,
+        *,
+        on_linked: Callable[[], Awaitable[None]] | None = None,
+    ) -> Awaitable[None]: ...
 ActorFactory = Callable[[discord.Interaction], TicketActor]
 MemberLookup = Callable[[int], discord.Member | None]
 MemberActorFactory = Callable[[discord.Member], TicketActor]
@@ -437,6 +443,62 @@ class DeviceFlowManager:
                 getattr(error, "code", None),
             )
 
+    @staticmethod
+    async def _notify_linked(on_linked: Callable[[], Awaitable[None]] | None) -> None:
+        if on_linked is None:
+            return
+        try:
+            await on_linked()
+        except Exception:
+            log.warning(
+                "GitHub Tickets dashboard refresh failed after account link",
+                exc_info=True,
+            )
+
+    @staticmethod
+    async def _build_linked_outcome(
+        *,
+        support,
+        user_id: int,
+        gh_user: Any,
+        actor_factory: ActorFactory,
+        check_org_invite_eligibility: CheckOrgInviteEligibility | None,
+        send_org_invite_request: SendOrgInviteRequest | None,
+        is_active: Callable[[], bool],
+    ) -> tuple[str, discord.ui.View | None]:
+        organization: str | None = None
+        if (
+            is_active()
+            and check_org_invite_eligibility is not None
+            and send_org_invite_request is not None
+        ):
+            organization = await check_org_invite_eligibility(
+                user_id, gh_user.user_id, gh_user.login
+            )
+        if organization is not None and send_org_invite_request is not None:
+            content = catalog_text(
+                "githubtickets.device_flow.linked_with_invite",
+                github_username=gh_user.login,
+                organization=organization,
+            )
+            next_view = OrgInviteRequestView(
+                support,
+                user_id=user_id,
+                github_user_id=gh_user.user_id,
+                github_login=gh_user.login,
+                organization=organization,
+                actor_factory=actor_factory,
+                send_request=send_org_invite_request,
+            )
+            return content, next_view
+        return (
+            catalog_text(
+                "githubtickets.device_flow.linked",
+                github_username=gh_user.login,
+            ),
+            None,
+        )
+
     @classmethod
     async def _complete_authorization(
         cls,
@@ -454,6 +516,7 @@ class DeviceFlowManager:
         check_org_invite_eligibility: CheckOrgInviteEligibility | None,
         send_org_invite_request: SendOrgInviteRequest | None,
         is_active: Callable[[], bool],
+        on_linked: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         if not is_active():
             return
@@ -480,35 +543,17 @@ class DeviceFlowManager:
                 except GitHubAccountAlreadyLinked:
                     content = presentation.GITHUB_ACCOUNT_ALREADY_LINKED
                 else:
-                    organization: str | None = None
-                    if (
-                        is_active()
-                        and check_org_invite_eligibility is not None
-                        and send_org_invite_request is not None
-                    ):
-                        organization = await check_org_invite_eligibility(
-                            user_id, gh_user.user_id, gh_user.login
-                        )
-                    if organization is not None and send_org_invite_request is not None:
-                        content = catalog_text(
-                            "githubtickets.device_flow.linked_with_invite",
-                            github_username=gh_user.login,
-                            organization=organization,
-                        )
-                        next_view = OrgInviteRequestView(
-                            support,
-                            user_id=user_id,
-                            github_user_id=gh_user.user_id,
-                            github_login=gh_user.login,
-                            organization=organization,
-                            actor_factory=actor_factory,
-                            send_request=send_org_invite_request,
-                        )
-                    else:
-                        content = catalog_text(
-                            "githubtickets.device_flow.linked",
-                            github_username=gh_user.login,
-                        )
+                    if is_active():
+                        await cls._notify_linked(on_linked)
+                    content, next_view = await cls._build_linked_outcome(
+                        support=support,
+                        user_id=user_id,
+                        gh_user=gh_user,
+                        actor_factory=actor_factory,
+                        check_org_invite_eligibility=check_org_invite_eligibility,
+                        send_org_invite_request=send_org_invite_request,
+                        is_active=is_active,
+                    )
         if content is not None and is_active():
             await cls._update_prompt(
                 interaction,
@@ -655,6 +700,7 @@ class DeviceFlowManager:
         clock: Callable[[], datetime] = _utc_now,
         check_org_invite_eligibility: CheckOrgInviteEligibility | None = None,
         send_org_invite_request: SendOrgInviteRequest | None = None,
+        on_linked: Callable[[], Awaitable[None]] | None = None,
         sleep: Callable[[float], Awaitable[object]] = asyncio.sleep,
     ) -> None:
         if not await _check_participant(interaction, actor_factory):
@@ -744,6 +790,7 @@ class DeviceFlowManager:
                         check_org_invite_eligibility=check_org_invite_eligibility,
                         send_org_invite_request=send_org_invite_request,
                         is_active=is_active,
+                        on_linked=on_linked,
                     )
                     return
                 message_key = terminal_messages.get(
@@ -797,6 +844,7 @@ class EditProfileModal(_DashboardModal):
         profile: Profile | None,
         actor_factory: ActorFactory,
         clock: Callable[[], datetime],
+        on_updated: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         super().__init__(title=presentation.PING_SETTINGS)
         self._support = support
@@ -805,6 +853,7 @@ class EditProfileModal(_DashboardModal):
         self._profile = profile
         self._actor_factory = actor_factory
         self._clock = clock
+        self._on_updated = on_updated
 
         self.ping_preferences = discord.ui.Select(
             placeholder=presentation.PING_PREFERENCES_PLACEHOLDER,
@@ -865,6 +914,8 @@ class EditProfileModal(_DashboardModal):
             notify_author_pushes="notify_author_pushes" in selected_pings,
             updated_at=self._clock(),
         )
+        if self._on_updated is not None:
+            await self._on_updated()
 
 
 class NewTicketModal(_DashboardModal):
@@ -1194,6 +1245,7 @@ class ClearProfileConfirmation(_DashboardView):
         actor_factory: ActorFactory,
         clock: Callable[[], datetime],
         on_profile_cleared: Callable[[int, int], Awaitable[None]] | None = None,
+        on_updated: Callable[[], Awaitable[None]] | None = None,
         user_id: int | None = None,
     ) -> None:
         super().__init__()
@@ -1203,6 +1255,7 @@ class ClearProfileConfirmation(_DashboardView):
         self._actor_factory = actor_factory
         self._clock = clock
         self._on_profile_cleared = on_profile_cleared
+        self._on_updated = on_updated
         self._user_id = user_id
         button = discord.ui.Button(
             label=presentation.CLEAR_PROFILE,
@@ -1235,6 +1288,8 @@ class ClearProfileConfirmation(_DashboardView):
             updated_at=self._clock(),
         )
         await interaction.delete_original_response()
+        if self._on_updated is not None:
+            await self._on_updated()
 
 
 class TeamBrowser(_DashboardView):
@@ -1341,7 +1396,7 @@ class TeamBrowser(_DashboardView):
 
     async def _back(self, interaction: discord.Interaction) -> None:
         actor = self._actor_factory(interaction)
-        content = await self._back_view._render_state(actor.user_id)
+        content = await self._back_view.render_content(actor.user_id)
         await interaction.response.edit_message(
             content=content,
             view=self._back_view,
@@ -1441,6 +1496,7 @@ class GitHubTicketsDashboard(_DashboardView):
         bot: Any = None,
         user_id: int | None = None,
         guild_name: str | None = None,
+        intro: str | None = None,
     ) -> None:
         super().__init__()
         self._support = support
@@ -1455,6 +1511,9 @@ class GitHubTicketsDashboard(_DashboardView):
         self._bot = bot
         self._user_id = user_id
         self._guild_name = guild_name
+        self._origin_interaction: discord.Interaction | None = None
+        self._dm_message: discord.Message | None = None
+        self._intro: str | None = intro
         self._link_button = discord.ui.Button(
             label=presentation.LINK_GITHUB,
             style=discord.ButtonStyle.primary,
@@ -1532,9 +1591,59 @@ class GitHubTicketsDashboard(_DashboardView):
             guild_name=self._guild_name,
         )
 
+    async def render_content(self, user_id: int) -> str:
+        summary = await self._render_state(user_id)
+        return f"{self._intro}\n\n{summary}" if self._intro else summary
+
+    def attach_dm_message(self, message: discord.Message | None) -> None:
+        self._dm_message = message
+
+    async def refresh(self, user_id: int) -> None:
+        content = await self.render_content(user_id)
+        allowed = discord.AllowedMentions.none()
+        if self._dm_message is not None and self._bot is not None:
+            try:
+                await for_bot(self._bot).run_scoped(
+                    Priority.REPLY,
+                    ("edit-message", self._dm_message.channel.id),
+                    self._dm_message.edit,
+                    content=content,
+                    view=self,
+                    allowed_mentions=allowed,
+                )
+            except discord.NotFound:
+                pass
+            except discord.HTTPException as error:
+                log.warning(
+                    "GitHub Tickets DM dashboard refresh failed (status=%s, code=%s)",
+                    getattr(error, "status", None),
+                    getattr(error, "code", None),
+                )
+        elif self._origin_interaction is not None:
+            try:
+                await for_bot(
+                    self._origin_interaction.client
+                ).run_interaction_reply(
+                    self._origin_interaction.edit_original_response,
+                    content=content,
+                    view=self,
+                    allowed_mentions=allowed,
+                )
+            except discord.NotFound:
+                pass
+            except discord.HTTPException as error:
+                if getattr(error, "code", None) in _EXPIRED_INTERACTION_CODES:
+                    return
+                log.warning(
+                    "GitHub Tickets dashboard refresh failed (status=%s, code=%s)",
+                    getattr(error, "status", None),
+                    getattr(error, "code", None),
+                )
+
     async def send(self, interaction: discord.Interaction) -> None:
         actor = self._actor_factory(interaction)
-        content = await self._render_state(actor.user_id)
+        self._origin_interaction = interaction
+        content = await self.render_content(actor.user_id)
         await interaction.response.send_message(
             content,
             view=self,
@@ -1554,18 +1663,26 @@ class GitHubTicketsDashboard(_DashboardView):
         target_bot = bot if bot is not None else self._bot
         if target_bot is None:
             raise ValueError("bot is required to send DM dashboard")
-        summary = await self._render_state(user_id)
-        content = f"{intro}\n\n{summary}" if intro else summary
-        return await for_bot(target_bot).send_message(
+        if self._bot is None:
+            self._bot = target_bot
+        self._intro = intro
+        content = await self.render_content(user_id)
+        message = await for_bot(target_bot).send_message(
             priority,
             destination,
             content,
             view=self,
             allowed_mentions=discord.AllowedMentions.none(),
         )
+        self._dm_message = message
+        return message
 
     async def _link_github(self, interaction: discord.Interaction) -> None:
-        await self._start_device_flow(interaction)
+        actor = self._actor_factory(interaction)
+        await self._start_device_flow(
+            interaction,
+            on_linked=lambda: self.refresh(actor.user_id),
+        )
 
     async def _edit_profile(self, interaction: discord.Interaction) -> None:
         actor = self._actor_factory(interaction)
@@ -1578,6 +1695,7 @@ class GitHubTicketsDashboard(_DashboardView):
                 profile=profile,
                 actor_factory=self._actor_factory,
                 clock=self._clock,
+                on_updated=lambda: self.refresh(actor.user_id),
             )
         )
 
@@ -1624,6 +1742,7 @@ class GitHubTicketsDashboard(_DashboardView):
         )
 
     async def _clear_profile(self, interaction: discord.Interaction) -> None:
+        actor = self._actor_factory(interaction)
         await interaction.response.send_message(
             presentation.ARE_YOU_SURE,
             view=ClearProfileConfirmation(
@@ -1633,6 +1752,7 @@ class GitHubTicketsDashboard(_DashboardView):
                 actor_factory=self._actor_factory,
                 clock=self._clock,
                 on_profile_cleared=self._on_profile_cleared,
+                on_updated=lambda: self.refresh(actor.user_id),
                 user_id=self._user_id,
             ),
             ephemeral=True,
@@ -1746,12 +1866,13 @@ class DMGuildSelectView(_DashboardView):
             )
             return
         dashboard = self._build_dashboard(guild_id)
-        content = await dashboard._render_state(self._user_id)
+        content = await dashboard.render_content(self._user_id)
         await interaction.response.edit_message(
             content=content,
             view=dashboard,
             allowed_mentions=discord.AllowedMentions.none(),
         )
+        dashboard.attach_dm_message(interaction.message)
         self.stop()
 
 
