@@ -335,7 +335,7 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
 
                     # Ticket created via GitHub, finished on Discord, REMOVE_LABEL permanently 403s ->
                     # row stays in failed status as anti-resurrection guard!
-                    client.bump_pr(labels=("discord-ticket",))
+                    client.bump_pr(labels=("Discord Ticket",))
                     await sync.poll_labeled_pull_requests_once()
                     ticket = await store.get_active_ticket_by_pr(1, 77, 99)
                     assert ticket is not None
@@ -357,7 +357,7 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                         pr_number=99,
                         repository_full_name=client.snapshot.repository_full_name,
                         operation=mods.models.GitHubOutboxOperation.ADD_LABEL,
-                        payload="discord-ticket",
+                        payload="Discord Ticket",
                         now=clock[0],
                     )
                     for _ in range(10):
@@ -381,7 +381,7 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                     mods, Path(tmp), now
                 )
                 try:
-                    client.bump_pr(labels=("discord-ticket",))
+                    client.bump_pr(labels=("Discord Ticket",))
                     await sync.poll_labeled_pull_requests_once()
                     ticket = await store.get_active_ticket_by_pr(1, 77, 99)
                     assert ticket is not None
@@ -432,7 +432,7 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                                 review_state="commented",
                             )
                         )
-                    client.bump_pr(labels=("discord-ticket",))
+                    client.bump_pr(labels=("Discord Ticket",))
                     await sync.poll_labeled_pull_requests_once()
                     ticket = await store.get_active_ticket_by_pr(1, 77, 99)
                     assert ticket is not None
@@ -536,7 +536,7 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                         )
                     )
                     await sync.drain_outbox_once()
-                    self.assertTrue(client.snapshot.has_label("discord-ticket"))
+                    self.assertTrue(client.snapshot.has_label("Discord Ticket"))
 
                     # ProjectionNotFound during edit atomically enqueues REMOVE_LABEL!
                     projection.missing_on_edit = True
@@ -598,7 +598,7 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                     )
 
                     # M4: Two guilds share one PR and both receive title updates.
-                    client.bump_pr(labels=("discord-ticket",))
+                    client.bump_pr(labels=("Discord Ticket",))
                     await sync.poll_labeled_pull_requests_once()
                     t1 = await store.get_active_ticket_by_pr(1, 77, 99)
                     t2 = await store.get_active_ticket_by_pr(2, 77, 99)
@@ -758,9 +758,9 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(created.success)
                     await sync.drain_outbox_once()
                     self.assertEqual(len(support.operational_errors), 1)
-                    self.assertTrue(client.snapshot.has_label("discord-ticket"))
+                    self.assertTrue(client.snapshot.has_label("Discord Ticket"))
 
-                    # Removing discord-ticket on GitHub MUST still close the ticket!
+                    # Removing Discord Ticket on GitHub MUST still close the ticket!
                     client.bump_pr(labels=())
                     await sync.poll_active_tickets_once()
                     self.assertIsNone(await store.get_active_ticket_by_pr(1, 77, 99))
@@ -774,7 +774,7 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                     )
 
                     # Failed ADD_ASSIGNEE does NOT block later GitHub assignment to DevB!
-                    client.bump_pr(labels=("discord-ticket",), requested_teams=(client.org_teams[1],))
+                    client.bump_pr(labels=("Discord Ticket",), requested_teams=(client.org_teams[1],))
                     clock[0] += timedelta(minutes=5)
                     await sync.poll_labeled_pull_requests_once()
                     ticket2 = await store.get_active_ticket_by_pr(1, 77, 99)
@@ -832,7 +832,7 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                 )
                 try:
                     # #1: Private PR is rejected by /newticket and discovery.
-                    client.bump_pr(is_public=False, labels=("discord-ticket",))
+                    client.bump_pr(is_public=False, labels=("Discord Ticket",))
                     res = await coordinator.create_ticket(
                         mods.coordinator.TicketRequest(
                             guild_id=1,
@@ -848,7 +848,7 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIsNone(await store.get_active_ticket_by_pr(1, 77, 99))
 
                     # Make PR public again and discover -> #11 post-creation review claimed too.
-                    client.bump_pr(is_public=True, labels=("discord-ticket",))
+                    client.bump_pr(is_public=True, labels=("Discord Ticket",))
                     await sync.poll_labeled_pull_requests_once()
                     ticket = await store.get_active_ticket_by_pr(1, 77, 99)
                     assert ticket is not None
@@ -911,7 +911,7 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                 )
                 try:
                     # #10: Earlier approval (+5s) beats later assignment (+10s) in same poll.
-                    client.bump_pr(labels=("discord-ticket",))
+                    client.bump_pr(labels=("Discord Ticket",))
                     await sync.poll_labeled_pull_requests_once()
                     ticket = await store.get_active_ticket_by_pr(1, 77, 99)
                     assert ticket is not None

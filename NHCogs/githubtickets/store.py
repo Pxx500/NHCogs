@@ -21,6 +21,7 @@ from NHCogs.storage import (
 
 from .github_app import GitHubTeam, GitHubUser, normalize_github_search_query
 from .models import (
+    TICKET_LABEL,
     CandidateHistory,
     DuplicateTicketError,
     ExclusionReason,
@@ -2543,7 +2544,7 @@ class GitHubTicketsStore(SQLiteStore):
                 target,
                 (
                     GitHubOutboxOperation.ADD_LABEL,
-                    json.dumps("discord-ticket", separators=(",", ":"), sort_keys=True),
+                    json.dumps(TICKET_LABEL, separators=(",", ":"), sort_keys=True),
                     now,
                 ),
             )
@@ -3942,7 +3943,7 @@ class GitHubTicketsStore(SQLiteStore):
                 (guild_id, repository_id, pr_number, repo_full_name),
                 (
                     GitHubOutboxOperation.REMOVE_LABEL,
-                    json.dumps("discord-ticket", separators=(",", ":"), sort_keys=True),
+                    json.dumps(TICKET_LABEL, separators=(",", ":"), sort_keys=True),
                     now,
                 ),
             )

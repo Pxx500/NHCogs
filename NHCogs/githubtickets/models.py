@@ -4,6 +4,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
 
+TICKET_LABEL = "Discord Ticket"
+
 
 class RoutingMode(str, Enum):
     NONE = "none"

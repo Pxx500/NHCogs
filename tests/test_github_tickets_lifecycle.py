@@ -400,7 +400,7 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
                         updated_at=now,
                     )
 
-                def snap(number, *, state="open", draft=False, labels=("discord-ticket",)):
+                def snap(number, *, state="open", draft=False, labels=("Discord Ticket",)):
                     return gh.ConditionalResult(
                         True,
                         gh.PullRequestSnapshot(

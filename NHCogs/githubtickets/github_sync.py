@@ -18,6 +18,7 @@ from .github_app import (
     select_leaf_child_teams,
 )
 from .models import (
+    TICKET_LABEL,
     GitHubOutboxItem,
     GitHubOutboxOperation,
     PullRequestSyncState,
@@ -28,7 +29,6 @@ from .models import (
 from .settings import GuildSettings
 from .store import GitHubTicketsStore
 
-TICKET_LABEL = "discord-ticket"
 DEFAULT_SEARCH_POLL_SECONDS = 30.0
 DEFAULT_ACTIVE_POLL_SECONDS = 60.0
 DEFAULT_TEAM_SYNC_SECONDS = 24 * 60 * 60
@@ -494,7 +494,7 @@ class GitHubSyncService:
         await self._store.mark_outbox_failed(item.outbox_id, now)
 
     # ------------------------------------------------------------------
-    # Discovery Polling (discord-ticket label -> create Discord ticket)
+    # Discovery Polling (Discord Ticket label -> create Discord ticket)
     # ------------------------------------------------------------------
 
     async def poll_labeled_pull_requests_once(self) -> None:
