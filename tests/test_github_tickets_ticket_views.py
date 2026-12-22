@@ -20,6 +20,7 @@ def _install_discord_stub():
 
     class ButtonStyle:
         primary = "primary"
+        secondary = "secondary"
         success = "success"
         danger = "danger"
 
@@ -148,17 +149,17 @@ class TicketControlsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             [(button.label, button.style, button.custom_id) for button in open_view.children],
             [
-                ("Mark Finished", discord.ButtonStyle.success, "githubtickets:opaque-ticket-token:mark_finished"),
-                ("Claim", discord.ButtonStyle.primary, "githubtickets:opaque-ticket-token:claim"),
-                ("Decline", discord.ButtonStyle.danger, "githubtickets:opaque-ticket-token:decline"),
+                ("Assign", discord.ButtonStyle.primary, "githubtickets:opaque-ticket-token:claim"),
+                ("Decline", discord.ButtonStyle.secondary, "githubtickets:opaque-ticket-token:decline"),
+                ("Delete", discord.ButtonStyle.danger, "githubtickets:opaque-ticket-token:mark_finished"),
             ],
         )
         self.assertIsNone(claimed_view.timeout)
         self.assertEqual(
             [(button.label, button.style, button.custom_id) for button in claimed_view.children],
             [
-                ("Mark Finished", discord.ButtonStyle.success, "githubtickets:opaque-ticket-token:mark_finished"),
-                ("Unassign", discord.ButtonStyle.danger, "githubtickets:opaque-ticket-token:unassign"),
+                ("Unassign", discord.ButtonStyle.secondary, "githubtickets:opaque-ticket-token:unassign"),
+                ("Delete", discord.ButtonStyle.danger, "githubtickets:opaque-ticket-token:mark_finished"),
             ],
         )
 
@@ -179,16 +180,16 @@ class TicketControlsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             open_calls,
             [
-                ("mark_finished", "opaque-ticket-token", actor),
                 ("claim", "opaque-ticket-token", actor),
                 ("decline", "opaque-ticket-token", actor),
+                ("mark_finished", "opaque-ticket-token", actor),
             ],
         )
         self.assertEqual(
             claimed_calls,
             [
-                ("mark_finished", "opaque-ticket-token", claimed_actor),
                 ("unassign", "opaque-ticket-token", claimed_actor),
+                ("mark_finished", "opaque-ticket-token", claimed_actor),
             ],
         )
         self.assertEqual(open_actor_interactions, open_interactions)
@@ -202,7 +203,7 @@ class TicketControlsTests(unittest.IsolatedAsyncioTestCase):
         view, _actor, actor_interactions, calls = self.view(claimed=False, result=result)
         interaction = FakeInteraction()
 
-        await view.children[1].callback(interaction)
+        await view.children[0].callback(interaction)
 
         self.assertEqual([name for name, _ticket_id, _actor in calls], ["claim"])
         self.assertEqual(actor_interactions, [interaction])
@@ -221,7 +222,7 @@ class TicketControlsTests(unittest.IsolatedAsyncioTestCase):
         interaction = FakeInteraction()
 
         with self.assertLogs(ticket_views.log, level="ERROR"):
-            await view.children[1].callback(interaction)
+            await view.children[0].callback(interaction)
 
         view._support.report_operational_error.assert_awaited_once()
         self.assertEqual(view._support.report_operational_error.await_args.kwargs["guild_id"], 10)
