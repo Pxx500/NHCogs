@@ -511,6 +511,7 @@ def configuration_overview(
     invite_channel: str | None = None,
     invite_ping: str | None = None,
     participant_roles: Sequence[str],
+    onboarding_dm: bool = False,
     teams: Sequence[str],
     excluded_teams: Sequence[str] = (),
     max_pings: int,
@@ -543,6 +544,11 @@ def configuration_overview(
         if participant_roles
         else catalog_text("githubtickets.configuration_overview.none")
     )
+    onboarding_status = (
+        catalog_text("githubtickets.configuration_overview.onboarding_dm_enabled")
+        if onboarding_dm
+        else catalog_text("githubtickets.configuration_overview.onboarding_dm_disabled")
+    )
     team_text = (
         ", ".join(teams)
         if teams
@@ -563,6 +569,10 @@ def configuration_overview(
             invite_ping=invite_ping_text,
         ),
         catalog_text("githubtickets.configuration_overview.participant_roles", roles=roles),
+        catalog_text(
+            "githubtickets.configuration_overview.onboarding_dm",
+            status=onboarding_status,
+        ),
         catalog_text(
             "githubtickets.configuration_overview.review_teams", team_text=team_text
         ),

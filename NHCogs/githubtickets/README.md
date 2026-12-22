@@ -92,9 +92,9 @@ The available ping behaviors are:
 
 ### Manage your developer profile
 
-`/developerprofile`
+`/developerprofile` (or **Developer Profile** in the DM menu)
 
-Opens an ephemeral dashboard showing the participant's current GitHub link status, synced review teams, and enabled ping notifications, where they can:
+Opens an ephemeral dashboard (or a direct message dashboard when opened from the DM menu or an onboarding DM) showing the participant's current GitHub link status, synced review teams, and enabled ping notifications, where they can:
 
 - **Link GitHub** (shown as **Verify GitHub** for an unverified link and **Change GitHub** for a verified link) to verify and link their GitHub account through GitHub App Device Flow (the bot shows a short one-time code and an **Open GitHub** link button, then binds the authenticated account's numeric GitHub user ID once approved on GitHub). Existing unverified profiles from before schema v5 remain intact and are shown as `(unverified)` until verified. When a user verifies ownership of a GitHub account that is currently linked to an unverified profile on the same server, the verified link automatically reclaims that GitHub account (removing the old profile if its automatic pings are disabled, or clearing only its GitHub fields otherwise, and clearing pending invite requests for that account). Verified links cannot be reclaimed. If an invite channel is configured and the verified account is not yet a member of the configured GitHub organization, the bot offers an optional ephemeral button to request an organization invite from moderators
 - **Ping Settings** to customize ping notifications (multi-select for automatic review assignments, PR approvals and change requests, PR review comments, and author pushes on claimed PRs) without altering the linked GitHub account
@@ -102,6 +102,8 @@ Opens an ephemeral dashboard showing the participant's current GitHub link statu
 - **Browse Teams** to browse synced review teams and their linked Discord members
 - **Find by GitHub username** to find Discord members by GitHub username using flexible matching (handles `@` prefixes, GitHub profile URLs, prefix/substring matches, and close typos)
 - **Clear Profile** to remove their profile after confirmation (saving an empty profile removes its stored row)
+
+Participants who message the bot in DMs receive a **Developer Profile** button in the shared DM menu (alongside **Report** when reports are active). Active report drafts still take precedence over the menu. Participants eligible on more than one server see a server picker before the dashboard opens. Every DM dashboard action re-checks live server membership and participant eligibility.
 
 ### View another developer profile
 
@@ -126,6 +128,7 @@ In a channel visible to `@everyone`, configuration values are not read. The over
 | `[p]githubtickets logchannel [channel\|clear]` | Show, set, or clear the log channel |
 | `[p]githubtickets invite` | Show organization invite-request configuration and commands |
 | `[p]githubtickets role` | Show participant-role configuration and commands |
+| `[p]githubtickets onboardingdm [on\|off]` | Show or toggle onboarding DMs when members receive a participant role |
 | `[p]githubtickets team` | Show GitHub review-team sync configuration and commands |
 | `[p]githubtickets maxpings <count>` | Set the maximum number of pings per ticket |
 | `[p]githubtickets timing` | Show routing timing configuration and commands |
@@ -166,6 +169,16 @@ Each replacement gets new controls and an empty thread. The bot preserves the au
 | `[p]githubtickets role remove <role>` | Remove a configured participant role |
 
 Members with Manage Messages always count as participants. Losing a participant role does not cancel an existing assignment, but it prevents new participant-only actions unless the member is the ticket's direct target.
+
+## Onboarding DMs
+
+| Command | Description |
+|---|---|
+| `[p]githubtickets onboardingdm [on\|off]` | Show or toggle onboarding DMs sent when a member gains a participant role |
+
+Onboarding DMs are disabled by default. When enabled, any non-bot member without a verified GitHub account who receives their first configured participant role receives a DM with the Developer Profile dashboard so they can verify their GitHub account and choose ping notifications right away. Closed DMs are ignored silently.
+
+When enabling onboarding DMs while existing unverified participants are present, the bot prompts the invoking moderator to confirm a one-time backfill send or skip it. Only the invoking moderator with Manage Messages can confirm, and only one backfill can run per server at a time. When finished, the prompt updates with counts of sent, DM-closed, skipped, and failed deliveries.
 
 ## GitHub review teams
 

@@ -218,6 +218,7 @@ class GitHubTicketsPresentationTests(unittest.TestCase):
             "Invite channel: Not set\n"
             "Invite ping: None\n"
             "Participant roles: @GT:NH Devs, @GT:NH Contributor\n"
+            "Onboarding DMs: Disabled\n"
             "Review teams: Rendering Review, ASM / Mixins Review, Performance Review\n"
             "Excluded teams: Game Balance Leads\n"
             "Maximum pings: 3\n"
@@ -255,6 +256,7 @@ class GitHubTicketsPresentationTests(unittest.TestCase):
         self.assertIn("Ticket channel: Not set", overview)
         self.assertIn("Log channel: Not set", overview)
         self.assertIn("Participant roles: None", overview)
+        self.assertIn("Onboarding DMs: Disabled", overview)
         self.assertIn("Review teams: None", overview)
         self.assertIn("Maximum pings: 0", overview)
 

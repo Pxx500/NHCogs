@@ -47,6 +47,7 @@ class GitHubTicketsSettingsTests(unittest.TestCase):
                 "offline_response_seconds": 24 * 60 * 60,
                 "direct_response_seconds": 24 * 60 * 60,
                 "max_pings": 3,
+                "onboarding_dm": False,
             },
         )
         snapshot = settings.GuildSettings.from_mapping({})

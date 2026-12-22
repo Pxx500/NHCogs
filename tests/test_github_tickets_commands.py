@@ -14,6 +14,7 @@ COMMAND_SIGNATURES = {
     "githubtickets invite ping": "[role|member|clear]",
     "githubtickets role add": "<role>",
     "githubtickets role remove": "<role>",
+    "githubtickets onboardingdm": "[on|off]",
     "githubtickets team parent": "[slug]",
     "githubtickets team exclude": "<team>",
     "githubtickets team include": "<team>",

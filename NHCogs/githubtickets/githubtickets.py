@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from typing import Literal
 
@@ -30,9 +30,12 @@ from .credentials import (
     save_github_app_credentials,
 )
 from .dashboard import (
+    ActorFactory,
     DeviceFlowManager,
+    DMGuildSelectView,
     GitHubAppSetupView,
     GitHubTicketsDashboard,
+    OnboardingBackfillView,
     RebuildConfirmation,
     send_developer_profile,
     send_new_ticket_modal,
@@ -116,6 +119,7 @@ class GitHubTickets(commands.Cog):
         )
         self._startup_task: asyncio.Task[None] | None = None
         self._device_flows = DeviceFlowManager()
+        self._onboarding_backfills: dict[int, asyncio.Task[None]] = {}
         self._rebuild_lock = asyncio.Lock()
         self._stopping = False
         self._restoring_ticket_id: int | None = None
@@ -191,6 +195,12 @@ class GitHubTickets(commands.Cog):
             except Exception:
                 pass
         await self._device_flows.close()
+        backfill_tasks = list(self._onboarding_backfills.values())
+        self._onboarding_backfills.clear()
+        for task in backfill_tasks:
+            task.cancel()
+        if backfill_tasks:
+            await asyncio.gather(*backfill_tasks, return_exceptions=True)
         sync_service = self._github_sync
         self._github_sync = None
         if sync_service is not None:
@@ -674,6 +684,98 @@ class GitHubTickets(commands.Cog):
         await self._ensure_github_runtime(start_loops=True)
         return await self.coordinator.create_ticket(request, actor)
 
+    def eligible_dm_guilds(self, user_id: int) -> tuple[discord.Guild, ...]:
+        guilds: list[discord.Guild] = []
+        for guild in getattr(self.bot, "guilds", ()):
+            member = guild.get_member(user_id)
+            if member is None:
+                continue
+            if self._actor_for_member(int(guild.id), member).can_participate:
+                guilds.append(guild)
+        guilds.sort(key=lambda guild: (guild.name.casefold(), int(guild.id)))
+        return tuple(guilds)
+
+    def _actor_factory_for_guild(self, guild_id: int) -> ActorFactory:
+        def factory(interaction: discord.Interaction) -> TicketActor:
+            user_id = int(interaction.user.id)
+            member = self._cached_member(guild_id, user_id)
+            if member is None:
+                return TicketActor(user_id, False, False)
+            return self._actor_for_member(guild_id, member)
+
+        return factory
+
+    def _build_dashboard(
+        self,
+        guild_id: int,
+        *,
+        actor_factory: ActorFactory | None = None,
+        user_id: int | None = None,
+    ) -> GitHubTicketsDashboard:
+        resolved_actor_factory = actor_factory or self._actor_from_interaction
+        return GitHubTicketsDashboard(
+            self.store,
+            self.support,
+            guild_id=guild_id,
+            actor_factory=resolved_actor_factory,
+            member_lookup=lambda member_id: self._cached_member(guild_id, member_id),
+            member_actor_factory=lambda member: self._actor_for_member(
+                guild_id, member
+            ),
+            start_device_flow=lambda flow_interaction: self._device_flows.start(
+                flow_interaction,
+                guild_id=guild_id,
+                store=self.store,
+                support=self.support,
+                actor_factory=resolved_actor_factory,
+                get_github_client=self._get_github_client,
+                check_org_invite_eligibility=lambda uid, gh_id, gh_login: (
+                    self._check_org_invite_eligibility(guild_id, uid, gh_id, gh_login)
+                ),
+                send_org_invite_request=lambda uid, gh_id, gh_login, org: (
+                    self._send_org_invite_request(guild_id, uid, gh_id, gh_login, org)
+                ),
+            ),
+            on_profile_cleared=self._device_flows.cancel,
+            bot=self.bot,
+            user_id=user_id,
+        )
+
+    async def open_dm_profile_menu(
+        self,
+        channel,
+        user_id: int,
+        guilds: Sequence[discord.Guild],
+    ) -> None:
+        if len(guilds) == 1:
+            guild_id = int(guilds[0].id)
+            dashboard = self._build_dashboard(
+                guild_id,
+                actor_factory=self._actor_factory_for_guild(guild_id),
+                user_id=user_id,
+            )
+            await dashboard.send_dm(channel, user_id, priority=Priority.REPLY)
+            return
+        if len(guilds) > 1:
+            picker = DMGuildSelectView(
+                self.support,
+                user_id=user_id,
+                guilds=guilds,
+                is_eligible=self._is_eligible_member,
+                build_dashboard=lambda guild_id: self._build_dashboard(
+                    guild_id,
+                    actor_factory=self._actor_factory_for_guild(guild_id),
+                    user_id=user_id,
+                ),
+            )
+            await for_bot(self.bot).send_message(
+                Priority.REPLY,
+                channel,
+                catalog_text("githubtickets.dm.choose_server"),
+                view=picker,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+
     @discord.app_commands.guild_only()
     async def _open_profile_dashboard(
         self,
@@ -688,35 +790,7 @@ class GitHubTickets(commands.Cog):
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
-        await GitHubTicketsDashboard(
-            self.store,
-            self.support,
-            guild_id=guild_id,
-            actor_factory=self._actor_from_interaction,
-            member_lookup=lambda user_id: self._cached_member(guild_id, user_id),
-            member_actor_factory=lambda member: self._actor_for_member(
-                guild_id, member
-            ),
-            start_device_flow=lambda flow_interaction: self._device_flows.start(
-                flow_interaction,
-                guild_id=guild_id,
-                store=self.store,
-                support=self.support,
-                actor_factory=self._actor_from_interaction,
-                get_github_client=self._get_github_client,
-                check_org_invite_eligibility=lambda user_id, gh_id, gh_login: (
-                    self._check_org_invite_eligibility(
-                        guild_id, user_id, gh_id, gh_login
-                    )
-                ),
-                send_org_invite_request=lambda user_id, gh_id, gh_login, org: (
-                    self._send_org_invite_request(
-                        guild_id, user_id, gh_id, gh_login, org
-                    )
-                ),
-            ),
-            on_profile_cleared=self._device_flows.cancel,
-        ).send(interaction)
+        await self._build_dashboard(guild_id).send(interaction)
 
     @discord.app_commands.guild_only()
     async def _safe_open_new_ticket(self, interaction: discord.Interaction) -> None:
@@ -1127,6 +1201,158 @@ class GitHubTickets(commands.Cog):
         )
 
     @commands.Cog.listener()
+    async def on_member_update(
+        self,
+        before: discord.Member,
+        after: discord.Member,
+    ) -> None:
+        guild = getattr(after, "guild", None)
+        if self._stopping or after.bot or guild is None:
+            return
+        guild_id = int(guild.id)
+        participant_roles = self._participant_roles.get(guild_id, frozenset())
+        if not participant_roles:
+            return
+        before_ids = {int(role.id) for role in getattr(before, "roles", ())}
+        after_ids = {int(role.id) for role in getattr(after, "roles", ())}
+        if (before_ids & participant_roles) or not (after_ids & participant_roles):
+            return
+        guild_settings = await self._get_guild_settings(guild_id)
+        if not guild_settings.onboarding_dm or self._stopping:
+            return
+        profile = await self.store.get_profile(guild_id, int(after.id))
+        if profile is not None and profile.github_verified:
+            return
+        if self._stopping:
+            return
+        await self._send_onboarding_dm(guild, after)
+
+    async def _send_onboarding_dm(
+        self,
+        guild: discord.Guild,
+        member: discord.Member,
+    ) -> str:
+        guild_id = int(guild.id)
+        member_id = int(member.id)
+        dashboard = self._build_dashboard(
+            guild_id,
+            actor_factory=self._actor_factory_for_guild(guild_id),
+            user_id=member_id,
+        )
+        intro = catalog_text("githubtickets.onboarding.dm_intro", guild=guild.name)
+        try:
+            await dashboard.send_dm(
+                member,
+                member_id,
+                intro=intro,
+                priority=Priority.BACKGROUND,
+            )
+        except discord.Forbidden:
+            return "blocked"
+        except discord.HTTPException as error:
+            log.warning(
+                "GitHub Tickets onboarding DM failed (guild=%s, status=%s, code=%s)",
+                guild_id,
+                getattr(error, "status", None),
+                getattr(error, "code", None),
+            )
+            return "failed"
+        return "sent"
+
+    def _onboarding_backfill_active(self, guild_id: int) -> bool:
+        task = self._onboarding_backfills.get(guild_id)
+        return task is not None and not task.done()
+
+    async def _run_onboarding_backfill(
+        self,
+        guild_id: int,
+        member_ids: tuple[int, ...],
+        message: discord.Message | None,
+        ready: asyncio.Event,
+    ) -> None:
+        try:
+            await ready.wait()
+            sent = 0
+            blocked = 0
+            skipped = 0
+            failed = 0
+            no_mentions = discord.AllowedMentions.none()
+            for index, member_id in enumerate(member_ids):
+                if index > 0 and index % 25 == 0:
+                    await asyncio.sleep(0)
+                if self._stopping:
+                    return
+                guild = self.bot.get_guild(guild_id)
+                member = guild.get_member(member_id) if guild is not None else None
+                participant_roles = self._participant_roles.get(guild_id, frozenset())
+                if (
+                    guild is None
+                    or member is None
+                    or getattr(member, "bot", False)
+                    or not participant_roles
+                    or not (
+                        {int(role.id) for role in getattr(member, "roles", ())}
+                        & participant_roles
+                    )
+                ):
+                    skipped += 1
+                    continue
+                profile = await self.store.get_profile(guild_id, member_id)
+                if profile is not None and profile.github_verified:
+                    skipped += 1
+                    continue
+                outcome = await self._send_onboarding_dm(guild, member)
+                if outcome == "sent":
+                    sent += 1
+                elif outcome == "blocked":
+                    blocked += 1
+                else:
+                    failed += 1
+            if self._stopping or message is None:
+                return
+            result_text = catalog_text(
+                "githubtickets.onboarding.backfill_result",
+                sent=sent,
+                blocked=blocked,
+                skipped=skipped,
+                failed=failed,
+            )
+            try:
+                await for_bot(self.bot).run_scoped(
+                    Priority.REPLY,
+                    ("edit-message", message.channel.id),
+                    message.edit,
+                    content=result_text,
+                    view=None,
+                    allowed_mentions=no_mentions,
+                )
+            except discord.HTTPException as error:
+                log.warning(
+                    "GitHub Tickets onboarding backfill result edit failed (guild=%s, status=%s, code=%s)",
+                    guild_id,
+                    getattr(error, "status", None),
+                    getattr(error, "code", None),
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            log.exception(
+                "GitHub Tickets onboarding backfill failed for guild %s", guild_id
+            )
+            await self.support.report_operational_error(
+                guild_id=guild_id,
+                source="GitHubTickets",
+                action="onboarding DM backfill",
+                error=error,
+                channel_id=(
+                    getattr(getattr(message, "channel", None), "id", None)
+                    if message is not None
+                    else None
+                ),
+                message_id=getattr(message, "id", None),
+            )
+
+    @commands.Cog.listener()
     async def on_member_remove(self, member: discord.Member) -> None:
         try:
             await self._device_flows.cancel(int(member.guild.id), int(member.id))
@@ -1418,6 +1644,7 @@ class GitHubTickets(commands.Cog):
             participant_roles=tuple(
                 f"<@&{role_id}>" for role_id in guild_settings.participant_role_ids
             ),
+            onboarding_dm=guild_settings.onboarding_dm,
             teams=active_teams,
             excluded_teams=excluded_teams,
             max_pings=guild_settings.max_pings,
@@ -1913,6 +2140,152 @@ class GitHubTickets(commands.Cog):
             if team.slug.casefold() == target or team.name.casefold() == target:
                 return team
         return None
+
+    async def _collect_onboarding_candidates(
+        self, guild: discord.Guild
+    ) -> tuple[int, ...]:
+        guild_id = int(guild.id)
+        participant_roles = self._participant_roles.get(guild_id, frozenset())
+        if not participant_roles:
+            return ()
+        profiles_by_id = {
+            profile.user_id: profile
+            for profile in await self.store.list_profiles(guild_id)
+        }
+        candidate_ids: list[int] = []
+        for index, member in enumerate(tuple(getattr(guild, "members", ()))):
+            if index > 0 and index % 50 == 0:
+                await asyncio.sleep(0)
+            if getattr(member, "bot", False):
+                continue
+            role_ids = {int(role.id) for role in getattr(member, "roles", ())}
+            if not (role_ids & participant_roles):
+                continue
+            profile = profiles_by_id.get(int(member.id))
+            if profile is not None and profile.github_verified:
+                continue
+            candidate_ids.append(int(member.id))
+        return tuple(candidate_ids)
+
+    @githubtickets.command(name="onboardingdm", usage="[on|off]")
+    @message_doc("githubtickets.help.githubtickets_onboardingdm")
+    async def githubtickets_onboardingdm(
+        self,
+        ctx: commands.Context,
+        state: str | None = None,
+    ) -> None:
+        prefix = getattr(ctx, "clean_prefix", "[p]")
+        guild_id = int(ctx.guild.id)
+        no_mentions = discord.AllowedMentions.none()
+        if state is None:
+            guild_settings = await self._get_guild_settings(guild_id)
+            status = (
+                catalog_text("githubtickets.configuration_overview.onboarding_dm_enabled")
+                if guild_settings.onboarding_dm
+                else catalog_text("githubtickets.configuration_overview.onboarding_dm_disabled")
+            )
+            await send_reply(
+                ctx,
+                catalog_text(
+                    "githubtickets.onboarding.status",
+                    status=status,
+                    prefix=prefix,
+                ),
+                allowed_mentions=no_mentions,
+            )
+            return
+        normalized = state.strip().casefold()
+        if normalized not in ("on", "off"):
+            await send_reply(
+                ctx,
+                catalog_text("githubtickets.onboarding.usage", prefix=prefix),
+                allowed_mentions=no_mentions,
+            )
+            return
+        if normalized == "off":
+            await self.config.guild(ctx.guild).onboarding_dm.set(False)
+            active = self._onboarding_backfills.pop(guild_id, None)
+            if active is not None and not active.done():
+                active.cancel()
+            await send_reply(
+                ctx,
+                catalog_text("githubtickets.onboarding.disabled"),
+                allowed_mentions=no_mentions,
+            )
+            return
+        await self.config.guild(ctx.guild).onboarding_dm.set(True)
+        if self._onboarding_backfill_active(guild_id):
+            await send_reply(
+                ctx,
+                catalog_text("githubtickets.onboarding.backfill_already_running"),
+                allowed_mentions=no_mentions,
+            )
+            return
+        member_ids = await self._collect_onboarding_candidates(ctx.guild)
+        if not member_ids:
+            await send_reply(
+                ctx,
+                catalog_text("githubtickets.onboarding.enabled"),
+                allowed_mentions=no_mentions,
+            )
+            return
+
+        async def start_backfill(interaction: discord.Interaction) -> None:
+            if self._stopping:
+                return
+            if self._onboarding_backfill_active(guild_id):
+                await interaction.response.edit_message(
+                    content=catalog_text(
+                        "githubtickets.onboarding.backfill_already_running"
+                    ),
+                    view=None,
+                    allowed_mentions=no_mentions,
+                )
+                return
+            ready = asyncio.Event()
+            task = asyncio.create_task(
+                self._run_onboarding_backfill(
+                    guild_id, member_ids, interaction.message, ready
+                ),
+                name=f"github-onboarding-backfill-{guild_id}",
+            )
+            self._onboarding_backfills[guild_id] = task
+
+            def _cleanup(completed: asyncio.Task[None]) -> None:
+                if self._onboarding_backfills.get(guild_id) is completed:
+                    self._onboarding_backfills.pop(guild_id, None)
+
+            task.add_done_callback(_cleanup)
+            try:
+                await interaction.response.edit_message(
+                    content=catalog_text(
+                        "githubtickets.onboarding.backfill_running",
+                        count=len(member_ids),
+                    ),
+                    view=None,
+                    allowed_mentions=no_mentions,
+                )
+            except Exception:
+                self._onboarding_backfills.pop(guild_id, None)
+                task.cancel()
+                raise
+            ready.set()
+
+        await send_reply(
+            ctx,
+            catalog_text(
+                "githubtickets.onboarding.backfill_prompt",
+                count=len(member_ids),
+            ),
+            view=OnboardingBackfillView(
+                self.support,
+                guild_id=guild_id,
+                owner_id=int(ctx.author.id),
+                count=len(member_ids),
+                on_confirm=start_backfill,
+            ),
+            allowed_mentions=no_mentions,
+        )
 
     @githubtickets.command(name="maxpings")
     @message_doc("githubtickets.help.githubtickets_maxpings")
