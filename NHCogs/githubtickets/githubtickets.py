@@ -847,7 +847,6 @@ class GitHubTickets(commands.Cog):
             claim=self._claim_ticket,
             decline=self._decline_ticket,
             unassign=self._unassign_ticket,
-            mark_finished=self._finish_ticket,
         )
 
     async def _ticket_action(self, action, public_token: str, actor: TicketActor):

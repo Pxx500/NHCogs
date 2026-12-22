@@ -118,7 +118,6 @@ class TicketControlsTests(unittest.IsolatedAsyncioTestCase):
             "claim": action("claim"),
             "decline": action("decline"),
             "unassign": action("unassign"),
-            "mark_finished": action("mark_finished"),
         }
 
     def view(self, *, claimed, result=None):
@@ -151,7 +150,6 @@ class TicketControlsTests(unittest.IsolatedAsyncioTestCase):
             [
                 ("Assign", discord.ButtonStyle.primary, "githubtickets:opaque-ticket-token:claim"),
                 ("Decline", discord.ButtonStyle.secondary, "githubtickets:opaque-ticket-token:decline"),
-                ("Delete", discord.ButtonStyle.danger, "githubtickets:opaque-ticket-token:mark_finished"),
             ],
         )
         self.assertIsNone(claimed_view.timeout)
@@ -159,7 +157,6 @@ class TicketControlsTests(unittest.IsolatedAsyncioTestCase):
             [(button.label, button.style, button.custom_id) for button in claimed_view.children],
             [
                 ("Unassign", discord.ButtonStyle.secondary, "githubtickets:opaque-ticket-token:unassign"),
-                ("Delete", discord.ButtonStyle.danger, "githubtickets:opaque-ticket-token:mark_finished"),
             ],
         )
 
@@ -182,14 +179,12 @@ class TicketControlsTests(unittest.IsolatedAsyncioTestCase):
             [
                 ("claim", "opaque-ticket-token", actor),
                 ("decline", "opaque-ticket-token", actor),
-                ("mark_finished", "opaque-ticket-token", actor),
             ],
         )
         self.assertEqual(
             claimed_calls,
             [
                 ("unassign", "opaque-ticket-token", claimed_actor),
-                ("mark_finished", "opaque-ticket-token", claimed_actor),
             ],
         )
         self.assertEqual(open_actor_interactions, open_interactions)

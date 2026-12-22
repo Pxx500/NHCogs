@@ -233,13 +233,13 @@ Lists are sorted alphabetically by Discord username and show the member mention,
 
 ## Ticket controls and two-way GitHub sync
 
-Open tickets show Assign, Decline, and Delete. Claimed tickets show Unassign and Delete.
+Open tickets show Assign and Decline. Claimed tickets show Unassign.
 
 A pinged target is only being asked to review. The main ticket shows Reviewer only after that person or another participant successfully assigns themselves to the ticket.
 
 - A participant, a member with Manage Messages, or the selected direct reviewer can assign or decline an open ticket
 - The assignee or a member with Manage Messages can unassign a claimed ticket
-- The ticket author, assignee, or a member with Manage Messages can delete a ticket
+- Closing, merging, converting to draft, or removing the `Discord Ticket` label on GitHub removes the Discord ticket automatically, and moderators can also delete the ticket message or thread directly on Discord
 - Declining or unassigning excludes that member from future pings for the same ticket
 - Ticket activity postpones only automatic pings by the configured protection period
 
@@ -250,7 +250,7 @@ All GitHub writes go through a durable SQLite outbox with automatic retry and ba
 - Creating a ticket via `/newticket` adds the `Discord Ticket` label and requests any selected review teams not already requested on the PR
 - Assigning a ticket on Discord adds the reviewer's linked GitHub account as a PR assignee (without sending native GitHub user review requests)
 - Unassigning a ticket on Discord removes the reviewer's linked GitHub account from PR assignees
-- Deleting a ticket on Discord (via Delete or by deleting its Discord message or thread) removes the `Discord Ticket` label from the PR
+- Deleting a ticket message or thread on Discord removes the ticket from the database and removes the `Discord Ticket` label from the PR
 
 ### Inbound sync (GitHub to Discord)
 
