@@ -54,13 +54,12 @@ The bot needs these permissions in the ticket channel:
 - Manage Threads
 - Manage Messages to remove ticket posts from a previous bot
 
-Configure at least one participant role, the ticket channel, and the GitHub App credentials before normal use. The log channel is optional. Review teams are synchronized automatically from the configured parent team (`developers` by default).
+Configure at least one participant role, the ticket channel, and the GitHub App credentials before normal use. Review teams are synchronized automatically from the configured parent team (`developers` by default).
 
 ```ini
 [p]githubtickets role add @GTNH-Devs
 [p]githubtickets role add @GTNH-Contributors
 [p]githubtickets channel #github-tickets
-[p]githubtickets logchannel #github-ticket-logs
 [p]githubtickets team sync
 [p]githubtickets team exclude Game Balance Leads
 ```
@@ -125,7 +124,6 @@ In a channel visible to `@everyone`, configuration values are not read. The over
 | `[p]githubtickets setupapp` | Configure or clear the GitHub App connection (bot owner only) |
 | `[p]githubtickets rebuild` | Confirm replacement of active tickets posted by a previous bot |
 | `[p]githubtickets channel [channel\|clear]` | Show, set, or clear the ticket channel |
-| `[p]githubtickets logchannel [channel\|clear]` | Show, set, or clear the log channel |
 | `[p]githubtickets invite` | Show organization invite-request configuration and commands |
 | `[p]githubtickets role` | Show participant-role configuration and commands |
 | `[p]githubtickets onboardingdm [on\|off]` | Show or toggle onboarding DMs when members receive a participant role |
@@ -134,14 +132,11 @@ In a channel visible to `@everyone`, configuration values are not read. The over
 | `[p]githubtickets timing` | Show routing timing configuration and commands |
 | `[p]githubtickets profile` | Show developer-profile maintenance commands |
 
-## Ticket and log channels
+## Ticket channel
 
 | Command | Description |
 |---|---|
 | `[p]githubtickets channel [channel\|clear]` | Show, set, or clear the text channel where tickets are published |
-| `[p]githubtickets logchannel [channel\|clear]` | Show, set, or clear the channel that records completed tickets |
-
-Manual and automatic completions use the same optional log channel. The bot is listed as the finisher for automatic cleanup. A missing log channel or failed log send never blocks completion.
 
 ## Organization invite requests
 
@@ -282,10 +277,10 @@ After bot downtime, the poller silently catches up with current GitHub state and
 
 ### Cleanup and data handling
 
-Manual and automatic completion immediately remove the local PR content, participant attribution, routing, ping history, exclusions, and ticket-team links. Developer profiles, linked GitHub accounts, and notification preferences remain. Deleting the Discord message and thread then removes the remaining technical cleanup record. If Discord cleanup fails, only location IDs and retry metadata remain in the finishing record for a later attempt. When a configured log channel is available, the completion log remains on Discord with the PR title and URL and the finisher, author, and reviewer details.
+Manual and automatic completion immediately remove the local PR content, participant attribution, routing, ping history, exclusions, and ticket-team links. Developer profiles, linked GitHub accounts, and notification preferences remain. Deleting the Discord message and thread then removes the remaining technical cleanup record. If Discord cleanup fails, only location IDs and retry metadata remain in the finishing record for a later attempt.
 
 Deleting the ticket message or its thread also removes the ticket and queues removal of the `Discord Ticket` label on GitHub. The bot uses saved Discord IDs for normal updates and does not fetch messages merely to check whether they still exist.
 
-Profile dashboards and public profile lookups are ephemeral. Moderator ping reports are sent to the private channel where the command was invoked. The ticket channel and optional completed-ticket log channel are the other normal non-ephemeral surfaces created by this cog.
+Profile dashboards and public profile lookups are ephemeral. Moderator ping reports are sent to the private channel where the command was invoked. The ticket channel is the other normal non-ephemeral surface created by this cog.
 
 Technical failures are sent to the shared maintainer destination configured with `!nhcogs errors`. GitHubTickets keeps its ticket state, synced teams, outbox, and retry schedules in its own SQLite database. User-facing interaction failures contain a short generic message.

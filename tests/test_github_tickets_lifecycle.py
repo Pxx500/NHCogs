@@ -117,19 +117,6 @@ class CachedThread:
         self.delete_calls += 1
 
 
-class CachedLogChannel:
-    id = 60
-
-    def __init__(self, *, error=None):
-        self.send_calls = []
-        self.error = error
-
-    async def send(self, content, **kwargs):
-        self.send_calls.append((content, kwargs))
-        if self.error is not None:
-            raise self.error
-
-
 class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
     async def test_ticket_error_without_guild_is_not_broadcast(self):
         with TemporaryDirectory() as directory:
@@ -443,7 +430,6 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 )
                 cog.projection.delete_message = mock.AsyncMock()
                 cog.projection.delete_thread = mock.AsyncMock()
-                cog._log_finished_ticket = mock.AsyncMock()
                 sync_service = modules.github_sync.GitHubSyncService(
                     cog.store,
                     client,
@@ -452,7 +438,6 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
                     get_guild_ids=lambda: (10,),
                     get_settings=cog._get_guild_settings,
                     is_eligible_member=lambda _g, _u: True,
-                    on_ticket_finished=cog._log_auto_finished_ticket,
                     clock=lambda: now,
                 )
                 await sync_service.poll_active_tickets_once()
@@ -460,7 +445,6 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
                     [t.message_id for t in await cog.store.list_active_tickets()],
                     [100, 102],
                 )
-                self.assertEqual(cog._log_finished_ticket.await_count, 3)
             finally:
                 await cog.cog_unload()
 
@@ -1014,7 +998,6 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
             cog = modules.githubtickets.GitHubTickets(bot, mock.Mock(report_operational_error=mock.AsyncMock(), report_global_error=mock.AsyncMock(), handle_command_error=mock.AsyncMock()))
             guild_config = cog.config.guild_from_id(10)
             await guild_config.set_raw("ticket_channel_id", value=20)
-            await guild_config.set_raw("log_channel_id", value=20)
             await guild_config.set_raw("participant_role_ids", value=[99, 100])
             await cog.cog_load()
             now = datetime.now(timezone.utc)
@@ -1063,7 +1046,6 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
                     SimpleNamespace(id=20, guild=guild)
                 )
                 self.assertIsNone(await guild_config.get_raw("ticket_channel_id"))
-                self.assertIsNone(await guild_config.get_raw("log_channel_id"))
                 self.assertIsNone(await cog.store.get_ticket(ticket.ticket_id))
                 self.assertIsNotNone(await cog.store.get_profile(10, 200))
 
@@ -1077,12 +1059,12 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await cog.cog_unload()
 
-    async def test_deleted_log_channel_is_cleared_even_when_ticket_cleanup_fails(self):
+    async def test_deleted_ticket_channel_is_cleared_even_when_ticket_cleanup_fails(self):
         with isolated_githubtickets_modules(self.data_path) as modules:
             bot = FakeBot(ready=False)
             cog = modules.githubtickets.GitHubTickets(bot, mock.Mock(report_operational_error=mock.AsyncMock(), report_global_error=mock.AsyncMock(), handle_command_error=mock.AsyncMock()))
             guild_config = cog.config.guild_from_id(10)
-            await guild_config.set_raw("log_channel_id", value=20)
+            await guild_config.set_raw("ticket_channel_id", value=20)
             await cog.cog_load()
 
             async def fail_cleanup(_guild_id, _channel_id):
@@ -1094,7 +1076,7 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
                     await cog._handle_guild_channel_delete(
                         SimpleNamespace(id=20, guild=SimpleNamespace(id=10))
                     )
-                self.assertIsNone(await guild_config.get_raw("log_channel_id"))
+                self.assertIsNone(await guild_config.get_raw("ticket_channel_id"))
             finally:
                 await cog.cog_unload()
 
@@ -1133,198 +1115,6 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(await cog.store.get_ticket(created.ticket_id))
             finally:
                 await cog.cog_unload()
-
-    async def test_mark_finished_writes_the_exact_best_effort_audit_log(self):
-        with isolated_githubtickets_modules(self.data_path) as modules:
-            bot = FakeBot(ready=False)
-            cog = modules.githubtickets.GitHubTickets(bot, mock.Mock(report_operational_error=mock.AsyncMock(), report_global_error=mock.AsyncMock(), handle_command_error=mock.AsyncMock()))
-            await cog.cog_load()
-            now = datetime.now(timezone.utc)
-            created = await cog.store.create_ticket(
-                modules.models.NewTicket(
-                    guild_id=10,
-                    channel_id=20,
-                    author_id=30,
-                    pr_title="Improve rendering",
-                    pr_url="https://github.com/example/repository/pull/123",
-                    team_display="rendering",
-                    routing_mode=modules.models.RoutingMode.NONE,
-                    direct_target_id=None,
-                    team_ids=(),
-                    created_at=now,
-                )
-            )
-            await cog.store.activate_ticket(
-                created.ticket_id,
-                message_id=40,
-                thread_id=50,
-                protection_until=now,
-                next_action=None,
-                next_action_at=None,
-                updated_at=now,
-            )
-            original_mark_finished = cog.coordinator.mark_finished
-
-            async def claim_then_finish(ticket_id, actor):
-                claimed = await cog.store.claim(
-                    ticket_id,
-                    assignee_id=200,
-                    protection_until=now,
-                    updated_at=now,
-                )
-                self.assertTrue(claimed)
-                return await original_mark_finished(ticket_id, actor)
-
-            cog.coordinator.mark_finished = claim_then_finish
-            log_channel = CachedLogChannel()
-            bot.channels = {
-                20: CachedChannel(),
-                50: CachedThread(),
-                60: log_channel,
-            }
-            await cog.config.guild_from_id(10).set_raw("log_channel_id", value=60)
-
-            try:
-                result = await cog._finish_ticket(
-                    created.public_token,
-                    modules.coordinator.TicketActor(
-                        user_id=30,
-                        is_participant=False,
-                        can_manage_messages=False,
-                    ),
-                )
-            finally:
-                await cog.cog_unload()
-
-            self.assertTrue(result.success)
-            self.assertEqual(
-                log_channel.send_calls[0][0],
-                "[Improve rendering](<https://github.com/example/repository/pull/123>)\n"
-                "Finished by <@30> | Author <@30> | Reviewer <@200>",
-            )
-            allowed_mentions = log_channel.send_calls[0][1]["allowed_mentions"]
-            self.assertFalse(allowed_mentions.users)
-            self.assertFalse(allowed_mentions.roles)
-            self.assertFalse(allowed_mentions.everyone)
-            self.assertEqual(bot.fetch_calls, 0)
-
-    async def test_mark_finished_logging_never_changes_the_action_result(self):
-        with isolated_githubtickets_modules(self.data_path) as modules:
-            bot = FakeBot(ready=False)
-            cog = modules.githubtickets.GitHubTickets(bot, mock.Mock(report_operational_error=mock.AsyncMock(), report_global_error=mock.AsyncMock(), handle_command_error=mock.AsyncMock()))
-            await cog.cog_load()
-            now = datetime.now(timezone.utc)
-
-            async def finish(message_id, thread_id, *, log_channel_id=None):
-                created = await cog.store.create_ticket(
-                    modules.models.NewTicket(
-                        guild_id=10,
-                        channel_id=20,
-                        author_id=30,
-                        pr_title="Small fix",
-                        pr_url="https://github.com/example/repository/pull/124",
-                        team_display="",
-                        routing_mode=modules.models.RoutingMode.NONE,
-                        direct_target_id=None,
-                        team_ids=(),
-                        created_at=now,
-                    )
-                )
-                await cog.store.activate_ticket(
-                    created.ticket_id,
-                    message_id=message_id,
-                    thread_id=thread_id,
-                    protection_until=now,
-                    next_action=None,
-                    next_action_at=None,
-                    updated_at=now,
-                )
-                if log_channel_id is None:
-                    await cog.config.guild_from_id(10).clear_raw("log_channel_id")
-                else:
-                    await cog.config.guild_from_id(10).set_raw(
-                        "log_channel_id", value=log_channel_id
-                    )
-                return await cog._finish_ticket(
-                    created.public_token,
-                    modules.coordinator.TicketActor(
-                        user_id=30,
-                        is_participant=False,
-                        can_manage_messages=False,
-                    ),
-                )
-
-            ticket_channel = CachedChannel()
-            bot.channels = {
-                20: ticket_channel,
-                50: CachedThread(),
-                51: CachedThread(),
-                52: CachedThread(),
-                61: CachedLogChannel(error=RuntimeError("send failed")),
-            }
-            try:
-                unset = await finish(40, 50)
-                cache_miss = await finish(41, 51, log_channel_id=62)
-                send_failure = await finish(42, 52, log_channel_id=61)
-            finally:
-                await cog.cog_unload()
-
-            self.assertTrue(unset.success)
-            self.assertTrue(cache_miss.success)
-            self.assertTrue(send_failure.success)
-            self.assertEqual(bot.fetch_calls, 0)
-
-    async def test_failed_mark_finished_does_not_write_an_audit_log(self):
-        with isolated_githubtickets_modules(self.data_path) as modules:
-            bot = FakeBot(ready=False)
-            cog = modules.githubtickets.GitHubTickets(bot, mock.Mock(report_operational_error=mock.AsyncMock(), report_global_error=mock.AsyncMock(), handle_command_error=mock.AsyncMock()))
-            await cog.cog_load()
-            now = datetime.now(timezone.utc)
-            created = await cog.store.create_ticket(
-                modules.models.NewTicket(
-                    guild_id=10,
-                    channel_id=20,
-                    author_id=30,
-                    pr_title="Improve rendering",
-                    pr_url="https://github.com/example/repository/pull/123",
-                    team_display="",
-                    routing_mode=modules.models.RoutingMode.NONE,
-                    direct_target_id=None,
-                    team_ids=(),
-                    created_at=now,
-                )
-            )
-            await cog.store.activate_ticket(
-                created.ticket_id,
-                message_id=40,
-                thread_id=50,
-                protection_until=now,
-                next_action=None,
-                next_action_at=None,
-                updated_at=now,
-            )
-            log_channel = CachedLogChannel()
-            bot.channels = {
-                20: CachedChannel(),
-                50: CachedThread(),
-                60: log_channel,
-            }
-            await cog.config.guild_from_id(10).set_raw("log_channel_id", value=60)
-
-            try:
-                result = await cog._finish_ticket(
-                    created.public_token,
-                    modules.coordinator.TicketActor(
-                        user_id=999,
-                        is_participant=True,
-                        can_manage_messages=False,
-                    ),
-                )
-            finally:
-                await cog.cog_unload()
-
-            self.assertFalse(result.success)
-            self.assertEqual(log_channel.send_calls, [])
 
     async def test_red_privacy_deletion_removes_authored_projection_and_reopens_assignments(self):
         with isolated_githubtickets_modules(self.data_path) as modules:

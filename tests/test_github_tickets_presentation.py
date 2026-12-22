@@ -173,21 +173,6 @@ class GitHubTicketsPresentationTests(unittest.TestCase):
         long_title = "x" * 120
         self.assertEqual(presentation.thread_name(long_title), "x" * 100)
 
-    def test_finished_ticket_log_omits_a_missing_reviewer(self):
-        presentation = load_presentation_module()
-
-        self.assertEqual(
-            presentation.finished_ticket_log(
-                title="Improve rendering",
-                url="https://github.com/example/repository/pull/123",
-                actor_id=40,
-                author_display="<@30>",
-                reviewer_id=None,
-            ),
-            "[Improve rendering](<https://github.com/example/repository/pull/123>)\n"
-            "Finished by <@40> | Author <@30>",
-        )
-
     def test_configuration_overview_uses_the_accepted_labels(self):
         presentation = load_presentation_module()
 
@@ -195,7 +180,6 @@ class GitHubTicketsPresentationTests(unittest.TestCase):
             github_organization="GTNewHorizons",
             parent_team_slug="developers",
             ticket_channel="#github-tickets",
-            log_channel="#github-ticket-logs",
             participant_roles=("@GT:NH Devs", "@GT:NH Contributor"),
             teams=("Rendering Review", "ASM / Mixins Review", "Performance Review"),
             excluded_teams=("Game Balance Leads",),
@@ -214,7 +198,6 @@ class GitHubTicketsPresentationTests(unittest.TestCase):
             "GitHub App: Connected (GTNewHorizons)\n"
             "Parent team: developers\n"
             "Ticket channel: #github-tickets\n"
-            "Log channel: #github-ticket-logs\n"
             "Invite channel: Not set\n"
             "Invite ping: None\n"
             "Participant roles: @GT:NH Devs, @GT:NH Contributor\n"
@@ -238,7 +221,6 @@ class GitHubTicketsPresentationTests(unittest.TestCase):
             github_organization=None,
             parent_team_slug="developers",
             ticket_channel=None,
-            log_channel=None,
             participant_roles=(),
             teams=(),
             max_pings=0,
@@ -254,7 +236,6 @@ class GitHubTicketsPresentationTests(unittest.TestCase):
         self.assertIn("GitHub App: Not configured", overview)
         self.assertIn("Parent team: developers", overview)
         self.assertIn("Ticket channel: Not set", overview)
-        self.assertIn("Log channel: Not set", overview)
         self.assertIn("Participant roles: None", overview)
         self.assertIn("Onboarding DMs: Disabled", overview)
         self.assertIn("Review teams: None", overview)
@@ -266,7 +247,6 @@ class GitHubTicketsPresentationTests(unittest.TestCase):
             github_organization="GTNewHorizons",
             parent_team_slug="developers",
             ticket_channel="#github-tickets",
-            log_channel="#github-ticket-logs",
             participant_roles=tuple(f"@role-{index}-" + "x" * 80 for index in range(50)),
             teams=tuple(f"team-{index}-" + "x" * 80 for index in range(25)),
             max_pings=3,

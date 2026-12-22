@@ -278,7 +278,6 @@ class GitHubTickets(commands.Cog):
             get_guild_ids=self._guild_ids,
             get_settings=self._get_guild_settings,
             is_eligible_member=self._is_eligible_member,
-            on_ticket_finished=self._log_auto_finished_ticket,
             send_activity_ping=self.projection.send_thread_activity_ping,
         )
         self._github_client = client
@@ -946,54 +945,7 @@ class GitHubTickets(commands.Cog):
         ticket = await self.store.get_ticket_by_public_token(public_token)
         if ticket is None:
             return TicketResult(False, presentation.TICKET_NOT_ACTIVE)
-        result = await self.coordinator.mark_finished(ticket.ticket_id, actor)
-        if result.success and result.finished_ticket is not None:
-            await self._log_finished_ticket(result.finished_ticket, actor.user_id)
-        return result
-
-    async def _log_auto_finished_ticket(self, ticket: Ticket) -> None:
-        bot_user = getattr(self.bot, "user", None)
-        if bot_user is not None:
-            await self._log_finished_ticket(ticket, int(bot_user.id))
-
-    async def _log_finished_ticket(self, ticket: Ticket, actor_id: int) -> None:
-        try:
-            guild_settings = await self._get_guild_settings(ticket.guild_id)
-            if guild_settings.log_channel_id is None:
-                return
-            channel = self.bot.get_channel(guild_settings.log_channel_id)
-            if channel is None:
-                return
-            if ticket.author_id is not None:
-                author_display = f"<@{ticket.author_id}>"
-            elif ticket.github_author_login:
-                author_display = discord.utils.escape_mentions(
-                    discord.utils.escape_markdown(ticket.github_author_login)
-                )
-            else:
-                author_display = presentation.UNKNOWN_AUTHOR
-            await for_bot(self.bot).send_message(
-                Priority.BACKGROUND,
-                channel,
-                presentation.finished_ticket_log(
-                    title=ticket.pr_title,
-                    url=ticket.pr_url,
-                    actor_id=actor_id,
-                    author_display=author_display,
-                    reviewer_id=ticket.assignee_id,
-                ),
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-        except asyncio.CancelledError:
-            raise
-        except Exception as error:
-            await self.support.report_operational_error(
-                guild_id=ticket.guild_id,
-                source="GitHubTickets",
-                action="finished ticket log",
-                error=error,
-            )
-            log.exception("GitHub Tickets finished ticket log failed")
+        return await self.coordinator.mark_finished(ticket.ticket_id, actor)
 
     async def _get_guild_settings(self, guild_id: int) -> settings.GuildSettings:
         raw = await self.config.guild_from_id(guild_id).all()
@@ -1410,12 +1362,6 @@ class GitHubTickets(commands.Cog):
             )
             if configured_channel_id == channel.id:
                 await guild_config.clear_raw("ticket_channel_id")
-            configured_log_channel_id = await guild_config.get_raw(
-                "log_channel_id",
-                default=None,
-            )
-            if configured_log_channel_id == channel.id:
-                await guild_config.clear_raw("log_channel_id")
             configured_invite_channel_id = await guild_config.get_raw(
                 "invite_channel_id",
                 default=None,
@@ -1603,7 +1549,6 @@ class GitHubTickets(commands.Cog):
             "githubtickets": catalog_text(
                 "githubtickets.send_group_overview.github_tickets"
             ),
-            "logchannel": catalog_text("githubtickets.send_group_overview.log_channel"),
         }
         await command_overview.send_group_overview(
             ctx,
@@ -1628,11 +1573,6 @@ class GitHubTickets(commands.Cog):
             ticket_channel=(
                 f"<#{guild_settings.ticket_channel_id}>"
                 if guild_settings.ticket_channel_id is not None
-                else None
-            ),
-            log_channel=(
-                f"<#{guild_settings.log_channel_id}>"
-                if guild_settings.log_channel_id is not None
                 else None
             ),
             invite_channel=(
@@ -1682,7 +1622,6 @@ class GitHubTickets(commands.Cog):
             missing=catalog_text(
                 "githubtickets.channel.ticket_channel_is_not_configured"
             ),
-            require_text=True,
         )
 
     @githubtickets_channel.command(name="set", hidden=True)
@@ -1699,43 +1638,6 @@ class GitHubTickets(commands.Cog):
             ctx,
             channel,
             raw_key="ticket_channel_id",
-            label=catalog_text("githubtickets.channel.ticket_channel"),
-        )
-
-    @githubtickets.group(
-        name="logchannel",
-        invoke_without_command=True,
-        usage="[channel|clear]",
-    )
-    @message_doc("githubtickets.help.githubtickets_logchannel")
-    async def githubtickets_logchannel(
-        self,
-        ctx: commands.Context,
-        channel: discord.TextChannel | str | None = None,
-    ) -> None:
-        await self._configure_text_channel(
-            ctx,
-            channel,
-            raw_key="log_channel_id",
-            label=catalog_text("githubtickets.send_group_overview.log_channel"),
-            missing=catalog_text(
-                "githubtickets.logchannel.log_channel_is_not_configured"
-            ),
-            require_text=False,
-        )
-
-    @githubtickets_logchannel.command(name="set", hidden=True)
-    @message_doc("githubtickets.help.githubtickets_logchannel_set")
-    async def githubtickets_logchannel_set(
-        self,
-        ctx: commands.Context,
-        channel: discord.TextChannel,
-    ) -> None:
-        await self._store_text_channel(
-            ctx,
-            channel,
-            raw_key="log_channel_id",
-            label=catalog_text("githubtickets.send_group_overview.log_channel"),
         )
 
     async def _configure_text_channel(
@@ -1746,7 +1648,6 @@ class GitHubTickets(commands.Cog):
         raw_key: str,
         label: str,
         missing: str,
-        require_text: bool,
     ) -> None:
         if channel is None:
             await self._show_text_channel(
@@ -1761,17 +1662,12 @@ class GitHubTickets(commands.Cog):
                     )
                 )
             await self.config.guild(ctx.guild).clear_raw(raw_key)
-            cleared = (
-                presentation.TICKET_CHANNEL_CLEARED
-                if raw_key == "ticket_channel_id"
-                else presentation.LOG_CHANNEL_CLEARED
-            )
-            await send_reply(ctx, cleared)
+            await send_reply(ctx, presentation.TICKET_CHANNEL_CLEARED)
             return
-        if require_text and not isinstance(channel, discord.TextChannel):
+        if not isinstance(channel, discord.TextChannel):
             await send_reply(ctx, presentation.TICKET_CHANNEL_MUST_BE_TEXT)
             return
-        await self._store_text_channel(ctx, channel, raw_key=raw_key, label=label)
+        await self._store_text_channel(ctx, channel, raw_key=raw_key)
 
     async def _show_text_channel(
         self,
@@ -1813,17 +1709,11 @@ class GitHubTickets(commands.Cog):
         channel: discord.abc.GuildChannel,
         *,
         raw_key: str,
-        label: str,
     ) -> None:
         await self.config.guild(ctx.guild).set_raw(raw_key, value=channel.id)
-        confirmation = (
-            presentation.ticket_channel_set(channel.mention)
-            if raw_key == "ticket_channel_id"
-            else presentation.log_channel_set(channel.mention)
-        )
         await send_reply(
             ctx,
-            confirmation,
+            presentation.ticket_channel_set(channel.mention),
             allowed_mentions=discord.AllowedMentions.none(),
         )
 

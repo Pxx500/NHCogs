@@ -89,7 +89,6 @@ GITHUB_ACCOUNT_ALREADY_LINKED = catalog_text(
 UNKNOWN_AUTHOR = catalog_text("githubtickets.ticket_message.unknown_author")
 TICKET_CHANNEL_CLEARED = catalog_text("githubtickets.ui.ticket_channel_cleared")
 TICKET_CHANNEL_MUST_BE_TEXT = catalog_text("githubtickets.ui.ticket_channel_must_be_text")
-LOG_CHANNEL_CLEARED = catalog_text("githubtickets.ui.log_channel_cleared")
 ROLE_ALREADY_CONFIGURED = catalog_text("githubtickets.ui.role_already_configured")
 ROLE_NOT_CONFIGURED = catalog_text("githubtickets.ui.role_not_configured")
 MAXIMUM_PINGS_NEGATIVE = catalog_text("githubtickets.ui.maximum_pings_negative")
@@ -148,33 +147,6 @@ def ticket_message(
                 reviewer_github=reviewer_github,
             )
         metadata.append(reviewer)
-    return catalog_text(
-        "githubtickets.ticket_message_linked_title_metadata",
-        linked_title=_linked_title(title, url),
-        metadata=" | ".join(metadata),
-    )
-
-
-def finished_ticket_log(
-    *,
-    title: str,
-    url: str,
-    actor_id: int,
-    author_display: str,
-    reviewer_id: int | None,
-) -> str:
-    metadata = [
-        catalog_text("githubtickets.finished_ticket_log.finished_by", actor_id=actor_id),
-        catalog_text(
-            "githubtickets.finished_ticket_log.author", author_display=author_display
-        ),
-    ]
-    if reviewer_id is not None:
-        metadata.append(
-            catalog_text(
-                "githubtickets.finished_ticket_log.reviewer", reviewer_id=reviewer_id
-            )
-        )
     return catalog_text(
         "githubtickets.ticket_message_linked_title_metadata",
         linked_title=_linked_title(title, url),
@@ -507,7 +479,6 @@ def configuration_overview(
     github_organization: str | None,
     parent_team_slug: str,
     ticket_channel: str | None,
-    log_channel: str | None,
     invite_channel: str | None = None,
     invite_ping: str | None = None,
     participant_roles: Sequence[str],
@@ -534,7 +505,6 @@ def configuration_overview(
         )
     )
     channel = ticket_channel or catalog_text("githubtickets.configuration_overview.not_set")
-    log = log_channel or catalog_text("githubtickets.configuration_overview.not_set")
     invite = invite_channel or catalog_text("githubtickets.configuration_overview.not_set")
     invite_ping_text = invite_ping or catalog_text(
         "githubtickets.configuration_overview.none"
@@ -560,7 +530,6 @@ def configuration_overview(
             "githubtickets.configuration_overview.parent_team", parent_team=parent_team_slug
         ),
         catalog_text("githubtickets.configuration_overview.ticket_channel", channel=channel),
-        catalog_text("githubtickets.configuration_overview.log_channel", log=log),
         catalog_text(
             "githubtickets.configuration_overview.invite_channel", invite_channel=invite
         ),
@@ -625,13 +594,6 @@ def configuration_overview(
 def ticket_channel_set(channel_mention: str) -> str:
     return catalog_text(
         "githubtickets.ticket_channel_set.ticket_channel_set_to",
-        channel_mention=channel_mention,
-    )
-
-
-def log_channel_set(channel_mention: str) -> str:
-    return catalog_text(
-        "githubtickets.log_channel_set.log_channel_set_to",
         channel_mention=channel_mention,
     )
 
