@@ -1036,3 +1036,66 @@ class GitHubTicketsStoreTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(claimed_legacy.github_verified)
         self.assertIsNone(await self.store.get_profile(10, 20))
+
+    async def test_update_profile_ping_preferences_preserves_github_identity_and_prunes_empty_rows(self):
+        await self.store.initialize()
+        await self.store.link_verified_github_account(
+            guild_id=10,
+            user_id=50,
+            github_user_id=777,
+            github_username="VerifiedDev",
+            updated_at=self.now,
+        )
+
+        updated = await self.store.update_profile_ping_preferences(
+            guild_id=10,
+            user_id=50,
+            automatic_pings=True,
+            notify_pr_reviews=False,
+            notify_pr_review_comments=True,
+            notify_author_pushes=False,
+            updated_at=self.now + timedelta(seconds=10),
+        )
+        assert updated is not None
+        self.assertEqual(updated.github_user_id, 777)
+        self.assertEqual(updated.github_username, "VerifiedDev")
+        self.assertTrue(updated.github_verified)
+        self.assertTrue(updated.automatic_pings)
+        self.assertFalse(updated.notify_pr_reviews)
+        self.assertTrue(updated.notify_pr_review_comments)
+        self.assertFalse(updated.notify_author_pushes)
+
+        reloaded = await self.store.get_profile(10, 50)
+        self.assertEqual(reloaded, updated)
+        snap = self.store._unpack_profile(self.store._coord.snapshot["profiles"][(10, 50)])
+        self.assertEqual(snap, updated)
+
+        # Unlinked profile with automatic_pings=True creates a row; disabling deletes it.
+        unlinked_on = await self.store.update_profile_ping_preferences(
+            guild_id=10,
+            user_id=60,
+            automatic_pings=True,
+            notify_pr_reviews=True,
+            notify_pr_review_comments=False,
+            notify_author_pushes=True,
+            updated_at=self.now + timedelta(seconds=20),
+        )
+        assert unlinked_on is not None
+        self.assertIsNone(unlinked_on.github_user_id)
+        self.assertIsNone(unlinked_on.github_username)
+        self.assertFalse(unlinked_on.github_verified)
+        self.assertTrue(unlinked_on.automatic_pings)
+
+        unlinked_off = await self.store.update_profile_ping_preferences(
+            guild_id=10,
+            user_id=60,
+            automatic_pings=False,
+            notify_pr_reviews=True,
+            notify_pr_review_comments=True,
+            notify_author_pushes=True,
+            updated_at=self.now + timedelta(seconds=30),
+        )
+        self.assertIsNone(unlinked_off)
+        self.assertIsNone(await self.store.get_profile(10, 60))
+        self.assertNotIn((10, 60), self.store._profiles_cache)
+        self.assertNotIn((10, 60), self.store._coord.snapshot["profiles"])

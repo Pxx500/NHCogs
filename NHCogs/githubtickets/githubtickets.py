@@ -715,6 +715,7 @@ class GitHubTickets(commands.Cog):
                     )
                 ),
             ),
+            on_profile_cleared=self._device_flows.cancel,
         ).send(interaction)
 
     @discord.app_commands.guild_only()
@@ -1128,6 +1129,7 @@ class GitHubTickets(commands.Cog):
     @commands.Cog.listener()
     async def on_member_remove(self, member: discord.Member) -> None:
         try:
+            await self._device_flows.cancel(int(member.guild.id), int(member.id))
             await self.store.delete_profile(int(member.guild.id), int(member.id))
         except asyncio.CancelledError:
             raise
@@ -1248,6 +1250,7 @@ class GitHubTickets(commands.Cog):
         user_id: int,
     ) -> None:
         del requester
+        await self._device_flows.cancel_user(int(user_id))
         now = datetime.now(timezone.utc)
         affected = await self.coordinator.redact_user(user_id, updated_at=now)
         for ticket in affected:
@@ -2049,6 +2052,7 @@ class GitHubTickets(commands.Cog):
         if parsed_user_id is None:
             await send_reply(ctx, presentation.INVALID_USER_ID)
             return
+        await self._device_flows.cancel(ctx.guild.id, parsed_user_id)
         await self.store.save_profile(
             guild_id=ctx.guild.id,
             user_id=parsed_user_id,

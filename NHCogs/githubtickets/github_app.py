@@ -33,6 +33,7 @@ _HTTP_FORBIDDEN = 403
 _HTTP_NOT_FOUND = 404
 _HTTP_UNPROCESSABLE = 422
 _HTTP_TOO_MANY_REQUESTS = 429
+_HTTP_SERVER_ERROR_MIN = 500
 _TRANSIENT_STATUSES = frozenset({500, 502, 503, 504})
 _REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=30, connect=10)
 _MAX_SEARCH_PAGES = 5
@@ -428,7 +429,7 @@ class GitHubAppClient:
         current_interval: int = _DEVICE_FLOW_MIN_INTERVAL,
     ) -> DeviceFlowPollResult:
         client_id = await self.get_client_id()
-        status, _headers, payload = await self._send(
+        status, headers, payload = await self._send(
             "POST",
             "/login/oauth/access_token",
             headers={"Accept": "application/json", "User-Agent": _USER_AGENT},
@@ -441,6 +442,14 @@ class GitHubAppClient:
             },
             base_url=self._oauth_base,
         )
+        if status == _HTTP_TOO_MANY_REQUESTS or status >= _HTTP_SERVER_ERROR_MIN:
+            raise _response_error(
+                "poll device flow token",
+                status,
+                headers,
+                self._clock(),
+                error_payload=payload,
+            )
         if not _HTTP_SUCCESS_MIN <= status < _HTTP_REDIRECT_MIN or not isinstance(
             payload, Mapping
         ):
@@ -1307,7 +1316,11 @@ def _response_error(
     return GitHubRequestError(
         operation,
         status,
-        retryable=rate_limited or status in _TRANSIENT_STATUSES,
+        retryable=(
+            rate_limited
+            or status in _TRANSIENT_STATUSES
+            or status >= _HTTP_SERVER_ERROR_MIN
+        ),
         rate_limited=rate_limited,
         retry_at=retry_at,
     )

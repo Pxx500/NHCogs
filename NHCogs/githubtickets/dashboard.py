@@ -36,6 +36,8 @@ CheckOrgInviteEligibility = Callable[[int, int, str], Awaitable[str | None]]
 SendOrgInviteRequest = Callable[[int, int, str, str], Awaitable[str]]
 log = logging.getLogger("red.NHCogs.GitHubTickets")
 _DEVICE_FLOW_MAX_DURATION = timedelta(minutes=14)
+_DEVICE_FLOW_MAX_CONSECUTIVE_ERRORS = 5
+_EXPIRED_INTERACTION_CODES = frozenset({10008, 10015, 50027})
 
 
 def _utc_now() -> datetime:
@@ -265,6 +267,7 @@ class DeviceFlowView(_DashboardView):
         user_id: int,
         verification_uri: str,
         actor_factory: ActorFactory,
+        on_invalidate: Callable[[], None],
         on_cancel: Callable[[], Awaitable[None]],
         timeout: float = _DEVICE_FLOW_MAX_DURATION.total_seconds(),
     ) -> None:
@@ -272,6 +275,7 @@ class DeviceFlowView(_DashboardView):
         self._support = support
         self._user_id = user_id
         self._actor_factory = actor_factory
+        self._on_invalidate = on_invalidate
         self._on_cancel = on_cancel
 
         self.add_item(
@@ -300,42 +304,79 @@ class DeviceFlowView(_DashboardView):
 
     async def _cancel(self, interaction: discord.Interaction) -> None:
         self.stop()
-        await interaction.response.edit_message(
-            content=catalog_text("githubtickets.device_flow.cancelled"),
-            view=None,
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
-        await self._on_cancel()
+        self._on_invalidate()
+        try:
+            await interaction.response.edit_message(
+                content=catalog_text("githubtickets.device_flow.cancelled"),
+                view=None,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        finally:
+            await self._on_cancel()
 
 
 class DeviceFlowManager:
     def __init__(self) -> None:
+        self._closed = False
+        self._next_gen = 0
+        self._generations: dict[tuple[int, int], int] = {}
         self._tasks: dict[tuple[int, int], asyncio.Task[None]] = {}
+
+    def _is_active(self, guild_id: int, user_id: int, generation: int) -> bool:
+        return (
+            not self._closed
+            and self._generations.get((guild_id, user_id)) == generation
+        )
+
+    def invalidate(
+        self,
+        guild_id: int,
+        user_id: int,
+        *,
+        generation: int | None = None,
+    ) -> asyncio.Task[None] | None:
+        key = (guild_id, user_id)
+        if generation is not None and self._generations.get(key) != generation:
+            return None
+        self._generations.pop(key, None)
+        task = self._tasks.pop(key, None)
+        if task is not None and not task.done():
+            task.cancel()
+        return task
 
     async def cancel(
         self,
         guild_id: int,
         user_id: int,
         *,
-        task: asyncio.Task[None] | None = None,
+        generation: int | None = None,
     ) -> None:
-        key = (guild_id, user_id)
-        current = self._tasks.get(key)
-        if current is None:
-            return
-        if task is not None and current is not task:
-            return
-        self._tasks.pop(key, None)
-        if not current.done():
-            current.cancel()
+        task = self.invalidate(guild_id, user_id, generation=generation)
+        if task is not None:
             try:
-                await current
+                await task
             except asyncio.CancelledError:
                 pass
             except Exception:
                 pass
 
+    async def cancel_user(self, user_id: int) -> None:
+        keys = [
+            key
+            for key in set(self._generations) | set(self._tasks)
+            if key[1] == user_id
+        ]
+        tasks = [
+            task
+            for guild_id, uid in keys
+            if (task := self.invalidate(guild_id, uid)) is not None
+        ]
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
     async def close(self) -> None:
+        self._closed = True
+        self._generations.clear()
         tasks = list(self._tasks.values())
         self._tasks.clear()
         for task in tasks:
@@ -363,14 +404,23 @@ class DeviceFlowManager:
             await send_followup(interaction, content, **kwargs)
             return
         try:
-            await interaction.followup.edit_message(
+            await for_bot(interaction.client).run_interaction_reply(
+                interaction.followup.edit_message,
                 message_id,
                 content=content,
                 view=next_view,
                 allowed_mentions=allowed,
             )
-        except discord.HTTPException:
+        except discord.NotFound:
             pass
+        except discord.HTTPException as error:
+            if getattr(error, "code", None) in _EXPIRED_INTERACTION_CODES:
+                return
+            log.warning(
+                "GitHub Tickets device flow follow-up edit failed (status=%s, code=%s)",
+                getattr(error, "status", None),
+                getattr(error, "code", None),
+            )
 
     @classmethod
     async def _complete_authorization(
@@ -388,67 +438,66 @@ class DeviceFlowManager:
         clock: Callable[[], datetime],
         check_org_invite_eligibility: CheckOrgInviteEligibility | None,
         send_org_invite_request: SendOrgInviteRequest | None,
+        is_active: Callable[[], bool],
     ) -> None:
+        if not is_active():
+            return
+        content: str | None = None
+        next_view: discord.ui.View | None = None
         try:
             gh_user = await client.get_authenticated_user(access_token)
         except GitHubRequestError:
-            await cls._update_prompt(
-                interaction,
-                message_id,
-                catalog_text("githubtickets.device_flow.unavailable"),
-            )
-            return
-        try:
-            await store.link_verified_github_account(
-                guild_id=guild_id,
-                user_id=user_id,
-                github_user_id=gh_user.user_id,
-                github_username=gh_user.login,
-                updated_at=clock(),
-            )
-        except GitHubAccountAlreadyLinked:
-            await cls._update_prompt(
-                interaction,
-                message_id,
-                presentation.GITHUB_ACCOUNT_ALREADY_LINKED,
-            )
-            return
-        organization: str | None = None
-        if (
-            check_org_invite_eligibility is not None
-            and send_org_invite_request is not None
-        ):
-            organization = await check_org_invite_eligibility(
-                user_id, gh_user.user_id, gh_user.login
-            )
-        if organization is not None and send_org_invite_request is not None:
-            await cls._update_prompt(
-                interaction,
-                message_id,
-                catalog_text(
-                    "githubtickets.device_flow.linked_with_invite",
-                    github_username=gh_user.login,
-                    organization=organization,
-                ),
-                next_view=OrgInviteRequestView(
-                    support,
+            content = catalog_text("githubtickets.device_flow.unavailable")
+        else:
+            if not is_active():
+                return
+            try:
+                await store.link_verified_github_account(
+                    guild_id=guild_id,
                     user_id=user_id,
                     github_user_id=gh_user.user_id,
-                    github_login=gh_user.login,
-                    organization=organization,
-                    actor_factory=actor_factory,
-                    send_request=send_org_invite_request,
-                ),
+                    github_username=gh_user.login,
+                    updated_at=clock(),
+                )
+            except GitHubAccountAlreadyLinked:
+                content = presentation.GITHUB_ACCOUNT_ALREADY_LINKED
+            else:
+                organization: str | None = None
+                if (
+                    is_active()
+                    and check_org_invite_eligibility is not None
+                    and send_org_invite_request is not None
+                ):
+                    organization = await check_org_invite_eligibility(
+                        user_id, gh_user.user_id, gh_user.login
+                    )
+                if organization is not None and send_org_invite_request is not None:
+                    content = catalog_text(
+                        "githubtickets.device_flow.linked_with_invite",
+                        github_username=gh_user.login,
+                        organization=organization,
+                    )
+                    next_view = OrgInviteRequestView(
+                        support,
+                        user_id=user_id,
+                        github_user_id=gh_user.user_id,
+                        github_login=gh_user.login,
+                        organization=organization,
+                        actor_factory=actor_factory,
+                        send_request=send_org_invite_request,
+                    )
+                else:
+                    content = catalog_text(
+                        "githubtickets.device_flow.linked",
+                        github_username=gh_user.login,
+                    )
+        if content is not None and is_active():
+            await cls._update_prompt(
+                interaction,
+                message_id,
+                content,
+                next_view=next_view,
             )
-            return
-        await cls._update_prompt(
-            interaction,
-            message_id,
-            catalog_text(
-                "githubtickets.device_flow.linked",
-                github_username=gh_user.login,
-            ),
-        )
 
     async def _poll_until_terminal(
         self,
@@ -461,8 +510,13 @@ class DeviceFlowManager:
         sleep: Callable[[float], Awaitable[object]],
     ) -> tuple[str, str | None]:
         interval = initial_interval
-        while clock() < deadline:
-            await sleep(interval)
+        next_wait = float(interval)
+        consecutive_errors = 0
+        while True:
+            remaining = (deadline - clock()).total_seconds()
+            if remaining <= 0:
+                break
+            await sleep(min(next_wait, remaining))
             if clock() >= deadline:
                 break
             try:
@@ -471,14 +525,105 @@ class DeviceFlowManager:
                     current_interval=interval,
                 )
             except GitHubRequestError as error:
-                if error.retryable:
-                    continue
-                return "error", None
+                if not error.retryable:
+                    return "error", None
+                consecutive_errors += 1
+                if consecutive_errors >= _DEVICE_FLOW_MAX_CONSECUTIVE_ERRORS:
+                    return "error", None
+                next_wait = float(interval)
+                if error.retry_at is not None:
+                    next_wait = max(
+                        next_wait, (error.retry_at - clock()).total_seconds()
+                    )
+                continue
             if result.status == "pending":
+                consecutive_errors = 0
                 interval = result.interval_seconds or interval
+                next_wait = float(interval)
                 continue
             return result.status, result.access_token
         return "expired", None
+
+    async def _reserve_and_open_session(
+        self,
+        interaction: discord.Interaction,
+        *,
+        guild_id: int,
+        user_id: int,
+        get_github_client: GetGitHubClient,
+    ) -> tuple[int, GitHubAppClient, Any] | None:
+        allowed = discord.AllowedMentions.none()
+        if self._closed:
+            await send_followup(
+                interaction,
+                catalog_text("githubtickets.device_flow.unavailable"),
+                ephemeral=True,
+                allowed_mentions=allowed,
+            )
+            return None
+
+        key = (guild_id, user_id)
+        previous_task = self.invalidate(guild_id, user_id)
+        self._next_gen += 1
+        generation = self._next_gen
+        self._generations[key] = generation
+        await self._await_tasks((previous_task,) if previous_task is not None else ())
+        if not self._is_active(guild_id, user_id, generation):
+            return None
+
+        error_message: str | None = None
+        result: tuple[int, GitHubAppClient, Any] | None = None
+        client = await get_github_client()
+        if self._is_active(guild_id, user_id, generation):
+            if client is None:
+                error_message = presentation.GITHUB_NOT_CONFIGURED
+            else:
+                try:
+                    session = await client.start_device_flow()
+                except GitHubRequestError:
+                    error_message = catalog_text("githubtickets.device_flow.unavailable")
+                else:
+                    if self._is_active(guild_id, user_id, generation):
+                        result = (generation, client, session)
+        if error_message is not None and self._is_active(guild_id, user_id, generation):
+            self.invalidate(guild_id, user_id, generation=generation)
+            await send_followup(
+                interaction,
+                error_message,
+                ephemeral=True,
+                allowed_mentions=allowed,
+            )
+        return result
+
+    @staticmethod
+    async def _await_tasks(tasks: Sequence[asyncio.Task[None]]) -> None:
+        for task in tasks:
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+
+    def _make_cancel_callbacks(
+        self, guild_id: int, user_id: int, generation: int
+    ) -> tuple[Callable[[], None], Callable[[], Awaitable[None]]]:
+        cancelled_tasks: list[asyncio.Task[None]] = []
+
+        def on_invalidate() -> None:
+            task = self.invalidate(guild_id, user_id, generation=generation)
+            if task is not None:
+                cancelled_tasks.append(task)
+
+        async def on_cancel() -> None:
+            tasks = list(cancelled_tasks)
+            cancelled_tasks.clear()
+            pending = self.invalidate(guild_id, user_id, generation=generation)
+            if pending is not None:
+                tasks.append(pending)
+            await self._await_tasks(tasks)
+
+        return on_invalidate, on_cancel
 
     async def start(
         self,
@@ -498,66 +643,60 @@ class DeviceFlowManager:
             return
         await interaction.response.defer(ephemeral=True, thinking=True)
         user_id = actor_factory(interaction).user_id
+        opened = await self._reserve_and_open_session(
+            interaction,
+            guild_id=guild_id,
+            user_id=user_id,
+            get_github_client=get_github_client,
+        )
+        if opened is None:
+            return
+        generation, client, session = opened
         key = (guild_id, user_id)
-        await self.cancel(guild_id, user_id)
-
-        allowed = discord.AllowedMentions.none()
-        client = await get_github_client()
-        if client is None:
-            await send_followup(
-                interaction,
-                presentation.GITHUB_NOT_CONFIGURED,
-                ephemeral=True,
-                allowed_mentions=allowed,
-            )
-            return
-
-        try:
-            session = await client.start_device_flow()
-        except GitHubRequestError:
-            await send_followup(
-                interaction,
-                catalog_text("githubtickets.device_flow.unavailable"),
-                ephemeral=True,
-                allowed_mentions=allowed,
-            )
-            return
-
         started_at = clock()
         deadline = min(session.expires_at, started_at + _DEVICE_FLOW_MAX_DURATION)
-        minutes = max(1, round((session.expires_at - started_at).total_seconds() / 60))
-        task_holder: list[asyncio.Task[None]] = []
-
-        async def on_cancel() -> None:
-            if task_holder:
-                await self.cancel(guild_id, user_id, task=task_holder[0])
-
+        minutes = max(1, round((deadline - started_at).total_seconds() / 60))
+        on_invalidate, on_cancel = self._make_cancel_callbacks(
+            guild_id, user_id, generation
+        )
         view = DeviceFlowView(
             support,
             user_id=user_id,
             verification_uri=session.verification_uri,
             actor_factory=actor_factory,
+            on_invalidate=on_invalidate,
             on_cancel=on_cancel,
             timeout=max(1.0, (deadline - started_at).total_seconds()),
         )
-        message = await send_followup(
-            interaction,
-            catalog_text(
-                "githubtickets.device_flow.prompt",
-                code=session.user_code,
-                minutes=minutes,
-            ),
-            view=view,
-            ephemeral=True,
-            allowed_mentions=allowed,
-            wait=True,
-        )
+        try:
+            message = await send_followup(
+                interaction,
+                catalog_text(
+                    "githubtickets.device_flow.prompt",
+                    code=session.user_code,
+                    minutes=minutes,
+                ),
+                view=view,
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+                wait=True,
+            )
+        except Exception:
+            self.invalidate(guild_id, user_id, generation=generation)
+            raise
+        if not self._is_active(guild_id, user_id, generation):
+            view.stop()
+            return
+
         message_id = getattr(message, "id", None)
         terminal_messages = {
             "expired": "githubtickets.device_flow.expired",
             "denied": "githubtickets.device_flow.denied",
             "error": "githubtickets.device_flow.unavailable",
         }
+
+        def is_active() -> bool:
+            return self._is_active(guild_id, user_id, generation)
 
         async def poll_loop() -> None:
             try:
@@ -570,6 +709,8 @@ class DeviceFlowManager:
                     sleep=sleep,
                 )
                 view.stop()
+                if not is_active():
+                    return
                 if status == "authorized" and access_token:
                     await self._complete_authorization(
                         interaction=interaction,
@@ -584,6 +725,7 @@ class DeviceFlowManager:
                         clock=clock,
                         check_org_invite_eligibility=check_org_invite_eligibility,
                         send_org_invite_request=send_org_invite_request,
+                        is_active=is_active,
                     )
                     return
                 message_key = terminal_messages.get(
@@ -605,20 +747,24 @@ class DeviceFlowManager:
                     error=error,
                     channel_id=getattr(interaction, "channel_id", None),
                 )
-                await self._update_prompt(
-                    interaction, message_id, presentation.COULD_NOT_COMPLETE_ACTION
-                )
+                if is_active():
+                    await self._update_prompt(
+                        interaction, message_id, presentation.COULD_NOT_COMPLETE_ACTION
+                    )
 
         task = asyncio.create_task(
             poll_loop(),
             name=f"github-device-flow-{guild_id}-{user_id}",
         )
-        task_holder.append(task)
         self._tasks[key] = task
 
         def _cleanup(completed: asyncio.Task[None]) -> None:
-            if self._tasks.get(key) is completed:
+            if (
+                self._tasks.get(key) is completed
+                and self._generations.get(key) == generation
+            ):
                 self._tasks.pop(key, None)
+                self._generations.pop(key, None)
 
         task.add_done_callback(_cleanup)
 
@@ -691,14 +837,10 @@ class EditProfileModal(_DashboardModal):
             return
         await interaction.response.defer()
         actor = self._actor_factory(interaction)
-        existing = await self._store.get_profile(self._guild_id, actor.user_id)
         selected_pings = set(self.ping_preferences.values)
-        await self._store.save_profile(
+        await self._store.update_profile_ping_preferences(
             guild_id=self._guild_id,
             user_id=actor.user_id,
-            github_user_id=existing.github_user_id if existing is not None else None,
-            github_username=existing.github_username if existing is not None else None,
-            github_verified=existing.github_verified if existing is not None else False,
             automatic_pings="automatic_pings" in selected_pings,
             notify_pr_reviews="notify_pr_reviews" in selected_pings,
             notify_pr_review_comments="notify_pr_review_comments" in selected_pings,
@@ -974,6 +1116,7 @@ class ClearProfileConfirmation(_DashboardView):
         guild_id: int,
         actor_factory: ActorFactory,
         clock: Callable[[], datetime],
+        on_profile_cleared: Callable[[int, int], Awaitable[None]] | None = None,
     ) -> None:
         super().__init__()
         self._support = support
@@ -981,6 +1124,7 @@ class ClearProfileConfirmation(_DashboardView):
         self._guild_id = guild_id
         self._actor_factory = actor_factory
         self._clock = clock
+        self._on_profile_cleared = on_profile_cleared
         button = discord.ui.Button(
             label=presentation.CLEAR_PROFILE,
             style=discord.ButtonStyle.danger,
@@ -994,6 +1138,8 @@ class ClearProfileConfirmation(_DashboardView):
     async def _clear(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
         actor = self._actor_factory(interaction)
+        if self._on_profile_cleared is not None:
+            await self._on_profile_cleared(self._guild_id, actor.user_id)
         await self._store.save_profile(
             guild_id=self._guild_id,
             user_id=actor.user_id,
@@ -1193,6 +1339,7 @@ class GitHubTicketsDashboard(_DashboardView):
         member_lookup: MemberLookup,
         member_actor_factory: MemberActorFactory,
         start_device_flow: StartDeviceFlow,
+        on_profile_cleared: Callable[[int, int], Awaitable[None]] | None = None,
         clock: Callable[[], datetime] = _utc_now,
     ) -> None:
         super().__init__()
@@ -1203,6 +1350,7 @@ class GitHubTicketsDashboard(_DashboardView):
         self._member_lookup = member_lookup
         self._member_actor_factory = member_actor_factory
         self._start_device_flow = start_device_flow
+        self._on_profile_cleared = on_profile_cleared
         self._clock = clock
         for label, style, callback in (
             (presentation.LINK_GITHUB, discord.ButtonStyle.primary, self._link_github),
@@ -1305,6 +1453,7 @@ class GitHubTicketsDashboard(_DashboardView):
                 guild_id=self._guild_id,
                 actor_factory=self._actor_factory,
                 clock=self._clock,
+                on_profile_cleared=self._on_profile_cleared,
             ),
             ephemeral=True,
             allowed_mentions=discord.AllowedMentions.none(),

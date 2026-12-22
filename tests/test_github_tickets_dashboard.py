@@ -16,6 +16,21 @@ GITHUBTICKETS_PACKAGE_NAME = f"{PACKAGE_NAME}.githubtickets"
 GITHUBTICKETS_PACKAGE_PATH = PACKAGE_PATH / "githubtickets"
 
 
+def _install_discord_exceptions(discord):
+    class HTTPException(Exception):
+        def __init__(self, message="HTTP error", *, status=500, code=0):
+            super().__init__(message)
+            self.status = status
+            self.code = code
+
+    class NotFound(HTTPException):
+        def __init__(self, message="Not found", *, code=10008):
+            super().__init__(message, status=404, code=code)
+
+    discord.HTTPException = HTTPException
+    discord.NotFound = NotFound
+
+
 def _install_discord_stub():
     discord = types.ModuleType("discord")
     ui = types.ModuleType("discord.ui")
@@ -159,6 +174,7 @@ def _install_discord_stub():
     ui.UserSelect = UserSelect
     ui.Checkbox = Checkbox
     ui.RadioGroup = RadioGroup
+    _install_discord_exceptions(discord)
     discord.ui = ui
     discord.ButtonStyle = ButtonStyle
     discord.AllowedMentions = AllowedMentions
@@ -277,6 +293,7 @@ class FakeStore:
         self.team_profiles = {}
         self.search_results = {}
         self.save_calls = []
+        self.ping_pref_calls = []
         self.save_error = None
 
     async def list_teams(self, _guild_id, *, include_excluded=False):
@@ -307,6 +324,47 @@ class FakeStore:
             self.profiles.pop((profile.guild_id, profile.user_id), None)
             return None
         self.profiles[(profile.guild_id, profile.user_id)] = profile
+        return profile
+
+    async def update_profile_ping_preferences(self, **kwargs):
+        if self.save_error is not None:
+            raise self.save_error
+        self.ping_pref_calls.append(kwargs)
+        key = (kwargs["guild_id"], kwargs["user_id"])
+        existing = self.profiles.get(key)
+        if existing is not None and (
+            existing.github_username is not None or existing.github_user_id is not None
+        ):
+            profile = models.Profile(
+                guild_id=existing.guild_id,
+                user_id=existing.user_id,
+                github_user_id=existing.github_user_id,
+                github_username=existing.github_username,
+                automatic_pings=kwargs["automatic_pings"],
+                updated_at=kwargs["updated_at"],
+                notify_pr_reviews=kwargs["notify_pr_reviews"],
+                notify_pr_review_comments=kwargs["notify_pr_review_comments"],
+                notify_author_pushes=kwargs["notify_author_pushes"],
+                github_verified=existing.github_verified,
+            )
+            self.profiles[key] = profile
+            return profile
+        if not kwargs["automatic_pings"]:
+            self.profiles.pop(key, None)
+            return None
+        profile = models.Profile(
+            guild_id=kwargs["guild_id"],
+            user_id=kwargs["user_id"],
+            github_user_id=None,
+            github_username=None,
+            automatic_pings=True,
+            updated_at=kwargs["updated_at"],
+            notify_pr_reviews=kwargs["notify_pr_reviews"],
+            notify_pr_review_comments=kwargs["notify_pr_review_comments"],
+            notify_author_pushes=kwargs["notify_author_pushes"],
+            github_verified=False,
+        )
+        self.profiles[key] = profile
         return profile
 
     async def link_verified_github_account(self, **kwargs):
@@ -351,6 +409,7 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
         guild=None,
         member_actor_factory=None,
         start_device_flow=None,
+        on_profile_cleared=None,
     ):
         store = store or FakeStore()
         actor = coordinator.TicketActor(10, True, False)
@@ -370,6 +429,7 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
             actor_factory=lambda _interaction: actor,
             member_actor_factory=member_actor_factory,
             start_device_flow=start_device_flow or default_start,
+            on_profile_cleared=on_profile_cleared,
             clock=lambda: datetime(2026, 8, 26, 12, 0, tzinfo=timezone.utc),
         )
         return view, store, actor
@@ -488,15 +548,13 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(submit.response.defer_calls, 1)
         submit.followup.send.assert_not_awaited()
+        self.assertEqual(store.save_calls, [])
         self.assertEqual(
-            store.save_calls,
+            store.ping_pref_calls,
             [
                 {
                     "guild_id": 100,
                     "user_id": 10,
-                    "github_user_id": 777,
-                    "github_username": "VerifiedName",
-                    "github_verified": True,
                     "automatic_pings": True,
                     "notify_pr_reviews": True,
                     "notify_pr_review_comments": False,
@@ -505,6 +563,12 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
                 }
             ],
         )
+        saved = store.profiles[(100, 10)]
+        self.assertEqual(saved.github_user_id, 777)
+        self.assertEqual(saved.github_username, "VerifiedName")
+        self.assertTrue(saved.github_verified)
+        self.assertTrue(saved.automatic_pings)
+        self.assertFalse(saved.notify_pr_review_comments)
 
     async def test_device_flow_links_account_and_offers_org_invite(self):
         now = datetime(2026, 8, 26, 12, 0, tzinfo=timezone.utc)
@@ -630,6 +694,7 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(manager._tasks, {})
 
         # Denied / expired / already linked
+        terminal_manager = dashboard_module.DeviceFlowManager()
         for poll_result, save_err, expected in (
             (github_app_module.DeviceFlowPollResult("denied"), None, "cancelled on GitHub"),
             (github_app_module.DeviceFlowPollResult("expired"), None, "expired"),
@@ -649,12 +714,12 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
                 ),
             )
             inter = FakeInteraction()
-            await manager.start(
+            await terminal_manager.start(
                 inter, guild_id=100, store=st, support=support, actor_factory=actor_fn,
                 get_github_client=mock.AsyncMock(return_value=cli), clock=lambda: now,
                 sleep=lambda _s: asyncio.sleep(0),
             )
-            await manager._tasks[(100, 10)]
+            await terminal_manager._tasks[(100, 10)]
             self.assertIn(expected, inter.followup.edit_message.await_args.kwargs["content"])
 
     async def test_clear_profile_uses_one_button_confirmation_and_clears_silently(self):
@@ -800,6 +865,386 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
             self_submit.response.messages[0][0],
             "You cannot select yourself as the reviewer",
         )
+
+    async def test_device_flow_overlapping_start_and_close_prevent_stale_tasks(self):
+        now = datetime(2026, 8, 26, 12, 0, tzinfo=timezone.utc)
+        support = mock.Mock(report_operational_error=mock.AsyncMock())
+        manager = dashboard_module.DeviceFlowManager()
+        session = github_app_module.DeviceFlowSession(
+            "d1", "CODE-1", "https://github.com/login/device", now + timedelta(minutes=15), 5
+        )
+        first_entered = asyncio.Event()
+        release_first = asyncio.Event()
+        started_poller = asyncio.Event()
+        poll_calls = []
+
+        async def get_client_first():
+            first_entered.set()
+            await release_first.wait()
+            return client_first
+
+        async def poll_first(_code, *, current_interval):
+            poll_calls.append("first")
+            return github_app_module.DeviceFlowPollResult("pending", interval_seconds=current_interval)
+
+        async def poll_second(_code, *, current_interval):
+            poll_calls.append("second")
+            started_poller.set()
+            await asyncio.sleep(60)
+            return github_app_module.DeviceFlowPollResult("pending", interval_seconds=current_interval)
+
+        client_first = mock.Mock(
+            start_device_flow=mock.AsyncMock(return_value=session),
+            poll_device_flow_token=mock.AsyncMock(side_effect=poll_first),
+        )
+        client_second = mock.Mock(
+            start_device_flow=mock.AsyncMock(return_value=session),
+            poll_device_flow_token=mock.AsyncMock(side_effect=poll_second),
+        )
+        actor_fn = lambda _i: coordinator.TicketActor(10, True, False)  # noqa: E731
+
+        t1 = asyncio.create_task(
+            manager.start(
+                FakeInteraction(),
+                guild_id=100,
+                store=FakeStore(),
+                support=support,
+                actor_factory=actor_fn,
+                get_github_client=get_client_first,
+                clock=lambda: now,
+                sleep=lambda _s: asyncio.sleep(0),
+            )
+        )
+        await first_entered.wait()
+
+        await manager.start(
+            FakeInteraction(),
+            guild_id=100,
+            store=FakeStore(),
+            support=support,
+            actor_factory=actor_fn,
+            get_github_client=mock.AsyncMock(return_value=client_second),
+            clock=lambda: now,
+            sleep=lambda _s: asyncio.sleep(0),
+        )
+        await started_poller.wait()
+        release_first.set()
+        await t1
+
+        self.assertEqual(poll_calls, ["second"])
+        self.assertEqual(len(manager._tasks), 1)
+
+        # close() during start() prevents task registration and subsequent start() reports unavailable.
+        close_entered = asyncio.Event()
+        release_close = asyncio.Event()
+
+        async def slow_send_followup(*_args, **_kwargs):
+            close_entered.set()
+            await release_close.wait()
+            return types.SimpleNamespace(id=999)
+
+        slow_interaction = FakeInteraction()
+        slow_interaction.followup.send = mock.AsyncMock(side_effect=slow_send_followup)
+        t_close = asyncio.create_task(
+            manager.start(
+                slow_interaction,
+                guild_id=100,
+                store=FakeStore(),
+                support=support,
+                actor_factory=actor_fn,
+                get_github_client=mock.AsyncMock(return_value=client_second),
+                clock=lambda: now,
+                sleep=lambda _s: asyncio.sleep(0),
+            )
+        )
+        await close_entered.wait()
+        await manager.close()
+        release_close.set()
+        await t_close
+        self.assertEqual(manager._tasks, {})
+        self.assertEqual(manager._generations, {})
+
+        after_close = FakeInteraction()
+        await manager.start(
+            after_close,
+            guild_id=100,
+            store=FakeStore(),
+            support=support,
+            actor_factory=actor_fn,
+            get_github_client=mock.AsyncMock(return_value=client_second),
+            clock=lambda: now,
+            sleep=lambda _s: asyncio.sleep(0),
+        )
+        self.assertEqual(
+            after_close.followup.send.await_args.args[0],
+            dashboard_module.catalog_text("githubtickets.device_flow.unavailable"),
+        )
+        self.assertEqual(manager._tasks, {})
+
+    async def test_device_flow_cancel_invalidates_even_when_edit_fails(self):
+        now = datetime(2026, 8, 26, 12, 0, tzinfo=timezone.utc)
+        support = mock.Mock(report_operational_error=mock.AsyncMock())
+        manager = dashboard_module.DeviceFlowManager()
+        session = github_app_module.DeviceFlowSession(
+            "d1", "CODE-1", "https://github.com/login/device", now + timedelta(minutes=15), 5
+        )
+        client = mock.Mock(
+            start_device_flow=mock.AsyncMock(return_value=session),
+            poll_device_flow_token=mock.AsyncMock(
+                return_value=github_app_module.DeviceFlowPollResult("pending", interval_seconds=5)
+            ),
+        )
+        started = asyncio.Event()
+
+        async def blocking_sleep(_seconds):
+            started.set()
+            await asyncio.sleep(60)
+
+        i1 = FakeInteraction()
+        await manager.start(
+            i1,
+            guild_id=100,
+            store=FakeStore(),
+            support=support,
+            actor_factory=lambda _i: coordinator.TicketActor(10, True, False),
+            get_github_client=mock.AsyncMock(return_value=client),
+            clock=lambda: now,
+            sleep=blocking_sleep,
+        )
+        await started.wait()
+        task = manager._tasks[(100, 10)]
+        view = i1.followup.send.await_args.kwargs["view"]
+
+        cancel_i = FakeInteraction()
+        cancel_i.response.edit_message = mock.AsyncMock(
+            side_effect=discord.HTTPException("boom", status=500, code=50000)
+        )
+        with self.assertRaises(discord.HTTPException):
+            await view.children[1].callback(cancel_i)
+
+        self.assertTrue(task.cancelled())
+        self.assertNotIn((100, 10), manager._tasks)
+        self.assertNotIn((100, 10), manager._generations)
+
+    async def test_clear_profile_and_cancel_user_prevent_inflight_authorization_write(self):
+        now = datetime(2026, 8, 26, 12, 0, tzinfo=timezone.utc)
+        support = mock.Mock(report_operational_error=mock.AsyncMock())
+        session = github_app_module.DeviceFlowSession(
+            "d1", "CODE-1", "https://github.com/login/device", now + timedelta(minutes=15), 5
+        )
+
+        # Case 1: ClearProfileConfirmation invokes on_profile_cleared before saving cleared profile.
+        manager = dashboard_module.DeviceFlowManager()
+        store = FakeStore()
+        auth_entered = asyncio.Event()
+        release_auth = asyncio.Event()
+
+        async def slow_get_user(_token):
+            auth_entered.set()
+            await release_auth.wait()
+            return github_app_module.GitHubUser(777, "octocat")
+
+        client = mock.Mock(
+            start_device_flow=mock.AsyncMock(return_value=session),
+            poll_device_flow_token=mock.AsyncMock(
+                return_value=github_app_module.DeviceFlowPollResult("authorized", access_token="tok")
+            ),
+            get_authenticated_user=mock.AsyncMock(side_effect=slow_get_user),
+        )
+        await manager.start(
+            FakeInteraction(),
+            guild_id=100,
+            store=store,
+            support=support,
+            actor_factory=lambda _i: coordinator.TicketActor(10, True, False),
+            get_github_client=mock.AsyncMock(return_value=client),
+            clock=lambda: now,
+            sleep=lambda _s: asyncio.sleep(0),
+        )
+        await auth_entered.wait()
+        task = manager._tasks[(100, 10)]
+
+        view, _s, _a = self.make_dashboard(store, on_profile_cleared=manager.cancel)
+        open_i = FakeInteraction()
+        await view.children[4].callback(open_i)
+        confirm = open_i.response.messages[0][1]["view"]
+        await confirm.children[0].callback(FakeInteraction())
+        release_auth.set()
+        await asyncio.gather(task, return_exceptions=True)
+        self.assertNotIn((100, 10), store.profiles)
+
+        # Case 2: cancel_user cancels flows across multiple guilds.
+        started_guilds = set()
+        both_started = asyncio.Event()
+
+        async def guild_sleep(_s):
+            await asyncio.sleep(60)
+
+        for gid in (100, 200):
+            async def get_cli(gid=gid):
+                started_guilds.add(gid)
+                if len(started_guilds) == 2:
+                    both_started.set()
+                return client
+
+            await manager.start(
+                FakeInteraction(),
+                guild_id=gid,
+                store=FakeStore(),
+                support=support,
+                actor_factory=lambda _i: coordinator.TicketActor(10, True, False),
+                get_github_client=get_cli,
+                clock=lambda: now,
+                sleep=guild_sleep,
+            )
+        await both_started.wait()
+        await manager.cancel_user(10)
+        self.assertEqual(manager._tasks, {})
+        self.assertEqual(manager._generations, {})
+
+    async def test_update_prompt_uses_scheduler_and_logs_unexpected_http_errors(self):
+        interaction = FakeInteraction()
+        with mock.patch.object(dashboard_module, "for_bot") as for_bot_mock:
+            scheduler = mock.Mock(run_interaction_reply=mock.AsyncMock())
+            for_bot_mock.return_value = scheduler
+            await dashboard_module.DeviceFlowManager._update_prompt(
+                interaction, 555, "Done"
+            )
+            scheduler.run_interaction_reply.assert_awaited_once()
+            args, kwargs = scheduler.run_interaction_reply.await_args
+            self.assertIs(args[0], interaction.followup.edit_message)
+            self.assertEqual(args[1], 555)
+            self.assertEqual(kwargs["content"], "Done")
+
+        # Expected expired-interaction errors (NotFound / code 50027) are silent.
+        with mock.patch.object(dashboard_module.log, "warning") as warn_mock:
+            interaction.followup.edit_message = mock.AsyncMock(
+                side_effect=discord.NotFound("gone", code=10008)
+            )
+            await dashboard_module.DeviceFlowManager._update_prompt(
+                interaction, 555, "Done"
+            )
+            interaction.followup.edit_message = mock.AsyncMock(
+                side_effect=discord.HTTPException("expired", status=401, code=50027)
+            )
+            await dashboard_module.DeviceFlowManager._update_prompt(
+                interaction, 555, "Done"
+            )
+            warn_mock.assert_not_called()
+
+            interaction.followup.edit_message = mock.AsyncMock(
+                side_effect=discord.HTTPException("server err", status=500, code=50000)
+            )
+            await dashboard_module.DeviceFlowManager._update_prompt(
+                interaction, 555, "Done"
+            )
+            warn_mock.assert_called_once()
+
+    async def test_device_flow_retries_transient_errors_and_clamps_deadline_and_copy(self):
+        now = datetime(2026, 8, 26, 12, 0, tzinfo=timezone.utc)
+        clock_box = [now]
+        sleeps = []
+
+        async def fake_sleep(seconds):
+            sleeps.append(seconds)
+            clock_box[0] += timedelta(seconds=seconds)
+
+        # 15-minute GitHub session is capped to 14 minutes and advertises 14 minutes.
+        session = github_app_module.DeviceFlowSession(
+            "d1", "CODE-14", "https://github.com/login/device", now + timedelta(minutes=15), 5
+        )
+        manager = dashboard_module.DeviceFlowManager()
+        store = FakeStore()
+        support = mock.Mock(report_operational_error=mock.AsyncMock())
+        poll_effects = [
+            github_app_module.GitHubRequestError(
+                "poll device flow token",
+                429,
+                retryable=True,
+                rate_limited=True,
+                retry_at=now + timedelta(seconds=20),
+            ),
+            github_app_module.GitHubRequestError(
+                "poll device flow token", 500, retryable=True
+            ),
+            github_app_module.DeviceFlowPollResult("pending", interval_seconds=5),
+            github_app_module.DeviceFlowPollResult("authorized", access_token="ghu_ok"),
+        ]
+        client = mock.Mock(
+            start_device_flow=mock.AsyncMock(return_value=session),
+            poll_device_flow_token=mock.AsyncMock(side_effect=poll_effects),
+            get_authenticated_user=mock.AsyncMock(
+                return_value=github_app_module.GitHubUser(777, "octocat")
+            ),
+        )
+        interaction = FakeInteraction()
+        await manager.start(
+            interaction,
+            guild_id=100,
+            store=store,
+            support=support,
+            actor_factory=lambda _i: coordinator.TicketActor(10, True, False),
+            get_github_client=mock.AsyncMock(return_value=client),
+            clock=lambda: clock_box[0],
+            sleep=fake_sleep,
+        )
+        prompt_text = interaction.followup.send.await_args.args[0]
+        self.assertIn("14 minutes", prompt_text)
+        await manager._tasks[(100, 10)]
+        self.assertEqual(sleeps, [5.0, 15.0, 5.0, 5.0])
+        self.assertEqual(store.profiles[(100, 10)].github_username, "octocat")
+
+        # Five consecutive transient errors abort as unavailable.
+        clock_box[0] = now
+        fail_client = mock.Mock(
+            start_device_flow=mock.AsyncMock(return_value=session),
+            poll_device_flow_token=mock.AsyncMock(
+                side_effect=github_app_module.GitHubRequestError(
+                    "poll device flow token", 503, retryable=True
+                )
+            ),
+        )
+        fail_i = FakeInteraction()
+        await manager.start(
+            fail_i,
+            guild_id=100,
+            store=FakeStore(),
+            support=support,
+            actor_factory=lambda _i: coordinator.TicketActor(10, True, False),
+            get_github_client=mock.AsyncMock(return_value=fail_client),
+            clock=lambda: clock_box[0],
+            sleep=fake_sleep,
+        )
+        await manager._tasks[(100, 10)]
+        self.assertEqual(fail_client.poll_device_flow_token.await_count, 5)
+        self.assertEqual(
+            fail_i.followup.edit_message.await_args.kwargs["content"],
+            dashboard_module.catalog_text("githubtickets.device_flow.unavailable"),
+        )
+
+        # Sleep duration is clamped to remaining time before deadline.
+        short_clock = [now]
+        short_sleeps = []
+
+        async def short_sleep(seconds):
+            short_sleeps.append(seconds)
+            short_clock[0] += timedelta(seconds=seconds)
+
+        short_client = mock.Mock(
+            poll_device_flow_token=mock.AsyncMock(
+                return_value=github_app_module.DeviceFlowPollResult("pending", interval_seconds=30)
+            )
+        )
+        status, token = await manager._poll_until_terminal(
+            client=short_client,
+            device_code="d1",
+            initial_interval=30,
+            deadline=now + timedelta(seconds=12),
+            clock=lambda: short_clock[0],
+            sleep=short_sleep,
+        )
+        self.assertEqual((status, token), ("expired", None))
+        self.assertEqual(short_sleeps, [12.0])
 
 
 if __name__ == "__main__":
