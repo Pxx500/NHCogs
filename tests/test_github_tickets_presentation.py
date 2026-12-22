@@ -309,6 +309,75 @@ class GitHubTicketsPresentationTests(unittest.TestCase):
             "Profile cleared: 123456789",
         )
 
+    def test_profile_dashboard_summary_variants_and_truncation(self):
+        presentation = load_presentation_module()
+
+        self.assertEqual(
+            presentation.profile_dashboard_summary(has_profile=False),
+            "Developer Profile\n"
+            "GitHub: Not linked\n"
+            "Review teams: None\n"
+            "Pings: None",
+        )
+        self.assertEqual(
+            presentation.profile_dashboard_summary(
+                has_profile=True,
+                github_username="mira`dev\nname",
+                github_verified=False,
+                teams=(),
+                automatic_pings=False,
+                notify_pr_reviews=True,
+                notify_pr_review_comments=True,
+                notify_author_pushes=True,
+            ),
+            "Developer Profile\n"
+            "GitHub: `miradev name` (unverified)\n"
+            "Review teams: None\n"
+            "Pings: PR approvals and change requests, PR review comments, Author pushes on claimed PRs",
+        )
+        self.assertEqual(
+            presentation.profile_dashboard_summary(
+                has_profile=True,
+                github_username="Pxx500",
+                github_verified=True,
+                teams=("Performance Review", "Multiblock Review"),
+                automatic_pings=True,
+                notify_pr_reviews=True,
+                notify_pr_review_comments=False,
+                notify_author_pushes=True,
+            ),
+            "Developer Profile\n"
+            "GitHub: `Pxx500` (verified)\n"
+            "Review teams: Performance Review, Multiblock Review\n"
+            "Pings: Automatic review assignments, PR approvals and change requests, Author pushes on claimed PRs",
+        )
+        self.assertEqual(
+            presentation.profile_dashboard_summary(
+                has_profile=True,
+                github_username="Pxx500",
+                github_verified=True,
+                teams=("Rendering Review",),
+                automatic_pings=False,
+                notify_pr_reviews=False,
+                notify_pr_review_comments=False,
+                notify_author_pushes=False,
+            ),
+            "Developer Profile\n"
+            "GitHub: `Pxx500` (verified)\n"
+            "Review teams: Rendering Review\n"
+            "Pings: None",
+        )
+        long_summary = presentation.profile_dashboard_summary(
+            has_profile=True,
+            github_username="Pxx500",
+            github_verified=True,
+            teams=tuple(f"Team-{index}-" + "x" * 80 for index in range(40)),
+            automatic_pings=True,
+        )
+        self.assertLessEqual(len(long_summary), presentation.DISCORD_MESSAGE_LIMIT)
+        self.assertIn("...", long_summary)
+        self.assertTrue(long_summary.splitlines()[-1].startswith("Pings: "))
+
 
 if __name__ == "__main__":
     unittest.main()

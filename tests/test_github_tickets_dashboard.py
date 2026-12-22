@@ -464,7 +464,13 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
         await view.send(interaction)
 
         content, kwargs = interaction.response.messages[0]
-        self.assertEqual(content, "Developer Profile")
+        self.assertEqual(
+            content,
+            "Developer Profile\n"
+            "GitHub: Not linked\n"
+            "Review teams: None\n"
+            "Pings: None",
+        )
         self.assertTrue(kwargs["ephemeral"])
         self.assertEqual(
             [child.label for child in view.children],
@@ -477,6 +483,77 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
             ],
         )
         self.assertEqual(view.children[0].style, discord.ButtonStyle.primary)
+        self.assertTrue(view.children[4].disabled)
+
+    async def test_dashboard_adapts_link_button_and_summary_for_profile_states_and_back(self):
+        now = datetime(2026, 8, 26, 12, 0, tzinfo=timezone.utc)
+        store = FakeStore()
+        store.teams = [
+            models.ReviewTeam(1, 100, "perf", "Performance Review", False, now),
+            models.ReviewTeam(2, 100, "mb", "Multiblock Review", False, now),
+        ]
+        store.profiles[(100, 10)] = models.Profile(
+            100, 10, 501, "mira-dev", False, now, github_verified=False
+        )
+        unverified_view, _s, _a = self.make_dashboard(store)
+        unverified_interaction = FakeInteraction()
+        await unverified_view.send(unverified_interaction)
+        self.assertEqual(
+            unverified_interaction.response.messages[0][0],
+            "Developer Profile\n"
+            "GitHub: `mira-dev` (unverified)\n"
+            "Review teams: None\n"
+            "Pings: PR approvals and change requests, PR review comments, Author pushes on claimed PRs",
+        )
+        self.assertEqual(unverified_view.children[0].label, "Verify GitHub")
+        self.assertEqual(unverified_view.children[0].style, discord.ButtonStyle.primary)
+        self.assertFalse(unverified_view.children[4].disabled)
+
+        # Open TeamBrowser, update profile to verified with teams, and click Back.
+        browse_interaction = FakeInteraction()
+        await unverified_view.children[2].callback(browse_interaction)
+        browser = browse_interaction.original_edits[0]["view"]
+        store.profiles[(100, 10)] = models.Profile(
+            100,
+            10,
+            501,
+            "Pxx500",
+            True,
+            now,
+            notify_pr_reviews=True,
+            notify_pr_review_comments=False,
+            notify_author_pushes=True,
+            github_verified=True,
+        )
+        store.profile_teams[(100, 10)] = tuple(store.teams)
+        back_interaction = FakeInteraction()
+        await browser.children[3].callback(back_interaction)
+        self.assertEqual(
+            back_interaction.response.edits[0]["content"],
+            "Developer Profile\n"
+            "GitHub: `Pxx500` (verified)\n"
+            "Review teams: Performance Review, Multiblock Review\n"
+            "Pings: Automatic review assignments, PR approvals and change requests, Author pushes on claimed PRs",
+        )
+        self.assertIs(back_interaction.response.edits[0]["view"], unverified_view)
+        self.assertEqual(unverified_view.children[0].label, "Change GitHub")
+        self.assertEqual(unverified_view.children[0].style, discord.ButtonStyle.secondary)
+        self.assertFalse(unverified_view.children[4].disabled)
+
+        # Fresh dashboard open on verified profile shows the same state.
+        verified_view, _s, _a = self.make_dashboard(store)
+        verified_interaction = FakeInteraction()
+        await verified_view.send(verified_interaction)
+        self.assertEqual(
+            verified_interaction.response.messages[0][0],
+            "Developer Profile\n"
+            "GitHub: `Pxx500` (verified)\n"
+            "Review teams: Performance Review, Multiblock Review\n"
+            "Pings: Automatic review assignments, PR approvals and change requests, Author pushes on claimed PRs",
+        )
+        self.assertEqual(verified_view.children[0].label, "Change GitHub")
+        self.assertEqual(verified_view.children[0].style, discord.ButtonStyle.secondary)
+        self.assertFalse(verified_view.children[4].disabled)
 
     async def test_github_username_lookup_returns_only_cached_participants_without_pinging(self):
         now = datetime(2026, 8, 26, 12, 0, tzinfo=timezone.utc)

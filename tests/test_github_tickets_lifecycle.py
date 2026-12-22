@@ -520,7 +520,7 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 await developer_profile_command.callback(profile_dashboard_interaction)
                 self.assertEqual(
                     profile_dashboard_interaction.response.messages[0][0],
-                    modules.presentation.DEVELOPER_PROFILE_COMMAND,
+                    modules.presentation.profile_dashboard_summary(has_profile=False),
                 )
                 self.assertTrue(
                     profile_dashboard_interaction.response.messages[0][1]["ephemeral"]

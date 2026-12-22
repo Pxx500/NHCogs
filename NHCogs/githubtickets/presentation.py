@@ -22,6 +22,8 @@ DEVELOPER_PROFILE_COMMAND = "Developer Profile"
 DASHBOARD_TITLE = catalog_text("githubtickets.send_group_overview.github_tickets")
 NEW_TICKET = catalog_text("githubtickets.ui.new_ticket")
 LINK_GITHUB = catalog_text("githubtickets.ui.link_github")
+VERIFY_GITHUB = catalog_text("githubtickets.ui.verify_github")
+CHANGE_GITHUB = catalog_text("githubtickets.ui.change_github")
 PING_SETTINGS = catalog_text("githubtickets.ui.ping_settings")
 BROWSE_TEAMS = catalog_text("githubtickets.ui.browse_teams")
 FIND_BY_GITHUB_USERNAME = catalog_text("githubtickets.ui.find_by_github_username")
@@ -281,6 +283,76 @@ def developer_profile(
         first_line=first_line,
         teams=", ".join(teams),
     )
+
+
+def profile_dashboard_summary(
+    *,
+    has_profile: bool,
+    github_username: str | None = None,
+    github_verified: bool = False,
+    teams: Sequence[str] = (),
+    automatic_pings: bool = False,
+    notify_pr_reviews: bool = True,
+    notify_pr_review_comments: bool = True,
+    notify_author_pushes: bool = True,
+) -> str:
+    header = catalog_text("githubtickets.ui.developer_profile")
+    if has_profile and github_username:
+        safe_username = (
+            " ".join(github_username.splitlines())
+            .strip()
+            .replace("`", "")
+            .replace("@", "@\u200b")
+        )
+        github_key = (
+            "githubtickets.dashboard.github_verified"
+            if github_verified
+            else "githubtickets.dashboard.github_unverified"
+        )
+        github_line = catalog_text(github_key, github_username=safe_username)
+    else:
+        github_line = catalog_text("githubtickets.dashboard.github_not_linked")
+
+    if has_profile:
+        enabled_pings = [
+            label
+            for enabled, label in (
+                (automatic_pings, AUTOMATIC_REVIEW_PINGS),
+                (notify_pr_reviews, PR_REVIEWS_PINGS),
+                (notify_pr_review_comments, PR_REVIEW_COMMENTS_PINGS),
+                (notify_author_pushes, AUTHOR_PUSHES_PINGS),
+            )
+            if enabled
+        ]
+        pings_text = (
+            ", ".join(enabled_pings)
+            if enabled_pings
+            else catalog_text("githubtickets.dashboard.pings_none")
+        )
+    else:
+        pings_text = catalog_text("githubtickets.dashboard.pings_none")
+    pings_line = catalog_text("githubtickets.dashboard.pings", pings=pings_text)
+
+    if has_profile and teams:
+        full_teams = ", ".join(teams)
+        teams_line = catalog_text("githubtickets.dashboard.teams", teams=full_teams)
+        fixed_len = len(header) + len(github_line) + len(pings_line) + 3
+        max_teams_line = DISCORD_MESSAGE_LIMIT - fixed_len
+        if len(teams_line) > max_teams_line:
+            wrapper_len = len(catalog_text("githubtickets.dashboard.teams", teams=""))
+            available = max(0, max_teams_line - wrapper_len)
+            ellipsis = "..."
+            if available <= len(ellipsis):
+                trimmed = ellipsis[:available]
+            else:
+                trimmed = full_teams[: available - len(ellipsis)].rstrip(" ,") + ellipsis
+            teams_line = catalog_text("githubtickets.dashboard.teams", teams=trimmed)
+    else:
+        teams_line = catalog_text(
+            "githubtickets.dashboard.teams",
+            teams=catalog_text("githubtickets.dashboard.teams_none"),
+        )
+    return "\n".join((header, github_line, teams_line, pings_line))
 
 
 def message_chunks(

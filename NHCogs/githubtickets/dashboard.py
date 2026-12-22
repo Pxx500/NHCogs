@@ -1245,8 +1245,10 @@ class TeamBrowser(_DashboardView):
         await self._render(interaction)
 
     async def _back(self, interaction: discord.Interaction) -> None:
+        actor = self._actor_factory(interaction)
+        content = await self._back_view._render_state(actor.user_id)
         await interaction.response.edit_message(
-            content=catalog_text("githubtickets.ui.developer_profile"),
+            content=content,
             view=self._back_view,
             allowed_mentions=discord.AllowedMentions.none(),
         )
@@ -1352,8 +1354,13 @@ class GitHubTicketsDashboard(_DashboardView):
         self._start_device_flow = start_device_flow
         self._on_profile_cleared = on_profile_cleared
         self._clock = clock
+        self._link_button = discord.ui.Button(
+            label=presentation.LINK_GITHUB,
+            style=discord.ButtonStyle.primary,
+        )
+        self._link_button.callback = self._link_github
+        self.add_item(self._link_button)
         for label, style, callback in (
-            (presentation.LINK_GITHUB, discord.ButtonStyle.primary, self._link_github),
             (
                 presentation.PING_SETTINGS,
                 discord.ButtonStyle.secondary,
@@ -1369,18 +1376,55 @@ class GitHubTicketsDashboard(_DashboardView):
                 discord.ButtonStyle.secondary,
                 self._find_by_github_username,
             ),
-            (presentation.CLEAR_PROFILE, discord.ButtonStyle.danger, self._clear_profile),
         ):
             button = discord.ui.Button(label=label, style=style)
             button.callback = callback
             self.add_item(button)
+        self._clear_button = discord.ui.Button(
+            label=presentation.CLEAR_PROFILE,
+            style=discord.ButtonStyle.danger,
+        )
+        self._clear_button.callback = self._clear_profile
+        self.add_item(self._clear_button)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         return await _check_participant(interaction, self._actor_factory)
 
+    async def _render_state(self, user_id: int) -> str:
+        profile = await self._store.get_profile(self._guild_id, user_id)
+        teams = (
+            await self._store.list_teams_for_profile(self._guild_id, profile)
+            if profile is not None
+            else ()
+        )
+        if profile is None or not profile.github_username:
+            self._link_button.label = presentation.LINK_GITHUB
+            self._link_button.style = discord.ButtonStyle.primary
+        elif not profile.github_verified:
+            self._link_button.label = presentation.VERIFY_GITHUB
+            self._link_button.style = discord.ButtonStyle.primary
+        else:
+            self._link_button.label = presentation.CHANGE_GITHUB
+            self._link_button.style = discord.ButtonStyle.secondary
+        self._clear_button.disabled = profile is None
+        if profile is None:
+            return presentation.profile_dashboard_summary(has_profile=False)
+        return presentation.profile_dashboard_summary(
+            has_profile=True,
+            github_username=profile.github_username,
+            github_verified=profile.github_verified,
+            teams=tuple(team.name for team in teams),
+            automatic_pings=profile.automatic_pings,
+            notify_pr_reviews=profile.notify_pr_reviews,
+            notify_pr_review_comments=profile.notify_pr_review_comments,
+            notify_author_pushes=profile.notify_author_pushes,
+        )
+
     async def send(self, interaction: discord.Interaction) -> None:
+        actor = self._actor_factory(interaction)
+        content = await self._render_state(actor.user_id)
         await interaction.response.send_message(
-            catalog_text("githubtickets.ui.developer_profile"),
+            content,
             view=self,
             ephemeral=True,
             allowed_mentions=discord.AllowedMentions.none(),
