@@ -233,13 +233,13 @@ Lists are sorted alphabetically by Discord username and show the member mention,
 
 ## Ticket controls and two-way GitHub sync
 
-Open tickets show Mark finished, Claim, and Decline. Claimed tickets show Mark finished and Unassign.
+Open tickets show Assign, Decline, and Delete. Claimed tickets show Unassign and Delete.
 
-A pinged target is only being asked to review. The main ticket shows Reviewer only after that person or another participant successfully claims the ticket.
+A pinged target is only being asked to review. The main ticket shows Reviewer only after that person or another participant successfully assigns themselves to the ticket.
 
-- A participant, a member with Manage Messages, or the selected direct reviewer can claim or decline an open ticket
+- A participant, a member with Manage Messages, or the selected direct reviewer can assign or decline an open ticket
 - The assignee or a member with Manage Messages can unassign a claimed ticket
-- The ticket author, assignee, or a member with Manage Messages can mark a ticket finished
+- The ticket author, assignee, or a member with Manage Messages can delete a ticket
 - Declining or unassigning excludes that member from future pings for the same ticket
 - Ticket activity postpones only automatic pings by the configured protection period
 
@@ -248,16 +248,16 @@ A pinged target is only being asked to review. The main ticket shows Reviewer on
 All GitHub writes go through a durable SQLite outbox with automatic retry and backoff:
 
 - Creating a ticket via `/newticket` adds the `Discord Ticket` label and requests any selected review teams not already requested on the PR
-- Claiming a ticket on Discord adds the reviewer's linked GitHub account as a PR assignee (without sending native GitHub user review requests)
+- Assigning a ticket on Discord adds the reviewer's linked GitHub account as a PR assignee (without sending native GitHub user review requests)
 - Unassigning a ticket on Discord removes the reviewer's linked GitHub account from PR assignees
-- Marking a ticket finished on Discord (or deleting its Discord message or thread) removes the `Discord Ticket` label from the PR
+- Deleting a ticket on Discord (via Delete or by deleting its Discord message or thread) removes the `Discord Ticket` label from the PR
 
 ### Inbound sync (GitHub to Discord)
 
 The cog polls GitHub and respects rate-limit headers, using conditional requests (`ETag` / `If-None-Match`) for PR state and Issue Timeline checks:
 
 - **Labeled PR discovery (every 30 seconds)**: searches open non-draft PRs with the `Discord Ticket` label in the organization and creates a Discord ticket automatically (using `Automatic` routing when matched review teams exist, or `No ping` otherwise). Requesting a team review without the `Discord Ticket` label does not create a ticket.
-- **Active ticket sync (every 60 seconds)**: checks each active ticket's PR snapshot and issue timeline.
+- **Active ticket sync (every 30 seconds)**: checks each active ticket's PR snapshot and issue timeline.
   - Closing, merging, converting to draft, or removing the `Discord Ticket` label closes and removes the Discord ticket
   - Title changes and requested review team changes update the Discord ticket message
   - GitHub assignee additions/removals and `Approve` or `Request changes` reviews submitted after ticket creation claim or update the Discord ticket for linked eligible participants (keeping the first eligible reviewer if already claimed, and syncing review-based claims back to GitHub assignees)

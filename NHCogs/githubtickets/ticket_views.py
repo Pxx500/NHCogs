@@ -40,18 +40,17 @@ class TicketControls(discord.ui.View):
         self.ticket_id = ticket_id
         self.public_token = public_token
         self._actor_factory = actor_factory
-        actions = [
-            (presentation.MARK_FINISHED, "mark_finished", discord.ButtonStyle.success, mark_finished),
-        ]
         if claimed:
-            actions.append((presentation.UNASSIGN, "unassign", discord.ButtonStyle.danger, unassign))
+            actions = [
+                (presentation.UNASSIGN, "unassign", discord.ButtonStyle.secondary, unassign),
+                (presentation.DELETE, "mark_finished", discord.ButtonStyle.danger, mark_finished),
+            ]
         else:
-            actions.extend(
-                (
-                    (presentation.CLAIM, "claim", discord.ButtonStyle.primary, claim),
-                    (presentation.DECLINE, "decline", discord.ButtonStyle.danger, decline),
-                )
-            )
+            actions = [
+                (presentation.ASSIGN, "claim", discord.ButtonStyle.primary, claim),
+                (presentation.DECLINE, "decline", discord.ButtonStyle.secondary, decline),
+                (presentation.DELETE, "mark_finished", discord.ButtonStyle.danger, mark_finished),
+            ]
 
         for label, action_name, style, action in actions:
             button = discord.ui.Button(

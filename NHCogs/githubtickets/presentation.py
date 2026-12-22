@@ -51,10 +51,10 @@ NO_PING = catalog_text("githubtickets.ui.no_ping")
 AUTOMATIC = catalog_text("githubtickets.ui.automatic")
 DIRECT_THEN_WAIT = catalog_text("githubtickets.ui.direct_then_wait")
 DIRECT_THEN_AUTOMATIC = catalog_text("githubtickets.ui.direct_then_automatic")
-MARK_FINISHED = catalog_text("githubtickets.ui.mark_finished")
-CLAIM = catalog_text("githubtickets.ui.claim")
+ASSIGN = catalog_text("githubtickets.ui.assign")
 DECLINE = catalog_text("githubtickets.ui.decline")
 UNASSIGN = catalog_text("githubtickets.ui.unassign")
+DELETE = catalog_text("githubtickets.ui.delete")
 TICKET_CHANNEL_NOT_CONFIGURED = catalog_text(
     "githubtickets.channel.ticket_channel_is_not_configured"
 )
