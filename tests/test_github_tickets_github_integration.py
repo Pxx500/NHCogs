@@ -1045,6 +1045,171 @@ class GitHubAppAndSyncTests(unittest.IsolatedAsyncioTestCase):
                 finally:
                     await cog.cog_unload()
 
+    async def test_device_flow_client_methods_and_client_id_caching(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_path = Path(tmp)
+            pem = _generate_test_pem()
+            with isolated_githubtickets_modules(data_path) as mods:
+                gh = mods.github_app
+                now = datetime(2026, 12, 22, 12, 0, tzinfo=timezone.utc)
+                app_calls = 0
+                poll_responses = [
+                    FakeHTTPResponse(200, {"error": "authorization_pending"}),
+                    FakeHTTPResponse(200, {"error": "slow_down", "interval": 12}),
+                    FakeHTTPResponse(200, {"access_token": "ghu_secret_token"}),
+                ]
+
+                def handler(method, url, headers, body):
+                    nonlocal app_calls
+                    if url == "https://api.github.com/app":
+                        app_calls += 1
+                        assert headers["Authorization"].startswith("Bearer ")
+                        return FakeHTTPResponse(200, {"client_id": "Iv23liCached"})
+                    if url == "https://oauth.example/login/device/code":
+                        assert body == {"client_id": "Iv23liCached"}
+                        assert headers["Accept"] == "application/json"
+                        return FakeHTTPResponse(
+                            200,
+                            {
+                                "device_code": "dev_code_123",
+                                "user_code": "ABCD-EFGH",
+                                "verification_uri": "https://github.com/login/device",
+                                "expires_in": 900,
+                                "interval": 5,
+                            },
+                        )
+                    if url == "https://oauth.example/login/oauth/access_token":
+                        assert body == {
+                            "client_id": "Iv23liCached",
+                            "device_code": "dev_code_123",
+                            "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+                        }
+                        return poll_responses.pop(0)
+                    if url == "https://api.github.com/user":
+                        assert headers["Authorization"] == "Bearer ghu_secret_token"
+                        return FakeHTTPResponse(200, {"id": 9001, "login": "octocat"})
+                    raise AssertionError(f"Unexpected request: {method} {url}")
+
+                creds = gh.GitHubAppCredentials(
+                    organization="GTNewHorizons",
+                    app_id=123,
+                    installation_id=456,
+                    private_key=pem,
+                )
+                client = gh.GitHubAppClient(
+                    creds,
+                    session=FakeHTTPSession(handler),
+                    clock=lambda: now,
+                    oauth_base="https://oauth.example",
+                )
+
+                self.assertEqual(await client.get_client_id(), "Iv23liCached")
+                self.assertEqual(await client.get_client_id(), "Iv23liCached")
+                self.assertEqual(app_calls, 1)
+
+                session = await client.start_device_flow()
+                self.assertEqual(session.user_code, "ABCD-EFGH")
+                self.assertEqual(session.expires_at, now + timedelta(seconds=900))
+                self.assertNotIn("dev_code_123", repr(session))
+
+                r1 = await client.poll_device_flow_token("dev_code_123", current_interval=5)
+                self.assertEqual((r1.status, r1.interval_seconds), ("pending", 5))
+                r2 = await client.poll_device_flow_token("dev_code_123", current_interval=5)
+                self.assertEqual((r2.status, r2.interval_seconds), ("pending", 12))
+                r3 = await client.poll_device_flow_token("dev_code_123", current_interval=12)
+                self.assertEqual((r3.status, r3.access_token), ("authorized", "ghu_secret_token"))
+                self.assertNotIn("ghu_secret_token", repr(r3))
+
+                user = await client.get_authenticated_user(r3.access_token or "")
+                self.assertEqual((user.user_id, user.login), (9001, "octocat"))
+
+    async def test_device_flow_poll_error_statuses_and_explicit_client_id(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_path = Path(tmp)
+            pem = _generate_test_pem()
+            with isolated_githubtickets_modules(data_path) as mods:
+                gh = mods.github_app
+                now = datetime(2026, 12, 22, 12, 0, tzinfo=timezone.utc)
+                responses = [
+                    FakeHTTPResponse(200, {"error": "expired_token"}),
+                    FakeHTTPResponse(200, {"error": "access_denied"}),
+                    FakeHTTPResponse(200, {"error": "unknown_error"}),
+                    FakeHTTPResponse(400, None),
+                ]
+                creds = gh.GitHubAppCredentials(
+                    organization="GTNewHorizons",
+                    app_id=123,
+                    installation_id=456,
+                    private_key=pem,
+                    client_id="Iv23liExplicit",
+                )
+                client = gh.GitHubAppClient(
+                    creds,
+                    session=FakeHTTPSession(lambda *_a: responses.pop(0)),
+                    clock=lambda: now,
+                    oauth_base="https://oauth.example",
+                )
+                self.assertEqual(await client.get_client_id(), "Iv23liExplicit")
+                for expected in ("expired", "denied", "error", "error"):
+                    self.assertEqual(
+                        (await client.poll_device_flow_token("dev_code_123")).status,
+                        expected,
+                    )
+
+                transient_responses = [
+                    FakeHTTPResponse(429, None, {"Retry-After": "15"}),
+                    FakeHTTPResponse(503, None),
+                ]
+                transient_client = gh.GitHubAppClient(
+                    creds,
+                    session=FakeHTTPSession(lambda *_a: transient_responses.pop(0)),
+                    clock=lambda: now,
+                    oauth_base="https://oauth.example",
+                )
+                with self.assertRaises(gh.GitHubRequestError) as ctx_429:
+                    await transient_client.poll_device_flow_token("dev_code_123")
+                self.assertTrue(ctx_429.exception.retryable)
+                self.assertTrue(ctx_429.exception.rate_limited)
+                self.assertEqual(ctx_429.exception.status, 429)
+                self.assertEqual(ctx_429.exception.retry_at, now + timedelta(seconds=15))
+
+                with self.assertRaises(gh.GitHubRequestError) as ctx_503:
+                    await transient_client.poll_device_flow_token("dev_code_123")
+                self.assertTrue(ctx_503.exception.retryable)
+                self.assertFalse(ctx_503.exception.rate_limited)
+                self.assertEqual(ctx_503.exception.status, 503)
+
+    async def test_profile_clear_member_remove_and_redact_cancel_device_flows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_path = Path(tmp)
+            with isolated_githubtickets_modules(data_path) as mods:
+                bot = SimpleNamespace(guilds=(), get_guild=lambda _gid: None)
+                cog = mods.githubtickets.GitHubTickets(bot, FakeSupport())
+                await cog.store.initialize()
+                try:
+                    cog._device_flows.cancel = mock.AsyncMock()
+                    cog._device_flows.cancel_user = mock.AsyncMock()
+
+                    ctx = SimpleNamespace(
+                        bot=bot,
+                        guild=SimpleNamespace(id=42),
+                        author=SimpleNamespace(id=1),
+                        channel=SimpleNamespace(id=2),
+                        send=mock.AsyncMock(),
+                    )
+                    await cog.githubtickets_profile_clear(ctx, "123")
+                    cog._device_flows.cancel.assert_awaited_once_with(42, 123)
+
+                    cog._device_flows.cancel.reset_mock()
+                    member = SimpleNamespace(id=456, guild=SimpleNamespace(id=42))
+                    await cog.on_member_remove(member)
+                    cog._device_flows.cancel.assert_awaited_once_with(42, 456)
+
+                    await cog.red_delete_data_for_user(requester="user", user_id=789)
+                    cog._device_flows.cancel_user.assert_awaited_once_with(789)
+                finally:
+                    await cog.cog_unload()
+
     @staticmethod
     async def _async_value(value):
         return value

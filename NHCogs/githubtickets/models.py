@@ -85,6 +85,7 @@ class Profile:
     notify_pr_reviews: bool = True
     notify_pr_review_comments: bool = True
     notify_author_pushes: bool = True
+    github_verified: bool = False
 
 
 @dataclass(frozen=True, slots=True)

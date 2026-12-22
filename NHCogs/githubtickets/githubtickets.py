@@ -30,6 +30,7 @@ from .credentials import (
     save_github_app_credentials,
 )
 from .dashboard import (
+    DeviceFlowManager,
     GitHubAppSetupView,
     GitHubTicketsDashboard,
     RebuildConfirmation,
@@ -41,7 +42,6 @@ from .github_app import (
     GitHubAppClient,
     GitHubAppCredentials,
     GitHubRequestError,
-    GitHubUser,
     ParentTeamNotFoundError,
     select_leaf_child_teams,
 )
@@ -115,6 +115,7 @@ class GitHubTickets(commands.Cog):
             report_ticket_error=self._report_deadline_error,
         )
         self._startup_task: asyncio.Task[None] | None = None
+        self._device_flows = DeviceFlowManager()
         self._rebuild_lock = asyncio.Lock()
         self._stopping = False
         self._restoring_ticket_id: int | None = None
@@ -189,6 +190,7 @@ class GitHubTickets(commands.Cog):
                 pass
             except Exception:
                 pass
+        await self._device_flows.close()
         sync_service = self._github_sync
         self._github_sync = None
         if sync_service is not None:
@@ -318,20 +320,9 @@ class GitHubTickets(commands.Cog):
             return False
         return self._actor_for_member(guild_id, member).can_participate
 
-    async def _resolve_github_user(
-        self, login: str
-    ) -> tuple[str, GitHubUser | None]:
+    async def _get_github_client(self) -> GitHubAppClient | None:
         await self._ensure_github_runtime(start_loops=True)
-        client = self._github_client
-        if client is None:
-            return "unconfigured", None
-        try:
-            user = await client.get_user(login)
-        except GitHubRequestError:
-            return "unavailable", None
-        if user is None:
-            return "not_found", None
-        return "ok", user
+        return self._github_client
 
     async def _check_org_invite_eligibility(
         self,
@@ -706,13 +697,25 @@ class GitHubTickets(commands.Cog):
             member_actor_factory=lambda member: self._actor_for_member(
                 guild_id, member
             ),
-            resolve_github_user=self._resolve_github_user,
-            check_org_invite_eligibility=lambda user_id, gh_id, gh_login: (
-                self._check_org_invite_eligibility(guild_id, user_id, gh_id, gh_login)
+            start_device_flow=lambda flow_interaction: self._device_flows.start(
+                flow_interaction,
+                guild_id=guild_id,
+                store=self.store,
+                support=self.support,
+                actor_factory=self._actor_from_interaction,
+                get_github_client=self._get_github_client,
+                check_org_invite_eligibility=lambda user_id, gh_id, gh_login: (
+                    self._check_org_invite_eligibility(
+                        guild_id, user_id, gh_id, gh_login
+                    )
+                ),
+                send_org_invite_request=lambda user_id, gh_id, gh_login, org: (
+                    self._send_org_invite_request(
+                        guild_id, user_id, gh_id, gh_login, org
+                    )
+                ),
             ),
-            send_org_invite_request=lambda user_id, gh_id, gh_login, org: (
-                self._send_org_invite_request(guild_id, user_id, gh_id, gh_login, org)
-            ),
+            on_profile_cleared=self._device_flows.cancel,
         ).send(interaction)
 
     @discord.app_commands.guild_only()
@@ -1126,6 +1129,7 @@ class GitHubTickets(commands.Cog):
     @commands.Cog.listener()
     async def on_member_remove(self, member: discord.Member) -> None:
         try:
+            await self._device_flows.cancel(int(member.guild.id), int(member.id))
             await self.store.delete_profile(int(member.guild.id), int(member.id))
         except asyncio.CancelledError:
             raise
@@ -1246,6 +1250,7 @@ class GitHubTickets(commands.Cog):
         user_id: int,
     ) -> None:
         del requester
+        await self._device_flows.cancel_user(int(user_id))
         now = datetime.now(timezone.utc)
         affected = await self.coordinator.redact_user(user_id, updated_at=now)
         for ticket in affected:
@@ -2047,6 +2052,7 @@ class GitHubTickets(commands.Cog):
         if parsed_user_id is None:
             await send_reply(ctx, presentation.INVALID_USER_ID)
             return
+        await self._device_flows.cancel(ctx.guild.id, parsed_user_id)
         await self.store.save_profile(
             guild_id=ctx.guild.id,
             user_id=parsed_user_id,

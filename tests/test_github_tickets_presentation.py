@@ -105,6 +105,16 @@ class GitHubTicketsPresentationTests(unittest.TestCase):
             presentation.developer_profile(
                 mention="@Mira",
                 has_profile=True,
+                github_username="mira-dev",
+                github_verified=False,
+                teams=("Rendering Review",),
+            ),
+            "@Mira | mira-dev (unverified)\nRendering Review",
+        )
+        self.assertEqual(
+            presentation.developer_profile(
+                mention="@Mira",
+                has_profile=True,
                 teams=("Rendering Review",),
             ),
             "@Mira\nRendering Review",

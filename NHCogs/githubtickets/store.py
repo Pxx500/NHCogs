@@ -47,7 +47,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping, Sequence
 
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 _FUZZY_SEARCH_THRESHOLD = 0.6
 
 
@@ -99,6 +99,7 @@ def _decode_profile(row: sqlite3.Row) -> Profile:
         notify_pr_reviews=bool(row["notify_pr_reviews"]),
         notify_pr_review_comments=bool(row["notify_pr_review_comments"]),
         notify_author_pushes=bool(row["notify_author_pushes"]),
+        github_verified=bool(row["github_verified"]),
     )
 
 
@@ -593,11 +594,22 @@ def _add_pr_activity_pings_v4(connection: sqlite3.Connection) -> None:
     )
 
 
+def _add_github_verified_v5(connection: sqlite3.Connection) -> None:
+    connection.execute(
+        """
+        ALTER TABLE profiles
+            ADD COLUMN github_verified INTEGER NOT NULL DEFAULT 0
+            CHECK (github_verified IN (0, 1))
+        """
+    )
+
+
 MIGRATIONS = (
     _create_schema_v1,
     _minimize_persisted_data_v2,
     _upgrade_to_github_teams_polling_v3,
     _add_pr_activity_pings_v4,
+    _add_github_verified_v5,
 )
 
 
@@ -787,10 +799,14 @@ class GitHubTicketsStore(SQLiteStore):
         notify_pr_reviews: bool = True,
         notify_pr_review_comments: bool = True,
         notify_author_pushes: bool = True,
+        github_verified: bool = False,
     ) -> Profile | None:
         username = github_username.strip() if github_username else ""
         normalized_username = username or None
         normalized_github_id = github_user_id if normalized_username is not None else None
+        normalized_verified = (
+            bool(github_verified) if normalized_username is not None else False
+        )
         profile = Profile(
             guild_id=guild_id,
             user_id=user_id,
@@ -801,9 +817,57 @@ class GitHubTicketsStore(SQLiteStore):
             notify_pr_reviews=notify_pr_reviews,
             notify_pr_review_comments=notify_pr_review_comments,
             notify_author_pushes=notify_author_pushes,
+            github_verified=normalized_verified,
         )
         async with self._lock:
             return await finish_thread(self._save_profile_sync, profile)
+
+    async def update_profile_ping_preferences(
+        self,
+        *,
+        guild_id: int,
+        user_id: int,
+        automatic_pings: bool,
+        notify_pr_reviews: bool,
+        notify_pr_review_comments: bool,
+        notify_author_pushes: bool,
+        updated_at: datetime,
+    ) -> Profile | None:
+        async with self._lock:
+            return await finish_thread(
+                self._update_profile_ping_preferences_sync,
+                guild_id,
+                user_id,
+                (
+                    automatic_pings,
+                    notify_pr_reviews,
+                    notify_pr_review_comments,
+                    notify_author_pushes,
+                ),
+                updated_at,
+            )
+
+    async def link_verified_github_account(
+        self,
+        *,
+        guild_id: int,
+        user_id: int,
+        github_user_id: int,
+        github_username: str,
+        updated_at: datetime,
+    ) -> Profile:
+        normalized_username = github_username.strip()
+        if not normalized_username:
+            raise ValueError("github_username must not be empty")
+        async with self._lock:
+            return await finish_thread(
+                self._link_verified_github_account_sync,
+                guild_id,
+                user_id,
+                github_user_id,
+                normalized_username,
+                updated_at,
+            )
 
     async def get_profile(self, guild_id: int, user_id: int) -> Profile | None:
         key = (guild_id, user_id)
@@ -1539,7 +1603,7 @@ class GitHubTicketsStore(SQLiteStore):
     @staticmethod
     def _pack_profile(
         profile: Profile,
-    ) -> tuple[int, int, int | None, str | None, bool, str, bool, bool, bool]:
+    ) -> tuple[int, int, int | None, str | None, bool, str, bool, bool, bool, bool]:
         return (
             profile.guild_id,
             profile.user_id,
@@ -1550,11 +1614,12 @@ class GitHubTicketsStore(SQLiteStore):
             profile.notify_pr_reviews,
             profile.notify_pr_review_comments,
             profile.notify_author_pushes,
+            profile.github_verified,
         )
 
     @staticmethod
     def _unpack_profile(
-        item: tuple[int, int, int | None, str | None, bool, str, bool, bool, bool],
+        item: tuple[int, int, int | None, str | None, bool, str, bool, bool, bool, bool],
     ) -> Profile:
         return Profile(
             guild_id=item[0],
@@ -1566,6 +1631,7 @@ class GitHubTicketsStore(SQLiteStore):
             notify_pr_reviews=item[6],
             notify_pr_review_comments=item[7],
             notify_author_pushes=item[8],
+            github_verified=item[9],
         )
 
     def _publish_mutation(
@@ -2178,13 +2244,166 @@ class GitHubTicketsStore(SQLiteStore):
             ).fetchall()
             return tuple(_decode_profile(row) for row in rows)
 
+    def _upsert_profile_in_txn(
+        self,
+        connection: sqlite3.Connection,
+        profile: Profile,
+    ) -> tuple[Profile, tuple[tuple[int, Profile | None], ...]]:
+        guild_id = profile.guild_id
+        user_id = profile.user_id
+        github_user_id = profile.github_user_id
+        github_username = profile.github_username
+        automatic_pings = profile.automatic_pings
+        timestamp = _serialize_datetime(profile.updated_at)
+        reclaimed_list: list[tuple[int, Profile | None]] = []
+
+        if github_user_id is not None:
+            conflicts = connection.execute(
+                """
+                SELECT user_id, automatic_pings, github_verified FROM profiles
+                WHERE guild_id = ?
+                    AND user_id <> ?
+                    AND (
+                        github_user_id = ?
+                        OR (
+                            github_user_id IS NULL
+                            AND github_username IS NOT NULL
+                            AND ? IS NOT NULL
+                            AND github_username = ? COLLATE NOCASE
+                        )
+                    )
+                """,
+                (guild_id, user_id, github_user_id, github_username, github_username),
+            ).fetchall()
+            if conflicts:
+                if not profile.github_verified or any(
+                    bool(conflict["github_verified"]) for conflict in conflicts
+                ):
+                    raise GitHubAccountAlreadyLinked(str(github_user_id))
+                for conflict in conflicts:
+                    reclaimed_user_id = int(conflict["user_id"])
+                    connection.execute(
+                        """
+                        DELETE FROM github_org_invite_requests
+                        WHERE guild_id = ? AND user_id = ? AND github_user_id = ?
+                        """,
+                        (guild_id, reclaimed_user_id, github_user_id),
+                    )
+                    if int(conflict["automatic_pings"]) == 0:
+                        connection.execute(
+                            "DELETE FROM profiles WHERE guild_id = ? AND user_id = ?",
+                            (guild_id, reclaimed_user_id),
+                        )
+                        reclaimed_list.append((reclaimed_user_id, None))
+                    else:
+                        connection.execute(
+                            """
+                            UPDATE profiles
+                            SET github_user_id = NULL,
+                                github_username = NULL,
+                                github_verified = 0,
+                                updated_at = ?
+                            WHERE guild_id = ? AND user_id = ?
+                            """,
+                            (timestamp, guild_id, reclaimed_user_id),
+                        )
+                        reclaimed_row = connection.execute(
+                            "SELECT * FROM profiles WHERE guild_id = ? AND user_id = ?",
+                            (guild_id, reclaimed_user_id),
+                        ).fetchone()
+                        reclaimed_list.append(
+                            (
+                                reclaimed_user_id,
+                                _decode_profile(reclaimed_row)
+                                if reclaimed_row is not None
+                                else None,
+                            )
+                        )
+
+        connection.execute(
+            """
+            INSERT INTO profiles (
+                guild_id, user_id, github_user_id, github_username,
+                automatic_pings, updated_at,
+                notify_pr_reviews, notify_pr_review_comments,
+                notify_author_pushes, github_verified
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (guild_id, user_id) DO UPDATE SET
+                github_user_id = excluded.github_user_id,
+                github_username = excluded.github_username,
+                automatic_pings = excluded.automatic_pings,
+                updated_at = excluded.updated_at,
+                notify_pr_reviews = excluded.notify_pr_reviews,
+                notify_pr_review_comments = excluded.notify_pr_review_comments,
+                notify_author_pushes = excluded.notify_author_pushes,
+                github_verified = excluded.github_verified
+            """,
+            (
+                guild_id,
+                user_id,
+                github_user_id,
+                github_username,
+                int(automatic_pings),
+                timestamp,
+                int(profile.notify_pr_reviews),
+                int(profile.notify_pr_review_comments),
+                int(profile.notify_author_pushes),
+                int(profile.github_verified),
+            ),
+        )
+        row = connection.execute(
+            "SELECT * FROM profiles WHERE guild_id = ? AND user_id = ?",
+            (guild_id, user_id),
+        ).fetchone()
+        if row is None:
+            raise RuntimeError("saved profile could not be loaded")
+        return _decode_profile(row), tuple(reclaimed_list)
+
+    def _publish_profile_mutation(
+        self,
+        saved: Profile,
+        reclaimed: tuple[tuple[int, Profile | None], ...],
+    ) -> None:
+        guild_id = saved.guild_id
+        user_id = saved.user_id
+        packed_saved = self._pack_profile(saved)
+        packed_reclaimed = tuple(
+            (
+                reclaimed_uid,
+                self._pack_profile(reclaimed_prof) if reclaimed_prof is not None else None,
+            )
+            for reclaimed_uid, reclaimed_prof in reclaimed
+        )
+
+        def update_local() -> None:
+            for reclaimed_uid, reclaimed_prof in reclaimed:
+                reclaimed_key = (guild_id, reclaimed_uid)
+                if reclaimed_prof is None:
+                    self._profiles_cache.pop(reclaimed_key, None)
+                else:
+                    self._profiles_cache[reclaimed_key] = reclaimed_prof
+            self._profiles_cache[(guild_id, user_id)] = saved
+
+        def update_snapshot(
+            _raw_teams: dict[int, tuple[object, ...]],
+            raw_profs: dict[tuple[int, int], object],
+        ) -> None:
+            for reclaimed_uid, packed_prof in packed_reclaimed:
+                reclaimed_key = (guild_id, reclaimed_uid)
+                if packed_prof is None:
+                    raw_profs.pop(reclaimed_key, None)
+                else:
+                    raw_profs[reclaimed_key] = packed_prof
+            raw_profs[(guild_id, user_id)] = packed_saved
+
+        self._publish_mutation(update_local, update_snapshot)
+
     def _save_profile_sync(self, profile: Profile) -> Profile | None:
         guild_id = profile.guild_id
         user_id = profile.user_id
         github_user_id = profile.github_user_id
         github_username = profile.github_username
         automatic_pings = profile.automatic_pings
-        updated_at = profile.updated_at
         with self._coord.write_lock, self._db.connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
@@ -2202,64 +2421,165 @@ class GitHubTicketsStore(SQLiteStore):
                     )
                     return None
 
-                if github_user_id is not None:
-                    conflict = connection.execute(
-                        """
-                        SELECT user_id FROM profiles
-                        WHERE guild_id = ? AND github_user_id = ? AND user_id <> ?
-                        """,
-                        (guild_id, github_user_id, user_id),
-                    ).fetchone()
-                    if conflict is not None:
-                        raise GitHubAccountAlreadyLinked(str(github_user_id))
+                saved, reclaimed = self._upsert_profile_in_txn(connection, profile)
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
 
-                connection.execute(
-                    """
-                    INSERT INTO profiles (
-                        guild_id, user_id, github_user_id, github_username,
-                        automatic_pings, updated_at,
-                        notify_pr_reviews, notify_pr_review_comments, notify_author_pushes
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT (guild_id, user_id) DO UPDATE SET
-                        github_user_id = excluded.github_user_id,
-                        github_username = excluded.github_username,
-                        automatic_pings = excluded.automatic_pings,
-                        updated_at = excluded.updated_at,
-                        notify_pr_reviews = excluded.notify_pr_reviews,
-                        notify_pr_review_comments = excluded.notify_pr_review_comments,
-                        notify_author_pushes = excluded.notify_author_pushes
-                    """,
-                    (
-                        guild_id,
-                        user_id,
-                        github_user_id,
-                        github_username,
-                        int(automatic_pings),
-                        _serialize_datetime(updated_at),
-                        int(profile.notify_pr_reviews),
-                        int(profile.notify_pr_review_comments),
-                        int(profile.notify_author_pushes),
-                    ),
+            self._publish_profile_mutation(saved, reclaimed)
+            return saved
+
+    def _update_profile_ping_preferences_sync(
+        self,
+        guild_id: int,
+        user_id: int,
+        preferences: tuple[bool, bool, bool, bool],
+        updated_at: datetime,
+    ) -> Profile | None:
+        (
+            automatic_pings,
+            notify_pr_reviews,
+            notify_pr_review_comments,
+            notify_author_pushes,
+        ) = preferences
+        timestamp = _serialize_datetime(updated_at)
+        with self._coord.write_lock, self._db.connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                existing = connection.execute(
+                    "SELECT * FROM profiles WHERE guild_id = ? AND user_id = ?",
+                    (guild_id, user_id),
+                ).fetchone()
+                has_github_link = existing is not None and (
+                    existing["github_username"] is not None
+                    or existing["github_user_id"] is not None
                 )
+                if has_github_link:
+                    connection.execute(
+                        """
+                        UPDATE profiles
+                        SET automatic_pings = ?,
+                            notify_pr_reviews = ?,
+                            notify_pr_review_comments = ?,
+                            notify_author_pushes = ?,
+                            updated_at = ?
+                        WHERE guild_id = ? AND user_id = ?
+                        """,
+                        (
+                            int(automatic_pings),
+                            int(notify_pr_reviews),
+                            int(notify_pr_review_comments),
+                            int(notify_author_pushes),
+                            timestamp,
+                            guild_id,
+                            user_id,
+                        ),
+                    )
+                elif not automatic_pings:
+                    connection.execute(
+                        "DELETE FROM profiles WHERE guild_id = ? AND user_id = ?",
+                        (guild_id, user_id),
+                    )
+                    connection.commit()
+                    self._publish_mutation(
+                        lambda: self._profiles_cache.pop((guild_id, user_id), None),
+                        lambda _raw_teams, raw_profs: raw_profs.pop(
+                            (guild_id, user_id), None
+                        ),
+                    )
+                    return None
+                else:
+                    connection.execute(
+                        """
+                        INSERT INTO profiles (
+                            guild_id, user_id, github_user_id, github_username,
+                            automatic_pings, updated_at,
+                            notify_pr_reviews, notify_pr_review_comments,
+                            notify_author_pushes, github_verified
+                        ) VALUES (?, ?, NULL, NULL, ?, ?, ?, ?, ?, 0)
+                        ON CONFLICT (guild_id, user_id) DO UPDATE SET
+                            automatic_pings = excluded.automatic_pings,
+                            updated_at = excluded.updated_at,
+                            notify_pr_reviews = excluded.notify_pr_reviews,
+                            notify_pr_review_comments = excluded.notify_pr_review_comments,
+                            notify_author_pushes = excluded.notify_author_pushes
+                        """,
+                        (
+                            guild_id,
+                            user_id,
+                            int(automatic_pings),
+                            timestamp,
+                            int(notify_pr_reviews),
+                            int(notify_pr_review_comments),
+                            int(notify_author_pushes),
+                        ),
+                    )
                 row = connection.execute(
                     "SELECT * FROM profiles WHERE guild_id = ? AND user_id = ?",
                     (guild_id, user_id),
                 ).fetchone()
                 if row is None:
-                    raise RuntimeError("saved profile could not be loaded")
+                    raise RuntimeError("updated profile could not be loaded")
                 saved = _decode_profile(row)
                 connection.commit()
             except Exception:
                 connection.rollback()
                 raise
 
-            packed_saved = self._pack_profile(saved)
-            self._publish_mutation(
-                lambda: self._profiles_cache.__setitem__((guild_id, user_id), saved),
-                lambda _raw_teams, raw_profs: raw_profs.__setitem__(
-                    (guild_id, user_id), packed_saved
-                ),
-            )
+            self._publish_profile_mutation(saved, ())
+            return saved
+
+    def _link_verified_github_account_sync(
+        self,
+        guild_id: int,
+        user_id: int,
+        github_user_id: int,
+        github_username: str,
+        updated_at: datetime,
+    ) -> Profile:
+        with self._coord.write_lock, self._db.connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                existing = connection.execute(
+                    "SELECT * FROM profiles WHERE guild_id = ? AND user_id = ?",
+                    (guild_id, user_id),
+                ).fetchone()
+                profile = Profile(
+                    guild_id=guild_id,
+                    user_id=user_id,
+                    github_user_id=github_user_id,
+                    github_username=github_username,
+                    automatic_pings=(
+                        bool(existing["automatic_pings"])
+                        if existing is not None
+                        else False
+                    ),
+                    updated_at=updated_at,
+                    notify_pr_reviews=(
+                        bool(existing["notify_pr_reviews"])
+                        if existing is not None
+                        else True
+                    ),
+                    notify_pr_review_comments=(
+                        bool(existing["notify_pr_review_comments"])
+                        if existing is not None
+                        else True
+                    ),
+                    notify_author_pushes=(
+                        bool(existing["notify_author_pushes"])
+                        if existing is not None
+                        else True
+                    ),
+                    github_verified=True,
+                )
+                saved, reclaimed = self._upsert_profile_in_txn(connection, profile)
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+
+            self._publish_profile_mutation(saved, reclaimed)
             return saved
 
     def _get_profile_sync(self, guild_id: int, user_id: int) -> Profile | None:

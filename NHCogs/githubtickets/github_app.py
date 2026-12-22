@@ -13,6 +13,12 @@ import aiohttp
 import jwt
 
 _API_ROOT = "https://api.github.com"
+_OAUTH_ROOT = "https://github.com"
+_DEFAULT_VERIFICATION_URI = "https://github.com/login/device"
+_DEVICE_CODE_GRANT_TYPE = "urn:ietf:params:oauth:grant-type:device_code"
+_DEVICE_FLOW_DEFAULT_EXPIRES_IN = 900
+_DEVICE_FLOW_MIN_EXPIRES_IN = 60
+_DEVICE_FLOW_MIN_INTERVAL = 5
 _API_VERSION = "2022-11-28"
 _ACCEPT = "application/vnd.github+json"
 _USER_AGENT = "NHCogs-GitHubTickets"
@@ -27,6 +33,7 @@ _HTTP_FORBIDDEN = 403
 _HTTP_NOT_FOUND = 404
 _HTTP_UNPROCESSABLE = 422
 _HTTP_TOO_MANY_REQUESTS = 429
+_HTTP_SERVER_ERROR_MIN = 500
 _TRANSIENT_STATUSES = frozenset({500, 502, 503, 504})
 _REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=30, connect=10)
 _MAX_SEARCH_PAGES = 5
@@ -126,6 +133,22 @@ class GitHubUser:
     user_id: int
     login: str
     is_bot: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class DeviceFlowSession:
+    device_code: str = field(repr=False)
+    user_code: str
+    verification_uri: str
+    expires_at: datetime
+    interval_seconds: int
+
+
+@dataclass(frozen=True, slots=True)
+class DeviceFlowPollResult:
+    status: Literal["pending", "authorized", "expired", "denied", "error"]
+    access_token: str | None = field(default=None, repr=False)
+    interval_seconds: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -287,11 +310,15 @@ class GitHubAppClient:
         session: Any | None = None,
         *,
         clock: Callable[[], datetime] | None = None,
+        oauth_base: str = _OAUTH_ROOT,
     ) -> None:
         self._credentials = credentials
         self._session = session
         self._owns_session = session is None
         self._clock = clock or (lambda: datetime.now(tz=timezone.utc))
+        self._api_base = _API_ROOT
+        self._oauth_base = oauth_base.rstrip("/")
+        self._cached_client_id: str | None = None
         self._token: str | None = None
         self._token_expires_at: datetime | None = None
         self._token_permissions: dict[str, str] = {}
@@ -316,6 +343,136 @@ class GitHubAppClient:
             session = self._session
             self._session = None
             await session.close()
+
+    async def get_client_id(self) -> str:
+        if self._credentials.client_id:
+            return self._credentials.client_id
+        if self._cached_client_id:
+            return self._cached_client_id
+        status, headers, payload = await self._send(
+            "GET",
+            "/app",
+            headers=_headers(self._app_jwt()),
+            operation="read app metadata",
+            read_json=True,
+        )
+        if not _HTTP_SUCCESS_MIN <= status < _HTTP_REDIRECT_MIN:
+            raise _response_error(
+                "read app metadata",
+                status,
+                headers,
+                self._clock(),
+                error_payload=payload,
+            )
+        raw_client_id = _mapping(payload).get("client_id")
+        if not isinstance(raw_client_id, str) or not raw_client_id.strip():
+            raise GitHubRequestError("read app metadata")
+        client_id = raw_client_id.strip()
+        self._cached_client_id = client_id
+        return client_id
+
+    async def start_device_flow(self) -> DeviceFlowSession:
+        client_id = await self.get_client_id()
+        status, _headers, payload = await self._send(
+            "POST",
+            "/login/device/code",
+            headers={"Accept": "application/json", "User-Agent": _USER_AGENT},
+            operation="start device flow",
+            read_json=True,
+            json={"client_id": client_id},
+            base_url=self._oauth_base,
+        )
+        if not _HTTP_SUCCESS_MIN <= status < _HTTP_REDIRECT_MIN:
+            raise GitHubRequestError("start device flow", status=status)
+        body = _mapping(payload)
+        if body.get("error"):
+            raise GitHubRequestError("start device flow", status=status)
+        device_code = body.get("device_code")
+        user_code = body.get("user_code")
+        if (
+            not isinstance(device_code, str)
+            or not device_code.strip()
+            or not isinstance(user_code, str)
+            or not user_code.strip()
+        ):
+            raise GitHubRequestError("start device flow", status=status)
+        raw_uri = body.get("verification_uri")
+        verification_uri = (
+            raw_uri.strip()
+            if isinstance(raw_uri, str) and raw_uri.strip()
+            else _DEFAULT_VERIFICATION_URI
+        )
+        raw_expires_in = body.get("expires_in")
+        expires_in = (
+            max(_DEVICE_FLOW_MIN_EXPIRES_IN, raw_expires_in)
+            if isinstance(raw_expires_in, int) and not isinstance(raw_expires_in, bool)
+            else _DEVICE_FLOW_DEFAULT_EXPIRES_IN
+        )
+        raw_interval = body.get("interval")
+        interval_seconds = (
+            max(_DEVICE_FLOW_MIN_INTERVAL, raw_interval)
+            if isinstance(raw_interval, int) and not isinstance(raw_interval, bool)
+            else _DEVICE_FLOW_MIN_INTERVAL
+        )
+        return DeviceFlowSession(
+            device_code=device_code.strip(),
+            user_code=user_code.strip(),
+            verification_uri=verification_uri,
+            expires_at=self._clock() + timedelta(seconds=expires_in),
+            interval_seconds=interval_seconds,
+        )
+
+    async def poll_device_flow_token(
+        self,
+        device_code: str,
+        *,
+        current_interval: int = _DEVICE_FLOW_MIN_INTERVAL,
+    ) -> DeviceFlowPollResult:
+        client_id = await self.get_client_id()
+        status, headers, payload = await self._send(
+            "POST",
+            "/login/oauth/access_token",
+            headers={"Accept": "application/json", "User-Agent": _USER_AGENT},
+            operation="poll device flow token",
+            read_json=True,
+            json={
+                "client_id": client_id,
+                "device_code": device_code,
+                "grant_type": _DEVICE_CODE_GRANT_TYPE,
+            },
+            base_url=self._oauth_base,
+        )
+        if status == _HTTP_TOO_MANY_REQUESTS or status >= _HTTP_SERVER_ERROR_MIN:
+            raise _response_error(
+                "poll device flow token",
+                status,
+                headers,
+                self._clock(),
+                error_payload=payload,
+            )
+        if not _HTTP_SUCCESS_MIN <= status < _HTTP_REDIRECT_MIN or not isinstance(
+            payload, Mapping
+        ):
+            return DeviceFlowPollResult("error")
+        return _decode_device_flow_poll_result(payload, current_interval)
+
+    async def get_authenticated_user(self, user_access_token: str) -> GitHubUser:
+        status, headers, payload = await self._send(
+            "GET",
+            "/user",
+            headers=_headers(user_access_token),
+            operation="read authenticated user",
+            read_json=True,
+        )
+        if not _HTTP_SUCCESS_MIN <= status < _HTTP_REDIRECT_MIN:
+            raise _response_error(
+                "read authenticated user",
+                status,
+                headers,
+                self._clock(),
+                error_payload=payload,
+            )
+        return _decode_user(payload)
 
     async def get_user(self, login: str) -> GitHubUser | None:
         normalized = normalize_github_username(login)
@@ -736,12 +893,14 @@ class GitHubAppClient:
         operation: str,
         read_json: bool,
         json: Mapping[str, object] | None = None,
+        base_url: str | None = None,
     ) -> tuple[int, Mapping[str, str], object]:
         session = self._ensure_session()
+        root = self._api_base if base_url is None else base_url
         try:
             async with session.request(
                 method,
-                f"{_API_ROOT}{path}",
+                f"{root}{path}",
                 headers=headers,
                 json=json,
                 timeout=_REQUEST_TIMEOUT,
@@ -803,6 +962,34 @@ class GitHubAppClient:
         if self._token == rejected_token:
             self._token = None
             self._token_expires_at = None
+
+
+def _decode_device_flow_poll_result(
+    payload: Mapping[str, object],
+    current_interval: int,
+) -> DeviceFlowPollResult:
+    access_token = payload.get("access_token")
+    if isinstance(access_token, str) and access_token.strip():
+        return DeviceFlowPollResult("authorized", access_token=access_token)
+    error = str(payload.get("error") or "")
+    if error == "authorization_pending":
+        return DeviceFlowPollResult("pending", interval_seconds=current_interval)
+    if error == "slow_down":
+        raw_interval = payload.get("interval")
+        server_interval = (
+            raw_interval
+            if isinstance(raw_interval, int) and not isinstance(raw_interval, bool)
+            else 0
+        )
+        return DeviceFlowPollResult(
+            "pending", interval_seconds=max(current_interval + 5, server_interval)
+        )
+    terminal: dict[str, Literal["expired", "denied"]] = {
+        "expired_token": "expired",
+        "access_denied": "denied",
+    }
+    status = terminal.get(error)
+    return DeviceFlowPollResult(status) if status is not None else DeviceFlowPollResult("error")
 
 
 def _headers(token: str) -> dict[str, str]:
@@ -1129,7 +1316,11 @@ def _response_error(
     return GitHubRequestError(
         operation,
         status,
-        retryable=rate_limited or status in _TRANSIENT_STATUSES,
+        retryable=(
+            rate_limited
+            or status in _TRANSIENT_STATUSES
+            or status >= _HTTP_SERVER_ERROR_MIN
+        ),
         rate_limited=rate_limited,
         retry_at=retry_at,
     )

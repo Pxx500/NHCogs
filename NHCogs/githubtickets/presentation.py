@@ -21,12 +21,12 @@ DEVELOPER_PROFILE_SLASH_DESCRIPTION = catalog_text(
 DEVELOPER_PROFILE_COMMAND = "Developer Profile"
 DASHBOARD_TITLE = catalog_text("githubtickets.send_group_overview.github_tickets")
 NEW_TICKET = catalog_text("githubtickets.ui.new_ticket")
-EDIT_PROFILE = catalog_text("githubtickets.ui.edit_profile")
+LINK_GITHUB = catalog_text("githubtickets.ui.link_github")
+PING_SETTINGS = catalog_text("githubtickets.ui.ping_settings")
 BROWSE_TEAMS = catalog_text("githubtickets.ui.browse_teams")
 FIND_BY_GITHUB_USERNAME = catalog_text("githubtickets.ui.find_by_github_username")
 CLEAR_PROFILE = catalog_text("githubtickets.ui.clear_profile")
 GITHUB_USERNAME = catalog_text("githubtickets.ui.github_username")
-GITHUB_USERNAME_DESCRIPTION = catalog_text("githubtickets.ui.github_username_description")
 ENTER_GITHUB_USERNAME = catalog_text("githubtickets.ui.enter_github_username")
 REVIEW_TEAMS = catalog_text("githubtickets.ui.review_teams")
 REVIEW_TEAMS_DESCRIPTION = catalog_text("githubtickets.ui.review_teams_description")
@@ -81,9 +81,6 @@ TEAM_NO_LONGER_EXISTS = catalog_text("githubtickets.ui.team_no_longer_exists")
 COULD_NOT_CREATE_TICKET = catalog_text("githubtickets.ui.could_not_create_ticket")
 COULD_NOT_COMPLETE_ACTION = catalog_text("githubtickets.ui.could_not_complete_action")
 GITHUB_NOT_CONFIGURED = catalog_text("githubtickets.ui.github_not_configured")
-GITHUB_USER_INVALID = catalog_text("githubtickets.ui.github_user_invalid")
-GITHUB_USER_NOT_FOUND = catalog_text("githubtickets.ui.github_user_not_found")
-GITHUB_USER_UNAVAILABLE = catalog_text("githubtickets.ui.github_user_unavailable")
 GITHUB_ACCOUNT_ALREADY_LINKED = catalog_text(
     "githubtickets.ui.github_account_already_linked"
 )
@@ -257,16 +254,25 @@ def developer_profile(
     mention: str,
     has_profile: bool,
     github_username: str | None = None,
+    github_verified: bool = True,
     teams: Sequence[str] = (),
 ) -> str:
     if not has_profile:
         return NO_PROFILE
     first_line = mention
     if github_username:
+        display_username = (
+            github_username
+            if github_verified
+            else catalog_text(
+                "githubtickets.developer_profile.unverified",
+                github_username=github_username,
+            )
+        )
         first_line = catalog_text(
             "githubtickets.developer_profile",
             first_line=first_line,
-            github_username=github_username,
+            github_username=display_username,
         )
     if not teams:
         return first_line
