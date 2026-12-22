@@ -7,6 +7,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
@@ -708,6 +709,159 @@ class GitHubAppAndSyncTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIsNone(await store.get_active_ticket_by_pr(1, 77, 99))
                 finally:
                     store.close()
+
+    async def test_credentials_parse_save_load_and_clear_round_trip(self):
+        pem_text = _generate_test_pem().decode("utf-8")
+        with tempfile.TemporaryDirectory() as tmp:
+            data_path = Path(tmp)
+            with isolated_githubtickets_modules(data_path) as mods:
+                creds_mod = mods.credentials
+                parsed = creds_mod.parse_github_app_credentials(
+                    organization="GTNewHorizons",
+                    app_id="12345",
+                    installation_id="67890",
+                    private_key_pem=pem_text,
+                )
+                self.assertEqual(parsed.organization, "GTNewHorizons")
+                self.assertEqual(parsed.app_id, 12345)
+                self.assertEqual(parsed.installation_id, 67890)
+
+                for bad_kwargs, expected_field in (
+                    ({"organization": "bad/org", "app_id": "1", "installation_id": "2", "private_key_pem": pem_text}, "organization"),
+                    ({"organization": "GTNewHorizons", "app_id": "abc", "installation_id": "2", "private_key_pem": pem_text}, "app_id"),
+                    ({"organization": "GTNewHorizons", "app_id": "1", "installation_id": "0", "private_key_pem": pem_text}, "installation_id"),
+                    ({"organization": "GTNewHorizons", "app_id": "1", "installation_id": "2", "private_key_pem": "not-a-key"}, "private_key"),
+                ):
+                    with self.assertRaises(creds_mod.InvalidGitHubAppCredentials) as ctx:
+                        creds_mod.parse_github_app_credentials(**bad_kwargs)
+                    self.assertEqual(ctx.exception.field, expected_field)
+
+                stored_tokens: dict[str, dict[str, str]] = {}
+
+                class TokenBot:
+                    async def get_shared_api_tokens(self, service):
+                        return dict(stored_tokens.get(service, {}))
+
+                    async def set_shared_api_tokens(self, service, **tokens):
+                        stored_tokens.setdefault(service, {}).update(tokens)
+
+                    async def remove_shared_api_services(self, *services):
+                        for service in services:
+                            stored_tokens.pop(service, None)
+
+                bot = TokenBot()
+                await creds_mod.save_github_app_credentials(bot, data_path, parsed)
+                loaded = await creds_mod.load_github_app_credentials(bot, data_path)
+                self.assertEqual(loaded, parsed)
+                self.assertTrue((data_path / "secrets" / "github-app.pem").exists())
+
+                await creds_mod.clear_github_app_credentials(bot, data_path)
+                self.assertIsNone(await creds_mod.load_github_app_credentials(bot, data_path))
+                self.assertFalse((data_path / "secrets" / "github-app.pem").exists())
+
+    async def test_app_command_owner_gate_modal_setup_and_clear(self):
+        pem_text = _generate_test_pem().decode("utf-8")
+        with tempfile.TemporaryDirectory() as tmp:
+            data_path = Path(tmp)
+            with isolated_githubtickets_modules(data_path) as mods:
+                stored_tokens: dict[str, dict[str, str]] = {}
+
+                class OwnerBot:
+                    guilds = ()
+
+                    async def is_owner(self, user):
+                        return user.id == 1
+
+                    async def get_shared_api_tokens(self, service):
+                        return dict(stored_tokens.get(service, {}))
+
+                    async def set_shared_api_tokens(self, service, **tokens):
+                        stored_tokens.setdefault(service, {}).update(tokens)
+
+                    async def remove_shared_api_services(self, *services):
+                        for service in services:
+                            stored_tokens.pop(service, None)
+
+                bot = OwnerBot()
+                cog = mods.githubtickets.GitHubTickets(bot, FakeSupport())
+                try:
+                    owner = SimpleNamespace(
+                        id=1, guild_permissions=SimpleNamespace(manage_messages=True)
+                    )
+                    other = SimpleNamespace(
+                        id=2, guild_permissions=SimpleNamespace(manage_messages=True)
+                    )
+                    self.assertTrue(
+                        await mods.githubtickets.GitHubTickets.githubtickets_setupapp.can_run(
+                            SimpleNamespace(bot=bot, author=owner)
+                        )
+                    )
+                    self.assertFalse(
+                        await mods.githubtickets.GitHubTickets.githubtickets_setupapp.can_run(
+                            SimpleNamespace(bot=bot, author=other)
+                        )
+                    )
+
+                    ctx = SimpleNamespace(
+                        bot=bot,
+                        author=owner,
+                        guild=SimpleNamespace(id=42),
+                        send=mock.AsyncMock(),
+                    )
+                    await cog.githubtickets_setupapp(ctx)
+                    view = ctx.send.await_args.kwargs["view"]
+                    self.assertIn("Not configured", ctx.send.await_args.args[0])
+
+                    non_owner_click = SimpleNamespace(
+                        user=other, response=mock.AsyncMock()
+                    )
+                    self.assertFalse(await view.interaction_check(non_owner_click))
+
+                    owner_click = SimpleNamespace(
+                        user=owner, response=mock.AsyncMock()
+                    )
+                    self.assertTrue(await view.interaction_check(owner_click))
+                    await view.children[0].callback(owner_click)
+                    modal = owner_click.response.send_modal.await_args.args[0]
+
+                    modal.organization.value = "GTNewHorizons"
+                    modal.app_id.value = "12345"
+                    modal.installation_id.value = "67890"
+                    modal.private_key.value = pem_text
+                    submit_interaction = SimpleNamespace(
+                        client=bot,
+                        user=owner,
+                        guild_id=42,
+                        response=mock.AsyncMock(),
+                        followup=SimpleNamespace(send=mock.AsyncMock()),
+                    )
+                    with mock.patch.object(
+                        mods.github_app.GitHubAppClient,
+                        "verify_installation",
+                        new=mock.AsyncMock(),
+                    ):
+                        await modal.on_submit(submit_interaction)
+
+                    self.assertIsNotNone(cog._github_client)
+                    self.assertIn(
+                        "GTNewHorizons",
+                        submit_interaction.followup.send.await_args.args[0],
+                    )
+                    self.assertEqual(stored_tokens["githubtickets"]["app_id"], "12345")
+
+                    await cog.githubtickets_setupapp(ctx)
+                    connected_view = ctx.send.await_args.kwargs["view"]
+                    clear_click = SimpleNamespace(
+                        client=bot,
+                        user=owner,
+                        response=mock.AsyncMock(),
+                        followup=SimpleNamespace(send=mock.AsyncMock()),
+                    )
+                    await connected_view.children[1].callback(clear_click)
+                    self.assertIsNone(cog._github_client)
+                    self.assertNotIn("githubtickets", stored_tokens)
+                finally:
+                    await cog.cog_unload()
 
     @staticmethod
     async def _async_value(value):

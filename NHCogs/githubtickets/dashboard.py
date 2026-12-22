@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import datetime, timezone
+from typing import Any
 
 import discord
 
@@ -12,7 +13,13 @@ from NHCogs.messages import message as catalog_text
 
 from . import presentation
 from .coordinator import SELF_REVIEW_DENIED, TicketActor, TicketRequest, TicketResult
-from .github_app import GitHubUser, normalize_github_username
+from .credentials import InvalidGitHubAppCredentials, parse_github_app_credentials
+from .github_app import (
+    GitHubAppCredentials,
+    GitHubRequestError,
+    GitHubUser,
+    normalize_github_username,
+)
 from .models import GitHubAccountAlreadyLinked, Profile, ReviewTeam, RoutingMode
 from .store import GitHubTicketsStore
 
@@ -21,6 +28,9 @@ ResolveGitHubUser = Callable[[str], Awaitable[tuple[str, GitHubUser | None]]]
 ActorFactory = Callable[[discord.Interaction], TicketActor]
 MemberLookup = Callable[[int], discord.Member | None]
 MemberActorFactory = Callable[[discord.Member], TicketActor]
+OwnerCheck = Callable[[Any], Awaitable[bool]]
+ConfigureGitHubApp = Callable[[GitHubAppCredentials], Awaitable[None]]
+ClearGitHubApp = Callable[[], Awaitable[None]]
 log = logging.getLogger("red.NHCogs.GitHubTickets")
 
 
@@ -869,6 +879,201 @@ class GitHubTicketsDashboard(_DashboardView):
                 actor_factory=self._actor_factory,
                 clock=self._clock,
             ),
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+
+_CREDENTIAL_FIELD_ERRORS = {
+    "organization": "githubtickets.app.invalid_organization",
+    "app_id": "githubtickets.app.invalid_app_id",
+    "installation_id": "githubtickets.app.invalid_installation_id",
+    "private_key": "githubtickets.app.invalid_private_key",
+}
+
+
+class GitHubAppSetupModal(_DashboardModal):
+    def __init__(
+        self,
+        support,
+        *,
+        owner_id: int,
+        is_owner: OwnerCheck,
+        configure_app: ConfigureGitHubApp,
+        current_organization: str | None = None,
+    ) -> None:
+        super().__init__(title=catalog_text("githubtickets.app.configure"))
+        self._support = support
+        self._owner_id = owner_id
+        self._is_owner = is_owner
+        self._configure_app = configure_app
+
+        self.organization = discord.ui.TextInput(
+            default=current_organization or "GTNewHorizons",
+            placeholder=catalog_text("githubtickets.app.organization_placeholder"),
+            required=True,
+            max_length=100,
+        )
+        self.app_id = discord.ui.TextInput(
+            placeholder=catalog_text("githubtickets.app.app_id_placeholder"),
+            required=True,
+            max_length=32,
+        )
+        self.installation_id = discord.ui.TextInput(
+            placeholder=catalog_text("githubtickets.app.installation_id_placeholder"),
+            required=True,
+            max_length=32,
+        )
+        self.private_key = discord.ui.TextInput(
+            style=discord.TextStyle.paragraph,
+            placeholder=catalog_text("githubtickets.app.private_key_placeholder"),
+            required=True,
+            max_length=4000,
+        )
+        self.add_item(
+            discord.ui.Label(
+                text=catalog_text("githubtickets.app.organization"),
+                component=self.organization,
+            )
+        )
+        self.add_item(
+            discord.ui.Label(
+                text=catalog_text("githubtickets.app.app_id"),
+                component=self.app_id,
+            )
+        )
+        self.add_item(
+            discord.ui.Label(
+                text=catalog_text("githubtickets.app.installation_id"),
+                component=self.installation_id,
+            )
+        )
+        self.add_item(
+            discord.ui.Label(
+                text=catalog_text("githubtickets.app.private_key"),
+                description=catalog_text("githubtickets.app.private_key_description"),
+                component=self.private_key,
+            )
+        )
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        if interaction.user.id != self._owner_id or not await self._is_owner(
+            interaction.user
+        ):
+            await interaction.response.send_message(
+                presentation.CANNOT_USE_ACTION,
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+        try:
+            credentials = parse_github_app_credentials(
+                organization=str(self.organization.value or ""),
+                app_id=str(self.app_id.value or ""),
+                installation_id=str(self.installation_id.value or ""),
+                private_key_pem=str(self.private_key.value or ""),
+            )
+        except InvalidGitHubAppCredentials as error:
+            key = _CREDENTIAL_FIELD_ERRORS.get(
+                error.field or "",
+                "githubtickets.app.verify_failed",
+            )
+            await interaction.response.send_message(
+                catalog_text(key),
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            await self._configure_app(credentials)
+        except (GitHubRequestError, InvalidGitHubAppCredentials):
+            await send_followup(
+                interaction,
+                catalog_text("githubtickets.app.verify_failed"),
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+        await send_followup(
+            interaction,
+            catalog_text(
+                "githubtickets.app.configured",
+                organization=credentials.organization,
+            ),
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+
+class GitHubAppSetupView(_DashboardView):
+    def __init__(
+        self,
+        support,
+        *,
+        owner_id: int,
+        is_owner: OwnerCheck,
+        configure_app: ConfigureGitHubApp,
+        clear_app: ClearGitHubApp,
+        current_organization: str | None = None,
+    ) -> None:
+        super().__init__()
+        self._support = support
+        self._owner_id = owner_id
+        self._is_owner = is_owner
+        self._configure_app = configure_app
+        self._clear_app = clear_app
+        self._current_organization = current_organization
+
+        configure_button = discord.ui.Button(
+            label=catalog_text("githubtickets.app.configure"),
+            style=discord.ButtonStyle.primary,
+        )
+        configure_button.callback = self._open_modal
+        self.add_item(configure_button)
+
+        if current_organization is not None:
+            clear_button = discord.ui.Button(
+                label=catalog_text("githubtickets.app.clear"),
+                style=discord.ButtonStyle.danger,
+            )
+            clear_button.callback = self._clear_credentials
+            self.add_item(clear_button)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id == self._owner_id and await self._is_owner(
+            interaction.user
+        ):
+            return True
+        await interaction.response.send_message(
+            presentation.CANNOT_USE_ACTION,
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        return False
+
+    async def _open_modal(self, interaction: discord.Interaction) -> None:
+        await interaction.response.send_modal(
+            GitHubAppSetupModal(
+                self._support,
+                owner_id=self._owner_id,
+                is_owner=self._is_owner,
+                configure_app=self._configure_app,
+                current_organization=self._current_organization,
+            )
+        )
+
+    async def _clear_credentials(self, interaction: discord.Interaction) -> None:
+        await self._clear_app()
+        self._current_organization = None
+        await interaction.response.edit_message(
+            content=catalog_text("githubtickets.app.status_not_configured"),
+            view=None,
+        )
+        await send_followup(
+            interaction,
+            catalog_text("githubtickets.app.cleared"),
             ephemeral=True,
             allowed_mentions=discord.AllowedMentions.none(),
         )

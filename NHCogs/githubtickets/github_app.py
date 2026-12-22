@@ -539,6 +539,13 @@ class GitHubAppClient:
         self._token = None
         self._token_expires_at = None
 
+    async def verify_installation(self) -> None:
+        await self._installation_request(
+            "GET",
+            f"/orgs/{quote(self._credentials.organization, safe='')}/teams?per_page=1",
+            operation="verify installation",
+        )
+
     async def _installation_request(
         self,
         method: str,

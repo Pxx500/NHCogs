@@ -29,17 +29,19 @@ Configure the GitHub App with these permissions:
 - **Members**: Read-only (list organization teams and team members)
 - **Webhooks**: Disabled
 
-Then configure the shared API token values in Red and place the downloaded PEM private key inside the cog data directory:
+Then run `[p]githubtickets setupapp` as the bot owner and click **Configure GitHub App** to enter the **Organization**, **App ID**, **Installation ID**, and the full contents of the downloaded `.pem` private key inside an ephemeral Discord modal. The bot verifies the credentials against GitHub before saving them (no filesystem access required) and immediately starts syncing. You can also clear stored credentials from the same panel.
+
+For self-hosted setups with filesystem access, the same configuration can alternatively be provided via Red's shared API tokens and a local private key file:
 
 ```ini
 [p]set api githubtickets organization GTNewHorizons app_id <app_id> installation_id <installation_id>
 ```
 
-Optionally include `client_id <client_id>` if your GitHub App uses a separate client ID as the JWT issuer (otherwise `app_id` is used). Save the private key PEM file at `<cog_data_path>/secrets/github-app.pem` (for example `.../cogs/GitHubTickets/secrets/github-app.pem`) with owner-only read permissions.
+Optionally include `client_id <client_id>` if your GitHub App uses a separate client ID as the JWT issuer (otherwise `app_id` is used), and place the PEM file at `<cog_data_path>/secrets/github-app.pem` with owner-only read permissions.
 
 ## Permissions and initial setup
 
-Every `[p]githubtickets` configuration command is guild-only and requires Manage Messages. A member can use the profile and ticket application commands when they have one of the configured participant roles or Manage Messages. A person selected as the direct reviewer can claim or decline that ticket even when they are not otherwise a participant.
+Every `[p]githubtickets` configuration command is guild-only and requires Manage Messages. `[p]githubtickets setupapp` additionally requires bot ownership. A member can use the profile and ticket application commands when they have one of the configured participant roles or Manage Messages. A person selected as the direct reviewer can claim or decline that ticket even when they are not otherwise a participant.
 
 The bot needs these permissions in the ticket channel:
 
@@ -117,6 +119,7 @@ In a channel visible to `@everyone`, configuration values are not read. The over
 | Command | Description |
 |---|---|
 | `[p]githubtickets` | Show configuration and direct command categories |
+| `[p]githubtickets setupapp` | Configure or clear the GitHub App connection (bot owner only) |
 | `[p]githubtickets rebuild` | Confirm replacement of active tickets posted by a previous bot |
 | `[p]githubtickets channel [channel\|clear]` | Show, set, or clear the ticket channel |
 | `[p]githubtickets logchannel [channel\|clear]` | Show, set, or clear the log channel |

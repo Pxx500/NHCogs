@@ -22,15 +22,26 @@ from ..settings_store import resolve_settings_store
 from ..storage import close_sqlite_async
 from . import presentation, settings
 from .coordinator import TicketActor, TicketCoordinator, TicketResult
-from .credentials import InvalidGitHubAppCredentials, load_github_app_credentials
+from .credentials import (
+    InvalidGitHubAppCredentials,
+    clear_github_app_credentials,
+    load_github_app_credentials,
+    save_github_app_credentials,
+)
 from .dashboard import (
+    GitHubAppSetupView,
     GitHubTicketsDashboard,
     RebuildConfirmation,
     send_developer_profile,
     send_new_ticket_modal,
 )
 from .discord_projection import DiscordTicketProjection
-from .github_app import GitHubAppClient, GitHubRequestError, GitHubUser
+from .github_app import (
+    GitHubAppClient,
+    GitHubAppCredentials,
+    GitHubRequestError,
+    GitHubUser,
+)
 from .github_sync import GitHubSyncService
 from .models import PresenceTier, ReviewTeam, Ticket, TicketState
 from .routing import CandidateFacts
@@ -214,22 +225,62 @@ class GitHubTickets(commands.Cog):
                 return None
             if credentials is None:
                 return None
-            client = GitHubAppClient(credentials)
-            sync_service = GitHubSyncService(
-                self.store,
-                client,
-                self.coordinator,
-                support=self.support,
-                get_guild_ids=self._guild_ids,
-                get_settings=self._get_guild_settings,
-                is_eligible_member=self._is_eligible_member,
-                on_ticket_finished=self._log_auto_finished_ticket,
-            )
-            self._github_client = client
-            self._github_sync = sync_service
-            if start_loops and not self._stopping:
-                sync_service.start()
-            return sync_service
+            return self._attach_github_runtime(credentials, start_loops=start_loops)
+
+    def _attach_github_runtime(
+        self,
+        credentials: GitHubAppCredentials,
+        *,
+        start_loops: bool,
+    ) -> GitHubSyncService:
+        client = GitHubAppClient(credentials)
+        sync_service = GitHubSyncService(
+            self.store,
+            client,
+            self.coordinator,
+            support=self.support,
+            get_guild_ids=self._guild_ids,
+            get_settings=self._get_guild_settings,
+            is_eligible_member=self._is_eligible_member,
+            on_ticket_finished=self._log_auto_finished_ticket,
+        )
+        self._github_client = client
+        self._github_sync = sync_service
+        if start_loops and not self._stopping:
+            sync_service.start()
+        return sync_service
+
+    async def _close_github_runtime_locked(self) -> None:
+        sync_service = self._github_sync
+        self._github_sync = None
+        if sync_service is not None:
+            await sync_service.close()
+        client = self._github_client
+        self._github_client = None
+        if client is not None:
+            await client.close()
+
+    async def _configure_github_app(self, credentials: GitHubAppCredentials) -> None:
+        probe = GitHubAppClient(credentials)
+        try:
+            await probe.verify_installation()
+        finally:
+            await probe.close()
+        async with self._github_lock:
+            await save_github_app_credentials(self.bot, self._data_path, credentials)
+            await self._close_github_runtime_locked()
+            self._attach_github_runtime(credentials, start_loops=True)
+
+    async def _clear_github_app(self) -> None:
+        async with self._github_lock:
+            await self._close_github_runtime_locked()
+            await clear_github_app_credentials(self.bot, self._data_path)
+
+    async def _is_bot_owner(self, user: discord.abc.User) -> bool:
+        check = getattr(self.bot, "is_owner", None)
+        if not callable(check):
+            return False
+        return bool(await check(user))
 
     def _guild_ids(self) -> tuple[int, ...]:
         guilds = getattr(self.bot, "guilds", ())
@@ -967,6 +1018,39 @@ class GitHubTickets(commands.Cog):
     @message_doc("githubtickets.help.githubtickets")
     async def githubtickets(self, ctx: commands.Context) -> None:
         await self._send_group_overview(ctx)
+
+    @githubtickets.command(name="setupapp")
+    @commands.is_owner()
+    @message_doc("githubtickets.help.githubtickets_setupapp")
+    async def githubtickets_setupapp(self, ctx: commands.Context) -> None:
+        await self._ensure_github_runtime(start_loops=False)
+        organization = (
+            self._github_client.organization
+            if self._github_client is not None
+            else None
+        )
+        status = (
+            catalog_text(
+                "githubtickets.app.status_connected",
+                organization=organization,
+            )
+            if organization is not None
+            else catalog_text("githubtickets.app.status_not_configured")
+        )
+        view = GitHubAppSetupView(
+            self.support,
+            owner_id=ctx.author.id,
+            is_owner=self._is_bot_owner,
+            configure_app=self._configure_github_app,
+            clear_app=self._clear_github_app,
+            current_organization=organization,
+        )
+        await send_reply(
+            ctx,
+            status,
+            view=view,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
 
     @githubtickets.command(name="rebuild")
     @message_doc("githubtickets.help.githubtickets_rebuild")
