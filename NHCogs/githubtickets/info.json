@@ -5,7 +5,7 @@
   "name": "GitHubTickets",
   "install_msg": "GitHubTickets installed\nLoad it with `[p]load NHCogs.githubtickets`",
   "short": "Create pull request review tickets and route reviewers",
-  "description": "Publish pull request tickets, manage developer expertise profiles, and route review requests through Discord",
+  "description": "Publish pull request tickets, synchronize GitHub review teams and assignments, and route review requests through Discord",
   "tags": [
     "github",
     "pull-request",
@@ -13,12 +13,15 @@
     "utility",
     "redbot"
   ],
-  "requirements": [],
+  "requirements": [
+    "PyJWT>=2.8.0",
+    "cryptography>=41.0.0"
+  ],
   "min_bot_version": "3.5.23",
   "min_python_version": [
     3,
     10,
     0
   ],
-  "end_user_data_statement": "GitHubTickets stores guild and user IDs, optional GitHub usernames, expertise categories, pull request titles and links, Discord ticket locations, reviewer routing state, exclusions, ping history, and deadlines in SQLite. Finished tickets, deleted ticket messages or threads, guild removal, and Red user-data deletion remove the corresponding data. Discord message content is not read back into the database."
+  "end_user_data_statement": "GitHubTickets stores Discord guild and user IDs, optional GitHub numeric user IDs and logins, automatic ping preferences, synced GitHub organization review teams and memberships, pull request repository and PR identifiers, titles and links, Discord ticket locations, reviewer routing state, exclusions, ping history, deadlines, pull request sync ETags and watermarks, and pending outbound GitHub sync intents in SQLite. Finished tickets, deleted ticket messages or threads, guild removal, and Red user-data deletion remove the corresponding data. Discord message content is not read back into the database."
 }

@@ -9,6 +9,7 @@ import discord
 from ..discord_admission import DeletionReason, Priority, for_bot
 from .models import Ticket
 from .presentation import (
+    UNKNOWN_AUTHOR,
     automatic_review_notification,
     direct_review_notification,
     thread_name,
@@ -251,14 +252,22 @@ class DiscordTicketProjection:
         *,
         reviewer_github: str | None = None,
     ) -> str:
-        categories = (ticket.category_display,) if ticket.category_display else ()
+        teams = (ticket.team_display,) if ticket.team_display else ()
         reviewer_id = ticket.assignee_id
         reviewer_mention = f"<@{reviewer_id}>" if reviewer_id is not None else None
+        if ticket.author_id is not None:
+            author_mention = f"<@{ticket.author_id}>"
+        elif ticket.github_author_login:
+            author_mention = discord.utils.escape_mentions(
+                discord.utils.escape_markdown(ticket.github_author_login)
+            )
+        else:
+            author_mention = UNKNOWN_AUTHOR
         return ticket_message(
             title=ticket.pr_title,
             url=ticket.pr_url,
-            author_mention=f"<@{ticket.author_id}>",
-            categories=categories,
+            author_mention=author_mention,
+            teams=teams,
             reviewer_mention=reviewer_mention,
             reviewer_github=reviewer_github,
         )

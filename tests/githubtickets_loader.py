@@ -10,6 +10,8 @@ PACKAGE_DIR = Path(__file__).parents[1] / "NHCogs" / "githubtickets"
 MODULE_NAMES = (
     "NHCogs.command_overview",
     "NHCogs.githubtickets",
+    "NHCogs.githubtickets.github_app",
+    "NHCogs.githubtickets.credentials",
     "NHCogs.githubtickets.models",
     "NHCogs.githubtickets.store",
     "NHCogs.githubtickets.settings",
@@ -17,7 +19,7 @@ MODULE_NAMES = (
     "NHCogs.githubtickets.routing",
     "NHCogs.githubtickets.scheduler",
     "NHCogs.githubtickets.projection",
-    "NHCogs.githubtickets.pull_requests",
+    "NHCogs.githubtickets.github_sync",
     "NHCogs.githubtickets.coordinator",
     "NHCogs.githubtickets.ticket_views",
     "NHCogs.githubtickets.discord_projection",
@@ -46,6 +48,8 @@ def isolated_githubtickets_modules(data_path: Path):
         try:
             loaded = {}
             for short_name in (
+                "github_app",
+                "credentials",
                 "models",
                 "store",
                 "settings",
@@ -53,7 +57,7 @@ def isolated_githubtickets_modules(data_path: Path):
                 "routing",
                 "scheduler",
                 "projection",
-                "pull_requests",
+                "github_sync",
                 "coordinator",
                 "ticket_views",
                 "discord_projection",

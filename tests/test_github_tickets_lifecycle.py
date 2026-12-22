@@ -180,10 +180,10 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
                     author_id=30,
                     pr_title="Improve rendering",
                     pr_url="https://example.test/pull/1",
-                    category_display="",
+                    team_display="",
                     routing_mode=modules.models.RoutingMode.NONE,
                     direct_target_id=None,
-                    category_ids=(),
+                    team_ids=(),
                     created_at=now,
                 )
             )
@@ -204,10 +204,10 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
                     author_id=31,
                     pr_title="Overdue routing",
                     pr_url="https://example.test/pull/2",
-                    category_display="",
+                    team_display="",
                     routing_mode=modules.models.RoutingMode.AUTOMATIC,
                     direct_target_id=None,
-                    category_ids=(),
+                    team_ids=(),
                     created_at=now,
                 )
             )
@@ -259,29 +259,56 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
             await cog.cog_load()
             try:
                 cmd = bot.tree.get_command("newticket", type="chat_input")
-                states = modules.pull_requests.PullState
-                check = mock.AsyncMock()
-                cog.coordinator.pulls.check = check
+                gh = modules.github_app
+                now = datetime.now(timezone.utc)
+                get_pr = mock.AsyncMock()
+                cog._github_client = SimpleNamespace(
+                    organization="GTNewHorizons",
+                    get_pull_request=get_pr,
+                    close=mock.AsyncMock(),
+                )
                 cog.projection.send_ticket = mock.AsyncMock(return_value=40)
                 cog.projection.create_thread = mock.AsyncMock(return_value=50)
                 url = "https://github.com/GTNewHorizons/Test/pull/42"
-                for link, state, expected in (
+
+                def make_snap(*, state="open", draft=False):
+                    return gh.PullRequestSnapshot(
+                        repository_id=77,
+                        pr_number=42,
+                        github_pr_id=999,
+                        repository_full_name="GTNewHorizons/Test",
+                        title="Test PR",
+                        url=url,
+                        state=state,
+                        draft=draft,
+                        merged=False,
+                        author=gh.GitHubUser(501, "author"),
+                        updated_at=now,
+                        labels=(),
+                        assignees=(),
+                        requested_teams=(),
+                    )
+
+                for link, outcome, expected in (
                     (url.replace("GTNewHorizons", "someone"), None, "GTNewHorizons"),
                     (url.replace("/pull/", "/issues/"), None, "GTNewHorizons"),
-                    (url, states.NOT_FOUND, "public pull request"),
-                    (url, states.UNAVAILABLE, "verify"),
-                    (url, states.RATE_LIMITED, "limit"),
-                    (url, states.CLOSED, "closed or merged"),
-                    (url, states.DRAFT, "draft. Mark it ready for review"),
-                    (url + "/files?diff=split#comment", states.OPEN, None),
+                    (url, gh.ConditionalResult(True, None, None), "find a pull request"),
+                    (url, gh.GitHubRequestError("read", 500, retryable=True), "verify"),
+                    (url, gh.GitHubRequestError("read", 429, retryable=True, rate_limited=True), "limit"),
+                    (url, gh.ConditionalResult(True, make_snap(state="closed"), None), "closed or merged"),
+                    (url, gh.ConditionalResult(True, make_snap(draft=True), None), "draft. Mark it ready for review"),
+                    (url + "/files?diff=split#comment", gh.ConditionalResult(True, make_snap(), None), None),
                 ):
-                    with self.subTest(link=link, state=state):
-                        check.reset_mock()
-                        check.return_value = state
+                    with self.subTest(link=link, expected=expected):
+                        get_pr.reset_mock()
+                        if isinstance(outcome, Exception):
+                            get_pr.side_effect = outcome
+                        else:
+                            get_pr.side_effect = None
+                            get_pr.return_value = outcome
                         interaction = FakeInteraction(role_ids=(99,))
                         await cmd.callback(interaction)
                         modal = interaction.response.modals[0]
-                        modal.pr_title.value = "Test"
                         modal.pr_link.value = link
                         modal.ping_behavior.value = "none"
                         submit = FakeInteraction(role_ids=(99,))
@@ -289,7 +316,7 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
                         submit.followup = SimpleNamespace(send=mock.AsyncMock())
                         await modal.on_submit(submit)
                         self.assertEqual(submit.response.defer_calls, 1)
-                        self.assertEqual(check.await_count, int(state is not None))
+                        self.assertEqual(get_pr.await_count, int(outcome is not None))
                         if expected:
                             reply = submit.followup.send.await_args
                             self.assertIn(expected, reply.args[0])
@@ -300,6 +327,7 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
                         else:
                             ticket, = await cog.store.list_active_tickets()
                             self.assertEqual(ticket.pr_url, url)
+                            self.assertEqual(ticket.pr_title, "Test PR")
                             cog.projection.send_ticket.assert_awaited_once()
             finally:
                 await cog.cog_unload()
@@ -333,7 +361,7 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.gather(task, unloading)
             cog.coordinator.rebuild.assert_awaited_once()
 
-    async def test_prune_checks_each_pr_once_and_only_removes_closed_or_draft_tickets(self):
+    async def test_active_poll_removes_closed_draft_missing_and_unlabeled_tickets(self):
         with isolated_githubtickets_modules(self.data_path) as modules:
             bot = FakeBot(ready=False)
             bot.user = SimpleNamespace(id=42)
@@ -341,35 +369,97 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
             await cog.cog_load()
             try:
                 now = datetime.now(timezone.utc)
-                for idx, number in enumerate((1, 2, 2, 3, 4, None, 5)):
-                    url = f"https://github.com/GTNewHorizons/Test/pull/{number}" if number else "other"
-                    if idx == 2:
-                        url = url.lower()
-                    ticket = await cog.store.create_ticket(modules.models.NewTicket(
-                        guild_id=10, channel_id=20, author_id=30, pr_title="Title", pr_url=url,
-                        category_display="", routing_mode=modules.models.RoutingMode.NONE,
-                        direct_target_id=None, category_ids=(), created_at=now,
-                    ))
-                    await cog.store.activate_ticket(
-                        ticket.ticket_id, message_id=100+idx, thread_id=200+idx, protection_until=None,
-                        next_action=None, next_action_at=None, updated_at=now,
+                gh = modules.github_app
+                for idx, number in enumerate((1, 2, 3, 4, 5)):
+                    url = f"https://github.com/GTNewHorizons/Test/pull/{number}"
+                    ticket = await cog.store.create_ticket(
+                        modules.models.NewTicket(
+                            guild_id=10,
+                            channel_id=20,
+                            author_id=30,
+                            pr_title="Title",
+                            pr_url=url,
+                            team_display="",
+                            routing_mode=modules.models.RoutingMode.NONE,
+                            direct_target_id=None,
+                            team_ids=(),
+                            created_at=now,
+                            repository_id=77,
+                            pr_number=number,
+                            repository_full_name="GTNewHorizons/Test",
+                            github_pr_id=1000 + number,
+                        )
                     )
-                states = modules.pull_requests.PullState
-                cog.coordinator.pulls.check = mock.AsyncMock(
-                    side_effect=[states.OPEN, states.CLOSED, states.NOT_FOUND, states.UNAVAILABLE, states.DRAFT],
+                    await cog.store.activate_ticket(
+                        ticket.ticket_id,
+                        message_id=100 + idx,
+                        thread_id=200 + idx,
+                        protection_until=None,
+                        next_action=None,
+                        next_action_at=None,
+                        updated_at=now,
+                    )
+
+                def snap(number, *, state="open", draft=False, labels=("discord-ticket",)):
+                    return gh.ConditionalResult(
+                        True,
+                        gh.PullRequestSnapshot(
+                            repository_id=77,
+                            pr_number=number,
+                            github_pr_id=1000 + number,
+                            repository_full_name="GTNewHorizons/Test",
+                            title="Title",
+                            url=f"https://github.com/GTNewHorizons/Test/pull/{number}",
+                            state=state,
+                            draft=draft,
+                            merged=False,
+                            author=gh.GitHubUser(501, "author"),
+                            updated_at=now,
+                            labels=labels,
+                            assignees=(),
+                            requested_teams=(),
+                        ),
+                        None,
+                    )
+
+                outcomes = {
+                    1: snap(1),
+                    2: snap(2, state="closed"),
+                    3: gh.ConditionalResult(True, None, None),
+                    4: snap(4, draft=True),
+                    5: snap(5, labels=()),
+                }
+
+                async def get_pr(_owner, _repo, number, *, etag=None):
+                    del etag
+                    return outcomes[number]
+
+                client = SimpleNamespace(
+                    organization="GTNewHorizons",
+                    get_pull_request=mock.AsyncMock(side_effect=get_pr),
+                    list_issue_timeline=mock.AsyncMock(
+                        return_value=gh.ConditionalResult(False, None, None)
+                    ),
                 )
                 cog.projection.delete_message = mock.AsyncMock()
                 cog.projection.delete_thread = mock.AsyncMock()
                 cog._log_finished_ticket = mock.AsyncMock()
-                await cog._prune_tickets()
-                self.assertEqual(cog.coordinator.pulls.check.await_count, 5)
-                self.assertEqual([t.message_id for t in await cog.store.list_active_tickets()], [100, 103, 104, 105])
-                self.assertEqual(cog.projection.delete_thread.await_args_list, [
-                    mock.call(201), mock.call(202), mock.call(206),
-                ])
-                self.assertEqual(cog.projection.delete_message.await_args_list, [
-                    mock.call(20, 101), mock.call(20, 102), mock.call(20, 106),
-                ])
+                sync_service = modules.github_sync.GitHubSyncService(
+                    cog.store,
+                    client,
+                    cog.coordinator,
+                    support=cog.support,
+                    get_guild_ids=lambda: (10,),
+                    get_settings=cog._get_guild_settings,
+                    is_eligible_member=lambda _g, _u: True,
+                    on_ticket_finished=cog._log_auto_finished_ticket,
+                    clock=lambda: now,
+                )
+                await sync_service.poll_active_tickets_once()
+                self.assertEqual(
+                    [t.message_id for t in await cog.store.list_active_tickets()],
+                    [100, 102],
+                )
                 self.assertEqual(cog._log_finished_ticket.await_count, 3)
             finally:
                 await cog.cog_unload()
@@ -552,10 +642,10 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
                         author_id=30,
                         pr_title="Improve rendering",
                         pr_url="https://example.test/pull/1",
-                        category_display="",
+                        team_display="",
                         routing_mode=modules.models.RoutingMode.NONE,
                         direct_target_id=None,
-                        category_ids=(),
+                        team_ids=(),
                         created_at=now,
                     )
                 )
@@ -576,7 +666,7 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(thread.delete_calls, 1)
 
             second_id = await active(41, 51)
-            await cog.on_thread_delete(SimpleNamespace(id=51, guild=SimpleNamespace(id=10)))
+            await cog.on_raw_thread_delete(SimpleNamespace(thread_id=51, guild_id=10))
             self.assertIsNone(await cog.store.get_ticket(second_id))
             self.assertEqual(channel.message.delete_calls, 1)
             self.assertEqual(bot.fetch_calls, 0)
@@ -612,13 +702,19 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
             )
             await cog.cog_load()
             now = datetime.now(timezone.utc)
-            category = await cog.store.add_category(10, "rendering", now)
+            gh = modules.github_app
+            team = gh.GitHubTeam(1, "rendering-review", "Rendering Review", 0)
+            await cog.store.sync_teams(
+                10,
+                [(team, [gh.GitHubUser(1200, "dev200"), gh.GitHubUser(1201, "dev201")])],
+                now,
+            )
             for user_id in (200, 201):
                 await cog.store.save_profile(
                     guild_id=10,
                     user_id=user_id,
-                    github_username=None,
-                    category_ids=(category.category_id,),
+                    github_user_id=1000 + user_id,
+                    github_username=f"dev{user_id}",
                     automatic_pings=True,
                     updated_at=now,
                 )
@@ -629,10 +725,10 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
                     author_id=30,
                     pr_title="Improve rendering",
                     pr_url="https://example.test/pull/1",
-                    category_display="rendering",
+                    team_display="Rendering Review",
                     routing_mode=modules.models.RoutingMode.AUTOMATIC,
                     direct_target_id=None,
-                    category_ids=(category.category_id,),
+                    team_ids=(team.team_id,),
                     created_at=now,
                 )
             )
@@ -680,7 +776,7 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await cog.cog_unload()
 
-    async def test_automatic_candidate_count_uses_strict_cached_policy_and_excludes_author(self):
+    async def test_automatic_candidate_ids_uses_strict_cached_policy_and_excludes_author(self):
         with isolated_githubtickets_modules(self.data_path) as modules:
             bot = FakeBot(ready=False)
             cog = modules.githubtickets.GitHubTickets(bot, mock.Mock(report_operational_error=mock.AsyncMock(), report_global_error=mock.AsyncMock(), handle_command_error=mock.AsyncMock()))
@@ -690,23 +786,39 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
             )
             await cog.cog_load()
             now = datetime.now(timezone.utc)
-            rendering = await cog.store.add_category(10, "rendering", now)
-            mixins = await cog.store.add_category(10, "mixins", now)
-            both_categories = (rendering.category_id, mixins.category_id)
-            profiles = (
-                (30, both_categories, True),
-                (200, both_categories, True),
-                (201, (rendering.category_id,), True),
-                (202, both_categories, False),
-                (203, both_categories, True),
-                (204, both_categories, True),
+            gh = modules.github_app
+            rendering = gh.GitHubTeam(1, "rendering-review", "Rendering Review", 0)
+            mixins = gh.GitHubTeam(2, "mixins-review", "Mixins Review", 0)
+            await cog.store.sync_teams(
+                10,
+                [
+                    (
+                        rendering,
+                        [
+                            gh.GitHubUser(1030, "dev30"),
+                            gh.GitHubUser(1200, "dev200"),
+                            gh.GitHubUser(1202, "dev202"),
+                            gh.GitHubUser(1203, "dev203"),
+                            gh.GitHubUser(1204, "dev204"),
+                        ],
+                    ),
+                    (mixins, []),
+                ],
+                now,
             )
-            for user_id, category_ids, automatic_pings in profiles:
+            for user_id, automatic_pings in (
+                (30, True),
+                (200, True),
+                (201, True),
+                (202, False),
+                (203, True),
+                (204, True),
+            ):
                 await cog.store.save_profile(
                     guild_id=10,
                     user_id=user_id,
-                    github_username=None,
-                    category_ids=category_ids,
+                    github_user_id=1000 + user_id,
+                    github_username=f"dev{user_id}",
                     automatic_pings=automatic_pings,
                     updated_at=now,
                 )
@@ -728,13 +840,13 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 ],
             )
             try:
-                count = await cog._count_automatic_candidates(
+                ids = await cog._automatic_candidate_ids(
                     10,
-                    both_categories,
+                    (rendering.team_id, mixins.team_id),
                     frozenset({30, 200}),
                 )
 
-                self.assertEqual(count, 1)
+                self.assertEqual(ids, frozenset({204}))
                 self.assertEqual(bot.fetch_calls, 0)
             finally:
                 await cog.cog_unload()
@@ -749,66 +861,88 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
             )
             cog = modules.githubtickets.GitHubTickets(bot, support)
             await cog.store.initialize()
-            await cog.config.guild_from_id(10).set_raw("participant_role_ids", value=[99])
-            cog._participant_roles[10] = frozenset({99})
-            now = datetime.now(timezone.utc)
-            category = await cog.store.add_category(10, "rendering", now)
-            unrelated = await cog.store.add_category(10, "mixins", now)
-            members = [
-                PresenceMember(30),
-                PresenceMember(200, status="online"),
-                PresenceMember(201),
-                PresenceMember(202),
-                PresenceMember(203),
-                PresenceMember(204, eligible=False),
-                PresenceMember(205),
-                PresenceMember(206),
-                PresenceMember(207),
-                PresenceMember(208),
-                PresenceMember(209, eligible=False, manager=True, status="idle"),
-                PresenceMember(210),
-            ]
-            bot.guild_map[10] = SimpleNamespace(id=10, members=members)
-            for member in members:
-                if member.id == 202:
-                    continue
-                await cog.store.save_profile(
+            try:
+                await cog.config.guild_from_id(10).set_raw("participant_role_ids", value=[99])
+                cog._participant_roles[10] = frozenset({99})
+                now = datetime.now(timezone.utc)
+                gh = modules.github_app
+                team = gh.GitHubTeam(1, "rendering-review", "Rendering Review", 0)
+                unrelated = gh.GitHubTeam(2, "mixins-review", "Mixins Review", 0)
+                members = [
+                    PresenceMember(30),
+                    PresenceMember(200, status="online"),
+                    PresenceMember(201),
+                    PresenceMember(202),
+                    PresenceMember(203),
+                    PresenceMember(204, eligible=False),
+                    PresenceMember(205),
+                    PresenceMember(206),
+                    PresenceMember(207),
+                    PresenceMember(208),
+                    PresenceMember(209, eligible=False, manager=True, status="idle"),
+                    PresenceMember(210),
+                ]
+                await cog.store.sync_teams(
+                    10,
+                    [
+                        (
+                            team,
+                            [
+                                gh.GitHubUser(1000 + m.id, f"dev{m.id}")
+                                for m in members
+                                if m.id != 203
+                            ],
+                        ),
+                        (unrelated, [gh.GitHubUser(1203, "dev203")]),
+                    ],
+                    now,
+                )
+                bot.guild_map[10] = SimpleNamespace(id=10, members=members)
+                for member in members:
+                    if member.id == 202:
+                        continue
+                    await cog.store.save_profile(
+                        guild_id=10,
+                        user_id=member.id,
+                        github_user_id=1000 + member.id,
+                        github_username=f"dev{member.id}",
+                        automatic_pings=member.id != 201,
+                        updated_at=now,
+                    )
+                histories = [
+                    SimpleNamespace(
+                        user_id=user_id,
+                        was_pinged=user_id == 205,
+                        timed_out=user_id == 206,
+                        declined=user_id == 207,
+                        unassigned=user_id == 208,
+                        active_assignment_count=0,
+                        last_ping_at=None,
+                    )
+                    for user_id in (200, 205, 206, 207, 208, 209)
+                ]
+                cog.store.candidate_history = mock.AsyncMock(return_value=histories)
+                ticket = SimpleNamespace(
                     guild_id=10,
-                    user_id=member.id,
-                    github_username=None,
-                    category_ids=(
-                        unrelated.category_id if member.id == 203 else category.category_id,
-                    ),
-                    automatic_pings=member.id != 201,
-                    updated_at=now,
+                    ticket_id=1,
+                    author_id=30,
+                    team_ids=(team.team_id,),
+                    github_author_id=None,
+                    github_author_login=None,
                 )
-            histories = [
-                SimpleNamespace(
-                    user_id=user_id,
-                    was_pinged=user_id == 205,
-                    timed_out=user_id == 206,
-                    declined=user_id == 207,
-                    unassigned=user_id == 208,
-                    active_assignment_count=0,
-                    last_ping_at=None,
+
+                candidates = await cog._get_candidates(ticket)
+
+                self.assertEqual({candidate.user_id for candidate in candidates}, {200, 209})
+                self.assertEqual(modules.routing.select_reviewer(candidates).user_id, 200)
+                cog.store.candidate_history.assert_awaited_once_with(
+                    1, frozenset({200, 205, 206, 207, 208, 209, 210}),
                 )
-                for user_id in (200, 205, 206, 207, 208, 209)
-            ]
-            cog.store.candidate_history = mock.AsyncMock(return_value=histories)
-            ticket = SimpleNamespace(
-                guild_id=10, ticket_id=1, author_id=30, category_ids=(category.category_id,),
-            )
-
-            candidates = await cog._get_candidates(ticket)
-
-            self.assertEqual({candidate.user_id for candidate in candidates}, {200, 209})
-            self.assertEqual(modules.routing.select_reviewer(candidates).user_id, 200)
-            cog.store.candidate_history.assert_awaited_once_with(
-                1, frozenset({200, 205, 206, 207, 208, 209, 210}),
-            )
-            for member in members:
-                self.assertEqual(member.status_reads, int(member.id in (200, 209)))
-            self.assertEqual(bot.fetch_calls, 0)
+                for member in members:
+                    self.assertEqual(member.status_reads, int(member.id in (200, 209)))
+                self.assertEqual(bot.fetch_calls, 0)
+            finally:
+                cog.store.close()
 
     async def test_missing_presence_grant_or_partial_cache_is_not_an_empty_candidate_pool(self):
         with isolated_githubtickets_modules(self.data_path) as modules:
@@ -819,18 +953,28 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
             bot.guild_map[10] = guild
             cog = modules.githubtickets.GitHubTickets(bot, mock.Mock())
             await cog.store.initialize()
-            ticket = SimpleNamespace(guild_id=10, ticket_id=1, author_id=30, category_ids=())
-            bot._nhcogs_gateway_grants = {"presences": False}
-            with self.assertRaises(modules.githubtickets.GatewayCapabilityUnavailable):
-                await cog._get_candidates(ticket)
-            bot._nhcogs_gateway_grants = {"presences": True}
-            guild.member_count = 2
-            with self.assertRaises(modules.githubtickets.GatewayCapabilityUnavailable):
-                await cog._get_candidates(ticket)
-            guild.member_count = 1
-            self.assertEqual(await cog._get_candidates(ticket), ())
-            self.assertEqual(member.status_reads, 0)
-            self.assertEqual(bot.fetch_calls, 0)
+            try:
+                ticket = SimpleNamespace(
+                    guild_id=10,
+                    ticket_id=1,
+                    author_id=30,
+                    team_ids=(),
+                    github_author_id=None,
+                    github_author_login=None,
+                )
+                bot._nhcogs_gateway_grants = {"presences": False}
+                with self.assertRaises(modules.githubtickets.GatewayCapabilityUnavailable):
+                    await cog._get_candidates(ticket)
+                bot._nhcogs_gateway_grants = {"presences": True}
+                guild.member_count = 2
+                with self.assertRaises(modules.githubtickets.GatewayCapabilityUnavailable):
+                    await cog._get_candidates(ticket)
+                guild.member_count = 1
+                self.assertEqual(await cog._get_candidates(ticket), ())
+                self.assertEqual(member.status_reads, 0)
+                self.assertEqual(bot.fetch_calls, 0)
+            finally:
+                cog.store.close()
 
     async def test_member_remove_deletes_only_the_departed_guild_profile(self):
         with isolated_githubtickets_modules(self.data_path) as modules:
@@ -841,26 +985,28 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
             )
             cog = modules.githubtickets.GitHubTickets(FakeBot(ready=False), support)
             await cog.store.initialize()
-            now = datetime.now(timezone.utc)
-            for guild_id, user_id in ((10, 200), (11, 300), (11, 200)):
-                category = await cog.store.add_category(guild_id, f"work-{user_id}", now)
-                await cog.store.save_profile(
-                    guild_id=guild_id,
-                    user_id=user_id,
-                    github_username=f"dev{user_id}",
-                    category_ids=(category.category_id,),
-                    automatic_pings=True,
-                    updated_at=now,
+            try:
+                now = datetime.now(timezone.utc)
+                for guild_id, user_id in ((10, 200), (11, 300), (11, 200)):
+                    await cog.store.save_profile(
+                        guild_id=guild_id,
+                        user_id=user_id,
+                        github_user_id=1000 + user_id,
+                        github_username=f"dev{user_id}",
+                        automatic_pings=True,
+                        updated_at=now,
+                    )
+
+                await cog.on_member_remove(
+                    SimpleNamespace(id=200, guild=SimpleNamespace(id=10))
                 )
 
-            await cog.on_member_remove(
-                SimpleNamespace(id=200, guild=SimpleNamespace(id=10))
-            )
-
-            self.assertIsNone(await cog.store.get_profile(10, 200))
-            self.assertIsNotNone(await cog.store.get_profile(11, 200))
-            self.assertIsNotNone(await cog.store.get_profile(11, 300))
-            self.assertEqual(support.report_operational_error.await_count, 0)
+                self.assertIsNone(await cog.store.get_profile(10, 200))
+                self.assertIsNotNone(await cog.store.get_profile(11, 200))
+                self.assertIsNotNone(await cog.store.get_profile(11, 300))
+                self.assertEqual(support.report_operational_error.await_count, 0)
+            finally:
+                cog.store.close()
 
     async def test_channel_role_and_guild_deletions_cleanup_only_their_scopes(self):
         with isolated_githubtickets_modules(self.data_path) as modules:
@@ -872,12 +1018,13 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
             await guild_config.set_raw("participant_role_ids", value=[99, 100])
             await cog.cog_load()
             now = datetime.now(timezone.utc)
-            category = await cog.store.add_category(10, "rendering", now)
+            team = modules.github_app.GitHubTeam(1, "rendering-review", "Rendering Review", 0)
+            await cog.store.sync_teams(10, [(team, [])], now)
             await cog.store.save_profile(
                 guild_id=10,
                 user_id=200,
-                github_username=None,
-                category_ids=(category.category_id,),
+                github_user_id=1200,
+                github_username="dev200",
                 automatic_pings=True,
                 updated_at=now,
             )
@@ -888,10 +1035,10 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
                     author_id=30,
                     pr_title="Improve rendering",
                     pr_url="https://example.test/pull/1",
-                    category_display="rendering",
+                    team_display="Rendering Review",
                     routing_mode=modules.models.RoutingMode.NONE,
                     direct_target_id=None,
-                    category_ids=(category.category_id,),
+                    team_ids=(team.team_id,),
                     created_at=now,
                 )
             )
@@ -922,7 +1069,7 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
 
                 await cog.on_guild_remove(guild)
                 self.assertIsNone(await cog.store.get_profile(10, 200))
-                self.assertEqual(await cog.store.list_categories(10), ())
+                self.assertEqual(await cog.store.list_teams(10), ())
                 self.assertEqual(
                     await guild_config.get_raw("participant_role_ids"),
                     [],
@@ -964,10 +1111,10 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
                     author_id=30,
                     pr_title="Improve rendering",
                     pr_url="https://example.test/pull/1",
-                    category_display="",
+                    team_display="",
                     routing_mode=modules.models.RoutingMode.NONE,
                     direct_target_id=None,
-                    category_ids=(),
+                    team_ids=(),
                     created_at=now,
                 )
             )
@@ -1000,10 +1147,10 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
                     author_id=30,
                     pr_title="Improve rendering",
                     pr_url="https://github.com/example/repository/pull/123",
-                    category_display="rendering",
+                    team_display="rendering",
                     routing_mode=modules.models.RoutingMode.NONE,
                     direct_target_id=None,
-                    category_ids=(),
+                    team_ids=(),
                     created_at=now,
                 )
             )
@@ -1076,10 +1223,10 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
                         author_id=30,
                         pr_title="Small fix",
                         pr_url="https://github.com/example/repository/pull/124",
-                        category_display="",
+                        team_display="",
                         routing_mode=modules.models.RoutingMode.NONE,
                         direct_target_id=None,
-                        category_ids=(),
+                        team_ids=(),
                         created_at=now,
                     )
                 )
@@ -1140,10 +1287,10 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
                     author_id=30,
                     pr_title="Improve rendering",
                     pr_url="https://github.com/example/repository/pull/123",
-                    category_display="",
+                    team_display="",
                     routing_mode=modules.models.RoutingMode.NONE,
                     direct_target_id=None,
-                    category_ids=(),
+                    team_ids=(),
                     created_at=now,
                 )
             )
@@ -1204,10 +1351,10 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
                         author_id=author_id,
                         pr_title="Improve rendering",
                         pr_url="https://example.test/pull/1",
-                        category_display="",
+                        team_display="",
                         routing_mode=modules.models.RoutingMode.AUTOMATIC,
                         direct_target_id=direct_target_id,
-                        category_ids=(),
+                        team_ids=(),
                         created_at=now,
                     )
                 )
@@ -1235,8 +1382,8 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
             await cog.store.save_profile(
                 guild_id=10,
                 user_id=500,
+                github_user_id=5001,
                 github_username="private-name",
-                category_ids=(),
                 automatic_pings=False,
                 updated_at=now,
             )
@@ -1271,54 +1418,56 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
             bot.channels = {20: channel}
             cog = modules.githubtickets.GitHubTickets(bot, mock.Mock(report_operational_error=mock.AsyncMock(), report_global_error=mock.AsyncMock(), handle_command_error=mock.AsyncMock()))
             await cog.store.initialize()
-            now = datetime.now(timezone.utc)
-            created = await cog.store.create_ticket(
-                modules.models.NewTicket(
-                    guild_id=10,
-                    channel_id=20,
-                    author_id=500,
-                    pr_title="private title",
-                    pr_url="https://example.test/private",
-                    category_display="private category",
-                    routing_mode=modules.models.RoutingMode.AUTOMATIC,
-                    direct_target_id=501,
-                    category_ids=(),
-                    created_at=now,
+            try:
+                now = datetime.now(timezone.utc)
+                created = await cog.store.create_ticket(
+                    modules.models.NewTicket(
+                        guild_id=10,
+                        channel_id=20,
+                        author_id=500,
+                        pr_title="private title",
+                        pr_url="https://example.test/private",
+                        team_display="private team",
+                        routing_mode=modules.models.RoutingMode.AUTOMATIC,
+                        direct_target_id=501,
+                        team_ids=(),
+                        created_at=now,
+                    )
                 )
-            )
-            await cog.store.activate_ticket(
-                created.ticket_id,
-                message_id=40,
-                thread_id=50,
-                protection_until=now,
-                next_action=None,
-                next_action_at=None,
-                updated_at=now,
-            )
-            self.assertTrue(await cog.store.begin_finishing(created.ticket_id, now))
+                await cog.store.activate_ticket(
+                    created.ticket_id,
+                    message_id=40,
+                    thread_id=50,
+                    protection_until=now,
+                    next_action=None,
+                    next_action_at=None,
+                    updated_at=now,
+                )
+                self.assertTrue(await cog.store.begin_finishing(created.ticket_id, now))
 
-            await cog.red_delete_data_for_user(requester="user", user_id=500)
+                await cog.red_delete_data_for_user(requester="user", user_id=500)
 
-            cleanup = await cog.store.get_ticket(created.ticket_id)
-            self.assertEqual(cleanup.state, modules.models.TicketState.FINISHING)
-            self.assertEqual(cleanup.author_id, 0)
-            self.assertEqual(cleanup.pr_title, "")
-            self.assertEqual(cleanup.pr_url, "")
-            self.assertEqual(cleanup.category_display, "")
-            self.assertEqual(cleanup.message_id, 40)
-            self.assertEqual(cleanup.thread_id, 50)
-            self.assertEqual(channel.message.delete_calls, 0)
-            # Finishing already removed the author, so a user request has no ticket data to find.
-            self.assertEqual(bot.fetch_calls, 0)
+                cleanup = await cog.store.get_ticket(created.ticket_id)
+                self.assertEqual(cleanup.state, modules.models.TicketState.FINISHING)
+                self.assertIsNone(cleanup.author_id)
+                self.assertEqual(cleanup.pr_title, "")
+                self.assertEqual(cleanup.pr_url, "")
+                self.assertEqual(cleanup.team_display, "")
+                self.assertEqual(cleanup.message_id, 40)
+                self.assertEqual(cleanup.thread_id, 50)
+                self.assertEqual(channel.message.delete_calls, 0)
+                self.assertEqual(bot.fetch_calls, 0)
 
-            thread = CachedThread(50)
-            bot.channels[50] = thread
-            result = await cog.coordinator.recover_projection_cleanup(
-                created.ticket_id
-            )
+                thread = CachedThread(50)
+                bot.channels[50] = thread
+                result = await cog.coordinator.recover_projection_cleanup(
+                    created.ticket_id
+                )
 
-            self.assertTrue(result.success)
-            self.assertIsNone(await cog.store.get_ticket(created.ticket_id))
-            self.assertEqual(thread.delete_calls, 1)
-            self.assertEqual(channel.message.delete_calls, 1)
-            self.assertEqual(bot.fetch_calls, 0)
+                self.assertTrue(result.success)
+                self.assertIsNone(await cog.store.get_ticket(created.ticket_id))
+                self.assertEqual(thread.delete_calls, 1)
+                self.assertEqual(channel.message.delete_calls, 1)
+                self.assertEqual(bot.fetch_calls, 0)
+            finally:
+                cog.store.close()

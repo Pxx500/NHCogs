@@ -34,28 +34,28 @@ class GitHubTicketsPresentationTests(unittest.TestCase):
         self.assertEqual(
             presentation.ticket_message(
                 **base,
-                categories=("rendering", "performance"),
+                teams=("Rendering Review", "Performance Review"),
                 reviewer_mention="@Nova",
                 reviewer_github="nova-dev",
             ),
             "[Fix shader cache invalidation]"
             "(<https://github.com/example/repository/pull/123>)\n"
-            "Author: @Mira | rendering, performance | Reviewer: @Nova | nova-dev",
+            "Author: @Mira | Rendering Review, Performance Review | Reviewer: @Nova | nova-dev",
         )
         self.assertEqual(
             presentation.ticket_message(
                 **base,
-                categories=("rendering", "performance"),
+                teams=("Rendering Review", "Performance Review"),
                 reviewer_mention="@Nova",
             ).splitlines()[1],
-            "Author: @Mira | rendering, performance | Reviewer: @Nova",
+            "Author: @Mira | Rendering Review, Performance Review | Reviewer: @Nova",
         )
         self.assertEqual(
             presentation.ticket_message(
                 **base,
-                categories=("rendering", "performance"),
+                teams=("Rendering Review", "Performance Review"),
             ).splitlines()[1],
-            "Author: @Mira | rendering, performance",
+            "Author: @Mira | Rendering Review, Performance Review",
         )
         self.assertEqual(
             presentation.ticket_message(**base).splitlines()[1],
@@ -97,17 +97,17 @@ class GitHubTicketsPresentationTests(unittest.TestCase):
                 mention="@Mira",
                 has_profile=True,
                 github_username="mira-dev",
-                categories=("rendering", "performance"),
+                teams=("Rendering Review", "Performance Review"),
             ),
-            "@Mira | mira-dev\nrendering, performance",
+            "@Mira | mira-dev\nRendering Review, Performance Review",
         )
         self.assertEqual(
             presentation.developer_profile(
                 mention="@Mira",
                 has_profile=True,
-                categories=("rendering",),
+                teams=("Rendering Review",),
             ),
-            "@Mira\nrendering",
+            "@Mira\nRendering Review",
         )
 
     def test_ping_profiles_show_page_numbers_only_for_multiple_pages(self):
@@ -116,39 +116,41 @@ class GitHubTicketsPresentationTests(unittest.TestCase):
             pages = presentation.ping_profile_pages(enabled=True, users=users)
             self.assertEqual(len(pages), 1)
             self.assertNotIn("Page ", pages[0])
-        pages = presentation.ping_profile_pages(enabled=True, users=["Alice" for _ in range(500)])
+        pages = presentation.ping_profile_pages(
+            enabled=True, users=["Alice" for _ in range(500)]
+        )
         self.assertGreater(len(pages), 1)
         self.assertTrue(pages[0].endswith(f"Page 1 of {len(pages)}"))
 
-    def test_category_page_is_flat_and_only_shows_pagination_when_needed(self):
+    def test_team_page_is_flat_and_only_shows_pagination_when_needed(self):
         presentation = load_presentation_module()
 
         self.assertEqual(
-            presentation.category_page(
-                category="rendering",
+            presentation.team_page(
+                team="Rendering Review",
                 users=("@Alice | alice-gh", "@Bob"),
                 page=1,
                 page_count=3,
             ),
-            "rendering\n@Alice | alice-gh\n@Bob\nPage 1 of 3",
+            "Rendering Review\n@Alice | alice-gh\n@Bob\nPage 1 of 3",
         )
         self.assertEqual(
-            presentation.category_page(
-                category="rendering",
+            presentation.team_page(
+                team="Rendering Review",
                 users=("@Bob",),
                 page=1,
                 page_count=1,
             ),
-            "rendering\n@Bob",
+            "Rendering Review\n@Bob",
         )
         self.assertEqual(
-            presentation.category_page(
-                category="rendering",
+            presentation.team_page(
+                team="Rendering Review",
                 users=(),
                 page=1,
                 page_count=1,
             ),
-            "rendering\nNo users found",
+            "Rendering Review\nNo users found",
         )
 
     def test_thread_name_uses_title_and_truncates_without_an_ellipsis(self):
@@ -169,7 +171,7 @@ class GitHubTicketsPresentationTests(unittest.TestCase):
                 title="Improve rendering",
                 url="https://github.com/example/repository/pull/123",
                 actor_id=40,
-                author_id=30,
+                author_display="<@30>",
                 reviewer_id=None,
             ),
             "[Improve rendering](<https://github.com/example/repository/pull/123>)\n"
@@ -180,10 +182,13 @@ class GitHubTicketsPresentationTests(unittest.TestCase):
         presentation = load_presentation_module()
 
         overview = presentation.configuration_overview(
+            github_organization="GTNewHorizons",
+            parent_team_slug="developers",
             ticket_channel="#github-tickets",
             log_channel="#github-ticket-logs",
             participant_roles=("@GT:NH Devs", "@GT:NH Contributor"),
-            categories=("rendering", "mixins", "performance"),
+            teams=("Rendering Review", "ASM / Mixins Review", "Performance Review"),
+            excluded_teams=("Game Balance Leads",),
             max_pings=3,
             protection_seconds=10,
             volunteer_seconds=2 * 60 * 60,
@@ -196,10 +201,15 @@ class GitHubTicketsPresentationTests(unittest.TestCase):
 
         self.assertEqual(
             overview,
+            "GitHub App: Connected (GTNewHorizons)\n"
+            "Parent team: developers\n"
             "Ticket channel: #github-tickets\n"
             "Log channel: #github-ticket-logs\n"
+            "Invite channel: Not set\n"
+            "Invite ping: None\n"
             "Participant roles: @GT:NH Devs, @GT:NH Contributor\n"
-            "Categories: rendering, mixins, performance\n"
+            "Review teams: Rendering Review, ASM / Mixins Review, Performance Review\n"
+            "Excluded teams: Game Balance Leads\n"
             "Maximum pings: 3\n"
             "Protection period: 10 seconds\n"
             "Initial volunteer window: 2 hours\n"
@@ -214,10 +224,12 @@ class GitHubTicketsPresentationTests(unittest.TestCase):
         presentation = load_presentation_module()
 
         overview = presentation.configuration_overview(
+            github_organization=None,
+            parent_team_slug="developers",
             ticket_channel=None,
             log_channel=None,
             participant_roles=(),
-            categories=(),
+            teams=(),
             max_pings=0,
             protection_seconds=0,
             volunteer_seconds=0,
@@ -228,19 +240,23 @@ class GitHubTicketsPresentationTests(unittest.TestCase):
             direct_response_seconds=0,
         )
 
+        self.assertIn("GitHub App: Not configured", overview)
+        self.assertIn("Parent team: developers", overview)
         self.assertIn("Ticket channel: Not set", overview)
         self.assertIn("Log channel: Not set", overview)
         self.assertIn("Participant roles: None", overview)
-        self.assertIn("Categories: None", overview)
+        self.assertIn("Review teams: None", overview)
         self.assertIn("Maximum pings: 0", overview)
 
     def test_long_configuration_overview_splits_without_losing_content(self):
         presentation = load_presentation_module()
         overview = presentation.configuration_overview(
+            github_organization="GTNewHorizons",
+            parent_team_slug="developers",
             ticket_channel="#github-tickets",
             log_channel="#github-ticket-logs",
             participant_roles=tuple(f"@role-{index}-" + "x" * 80 for index in range(50)),
-            categories=tuple(f"category-{index}-" + "x" * 80 for index in range(25)),
+            teams=tuple(f"team-{index}-" + "x" * 80 for index in range(25)),
             max_pings=3,
             protection_seconds=10,
             volunteer_seconds=7200,
@@ -251,9 +267,7 @@ class GitHubTicketsPresentationTests(unittest.TestCase):
             direct_response_seconds=86400,
         )
 
-        chunks = getattr(presentation, "message_chunks", lambda value: (value,))(
-            overview
-        )
+        chunks = presentation.message_chunks(overview)
 
         self.assertGreater(len(chunks), 1)
         self.assertTrue(
@@ -271,10 +285,6 @@ class GitHubTicketsPresentationTests(unittest.TestCase):
         self.assertEqual(
             presentation.participant_role_added("@GT:NH Devs"),
             "Participant role added: @GT:NH Devs",
-        )
-        self.assertEqual(
-            presentation.category_added("rendering"),
-            "Category added: rendering",
         )
         self.assertEqual(
             presentation.maximum_pings_set(3),

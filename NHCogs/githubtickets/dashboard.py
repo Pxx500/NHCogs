@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import replace
 from datetime import datetime, timezone
+from typing import Any
 
 import discord
 
@@ -13,17 +14,26 @@ from NHCogs.messages import message as catalog_text
 
 from . import presentation
 from .coordinator import SELF_REVIEW_DENIED, TicketActor, TicketRequest, TicketResult
-from .models import Category, Profile, RoutingMode
+from .credentials import InvalidGitHubAppCredentials, parse_github_app_credentials
+from .github_app import (
+    GitHubAppCredentials,
+    GitHubRequestError,
+    GitHubUser,
+    normalize_github_username,
+)
+from .models import GitHubAccountAlreadyLinked, Profile, ReviewTeam, RoutingMode
 from .store import GitHubTicketsStore
 
 CreateTicket = Callable[[TicketRequest, TicketActor], Awaitable[TicketResult]]
-CountAutomaticCandidates = Callable[
-    [int, tuple[int, ...], frozenset[int]],
-    Awaitable[int],
-]
+ResolveGitHubUser = Callable[[str], Awaitable[tuple[str, GitHubUser | None]]]
 ActorFactory = Callable[[discord.Interaction], TicketActor]
 MemberLookup = Callable[[int], discord.Member | None]
 MemberActorFactory = Callable[[discord.Member], TicketActor]
+OwnerCheck = Callable[[Any], Awaitable[bool]]
+ConfigureGitHubApp = Callable[[GitHubAppCredentials], Awaitable[None]]
+ClearGitHubApp = Callable[[], Awaitable[None]]
+CheckOrgInviteEligibility = Callable[[int, int, str], Awaitable[str | None]]
+SendOrgInviteRequest = Callable[[int, int, str, str], Awaitable[str]]
 log = logging.getLogger("red.NHCogs.GitHubTickets")
 
 
@@ -51,7 +61,10 @@ async def _send_interaction_failure(
     support,
 ) -> None:
     await support.report_operational_error(
-        guild_id=interaction.guild_id, source="GitHubTickets", action="dashboard interaction", error=error,
+        guild_id=interaction.guild_id,
+        source="GitHubTickets",
+        action="dashboard interaction",
+        error=error,
         channel_id=getattr(interaction, "channel_id", None),
         message_id=getattr(getattr(interaction, "message", None), "id", None),
     )
@@ -78,7 +91,10 @@ async def _send_interaction_failure(
     except Exception as feedback_error:
         log.exception("Failed to send GitHub Tickets interaction error feedback")
         await support.report_operational_error(
-            guild_id=interaction.guild_id, source="GitHubTickets", action="dashboard error feedback", error=feedback_error,
+            guild_id=interaction.guild_id,
+            source="GitHubTickets",
+            action="dashboard error feedback",
+            error=feedback_error,
             channel_id=getattr(interaction, "channel_id", None),
         )
 
@@ -105,15 +121,15 @@ class _DashboardModal(discord.ui.Modal):
         await _send_interaction_failure(interaction, error, self._support)
 
 
-def _category_options(categories: Sequence[Category]) -> list[discord.SelectOption]:
-    if categories:
+def _team_options(teams: Sequence[ReviewTeam]) -> list[discord.SelectOption]:
+    if teams:
         return [
-            discord.SelectOption(label=category.name, value=str(category.category_id))
-            for category in categories
+            discord.SelectOption(label=team.name[:100], value=str(team.team_id))
+            for team in teams[:25]
         ]
     return [
         discord.SelectOption(
-            label=presentation.NO_CATEGORIES_CONFIGURED,
+            label=presentation.NO_TEAMS_SYNCED,
             value="none",
         )
     ]
@@ -137,9 +153,17 @@ def _profile_line(profile: Profile, member: discord.Member) -> str:
     discord_name = discord.utils.escape_mentions(
         discord.utils.escape_markdown(member.name)
     )
-    return (
-        catalog_text("githubtickets.profile_line", user_id=profile.user_id, discord_name=discord_name)
-        + (catalog_text("githubtickets.profile_line_github_username", github_username=profile.github_username) if profile.github_username else "")
+    return catalog_text(
+        "githubtickets.profile_line",
+        user_id=profile.user_id,
+        discord_name=discord_name,
+    ) + (
+        catalog_text(
+            "githubtickets.profile_line_github_username",
+            github_username=profile.github_username,
+        )
+        if profile.github_username
+        else ""
     )
 
 
@@ -152,22 +176,15 @@ async def send_developer_profile(
 ) -> None:
     await interaction.response.defer(ephemeral=True, thinking=True)
     profile = await store.get_profile(guild_id, user_id)
-    category_names: tuple[str, ...] = ()
+    team_names: tuple[str, ...] = ()
     if profile is not None:
-        categories = {
-            category.category_id: category.name
-            for category in await store.list_categories(guild_id)
-        }
-        category_names = tuple(
-            categories[category_id]
-            for category_id in profile.category_ids
-            if category_id in categories
-        )
+        teams = await store.list_teams_for_profile(guild_id, profile)
+        team_names = tuple(team.name for team in teams)
     content = presentation.developer_profile(
         mention=f"<@{user_id}>",
         has_profile=profile is not None,
         github_username=profile.github_username if profile is not None else None,
-        categories=category_names,
+        teams=team_names,
     )
     allowed = discord.AllowedMentions.none()
     if len(content) <= presentation.DISCORD_MESSAGE_LIMIT:
@@ -183,6 +200,61 @@ async def send_developer_profile(
     )
 
 
+class OrgInviteRequestView(_DashboardView):
+    def __init__(
+        self,
+        support,
+        *,
+        user_id: int,
+        github_user_id: int,
+        github_login: str,
+        organization: str,
+        actor_factory: ActorFactory,
+        send_request: SendOrgInviteRequest,
+    ) -> None:
+        super().__init__()
+        self._support = support
+        self._user_id = user_id
+        self._github_user_id = github_user_id
+        self._github_login = github_login
+        self._organization = organization
+        self._actor_factory = actor_factory
+        self._send_request = send_request
+        self._consumed = False
+
+        button = discord.ui.Button(
+            label=catalog_text("githubtickets.invite.button"),
+            style=discord.ButtonStyle.primary,
+        )
+        button.callback = self._request_invite
+        self.add_item(button)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if self._consumed or interaction.user.id != self._user_id:
+            await interaction.response.send_message(
+                presentation.CANNOT_USE_ACTION,
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return False
+        return await _check_participant(interaction, self._actor_factory)
+
+    async def _request_invite(self, interaction: discord.Interaction) -> None:
+        self._consumed = True
+        await interaction.response.defer(ephemeral=True)
+        outcome = await self._send_request(
+            self._user_id,
+            self._github_user_id,
+            self._github_login,
+            self._organization,
+        )
+        await interaction.edit_original_response(
+            content=outcome,
+            view=None,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+
 class EditProfileModal(_DashboardModal):
     def __init__(
         self,
@@ -190,50 +262,38 @@ class EditProfileModal(_DashboardModal):
         support,
         *,
         guild_id: int,
-        categories: Sequence[Category],
         profile: Profile | None,
         actor_factory: ActorFactory,
+        resolve_github_user: ResolveGitHubUser,
         clock: Callable[[], datetime],
+        check_org_invite_eligibility: CheckOrgInviteEligibility | None = None,
+        send_org_invite_request: SendOrgInviteRequest | None = None,
     ) -> None:
         super().__init__(title=presentation.EDIT_PROFILE)
         self._support = support
         self._store = store
         self._guild_id = guild_id
+        self._profile = profile
         self._actor_factory = actor_factory
+        self._resolve_github_user = resolve_github_user
         self._clock = clock
-        visible_categories = tuple(categories[:25])
+        self._check_org_invite_eligibility = check_org_invite_eligibility
+        self._send_org_invite_request = send_org_invite_request
 
         self.github_username = discord.ui.TextInput(
             default=profile.github_username if profile is not None else None,
+            placeholder=presentation.ENTER_GITHUB_USERNAME,
             required=False,
             max_length=presentation.MAX_GITHUB_USERNAME_LENGTH,
-        )
-        self.categories = discord.ui.Select(
-            placeholder=presentation.SELECT_YOUR_CATEGORIES,
-            options=_category_options(visible_categories),
-            min_values=0,
-            max_values=max(1, len(visible_categories)),
-            required=False,
-            disabled=not visible_categories,
         )
         self.automatic_pings = discord.ui.Checkbox(
             default=profile.automatic_pings if profile is not None else False,
         )
-        if profile is not None:
-            selected_ids = set(profile.category_ids)
-            for option in self.categories.options:
-                option.default = int(option.value) in selected_ids if option.value != "none" else False
         self.add_item(
             discord.ui.Label(
                 text=presentation.GITHUB_USERNAME,
                 description=presentation.GITHUB_USERNAME_DESCRIPTION,
                 component=self.github_username,
-            )
-        )
-        self.add_item(
-            discord.ui.Label(
-                text=presentation.CATEGORIES,
-                component=self.categories,
             )
         )
         self.add_item(
@@ -246,36 +306,90 @@ class EditProfileModal(_DashboardModal):
     async def on_submit(self, interaction: discord.Interaction) -> None:
         if not await _check_participant(interaction, self._actor_factory):
             return
-        category_ids = tuple(int(value) for value in self.categories.values)
-        if self.automatic_pings.value and not category_ids:
-            await interaction.response.send_message(
-                presentation.AUTOMATIC_REQUIRES_CATEGORY,
-                ephemeral=True,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            return
-        if category_ids:
-            current_ids = {
-                category.category_id
-                for category in await self._store.list_categories(self._guild_id)
-            }
-            if any(category_id not in current_ids for category_id in category_ids):
+        raw_username = str(self.github_username.value or "").strip()
+        github_user_id: int | None = None
+        github_login: str | None = None
+        if raw_username:
+            normalized = normalize_github_username(raw_username)
+            if normalized is None:
                 await interaction.response.send_message(
-                    presentation.CATEGORY_NO_LONGER_EXISTS,
+                    presentation.GITHUB_USER_INVALID,
                     ephemeral=True,
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
                 return
+            unchanged = (
+                self._profile is not None
+                and self._profile.github_user_id is not None
+                and self._profile.github_username is not None
+                and self._profile.github_username.casefold() == normalized.casefold()
+            )
+            await interaction.response.defer()
+            if unchanged:
+                assert self._profile is not None
+                github_user_id = self._profile.github_user_id
+                github_login = self._profile.github_username
+            else:
+                status, resolved = await self._resolve_github_user(normalized)
+                if status != "ok" or resolved is None:
+                    message = {
+                        "not_found": presentation.GITHUB_USER_NOT_FOUND,
+                        "unconfigured": presentation.GITHUB_NOT_CONFIGURED,
+                    }.get(status, presentation.GITHUB_USER_UNAVAILABLE)
+                    await send_followup(interaction, message, ephemeral=True)
+                    return
+                github_user_id = resolved.user_id
+                github_login = resolved.login
+        else:
+            await interaction.response.defer()
+
         actor = self._actor_factory(interaction)
-        await self._store.save_profile(
-            guild_id=self._guild_id,
-            user_id=actor.user_id,
-            github_username=str(self.github_username.value),
-            category_ids=category_ids,
-            automatic_pings=self.automatic_pings.value,
-            updated_at=self._clock(),
-        )
-        await interaction.response.defer()
+        try:
+            await self._store.save_profile(
+                guild_id=self._guild_id,
+                user_id=actor.user_id,
+                github_user_id=github_user_id,
+                github_username=github_login,
+                automatic_pings=self.automatic_pings.value,
+                updated_at=self._clock(),
+            )
+        except GitHubAccountAlreadyLinked:
+            await send_followup(
+                interaction,
+                presentation.GITHUB_ACCOUNT_ALREADY_LINKED,
+                ephemeral=True,
+            )
+            return
+
+        if (
+            github_user_id is not None
+            and github_login is not None
+            and self._check_org_invite_eligibility is not None
+            and self._send_org_invite_request is not None
+        ):
+            organization = await self._check_org_invite_eligibility(
+                actor.user_id, github_user_id, github_login
+            )
+            if organization is not None:
+                await send_followup(
+                    interaction,
+                    catalog_text(
+                        "githubtickets.invite.prompt",
+                        github_username=github_login,
+                        organization=organization,
+                    ),
+                    view=OrgInviteRequestView(
+                        self._support,
+                        user_id=actor.user_id,
+                        github_user_id=github_user_id,
+                        github_login=github_login,
+                        organization=organization,
+                        actor_factory=self._actor_factory,
+                        send_request=self._send_org_invite_request,
+                    ),
+                    ephemeral=True,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
 
 
 class NewTicketModal(_DashboardModal):
@@ -285,10 +399,9 @@ class NewTicketModal(_DashboardModal):
         support,
         *,
         guild_id: int,
-        categories: Sequence[Category],
+        teams: Sequence[ReviewTeam],
         create_ticket: CreateTicket,
         actor_factory: ActorFactory,
-        count_automatic_candidates: CountAutomaticCandidates,
         draft: TicketRequest | None = None,
     ) -> None:
         super().__init__(title=presentation.NEW_TICKET)
@@ -297,33 +410,26 @@ class NewTicketModal(_DashboardModal):
         self._guild_id = guild_id
         self._create_ticket = create_ticket
         self._actor_factory = actor_factory
-        self._count_automatic_candidates = count_automatic_candidates
-        visible_categories = tuple(categories[:25])
+        visible_teams = tuple(teams[:25])
 
-        self.pr_title = discord.ui.TextInput(
-            placeholder=presentation.ENTER_PR_TITLE,
-            default=draft.pr_title if draft is not None else None,
-            required=True,
-            max_length=presentation.MAX_PR_TITLE_LENGTH,
-        )
         self.pr_link = discord.ui.TextInput(
             placeholder=presentation.ENTER_PR_LINK,
             default=draft.pr_url if draft is not None else None,
             required=True,
             max_length=presentation.MAX_PR_URL_LENGTH,
         )
-        self.categories = discord.ui.Select(
-            placeholder=presentation.SELECT_CATEGORIES,
-            options=_category_options(visible_categories),
+        self.teams = discord.ui.Select(
+            placeholder=presentation.SELECT_TEAMS,
+            options=_team_options(visible_teams),
             min_values=0,
             max_values=min(
-                max(1, len(visible_categories)),
-                presentation.ticket_category_selection_limit(
-                    tuple(category.name for category in visible_categories)
+                max(1, len(visible_teams)),
+                presentation.ticket_team_selection_limit(
+                    tuple(team.name for team in visible_teams)
                 ),
             ),
             required=False,
-            disabled=not visible_categories,
+            disabled=not visible_teams,
         )
         self.ping_behavior = discord.ui.RadioGroup(
             options=[
@@ -335,12 +441,14 @@ class NewTicketModal(_DashboardModal):
                 discord.RadioGroupOption(
                     label=presentation.AUTOMATIC,
                     value=RoutingMode.AUTOMATIC.value,
-                    default=draft is not None and draft.routing_mode is RoutingMode.AUTOMATIC,
+                    default=draft is not None
+                    and draft.routing_mode is RoutingMode.AUTOMATIC,
                 ),
                 discord.RadioGroupOption(
                     label=presentation.DIRECT_THEN_WAIT,
                     value=RoutingMode.DIRECT_WAIT.value,
-                    default=draft is not None and draft.routing_mode is RoutingMode.DIRECT_WAIT,
+                    default=draft is not None
+                    and draft.routing_mode is RoutingMode.DIRECT_WAIT,
                 ),
                 discord.RadioGroupOption(
                     label=presentation.DIRECT_THEN_AUTOMATIC,
@@ -363,15 +471,19 @@ class NewTicketModal(_DashboardModal):
             ),
         )
         if draft is not None:
-            selected_ids = set(draft.category_ids)
-            for option in self.categories.options:
+            selected_ids = set(draft.team_ids)
+            for option in self.teams.options:
                 option.default = (
                     int(option.value) in selected_ids if option.value != "none" else False
                 )
+
         for label, component, description in (
-            (presentation.PR_TITLE, self.pr_title, None),
             (presentation.PR_LINK, self.pr_link, None),
-            (presentation.CATEGORIES, self.categories, None),
+            (
+                presentation.REVIEW_TEAMS,
+                self.teams,
+                presentation.REVIEW_TEAMS_DESCRIPTION,
+            ),
             (
                 presentation.PING_BEHAVIOR,
                 self.ping_behavior,
@@ -396,10 +508,9 @@ class NewTicketModal(_DashboardModal):
             return
         actor = self._actor_factory(interaction)
         routing_mode = RoutingMode(self.ping_behavior.value)
-        category_ids = tuple(int(value) for value in self.categories.values)
-        if routing_mode in (RoutingMode.AUTOMATIC, RoutingMode.DIRECT_AUTOMATIC) and not category_ids:
-            await self._send_error(interaction, presentation.AUTOMATIC_REQUIRES_CATEGORY)
-            return
+        team_ids = tuple(
+            int(value) for value in self.teams.values if value != "none"
+        )
         selected_direct_target_id = (
             self.direct_reviewer.values[0].id if self.direct_reviewer.values else None
         )
@@ -415,55 +526,13 @@ class NewTicketModal(_DashboardModal):
             await self._send_error(interaction, SELF_REVIEW_DENIED)
             return
 
-        current_categories = {
-            category.category_id: category
-            for category in await self._store.list_categories(self._guild_id)
-        }
-        if any(category_id not in current_categories for category_id in category_ids):
-            await self._send_error(interaction, presentation.CATEGORY_NO_LONGER_EXISTS)
-            return
         request = TicketRequest(
             guild_id=self._guild_id,
-            pr_title=str(self.pr_title.value).strip(),
             pr_url=str(self.pr_link.value).strip(),
-            category_display=", ".join(
-                current_categories[category_id].name for category_id in category_ids
-            ),
             routing_mode=routing_mode,
             direct_target_id=direct_target_id,
-            category_ids=category_ids,
+            team_ids=team_ids,
         )
-        if (
-            len(category_ids) > 1
-            and routing_mode in (RoutingMode.AUTOMATIC, RoutingMode.DIRECT_AUTOMATIC)
-        ):
-            excluded_user_ids = {actor.user_id}
-            if direct_target_id is not None:
-                excluded_user_ids.add(direct_target_id)
-            candidate_count = await self._count_automatic_candidates(
-                self._guild_id,
-                category_ids,
-                frozenset(excluded_user_ids),
-            )
-            await interaction.response.send_message(
-                presentation.confirm_categories(candidate_count),
-                view=ConfirmCategoriesView(
-                    self._store,
-                    self._support,
-                    guild_id=self._guild_id,
-                    categories=tuple(
-                        current_categories[category_id] for category_id in category_ids
-                    ),
-                    request=request,
-                    create_ticket=self._create_ticket,
-                    actor_factory=self._actor_factory,
-                    count_automatic_candidates=self._count_automatic_candidates,
-                    automatic_candidate_exclusions=frozenset(excluded_user_ids),
-                ),
-                ephemeral=True,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            return
         await _create_ticket_request(
             interaction,
             request=request,
@@ -498,168 +567,6 @@ async def _create_ticket_request(
     return False
 
 
-class ConfirmCategoriesView(_DashboardView):
-    def __init__(
-        self,
-        store: GitHubTicketsStore,
-        support,
-        *,
-        guild_id: int,
-        categories: Sequence[Category],
-        request: TicketRequest,
-        create_ticket: CreateTicket,
-        actor_factory: ActorFactory,
-        count_automatic_candidates: CountAutomaticCandidates,
-        automatic_candidate_exclusions: frozenset[int],
-    ) -> None:
-        super().__init__()
-        self._support = support
-        self._store = store
-        self._guild_id = guild_id
-        self._categories = tuple(categories)
-        self._request = request
-        self._create_ticket = create_ticket
-        self._actor_factory = actor_factory
-        self._count_automatic_candidates = count_automatic_candidates
-        self._automatic_candidate_exclusions = automatic_candidate_exclusions
-        self._submitted = False
-        self._selected_ids = request.category_ids
-
-        self.categories = discord.ui.Select(
-            placeholder=presentation.SELECT_CATEGORIES,
-            options=[
-                discord.SelectOption(
-                    label=category.name,
-                    value=str(category.category_id),
-                    default=True,
-                )
-                for category in self._categories
-            ],
-            min_values=1,
-            max_values=len(self._categories),
-            required=True,
-        )
-        self.categories.callback = self._categories_changed
-        self.add_item(self.categories)
-
-        back = discord.ui.Button(
-            label=presentation.BACK,
-            style=discord.ButtonStyle.secondary,
-        )
-        back.callback = self._back
-        self.add_item(back)
-        create = discord.ui.Button(
-            label=presentation.CREATE_TICKET,
-            style=discord.ButtonStyle.primary,
-        )
-        create.callback = self._create
-        self.add_item(create)
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        return await _check_participant(interaction, self._actor_factory)
-
-    def _component_category_ids(self) -> tuple[int, ...]:
-        selected = {int(value) for value in self.categories.values}
-        return tuple(
-            category.category_id
-            for category in self._categories
-            if category.category_id in selected
-        )
-
-    def _selected_request(self) -> TicketRequest:
-        category_ids = self._selected_ids
-        categories_by_id = {
-            category.category_id: category for category in self._categories
-        }
-        return replace(
-            self._request,
-            category_ids=category_ids,
-            category_display=", ".join(
-                categories_by_id[category_id].name for category_id in category_ids
-            ),
-        )
-
-    async def _categories_changed(self, interaction: discord.Interaction) -> None:
-        if self._submitted:
-            await interaction.response.defer()
-            return
-        self._selected_ids = self._component_category_ids()
-        selected = set(self._selected_ids)
-        for option in self.categories.options:
-            option.default = int(option.value) in selected
-        current_ids = {
-            category.category_id
-            for category in await self._store.list_categories(self._guild_id)
-        }
-        if self._submitted:
-            await interaction.response.defer()
-            return
-        if any(category_id not in current_ids for category_id in self._selected_ids):
-            await interaction.response.send_message(
-                presentation.CATEGORY_NO_LONGER_EXISTS,
-                ephemeral=True,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            return
-        candidate_count = await self._count_automatic_candidates(
-            self._guild_id,
-            self._selected_ids,
-            self._automatic_candidate_exclusions,
-        )
-        await interaction.response.edit_message(
-            content=presentation.confirm_categories(candidate_count),
-            view=self,
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
-
-    async def _back(self, interaction: discord.Interaction) -> None:
-        if self._submitted:
-            await interaction.response.defer()
-            return
-        self._submitted = True
-        categories = await self._store.list_categories(self._guild_id)
-        await interaction.response.send_modal(
-            NewTicketModal(
-                self._store,
-                self._support,
-                guild_id=self._guild_id,
-                categories=categories,
-                create_ticket=self._create_ticket,
-                actor_factory=self._actor_factory,
-                count_automatic_candidates=self._count_automatic_candidates,
-                draft=self._selected_request(),
-            )
-        )
-
-    async def _create(self, interaction: discord.Interaction) -> None:
-        if self._submitted:
-            await interaction.response.defer()
-            return
-        self._submitted = True
-        current_ids = {
-            category.category_id
-            for category in await self._store.list_categories(self._guild_id)
-        }
-        request = self._selected_request()
-        if any(category_id not in current_ids for category_id in request.category_ids):
-            self._submitted = False
-            await interaction.response.send_message(
-                presentation.CATEGORY_NO_LONGER_EXISTS,
-                ephemeral=True,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            return
-        if await _create_ticket_request(
-            interaction,
-            request=request,
-            create_ticket=self._create_ticket,
-            actor_factory=self._actor_factory,
-        ):
-            await interaction.delete_original_response()
-        else:
-            self._submitted = False
-
-
 async def send_new_ticket_modal(
     interaction: discord.Interaction,
     store: GitHubTicketsStore,
@@ -668,57 +575,78 @@ async def send_new_ticket_modal(
     guild_id: int,
     create_ticket: CreateTicket,
     actor_factory: ActorFactory,
-    count_automatic_candidates: CountAutomaticCandidates,
 ) -> None:
     if not await _check_participant(interaction, actor_factory):
         return
-    categories = await store.list_categories(guild_id)
+    teams = await store.list_teams(guild_id)
     await interaction.response.send_modal(
         NewTicketModal(
             store,
             support,
             guild_id=guild_id,
-            categories=categories,
+            teams=teams,
             create_ticket=create_ticket,
             actor_factory=actor_factory,
-            count_automatic_candidates=count_automatic_candidates,
         )
     )
 
 
 class RebuildConfirmation(_DashboardView):
-    def __init__(self, support, owner_id: int, rebuild: Callable[[], Awaitable[str]]) -> None:
+    def __init__(
+        self, support, owner_id: int, rebuild: Callable[[], Awaitable[str]]
+    ) -> None:
         super().__init__()
         self._support = support
         self._owner_id = owner_id
         self._rebuild = rebuild
         self._used = False
         for label, style, callback in (
-            (catalog_text("githubtickets.rebuild.confirm"), discord.ButtonStyle.danger, self._confirm),
-            (catalog_text("githubtickets.rebuild.cancel"), discord.ButtonStyle.secondary, self._cancel),
+            (
+                catalog_text("githubtickets.rebuild.confirm"),
+                discord.ButtonStyle.danger,
+                self._confirm,
+            ),
+            (
+                catalog_text("githubtickets.rebuild.cancel"),
+                discord.ButtonStyle.secondary,
+                self._cancel,
+            ),
         ):
             button = discord.ui.Button(label=label, style=style)
             button.callback = callback
             self.add_item(button)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if self._used or interaction.user.id != self._owner_id or not interaction.permissions.manage_messages:
-            await interaction.response.send_message(presentation.CANNOT_USE_ACTION, ephemeral=True)
+        if (
+            self._used
+            or interaction.user.id != self._owner_id
+            or not interaction.permissions.manage_messages
+        ):
+            await interaction.response.send_message(
+                presentation.CANNOT_USE_ACTION, ephemeral=True
+            )
             return False
         self._used = True
         self.stop()
         return True
 
     async def _cancel(self, interaction: discord.Interaction) -> None:
-        await interaction.response.edit_message(content=catalog_text("githubtickets.rebuild.cancelled"), view=None)
+        await interaction.response.edit_message(
+            content=catalog_text("githubtickets.rebuild.cancelled"), view=None
+        )
 
     async def _confirm(self, interaction: discord.Interaction) -> None:
-        await interaction.response.edit_message(content=catalog_text("githubtickets.rebuild.running"), view=None)
+        await interaction.response.edit_message(
+            content=catalog_text("githubtickets.rebuild.running"), view=None
+        )
         result = await self._rebuild()
-
         await for_bot(interaction.client).run_scoped(
-            Priority.REPLY, ("edit-message", interaction.channel_id), interaction.message.edit,
-            content=result, view=None, allowed_mentions=discord.AllowedMentions.none(),
+            Priority.REPLY,
+            ("edit-message", interaction.channel_id),
+            interaction.message.edit,
+            content=result,
+            view=None,
+            allowed_mentions=discord.AllowedMentions.none(),
         )
 
 
@@ -754,15 +682,15 @@ class ClearProfileConfirmation(_DashboardView):
         await self._store.save_profile(
             guild_id=self._guild_id,
             user_id=actor.user_id,
+            github_user_id=None,
             github_username=None,
-            category_ids=(),
             automatic_pings=False,
             updated_at=self._clock(),
         )
         await interaction.delete_original_response()
 
 
-class CategoryBrowser(_DashboardView):
+class TeamBrowser(_DashboardView):
     PAGE_SIZE = 10
 
     def __init__(
@@ -771,7 +699,7 @@ class CategoryBrowser(_DashboardView):
         support,
         *,
         guild_id: int,
-        categories: Sequence[Category],
+        teams: Sequence[ReviewTeam],
         back_view: GitHubTicketsDashboard,
         actor_factory: ActorFactory,
         member_lookup: MemberLookup,
@@ -781,24 +709,24 @@ class CategoryBrowser(_DashboardView):
         self._support = support
         self._store = store
         self._guild_id = guild_id
-        self._categories = {category.category_id: category for category in categories[:25]}
+        self._teams = {team.team_id: team for team in teams[:25]}
         self._back_view = back_view
         self._actor_factory = actor_factory
         self._member_lookup = member_lookup
         self._member_actor_factory = member_actor_factory
-        self._selected_category: Category | None = None
+        self._selected_team: ReviewTeam | None = None
         self._profiles: Sequence[tuple[Profile, discord.Member]] = ()
         self._page = 0
 
-        self.category_select = discord.ui.Select(
-            placeholder=presentation.SELECT_A_CATEGORY,
+        self.team_select = discord.ui.Select(
+            placeholder=presentation.SELECT_A_TEAM,
             options=[
-                discord.SelectOption(label=category.name, value=str(category.category_id))
-                for category in categories[:25]
+                discord.SelectOption(label=team.name[:100], value=str(team.team_id))
+                for team in teams[:25]
             ],
         )
-        self.category_select.callback = self._select_category
-        self.add_item(self.category_select)
+        self.team_select.callback = self._select_team
+        self.add_item(self.team_select)
 
         self.previous = discord.ui.Button(
             label=presentation.PREVIOUS,
@@ -824,25 +752,21 @@ class CategoryBrowser(_DashboardView):
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         return await _check_participant(interaction, self._actor_factory)
 
-    async def _select_category(self, interaction: discord.Interaction) -> None:
-        category_id = int(self.category_select.values[0])
-        current_categories = {
-            category.category_id: category
-            for category in await self._store.list_categories(self._guild_id)
+    async def _select_team(self, interaction: discord.Interaction) -> None:
+        team_id = int(self.team_select.values[0])
+        current_teams = {
+            team.team_id: team for team in await self._store.list_teams(self._guild_id)
         }
-        category = current_categories.get(category_id)
-        if category is None:
+        team = current_teams.get(team_id)
+        if team is None:
             await interaction.response.send_message(
-                presentation.CATEGORY_NO_LONGER_EXISTS,
+                presentation.TEAM_NO_LONGER_EXISTS,
                 ephemeral=True,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
-        self._selected_category = category
-        profiles = await self._store.list_profiles_for_category(
-            self._guild_id,
-            category_id,
-        )
+        self._selected_team = team
+        profiles = await self._store.list_profiles_for_team(self._guild_id, team_id)
         self._profiles = _visible_profiles(
             profiles,
             self._member_lookup,
@@ -871,7 +795,7 @@ class CategoryBrowser(_DashboardView):
         return max(1, (len(self._profiles) + self.PAGE_SIZE - 1) // self.PAGE_SIZE)
 
     async def _render(self, interaction: discord.Interaction) -> None:
-        if self._selected_category is None:
+        if self._selected_team is None:
             return
         page_count = self._page_count
         start = self._page * self.PAGE_SIZE
@@ -880,8 +804,8 @@ class CategoryBrowser(_DashboardView):
         self.previous.disabled = self._page == 0
         self.next.disabled = self._page >= page_count - 1
         await interaction.response.edit_message(
-            content=presentation.category_page(
-                category=self._selected_category.name,
+            content=presentation.team_page(
+                team=self._selected_team.name,
                 users=users,
                 page=self._page + 1,
                 page_count=page_count,
@@ -924,7 +848,7 @@ class GitHubUsernameLookupModal(_DashboardModal):
     async def on_submit(self, interaction: discord.Interaction) -> None:
         if not await _check_participant(interaction, self._actor_factory):
             return
-        profiles = await self._store.list_profiles_by_github_username(
+        profiles = await self._store.search_profiles_by_github_username(
             self._guild_id,
             str(self.github_username.value),
         )
@@ -953,7 +877,10 @@ class GitHubTicketsDashboard(_DashboardView):
         actor_factory: ActorFactory,
         member_lookup: MemberLookup,
         member_actor_factory: MemberActorFactory,
+        resolve_github_user: ResolveGitHubUser,
         clock: Callable[[], datetime] = _utc_now,
+        check_org_invite_eligibility: CheckOrgInviteEligibility | None = None,
+        send_org_invite_request: SendOrgInviteRequest | None = None,
     ) -> None:
         super().__init__()
         self._support = support
@@ -962,13 +889,16 @@ class GitHubTicketsDashboard(_DashboardView):
         self._actor_factory = actor_factory
         self._member_lookup = member_lookup
         self._member_actor_factory = member_actor_factory
+        self._resolve_github_user = resolve_github_user
         self._clock = clock
+        self._check_org_invite_eligibility = check_org_invite_eligibility
+        self._send_org_invite_request = send_org_invite_request
         for label, style, callback in (
             (presentation.EDIT_PROFILE, discord.ButtonStyle.secondary, self._edit_profile),
             (
-                presentation.BROWSE_CATEGORIES,
+                presentation.BROWSE_TEAMS,
                 discord.ButtonStyle.secondary,
-                self._browse_categories,
+                self._browse_teams,
             ),
             (
                 presentation.FIND_BY_GITHUB_USERNAME,
@@ -995,37 +925,38 @@ class GitHubTicketsDashboard(_DashboardView):
     async def _edit_profile(self, interaction: discord.Interaction) -> None:
         actor = self._actor_factory(interaction)
         profile = await self._store.get_profile(self._guild_id, actor.user_id)
-        categories = await self._store.list_categories(self._guild_id)
         await interaction.response.send_modal(
             EditProfileModal(
                 self._store,
                 self._support,
                 guild_id=self._guild_id,
-                categories=categories,
                 profile=profile,
                 actor_factory=self._actor_factory,
+                resolve_github_user=self._resolve_github_user,
                 clock=self._clock,
+                check_org_invite_eligibility=self._check_org_invite_eligibility,
+                send_org_invite_request=self._send_org_invite_request,
             )
         )
 
-    async def _browse_categories(self, interaction: discord.Interaction) -> None:
+    async def _browse_teams(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
-        categories = await self._store.list_categories(self._guild_id)
-        if not categories:
+        teams = await self._store.list_teams(self._guild_id)
+        if not teams:
             await send_followup(
                 interaction,
-                presentation.NO_CATEGORIES_CONFIGURED,
+                presentation.NO_TEAMS_SYNCED,
                 ephemeral=True,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
         await interaction.edit_original_response(
-            content=presentation.BROWSE_CATEGORIES,
-            view=CategoryBrowser(
+            content=presentation.BROWSE_TEAMS,
+            view=TeamBrowser(
                 self._store,
                 self._support,
                 guild_id=self._guild_id,
-                categories=categories,
+                teams=teams,
                 back_view=self,
                 actor_factory=self._actor_factory,
                 member_lookup=self._member_lookup,
@@ -1059,6 +990,203 @@ class GitHubTicketsDashboard(_DashboardView):
                 actor_factory=self._actor_factory,
                 clock=self._clock,
             ),
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+
+_CREDENTIAL_FIELD_ERRORS = {
+    "organization": "githubtickets.app.invalid_organization",
+    "app_id": "githubtickets.app.invalid_app_id",
+    "installation_id": "githubtickets.app.invalid_installation_id",
+    "private_key": "githubtickets.app.invalid_private_key",
+}
+
+
+class GitHubAppSetupModal(_DashboardModal):
+    def __init__(
+        self,
+        support,
+        *,
+        owner_id: int,
+        is_owner: OwnerCheck,
+        configure_app: ConfigureGitHubApp,
+        current_organization: str | None = None,
+    ) -> None:
+        super().__init__(title=catalog_text("githubtickets.app.configure"))
+        self._support = support
+        self._owner_id = owner_id
+        self._is_owner = is_owner
+        self._configure_app = configure_app
+
+        self.organization = discord.ui.TextInput(
+            default=current_organization or "GTNewHorizons",
+            placeholder=catalog_text("githubtickets.app.organization_placeholder"),
+            required=True,
+            max_length=100,
+        )
+        self.app_id = discord.ui.TextInput(
+            placeholder=catalog_text("githubtickets.app.app_id_placeholder"),
+            required=True,
+            max_length=32,
+        )
+        self.installation_id = discord.ui.TextInput(
+            placeholder=catalog_text("githubtickets.app.installation_id_placeholder"),
+            required=True,
+            max_length=32,
+        )
+        self.private_key = discord.ui.TextInput(
+            style=discord.TextStyle.paragraph,
+            placeholder=catalog_text("githubtickets.app.private_key_placeholder"),
+            required=True,
+            max_length=4000,
+        )
+        self.add_item(
+            discord.ui.Label(
+                text=catalog_text("githubtickets.app.organization"),
+                component=self.organization,
+            )
+        )
+        self.add_item(
+            discord.ui.Label(
+                text=catalog_text("githubtickets.app.app_id"),
+                component=self.app_id,
+            )
+        )
+        self.add_item(
+            discord.ui.Label(
+                text=catalog_text("githubtickets.app.installation_id"),
+                component=self.installation_id,
+            )
+        )
+        self.add_item(
+            discord.ui.Label(
+                text=catalog_text("githubtickets.app.private_key"),
+                description=catalog_text("githubtickets.app.private_key_description"),
+                component=self.private_key,
+            )
+        )
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        if interaction.user.id != self._owner_id or not await self._is_owner(
+            interaction.user
+        ):
+            await interaction.response.send_message(
+                presentation.CANNOT_USE_ACTION,
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            credentials = await asyncio.to_thread(
+                parse_github_app_credentials,
+                organization=str(self.organization.value or ""),
+                app_id=str(self.app_id.value or ""),
+                installation_id=str(self.installation_id.value or ""),
+                private_key_pem=str(self.private_key.value or ""),
+            )
+        except InvalidGitHubAppCredentials as error:
+            key = _CREDENTIAL_FIELD_ERRORS.get(
+                error.field or "",
+                "githubtickets.app.verify_failed",
+            )
+            await send_followup(
+                interaction,
+                catalog_text(key),
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+
+        try:
+            await self._configure_app(credentials)
+        except (GitHubRequestError, InvalidGitHubAppCredentials):
+            await send_followup(
+                interaction,
+                catalog_text("githubtickets.app.verify_failed"),
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+        await send_followup(
+            interaction,
+            catalog_text(
+                "githubtickets.app.configured",
+                organization=credentials.organization,
+            ),
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+
+class GitHubAppSetupView(_DashboardView):
+    def __init__(
+        self,
+        support,
+        *,
+        owner_id: int,
+        is_owner: OwnerCheck,
+        configure_app: ConfigureGitHubApp,
+        clear_app: ClearGitHubApp,
+        current_organization: str | None = None,
+    ) -> None:
+        super().__init__()
+        self._support = support
+        self._owner_id = owner_id
+        self._is_owner = is_owner
+        self._configure_app = configure_app
+        self._clear_app = clear_app
+        self._current_organization = current_organization
+
+        configure_button = discord.ui.Button(
+            label=catalog_text("githubtickets.app.configure"),
+            style=discord.ButtonStyle.primary,
+        )
+        configure_button.callback = self._open_modal
+        self.add_item(configure_button)
+
+        if current_organization is not None:
+            clear_button = discord.ui.Button(
+                label=catalog_text("githubtickets.app.clear"),
+                style=discord.ButtonStyle.danger,
+            )
+            clear_button.callback = self._clear_credentials
+            self.add_item(clear_button)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id == self._owner_id and await self._is_owner(
+            interaction.user
+        ):
+            return True
+        await interaction.response.send_message(
+            presentation.CANNOT_USE_ACTION,
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        return False
+
+    async def _open_modal(self, interaction: discord.Interaction) -> None:
+        await interaction.response.send_modal(
+            GitHubAppSetupModal(
+                self._support,
+                owner_id=self._owner_id,
+                is_owner=self._is_owner,
+                configure_app=self._configure_app,
+                current_organization=self._current_organization,
+            )
+        )
+
+    async def _clear_credentials(self, interaction: discord.Interaction) -> None:
+        await self._clear_app()
+        self._current_organization = None
+        await interaction.response.edit_message(
+            content=catalog_text("githubtickets.app.status_not_configured"),
+            view=None,
+        )
+        await send_followup(
+            interaction,
+            catalog_text("githubtickets.app.cleared"),
             ephemeral=True,
             allowed_mentions=discord.AllowedMentions.none(),
         )

@@ -417,6 +417,10 @@ class _CommandStub:
                 "is_red_admin",
             ):
                 return False
+            if getattr(callback, "is_owner", False):
+                is_owner = getattr(ctx.bot, "is_owner", None)
+                if not callable(is_owner) or not await is_owner(ctx.author):
+                    return False
             command = command.parent
         return True
 
@@ -482,6 +486,7 @@ def command_stubs():
     commands.command = lambda *args, **kwargs: _command_decorator("command", **kwargs)
     commands.group = lambda *args, **kwargs: _command_decorator("group", **kwargs)
     commands.guild_only = lambda: _command_attribute("guild_only", True)
+    commands.is_owner = lambda: _command_attribute("is_owner", True)
     commands.has_permissions = lambda **permissions: _command_attribute("has_permissions", permissions)
     commands.mod_or_permissions = lambda **permissions: _command_attribute("mod_or_permissions", permissions)
     commands.admin_or_permissions = lambda **permissions: _command_attribute("admin_or_permissions", permissions)

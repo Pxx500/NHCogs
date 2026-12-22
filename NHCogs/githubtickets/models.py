@@ -38,33 +38,47 @@ class ExclusionReason(str, Enum):
     TIMED_OUT = "timed_out"
 
 
-class InvalidCategoryName(ValueError):
+class GitHubOutboxOperation(str, Enum):
+    ADD_LABEL = "add_label"
+    REMOVE_LABEL = "remove_label"
+    REQUEST_TEAMS = "request_teams"
+    ADD_ASSIGNEE = "add_assignee"
+    REMOVE_ASSIGNEE = "remove_assignee"
+
+
+class GitHubAccountAlreadyLinked(ValueError):
     pass
 
 
-class CategoryAlreadyExists(ValueError):
-    pass
-
-
-class CategoryLimitReached(ValueError):
+class DuplicateTicketError(ValueError):
     pass
 
 
 @dataclass(frozen=True, slots=True)
-class Category:
-    category_id: int
+class ReviewTeam:
+    team_id: int
     guild_id: int
+    slug: str
     name: str
-    created_at: datetime
+    excluded: bool
+    updated_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class TeamMember:
+    guild_id: int
+    team_id: int
+    github_user_id: int
+    github_login: str
 
 
 @dataclass(frozen=True, slots=True)
 class Profile:
     guild_id: int
     user_id: int
+    github_user_id: int | None
     github_username: str | None
     automatic_pings: bool
-    category_ids: tuple[int, ...]
     updated_at: datetime
 
 
@@ -83,14 +97,22 @@ class CandidateHistory:
 class NewTicket:
     guild_id: int
     channel_id: int
-    author_id: int
+    author_id: int | None
     pr_title: str
     pr_url: str
-    category_display: str
+    team_display: str
     routing_mode: RoutingMode
     direct_target_id: int | None
-    category_ids: tuple[int, ...]
+    team_ids: tuple[int, ...]
     created_at: datetime
+    repository_id: int = 0
+    pr_number: int = 0
+    repository_full_name: str = ""
+    github_pr_id: int = 0
+    github_author_id: int | None = None
+    github_author_login: str | None = None
+    queue_add_label: bool = False
+    teams_to_request: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,10 +122,10 @@ class Ticket:
     channel_id: int
     message_id: int | None
     thread_id: int | None
-    author_id: int
+    author_id: int | None
     pr_title: str
     pr_url: str
-    category_display: str
+    team_display: str
     routing_mode: RoutingMode
     state: TicketState
     direct_target_id: int | None
@@ -120,7 +142,15 @@ class Ticket:
     created_at: datetime
     updated_at: datetime
     transition_version: int
-    category_ids: tuple[int, ...]
+    team_ids: tuple[int, ...]
+    repository_id: int = 0
+    pr_number: int = 0
+    repository_full_name: str = ""
+    github_pr_id: int = 0
+    github_author_id: int | None = None
+    github_author_login: str | None = None
+    queue_add_label: bool = False
+    teams_to_request: tuple[str, ...] = ()
     public_token: str = ""
     pending_ping_reserved_at: datetime | None = None
 
@@ -152,3 +182,33 @@ class PingReservation:
     automatic: bool
     reserved_at: datetime
     response_deadline: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class GitHubOutboxItem:
+    outbox_id: int
+    guild_id: int
+    repository_id: int
+    pr_number: int
+    repository_full_name: str
+    operation: GitHubOutboxOperation
+    payload: str
+    attempts: int
+    next_attempt_at: datetime
+    created_at: datetime
+    updated_at: datetime
+    status: str = "pending"
+
+
+@dataclass(frozen=True, slots=True)
+class PullRequestSyncState:
+    guild_id: int
+    repository_id: int
+    pr_number: int
+    pr_etag: str | None
+    timeline_etag: str | None
+    last_timeline_at: datetime | None
+    last_event_ids: tuple[str, ...]
+    updated_at: datetime
+    timeline_page: int = 1
+    observed_assignee_ids: tuple[int, ...] = ()

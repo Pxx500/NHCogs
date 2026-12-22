@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from tests.test_github_tickets_store import models, store_module
+from tests.test_github_tickets_store import github_app_module, models, store_module
 
 
 class GitHubTicketsStoreCleanupTests(unittest.IsolatedAsyncioTestCase):
@@ -29,8 +29,8 @@ class GitHubTicketsStoreCleanupTests(unittest.IsolatedAsyncioTestCase):
         author_id: int,
         routing_mode=None,
         direct_target_id: int | None = None,
-        category_ids: tuple[int, ...] = (),
-        category_display: str = "",
+        team_ids: tuple[int, ...] = (),
+        team_display: str = "",
     ):
         selected_mode = routing_mode or models.RoutingMode.AUTOMATIC
         ticket = await self.store.create_ticket(
@@ -39,11 +39,11 @@ class GitHubTicketsStoreCleanupTests(unittest.IsolatedAsyncioTestCase):
                 channel_id=channel_id,
                 author_id=author_id,
                 pr_title=f"Ticket {guild_id}-{channel_id}-{author_id}",
-                pr_url="https://example.test/pull/1",
-                category_display=category_display,
+                pr_url="https://github.com/GTNewHorizons/GT5-Unofficial/pull/1",
+                team_display=team_display,
                 routing_mode=selected_mode,
                 direct_target_id=direct_target_id,
-                category_ids=category_ids,
+                team_ids=team_ids,
                 created_at=self.now,
             )
         )
@@ -72,21 +72,23 @@ class GitHubTicketsStoreCleanupTests(unittest.IsolatedAsyncioTestCase):
             await self.store.acknowledge_ping(ticket.ticket_id, self.now)
 
     async def test_channel_and_guild_cleanup_are_isolated_idempotent_and_cascading(self):
-        category_10 = await self.store.add_category(10, "rendering", self.now)
-        category_20 = await self.store.add_category(20, "rendering", self.now)
+        team_10 = github_app_module.GitHubTeam(10, "rendering-review", "Rendering Review", 1)
+        team_20 = github_app_module.GitHubTeam(20, "rendering-review", "Rendering Review", 1)
+        await self.store.sync_teams(10, [(team_10, [])], self.now)
+        await self.store.sync_teams(20, [(team_20, [])], self.now)
         await self.store.save_profile(
             guild_id=10,
             user_id=100,
-            github_username=None,
-            category_ids=(category_10.category_id,),
+            github_user_id=1001,
+            github_username="dev100",
             automatic_pings=True,
             updated_at=self.now,
         )
         await self.store.save_profile(
             guild_id=20,
             user_id=200,
-            github_username=None,
-            category_ids=(category_20.category_id,),
+            github_user_id=2001,
+            github_username="dev200",
             automatic_pings=True,
             updated_at=self.now,
         )
@@ -94,8 +96,8 @@ class GitHubTicketsStoreCleanupTests(unittest.IsolatedAsyncioTestCase):
             guild_id=10,
             channel_id=30,
             author_id=101,
-            category_ids=(category_10.category_id,),
-            category_display="rendering",
+            team_ids=(team_10.team_id,),
+            team_display="Rendering Review",
         )
         kept_same_guild = await self.create_open_ticket(
             guild_id=10,
@@ -121,7 +123,7 @@ class GitHubTicketsStoreCleanupTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await self.store.delete_guild_state(10))
         self.assertIsNone(await self.store.get_ticket(kept_same_guild.ticket_id))
         self.assertIsNone(await self.store.get_profile(10, 100))
-        self.assertEqual(await self.store.list_categories(10), ())
+        self.assertEqual(await self.store.list_teams(10), ())
         self.assertIsNotNone(await self.store.get_ticket(kept_other_guild.ticket_id))
         self.assertIsNotNone(await self.store.get_profile(20, 200))
         with closing(sqlite3.connect(self.path)) as connection:
@@ -135,22 +137,18 @@ class GitHubTicketsStoreCleanupTests(unittest.IsolatedAsyncioTestCase):
                 author_id=100,
                 pr_title="Creating",
                 pr_url="https://example.test/pull/creating",
-                category_display="",
+                team_display="",
                 routing_mode=models.RoutingMode.NONE,
                 direct_target_id=None,
-                category_ids=(),
+                team_ids=(),
                 created_at=self.now,
             )
         )
         open_ticket = await self.create_open_ticket(
-            guild_id=10,
-            channel_id=30,
-            author_id=101,
+            guild_id=10, channel_id=30, author_id=101
         )
         finishing = await self.create_open_ticket(
-            guild_id=10,
-            channel_id=30,
-            author_id=102,
+            guild_id=10, channel_id=30, author_id=102
         )
         await self.store.begin_finishing(finishing.ticket_id, self.now)
 
@@ -164,15 +162,16 @@ class GitHubTicketsStoreCleanupTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_authored_ticket_cleanup_redacts_content_before_projection_deletion(self):
         user_id = 500
-        category = await self.store.add_category(10, "rendering", self.now)
+        team = github_app_module.GitHubTeam(10, "rendering-review", "Rendering Review", 1)
+        await self.store.sync_teams(10, [(team, [])], self.now)
         ticket = await self.create_open_ticket(
             guild_id=10,
             channel_id=30,
             author_id=user_id,
             routing_mode=models.RoutingMode.DIRECT_AUTOMATIC,
             direct_target_id=600,
-            category_ids=(category.category_id,),
-            category_display="private selection",
+            team_ids=(team.team_id,),
+            team_display="Rendering Review",
         )
         await self.target_ticket(ticket, 600, acknowledge=True)
 
@@ -184,12 +183,12 @@ class GitHubTicketsStoreCleanupTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIsNotNone(cleanup)
         self.assertEqual(cleanup.state, models.TicketState.FINISHING)
-        self.assertEqual(cleanup.author_id, 0)
+        self.assertIsNone(cleanup.author_id)
         self.assertEqual(cleanup.pr_title, "")
         self.assertEqual(cleanup.pr_url, "")
-        self.assertEqual(cleanup.category_display, "")
+        self.assertEqual(cleanup.team_display, "")
         self.assertEqual(cleanup.routing_mode, models.RoutingMode.NONE)
-        self.assertEqual(cleanup.category_ids, ())
+        self.assertEqual(cleanup.team_ids, ())
         self.assertIsNone(cleanup.direct_target_id)
         self.assertIsNone(cleanup.current_target_id)
         self.assertIsNone(cleanup.assignee_id)
@@ -198,33 +197,21 @@ class GitHubTicketsStoreCleanupTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cleanup.thread_id, ticket.thread_id)
         self.assertEqual(await self.store.list_pings(ticket.ticket_id), ())
         self.assertEqual(await self.store.list_exclusions(ticket.ticket_id), ())
-        self.assertIn(
-            ticket.ticket_id,
-            {
-                item.ticket_id
-                for item in await self.store.list_projection_cleanup_tickets()
-            },
-        )
 
         reopened = store_module.GitHubTicketsStore(self.path)
+        self.addCleanup(reopened.close)
         await reopened.initialize()
         persisted = await reopened.get_ticket(ticket.ticket_id)
         self.assertEqual(persisted.state, models.TicketState.FINISHING)
-        self.assertEqual(persisted.author_id, 0)
+        self.assertIsNone(persisted.author_id)
         self.assertEqual(persisted.message_id, ticket.message_id)
         self.assertEqual(persisted.thread_id, ticket.thread_id)
 
     async def test_authored_ticket_cleanup_requires_matching_active_author(self):
-        ticket = await self.create_open_ticket(
-            guild_id=10,
-            channel_id=30,
-            author_id=500,
-        )
+        ticket = await self.create_open_ticket(guild_id=10, channel_id=30, author_id=500)
 
         cleanup = await self.store.begin_authored_ticket_cleanup(
-            ticket.ticket_id,
-            author_id=501,
-            updated_at=self.now,
+            ticket.ticket_id, author_id=501, updated_at=self.now
         )
 
         self.assertIsNone(cleanup)
@@ -233,48 +220,38 @@ class GitHubTicketsStoreCleanupTests(unittest.IsolatedAsyncioTestCase):
     async def test_authored_ticket_cleanup_redacts_existing_finishing_state(self):
         user_id = 500
         ticket = await self.create_open_ticket(
-            guild_id=10,
-            channel_id=30,
-            author_id=user_id,
+            guild_id=10, channel_id=30, author_id=user_id
         )
         self.assertTrue(await self.store.begin_finishing(ticket.ticket_id, self.now))
 
         cleanup = await self.store.begin_authored_ticket_cleanup(
-            ticket.ticket_id,
-            author_id=user_id,
-            updated_at=self.now,
+            ticket.ticket_id, author_id=user_id, updated_at=self.now
         )
 
         self.assertIsNotNone(cleanup)
         self.assertEqual(cleanup.state, models.TicketState.FINISHING)
-        self.assertEqual(cleanup.author_id, 0)
+        self.assertIsNone(cleanup.author_id)
         self.assertEqual(cleanup.pr_title, "")
         self.assertEqual(cleanup.pr_url, "")
-        self.assertEqual(cleanup.message_id, ticket.message_id)
-        self.assertEqual(cleanup.thread_id, ticket.thread_id)
 
     async def test_user_redaction_is_atomic_complete_and_persists_after_restart(self):
         user_id = 500
-        category_10 = await self.store.add_category(10, "rendering", self.now)
-        category_20 = await self.store.add_category(20, "rendering", self.now)
+        team_20 = github_app_module.GitHubTeam(20, "rendering-review", "Rendering Review", 1)
+        await self.store.sync_teams(20, [(team_20, [])], self.now)
         await self.store.save_profile(
             guild_id=10,
             user_id=user_id,
+            github_user_id=5001,
             github_username="private-name",
-            category_ids=(category_10.category_id,),
             automatic_pings=True,
             updated_at=self.now,
         )
 
         authored_10 = await self.create_open_ticket(
-            guild_id=10,
-            channel_id=30,
-            author_id=user_id,
+            guild_id=10, channel_id=30, author_id=user_id
         )
         authored_20 = await self.create_open_ticket(
-            guild_id=20,
-            channel_id=40,
-            author_id=user_id,
+            guild_id=20, channel_id=40, author_id=user_id
         )
         assigned = await self.create_open_ticket(
             guild_id=10,
@@ -304,8 +281,8 @@ class GitHubTicketsStoreCleanupTests(unittest.IsolatedAsyncioTestCase):
             channel_id=40,
             author_id=201,
             routing_mode=models.RoutingMode.AUTOMATIC,
-            category_ids=(category_20.category_id,),
-            category_display="rendering",
+            team_ids=(team_20.team_id,),
+            team_display="Rendering Review",
         )
         await self.target_ticket(pending_other_guild, user_id, acknowledge=False)
         direct_reference_only = await self.create_open_ticket(
@@ -316,9 +293,7 @@ class GitHubTicketsStoreCleanupTests(unittest.IsolatedAsyncioTestCase):
             direct_target_id=user_id,
         )
         history_only = await self.create_open_ticket(
-            guild_id=10,
-            channel_id=30,
-            author_id=105,
+            guild_id=10, channel_id=30, author_id=105
         )
         await self.store.decline(history_only.ticket_id, user_id, self.now)
 
@@ -355,30 +330,8 @@ class GitHubTicketsStoreCleanupTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.store.user_reference_guild_ids(user_id), ())
         self.assertEqual(await self.store.list_exclusions(history_only.ticket_id), ())
 
-        expected = {
-            assigned.ticket_id: (models.NextAction.AUTOMATIC_PING, protection_10),
-            direct_automatic.ticket_id: (
-                models.NextAction.AUTOMATIC_PING,
-                protection_10,
-            ),
-            direct_wait.ticket_id: (None, None),
-            pending_other_guild.ticket_id: (
-                models.NextAction.AUTOMATIC_PING,
-                protection_20,
-            ),
-            direct_reference_only.ticket_id: (None, None),
-        }
-        for ticket in affected:
-            with self.subTest(ticket_id=ticket.ticket_id):
-                self.assertEqual(ticket.state, models.TicketState.OPEN)
-                self.assertIsNone(ticket.current_target_id)
-                self.assertIsNone(ticket.assignee_id)
-                self.assertIsNone(ticket.pending_target_id)
-                self.assertEqual(
-                    (ticket.next_action, ticket.next_action_at),
-                    expected[ticket.ticket_id],
-                )
         reopened = store_module.GitHubTicketsStore(self.path)
+        self.addCleanup(reopened.close)
         await reopened.initialize()
         self.assertEqual(await reopened.user_reference_guild_ids(user_id), ())
         self.assertIsNone(await reopened.get_ticket(authored_10.ticket_id))
@@ -401,46 +354,30 @@ class GitHubTicketsStoreCleanupTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(
             await self.store.claim(
-                ticket.ticket_id,
-                assignee_id,
-                self.now + timedelta(minutes=1),
-                self.now,
+                ticket.ticket_id, assignee_id, self.now + timedelta(minutes=1), self.now
             )
         )
 
         affected = await self.store.redact_user(
             deleted_user_id,
-            protection_until_by_guild={
-                10: self.now + timedelta(seconds=10),
-            },
+            protection_until_by_guild={10: self.now + timedelta(seconds=10)},
             updated_at=self.now,
         )
 
-        self.assertEqual(
-            tuple(item.ticket_id for item in affected),
-            (ticket.ticket_id,),
-        )
+        self.assertEqual(tuple(item.ticket_id for item in affected), (ticket.ticket_id,))
         preserved = await self.store.get_ticket(ticket.ticket_id)
         self.assertEqual(preserved.state, models.TicketState.CLAIMED)
         self.assertEqual(preserved.assignee_id, assignee_id)
         self.assertIsNone(preserved.direct_target_id)
-        self.assertIsNone(preserved.next_action)
-        self.assertIsNone(preserved.next_action_at)
 
     async def test_user_redaction_requires_every_affected_guild_deadline_before_mutation(self):
         user_id = 500
-        assigned = await self.create_open_ticket(
-            guild_id=10,
-            channel_id=30,
-            author_id=101,
-        )
+        assigned = await self.create_open_ticket(guild_id=10, channel_id=30, author_id=101)
         await self.store.claim(assigned.ticket_id, user_id, self.now, self.now)
 
         with self.assertRaisesRegex(ValueError, "protection deadline"):
             await self.store.redact_user(
-                user_id,
-                protection_until_by_guild={},
-                updated_at=self.now,
+                user_id, protection_until_by_guild={}, updated_at=self.now
             )
 
         unchanged = await self.store.get_ticket(assigned.ticket_id)

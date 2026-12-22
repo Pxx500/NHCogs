@@ -13,6 +13,7 @@ DEFAULT_DND_RESPONSE_SECONDS = 6 * 60 * 60
 DEFAULT_OFFLINE_RESPONSE_SECONDS = 24 * 60 * 60
 DEFAULT_DIRECT_RESPONSE_SECONDS = 24 * 60 * 60
 DEFAULT_MAX_PINGS = 3
+DEFAULT_PARENT_TEAM_SLUG = "developers"
 
 
 class InvalidDuration(ValueError):
@@ -22,10 +23,15 @@ class InvalidDuration(ValueError):
 class NegativeDuration(ValueError):
     pass
 
+
 DEFAULTS: dict[str, object] = {
     "ticket_channel_id": None,
     "log_channel_id": None,
+    "invite_channel_id": None,
+    "invite_ping_target_id": None,
+    "invite_ping_target_type": None,
     "participant_role_ids": [],
+    "parent_team_slug": DEFAULT_PARENT_TEAM_SLUG,
     "protection_seconds": DEFAULT_PROTECTION_SECONDS,
     "volunteer_seconds": DEFAULT_VOLUNTEER_SECONDS,
     "online_response_seconds": DEFAULT_ONLINE_RESPONSE_SECONDS,
@@ -87,11 +93,32 @@ def _nonnegative_int(raw: object, default: int) -> int:
     return raw
 
 
+def _parent_team_slug(raw: object) -> str:
+    if not isinstance(raw, str):
+        return DEFAULT_PARENT_TEAM_SLUG
+    cleaned = raw.strip()
+    return cleaned or DEFAULT_PARENT_TEAM_SLUG
+
+
+def _invite_ping_target(
+    raw_id: object,
+    raw_type: object,
+) -> tuple[int | None, str | None]:
+    target_id = _positive_id(raw_id)
+    if target_id is None or not isinstance(raw_type, str):
+        return None, None
+    target_type = raw_type.strip().casefold()
+    if target_type not in ("role", "user"):
+        return None, None
+    return target_id, target_type
+
+
 @dataclass(frozen=True, slots=True)
 class GuildSettings:
     ticket_channel_id: int | None
     log_channel_id: int | None
     participant_role_ids: tuple[int, ...]
+    parent_team_slug: str
     protection_seconds: int
     volunteer_seconds: int
     online_response_seconds: int
@@ -100,14 +127,22 @@ class GuildSettings:
     offline_response_seconds: int
     direct_response_seconds: int
     max_pings: int
+    invite_channel_id: int | None = None
+    invite_ping_target_id: int | None = None
+    invite_ping_target_type: str | None = None
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, object] | object) -> GuildSettings:
         values = raw if isinstance(raw, Mapping) else {}
+        invite_ping_id, invite_ping_type = _invite_ping_target(
+            values.get("invite_ping_target_id"),
+            values.get("invite_ping_target_type"),
+        )
         return cls(
             ticket_channel_id=_positive_id(values.get("ticket_channel_id")),
             log_channel_id=_positive_id(values.get("log_channel_id")),
             participant_role_ids=_role_ids(values.get("participant_role_ids")),
+            parent_team_slug=_parent_team_slug(values.get("parent_team_slug")),
             protection_seconds=_nonnegative_int(
                 values.get("protection_seconds"), DEFAULT_PROTECTION_SECONDS
             ),
@@ -132,4 +167,7 @@ class GuildSettings:
                 values.get("direct_response_seconds"), DEFAULT_DIRECT_RESPONSE_SECONDS
             ),
             max_pings=_nonnegative_int(values.get("max_pings"), DEFAULT_MAX_PINGS),
+            invite_channel_id=_positive_id(values.get("invite_channel_id")),
+            invite_ping_target_id=invite_ping_id,
+            invite_ping_target_type=invite_ping_type,
         )
