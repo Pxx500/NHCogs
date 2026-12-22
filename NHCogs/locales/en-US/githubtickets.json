@@ -49,6 +49,13 @@
   "configuration_overview.review_teams": "Review teams: {team_text}",
   "configuration_overview.ticket_channel": "Ticket channel: {channel}",
   "configure_text_channel.provide_a_channel_or_use_clear": "Provide a channel or use clear",
+  "dashboard.github_not_linked": "GitHub: Not linked",
+  "dashboard.github_unverified": "GitHub: `{github_username}` (unverified)",
+  "dashboard.github_verified": "GitHub: `{github_username}` (verified)",
+  "dashboard.pings": "Pings: {pings}",
+  "dashboard.pings_none": "None",
+  "dashboard.teams": "Review teams: {teams}",
+  "dashboard.teams_none": "None",
   "developer_profile": "{first_line} | {github_username}",
   "developer_profile.unverified": "{github_username} (unverified)",
   "developer_profile_first_line_teams": "{first_line}\n{teams}",
@@ -192,6 +199,7 @@
   "ui.back": "Back",
   "ui.browse_teams": "Browse Teams",
   "ui.cannot_use_action": "You cannot use this action",
+  "ui.change_github": "Change GitHub",
   "ui.clear_profile": "Clear Profile",
   "ui.could_not_complete_action": "Could not complete this action",
   "ui.could_not_create_ticket": "Could not create the ticket",
@@ -247,5 +255,6 @@
   "ui.ticket_channel_cleared": "Ticket channel cleared",
   "ui.ticket_channel_must_be_text": "Ticket channel must be a text channel",
   "ui.ticket_not_active": "This ticket is no longer active",
-  "ui.unassign": "Unassign"
+  "ui.unassign": "Unassign",
+  "ui.verify_github": "Verify GitHub"
 }
