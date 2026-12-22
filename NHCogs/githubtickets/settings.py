@@ -26,7 +26,6 @@ class NegativeDuration(ValueError):
 
 DEFAULTS: dict[str, object] = {
     "ticket_channel_id": None,
-    "log_channel_id": None,
     "invite_channel_id": None,
     "invite_ping_target_id": None,
     "invite_ping_target_type": None,
@@ -40,6 +39,7 @@ DEFAULTS: dict[str, object] = {
     "offline_response_seconds": DEFAULT_OFFLINE_RESPONSE_SECONDS,
     "direct_response_seconds": DEFAULT_DIRECT_RESPONSE_SECONDS,
     "max_pings": DEFAULT_MAX_PINGS,
+    "onboarding_dm": False,
 }
 
 _DURATION_PATTERN = re.compile(r"^(?P<sign>-?)(?P<value>\d+)(?P<unit>[smh]?)$")
@@ -116,7 +116,6 @@ def _invite_ping_target(
 @dataclass(frozen=True, slots=True)
 class GuildSettings:
     ticket_channel_id: int | None
-    log_channel_id: int | None
     participant_role_ids: tuple[int, ...]
     parent_team_slug: str
     protection_seconds: int
@@ -130,6 +129,7 @@ class GuildSettings:
     invite_channel_id: int | None = None
     invite_ping_target_id: int | None = None
     invite_ping_target_type: str | None = None
+    onboarding_dm: bool = False
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, object] | object) -> GuildSettings:
@@ -140,7 +140,6 @@ class GuildSettings:
         )
         return cls(
             ticket_channel_id=_positive_id(values.get("ticket_channel_id")),
-            log_channel_id=_positive_id(values.get("log_channel_id")),
             participant_role_ids=_role_ids(values.get("participant_role_ids")),
             parent_team_slug=_parent_team_slug(values.get("parent_team_slug")),
             protection_seconds=_nonnegative_int(
@@ -170,4 +169,5 @@ class GuildSettings:
             invite_channel_id=_positive_id(values.get("invite_channel_id")),
             invite_ping_target_id=invite_ping_id,
             invite_ping_target_type=invite_ping_type,
+            onboarding_dm=bool(values.get("onboarding_dm", False)),
         )

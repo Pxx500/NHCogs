@@ -799,6 +799,179 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
             await terminal_manager._tasks[(100, 10)]
             self.assertIn(expected, inter.followup.edit_message.await_args.kwargs["content"])
 
+    async def test_device_flow_rejects_when_participant_role_revoked_mid_flow(self):
+        now = datetime(2026, 8, 26, 12, 0, tzinfo=timezone.utc)
+        store = FakeStore()
+        support = mock.Mock(report_operational_error=mock.AsyncMock())
+        eligible = True
+
+        def actor_fn(_i):
+            return coordinator.TicketActor(10, eligible, False)
+
+        session = github_app_module.DeviceFlowSession(
+            "d1",
+            "CODE-1",
+            "https://github.com/login/device",
+            now + timedelta(minutes=15),
+            5,
+        )
+        client = mock.Mock(
+            start_device_flow=mock.AsyncMock(return_value=session),
+            poll_device_flow_token=mock.AsyncMock(
+                return_value=github_app_module.DeviceFlowPollResult(
+                    "authorized", access_token="ghu_ok"
+                )
+            ),
+            get_authenticated_user=mock.AsyncMock(
+                return_value=github_app_module.GitHubUser(777, "octocat")
+            ),
+        )
+
+        async def revoke_during_sleep(_seconds):
+            nonlocal eligible
+            eligible = False
+
+        manager = dashboard_module.DeviceFlowManager()
+        interaction = FakeInteraction()
+        await manager.start(
+            interaction,
+            guild_id=100,
+            store=store,
+            support=support,
+            actor_factory=actor_fn,
+            get_github_client=mock.AsyncMock(return_value=client),
+            clock=lambda: now,
+            sleep=revoke_during_sleep,
+        )
+        await manager._tasks[(100, 10)]
+        self.assertNotIn((100, 10), store.profiles)
+        self.assertEqual(store.save_calls, [])
+        self.assertEqual(
+            interaction.followup.edit_message.await_args.kwargs["content"],
+            presentation.CANNOT_USE_ACTION,
+        )
+
+    async def test_clear_profile_and_team_browser_interaction_check_guild_and_dm(self):
+        now = datetime(2026, 8, 26, 12, 0, tzinfo=timezone.utc)
+        store = FakeStore()
+        store.teams = [models.ReviewTeam(1, 100, "perf", "Performance", False, now)]
+
+        def make_actor(interaction):
+            return coordinator.TicketActor(interaction.user.id, True, False)
+
+        # Guild context (user_id=None)
+        guild_view = dashboard_module.GitHubTicketsDashboard(
+            store,
+            support=mock.Mock(report_operational_error=mock.AsyncMock()),
+            guild_id=100,
+            member_lookup=lambda _id: None,
+            actor_factory=make_actor,
+            member_actor_factory=lambda member: coordinator.TicketActor(
+                member.id, True, False
+            ),
+            start_device_flow=mock.AsyncMock(),
+            clock=lambda: now,
+            user_id=None,
+        )
+        browse_guild = FakeInteraction(user_id=10)
+        await guild_view.children[2].callback(browse_guild)
+        guild_browser = browse_guild.original_edits[0]["view"]
+        self.assertIsNone(guild_browser._user_id)
+        self.assertTrue(await guild_browser.interaction_check(FakeInteraction(user_id=10)))
+        self.assertTrue(await guild_browser.interaction_check(FakeInteraction(user_id=99)))
+
+        clear_guild = FakeInteraction(user_id=10)
+        await guild_view.children[4].callback(clear_guild)
+        guild_confirm = clear_guild.response.messages[0][1]["view"]
+        self.assertIsNone(guild_confirm._user_id)
+        self.assertTrue(await guild_confirm.interaction_check(FakeInteraction(user_id=10)))
+        self.assertTrue(await guild_confirm.interaction_check(FakeInteraction(user_id=99)))
+
+        # DM context (user_id=10)
+        dm_view = dashboard_module.GitHubTicketsDashboard(
+            store,
+            support=mock.Mock(report_operational_error=mock.AsyncMock()),
+            guild_id=100,
+            member_lookup=lambda _id: None,
+            actor_factory=make_actor,
+            member_actor_factory=lambda member: coordinator.TicketActor(
+                member.id, True, False
+            ),
+            start_device_flow=mock.AsyncMock(),
+            clock=lambda: now,
+            user_id=10,
+            guild_name="Alpha Guild",
+        )
+        browse_dm = FakeInteraction(user_id=10)
+        await dm_view.children[2].callback(browse_dm)
+        dm_browser = browse_dm.original_edits[0]["view"]
+        self.assertEqual(dm_browser._user_id, 10)
+        self.assertTrue(await dm_browser.interaction_check(FakeInteraction(user_id=10)))
+        wrong_browser_user = FakeInteraction(user_id=99)
+        self.assertFalse(await dm_browser.interaction_check(wrong_browser_user))
+        self.assertEqual(
+            wrong_browser_user.response.messages[0][0], presentation.CANNOT_USE_ACTION
+        )
+
+        clear_dm = FakeInteraction(user_id=10)
+        await dm_view.children[4].callback(clear_dm)
+        dm_confirm = clear_dm.response.messages[0][1]["view"]
+        self.assertEqual(dm_confirm._user_id, 10)
+        self.assertTrue(await dm_confirm.interaction_check(FakeInteraction(user_id=10)))
+        wrong_confirm_user = FakeInteraction(user_id=99)
+        self.assertFalse(await dm_confirm.interaction_check(wrong_confirm_user))
+        self.assertEqual(
+            wrong_confirm_user.response.messages[0][0], presentation.CANNOT_USE_ACTION
+        )
+
+    async def test_dm_guild_select_view_paginates_over_25_guilds(self):
+        guilds = [
+            types.SimpleNamespace(id=idx, name=f"Guild {idx:02d}")
+            for idx in range(1, 31)
+        ]
+        picker = dashboard_module.DMGuildSelectView(
+            support=mock.Mock(report_operational_error=mock.AsyncMock()),
+            user_id=10,
+            guilds=guilds,
+            is_eligible=lambda _gid, _uid: True,
+            build_dashboard=mock.Mock(),
+        )
+        self.assertEqual(len(picker.guild_select.options), 25)
+        self.assertEqual(picker.guild_select.options[0].label, "Guild 01")
+        self.assertEqual(picker.guild_select.options[-1].label, "Guild 25")
+        self.assertIsNotNone(picker.previous)
+        self.assertIsNotNone(picker.next)
+        self.assertTrue(picker.previous.disabled)
+        self.assertFalse(picker.next.disabled)
+        self.assertIn("Page 1 of 2", picker.prompt_text())
+
+        next_click = FakeInteraction(user_id=10)
+        await picker.next.callback(next_click)
+        self.assertEqual(len(picker.guild_select.options), 5)
+        self.assertEqual(picker.guild_select.options[0].label, "Guild 26")
+        self.assertEqual(picker.guild_select.options[-1].label, "Guild 30")
+        self.assertFalse(picker.previous.disabled)
+        self.assertTrue(picker.next.disabled)
+        self.assertIn("Page 2 of 2", next_click.response.edits[0]["content"])
+
+        prev_click = FakeInteraction(user_id=10)
+        await picker.previous.callback(prev_click)
+        self.assertEqual(len(picker.guild_select.options), 25)
+        self.assertTrue(picker.previous.disabled)
+        self.assertFalse(picker.next.disabled)
+        self.assertIn("Page 1 of 2", prev_click.response.edits[0]["content"])
+
+        small_picker = dashboard_module.DMGuildSelectView(
+            support=mock.Mock(report_operational_error=mock.AsyncMock()),
+            user_id=10,
+            guilds=guilds[:2],
+            is_eligible=lambda _gid, _uid: True,
+            build_dashboard=mock.Mock(),
+        )
+        self.assertIsNone(small_picker.previous)
+        self.assertIsNone(small_picker.next)
+        self.assertNotIn("Page ", small_picker.prompt_text())
+
     async def test_clear_profile_uses_one_button_confirmation_and_clears_silently(self):
         view, store, _actor = self.make_dashboard()
         open_interaction = FakeInteraction()

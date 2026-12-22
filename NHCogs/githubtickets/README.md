@@ -54,13 +54,12 @@ The bot needs these permissions in the ticket channel:
 - Manage Threads
 - Manage Messages to remove ticket posts from a previous bot
 
-Configure at least one participant role, the ticket channel, and the GitHub App credentials before normal use. The log channel is optional. Review teams are synchronized automatically from the configured parent team (`developers` by default).
+Configure at least one participant role, the ticket channel, and the GitHub App credentials before normal use. Review teams are synchronized automatically from the configured parent team (`developers` by default).
 
 ```ini
 [p]githubtickets role add @GTNH-Devs
 [p]githubtickets role add @GTNH-Contributors
 [p]githubtickets channel #github-tickets
-[p]githubtickets logchannel #github-ticket-logs
 [p]githubtickets team sync
 [p]githubtickets team exclude Game Balance Leads
 ```
@@ -92,9 +91,9 @@ The available ping behaviors are:
 
 ### Manage your developer profile
 
-`/developerprofile`
+`/developerprofile` (or **Developer Profile** in the DM menu)
 
-Opens an ephemeral dashboard showing the participant's current GitHub link status, synced review teams, and enabled ping notifications, where they can:
+Opens an ephemeral dashboard (or a direct message dashboard when opened from the DM menu or an onboarding DM) showing the participant's current GitHub link status, synced review teams, and enabled ping notifications, where they can:
 
 - **Link GitHub** (shown as **Verify GitHub** for an unverified link and **Change GitHub** for a verified link) to verify and link their GitHub account through GitHub App Device Flow (the bot shows a short one-time code and an **Open GitHub** link button, then binds the authenticated account's numeric GitHub user ID once approved on GitHub). Existing unverified profiles from before schema v5 remain intact and are shown as `(unverified)` until verified. When a user verifies ownership of a GitHub account that is currently linked to an unverified profile on the same server, the verified link automatically reclaims that GitHub account (removing the old profile if its automatic pings are disabled, or clearing only its GitHub fields otherwise, and clearing pending invite requests for that account). Verified links cannot be reclaimed. If an invite channel is configured and the verified account is not yet a member of the configured GitHub organization, the bot offers an optional ephemeral button to request an organization invite from moderators
 - **Ping Settings** to customize ping notifications (multi-select for automatic review assignments, PR approvals and change requests, PR review comments, and author pushes on claimed PRs) without altering the linked GitHub account
@@ -102,6 +101,8 @@ Opens an ephemeral dashboard showing the participant's current GitHub link statu
 - **Browse Teams** to browse synced review teams and their linked Discord members
 - **Find by GitHub username** to find Discord members by GitHub username using flexible matching (handles `@` prefixes, GitHub profile URLs, prefix/substring matches, and close typos)
 - **Clear Profile** to remove their profile after confirmation (saving an empty profile removes its stored row)
+
+Participants who message the bot in DMs receive a **Developer Profile** button in the shared DM menu (alongside **Report** when reports are active). Active report drafts still take precedence over the menu. Participants eligible on more than one server see a server picker before the dashboard opens. Every DM dashboard action re-checks live server membership and participant eligibility.
 
 ### View another developer profile
 
@@ -123,22 +124,20 @@ In a channel visible to `@everyone`, configuration values are not read. The over
 | `[p]githubtickets setupapp` | Configure or clear the GitHub App connection (bot owner only) |
 | `[p]githubtickets rebuild` | Confirm replacement of active tickets posted by a previous bot |
 | `[p]githubtickets channel [channel\|clear]` | Show, set, or clear the ticket channel |
-| `[p]githubtickets logchannel [channel\|clear]` | Show, set, or clear the log channel |
 | `[p]githubtickets invite` | Show organization invite-request configuration and commands |
 | `[p]githubtickets role` | Show participant-role configuration and commands |
+| `[p]githubtickets onboardingdm` | Show whether onboarding DMs are enabled |
+| `[p]githubtickets onboardingdm <on\|off>` | Enable or disable onboarding DMs when members receive a participant role |
 | `[p]githubtickets team` | Show GitHub review-team sync configuration and commands |
 | `[p]githubtickets maxpings <count>` | Set the maximum number of pings per ticket |
 | `[p]githubtickets timing` | Show routing timing configuration and commands |
 | `[p]githubtickets profile` | Show developer-profile maintenance commands |
 
-## Ticket and log channels
+## Ticket channel
 
 | Command | Description |
 |---|---|
 | `[p]githubtickets channel [channel\|clear]` | Show, set, or clear the text channel where tickets are published |
-| `[p]githubtickets logchannel [channel\|clear]` | Show, set, or clear the channel that records completed tickets |
-
-Manual and automatic completions use the same optional log channel. The bot is listed as the finisher for automatic cleanup. A missing log channel or failed log send never blocks completion.
 
 ## Organization invite requests
 
@@ -166,6 +165,17 @@ Each replacement gets new controls and an empty thread. The bot preserves the au
 | `[p]githubtickets role remove <role>` | Remove a configured participant role |
 
 Members with Manage Messages always count as participants. Losing a participant role does not cancel an existing assignment, but it prevents new participant-only actions unless the member is the ticket's direct target.
+
+## Onboarding DMs
+
+| Command | Description |
+|---|---|
+| `[p]githubtickets onboardingdm` | Show whether onboarding DMs are enabled |
+| `[p]githubtickets onboardingdm <on\|off>` | Enable or disable onboarding DMs sent when a member gains a participant role |
+
+Onboarding DMs are disabled by default. When enabled, any non-bot member without a verified GitHub account who receives their first configured participant role receives a DM with the Developer Profile dashboard so they can verify their GitHub account and choose ping notifications right away. Closed DMs are ignored silently.
+
+When enabling onboarding DMs while existing unverified participants are present, the bot prompts the invoking moderator to confirm a one-time backfill send or skip it. Only the invoking moderator with Manage Messages can confirm, and only one backfill can run per server at a time. When finished, the prompt updates with counts of sent, DM-closed, skipped, and failed deliveries.
 
 ## GitHub review teams
 
@@ -269,10 +279,10 @@ After bot downtime, the poller silently catches up with current GitHub state and
 
 ### Cleanup and data handling
 
-Manual and automatic completion immediately remove the local PR content, participant attribution, routing, ping history, exclusions, and ticket-team links. Developer profiles, linked GitHub accounts, and notification preferences remain. Deleting the Discord message and thread then removes the remaining technical cleanup record. If Discord cleanup fails, only location IDs and retry metadata remain in the finishing record for a later attempt. When a configured log channel is available, the completion log remains on Discord with the PR title and URL and the finisher, author, and reviewer details.
+Manual and automatic completion immediately remove the local PR content, participant attribution, routing, ping history, exclusions, and ticket-team links. Developer profiles, linked GitHub accounts, and notification preferences remain. Deleting the Discord message and thread then removes the remaining technical cleanup record. If Discord cleanup fails, only location IDs and retry metadata remain in the finishing record for a later attempt.
 
 Deleting the ticket message or its thread also removes the ticket and queues removal of the `Discord Ticket` label on GitHub. The bot uses saved Discord IDs for normal updates and does not fetch messages merely to check whether they still exist.
 
-Profile dashboards and public profile lookups are ephemeral. Moderator ping reports are sent to the private channel where the command was invoked. The ticket channel and optional completed-ticket log channel are the other normal non-ephemeral surfaces created by this cog.
+Profile dashboards opened in servers and public profile lookups are ephemeral, while dashboards opened from the DM menu or an onboarding DM remain in the DM conversation. Moderator ping reports are sent to the private channel where the command was invoked. The ticket channel is the other normal non-ephemeral surface created by this cog.
 
 Technical failures are sent to the shared maintainer destination configured with `!nhcogs errors`. GitHubTickets keeps its ticket state, synced teams, outbox, and retry schedules in its own SQLite database. User-facing interaction failures contain a short generic message.

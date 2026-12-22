@@ -322,7 +322,6 @@ class GitHubSyncService:
         get_guild_ids: Callable[[], Iterable[int]],
         get_settings: Callable[[int], Awaitable[GuildSettings]],
         is_eligible_member: Callable[[int, int], bool],
-        on_ticket_finished: Callable[[Ticket], Awaitable[None]] | None = None,
         send_activity_ping: Callable[[int, int, str], Awaitable[None]] | None = None,
         clock: Callable[[], datetime] = _utc_now,
         search_poll_seconds: float = DEFAULT_SEARCH_POLL_SECONDS,
@@ -336,7 +335,6 @@ class GitHubSyncService:
         self._get_guild_ids = get_guild_ids
         self._get_settings = get_settings
         self._is_eligible_member = is_eligible_member
-        self._on_ticket_finished = on_ticket_finished
         self._send_activity_ping = send_activity_ping
         self._clock = clock
         self._search_poll_seconds = search_poll_seconds
@@ -1401,9 +1399,7 @@ class GitHubSyncService:
         return profile.user_id
 
     async def _finish_ticket_from_github(self, ticket: Ticket) -> None:
-        result = await self._coordinator.finish_from_github(ticket.ticket_id)
-        if result.finished_ticket is not None and self._on_ticket_finished is not None:
-            await self._on_ticket_finished(result.finished_ticket)
+        await self._coordinator.finish_from_github(ticket.ticket_id)
 
     # ------------------------------------------------------------------
     # Background Loops

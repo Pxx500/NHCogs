@@ -9,11 +9,11 @@ from tests.githubtickets_loader import isolated_githubtickets_modules
 
 COMMAND_SIGNATURES = {
     "githubtickets channel": "[channel|clear]",
-    "githubtickets logchannel": "[channel|clear]",
     "githubtickets invite channel": "[channel|clear]",
     "githubtickets invite ping": "[role|member|clear]",
     "githubtickets role add": "<role>",
     "githubtickets role remove": "<role>",
+    "githubtickets onboardingdm": "<on|off>",
     "githubtickets team parent": "[slug]",
     "githubtickets team exclude": "<team>",
     "githubtickets team include": "<team>",
@@ -52,6 +52,7 @@ def _registered_command_tree(cog_type, root):
             or "",
             hidden=getattr(command, "hidden", False),
             short_doc=docstring.strip().splitlines()[0] if docstring.strip() else "",
+            extras=dict(getattr(command, "extras", {}) or {}),
             commands=[
                 clone(child)
                 for child in commands
@@ -195,9 +196,6 @@ class GitHubTicketsCommandTests(unittest.IsolatedAsyncioTestCase):
             await cog.config.guild_from_id(42).set_raw(
                 "participant_role_ids", value=[200, 201]
             )
-            await cog.config.guild_from_id(42).set_raw(
-                "log_channel_id", value=101
-            )
             await cog.store.sync_teams(
                 42,
                 [
@@ -228,7 +226,6 @@ class GitHubTicketsCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("GitHub App: Not configured", configuration)
         self.assertIn("Parent team: developers", configuration)
         self.assertIn("Ticket channel: <#100>", configuration)
-        self.assertIn("Log channel: <#101>", configuration)
         self.assertIn("Participant roles: <@&200>, <@&201>", configuration)
         self.assertIn("Review teams: Rendering Review", configuration)
         self.assertIn("Maximum pings: 3", configuration)
@@ -249,7 +246,8 @@ class GitHubTicketsCommandTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(f"??{qualified_name}", rendered_commands)
         self.assertIn("??githubtickets maxpings <count>", rendered_commands)
         self.assertIn("??githubtickets channel [channel|clear]", rendered_commands)
-        self.assertIn("??githubtickets logchannel [channel|clear]", rendered_commands)
+        self.assertIn("`??githubtickets onboardingdm`", rendered_commands)
+        self.assertIn("`??githubtickets onboardingdm <on|off>`", rendered_commands)
         self.assertIn("Run a category below", command_embed.description)
 
         for call in ctx.send.await_args_list:
@@ -294,9 +292,8 @@ class GitHubTicketsCommandTests(unittest.IsolatedAsyncioTestCase):
             groups = [
                 command
                 for command in commands
-                if command.qualified_name != "githubtickets"
-                and command.qualified_name
-                not in {"githubtickets channel", "githubtickets logchannel"}
+                if command.qualified_name
+                not in {"githubtickets", "githubtickets channel"}
                 and any(
                     getattr(child, "parent", None) is command
                     and not getattr(child, "hidden", False)
@@ -340,8 +337,6 @@ class GitHubTicketsCommandTests(unittest.IsolatedAsyncioTestCase):
                                     f"??{leaf_name} {signature}",
                                     rendered,
                                 )
-                        if group.qualified_name == "githubtickets logchannel":
-                            self.assertEqual(embeds[0].title, "Log channel")
 
     async def test_ping_summary_counts_all_stored_profiles_and_handles_empty_guild(self):
         with isolated_githubtickets_modules(self.data_path) as modules:
@@ -484,7 +479,6 @@ class GitHubTicketsCommandTests(unittest.IsolatedAsyncioTestCase):
                 datetime.now(timezone.utc),
             )
             await cog.githubtickets_channel(ctx, channel)
-            await cog.githubtickets_logchannel(ctx, channel)
             await cog.githubtickets_role_add(ctx, role)
             await cog.githubtickets_team_parent(ctx, slug=None)
             await cog.githubtickets_team_parent(ctx, slug="reviewers")
@@ -492,13 +486,11 @@ class GitHubTicketsCommandTests(unittest.IsolatedAsyncioTestCase):
             await cog.githubtickets_team_include(ctx, team="game-balance-leads")
             await cog.githubtickets_maxpings(ctx, count=5)
             await cog.githubtickets_timing_donotdisturb(ctx, duration="8h")
-            await cog.githubtickets_logchannel(ctx, "clear")
 
             config = await cog.config.guild_from_id(42).all()
             teams = await cog.store.list_teams(42)
 
         self.assertEqual(config["ticket_channel_id"], 100)
-        self.assertIsNone(config["log_channel_id"])
         self.assertEqual(config["participant_role_ids"], [200])
         self.assertEqual(config["parent_team_slug"], "reviewers")
         self.assertEqual(config["max_pings"], 5)
@@ -509,7 +501,6 @@ class GitHubTicketsCommandTests(unittest.IsolatedAsyncioTestCase):
             messages,
             [
                 "Ticket channel set to #github-tickets",
-                "Log channel set to #github-tickets",
                 "Participant role added: @GT:NH Devs",
                 "Parent GitHub team: developers\nChange it with `??githubtickets team parent <slug>`",
                 "Parent GitHub team set to reviewers",
@@ -517,7 +508,6 @@ class GitHubTicketsCommandTests(unittest.IsolatedAsyncioTestCase):
                 "Included review team: Game Balance Leads",
                 "Maximum pings set to 5",
                 "Do Not Disturb response time set to 8 hours",
-                "Log channel cleared",
             ],
         )
 

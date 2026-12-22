@@ -62,9 +62,14 @@ async def _send_interaction_failure(
     interaction: discord.Interaction,
     error: Exception,
     support,
+    *,
+    guild_id: int | None = None,
 ) -> None:
+    effective_guild_id = (
+        interaction.guild_id if interaction.guild_id is not None else guild_id
+    )
     await support.report_operational_error(
-        guild_id=interaction.guild_id,
+        guild_id=effective_guild_id,
         source="GitHubTickets",
         action="dashboard interaction",
         error=error,
@@ -94,7 +99,7 @@ async def _send_interaction_failure(
     except Exception as feedback_error:
         log.exception("Failed to send GitHub Tickets interaction error feedback")
         await support.report_operational_error(
-            guild_id=interaction.guild_id,
+            guild_id=effective_guild_id,
             source="GitHubTickets",
             action="dashboard error feedback",
             error=feedback_error,
@@ -112,7 +117,12 @@ class _DashboardView(discord.ui.View):
         error: Exception,
         _item: discord.ui.Item,
     ) -> None:
-        await _send_interaction_failure(interaction, error, self._support)
+        await _send_interaction_failure(
+            interaction,
+            error,
+            self._support,
+            guild_id=getattr(self, "_guild_id", None),
+        )
 
 
 class _DashboardModal(discord.ui.Modal):
@@ -121,7 +131,12 @@ class _DashboardModal(discord.ui.Modal):
         interaction: discord.Interaction,
         error: Exception,
     ) -> None:
-        await _send_interaction_failure(interaction, error, self._support)
+        await _send_interaction_failure(
+            interaction,
+            error,
+            self._support,
+            guild_id=getattr(self, "_guild_id", None),
+        )
 
 
 def _team_options(teams: Sequence[ReviewTeam]) -> list[discord.SelectOption]:
@@ -451,46 +466,49 @@ class DeviceFlowManager:
         else:
             if not is_active():
                 return
-            try:
-                await store.link_verified_github_account(
-                    guild_id=guild_id,
-                    user_id=user_id,
-                    github_user_id=gh_user.user_id,
-                    github_username=gh_user.login,
-                    updated_at=clock(),
-                )
-            except GitHubAccountAlreadyLinked:
-                content = presentation.GITHUB_ACCOUNT_ALREADY_LINKED
+            if not actor_factory(interaction).can_participate:
+                content = presentation.CANNOT_USE_ACTION
             else:
-                organization: str | None = None
-                if (
-                    is_active()
-                    and check_org_invite_eligibility is not None
-                    and send_org_invite_request is not None
-                ):
-                    organization = await check_org_invite_eligibility(
-                        user_id, gh_user.user_id, gh_user.login
-                    )
-                if organization is not None and send_org_invite_request is not None:
-                    content = catalog_text(
-                        "githubtickets.device_flow.linked_with_invite",
-                        github_username=gh_user.login,
-                        organization=organization,
-                    )
-                    next_view = OrgInviteRequestView(
-                        support,
+                try:
+                    await store.link_verified_github_account(
+                        guild_id=guild_id,
                         user_id=user_id,
                         github_user_id=gh_user.user_id,
-                        github_login=gh_user.login,
-                        organization=organization,
-                        actor_factory=actor_factory,
-                        send_request=send_org_invite_request,
-                    )
-                else:
-                    content = catalog_text(
-                        "githubtickets.device_flow.linked",
                         github_username=gh_user.login,
+                        updated_at=clock(),
                     )
+                except GitHubAccountAlreadyLinked:
+                    content = presentation.GITHUB_ACCOUNT_ALREADY_LINKED
+                else:
+                    organization: str | None = None
+                    if (
+                        is_active()
+                        and check_org_invite_eligibility is not None
+                        and send_org_invite_request is not None
+                    ):
+                        organization = await check_org_invite_eligibility(
+                            user_id, gh_user.user_id, gh_user.login
+                        )
+                    if organization is not None and send_org_invite_request is not None:
+                        content = catalog_text(
+                            "githubtickets.device_flow.linked_with_invite",
+                            github_username=gh_user.login,
+                            organization=organization,
+                        )
+                        next_view = OrgInviteRequestView(
+                            support,
+                            user_id=user_id,
+                            github_user_id=gh_user.user_id,
+                            github_login=gh_user.login,
+                            organization=organization,
+                            actor_factory=actor_factory,
+                            send_request=send_org_invite_request,
+                        )
+                    else:
+                        content = catalog_text(
+                            "githubtickets.device_flow.linked",
+                            github_username=gh_user.login,
+                        )
         if content is not None and is_active():
             await cls._update_prompt(
                 interaction,
@@ -1107,6 +1125,65 @@ class RebuildConfirmation(_DashboardView):
         )
 
 
+class OnboardingBackfillView(_DashboardView):
+    def __init__(
+        self,
+        support,
+        *,
+        guild_id: int,
+        owner_id: int,
+        count: int,
+        on_confirm: Callable[[discord.Interaction], Awaitable[None]],
+    ) -> None:
+        super().__init__()
+        self._support = support
+        self._guild_id = guild_id
+        self._owner_id = owner_id
+        self._on_confirm = on_confirm
+        self._used = False
+        for label, style, callback in (
+            (
+                catalog_text("githubtickets.onboarding.backfill_confirm", count=count),
+                discord.ButtonStyle.primary,
+                self._confirm,
+            ),
+            (
+                catalog_text("githubtickets.onboarding.backfill_skip"),
+                discord.ButtonStyle.secondary,
+                self._skip,
+            ),
+        ):
+            button = discord.ui.Button(label=label, style=style)
+            button.callback = callback
+            self.add_item(button)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if (
+            self._used
+            or interaction.user.id != self._owner_id
+            or not interaction.permissions.manage_messages
+        ):
+            await interaction.response.send_message(
+                presentation.CANNOT_USE_ACTION,
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return False
+        self._used = True
+        self.stop()
+        return True
+
+    async def _skip(self, interaction: discord.Interaction) -> None:
+        await interaction.response.edit_message(
+            content=catalog_text("githubtickets.onboarding.backfill_cancelled"),
+            view=None,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    async def _confirm(self, interaction: discord.Interaction) -> None:
+        await self._on_confirm(interaction)
+
+
 class ClearProfileConfirmation(_DashboardView):
     def __init__(
         self,
@@ -1117,6 +1194,7 @@ class ClearProfileConfirmation(_DashboardView):
         actor_factory: ActorFactory,
         clock: Callable[[], datetime],
         on_profile_cleared: Callable[[int, int], Awaitable[None]] | None = None,
+        user_id: int | None = None,
     ) -> None:
         super().__init__()
         self._support = support
@@ -1125,6 +1203,7 @@ class ClearProfileConfirmation(_DashboardView):
         self._actor_factory = actor_factory
         self._clock = clock
         self._on_profile_cleared = on_profile_cleared
+        self._user_id = user_id
         button = discord.ui.Button(
             label=presentation.CLEAR_PROFILE,
             style=discord.ButtonStyle.danger,
@@ -1133,6 +1212,13 @@ class ClearProfileConfirmation(_DashboardView):
         self.add_item(button)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if self._user_id is not None and interaction.user.id != self._user_id:
+            await interaction.response.send_message(
+                presentation.CANNOT_USE_ACTION,
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return False
         return await _check_participant(interaction, self._actor_factory)
 
     async def _clear(self, interaction: discord.Interaction) -> None:
@@ -1165,6 +1251,7 @@ class TeamBrowser(_DashboardView):
         actor_factory: ActorFactory,
         member_lookup: MemberLookup,
         member_actor_factory: MemberActorFactory,
+        user_id: int | None = None,
     ) -> None:
         super().__init__()
         self._support = support
@@ -1175,6 +1262,7 @@ class TeamBrowser(_DashboardView):
         self._actor_factory = actor_factory
         self._member_lookup = member_lookup
         self._member_actor_factory = member_actor_factory
+        self._user_id = user_id
         self._selected_team: ReviewTeam | None = None
         self._profiles: Sequence[tuple[Profile, discord.Member]] = ()
         self._page = 0
@@ -1211,6 +1299,13 @@ class TeamBrowser(_DashboardView):
         self.add_item(back)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if self._user_id is not None and interaction.user.id != self._user_id:
+            await interaction.response.send_message(
+                presentation.CANNOT_USE_ACTION,
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return False
         return await _check_participant(interaction, self._actor_factory)
 
     async def _select_team(self, interaction: discord.Interaction) -> None:
@@ -1343,6 +1438,9 @@ class GitHubTicketsDashboard(_DashboardView):
         start_device_flow: StartDeviceFlow,
         on_profile_cleared: Callable[[int, int], Awaitable[None]] | None = None,
         clock: Callable[[], datetime] = _utc_now,
+        bot: Any = None,
+        user_id: int | None = None,
+        guild_name: str | None = None,
     ) -> None:
         super().__init__()
         self._support = support
@@ -1354,6 +1452,9 @@ class GitHubTicketsDashboard(_DashboardView):
         self._start_device_flow = start_device_flow
         self._on_profile_cleared = on_profile_cleared
         self._clock = clock
+        self._bot = bot
+        self._user_id = user_id
+        self._guild_name = guild_name
         self._link_button = discord.ui.Button(
             label=presentation.LINK_GITHUB,
             style=discord.ButtonStyle.primary,
@@ -1388,6 +1489,13 @@ class GitHubTicketsDashboard(_DashboardView):
         self.add_item(self._clear_button)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if self._user_id is not None and interaction.user.id != self._user_id:
+            await interaction.response.send_message(
+                presentation.CANNOT_USE_ACTION,
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return False
         return await _check_participant(interaction, self._actor_factory)
 
     async def _render_state(self, user_id: int) -> str:
@@ -1408,7 +1516,10 @@ class GitHubTicketsDashboard(_DashboardView):
             self._link_button.style = discord.ButtonStyle.secondary
         self._clear_button.disabled = profile is None
         if profile is None:
-            return presentation.profile_dashboard_summary(has_profile=False)
+            return presentation.profile_dashboard_summary(
+                has_profile=False,
+                guild_name=self._guild_name,
+            )
         return presentation.profile_dashboard_summary(
             has_profile=True,
             github_username=profile.github_username,
@@ -1418,6 +1529,7 @@ class GitHubTicketsDashboard(_DashboardView):
             notify_pr_reviews=profile.notify_pr_reviews,
             notify_pr_review_comments=profile.notify_pr_review_comments,
             notify_author_pushes=profile.notify_author_pushes,
+            guild_name=self._guild_name,
         )
 
     async def send(self, interaction: discord.Interaction) -> None:
@@ -1427,6 +1539,28 @@ class GitHubTicketsDashboard(_DashboardView):
             content,
             view=self,
             ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    async def send_dm(
+        self,
+        destination,
+        user_id: int,
+        *,
+        intro: str | None = None,
+        priority: Priority = Priority.REPLY,
+        bot: Any = None,
+    ) -> discord.Message:
+        target_bot = bot if bot is not None else self._bot
+        if target_bot is None:
+            raise ValueError("bot is required to send DM dashboard")
+        summary = await self._render_state(user_id)
+        content = f"{intro}\n\n{summary}" if intro else summary
+        return await for_bot(target_bot).send_message(
+            priority,
+            destination,
+            content,
+            view=self,
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
@@ -1469,6 +1603,7 @@ class GitHubTicketsDashboard(_DashboardView):
                 actor_factory=self._actor_factory,
                 member_lookup=self._member_lookup,
                 member_actor_factory=self._member_actor_factory,
+                user_id=self._user_id,
             ),
             allowed_mentions=discord.AllowedMentions.none(),
         )
@@ -1498,10 +1633,126 @@ class GitHubTicketsDashboard(_DashboardView):
                 actor_factory=self._actor_factory,
                 clock=self._clock,
                 on_profile_cleared=self._on_profile_cleared,
+                user_id=self._user_id,
             ),
             ephemeral=True,
             allowed_mentions=discord.AllowedMentions.none(),
         )
+
+
+class DMGuildSelectView(_DashboardView):
+    PAGE_SIZE = 25
+
+    def __init__(
+        self,
+        support,
+        *,
+        user_id: int,
+        guilds: Sequence[discord.Guild],
+        is_eligible: Callable[[int, int], bool],
+        build_dashboard: Callable[[int], GitHubTicketsDashboard],
+    ) -> None:
+        super().__init__()
+        self._support = support
+        self._user_id = user_id
+        self._guilds = tuple(guilds)
+        self._is_eligible = is_eligible
+        self._build_dashboard = build_dashboard
+        self._page = 0
+
+        self.guild_select = discord.ui.Select(
+            placeholder=catalog_text("githubtickets.dm.choose_server_placeholder"),
+            options=self._page_options(),
+        )
+        self.guild_select.callback = self._select_guild
+        self.add_item(self.guild_select)
+
+        self.previous: discord.ui.Button | None = None
+        self.next: discord.ui.Button | None = None
+        if len(self._guilds) > self.PAGE_SIZE:
+            self.previous = discord.ui.Button(
+                label=presentation.PREVIOUS,
+                style=discord.ButtonStyle.secondary,
+                disabled=True,
+            )
+            self.next = discord.ui.Button(
+                label=presentation.NEXT,
+                style=discord.ButtonStyle.secondary,
+                disabled=self._page_count <= 1,
+            )
+            self.previous.callback = self._previous_page
+            self.next.callback = self._next_page
+            self.add_item(self.previous)
+            self.add_item(self.next)
+
+    @property
+    def _page_count(self) -> int:
+        return max(1, (len(self._guilds) + self.PAGE_SIZE - 1) // self.PAGE_SIZE)
+
+    def _page_options(self) -> list[discord.SelectOption]:
+        start = self._page * self.PAGE_SIZE
+        return [
+            discord.SelectOption(label=guild.name[:100], value=str(guild.id))
+            for guild in self._guilds[start : start + self.PAGE_SIZE]
+        ]
+
+    def prompt_text(self) -> str:
+        if len(self._guilds) > self.PAGE_SIZE:
+            return catalog_text(
+                "githubtickets.dm.choose_server_page",
+                page=self._page + 1,
+                page_count=self._page_count,
+            )
+        return catalog_text("githubtickets.dm.choose_server")
+
+    async def _render_page(self, interaction: discord.Interaction) -> None:
+        self.guild_select.options = self._page_options()
+        if self.previous is not None:
+            self.previous.disabled = self._page == 0
+        if self.next is not None:
+            self.next.disabled = self._page >= self._page_count - 1
+        await interaction.response.edit_message(
+            content=self.prompt_text(),
+            view=self,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    async def _previous_page(self, interaction: discord.Interaction) -> None:
+        self._page = max(0, self._page - 1)
+        await self._render_page(interaction)
+
+    async def _next_page(self, interaction: discord.Interaction) -> None:
+        self._page = min(self._page_count - 1, self._page + 1)
+        await self._render_page(interaction)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self._user_id:
+            await interaction.response.send_message(
+                presentation.CANNOT_USE_ACTION,
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return False
+        return True
+
+    async def _select_guild(self, interaction: discord.Interaction) -> None:
+        guild_id = int(self.guild_select.values[0])
+        self._guild_id = guild_id
+        if not self._is_eligible(guild_id, self._user_id):
+            await interaction.response.send_message(
+                presentation.CANNOT_USE_ACTION,
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+        dashboard = self._build_dashboard(guild_id)
+        content = await dashboard._render_state(self._user_id)
+        await interaction.response.edit_message(
+            content=content,
+            view=dashboard,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        self.stop()
 
 
 _CREDENTIAL_FIELD_ERRORS = {
