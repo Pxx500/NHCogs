@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Sequence
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import discord
@@ -16,16 +16,16 @@ from . import presentation
 from .coordinator import SELF_REVIEW_DENIED, TicketActor, TicketRequest, TicketResult
 from .credentials import InvalidGitHubAppCredentials, parse_github_app_credentials
 from .github_app import (
+    GitHubAppClient,
     GitHubAppCredentials,
     GitHubRequestError,
-    GitHubUser,
-    normalize_github_username,
 )
 from .models import GitHubAccountAlreadyLinked, Profile, ReviewTeam, RoutingMode
 from .store import GitHubTicketsStore
 
 CreateTicket = Callable[[TicketRequest, TicketActor], Awaitable[TicketResult]]
-ResolveGitHubUser = Callable[[str], Awaitable[tuple[str, GitHubUser | None]]]
+GetGitHubClient = Callable[[], Awaitable[GitHubAppClient | None]]
+StartDeviceFlow = Callable[[discord.Interaction], Awaitable[None]]
 ActorFactory = Callable[[discord.Interaction], TicketActor]
 MemberLookup = Callable[[int], discord.Member | None]
 MemberActorFactory = Callable[[discord.Member], TicketActor]
@@ -35,6 +35,7 @@ ClearGitHubApp = Callable[[], Awaitable[None]]
 CheckOrgInviteEligibility = Callable[[int, int, str], Awaitable[str | None]]
 SendOrgInviteRequest = Callable[[int, int, str, str], Awaitable[str]]
 log = logging.getLogger("red.NHCogs.GitHubTickets")
+_DEVICE_FLOW_MAX_DURATION = timedelta(minutes=14)
 
 
 def _utc_now() -> datetime:
@@ -100,8 +101,8 @@ async def _send_interaction_failure(
 
 
 class _DashboardView(discord.ui.View):
-    def __init__(self) -> None:
-        super().__init__(timeout=INTERACTIVE_VIEW_TIMEOUT_SECONDS)
+    def __init__(self, *, timeout: float | None = INTERACTIVE_VIEW_TIMEOUT_SECONDS) -> None:
+        super().__init__(timeout=timeout)
 
     async def on_error(
         self,
@@ -184,6 +185,7 @@ async def send_developer_profile(
         mention=f"<@{user_id}>",
         has_profile=profile is not None,
         github_username=profile.github_username if profile is not None else None,
+        github_verified=profile.github_verified if profile is not None else True,
         teams=team_names,
     )
     allowed = discord.AllowedMentions.none()
@@ -255,6 +257,372 @@ class OrgInviteRequestView(_DashboardView):
         )
 
 
+class DeviceFlowView(_DashboardView):
+    def __init__(
+        self,
+        support,
+        *,
+        user_id: int,
+        verification_uri: str,
+        actor_factory: ActorFactory,
+        on_cancel: Callable[[], Awaitable[None]],
+        timeout: float = _DEVICE_FLOW_MAX_DURATION.total_seconds(),
+    ) -> None:
+        super().__init__(timeout=timeout)
+        self._support = support
+        self._user_id = user_id
+        self._actor_factory = actor_factory
+        self._on_cancel = on_cancel
+
+        self.add_item(
+            discord.ui.Button(
+                label=catalog_text("githubtickets.device_flow.open_github"),
+                style=discord.ButtonStyle.link,
+                url=verification_uri,
+            )
+        )
+        cancel_button = discord.ui.Button(
+            label=catalog_text("githubtickets.device_flow.cancel"),
+            style=discord.ButtonStyle.secondary,
+        )
+        cancel_button.callback = self._cancel
+        self.add_item(cancel_button)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self._user_id:
+            await interaction.response.send_message(
+                presentation.CANNOT_USE_ACTION,
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return False
+        return await _check_participant(interaction, self._actor_factory)
+
+    async def _cancel(self, interaction: discord.Interaction) -> None:
+        self.stop()
+        await interaction.response.edit_message(
+            content=catalog_text("githubtickets.device_flow.cancelled"),
+            view=None,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        await self._on_cancel()
+
+
+class DeviceFlowManager:
+    def __init__(self) -> None:
+        self._tasks: dict[tuple[int, int], asyncio.Task[None]] = {}
+
+    async def cancel(
+        self,
+        guild_id: int,
+        user_id: int,
+        *,
+        task: asyncio.Task[None] | None = None,
+    ) -> None:
+        key = (guild_id, user_id)
+        current = self._tasks.get(key)
+        if current is None:
+            return
+        if task is not None and current is not task:
+            return
+        self._tasks.pop(key, None)
+        if not current.done():
+            current.cancel()
+            try:
+                await current
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+
+    async def close(self) -> None:
+        tasks = list(self._tasks.values())
+        self._tasks.clear()
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    @staticmethod
+    async def _update_prompt(
+        interaction: discord.Interaction,
+        message_id: int | None,
+        content: str,
+        *,
+        next_view: discord.ui.View | None = None,
+    ) -> None:
+        allowed = discord.AllowedMentions.none()
+        if message_id is None:
+            kwargs: dict[str, Any] = {
+                "ephemeral": True,
+                "allowed_mentions": allowed,
+            }
+            if next_view is not None:
+                kwargs["view"] = next_view
+            await send_followup(interaction, content, **kwargs)
+            return
+        try:
+            await interaction.followup.edit_message(
+                message_id,
+                content=content,
+                view=next_view,
+                allowed_mentions=allowed,
+            )
+        except discord.HTTPException:
+            pass
+
+    @classmethod
+    async def _complete_authorization(
+        cls,
+        *,
+        interaction: discord.Interaction,
+        message_id: int | None,
+        guild_id: int,
+        user_id: int,
+        store: GitHubTicketsStore,
+        support,
+        client: GitHubAppClient,
+        access_token: str,
+        actor_factory: ActorFactory,
+        clock: Callable[[], datetime],
+        check_org_invite_eligibility: CheckOrgInviteEligibility | None,
+        send_org_invite_request: SendOrgInviteRequest | None,
+    ) -> None:
+        try:
+            gh_user = await client.get_authenticated_user(access_token)
+        except GitHubRequestError:
+            await cls._update_prompt(
+                interaction,
+                message_id,
+                catalog_text("githubtickets.device_flow.unavailable"),
+            )
+            return
+        try:
+            await store.link_verified_github_account(
+                guild_id=guild_id,
+                user_id=user_id,
+                github_user_id=gh_user.user_id,
+                github_username=gh_user.login,
+                updated_at=clock(),
+            )
+        except GitHubAccountAlreadyLinked:
+            await cls._update_prompt(
+                interaction,
+                message_id,
+                presentation.GITHUB_ACCOUNT_ALREADY_LINKED,
+            )
+            return
+        organization: str | None = None
+        if (
+            check_org_invite_eligibility is not None
+            and send_org_invite_request is not None
+        ):
+            organization = await check_org_invite_eligibility(
+                user_id, gh_user.user_id, gh_user.login
+            )
+        if organization is not None and send_org_invite_request is not None:
+            await cls._update_prompt(
+                interaction,
+                message_id,
+                catalog_text(
+                    "githubtickets.device_flow.linked_with_invite",
+                    github_username=gh_user.login,
+                    organization=organization,
+                ),
+                next_view=OrgInviteRequestView(
+                    support,
+                    user_id=user_id,
+                    github_user_id=gh_user.user_id,
+                    github_login=gh_user.login,
+                    organization=organization,
+                    actor_factory=actor_factory,
+                    send_request=send_org_invite_request,
+                ),
+            )
+            return
+        await cls._update_prompt(
+            interaction,
+            message_id,
+            catalog_text(
+                "githubtickets.device_flow.linked",
+                github_username=gh_user.login,
+            ),
+        )
+
+    async def _poll_until_terminal(
+        self,
+        *,
+        client: GitHubAppClient,
+        device_code: str,
+        initial_interval: int,
+        deadline: datetime,
+        clock: Callable[[], datetime],
+        sleep: Callable[[float], Awaitable[object]],
+    ) -> tuple[str, str | None]:
+        interval = initial_interval
+        while clock() < deadline:
+            await sleep(interval)
+            if clock() >= deadline:
+                break
+            try:
+                result = await client.poll_device_flow_token(
+                    device_code,
+                    current_interval=interval,
+                )
+            except GitHubRequestError as error:
+                if error.retryable:
+                    continue
+                return "error", None
+            if result.status == "pending":
+                interval = result.interval_seconds or interval
+                continue
+            return result.status, result.access_token
+        return "expired", None
+
+    async def start(
+        self,
+        interaction: discord.Interaction,
+        *,
+        guild_id: int,
+        store: GitHubTicketsStore,
+        support,
+        actor_factory: ActorFactory,
+        get_github_client: GetGitHubClient,
+        clock: Callable[[], datetime] = _utc_now,
+        check_org_invite_eligibility: CheckOrgInviteEligibility | None = None,
+        send_org_invite_request: SendOrgInviteRequest | None = None,
+        sleep: Callable[[float], Awaitable[object]] = asyncio.sleep,
+    ) -> None:
+        if not await _check_participant(interaction, actor_factory):
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        user_id = actor_factory(interaction).user_id
+        key = (guild_id, user_id)
+        await self.cancel(guild_id, user_id)
+
+        allowed = discord.AllowedMentions.none()
+        client = await get_github_client()
+        if client is None:
+            await send_followup(
+                interaction,
+                presentation.GITHUB_NOT_CONFIGURED,
+                ephemeral=True,
+                allowed_mentions=allowed,
+            )
+            return
+
+        try:
+            session = await client.start_device_flow()
+        except GitHubRequestError:
+            await send_followup(
+                interaction,
+                catalog_text("githubtickets.device_flow.unavailable"),
+                ephemeral=True,
+                allowed_mentions=allowed,
+            )
+            return
+
+        started_at = clock()
+        deadline = min(session.expires_at, started_at + _DEVICE_FLOW_MAX_DURATION)
+        minutes = max(1, round((session.expires_at - started_at).total_seconds() / 60))
+        task_holder: list[asyncio.Task[None]] = []
+
+        async def on_cancel() -> None:
+            if task_holder:
+                await self.cancel(guild_id, user_id, task=task_holder[0])
+
+        view = DeviceFlowView(
+            support,
+            user_id=user_id,
+            verification_uri=session.verification_uri,
+            actor_factory=actor_factory,
+            on_cancel=on_cancel,
+            timeout=max(1.0, (deadline - started_at).total_seconds()),
+        )
+        message = await send_followup(
+            interaction,
+            catalog_text(
+                "githubtickets.device_flow.prompt",
+                code=session.user_code,
+                minutes=minutes,
+            ),
+            view=view,
+            ephemeral=True,
+            allowed_mentions=allowed,
+            wait=True,
+        )
+        message_id = getattr(message, "id", None)
+        terminal_messages = {
+            "expired": "githubtickets.device_flow.expired",
+            "denied": "githubtickets.device_flow.denied",
+            "error": "githubtickets.device_flow.unavailable",
+        }
+
+        async def poll_loop() -> None:
+            try:
+                status, access_token = await self._poll_until_terminal(
+                    client=client,
+                    device_code=session.device_code,
+                    initial_interval=session.interval_seconds,
+                    deadline=deadline,
+                    clock=clock,
+                    sleep=sleep,
+                )
+                view.stop()
+                if status == "authorized" and access_token:
+                    await self._complete_authorization(
+                        interaction=interaction,
+                        message_id=message_id,
+                        guild_id=guild_id,
+                        user_id=user_id,
+                        store=store,
+                        support=support,
+                        client=client,
+                        access_token=access_token,
+                        actor_factory=actor_factory,
+                        clock=clock,
+                        check_org_invite_eligibility=check_org_invite_eligibility,
+                        send_org_invite_request=send_org_invite_request,
+                    )
+                    return
+                message_key = terminal_messages.get(
+                    status, "githubtickets.device_flow.unavailable"
+                )
+                await self._update_prompt(
+                    interaction, message_id, catalog_text(message_key)
+                )
+            except asyncio.CancelledError:
+                view.stop()
+                raise
+            except Exception as error:
+                view.stop()
+                log.exception("GitHub Tickets device flow polling failed")
+                await support.report_operational_error(
+                    guild_id=guild_id,
+                    source="GitHubTickets",
+                    action="github device flow",
+                    error=error,
+                    channel_id=getattr(interaction, "channel_id", None),
+                )
+                await self._update_prompt(
+                    interaction, message_id, presentation.COULD_NOT_COMPLETE_ACTION
+                )
+
+        task = asyncio.create_task(
+            poll_loop(),
+            name=f"github-device-flow-{guild_id}-{user_id}",
+        )
+        task_holder.append(task)
+        self._tasks[key] = task
+
+        def _cleanup(completed: asyncio.Task[None]) -> None:
+            if self._tasks.get(key) is completed:
+                self._tasks.pop(key, None)
+
+        task.add_done_callback(_cleanup)
+
+
 class EditProfileModal(_DashboardModal):
     def __init__(
         self,
@@ -264,28 +632,16 @@ class EditProfileModal(_DashboardModal):
         guild_id: int,
         profile: Profile | None,
         actor_factory: ActorFactory,
-        resolve_github_user: ResolveGitHubUser,
         clock: Callable[[], datetime],
-        check_org_invite_eligibility: CheckOrgInviteEligibility | None = None,
-        send_org_invite_request: SendOrgInviteRequest | None = None,
     ) -> None:
-        super().__init__(title=presentation.EDIT_PROFILE)
+        super().__init__(title=presentation.PING_SETTINGS)
         self._support = support
         self._store = store
         self._guild_id = guild_id
         self._profile = profile
         self._actor_factory = actor_factory
-        self._resolve_github_user = resolve_github_user
         self._clock = clock
-        self._check_org_invite_eligibility = check_org_invite_eligibility
-        self._send_org_invite_request = send_org_invite_request
 
-        self.github_username = discord.ui.TextInput(
-            default=profile.github_username if profile is not None else None,
-            placeholder=presentation.ENTER_GITHUB_USERNAME,
-            required=False,
-            max_length=presentation.MAX_GITHUB_USERNAME_LENGTH,
-        )
         self.ping_preferences = discord.ui.Select(
             placeholder=presentation.PING_PREFERENCES_PLACEHOLDER,
             options=[
@@ -324,13 +680,6 @@ class EditProfileModal(_DashboardModal):
         )
         self.add_item(
             discord.ui.Label(
-                text=presentation.GITHUB_USERNAME,
-                description=presentation.GITHUB_USERNAME_DESCRIPTION,
-                component=self.github_username,
-            )
-        )
-        self.add_item(
-            discord.ui.Label(
                 text=presentation.PING_PREFERENCES,
                 description=presentation.PING_PREFERENCES_DESCRIPTION,
                 component=self.ping_preferences,
@@ -340,94 +689,22 @@ class EditProfileModal(_DashboardModal):
     async def on_submit(self, interaction: discord.Interaction) -> None:
         if not await _check_participant(interaction, self._actor_factory):
             return
-        raw_username = str(self.github_username.value or "").strip()
-        github_user_id: int | None = None
-        github_login: str | None = None
-        if raw_username:
-            normalized = normalize_github_username(raw_username)
-            if normalized is None:
-                await interaction.response.send_message(
-                    presentation.GITHUB_USER_INVALID,
-                    ephemeral=True,
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-                return
-            unchanged = (
-                self._profile is not None
-                and self._profile.github_user_id is not None
-                and self._profile.github_username is not None
-                and self._profile.github_username.casefold() == normalized.casefold()
-            )
-            await interaction.response.defer()
-            if unchanged:
-                assert self._profile is not None
-                github_user_id = self._profile.github_user_id
-                github_login = self._profile.github_username
-            else:
-                status, resolved = await self._resolve_github_user(normalized)
-                if status != "ok" or resolved is None:
-                    message = {
-                        "not_found": presentation.GITHUB_USER_NOT_FOUND,
-                        "unconfigured": presentation.GITHUB_NOT_CONFIGURED,
-                    }.get(status, presentation.GITHUB_USER_UNAVAILABLE)
-                    await send_followup(interaction, message, ephemeral=True)
-                    return
-                github_user_id = resolved.user_id
-                github_login = resolved.login
-        else:
-            await interaction.response.defer()
-
+        await interaction.response.defer()
         actor = self._actor_factory(interaction)
+        existing = await self._store.get_profile(self._guild_id, actor.user_id)
         selected_pings = set(self.ping_preferences.values)
-        try:
-            await self._store.save_profile(
-                guild_id=self._guild_id,
-                user_id=actor.user_id,
-                github_user_id=github_user_id,
-                github_username=github_login,
-                automatic_pings="automatic_pings" in selected_pings,
-                notify_pr_reviews="notify_pr_reviews" in selected_pings,
-                notify_pr_review_comments="notify_pr_review_comments" in selected_pings,
-                notify_author_pushes="notify_author_pushes" in selected_pings,
-                updated_at=self._clock(),
-            )
-        except GitHubAccountAlreadyLinked:
-            await send_followup(
-                interaction,
-                presentation.GITHUB_ACCOUNT_ALREADY_LINKED,
-                ephemeral=True,
-            )
-            return
-
-        if (
-            github_user_id is not None
-            and github_login is not None
-            and self._check_org_invite_eligibility is not None
-            and self._send_org_invite_request is not None
-        ):
-            organization = await self._check_org_invite_eligibility(
-                actor.user_id, github_user_id, github_login
-            )
-            if organization is not None:
-                await send_followup(
-                    interaction,
-                    catalog_text(
-                        "githubtickets.invite.prompt",
-                        github_username=github_login,
-                        organization=organization,
-                    ),
-                    view=OrgInviteRequestView(
-                        self._support,
-                        user_id=actor.user_id,
-                        github_user_id=github_user_id,
-                        github_login=github_login,
-                        organization=organization,
-                        actor_factory=self._actor_factory,
-                        send_request=self._send_org_invite_request,
-                    ),
-                    ephemeral=True,
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
+        await self._store.save_profile(
+            guild_id=self._guild_id,
+            user_id=actor.user_id,
+            github_user_id=existing.github_user_id if existing is not None else None,
+            github_username=existing.github_username if existing is not None else None,
+            github_verified=existing.github_verified if existing is not None else False,
+            automatic_pings="automatic_pings" in selected_pings,
+            notify_pr_reviews="notify_pr_reviews" in selected_pings,
+            notify_pr_review_comments="notify_pr_review_comments" in selected_pings,
+            notify_author_pushes="notify_author_pushes" in selected_pings,
+            updated_at=self._clock(),
+        )
 
 
 class NewTicketModal(_DashboardModal):
@@ -915,10 +1192,8 @@ class GitHubTicketsDashboard(_DashboardView):
         actor_factory: ActorFactory,
         member_lookup: MemberLookup,
         member_actor_factory: MemberActorFactory,
-        resolve_github_user: ResolveGitHubUser,
+        start_device_flow: StartDeviceFlow,
         clock: Callable[[], datetime] = _utc_now,
-        check_org_invite_eligibility: CheckOrgInviteEligibility | None = None,
-        send_org_invite_request: SendOrgInviteRequest | None = None,
     ) -> None:
         super().__init__()
         self._support = support
@@ -927,12 +1202,15 @@ class GitHubTicketsDashboard(_DashboardView):
         self._actor_factory = actor_factory
         self._member_lookup = member_lookup
         self._member_actor_factory = member_actor_factory
-        self._resolve_github_user = resolve_github_user
+        self._start_device_flow = start_device_flow
         self._clock = clock
-        self._check_org_invite_eligibility = check_org_invite_eligibility
-        self._send_org_invite_request = send_org_invite_request
         for label, style, callback in (
-            (presentation.EDIT_PROFILE, discord.ButtonStyle.secondary, self._edit_profile),
+            (presentation.LINK_GITHUB, discord.ButtonStyle.primary, self._link_github),
+            (
+                presentation.PING_SETTINGS,
+                discord.ButtonStyle.secondary,
+                self._edit_profile,
+            ),
             (
                 presentation.BROWSE_TEAMS,
                 discord.ButtonStyle.secondary,
@@ -960,6 +1238,9 @@ class GitHubTicketsDashboard(_DashboardView):
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
+    async def _link_github(self, interaction: discord.Interaction) -> None:
+        await self._start_device_flow(interaction)
+
     async def _edit_profile(self, interaction: discord.Interaction) -> None:
         actor = self._actor_factory(interaction)
         profile = await self._store.get_profile(self._guild_id, actor.user_id)
@@ -970,10 +1251,7 @@ class GitHubTicketsDashboard(_DashboardView):
                 guild_id=self._guild_id,
                 profile=profile,
                 actor_factory=self._actor_factory,
-                resolve_github_user=self._resolve_github_user,
                 clock=self._clock,
-                check_org_invite_eligibility=self._check_org_invite_eligibility,
-                send_org_invite_request=self._send_org_invite_request,
             )
         )
 

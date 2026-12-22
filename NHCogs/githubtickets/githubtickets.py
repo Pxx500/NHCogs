@@ -30,6 +30,7 @@ from .credentials import (
     save_github_app_credentials,
 )
 from .dashboard import (
+    DeviceFlowManager,
     GitHubAppSetupView,
     GitHubTicketsDashboard,
     RebuildConfirmation,
@@ -41,7 +42,6 @@ from .github_app import (
     GitHubAppClient,
     GitHubAppCredentials,
     GitHubRequestError,
-    GitHubUser,
     ParentTeamNotFoundError,
     select_leaf_child_teams,
 )
@@ -115,6 +115,7 @@ class GitHubTickets(commands.Cog):
             report_ticket_error=self._report_deadline_error,
         )
         self._startup_task: asyncio.Task[None] | None = None
+        self._device_flows = DeviceFlowManager()
         self._rebuild_lock = asyncio.Lock()
         self._stopping = False
         self._restoring_ticket_id: int | None = None
@@ -189,6 +190,7 @@ class GitHubTickets(commands.Cog):
                 pass
             except Exception:
                 pass
+        await self._device_flows.close()
         sync_service = self._github_sync
         self._github_sync = None
         if sync_service is not None:
@@ -318,20 +320,9 @@ class GitHubTickets(commands.Cog):
             return False
         return self._actor_for_member(guild_id, member).can_participate
 
-    async def _resolve_github_user(
-        self, login: str
-    ) -> tuple[str, GitHubUser | None]:
+    async def _get_github_client(self) -> GitHubAppClient | None:
         await self._ensure_github_runtime(start_loops=True)
-        client = self._github_client
-        if client is None:
-            return "unconfigured", None
-        try:
-            user = await client.get_user(login)
-        except GitHubRequestError:
-            return "unavailable", None
-        if user is None:
-            return "not_found", None
-        return "ok", user
+        return self._github_client
 
     async def _check_org_invite_eligibility(
         self,
@@ -706,12 +697,23 @@ class GitHubTickets(commands.Cog):
             member_actor_factory=lambda member: self._actor_for_member(
                 guild_id, member
             ),
-            resolve_github_user=self._resolve_github_user,
-            check_org_invite_eligibility=lambda user_id, gh_id, gh_login: (
-                self._check_org_invite_eligibility(guild_id, user_id, gh_id, gh_login)
-            ),
-            send_org_invite_request=lambda user_id, gh_id, gh_login, org: (
-                self._send_org_invite_request(guild_id, user_id, gh_id, gh_login, org)
+            start_device_flow=lambda flow_interaction: self._device_flows.start(
+                flow_interaction,
+                guild_id=guild_id,
+                store=self.store,
+                support=self.support,
+                actor_factory=self._actor_from_interaction,
+                get_github_client=self._get_github_client,
+                check_org_invite_eligibility=lambda user_id, gh_id, gh_login: (
+                    self._check_org_invite_eligibility(
+                        guild_id, user_id, gh_id, gh_login
+                    )
+                ),
+                send_org_invite_request=lambda user_id, gh_id, gh_login, org: (
+                    self._send_org_invite_request(
+                        guild_id, user_id, gh_id, gh_login, org
+                    )
+                ),
             ),
         ).send(interaction)
 

@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import importlib
 import sys
 import types
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -23,6 +24,7 @@ def _install_discord_stub():
         primary = "primary"
         secondary = "secondary"
         danger = "danger"
+        link = "link"
 
     class AllowedMentions:
         def __init__(self, *, everyone=True, users=True, roles=True, replied_user=True):
@@ -46,9 +48,16 @@ def _install_discord_stub():
         def __init__(self, *, timeout=180):
             self.timeout = timeout
             self.children = []
+            self._finished = False
 
         def add_item(self, item):
             self.children.append(item)
+
+        def stop(self):
+            self._finished = True
+
+        def is_finished(self):
+            return self._finished
 
     class Modal(View):
         def __init__(self, *, title, timeout=None, custom_id=None):
@@ -57,10 +66,11 @@ def _install_discord_stub():
             self.custom_id = custom_id
 
     class Button(Item):
-        def __init__(self, *, label, style, disabled=False):
+        def __init__(self, *, label=None, style=None, disabled=False, url=None):
             self.label = label
             self.style = style
             self.disabled = disabled
+            self.url = url
             self.callback = None
 
     class Label(Item):
@@ -231,11 +241,16 @@ class FakeResponse:
 
 
 class FakeInteraction:
-    def __init__(self):
+    def __init__(self, user_id=10):
+        self.user = types.SimpleNamespace(id=user_id)
         self.response = FakeResponse()
         self.client = types.SimpleNamespace()
-        self.followup = types.SimpleNamespace(send=mock.AsyncMock())
+        self.followup = types.SimpleNamespace(
+            send=mock.AsyncMock(return_value=types.SimpleNamespace(id=555)),
+            edit_message=mock.AsyncMock(),
+        )
         self.guild_id = 100
+        self.channel_id = 200
         self.deleted_original_responses = 0
         self.original_edits = []
 
@@ -276,6 +291,45 @@ class FakeStore:
         if self.save_error is not None:
             raise self.save_error
         self.save_calls.append(kwargs)
+        profile = models.Profile(
+            guild_id=kwargs["guild_id"],
+            user_id=kwargs["user_id"],
+            github_user_id=kwargs["github_user_id"],
+            github_username=kwargs["github_username"],
+            automatic_pings=kwargs["automatic_pings"],
+            updated_at=kwargs["updated_at"],
+            notify_pr_reviews=kwargs.get("notify_pr_reviews", True),
+            notify_pr_review_comments=kwargs.get("notify_pr_review_comments", True),
+            notify_author_pushes=kwargs.get("notify_author_pushes", True),
+            github_verified=kwargs.get("github_verified", False),
+        )
+        if profile.github_username is None and not profile.automatic_pings:
+            self.profiles.pop((profile.guild_id, profile.user_id), None)
+            return None
+        self.profiles[(profile.guild_id, profile.user_id)] = profile
+        return profile
+
+    async def link_verified_github_account(self, **kwargs):
+        if self.save_error is not None:
+            raise self.save_error
+        self.save_calls.append({**kwargs, "github_verified": True})
+        existing = self.profiles.get((kwargs["guild_id"], kwargs["user_id"]))
+        profile = models.Profile(
+            guild_id=kwargs["guild_id"],
+            user_id=kwargs["user_id"],
+            github_user_id=kwargs["github_user_id"],
+            github_username=kwargs["github_username"],
+            automatic_pings=existing.automatic_pings if existing else False,
+            updated_at=kwargs["updated_at"],
+            notify_pr_reviews=existing.notify_pr_reviews if existing else True,
+            notify_pr_review_comments=(
+                existing.notify_pr_review_comments if existing else True
+            ),
+            notify_author_pushes=existing.notify_author_pushes if existing else True,
+            github_verified=True,
+        )
+        self.profiles[(profile.guild_id, profile.user_id)] = profile
+        return profile
 
     async def list_teams_for_profile(self, guild_id, profile, *, include_excluded=False):
         del include_excluded
@@ -296,7 +350,7 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
         *,
         guild=None,
         member_actor_factory=None,
-        resolve_github_user=None,
+        start_device_flow=None,
     ):
         store = store or FakeStore()
         actor = coordinator.TicketActor(10, True, False)
@@ -305,8 +359,8 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
             lambda member: coordinator.TicketActor(member.id, True, False)
         )
 
-        async def default_resolve(login):
-            return "ok", github_app_module.GitHubUser(9001, login)
+        async def default_start(_interaction):
+            return None
 
         view = dashboard_module.GitHubTicketsDashboard(
             store,
@@ -315,7 +369,7 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
             member_lookup=guild.get_member,
             actor_factory=lambda _interaction: actor,
             member_actor_factory=member_actor_factory,
-            resolve_github_user=resolve_github_user or default_resolve,
+            start_device_flow=start_device_flow or default_start,
             clock=lambda: datetime(2026, 8, 26, 12, 0, tzinfo=timezone.utc),
         )
         return view, store, actor
@@ -355,12 +409,14 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             [child.label for child in view.children],
             [
-                "Edit Profile",
+                "Link GitHub",
+                "Ping Settings",
                 "Browse Teams",
                 "Find by GitHub username",
                 "Clear Profile",
             ],
         )
+        self.assertEqual(view.children[0].style, discord.ButtonStyle.primary)
 
     async def test_github_username_lookup_returns_only_cached_participants_without_pinging(self):
         now = datetime(2026, 8, 26, 12, 0, tzinfo=timezone.utc)
@@ -384,7 +440,7 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
             ),
         )
         open_interaction = FakeInteraction()
-        await view.children[2].callback(open_interaction)
+        await view.children[3].callback(open_interaction)
         modal = open_interaction.response.modals[0]
         modal.github_username.value = "nov"
         submit_interaction = FakeInteraction()
@@ -398,31 +454,30 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
     async def test_github_username_lookup_reports_no_profile(self):
         view, _store, _actor = self.make_dashboard()
         open_interaction = FakeInteraction()
-        await view.children[2].callback(open_interaction)
+        await view.children[3].callback(open_interaction)
         modal = open_interaction.response.modals[0]
         modal.github_username.value = "missing"
         submit_interaction = FakeInteraction()
         await modal.on_submit(submit_interaction)
         self.assertEqual(submit_interaction.response.messages[0][0], "No profile")
 
-    async def test_edit_profile_modal_resolves_github_user_and_saves_silently(self):
+    async def test_ping_settings_modal_preserves_verified_github_link_without_api_call(self):
         now = datetime(2026, 8, 26, 12, 0, tzinfo=timezone.utc)
         store = FakeStore()
-        store.profiles[(100, 10)] = models.Profile(100, 10, 501, "OldName", False, now)
-
-        async def resolve(login):
-            return "ok", github_app_module.GitHubUser(777, f"{login}-canonical")
-
-        view, _store, _actor = self.make_dashboard(store, resolve_github_user=resolve)
-        open_interaction = FakeInteraction()
-        await view.children[0].callback(open_interaction)
-        modal = open_interaction.response.modals[0]
-        self.assertEqual(
-            [child.text for child in modal.children],
-            ["GitHub username", "Ping notifications"],
+        store.profiles[(100, 10)] = models.Profile(
+            100, 10, 501, "OldName", False, now, github_verified=True
         )
+        view, _store, _actor = self.make_dashboard(store)
+        open_interaction = FakeInteraction()
+        await view.children[1].callback(open_interaction)
+        modal = open_interaction.response.modals[0]
+        self.assertEqual(modal.title, "Ping Settings")
+        self.assertEqual([child.text for child in modal.children], ["Ping notifications"])
 
-        modal.github_username.value = "https://github.com/Pxx500/"
+        # Simulate concurrent Device Flow verification completing before submit.
+        store.profiles[(100, 10)] = models.Profile(
+            100, 10, 777, "VerifiedName", False, now, github_verified=True
+        )
         modal.ping_preferences.values = [
             "automatic_pings",
             "notify_pr_reviews",
@@ -440,7 +495,8 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
                     "guild_id": 100,
                     "user_id": 10,
                     "github_user_id": 777,
-                    "github_username": "Pxx500-canonical",
+                    "github_username": "VerifiedName",
+                    "github_verified": True,
                     "automatic_pings": True,
                     "notify_pr_reviews": True,
                     "notify_pr_review_comments": False,
@@ -450,50 +506,161 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
             ],
         )
 
-    async def test_edit_profile_validates_username_not_found_and_duplicate_binding(self):
+    async def test_device_flow_links_account_and_offers_org_invite(self):
+        now = datetime(2026, 8, 26, 12, 0, tzinfo=timezone.utc)
         store = FakeStore()
-
-        async def not_found(_login):
-            return "not_found", None
-
-        view, _store, _actor = self.make_dashboard(store, resolve_github_user=not_found)
-        open_interaction = FakeInteraction()
-        await view.children[0].callback(open_interaction)
-        modal = open_interaction.response.modals[0]
-
-        modal.github_username.value = "-bad-user"
-        bad_submit = FakeInteraction()
-        await modal.on_submit(bad_submit)
-        self.assertEqual(
-            bad_submit.response.messages[0][0],
-            "Enter a valid GitHub username or profile link",
+        manager = dashboard_module.DeviceFlowManager()
+        session = github_app_module.DeviceFlowSession(
+            device_code="dev-code",
+            user_code="WXYZ-1234",
+            verification_uri="https://github.com/login/device",
+            expires_at=now + timedelta(minutes=15),
+            interval_seconds=5,
         )
+        polls = [
+            github_app_module.DeviceFlowPollResult("pending", interval_seconds=5),
+            github_app_module.DeviceFlowPollResult("pending", interval_seconds=10),
+            github_app_module.DeviceFlowPollResult("authorized", access_token="ghu_ok"),
+        ]
+        sleep_calls = []
 
-        modal.github_username.value = "ghost-user"
-        missing_submit = FakeInteraction()
-        await modal.on_submit(missing_submit)
-        self.assertEqual(
-            missing_submit.followup.send.await_args.args[0],
-            "GitHub couldn't find a user with that username",
-        )
+        async def fake_sleep(seconds):
+            sleep_calls.append(seconds)
 
-        store.save_error = models.GitHubAccountAlreadyLinked("777")
-        view2, _store2, _actor2 = self.make_dashboard(store)
-        open2 = FakeInteraction()
-        await view2.children[0].callback(open2)
-        modal2 = open2.response.modals[0]
-        modal2.github_username.value = "taken-user"
-        dup_submit = FakeInteraction()
-        await modal2.on_submit(dup_submit)
-        self.assertEqual(
-            dup_submit.followup.send.await_args.args[0],
-            "That GitHub account is already linked to another developer profile",
+        client = mock.Mock()
+        client.start_device_flow = mock.AsyncMock(return_value=session)
+        client.poll_device_flow_token = mock.AsyncMock(side_effect=polls)
+        client.get_authenticated_user = mock.AsyncMock(
+            return_value=github_app_module.GitHubUser(777, "octocat")
         )
+        invite_check = mock.AsyncMock(return_value="GTNewHorizons")
+        invite_send = mock.AsyncMock(return_value="invite sent")
+
+        interaction = FakeInteraction()
+        await manager.start(
+            interaction,
+            guild_id=100,
+            store=store,
+            support=mock.Mock(report_operational_error=mock.AsyncMock()),
+            actor_factory=lambda _i: coordinator.TicketActor(10, True, False),
+            get_github_client=mock.AsyncMock(return_value=client),
+            clock=lambda: now,
+            check_org_invite_eligibility=invite_check,
+            send_org_invite_request=invite_send,
+            sleep=fake_sleep,
+        )
+        self.assertEqual(interaction.response.defer_calls, 1)
+        prompt_text = interaction.followup.send.await_args.args[0]
+        prompt_view = interaction.followup.send.await_args.kwargs["view"]
+        self.assertIn("WXYZ-1234", prompt_text)
+        self.assertEqual(prompt_view.children[0].label, "Open GitHub")
+        self.assertEqual(prompt_view.children[0].style, discord.ButtonStyle.link)
+        self.assertEqual(prompt_view.children[0].url, "https://github.com/login/device")
+        self.assertEqual(prompt_view.children[1].label, "Cancel")
+
+        task = manager._tasks[(100, 10)]
+        await task
+        self.assertEqual(sleep_calls, [5, 5, 10])
+        self.assertEqual(store.profiles[(100, 10)].github_user_id, 777)
+        self.assertEqual(store.profiles[(100, 10)].github_username, "octocat")
+        self.assertTrue(store.profiles[(100, 10)].github_verified)
+        edit_kwargs = interaction.followup.edit_message.await_args.kwargs
+        self.assertIn("octocat", edit_kwargs["content"])
+        self.assertIn("GTNewHorizons", edit_kwargs["content"])
+        self.assertIsInstance(edit_kwargs["view"], dashboard_module.OrgInviteRequestView)
+
+    async def test_device_flow_cancel_restart_denied_expired_and_already_linked(self):
+        now = datetime(2026, 8, 26, 12, 0, tzinfo=timezone.utc)
+        support = mock.Mock(report_operational_error=mock.AsyncMock())
+
+        def actor_fn(_i):
+            return coordinator.TicketActor(10, True, False)
+
+        # Cancel stops polling and edits message.
+        manager = dashboard_module.DeviceFlowManager()
+        session = github_app_module.DeviceFlowSession(
+            "d1", "CODE-1", "https://github.com/login/device", now + timedelta(minutes=15), 5
+        )
+        client = mock.Mock(
+            start_device_flow=mock.AsyncMock(return_value=session),
+            poll_device_flow_token=mock.AsyncMock(
+                return_value=github_app_module.DeviceFlowPollResult("pending", interval_seconds=5)
+            ),
+        )
+        started = asyncio.Event()
+
+        async def blocking_sleep(_seconds):
+            started.set()
+            await asyncio.sleep(60)
+
+        i1 = FakeInteraction()
+        await manager.start(
+            i1, guild_id=100, store=FakeStore(), support=support, actor_factory=actor_fn,
+            get_github_client=mock.AsyncMock(return_value=client), clock=lambda: now, sleep=blocking_sleep,
+        )
+        await started.wait()
+        view = i1.followup.send.await_args.kwargs["view"]
+        cancel_i = FakeInteraction()
+        await view.children[1].callback(cancel_i)
+        self.assertEqual(cancel_i.response.edits[0]["content"], "GitHub verification cancelled")
+        self.assertIsNone(cancel_i.response.edits[0]["view"])
+        self.assertNotIn((100, 10), manager._tasks)
+
+        # Restart cancels previous flow for same (guild_id, user_id), close() cancels all.
+        started2 = asyncio.Event()
+
+        async def sleep2(_seconds):
+            started2.set()
+            await asyncio.sleep(60)
+
+        await manager.start(
+            FakeInteraction(), guild_id=100, store=FakeStore(), support=support, actor_factory=actor_fn,
+            get_github_client=mock.AsyncMock(return_value=client), clock=lambda: now, sleep=sleep2,
+        )
+        await started2.wait()
+        first_task = manager._tasks[(100, 10)]
+        await manager.start(
+            FakeInteraction(), guild_id=100, store=FakeStore(), support=support, actor_factory=actor_fn,
+            get_github_client=mock.AsyncMock(return_value=client), clock=lambda: now, sleep=sleep2,
+        )
+        self.assertTrue(first_task.cancelled())
+        second_task = manager._tasks[(100, 10)]
+        await manager.close()
+        self.assertTrue(second_task.cancelled())
+        self.assertEqual(manager._tasks, {})
+
+        # Denied / expired / already linked
+        for poll_result, save_err, expected in (
+            (github_app_module.DeviceFlowPollResult("denied"), None, "cancelled on GitHub"),
+            (github_app_module.DeviceFlowPollResult("expired"), None, "expired"),
+            (
+                github_app_module.DeviceFlowPollResult("authorized", access_token="t"),
+                models.GitHubAccountAlreadyLinked("777"),
+                "already linked",
+            ),
+        ):
+            st = FakeStore()
+            st.save_error = save_err
+            cli = mock.Mock(
+                start_device_flow=mock.AsyncMock(return_value=session),
+                poll_device_flow_token=mock.AsyncMock(return_value=poll_result),
+                get_authenticated_user=mock.AsyncMock(
+                    return_value=github_app_module.GitHubUser(777, "octocat")
+                ),
+            )
+            inter = FakeInteraction()
+            await manager.start(
+                inter, guild_id=100, store=st, support=support, actor_factory=actor_fn,
+                get_github_client=mock.AsyncMock(return_value=cli), clock=lambda: now,
+                sleep=lambda _s: asyncio.sleep(0),
+            )
+            await manager._tasks[(100, 10)]
+            self.assertIn(expected, inter.followup.edit_message.await_args.kwargs["content"])
 
     async def test_clear_profile_uses_one_button_confirmation_and_clears_silently(self):
         view, store, _actor = self.make_dashboard()
         open_interaction = FakeInteraction()
-        await view.children[3].callback(open_interaction)
+        await view.children[4].callback(open_interaction)
         content, kwargs = open_interaction.response.messages[0]
         self.assertEqual(content, "Are you sure?")
         confirmation = kwargs["view"]
@@ -508,7 +675,7 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
         now = datetime(2026, 8, 26, 12, 0, tzinfo=timezone.utc)
         view, store, _actor = self.make_dashboard()
         empty_interaction = FakeInteraction()
-        await view.children[1].callback(empty_interaction)
+        await view.children[2].callback(empty_interaction)
         self.assertEqual(
             empty_interaction.followup.send.await_args.args[0],
             "No review teams synced",
@@ -525,7 +692,7 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
         )
         view2, _s, _a = self.make_dashboard(store, guild=guild)
         browse_interaction = FakeInteraction()
-        await view2.children[1].callback(browse_interaction)
+        await view2.children[2].callback(browse_interaction)
         browser = browse_interaction.original_edits[0]["view"]
         browser.team_select.values = ["1"]
         select_interaction = FakeInteraction()
@@ -542,7 +709,9 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
     async def test_developer_profile_helper_shows_synced_teams_and_embed_fallback(self):
         now = datetime(2026, 8, 26, 12, 0, tzinfo=timezone.utc)
         store = FakeStore()
-        store.profiles[(100, 10)] = models.Profile(100, 10, 501, "mira", True, now)
+        store.profiles[(100, 10)] = models.Profile(
+            100, 10, 501, "mira", True, now, github_verified=True
+        )
         store.profile_teams[(100, 10)] = (
             models.ReviewTeam(1, 100, "rendering-review", "Rendering Review", False, now),
         )
@@ -553,6 +722,19 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             interaction.original_edits[0]["content"],
             "<@10> | mira\nRendering Review",
+        )
+
+        # Unverified profile shows (unverified).
+        store.profiles[(100, 10)] = models.Profile(
+            100, 10, 501, "mira", True, now, github_verified=False
+        )
+        unverified_interaction = FakeInteraction()
+        await dashboard_module.send_developer_profile(
+            unverified_interaction, store, guild_id=100, user_id=10
+        )
+        self.assertEqual(
+            unverified_interaction.original_edits[0]["content"],
+            "<@10> | mira (unverified)\nRendering Review",
         )
 
         # Long content switches to an embed.

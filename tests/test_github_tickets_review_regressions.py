@@ -667,18 +667,16 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                         github_username="DevA",
                         automatic_pings=True,
                         updated_at=now,
+                        github_verified=True,
                     )
-                    resolver = mock.AsyncMock(return_value=("unavailable", None))
                     modal = mods.dashboard.EditProfileModal(
                         store,
                         FakeSupport(),
                         guild_id=1,
                         profile=saved,
                         actor_factory=lambda _i: mods.coordinator.TicketActor(101, True, False),
-                        resolve_github_user=resolver,
                         clock=lambda: now,
                     )
-                    modal.github_username.value = "deva"
                     modal.ping_preferences.values = [
                         "notify_pr_reviews",
                         "notify_pr_review_comments",
@@ -691,11 +689,11 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                         followup=SimpleNamespace(send=mock.AsyncMock()),
                     )
                     await modal.on_submit(interaction)
-                    resolver.assert_not_awaited()
                     updated = await store.get_profile(1, 101)
                     assert updated is not None
                     self.assertFalse(updated.automatic_pings)
                     self.assertEqual(updated.github_user_id, 801)
+                    self.assertTrue(updated.github_verified)
                 finally:
                     store.close()
 

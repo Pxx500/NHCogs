@@ -28,6 +28,7 @@ Configure the GitHub App with these permissions:
 - **Issues**: Read & write (apply and remove the `Discord Ticket` label, add and remove assignees, read issue timelines)
 - **Members**: Read-only (list organization teams and team members)
 - **Webhooks**: Disabled
+- **Enable Device Flow**: Enabled (under **General → Identifying and authorizing users**, required for **Link GitHub** account verification in `/developerprofile`)
 
 Then run `[p]githubtickets setupapp` as the bot owner and click **Configure GitHub App** to enter the **Organization**, **App ID**, **Installation ID**, and the full contents of the downloaded `.pem` private key inside an ephemeral Discord modal. The bot verifies the credentials against GitHub before saving them (no filesystem access required) and immediately starts syncing. You can also clear stored credentials from the same panel.
 
@@ -66,7 +67,7 @@ Configure at least one participant role, the ticket channel, and the GitHub App 
 
 ## Upgrade note
 
-Upgrading from the earlier category-based schema (v1/v2) performs a clean one-time reset of legacy categories and active tickets while preserving existing developer profiles. Linked GitHub usernames are backfilled with numeric GitHub user IDs during team synchronization or when members save their profile.
+Upgrading from the earlier category-based schema (v1/v2) performs a clean one-time reset of legacy categories and active tickets while preserving existing developer profiles. Linked GitHub usernames are backfilled with numeric GitHub user IDs during team synchronization. Upgrading from schema v4 to v5 adds a `github_verified` flag defaulting to `0` so existing profiles continue working as unverified until their owners verify them with **Link GitHub**.
 
 ## Application commands
 
@@ -95,12 +96,12 @@ The available ping behaviors are:
 
 Opens an ephemeral dashboard where a participant can:
 
-- Link or edit their GitHub username (accepts a username, `@username`, or `https://github.com/<username>` URL, verified through the GitHub API and bound to the numeric GitHub user ID so renames stay synchronized and one GitHub account cannot be linked to two Discord members in the same server). If an invite channel is configured and the linked account is not yet a member of the configured GitHub organization, the bot offers an optional ephemeral button to request an organization invite from moderators
-- Customize ping notifications (multi-select for automatic review assignments, PR approvals and change requests, PR review comments, and author pushes on claimed PRs)
+- **Link GitHub** to verify and link their GitHub account through GitHub App Device Flow (the bot shows a short one-time code and an **Open GitHub** link button, then binds the authenticated account's numeric GitHub user ID once approved on GitHub). Existing unverified profiles from before schema v5 remain intact and are shown as `(unverified)` until verified. When a user verifies ownership of a GitHub account that is currently linked to an unverified profile on the same server, the verified link automatically reclaims that GitHub account (removing the old profile if its automatic pings are disabled, or clearing only its GitHub fields otherwise, and clearing pending invite requests for that account). Verified links cannot be reclaimed. If an invite channel is configured and the verified account is not yet a member of the configured GitHub organization, the bot offers an optional ephemeral button to request an organization invite from moderators
+- **Ping Settings** to customize ping notifications (multi-select for automatic review assignments, PR approvals and change requests, PR review comments, and author pushes on claimed PRs) without altering the linked GitHub account
 - View their synced GitHub review teams
-- Browse synced review teams and their linked Discord members
-- Find Discord members by GitHub username using flexible matching (handles `@` prefixes, GitHub profile URLs, prefix/substring matches, and close typos)
-- Clear their profile after confirmation (saving an empty profile removes its stored row)
+- **Browse Teams** to browse synced review teams and their linked Discord members
+- **Find by GitHub username** to find Discord members by GitHub username using flexible matching (handles `@` prefixes, GitHub profile URLs, prefix/substring matches, and close typos)
+- **Clear Profile** to remove their profile after confirmation (saving an empty profile removes its stored row)
 
 ### View another developer profile
 

@@ -830,3 +830,209 @@ class GitHubTicketsStoreTests(unittest.IsolatedAsyncioTestCase):
             ):
                 sys.modules.pop(name, None)
             sys.modules.update(saved_modules)
+
+    async def test_v4_to_v5_migration_preserves_profiles_as_unverified_and_round_trips_cache(self):
+        with closing(sqlite3.connect(self.path)) as connection:
+            connection.row_factory = sqlite3.Row
+            for migration in store_module.MIGRATIONS[:4]:
+                migration(connection)
+            connection.execute("PRAGMA user_version = 4")
+            connection.execute(
+                """
+                INSERT INTO profiles (
+                    guild_id, user_id, github_user_id, github_username,
+                    automatic_pings, updated_at,
+                    notify_pr_reviews, notify_pr_review_comments, notify_author_pushes
+                ) VALUES (10, 100, 501, 'legacy-dev', 1, ?, 1, 0, 1)
+                """,
+                (self.now.isoformat(),),
+            )
+            connection.commit()
+
+        await self.store.initialize()
+        migrated = await self.store.get_profile(10, 100)
+        self.assertIsNotNone(migrated)
+        assert migrated is not None
+        self.assertFalse(migrated.github_verified)
+        self.assertEqual(migrated.github_user_id, 501)
+        self.assertEqual(migrated.github_username, "legacy-dev")
+        self.assertTrue(migrated.automatic_pings)
+        self.assertTrue(migrated.notify_pr_reviews)
+        self.assertFalse(migrated.notify_pr_review_comments)
+        self.assertTrue(migrated.notify_author_pushes)
+
+        packed = self.store._pack_profile(migrated)
+        self.assertEqual(self.store._unpack_profile(packed), migrated)
+
+        verified = await self.store.link_verified_github_account(
+            guild_id=10,
+            user_id=100,
+            github_user_id=501,
+            github_username="legacy-dev",
+            updated_at=self.now + timedelta(minutes=1),
+        )
+        self.assertTrue(verified.github_verified)
+        self.assertEqual(self.store._unpack_profile(self.store._pack_profile(verified)), verified)
+
+        reloaded = store_module.GitHubTicketsStore(self.path)
+        self.addCleanup(reloaded.close)
+        await reloaded.initialize()
+        loaded = await reloaded.get_profile(10, 100)
+        self.assertIsNotNone(loaded)
+        assert loaded is not None
+        self.assertTrue(loaded.github_verified)
+
+    async def test_verified_reclaim_deletes_inactive_unverified_and_blocks_steal(self):
+        await self.store.initialize()
+        await self.store.save_profile(
+            guild_id=10,
+            user_id=1,
+            github_user_id=7001,
+            github_username="alice",
+            automatic_pings=False,
+            updated_at=self.now,
+            github_verified=False,
+        )
+        await self.store.record_org_invite_request(10, 1, 7001, "alice", self.now)
+
+        with self.assertRaises(models.GitHubAccountAlreadyLinked):
+            await self.store.save_profile(
+                guild_id=10,
+                user_id=2,
+                github_user_id=7001,
+                github_username="alice",
+                automatic_pings=False,
+                updated_at=self.now + timedelta(seconds=5),
+                github_verified=False,
+            )
+
+        await self.store.save_profile(
+            guild_id=10,
+            user_id=2,
+            github_user_id=None,
+            github_username=None,
+            automatic_pings=True,
+            notify_pr_reviews=False,
+            notify_pr_review_comments=True,
+            notify_author_pushes=False,
+            updated_at=self.now,
+        )
+        reclaimed_b = await self.store.link_verified_github_account(
+            guild_id=10,
+            user_id=2,
+            github_user_id=7001,
+            github_username="alice",
+            updated_at=self.now + timedelta(seconds=10),
+        )
+        self.assertTrue(reclaimed_b.github_verified)
+        self.assertEqual(
+            (
+                reclaimed_b.automatic_pings,
+                reclaimed_b.notify_pr_reviews,
+                reclaimed_b.notify_pr_review_comments,
+                reclaimed_b.notify_author_pushes,
+            ),
+            (True, False, True, False),
+        )
+        self.assertIsNone(await self.store.get_profile(10, 1))
+        self.assertNotIn((10, 1), self.store._profiles_cache)
+        self.assertNotIn((10, 1), self.store._coord.snapshot["profiles"])
+        self.assertFalse(await self.store.has_org_invite_request(10, 1, 7001))
+
+        with self.assertRaises(models.GitHubAccountAlreadyLinked):
+            await self.store.link_verified_github_account(
+                guild_id=10,
+                user_id=3,
+                github_user_id=7001,
+                github_username="alice",
+                updated_at=self.now + timedelta(seconds=20),
+            )
+        still_b = await self.store.get_profile(10, 2)
+        assert still_b is not None
+        self.assertTrue(still_b.github_verified)
+
+    async def test_verified_reclaim_clears_github_fields_keeping_active_ping_prefs(self):
+        await self.store.initialize()
+        await self.store.save_profile(
+            guild_id=10,
+            user_id=10,
+            github_user_id=7002,
+            github_username="bob",
+            automatic_pings=True,
+            notify_pr_reviews=False,
+            notify_pr_review_comments=True,
+            notify_author_pushes=False,
+            updated_at=self.now,
+            github_verified=False,
+        )
+        await self.store.record_org_invite_request(10, 10, 7002, "bob", self.now)
+
+        new_owner = await self.store.link_verified_github_account(
+            guild_id=10,
+            user_id=11,
+            github_user_id=7002,
+            github_username="bob-real",
+            updated_at=self.now + timedelta(seconds=30),
+        )
+        self.assertTrue(new_owner.github_verified)
+        self.assertEqual(
+            (
+                new_owner.automatic_pings,
+                new_owner.notify_pr_reviews,
+                new_owner.notify_pr_review_comments,
+                new_owner.notify_author_pushes,
+            ),
+            (False, True, True, True),
+        )
+        cleared = await self.store.get_profile(10, 10)
+        assert cleared is not None
+        self.assertEqual(
+            (cleared.github_user_id, cleared.github_username, cleared.github_verified),
+            (None, None, False),
+        )
+        self.assertEqual(
+            (
+                cleared.automatic_pings,
+                cleared.notify_pr_reviews,
+                cleared.notify_pr_review_comments,
+                cleared.notify_author_pushes,
+            ),
+            (True, False, True, False),
+        )
+        self.assertFalse(await self.store.has_org_invite_request(10, 10, 7002))
+        self.assertIsNone(self.store._profiles_cache[(10, 10)].github_user_id)
+        snap = self.store._unpack_profile(self.store._coord.snapshot["profiles"][(10, 10)])
+        self.assertIsNone(snap.github_user_id)
+
+        unlinked = await self.store.save_profile(
+            guild_id=10,
+            user_id=10,
+            github_user_id=7002,
+            github_username="   ",
+            automatic_pings=True,
+            updated_at=self.now + timedelta(seconds=40),
+            github_verified=True,
+        )
+        assert unlinked is not None
+        self.assertFalse(unlinked.github_verified)
+        self.assertIsNone(unlinked.github_user_id)
+
+        # Legacy unverified login-only profile (github_user_id=None) is also reclaimed.
+        await self.store.save_profile(
+            guild_id=10,
+            user_id=20,
+            github_user_id=None,
+            github_username="LegacyUser",
+            automatic_pings=False,
+            updated_at=self.now,
+            github_verified=False,
+        )
+        claimed_legacy = await self.store.link_verified_github_account(
+            guild_id=10,
+            user_id=21,
+            github_user_id=7003,
+            github_username="legacyuser",
+            updated_at=self.now + timedelta(seconds=50),
+        )
+        self.assertTrue(claimed_legacy.github_verified)
+        self.assertIsNone(await self.store.get_profile(10, 20))
