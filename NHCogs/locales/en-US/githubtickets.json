@@ -142,7 +142,7 @@
   "onboarding.backfill_running": "Sending onboarding DMs to {count} participants",
   "onboarding.backfill_skip": "Skip",
   "onboarding.disabled": "Onboarding DMs disabled",
-  "onboarding.dm_intro": "You now have access to GitHub Tickets on {guild}. Verify your GitHub account and choose your ping notifications below, or message me here anytime to open the DM menu",
+  "onboarding.dm_intro": "You now have access to GitHub Tickets on {guild}. Verify your GitHub account and choose your ping notifications below. You can return here anytime by messaging me in DMs or running `/developerprofile` on the server",
   "onboarding.enabled": "Onboarding DMs enabled",
   "onboarding.incomplete_cache": "Onboarding DMs enabled. The server member list is not fully loaded yet, so existing participants could not be checked",
   "onboarding.status": "Onboarding DMs: {status}\nChange it with `{prefix}githubtickets onboardingdm <on|off>`",

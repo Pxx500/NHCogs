@@ -544,9 +544,15 @@ class GitHubTicketsDMOnboardingTests(unittest.IsolatedAsyncioTestCase):
             sent_args = member.send.await_args
             self.assertIn("Alpha Guild", sent_args.args[0])
             self.assertIn("Developer Profile", sent_args.args[0])
+            self.assertIn("/developerprofile", sent_args.args[0])
+            self.assertEqual(
+                sent_args.args[0].splitlines()[0],
+                "You now have access to GitHub Tickets on Alpha Guild. Verify your GitHub account and choose your ping notifications below. You can return here anytime by messaging me in DMs or running `/developerprofile` on the server",
+            )
             self.assertIsInstance(
                 sent_args.kwargs["view"], modules.dashboard.GitHubTicketsDashboard
             )
+            self.assertIsNotNone(sent_args.kwargs["view"]._dm_message)
 
             # Forbidden DM is silently ignored
             closed_member = self._make_member(
@@ -933,4 +939,137 @@ class GitHubTicketsDMOnboardingTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(
                 "2 participants do not have a verified GitHub account yet",
                 ctx.sent[-1].content,
+            )
+
+    async def test_dm_dashboard_refreshes_in_place_and_preserves_intro(self):
+        with _isolated_dm_and_tickets(self.data_path) as (modules, _dm_menu_mod, discord):
+            discord.ButtonStyle.link = "link"
+            now = datetime(2026, 8, 26, 12, 0, tzinfo=timezone.utc)
+            dev = self._make_member(10, "Dev", role_ids=(100,))
+            guild = self._make_guild(1, "Alpha Guild", (dev,))
+            cog, _bot, _support = await self._make_cog(modules, (guild,))
+            cog._participant_roles[1] = frozenset({100})
+            await cog.store.upsert_team(
+                1,
+                modules.github_app.GitHubTeam(1, "perf", "Performance Review"),
+                now,
+            )
+            session = modules.github_app.DeviceFlowSession(
+                "d1", "CODE-1", "https://github.com/login/device", now.replace(year=2030), 5
+            )
+            client = MagicMock(
+                start_device_flow=AsyncMock(return_value=session),
+                poll_device_flow_token=AsyncMock(
+                    return_value=modules.github_app.DeviceFlowPollResult(
+                        "authorized", access_token="ghu_ok"
+                    )
+                ),
+                get_authenticated_user=AsyncMock(
+                    return_value=modules.github_app.GitHubUser(777, "octocat")
+                ),
+            )
+            cog._get_github_client = AsyncMock(return_value=client)
+
+            dm_channel = SimpleNamespace(id=90)
+            dm_message = SimpleNamespace(id=500, channel=dm_channel, edit=AsyncMock())
+            dm_channel.send = AsyncMock(return_value=dm_message)
+            intro = modules.dashboard.catalog_text(
+                "githubtickets.onboarding.dm_intro", guild="Alpha Guild"
+            )
+            self.assertIn("/developerprofile", intro)
+            dashboard = cog._build_dashboard(
+                1,
+                actor_factory=cog._actor_factory_for_guild(1),
+                user_id=10,
+                guild_name="Alpha Guild",
+            )
+            returned = await dashboard.send_dm(dm_channel, 10, intro=intro)
+            self.assertIs(returned, dm_message)
+
+            # Browse Teams -> Back keeps onboarding intro.
+            browse_click = self._make_interaction(
+                dev, guild_id=None, channel_id=90, message=dm_message
+            )
+            await self._button(discord, dashboard, "Browse Teams").callback(browse_click)
+            browser = browse_click.edit_original_response.await_args.kwargs["view"]
+            back_click = self._make_interaction(
+                dev, guild_id=None, channel_id=90, message=dm_message
+            )
+            await self._button(discord, browser, "Back").callback(back_click)
+            self.assertTrue(
+                back_click.response.edit_message.await_args.kwargs["content"].startswith(
+                    f"{intro}\n\nDeveloper Profile · Alpha Guild"
+                )
+            )
+
+            # Ping Settings, Link GitHub, and Clear Profile refresh DM message in place.
+            open_ping = self._make_interaction(dev, channel_id=90, message=dm_message)
+            await self._button(discord, dashboard, "Ping Settings").callback(open_ping)
+            modal = open_ping.response.send_modal.await_args.args[0]
+            modal.ping_preferences.values = ["automatic_pings"]
+            await modal.on_submit(self._make_interaction(dev, channel_id=90))
+            edit_content = dm_message.edit.await_args.kwargs["content"]
+            self.assertTrue(edit_content.startswith(f"{intro}\n\n"))
+            self.assertIn("Pings: Automatic review assignments", edit_content)
+
+            orig_start = cog._device_flows.start
+            cog._device_flows.start = lambda flow_i, **kw: orig_start(
+                flow_i, sleep=lambda _s: asyncio.sleep(0), **kw
+            )
+            await self._button(discord, dashboard, "Link GitHub").callback(
+                self._make_interaction(dev, channel_id=90, message=dm_message)
+            )
+            await cog._device_flows._tasks[(1, 10)]
+            edit_content = dm_message.edit.await_args.kwargs["content"]
+            self.assertTrue(edit_content.startswith(f"{intro}\n\n"))
+            self.assertIn("GitHub: `octocat` (verified)", edit_content)
+            self.assertEqual(dashboard._link_button.label, "Change GitHub")
+
+            clear_open = self._make_interaction(dev, channel_id=90, message=dm_message)
+            await self._button(discord, dashboard, "Clear Profile").callback(clear_open)
+            confirm = clear_open.response.send_message.await_args.kwargs["view"]
+            await self._button(discord, confirm, "Clear Profile").callback(
+                self._make_interaction(dev, channel_id=90)
+            )
+            edit_content = dm_message.edit.await_args.kwargs["content"]
+            self.assertTrue(edit_content.startswith(f"{intro}\n\n"))
+            self.assertIn("GitHub: Not linked", edit_content)
+            self.assertEqual(dashboard._link_button.label, "Link GitHub")
+            self.assertTrue(dashboard._clear_button.disabled)
+
+    async def test_dm_guild_select_attaches_message_for_refresh(self):
+        with _isolated_dm_and_tickets(self.data_path) as (modules, _dm_menu_mod, discord):
+            dev = self._make_member(10, "Dev", role_ids=(100,))
+            guild = self._make_guild(1, "Alpha Guild", (dev,))
+            guild_b = self._make_guild(2, "Beta Guild", (dev,))
+            cog, _bot, _support = await self._make_cog(modules, (guild, guild_b))
+            cog._participant_roles[1] = frozenset({100})
+            cog._participant_roles[2] = frozenset({100})
+
+            dm_channel = SimpleNamespace(id=90)
+            picker_msg = SimpleNamespace(id=600, channel=dm_channel, edit=AsyncMock())
+            dm_channel.send = AsyncMock(return_value=picker_msg)
+            await cog.open_dm_profile_menu(dm_channel, 10, (guild, guild_b))
+            picker = dm_channel.send.await_args.kwargs["view"]
+            picker.guild_select.values = ["1"]
+            select_click = self._make_interaction(
+                dev, guild_id=None, channel_id=90, message=picker_msg
+            )
+            await picker.guild_select.callback(select_click)
+            selected_dashboard = select_click.response.edit_message.await_args.kwargs[
+                "view"
+            ]
+            self.assertIs(selected_dashboard._dm_message, picker_msg)
+
+            open_ping = self._make_interaction(dev, channel_id=90, message=picker_msg)
+            await self._button(discord, selected_dashboard, "Ping Settings").callback(
+                open_ping
+            )
+            modal = open_ping.response.send_modal.await_args.args[0]
+            modal.ping_preferences.values = ["automatic_pings", "notify_pr_reviews"]
+            await modal.on_submit(self._make_interaction(dev, channel_id=90))
+            picker_msg.edit.assert_awaited_once()
+            self.assertIn(
+                "Pings: Automatic review assignments, PR approvals and change requests",
+                picker_msg.edit.await_args.kwargs["content"],
             )

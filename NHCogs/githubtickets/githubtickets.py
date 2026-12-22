@@ -731,6 +731,7 @@ class GitHubTickets(commands.Cog):
         actor_factory: ActorFactory | None = None,
         user_id: int | None = None,
         guild_name: str | None = None,
+        intro: str | None = None,
     ) -> GitHubTicketsDashboard:
         resolved_actor_factory = actor_factory or self._actor_from_interaction
         return GitHubTicketsDashboard(
@@ -742,7 +743,7 @@ class GitHubTickets(commands.Cog):
             member_actor_factory=lambda member: self._actor_for_member(
                 guild_id, member
             ),
-            start_device_flow=lambda flow_interaction: self._device_flows.start(
+            start_device_flow=lambda flow_interaction, *, on_linked=None: self._device_flows.start(
                 flow_interaction,
                 guild_id=guild_id,
                 store=self.store,
@@ -755,11 +756,13 @@ class GitHubTickets(commands.Cog):
                 send_org_invite_request=lambda uid, gh_id, gh_login, org: (
                     self._send_org_invite_request(guild_id, uid, gh_id, gh_login, org)
                 ),
+                on_linked=on_linked,
             ),
             on_profile_cleared=self._device_flows.cancel,
             bot=self.bot,
             user_id=user_id,
             guild_name=guild_name,
+            intro=intro,
         )
 
     async def open_dm_profile_menu(
@@ -1338,22 +1341,23 @@ class GitHubTickets(commands.Cog):
                 or key in self._onboarding_sent
             ):
                 return "skipped"
+            intro = catalog_text(
+                "githubtickets.onboarding.dm_intro", guild=live_guild.name
+            )
             dashboard = self._build_dashboard(
                 guild_id,
                 actor_factory=self._actor_factory_for_guild(guild_id),
                 user_id=member_id,
                 guild_name=live_guild.name,
+                intro=intro,
             )
-            summary = await dashboard._render_state(member_id)
-            intro = catalog_text(
-                "githubtickets.onboarding.dm_intro", guild=live_guild.name
-            )
-            content = f"{intro}\n\n{summary}"
-            await live_member.send(
+            content = await dashboard.render_content(member_id)
+            message = await live_member.send(
                 content,
                 view=dashboard,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
+            dashboard.attach_dm_message(message)
             return "sent"
 
         try:
