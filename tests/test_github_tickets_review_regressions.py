@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sqlite3
 import tempfile
 import unittest
 from dataclasses import replace
@@ -678,7 +679,11 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                         clock=lambda: now,
                     )
                     modal.github_username.value = "deva"
-                    modal.automatic_pings.value = False
+                    modal.ping_preferences.values = [
+                        "notify_pr_reviews",
+                        "notify_pr_review_comments",
+                        "notify_author_pushes",
+                    ]
                     interaction = SimpleNamespace(
                         user=SimpleNamespace(id=101),
                         guild_id=1,
@@ -967,6 +972,343 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                     )
                     with self.assertRaises(gh.GitHubRequestError):
                         await bad_client.verify_installation()
+                finally:
+                    store.close()
+
+    def _seed_v3_db(self, db_path: Path, mods, now: datetime) -> None:
+        conn = sqlite3.connect(db_path)
+        conn.row_factory = sqlite3.Row
+        try:
+            for migration in mods.store.MIGRATIONS[:3]:
+                migration(conn)
+            conn.execute("PRAGMA user_version = 3")
+            conn.execute(
+                """
+                INSERT INTO profiles (
+                    guild_id, user_id, github_user_id, github_username,
+                    automatic_pings, updated_at
+                ) VALUES (1, 101, 801, 'DevA', 1, ?)
+                """,
+                (now.isoformat(),),
+            )
+            conn.execute(
+                """
+                INSERT INTO github_pr_sync (
+                    guild_id, repository_id, pr_number, pr_etag, timeline_etag,
+                    timeline_page, last_timeline_at, last_event_ids,
+                    observed_assignee_ids, updated_at
+                ) VALUES (1, 77, 99, '"e"', '"t"', 1, ?, '[]', '[]', ?)
+                """,
+                (now.isoformat(), now.isoformat()),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _assert_profile_pings(self, profile, *, auto: bool, reviews: bool, comments: bool, pushes: bool) -> None:
+        assert profile is not None
+        self.assertEqual(
+            (
+                profile.automatic_pings,
+                profile.notify_pr_reviews,
+                profile.notify_pr_review_comments,
+                profile.notify_author_pushes,
+            ),
+            (auto, reviews, comments, pushes),
+        )
+
+    async def test_v3_to_v4_migration_and_ping_preference_cache_roundtrip(self):
+        now = datetime(2026, 12, 22, 18, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            with isolated_githubtickets_modules(Path(tmp)) as mods:
+                db_path = Path(tmp) / "v3.sqlite"
+                self._seed_v3_db(db_path, mods, now)
+
+                store = mods.store.GitHubTicketsStore(db_path)
+                store.open()
+                await store.initialize()
+                try:
+                    self._assert_profile_pings(
+                        await store.get_profile(1, 101),
+                        auto=True,
+                        reviews=True,
+                        comments=True,
+                        pushes=True,
+                    )
+                    await store.save_profile(
+                        guild_id=1,
+                        user_id=101,
+                        github_user_id=801,
+                        github_username="DevA",
+                        automatic_pings=False,
+                        notify_pr_reviews=True,
+                        notify_pr_review_comments=False,
+                        notify_author_pushes=False,
+                        updated_at=now + timedelta(seconds=10),
+                    )
+                    self._assert_profile_pings(
+                        await store.get_profile(1, 101),
+                        auto=False,
+                        reviews=True,
+                        comments=False,
+                        pushes=False,
+                    )
+                finally:
+                    store.close()
+
+                reopened = mods.store.GitHubTicketsStore(db_path)
+                reopened.open()
+                await reopened.initialize()
+                try:
+                    self._assert_profile_pings(
+                        await reopened.get_profile(1, 101),
+                        auto=False,
+                        reviews=True,
+                        comments=False,
+                        pushes=False,
+                    )
+                    sync_state = await reopened.get_pr_sync_state(1, 77, 99)
+                    assert sync_state is not None
+                    self.assertIsNone(sync_state.last_head_sha)
+                    self.assertEqual(sync_state.notified_review_ids, ())
+                finally:
+                    reopened.close()
+
+    def test_github_app_decoders_bot_head_sha_review_url_and_force_push(self):
+        now = datetime(2026, 12, 22, 19, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            with isolated_githubtickets_modules(Path(tmp)) as mods:
+                gh = mods.github_app
+                self.assertTrue(gh._decode_user({"id": 1, "login": "ci", "type": "Bot"}).is_bot)
+                self.assertTrue(
+                    gh._decode_user({"id": 2, "login": "dependabot[bot]", "type": "User"}).is_bot
+                )
+                self.assertFalse(gh._decode_user({"id": 3, "login": "DevA", "type": "User"}).is_bot)
+                decoded_pr = gh._decode_pull_request_snapshot(
+                    {
+                        "id": 100,
+                        "number": 99,
+                        "title": "PR",
+                        "html_url": "https://github.com/GTNewHorizons/Repo/pull/99",
+                        "state": "open",
+                        "user": {"id": 803, "login": "AuthorDev", "type": "User"},
+                        "updated_at": now.isoformat(),
+                        "base": {"repo": {"id": 77, "full_name": "GTNewHorizons/Repo"}},
+                        "head": {"sha": "abc123"},
+                    }
+                )
+                self.assertEqual(decoded_pr.head_sha, "abc123")
+                decoded_review = gh._decode_timeline_event(
+                    {
+                        "event": "reviewed",
+                        "id": 9001,
+                        "user": {"id": 801, "login": "DevA", "type": "User"},
+                        "state": "APPROVED",
+                        "submitted_at": now.isoformat(),
+                        "html_url": "https://github.com/org/repo/pull/99#pullrequestreview-9001",
+                    }
+                )
+                assert decoded_review is not None
+                self.assertEqual(
+                    decoded_review.html_url,
+                    "https://github.com/org/repo/pull/99#pullrequestreview-9001",
+                )
+                decoded_fp = gh._decode_timeline_event(
+                    {
+                        "event": "head_ref_force_pushed",
+                        "id": 9002,
+                        "actor": {"id": 803, "login": "AuthorDev", "type": "User"},
+                        "created_at": now.isoformat(),
+                    }
+                )
+                assert decoded_fp is not None
+                self.assertEqual(decoded_fp.kind, "head_ref_force_pushed")
+
+    async def test_pr_review_activity_pings_routing_filtering_collapsing_and_cursor_pause(self):
+        now = datetime(2026, 12, 22, 19, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            with isolated_githubtickets_modules(Path(tmp)) as mods:
+                gh = mods.github_app
+                pings: list[tuple[int, int, str]] = []
+
+                async def capture_ping(thread_id: int, target_id: int, content: str):
+                    pings.append((thread_id, target_id, content))
+
+                store, client, coordinator, sync, _support, clock = await self._make_env(
+                    mods, Path(tmp), now
+                )
+                sync._send_activity_ping = capture_ping
+                try:
+                    # Link PR author (103 / 803) while 101 creates the ticket via /newticket.
+                    await store.save_profile(
+                        guild_id=1,
+                        user_id=103,
+                        github_user_id=803,
+                        github_username="AuthorDev",
+                        automatic_pings=False,
+                        notify_pr_reviews=True,
+                        notify_pr_review_comments=True,
+                        notify_author_pushes=True,
+                        updated_at=now,
+                    )
+                    res = await coordinator.create_ticket(
+                        mods.coordinator.TicketRequest(
+                            guild_id=1,
+                            pr_url=client.snapshot.url,
+                            routing_mode=mods.models.RoutingMode.NONE,
+                            direct_target_id=None,
+                            team_ids=(),
+                        ),
+                        mods.coordinator.TicketActor(101, True, False),
+                    )
+                    self.assertTrue(res.success)
+                    ticket = await store.get_active_ticket_by_pr(1, 77, 99)
+                    assert ticket is not None
+                    await sync.drain_outbox_once()
+
+                    # Bot approval (skipped), self-review (skipped), two DevB comments (collapsed),
+                    # and DevA comment + changes_requested (collapsed to changes_requested).
+                    client.timeline.extend(
+                        (
+                            gh.TimelineEvent("reviewed", gh.GitHubUser(999, "coderabbitai[bot]", is_bot=True), clock[0] + timedelta(seconds=1), "rev-bot", "approved"),
+                            gh.TimelineEvent("reviewed", gh.GitHubUser(803, "AuthorDev"), clock[0] + timedelta(seconds=2), "rev-self", "commented"),
+                            gh.TimelineEvent("reviewed", gh.GitHubUser(802, "DevB"), clock[0] + timedelta(seconds=3), "rev-b-c1", "commented"),
+                            gh.TimelineEvent("reviewed", gh.GitHubUser(802, "DevB"), clock[0] + timedelta(seconds=4), "rev-b-c2", "commented", html_url="https://github.com/org/repo/pull/99#pullrequestreview-b2"),
+                            gh.TimelineEvent("reviewed", gh.GitHubUser(801, "DevA"), clock[0] + timedelta(seconds=5), "rev-a-c1", "commented"),
+                            gh.TimelineEvent("reviewed", gh.GitHubUser(801, "DevA"), clock[0] + timedelta(seconds=6), "rev-a-cr", "changes_requested", html_url="https://github.com/org/repo/pull/99#pullrequestreview-acr"),
+                        )
+                    )
+                    await sync.poll_active_tickets_once()
+                    self.assertEqual(len(pings), 2)
+                    self.assertEqual(pings[0][1], 103)
+                    self.assertIn("DevB", pings[0][2])
+                    self.assertIn("review comments", pings[0][2])
+                    self.assertIn("pullrequestreview-b2", pings[0][2])
+                    self.assertEqual(pings[1][1], 103)
+                    self.assertIn("DevA", pings[1][2])
+                    self.assertIn("requested changes", pings[1][2])
+                    self.assertIn("pullrequestreview-acr", pings[1][2])
+
+                    # Author opts out of review comments but keeps approvals/change requests.
+                    await store.save_profile(
+                        guild_id=1,
+                        user_id=103,
+                        github_user_id=803,
+                        github_username="AuthorDev",
+                        automatic_pings=False,
+                        notify_pr_reviews=True,
+                        notify_pr_review_comments=False,
+                        notify_author_pushes=True,
+                        updated_at=clock[0] + timedelta(seconds=10),
+                    )
+                    client.timeline.append(
+                        gh.TimelineEvent("reviewed", gh.GitHubUser(802, "DevB"), clock[0] + timedelta(seconds=11), "rev-b-optout-comment", "commented")
+                    )
+                    await sync.poll_active_tickets_once()
+                    self.assertEqual(len(pings), 2)
+
+                    # Pending REMOVE_ASSIGNEE pauses assignment cursor, yet approval pings ONCE.
+                    await coordinator.unassign(
+                        ticket.ticket_id, mods.coordinator.TicketActor(101, True, False)
+                    )
+                    client.timeline.append(
+                        gh.TimelineEvent("reviewed", gh.GitHubUser(802, "DevB"), clock[0] + timedelta(seconds=20), "rev-b-during-pending", "approved")
+                    )
+                    await sync.poll_active_tickets_once()
+                    self.assertEqual(len(pings), 3)
+                    self.assertIn("approved", pings[2][2])
+                    await sync.drain_outbox_once()
+                    await sync.poll_active_tickets_once()
+                    self.assertEqual(len(pings), 3)
+                finally:
+                    store.close()
+
+    async def test_author_push_and_force_push_pings_claimed_reviewer(self):
+        now = datetime(2026, 12, 22, 20, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            with isolated_githubtickets_modules(Path(tmp)) as mods:
+                gh = mods.github_app
+                pings: list[tuple[int, int, str]] = []
+
+                async def capture_ping(thread_id: int, target_id: int, content: str):
+                    pings.append((thread_id, target_id, content))
+
+                store, client, coordinator, sync, _support, clock = await self._make_env(
+                    mods, Path(tmp), now
+                )
+                sync._send_activity_ping = capture_ping
+                try:
+                    # Initial discovery seeds last_head_sha without pinging.
+                    client.bump_pr(labels=("Discord Ticket",), head_sha="sha1111")
+                    await sync.poll_labeled_pull_requests_once()
+                    ticket = await store.get_active_ticket_by_pr(1, 77, 99)
+                    assert ticket is not None
+                    self.assertEqual(pings, [])
+
+                    # Unclaimed ticket head change advances baseline without pinging.
+                    client.bump_pr(head_sha="sha2222")
+                    await sync.poll_active_tickets_once()
+                    self.assertEqual(pings, [])
+
+                    # DevA claims ticket; author pushes -> DevA gets pinged once.
+                    await coordinator.claim(
+                        ticket.ticket_id, mods.coordinator.TicketActor(101, True, False)
+                    )
+                    await sync.drain_outbox_once()
+                    client.bump_pr(head_sha="sha3333")
+                    await sync.poll_active_tickets_once()
+                    self.assertEqual(len(pings), 1)
+                    self.assertEqual(pings[0][1], 101)
+                    self.assertIn("commits/sha3333", pings[0][2])
+                    self.assertIn("New commits were pushed", pings[0][2])
+
+                    # Re-polling same head_sha does not double-ping.
+                    await sync.poll_active_tickets_once()
+                    self.assertEqual(len(pings), 1)
+
+                    # Force-push by author pings with force-push message.
+                    client.bump_pr(head_sha="sha4444")
+                    client.timeline.append(
+                        gh.TimelineEvent(
+                            kind="head_ref_force_pushed",
+                            actor=gh.GitHubUser(803, "AuthorDev"),
+                            occurred_at=clock[0] + timedelta(seconds=10),
+                            event_id="fp-author",
+                        )
+                    )
+                    await sync.poll_active_tickets_once()
+                    self.assertEqual(len(pings), 2)
+                    self.assertIn("force-pushed", pings[1][2])
+                    self.assertIn("commits/sha4444", pings[1][2])
+
+                    # Reviewer self-force-push is skipped.
+                    client.bump_pr(head_sha="sha5555")
+                    client.timeline.append(
+                        gh.TimelineEvent(
+                            kind="head_ref_force_pushed",
+                            actor=gh.GitHubUser(801, "DevA"),
+                            occurred_at=clock[0] + timedelta(seconds=20),
+                            event_id="fp-self",
+                        )
+                    )
+                    await sync.poll_active_tickets_once()
+                    self.assertEqual(len(pings), 2)
+
+                    # Opted-out reviewer does not get pinged.
+                    await store.save_profile(
+                        guild_id=1,
+                        user_id=101,
+                        github_user_id=801,
+                        github_username="DevA",
+                        automatic_pings=True,
+                        notify_pr_reviews=True,
+                        notify_pr_review_comments=True,
+                        notify_author_pushes=False,
+                        updated_at=clock[0] + timedelta(seconds=30),
+                    )
+                    client.bump_pr(head_sha="sha6666")
+                    await sync.poll_active_tickets_once()
+                    self.assertEqual(len(pings), 2)
                 finally:
                     store.close()
 

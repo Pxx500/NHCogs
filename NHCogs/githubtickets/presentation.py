@@ -30,7 +30,21 @@ GITHUB_USERNAME_DESCRIPTION = catalog_text("githubtickets.ui.github_username_des
 ENTER_GITHUB_USERNAME = catalog_text("githubtickets.ui.enter_github_username")
 REVIEW_TEAMS = catalog_text("githubtickets.ui.review_teams")
 REVIEW_TEAMS_DESCRIPTION = catalog_text("githubtickets.ui.review_teams_description")
-ALLOW_AUTOMATIC_PINGS = catalog_text("githubtickets.ui.allow_automatic_pings")
+PING_PREFERENCES = catalog_text("githubtickets.ui.ping_preferences")
+PING_PREFERENCES_DESCRIPTION = catalog_text("githubtickets.ui.ping_preferences_description")
+PING_PREFERENCES_PLACEHOLDER = catalog_text("githubtickets.ui.ping_preferences_placeholder")
+AUTOMATIC_REVIEW_PINGS = catalog_text("githubtickets.ui.automatic_review_pings")
+AUTOMATIC_REVIEW_PINGS_DESCRIPTION = catalog_text(
+    "githubtickets.ui.automatic_review_pings_description"
+)
+PR_REVIEWS_PINGS = catalog_text("githubtickets.ui.pr_reviews")
+PR_REVIEWS_PINGS_DESCRIPTION = catalog_text("githubtickets.ui.pr_reviews_description")
+PR_REVIEW_COMMENTS_PINGS = catalog_text("githubtickets.ui.pr_review_comments")
+PR_REVIEW_COMMENTS_PINGS_DESCRIPTION = catalog_text(
+    "githubtickets.ui.pr_review_comments_description"
+)
+AUTHOR_PUSHES_PINGS = catalog_text("githubtickets.ui.author_pushes")
+AUTHOR_PUSHES_PINGS_DESCRIPTION = catalog_text("githubtickets.ui.author_pushes_description")
 ARE_YOU_SURE = catalog_text("githubtickets.ui.are_you_sure")
 NO_PROFILE = catalog_text("githubtickets.ui.no_profile")
 SELECT_A_TEAM = catalog_text("githubtickets.ui.select_a_team")
@@ -201,6 +215,41 @@ def automatic_review_notification(target_mention: str) -> str:
         "githubtickets.automatic_review_notification.was_automatically_selected_for_review",
         target_mention=target_mention,
     )
+
+
+def pr_review_activity_notification(
+    target_mention: str,
+    *,
+    reviewer_login: str,
+    review_state: str,
+    url: str,
+) -> str:
+    key = {
+        "approved": "githubtickets.activity.pr_approved",
+        "changes_requested": "githubtickets.activity.pr_changes_requested",
+        "commented": "githubtickets.activity.pr_review_commented",
+    }[review_state]
+    safe_reviewer = _escape_link_title(reviewer_login).replace("@", "@\u200b")
+    return catalog_text(
+        key,
+        target_mention=target_mention,
+        reviewer=safe_reviewer,
+        url=url,
+    )
+
+
+def pr_push_activity_notification(
+    target_mention: str,
+    *,
+    url: str,
+    force_pushed: bool = False,
+) -> str:
+    key = (
+        "githubtickets.activity.pr_force_pushed"
+        if force_pushed
+        else "githubtickets.activity.pr_commits_pushed"
+    )
+    return catalog_text(key, target_mention=target_mention, url=url)
 
 
 def developer_profile(

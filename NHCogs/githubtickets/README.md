@@ -96,7 +96,7 @@ The available ping behaviors are:
 Opens an ephemeral dashboard where a participant can:
 
 - Link or edit their GitHub username (accepts a username, `@username`, or `https://github.com/<username>` URL, verified through the GitHub API and bound to the numeric GitHub user ID so renames stay synchronized and one GitHub account cannot be linked to two Discord members in the same server). If an invite channel is configured and the linked account is not yet a member of the configured GitHub organization, the bot offers an optional ephemeral button to request an organization invite from moderators
-- Allow or disable automatic pings
+- Customize ping notifications (multi-select for automatic review assignments, PR approvals and change requests, PR review comments, and author pushes on claimed PRs)
 - View their synced GitHub review teams
 - Browse synced review teams and their linked Discord members
 - Find Discord members by GitHub username using flexible matching (handles `@` prefixes, GitHub profile URLs, prefix/substring matches, and close typos)
@@ -261,6 +261,7 @@ The cog polls GitHub and respects rate-limit headers, using conditional requests
   - Closing, merging, converting to draft, or removing the `Discord Ticket` label closes and removes the Discord ticket
   - Title changes and requested review team changes update the Discord ticket message
   - GitHub assignee additions/removals and `Approve` or `Request changes` reviews submitted after ticket creation claim or update the Discord ticket for linked eligible participants (keeping the first eligible reviewer if already claimed, and syncing review-based claims back to GitHub assignees)
+  - PR activity pings post in the ticket thread for opted-in participants: PR approvals, change requests, and review comments ping the linked PR author (skipping bots and self-reviews, collapsing multiple new reviews from the same reviewer in one poll), and new commits or force-pushes on claimed PRs ping the assigned reviewer (skipping initial baseline and reviewer self-force-pushes)
 - **Team reconciliation (every 24 hours)**: refreshes leaf sub-teams and team memberships under the configured parent team and backfills GitHub user IDs and renamed logins on stored profiles
 
 After bot downtime, the poller silently catches up with current GitHub state and reconciles active tickets, logging normally and alerting the maintainer only on real operational errors.

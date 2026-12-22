@@ -286,8 +286,41 @@ class EditProfileModal(_DashboardModal):
             required=False,
             max_length=presentation.MAX_GITHUB_USERNAME_LENGTH,
         )
-        self.automatic_pings = discord.ui.Checkbox(
-            default=profile.automatic_pings if profile is not None else False,
+        self.ping_preferences = discord.ui.Select(
+            placeholder=presentation.PING_PREFERENCES_PLACEHOLDER,
+            options=[
+                discord.SelectOption(
+                    label=presentation.AUTOMATIC_REVIEW_PINGS,
+                    description=presentation.AUTOMATIC_REVIEW_PINGS_DESCRIPTION,
+                    value="automatic_pings",
+                    default=profile.automatic_pings if profile is not None else False,
+                ),
+                discord.SelectOption(
+                    label=presentation.PR_REVIEWS_PINGS,
+                    description=presentation.PR_REVIEWS_PINGS_DESCRIPTION,
+                    value="notify_pr_reviews",
+                    default=profile.notify_pr_reviews if profile is not None else True,
+                ),
+                discord.SelectOption(
+                    label=presentation.PR_REVIEW_COMMENTS_PINGS,
+                    description=presentation.PR_REVIEW_COMMENTS_PINGS_DESCRIPTION,
+                    value="notify_pr_review_comments",
+                    default=(
+                        profile.notify_pr_review_comments
+                        if profile is not None
+                        else True
+                    ),
+                ),
+                discord.SelectOption(
+                    label=presentation.AUTHOR_PUSHES_PINGS,
+                    description=presentation.AUTHOR_PUSHES_PINGS_DESCRIPTION,
+                    value="notify_author_pushes",
+                    default=profile.notify_author_pushes if profile is not None else True,
+                ),
+            ],
+            min_values=0,
+            max_values=4,
+            required=False,
         )
         self.add_item(
             discord.ui.Label(
@@ -298,8 +331,9 @@ class EditProfileModal(_DashboardModal):
         )
         self.add_item(
             discord.ui.Label(
-                text=presentation.ALLOW_AUTOMATIC_PINGS,
-                component=self.automatic_pings,
+                text=presentation.PING_PREFERENCES,
+                description=presentation.PING_PREFERENCES_DESCRIPTION,
+                component=self.ping_preferences,
             )
         )
 
@@ -344,13 +378,17 @@ class EditProfileModal(_DashboardModal):
             await interaction.response.defer()
 
         actor = self._actor_factory(interaction)
+        selected_pings = set(self.ping_preferences.values)
         try:
             await self._store.save_profile(
                 guild_id=self._guild_id,
                 user_id=actor.user_id,
                 github_user_id=github_user_id,
                 github_username=github_login,
-                automatic_pings=self.automatic_pings.value,
+                automatic_pings="automatic_pings" in selected_pings,
+                notify_pr_reviews="notify_pr_reviews" in selected_pings,
+                notify_pr_review_comments="notify_pr_review_comments" in selected_pings,
+                notify_author_pushes="notify_author_pushes" in selected_pings,
                 updated_at=self._clock(),
             )
         except GitHubAccountAlreadyLinked:

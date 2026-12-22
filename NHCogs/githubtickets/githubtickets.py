@@ -267,6 +267,7 @@ class GitHubTickets(commands.Cog):
             get_settings=self._get_guild_settings,
             is_eligible_member=self._is_eligible_member,
             on_ticket_finished=self._log_auto_finished_ticket,
+            send_activity_ping=self.projection.send_thread_activity_ping,
         )
         self._github_client = client
         self._github_sync = sync_service

@@ -47,7 +47,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping, Sequence
 
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 _FUZZY_SEARCH_THRESHOLD = 0.6
 
 
@@ -96,6 +96,9 @@ def _decode_profile(row: sqlite3.Row) -> Profile:
         ),
         automatic_pings=bool(row["automatic_pings"]),
         updated_at=_deserialize_datetime(str(row["updated_at"])),
+        notify_pr_reviews=bool(row["notify_pr_reviews"]),
+        notify_pr_review_comments=bool(row["notify_pr_review_comments"]),
+        notify_author_pushes=bool(row["notify_author_pushes"]),
     )
 
 
@@ -569,10 +572,32 @@ def _minimize_finishing_tickets(
     )
 
 
+def _add_pr_activity_pings_v4(connection: sqlite3.Connection) -> None:
+    connection.executescript(
+        """
+        ALTER TABLE profiles
+            ADD COLUMN notify_pr_reviews INTEGER NOT NULL DEFAULT 1
+            CHECK (notify_pr_reviews IN (0, 1));
+        ALTER TABLE profiles
+            ADD COLUMN notify_pr_review_comments INTEGER NOT NULL DEFAULT 1
+            CHECK (notify_pr_review_comments IN (0, 1));
+        ALTER TABLE profiles
+            ADD COLUMN notify_author_pushes INTEGER NOT NULL DEFAULT 1
+            CHECK (notify_author_pushes IN (0, 1));
+
+        ALTER TABLE github_pr_sync
+            ADD COLUMN last_head_sha TEXT;
+        ALTER TABLE github_pr_sync
+            ADD COLUMN notified_review_ids TEXT NOT NULL DEFAULT '[]';
+        """
+    )
+
+
 MIGRATIONS = (
     _create_schema_v1,
     _minimize_persisted_data_v2,
     _upgrade_to_github_teams_polling_v3,
+    _add_pr_activity_pings_v4,
 )
 
 
@@ -759,6 +784,9 @@ class GitHubTicketsStore(SQLiteStore):
         github_username: str | None,
         automatic_pings: bool,
         updated_at: datetime,
+        notify_pr_reviews: bool = True,
+        notify_pr_review_comments: bool = True,
+        notify_author_pushes: bool = True,
     ) -> Profile | None:
         username = github_username.strip() if github_username else ""
         normalized_username = username or None
@@ -770,6 +798,9 @@ class GitHubTicketsStore(SQLiteStore):
             github_username=normalized_username,
             automatic_pings=automatic_pings,
             updated_at=updated_at,
+            notify_pr_reviews=notify_pr_reviews,
+            notify_pr_review_comments=notify_pr_review_comments,
+            notify_author_pushes=notify_author_pushes,
         )
         async with self._lock:
             return await finish_thread(self._save_profile_sync, profile)
@@ -1508,7 +1539,7 @@ class GitHubTicketsStore(SQLiteStore):
     @staticmethod
     def _pack_profile(
         profile: Profile,
-    ) -> tuple[int, int, int | None, str | None, bool, str]:
+    ) -> tuple[int, int, int | None, str | None, bool, str, bool, bool, bool]:
         return (
             profile.guild_id,
             profile.user_id,
@@ -1516,11 +1547,14 @@ class GitHubTicketsStore(SQLiteStore):
             profile.github_username,
             profile.automatic_pings,
             _serialize_datetime(profile.updated_at),
+            profile.notify_pr_reviews,
+            profile.notify_pr_review_comments,
+            profile.notify_author_pushes,
         )
 
     @staticmethod
     def _unpack_profile(
-        item: tuple[int, int, int | None, str | None, bool, str],
+        item: tuple[int, int, int | None, str | None, bool, str, bool, bool, bool],
     ) -> Profile:
         return Profile(
             guild_id=item[0],
@@ -1529,6 +1563,9 @@ class GitHubTicketsStore(SQLiteStore):
             github_username=item[3],
             automatic_pings=item[4],
             updated_at=_deserialize_datetime(item[5]),
+            notify_pr_reviews=item[6],
+            notify_pr_review_comments=item[7],
+            notify_author_pushes=item[8],
         )
 
     def _publish_mutation(
@@ -2180,13 +2217,17 @@ class GitHubTicketsStore(SQLiteStore):
                     """
                     INSERT INTO profiles (
                         guild_id, user_id, github_user_id, github_username,
-                        automatic_pings, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?)
+                        automatic_pings, updated_at,
+                        notify_pr_reviews, notify_pr_review_comments, notify_author_pushes
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT (guild_id, user_id) DO UPDATE SET
                         github_user_id = excluded.github_user_id,
                         github_username = excluded.github_username,
                         automatic_pings = excluded.automatic_pings,
-                        updated_at = excluded.updated_at
+                        updated_at = excluded.updated_at,
+                        notify_pr_reviews = excluded.notify_pr_reviews,
+                        notify_pr_review_comments = excluded.notify_pr_review_comments,
+                        notify_author_pushes = excluded.notify_author_pushes
                     """,
                     (
                         guild_id,
@@ -2195,6 +2236,9 @@ class GitHubTicketsStore(SQLiteStore):
                         github_username,
                         int(automatic_pings),
                         _serialize_datetime(updated_at),
+                        int(profile.notify_pr_reviews),
+                        int(profile.notify_pr_review_comments),
+                        int(profile.notify_author_pushes),
                     ),
                 )
                 row = connection.execute(
@@ -3994,6 +4038,15 @@ class GitHubTicketsStore(SQLiteStore):
             )
         except (ValueError, TypeError):
             observed_assignees = ()
+        try:
+            raw_notified = json.loads(str(row["notified_review_ids"]))
+            notified_review_ids = (
+                tuple(str(item) for item in raw_notified)
+                if isinstance(raw_notified, list)
+                else ()
+            )
+        except ValueError:
+            notified_review_ids = ()
         return PullRequestSyncState(
             guild_id=int(row["guild_id"]),
             repository_id=int(row["repository_id"]),
@@ -4007,6 +4060,10 @@ class GitHubTicketsStore(SQLiteStore):
             updated_at=_deserialize_datetime(str(row["updated_at"])),
             timeline_page=max(1, int(row["timeline_page"])),
             observed_assignee_ids=observed_assignees,
+            last_head_sha=(
+                str(row["last_head_sha"]) if row["last_head_sha"] is not None else None
+            ),
+            notified_review_ids=notified_review_ids,
         )
 
     def _save_pr_sync_state_sync(self, state: PullRequestSyncState) -> None:
@@ -4017,8 +4074,9 @@ class GitHubTicketsStore(SQLiteStore):
                 INSERT INTO github_pr_sync (
                     guild_id, repository_id, pr_number, pr_etag, timeline_etag,
                     timeline_page, last_timeline_at, last_event_ids,
-                    observed_assignee_ids, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    observed_assignee_ids, last_head_sha, notified_review_ids,
+                    updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (guild_id, repository_id, pr_number) DO UPDATE SET
                     pr_etag = excluded.pr_etag,
                     timeline_etag = excluded.timeline_etag,
@@ -4026,6 +4084,8 @@ class GitHubTicketsStore(SQLiteStore):
                     last_timeline_at = excluded.last_timeline_at,
                     last_event_ids = excluded.last_event_ids,
                     observed_assignee_ids = excluded.observed_assignee_ids,
+                    last_head_sha = excluded.last_head_sha,
+                    notified_review_ids = excluded.notified_review_ids,
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -4039,6 +4099,10 @@ class GitHubTicketsStore(SQLiteStore):
                     json.dumps(list(state.last_event_ids[-100:]), separators=(",", ":")),
                     json.dumps(
                         sorted(set(state.observed_assignee_ids)), separators=(",", ":")
+                    ),
+                    state.last_head_sha,
+                    json.dumps(
+                        list(state.notified_review_ids[-200:]), separators=(",", ":")
                     ),
                     _serialize_datetime(state.updated_at),
                 ),
