@@ -35,6 +35,7 @@ class GitHubTicketsSettingsTests(unittest.TestCase):
                 "ticket_channel_id": None,
                 "log_channel_id": None,
                 "participant_role_ids": [],
+                "parent_team_slug": "developers",
                 "protection_seconds": 10,
                 "volunteer_seconds": 2 * 60 * 60,
                 "online_response_seconds": 2 * 60 * 60,

@@ -33,7 +33,7 @@ def _load_modules():
         sys.modules[GITHUBTICKETS_PACKAGE_NAME] = githubtickets_package
 
     modules = {}
-    for name in ("models", "settings", "store", "projection", "coordinator"):
+    for name in ("github_app", "models", "settings", "store", "projection", "coordinator"):
         try:
             modules[name] = importlib.import_module(f"{GITHUBTICKETS_PACKAGE_NAME}.{name}")
         except (ImportError, ModuleNotFoundError):
@@ -42,6 +42,7 @@ def _load_modules():
 
 
 modules = _load_modules()
+github_app_module = modules["github_app"]
 models = modules["models"]
 settings_module = modules["settings"]
 store_module = modules["store"]
@@ -138,9 +139,29 @@ class TicketCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.directory.cleanup)
         self.path = Path(self.directory.name) / "githubtickets.sqlite"
         self.store = store_module.GitHubTicketsStore(self.path)
+        self.addCleanup(self.store.close)
         await self.store.initialize()
         self.now = datetime(2026, 8, 26, 10, 0, tzinfo=timezone.utc)
-        self.category = await self.store.add_category(10, "rendering", self.now)
+        self.team_spec = github_app_module.GitHubTeam(
+            1, "rendering-review", "Rendering Review", 0
+        )
+        await self.store.sync_teams(
+            10,
+            [
+                (
+                    self.team_spec,
+                    [
+                        github_app_module.GitHubUser(5001, "reviewer"),
+                        github_app_module.GitHubUser(5002, "replacement"),
+                        github_app_module.GitHubUser(5003, "reviewer-login"),
+                        github_app_module.GitHubUser(5004, "direct-reviewer"),
+                    ],
+                )
+            ],
+            self.now,
+        )
+        self.team = (await self.store.list_teams(10))[0]
+        self._pr_seq = 0
         self.projection = FakeProjection()
         self.settings = settings_module.GuildSettings.from_mapping(
             {
@@ -171,6 +192,33 @@ class TicketCoordinatorTests(unittest.IsolatedAsyncioTestCase):
 
         self.wake_deadlines = wake_deadlines
 
+        async def fake_get_pull_request(owner, repo, number, *, etag=None):
+            del etag
+            return github_app_module.ConditionalResult(
+                True,
+                github_app_module.PullRequestSnapshot(
+                    repository_id=77,
+                    pr_number=number,
+                    github_pr_id=10_000 + number,
+                    repository_full_name=f"{owner}/{repo}",
+                    title="Improve rendering",
+                    url=f"https://github.com/{owner}/{repo}/pull/{number}",
+                    state="open",
+                    draft=False,
+                    merged=False,
+                    author=github_app_module.GitHubUser(9001, "pr-author"),
+                    updated_at=self.now,
+                    labels=(),
+                    assignees=(),
+                    requested_teams=(),
+                ),
+                None,
+            )
+
+        self.github_client = mock.Mock(
+            organization="GTNewHorizons",
+            get_pull_request=mock.AsyncMock(side_effect=fake_get_pull_request),
+        )
         self.support = mock.Mock(report_operational_error=mock.AsyncMock())
         self.coordinator = coordinator_module.TicketCoordinator(
             self.store,
@@ -179,9 +227,9 @@ class TicketCoordinatorTests(unittest.IsolatedAsyncioTestCase):
             get_settings=self.get_settings,
             get_candidates=self.get_candidates,
             wake_deadlines=self.wake_deadlines,
+            get_github_client=lambda: self.github_client,
             clock=lambda: self.now,
         )
-        self.coordinator.pulls.check = mock.AsyncMock(return_value=coordinator_module.PullState.OPEN)
 
     def actor(self, user_id=100, *, participant=True, staff=False):
         return coordinator_module.TicketActor(
@@ -209,14 +257,13 @@ class TicketCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(await self.store.nearest_deadline())
 
     def request(self, routing_mode=None, direct_target_id=None):
+        self._pr_seq += 1
         return coordinator_module.TicketRequest(
             guild_id=10,
-            pr_title="Improve rendering",
-            pr_url="https://github.com/GTNewHorizons/Test/pull/1",
-            category_display="rendering",
+            pr_url=f"https://github.com/GTNewHorizons/Test/pull/{self._pr_seq}",
             routing_mode=routing_mode or models.RoutingMode.AUTOMATIC,
             direct_target_id=direct_target_id,
-            category_ids=(self.category.category_id,),
+            team_ids=(self.team.team_id,),
         )
 
     async def create_active(self, *, routing_mode=None, direct_target_id=None):
@@ -255,7 +302,7 @@ class TicketCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rejected.response, "You cannot use this action")
         self.assertEqual(self.projection.calls, [])
         self.assertEqual(await self.store.list_active_tickets(), ())
-        self.coordinator.pulls.check.assert_not_awaited()
+        self.github_client.get_pull_request.assert_not_awaited()
 
         accepted = await self.coordinator.create_ticket(self.request(), self.actor(staff=True))
 
@@ -276,7 +323,7 @@ class TicketCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.settings = settings_module.GuildSettings.from_mapping({})
         result = await self.coordinator.create_ticket(self.request(), self.actor())
         self.assertEqual(result.response, coordinator_module.MISSING_TICKET_CHANNEL)
-        self.coordinator.pulls.check.assert_not_called()
+        self.github_client.get_pull_request.assert_not_called()
 
     async def test_rebuild_cancellation_settles_publication_and_wakes_cleanup(self):
         ticket = await self.create_active(routing_mode=models.RoutingMode.NONE)
@@ -391,14 +438,14 @@ class TicketCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertGreater(self.wake_count, 0)
 
-    async def test_blank_title_is_rejected_before_contacting_github(self):
-        request = replace(self.request(), pr_title="   ")
+    async def test_invalid_pr_link_is_rejected_before_contacting_github(self):
+        request = replace(self.request(), pr_url="https://github.com/OtherOrg/Test/pull/1")
 
         result = await self.coordinator.create_ticket(request, self.actor())
 
         self.assertFalse(result.success)
-        self.assertEqual(result.response, "Enter the PR title")
-        self.coordinator.pulls.check.assert_not_called()
+        self.assertIn("GTNewHorizons", result.response)
+        self.github_client.get_pull_request.assert_not_called()
         self.assertEqual(await self.store.list_active_tickets(), ())
         self.assertEqual(self.projection.calls, [])
 
@@ -406,8 +453,8 @@ class TicketCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         await self.store.save_profile(
             guild_id=10,
             user_id=200,
+            github_user_id=5003,
             github_username="reviewer-login",
-            category_ids=(self.category.category_id,),
             automatic_pings=True,
             updated_at=self.now,
         )
@@ -594,8 +641,8 @@ class TicketCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         await self.store.save_profile(
             guild_id=10,
             user_id=200,
+            github_user_id=5004,
             github_username="direct-reviewer",
-            category_ids=(self.category.category_id,),
             automatic_pings=True,
             updated_at=self.now,
         )
@@ -752,7 +799,7 @@ class TicketCoordinatorTests(unittest.IsolatedAsyncioTestCase):
                 if cleanup_fails:
                     remaining = await self.store.get_ticket(ticket.ticket_id)
                     self.assertEqual(remaining.state, models.TicketState.FINISHING)
-                    self.assertEqual(remaining.author_id, 0)
+                    self.assertIsNone(remaining.author_id)
                     self.assertIsNone(remaining.pending_target_id)
                     self.assertEqual(await self.store.list_pings(ticket.ticket_id), ())
                 else:
@@ -816,15 +863,18 @@ class TicketCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((await self.coordinator.recover_projection_cleanup(ticket.ticket_id)).success)
 
     async def current_profile_candidates(self, ticket):
-        profiles = await self.store.list_matching_profiles(ticket.guild_id, ticket.category_ids)
+        profiles = await self.store.list_matching_profiles(ticket.guild_id, ticket.team_ids)
         opted_in = {profile.user_id for profile in profiles}
         return tuple(c for c in self.candidates if c.user_id in opted_in)
 
     async def queued_automatic_retry(self):
         ticket = await self.create_active()
         await self.store.save_profile(
-            guild_id=10, user_id=500, github_username="reviewer",
-            category_ids=(self.category.category_id,), automatic_pings=True,
+            guild_id=10,
+            user_id=500,
+            github_user_id=5001,
+            github_username="reviewer",
+            automatic_pings=True,
             updated_at=self.now,
         )
         self.candidates = (self.candidate(500),)
@@ -847,8 +897,11 @@ class TicketCoordinatorTests(unittest.IsolatedAsyncioTestCase):
                     await self.store.delete_profile(10, 500)
                 else:
                     await self.store.save_profile(
-                        guild_id=10, user_id=500, github_username="reviewer",
-                        category_ids=(self.category.category_id,), automatic_pings=False,
+                        guild_id=10,
+                        user_id=500,
+                        github_user_id=5001,
+                        github_username="reviewer",
+                        automatic_pings=False,
                         updated_at=self.now,
                     )
                 self.assertTrue((await self.coordinator.process_due(ticket.ticket_id)).success)
@@ -871,6 +924,7 @@ class TicketCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.now += timedelta(hours=2)
         self.candidates = (self.candidate(500, presence=models.PresenceTier.OFFLINE),)
         reopened = store_module.GitHubTicketsStore(self.path)
+        self.addCleanup(reopened.close)
         await reopened.initialize()
         restarted = coordinator_module.TicketCoordinator(
             reopened, self.projection,
@@ -903,8 +957,11 @@ class TicketCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         ticket = await self.queued_automatic_retry()
         await self.store.delete_profile(10, 500)
         await self.store.save_profile(
-            guild_id=10, user_id=600, github_username="replacement",
-            category_ids=(self.category.category_id,), automatic_pings=True,
+            guild_id=10,
+            user_id=600,
+            github_user_id=5002,
+            github_username="replacement",
+            automatic_pings=True,
             updated_at=self.now,
         )
         self.candidates = (
@@ -928,23 +985,24 @@ class TicketCoordinatorTests(unittest.IsolatedAsyncioTestCase):
             self.now + timedelta(seconds=self.settings.idle_response_seconds),
         )
 
-    async def test_automatic_retry_checks_categories_membership_and_permissions(self):
-        for change in ("categories", "membership", "permissions"):
+    async def test_automatic_retry_checks_teams_membership_and_permissions(self):
+        for change in ("teams", "membership", "permissions"):
             with self.subTest(change=change):
                 ticket = await self.queued_automatic_retry()
-                if change == "categories":
-                    other = await self.store.add_category(10, "different", self.now)
-                    await self.store.save_profile(
-                        guild_id=10, user_id=500, github_username="reviewer",
-                        category_ids=(other.category_id,), automatic_pings=True,
-                        updated_at=self.now,
-                    )
+                if change == "teams":
+                    await self.store.remove_team_member(10, self.team.team_id, 5001)
                 elif change == "membership":
                     self.candidates = ()
                 else:
                     self.candidates = (replace(self.candidate(500), has_participant_role=False),)
 
                 self.assertTrue((await self.coordinator.process_due(ticket.ticket_id)).success)
+                if change == "teams":
+                    await self.store.add_team_member(
+                        10,
+                        self.team.team_id,
+                        github_app_module.GitHubUser(5001, "reviewer"),
+                    )
 
                 self.assertEqual(
                     [call for call in self.projection.calls if call[0] == "ping_reviewer"], [],
@@ -1053,10 +1111,10 @@ class TicketCoordinatorTests(unittest.IsolatedAsyncioTestCase):
                 author_id=100,
                 pr_title="Recovered ticket",
                 pr_url="https://example.test/pull/recovered",
-                category_display="",
+                team_display="",
                 routing_mode=models.RoutingMode.NONE,
                 direct_target_id=None,
-                category_ids=(),
+                team_ids=(),
                 created_at=self.now,
             )
         )
@@ -1086,10 +1144,10 @@ class TicketCoordinatorTests(unittest.IsolatedAsyncioTestCase):
                 author_id=100,
                 pr_title="Recovered thread",
                 pr_url="https://example.test/pull/thread",
-                category_display="",
+                team_display="",
                 routing_mode=models.RoutingMode.NONE,
                 direct_target_id=None,
-                category_ids=(),
+                team_ids=(),
                 created_at=self.now,
             )
         )
@@ -1118,10 +1176,10 @@ class TicketCoordinatorTests(unittest.IsolatedAsyncioTestCase):
                 author_id=100,
                 pr_title="Missing main message",
                 pr_url="https://example.test/pull/missing",
-                category_display="",
+                team_display="",
                 routing_mode=models.RoutingMode.NONE,
                 direct_target_id=None,
-                category_ids=(),
+                team_ids=(),
                 created_at=self.now,
             )
         )
@@ -1144,10 +1202,10 @@ class TicketCoordinatorTests(unittest.IsolatedAsyncioTestCase):
                 author_id=100,
                 pr_title="Missing main message",
                 pr_url="https://example.test/pull/missing-retry",
-                category_display="",
+                team_display="",
                 routing_mode=models.RoutingMode.NONE,
                 direct_target_id=None,
-                category_ids=(),
+                team_ids=(),
                 created_at=self.now,
             )
         )

@@ -22,6 +22,7 @@ from ..settings_store import resolve_settings_store
 from ..storage import close_sqlite_async
 from . import presentation, settings
 from .coordinator import TicketActor, TicketCoordinator, TicketResult
+from .credentials import InvalidGitHubAppCredentials, load_github_app_credentials
 from .dashboard import (
     GitHubTicketsDashboard,
     RebuildConfirmation,
@@ -29,18 +30,12 @@ from .dashboard import (
     send_new_ticket_modal,
 )
 from .discord_projection import DiscordTicketProjection
-from .models import (
-    CategoryAlreadyExists,
-    CategoryLimitReached,
-    InvalidCategoryName,
-    PresenceTier,
-    Ticket,
-    TicketState,
-)
-from .pull_requests import PullRequest, PullState
+from .github_app import GitHubAppClient, GitHubRequestError, GitHubUser
+from .github_sync import GitHubSyncService
+from .models import PresenceTier, ReviewTeam, Ticket, TicketState
 from .routing import CandidateFacts
 from .scheduler import DeadlineScheduler
-from .store import MAX_CATEGORY_NAME_LENGTH, GitHubTicketsStore
+from .store import GitHubTicketsStore
 from .ticket_views import TicketControls
 
 log = logging.getLogger(__name__)
@@ -69,7 +64,10 @@ class GitHubTickets(commands.Cog):
     def __init__(self, bot: Red, support) -> None:
         self.bot = bot
         self.support = support
-        self._settings_store = resolve_settings_store(support, cog_data_path(raw_name="NHCogs"))
+        self._data_path = cog_data_path(self)
+        self._settings_store = resolve_settings_store(
+            support, cog_data_path(raw_name="NHCogs")
+        )
         self._legacy_config = Config.get_conf(
             self,
             identifier=self.CONFIG_IDENTIFIER,
@@ -80,8 +78,11 @@ class GitHubTickets(commands.Cog):
             "GitHubTickets",
             guild_defaults=settings.DEFAULTS,
         )
-        self.store = GitHubTicketsStore(cog_data_path(self) / "githubtickets.sqlite")
+        self.store = GitHubTicketsStore(self._data_path / "githubtickets.sqlite")
         self._participant_roles: dict[int, frozenset[int]] = {}
+        self._github_client: GitHubAppClient | None = None
+        self._github_sync: GitHubSyncService | None = None
+        self._github_lock = asyncio.Lock()
         self.projection = DiscordTicketProjection(bot, self._ticket_view)
         self.coordinator = TicketCoordinator(
             self.store,
@@ -90,13 +91,16 @@ class GitHubTickets(commands.Cog):
             get_settings=self._get_guild_settings,
             get_candidates=self._get_candidates,
             wake_deadlines=self._wake_deadlines,
+            get_github_client=self._current_github_client,
+            wake_outbox=self._wake_outbox,
         )
         self.scheduler = DeadlineScheduler(
-            self.store, self._process_due_deadline, support=support,
+            self.store,
+            self._process_due_deadline,
+            support=support,
             report_ticket_error=self._report_deadline_error,
         )
         self._startup_task: asyncio.Task[None] | None = None
-        self._prune_task: asyncio.Task[None] | None = None
         self._rebuild_lock = asyncio.Lock()
         self._stopping = False
         self._restoring_ticket_id: int | None = None
@@ -126,7 +130,9 @@ class GitHubTickets(commands.Cog):
         ] = {}
         self._restored_view_message_ids: set[int] = set()
 
-    async def cog_command_error(self, ctx: commands.Context, error: commands.CommandError) -> None:
+    async def cog_command_error(
+        self, ctx: commands.Context, error: commands.CommandError
+    ) -> None:
         await self.support.handle_command_error(ctx, error, source="GitHubTickets")
 
     async def cog_check(self, ctx: commands.Context) -> bool:
@@ -169,13 +175,86 @@ class GitHubTickets(commands.Cog):
                 pass
             except Exception:
                 pass
-        if self._prune_task is not None:
-            self._prune_task.cancel()
-            await asyncio.gather(self._prune_task, return_exceptions=True)
-            self._prune_task = None
-        # Drain the in-flight ticket before closing the scheduler and SQLite
+        sync_service = self._github_sync
+        self._github_sync = None
+        if sync_service is not None:
+            await sync_service.close()
+        client = self._github_client
+        self._github_client = None
+        if client is not None:
+            await client.close()
         async with self._rebuild_lock:
             await self.scheduler.close()
+
+    def _current_github_client(self) -> GitHubAppClient | None:
+        return self._github_client
+
+    def _wake_outbox(self) -> None:
+        if self._github_sync is not None:
+            self._github_sync.wake_outbox()
+
+    async def _ensure_github_runtime(
+        self, *, start_loops: bool = False
+    ) -> GitHubSyncService | None:
+        async with self._github_lock:
+            if self._github_sync is not None:
+                if start_loops and not self._stopping:
+                    self._github_sync.start()
+                return self._github_sync
+            try:
+                credentials = await load_github_app_credentials(
+                    self.bot, self._data_path
+                )
+            except InvalidGitHubAppCredentials as error:
+                await self.support.report_global_error(
+                    source="GitHubTickets",
+                    action="load GitHub App credentials",
+                    error=error,
+                )
+                return None
+            if credentials is None:
+                return None
+            client = GitHubAppClient(credentials)
+            sync_service = GitHubSyncService(
+                self.store,
+                client,
+                self.coordinator,
+                support=self.support,
+                get_guild_ids=self._guild_ids,
+                get_settings=self._get_guild_settings,
+                is_eligible_member=self._is_eligible_member,
+                on_ticket_finished=self._log_auto_finished_ticket,
+            )
+            self._github_client = client
+            self._github_sync = sync_service
+            if start_loops and not self._stopping:
+                sync_service.start()
+            return sync_service
+
+    def _guild_ids(self) -> tuple[int, ...]:
+        guilds = getattr(self.bot, "guilds", ())
+        return tuple(int(guild.id) for guild in guilds)
+
+    def _is_eligible_member(self, guild_id: int, user_id: int) -> bool:
+        member = self._cached_member(guild_id, user_id)
+        if member is None:
+            return False
+        return self._actor_for_member(guild_id, member).can_participate
+
+    async def _resolve_github_user(
+        self, login: str
+    ) -> tuple[str, GitHubUser | None]:
+        await self._ensure_github_runtime(start_loops=False)
+        client = self._github_client
+        if client is None:
+            return "unconfigured", None
+        try:
+            user = await client.get_user(login)
+        except GitHubRequestError:
+            return "unavailable", None
+        if user is None:
+            return "not_found", None
+        return "ok", user
 
     async def _restore_runtime(self) -> None:
         await self.bot.wait_until_red_ready()
@@ -183,56 +262,22 @@ class GitHubTickets(commands.Cog):
             try:
                 await self._restore_runtime_once()
                 self.scheduler.start()
-                self._prune_task = asyncio.create_task(self._prune_loop(), name="github-tickets-prune")
+                await self._ensure_github_runtime(start_loops=True)
                 return
             except asyncio.CancelledError:
                 raise
             except Exception as error:
                 log.exception("GitHub Tickets startup restore iteration failed")
                 if self._restoring_ticket_id is not None:
-                    await self._report_deadline_error(self._restoring_ticket_id, error, action="restore ticket")
+                    await self._report_deadline_error(
+                        self._restoring_ticket_id, error, action="restore ticket"
+                    )
                 else:
-                    await self.support.report_global_error(source="GitHubTickets", action="startup restore", error=error)
+                    await self.support.report_global_error(
+                        source="GitHubTickets", action="startup restore", error=error
+                    )
                 self.scheduler.start()
                 await asyncio.sleep(1)
-
-    async def _prune_loop(self) -> None:
-        await asyncio.sleep(60)
-        while True:
-            try:
-                await self._prune_tickets()
-            except Exception as error:
-                log.exception("GitHub Tickets cleanup failed")
-                await self.support.report_global_error(
-                    source="GitHubTickets", action="check pull requests", error=error,
-                )
-            await asyncio.sleep(6 * 3600)
-
-    async def _prune_tickets(self) -> None:
-        grouped: dict[str, tuple[PullRequest, list[int]]] = {}
-        for ticket in await self.store.list_active_tickets():
-            pull = PullRequest.parse(ticket.pr_url)
-            if pull is not None:
-                _, ids = grouped.setdefault(pull.link.casefold(), (pull, []))
-                ids.append(ticket.ticket_id)
-
-        pulls = self.coordinator.pulls
-        for pull, ticket_ids in grouped.values():
-            for _ in range(2):
-                delay = pulls.background_delay()
-                if delay > 0:
-                    await asyncio.sleep(delay)
-                state = await pulls.check(pull, background=True)
-                if state is not PullState.RATE_LIMITED:
-                    break
-            else:
-                return
-            if state not in (PullState.CLOSED, PullState.DRAFT):
-                continue
-            for ticket_id in ticket_ids:
-                result = await self.coordinator.prune_ticket(ticket_id, pull)
-                if result.finished_ticket is not None:
-                    await self._log_finished_ticket(result.finished_ticket, self.bot.user.id)
 
     async def _restore_runtime_once(self) -> None:
         self._restoring_ticket_id = None
@@ -242,7 +287,10 @@ class GitHubTickets(commands.Cog):
             await self.coordinator.recover_projection_cleanup(ticket.ticket_id)
         self._restoring_ticket_id = None
         for ticket in await self.store.list_active_tickets():
-            if ticket.message_id is None or ticket.message_id in self._restored_view_message_ids:
+            if (
+                ticket.message_id is None
+                or ticket.message_id in self._restored_view_message_ids
+            ):
                 continue
             self._restoring_ticket_id = ticket.ticket_id
             self.bot.add_view(self._ticket_view(ticket), message_id=ticket.message_id)
@@ -262,7 +310,9 @@ class GitHubTickets(commands.Cog):
         except asyncio.CancelledError:
             return
         if error is not None:
-            self.support.schedule_error(source="GitHubTickets", action="startup task", error=error)
+            self.support.schedule_error(
+                source="GitHubTickets", action="startup task", error=error
+            )
             log.error(
                 "GitHub Tickets startup failed",
                 exc_info=(type(error), error, error.__traceback__),
@@ -293,7 +343,11 @@ class GitHubTickets(commands.Cog):
                     try:
                         self.bot.tree.add_command(command, override=True)
                     except Exception as error:
-                        self.support.schedule_error(source="GitHubTickets", action="restore application command", error=error)
+                        self.support.schedule_error(
+                            source="GitHubTickets",
+                            action="restore application command",
+                            error=error,
+                        )
                         log.exception(
                             "GitHub Tickets failed to restore an application command"
                         )
@@ -316,7 +370,11 @@ class GitHubTickets(commands.Cog):
                     try:
                         self.bot.tree.add_command(displaced, override=True)
                     except Exception as error:
-                        self.support.schedule_error(source="GitHubTickets", action="restore application command", error=error)
+                        self.support.schedule_error(
+                            source="GitHubTickets",
+                            action="restore application command",
+                            error=error,
+                        )
                         log.exception(
                             "GitHub Tickets failed to restore a displaced application command"
                         )
@@ -348,10 +406,15 @@ class GitHubTickets(commands.Cog):
             self.store,
             self.support,
             guild_id=guild_id,
-            create_ticket=self.coordinator.create_ticket,
+            create_ticket=self._create_ticket_from_modal,
             actor_factory=self._actor_from_interaction,
-            count_automatic_candidates=self._count_automatic_candidates,
         )
+
+    async def _create_ticket_from_modal(
+        self, request, actor: TicketActor
+    ) -> TicketResult:
+        await self._ensure_github_runtime(start_loops=True)
+        return await self.coordinator.create_ticket(request, actor)
 
     @discord.app_commands.guild_only()
     async def _open_profile_dashboard(
@@ -374,9 +437,9 @@ class GitHubTickets(commands.Cog):
             actor_factory=self._actor_from_interaction,
             member_lookup=lambda user_id: self._cached_member(guild_id, user_id),
             member_actor_factory=lambda member: self._actor_for_member(
-                guild_id,
-                member,
+                guild_id, member
             ),
+            resolve_github_user=self._resolve_github_user,
         ).send(interaction)
 
     @discord.app_commands.guild_only()
@@ -387,7 +450,10 @@ class GitHubTickets(commands.Cog):
             raise
         except Exception as error:
             await self.support.report_operational_error(
-                guild_id=interaction.guild_id, source="GitHubTickets", action="open new ticket", error=error,
+                guild_id=interaction.guild_id,
+                source="GitHubTickets",
+                action="open new ticket",
+                error=error,
                 channel_id=getattr(interaction, "channel_id", None),
             )
             log.exception("GitHub Tickets new ticket callback failed")
@@ -404,7 +470,10 @@ class GitHubTickets(commands.Cog):
             raise
         except Exception as error:
             await self.support.report_operational_error(
-                guild_id=interaction.guild_id, source="GitHubTickets", action="open profile dashboard", error=error,
+                guild_id=interaction.guild_id,
+                source="GitHubTickets",
+                action="open profile dashboard",
+                error=error,
                 channel_id=getattr(interaction, "channel_id", None),
             )
             log.exception("GitHub Tickets developer profile dashboard callback failed")
@@ -422,7 +491,10 @@ class GitHubTickets(commands.Cog):
             raise
         except Exception as error:
             await self.support.report_operational_error(
-                guild_id=interaction.guild_id, source="GitHubTickets", action="open developer profile", error=error,
+                guild_id=interaction.guild_id,
+                source="GitHubTickets",
+                action="open developer profile",
+                error=error,
                 channel_id=getattr(interaction, "channel_id", None),
             )
             log.exception("GitHub Tickets profile callback failed")
@@ -530,6 +602,11 @@ class GitHubTickets(commands.Cog):
             await self._log_finished_ticket(result.finished_ticket, actor.user_id)
         return result
 
+    async def _log_auto_finished_ticket(self, ticket: Ticket) -> None:
+        bot_user = getattr(self.bot, "user", None)
+        if bot_user is not None:
+            await self._log_finished_ticket(ticket, int(bot_user.id))
+
     async def _log_finished_ticket(self, ticket: Ticket, actor_id: int) -> None:
         try:
             guild_settings = await self._get_guild_settings(ticket.guild_id)
@@ -538,13 +615,22 @@ class GitHubTickets(commands.Cog):
             channel = self.bot.get_channel(guild_settings.log_channel_id)
             if channel is None:
                 return
+            if ticket.author_id is not None:
+                author_display = f"<@{ticket.author_id}>"
+            elif ticket.github_author_login:
+                author_display = discord.utils.escape_mentions(
+                    discord.utils.escape_markdown(ticket.github_author_login)
+                )
+            else:
+                author_display = presentation.UNKNOWN_AUTHOR
             await for_bot(self.bot).send_message(
-                Priority.BACKGROUND, channel,
+                Priority.BACKGROUND,
+                channel,
                 presentation.finished_ticket_log(
                     title=ticket.pr_title,
                     url=ticket.pr_url,
                     actor_id=actor_id,
-                    author_id=ticket.author_id,
+                    author_display=author_display,
                     reviewer_id=ticket.assignee_id,
                 ),
                 allowed_mentions=discord.AllowedMentions.none(),
@@ -553,7 +639,10 @@ class GitHubTickets(commands.Cog):
             raise
         except Exception as error:
             await self.support.report_operational_error(
-                guild_id=ticket.guild_id, source="GitHubTickets", action="finished ticket log", error=error,
+                guild_id=ticket.guild_id,
+                source="GitHubTickets",
+                action="finished ticket log",
+                error=error,
             )
             log.exception("GitHub Tickets finished ticket log failed")
 
@@ -574,23 +663,40 @@ class GitHubTickets(commands.Cog):
         self.scheduler.wake()
 
     async def _report_deadline_error(
-        self, ticket_id: int, error: Exception, *, action: str = "process ticket deadline"
+        self,
+        ticket_id: int,
+        error: Exception,
+        *,
+        action: str = "process ticket deadline",
     ) -> None:
         try:
             ticket = await self.store.get_ticket(ticket_id)
         except Exception:
             log.exception("Could not identify the guild for ticket %s failure", ticket_id)
-            log.exception("Ticket %s failed during %s", ticket_id, action,
-                      exc_info=(type(error), error, error.__traceback__))
+            log.exception(
+                "Ticket %s failed during %s",
+                ticket_id,
+                action,
+                exc_info=(type(error), error, error.__traceback__),
+            )
             return
         if ticket is not None:
             await self.support.report_operational_error(
-                guild_id=ticket.guild_id, source="GitHubTickets", action=action, error=error,
-                channel_id=ticket.channel_id, thread_id=ticket.thread_id, message_id=ticket.message_id,
+                guild_id=ticket.guild_id,
+                source="GitHubTickets",
+                action=action,
+                error=error,
+                channel_id=ticket.channel_id,
+                thread_id=ticket.thread_id,
+                message_id=ticket.message_id,
             )
         else:
-            log.error("Removed ticket %s failed during %s", ticket_id, action,
-                      exc_info=(type(error), error, error.__traceback__))
+            log.error(
+                "Removed ticket %s failed during %s",
+                ticket_id,
+                action,
+                exc_info=(type(error), error, error.__traceback__),
+            )
 
     async def _process_due_deadline(self, ticket_id: int) -> None:
         await self.coordinator.process_due(ticket_id)
@@ -598,34 +704,37 @@ class GitHubTickets(commands.Cog):
     async def _automatic_candidate_ids(
         self,
         guild_id: int,
-        category_ids: tuple[int, ...],
+        team_ids: tuple[int, ...],
         excluded_user_ids: frozenset[int],
+        *,
+        excluded_github_user_id: int | None = None,
+        excluded_github_login: str | None = None,
     ) -> frozenset[int]:
         guild = self.bot.get_guild(guild_id)
         if guild is None:
             return frozenset()
-        profiles = await self.store.list_matching_profiles(guild_id, category_ids)
-        profile_ids = {profile.user_id for profile in profiles}
+        profiles = await self.store.list_matching_profiles(guild_id, team_ids)
+        eligible_profile_ids = set()
+        for profile in profiles:
+            if (
+                excluded_github_user_id is not None
+                and profile.github_user_id == excluded_github_user_id
+            ):
+                continue
+            if (
+                excluded_github_login is not None
+                and profile.github_username is not None
+                and profile.github_username.casefold()
+                == excluded_github_login.casefold()
+            ):
+                continue
+            eligible_profile_ids.add(profile.user_id)
         return frozenset(
             user_id
             for member in getattr(guild, "members", ())
             if (user_id := int(member.id)) not in excluded_user_ids
-            and user_id in profile_ids
+            and user_id in eligible_profile_ids
             and self._actor_for_member(guild_id, member).can_participate
-        )
-
-    async def _count_automatic_candidates(
-        self,
-        guild_id: int,
-        category_ids: tuple[int, ...],
-        excluded_user_ids: frozenset[int],
-    ) -> int:
-        return len(
-            await self._automatic_candidate_ids(
-                guild_id,
-                category_ids,
-                excluded_user_ids,
-            )
         )
 
     async def _get_candidates(self, ticket: Ticket) -> tuple[CandidateFacts, ...]:
@@ -640,10 +749,15 @@ class GitHubTickets(commands.Cog):
         reported_count = getattr(guild, "member_count", len(members))
         if reported_count is None or reported_count != len(members):
             raise GatewayCapabilityUnavailable("members")
+        excluded_user_ids = (
+            frozenset({ticket.author_id}) if ticket.author_id is not None else frozenset()
+        )
         matching_profile_ids = await self._automatic_candidate_ids(
             ticket.guild_id,
-            ticket.category_ids,
-            frozenset({ticket.author_id}),
+            ticket.team_ids,
+            excluded_user_ids,
+            excluded_github_user_id=ticket.github_author_id,
+            excluded_github_login=ticket.github_author_login,
         )
         histories = await self.store.candidate_history(
             ticket.ticket_id,
@@ -658,7 +772,12 @@ class GitHubTickets(commands.Cog):
             history = history_by_id.get(user_id)
             if history is None:
                 continue
-            if history.was_pinged or history.timed_out or history.declined or history.unassigned:
+            if (
+                history.was_pinged
+                or history.timed_out
+                or history.declined
+                or history.unassigned
+            ):
                 continue
             actor = self._actor_for_member(ticket.guild_id, member)
             if not actor.can_participate:
@@ -728,7 +847,10 @@ class GitHubTickets(commands.Cog):
             raise
         except Exception as error:
             await self.support.report_operational_error(
-                guild_id=member.guild.id, source="GitHubTickets", action="delete member profile", error=error,
+                guild_id=member.guild.id,
+                source="GitHubTickets",
+                action="delete member profile",
+                error=error,
             )
             log.exception("GitHub Tickets member profile deletion failed")
 
@@ -742,9 +864,16 @@ class GitHubTickets(commands.Cog):
             except Exception as error:
                 log.exception("GitHub Tickets %s failed", label)
                 if guild_id is not None:
-                    await self.support.report_operational_error(guild_id=guild_id, source="GitHubTickets", action=label, error=error)
+                    await self.support.report_operational_error(
+                        guild_id=guild_id,
+                        source="GitHubTickets",
+                        action=label,
+                        error=error,
+                    )
                 else:
-                    await self.support.report_global_error(source="GitHubTickets", action=label, error=error)
+                    await self.support.report_global_error(
+                        source="GitHubTickets", action=label, error=error
+                    )
                 if attempt == 0:
                     await asyncio.sleep(1)
 
@@ -824,10 +953,7 @@ class GitHubTickets(commands.Cog):
     ) -> None:
         del requester
         now = datetime.now(timezone.utc)
-        affected = await self.coordinator.redact_user(
-            user_id,
-            updated_at=now,
-        )
+        affected = await self.coordinator.redact_user(user_id, updated_at=now)
         for ticket in affected:
             if ticket.state is TicketState.CLAIMED:
                 continue
@@ -850,7 +976,8 @@ class GitHubTickets(commands.Cog):
             await send_reply(ctx, presentation.TICKET_CHANNEL_NOT_CONFIGURED)
             return
         tickets = [
-            ticket for ticket in await self.store.list_active_tickets()
+            ticket
+            for ticket in await self.store.list_active_tickets()
             if ticket.guild_id == ctx.guild.id and ticket.channel_id == channel_id
         ]
         if not tickets:
@@ -866,43 +993,58 @@ class GitHubTickets(commands.Cog):
             await send_reply(ctx, catalog_text("githubtickets.rebuild.permissions"))
             return
         await send_reply(
-            ctx, catalog_text("githubtickets.rebuild.prompt", count=len(tickets), channel=channel.mention),
+            ctx,
+            catalog_text(
+                "githubtickets.rebuild.prompt",
+                count=len(tickets),
+                channel=channel.mention,
+            ),
             view=RebuildConfirmation(self.support, ctx.author.id, rebuild),
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
-    async def _rebuild_tickets(self, guild: discord.Guild, channel_id: int, tickets: list[Ticket]) -> str:
+    async def _rebuild_tickets(
+        self, guild: discord.Guild, channel_id: int, tickets: list[Ticket]
+    ) -> str:
         counts: Counter[str] = Counter()
         for ticket in tickets:
             channel = guild.get_channel(channel_id)
             if (
-                self._stopping or channel is None or not self._can_rebuild(channel)
-                or (await self._get_guild_settings(guild.id)).ticket_channel_id != channel_id
+                self._stopping
+                or channel is None
+                or not self._can_rebuild(channel)
+                or (await self._get_guild_settings(guild.id)).ticket_channel_id
+                != channel_id
             ):
                 counts["failed"] += len(tickets) - sum(counts.values())
                 break
             counts[await self.coordinator.rebuild(ticket)] += 1
         return catalog_text(
-            "githubtickets.rebuild.result", rebuilt=counts["rebuilt"] + counts["pending"],
-            skipped=counts["skipped"], pending=counts["pending"], failed=counts["failed"],
+            "githubtickets.rebuild.result",
+            rebuilt=counts["rebuilt"] + counts["pending"],
+            skipped=counts["skipped"],
+            pending=counts["pending"],
+            failed=counts["failed"],
         )
 
     @staticmethod
     def _can_rebuild(channel: discord.TextChannel) -> bool:
         permissions = channel.permissions_for(channel.guild.me)
         return (
-            permissions.view_channel and permissions.read_message_history
-            and permissions.send_messages and permissions.create_public_threads
-            and permissions.send_messages_in_threads and permissions.manage_messages
+            permissions.view_channel
+            and permissions.read_message_history
+            and permissions.send_messages
+            and permissions.create_public_threads
+            and permissions.send_messages_in_threads
+            and permissions.manage_messages
             and permissions.manage_threads
         )
 
-    async def _send_group_overview(
-        self,
-        ctx: commands.Context,
-    ) -> None:
+    async def _send_group_overview(self, ctx: commands.Context) -> None:
         titles = {
-            "githubtickets": catalog_text("githubtickets.send_group_overview.github_tickets"),
+            "githubtickets": catalog_text(
+                "githubtickets.send_group_overview.github_tickets"
+            ),
             "logchannel": catalog_text("githubtickets.send_group_overview.log_channel"),
         }
         await command_overview.send_group_overview(
@@ -915,34 +1057,44 @@ class GitHubTickets(commands.Cog):
         guild_settings = settings.GuildSettings.from_mapping(
             await self.config.guild(ctx.guild).all()
         )
-        categories = await self.store.list_categories(ctx.guild.id)
+        all_teams = await self.store.list_teams(ctx.guild.id, include_excluded=True)
+        active_teams = tuple(team.name for team in all_teams if not team.excluded)
+        excluded_teams = tuple(team.name for team in all_teams if team.excluded)
         content = presentation.configuration_overview(
-                ticket_channel=(
-                    f"<#{guild_settings.ticket_channel_id}>"
-                    if guild_settings.ticket_channel_id is not None
-                    else None
-                ),
-                log_channel=(
-                    f"<#{guild_settings.log_channel_id}>"
-                    if guild_settings.log_channel_id is not None
-                    else None
-                ),
-                participant_roles=tuple(
-                    f"<@&{role_id}>" for role_id in guild_settings.participant_role_ids
-                ),
-                categories=tuple(category.name for category in categories),
-                max_pings=guild_settings.max_pings,
-                protection_seconds=guild_settings.protection_seconds,
-                volunteer_seconds=guild_settings.volunteer_seconds,
-                online_response_seconds=guild_settings.online_response_seconds,
-                idle_response_seconds=guild_settings.idle_response_seconds,
-                dnd_response_seconds=guild_settings.dnd_response_seconds,
-                offline_response_seconds=guild_settings.offline_response_seconds,
-                direct_response_seconds=guild_settings.direct_response_seconds,
-            )
+            github_organization=(
+                self._github_client.organization
+                if self._github_client is not None
+                else None
+            ),
+            parent_team_slug=guild_settings.parent_team_slug,
+            ticket_channel=(
+                f"<#{guild_settings.ticket_channel_id}>"
+                if guild_settings.ticket_channel_id is not None
+                else None
+            ),
+            log_channel=(
+                f"<#{guild_settings.log_channel_id}>"
+                if guild_settings.log_channel_id is not None
+                else None
+            ),
+            participant_roles=tuple(
+                f"<@&{role_id}>" for role_id in guild_settings.participant_role_ids
+            ),
+            teams=active_teams,
+            excluded_teams=excluded_teams,
+            max_pings=guild_settings.max_pings,
+            protection_seconds=guild_settings.protection_seconds,
+            volunteer_seconds=guild_settings.volunteer_seconds,
+            online_response_seconds=guild_settings.online_response_seconds,
+            idle_response_seconds=guild_settings.idle_response_seconds,
+            dnd_response_seconds=guild_settings.dnd_response_seconds,
+            offline_response_seconds=guild_settings.offline_response_seconds,
+            direct_response_seconds=guild_settings.direct_response_seconds,
+        )
         for chunk in presentation.message_chunks(content):
             await send_private_reply(
-                ctx, chunk,
+                ctx,
+                chunk,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
 
@@ -962,7 +1114,9 @@ class GitHubTickets(commands.Cog):
             channel,
             raw_key="ticket_channel_id",
             label=catalog_text("githubtickets.channel.ticket_channel"),
-            missing=catalog_text("githubtickets.channel.ticket_channel_is_not_configured"),
+            missing=catalog_text(
+                "githubtickets.channel.ticket_channel_is_not_configured"
+            ),
             require_text=True,
         )
 
@@ -999,7 +1153,9 @@ class GitHubTickets(commands.Cog):
             channel,
             raw_key="log_channel_id",
             label=catalog_text("githubtickets.send_group_overview.log_channel"),
-            missing=catalog_text("githubtickets.logchannel.log_channel_is_not_configured"),
+            missing=catalog_text(
+                "githubtickets.logchannel.log_channel_is_not_configured"
+            ),
             require_text=False,
         )
 
@@ -1029,15 +1185,16 @@ class GitHubTickets(commands.Cog):
     ) -> None:
         if channel is None:
             await self._show_text_channel(
-                ctx,
-                raw_key=raw_key,
-                label=label,
-                missing=missing,
+                ctx, raw_key=raw_key, label=label, missing=missing
             )
             return
         if isinstance(channel, str):
             if channel.casefold() != "clear":
-                raise commands.UserFeedbackCheckFailure(catalog_text("githubtickets.configure_text_channel.provide_a_channel_or_use_clear"))
+                raise commands.UserFeedbackCheckFailure(
+                    catalog_text(
+                        "githubtickets.configure_text_channel.provide_a_channel_or_use_clear"
+                    )
+                )
             await self.config.guild(ctx.guild).clear_raw(raw_key)
             cleared = (
                 presentation.TICKET_CHANNEL_CLEARED
@@ -1061,7 +1218,10 @@ class GitHubTickets(commands.Cog):
     ) -> None:
         if not command_overview.group_overview_is_private(ctx):
             await send_reply(
-                ctx, catalog_text("githubtickets.show_text_channel.run_this_command_in_a_private_moderator"),
+                ctx,
+                catalog_text(
+                    "githubtickets.show_text_channel.run_this_command_in_a_private_moderator"
+                ),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
@@ -1069,9 +1229,16 @@ class GitHubTickets(commands.Cog):
             await self.config.guild(ctx.guild).all()
         )
         channel_id = getattr(guild_settings, raw_key)
-        text = missing if channel_id is None else catalog_text("githubtickets.show_text_channel", label=label, channel_id=channel_id)
+        text = (
+            missing
+            if channel_id is None
+            else catalog_text(
+                "githubtickets.show_text_channel", label=label, channel_id=channel_id
+            )
+        )
         await send_private_reply(
-            ctx, text,
+            ctx,
+            text,
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
@@ -1090,7 +1257,8 @@ class GitHubTickets(commands.Cog):
             else presentation.log_channel_set(channel.mention)
         )
         await send_reply(
-            ctx, confirmation,
+            ctx,
+            confirmation,
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
@@ -1115,7 +1283,8 @@ class GitHubTickets(commands.Cog):
         await guild_config.set_raw("participant_role_ids", value=role_ids)
         self._participant_roles[ctx.guild.id] = frozenset(role_ids)
         await send_reply(
-            ctx, presentation.participant_role_added(role.mention),
+            ctx,
+            presentation.participant_role_added(role.mention),
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
@@ -1135,105 +1304,124 @@ class GitHubTickets(commands.Cog):
         await guild_config.set_raw("participant_role_ids", value=role_ids)
         self._participant_roles[ctx.guild.id] = frozenset(role_ids)
         await send_reply(
-            ctx, presentation.participant_role_removed(role.mention),
+            ctx,
+            presentation.participant_role_removed(role.mention),
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
-    @githubtickets.group(name="category", invoke_without_command=True)
-    @message_doc("githubtickets.help.githubtickets_category")
-    async def githubtickets_category(self, ctx: commands.Context) -> None:
+    @githubtickets.group(name="team", invoke_without_command=True)
+    @message_doc("githubtickets.help.githubtickets_team")
+    async def githubtickets_team(self, ctx: commands.Context) -> None:
         await self._send_group_overview(ctx)
 
-    @githubtickets_category.command(name="add")
-    @message_doc("githubtickets.help.githubtickets_category_add")
-    async def githubtickets_category_add(
+    @githubtickets_team.command(name="parent", usage="[slug]")
+    @message_doc("githubtickets.help.githubtickets_team_parent")
+    async def githubtickets_team_parent(
         self,
         ctx: commands.Context,
         *,
-        name: str,
+        slug: str | None = None,
     ) -> None:
-        normalized = name.strip().lower()
-        if not normalized:
-            await send_reply(ctx, presentation.CATEGORY_NAME_EMPTY)
-            return
-        if len(normalized) > MAX_CATEGORY_NAME_LENGTH:
-            await send_reply(ctx, presentation.CATEGORY_NAME_TOO_LONG)
-            return
-        try:
-            category = await self.store.add_category(
-                ctx.guild.id,
-                normalized,
-                datetime.now(timezone.utc),
+        if slug is None or not slug.strip():
+            guild_settings = await self._get_guild_settings(ctx.guild.id)
+            prefix = getattr(ctx, "clean_prefix", "[p]")
+            await send_reply(
+                ctx,
+                catalog_text(
+                    "githubtickets.team.parent_current",
+                    parent_team=guild_settings.parent_team_slug,
+                    prefix=prefix,
+                ),
+                allowed_mentions=discord.AllowedMentions.none(),
             )
-        except InvalidCategoryName:
-            await send_reply(ctx, presentation.CATEGORY_NAME_EMPTY)
             return
-        except CategoryAlreadyExists:
-            await send_reply(ctx, presentation.CATEGORY_ALREADY_EXISTS)
-            return
-        except CategoryLimitReached:
-            await send_reply(ctx, presentation.CATEGORY_LIMIT_REACHED)
-            return
-        await send_reply(ctx, presentation.category_added(category.name))
+        cleaned = slug.strip()
+        await self.config.guild(ctx.guild).set_raw("parent_team_slug", value=cleaned)
+        await send_reply(
+            ctx,
+            catalog_text("githubtickets.team.parent_set", parent_team=cleaned),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
 
-    @githubtickets_category.command(name="rename")
-    @message_doc("githubtickets.help.githubtickets_category_rename")
-    async def githubtickets_category_rename(
-        self,
-        ctx: commands.Context,
-        old_name: str,
-        *,
-        new_name: str,
-    ) -> None:
-        normalized_old_name = old_name.strip().lower()
-        normalized_new_name = new_name.strip().lower()
-        if not normalized_new_name:
-            await send_reply(ctx, presentation.CATEGORY_NAME_EMPTY)
+    @githubtickets_team.command(name="sync")
+    @message_doc("githubtickets.help.githubtickets_team_sync")
+    async def githubtickets_team_sync(self, ctx: commands.Context) -> None:
+        sync_service = await self._ensure_github_runtime(start_loops=True)
+        if sync_service is None:
+            await send_reply(ctx, presentation.GITHUB_NOT_CONFIGURED)
             return
-        if len(normalized_new_name) > MAX_CATEGORY_NAME_LENGTH:
-            await send_reply(ctx, presentation.CATEGORY_NAME_TOO_LONG)
-            return
+        guild_settings = await self._get_guild_settings(ctx.guild.id)
         try:
-            category = await self.store.rename_category(
-                ctx.guild.id,
-                normalized_old_name,
-                normalized_new_name,
+            teams = await sync_service.sync_guild_teams(
+                ctx.guild.id, parent_slug=guild_settings.parent_team_slug
             )
-        except InvalidCategoryName:
-            await send_reply(ctx, presentation.CATEGORY_NAME_EMPTY)
-            return
-        except CategoryAlreadyExists:
-            await send_reply(ctx, presentation.CATEGORY_ALREADY_EXISTS)
-            return
-        if category is None:
-            await send_reply(ctx, presentation.CATEGORY_NOT_FOUND)
+        except GitHubRequestError:
+            await send_reply(ctx, catalog_text("githubtickets.team.sync_failed"))
             return
         await send_reply(
-            ctx, presentation.category_renamed(normalized_old_name, category.name)
+            ctx,
+            catalog_text(
+                "githubtickets.team.synced",
+                count=len(teams),
+                parent_team=guild_settings.parent_team_slug,
+            ),
+            allowed_mentions=discord.AllowedMentions.none(),
         )
 
-    @githubtickets_category.command(name="remove")
-    @message_doc("githubtickets.help.githubtickets_category_remove")
-    async def githubtickets_category_remove(
+    @githubtickets_team.command(name="exclude")
+    @message_doc("githubtickets.help.githubtickets_team_exclude")
+    async def githubtickets_team_exclude(
         self,
         ctx: commands.Context,
         *,
-        name: str,
+        team: str,
     ) -> None:
-        normalized = name.strip().lower()
-        category = next(
-            (
-                category
-                for category in await self.store.list_categories(ctx.guild.id)
-                if category.name == normalized
-            ),
-            None,
-        )
-        if category is None:
-            await send_reply(ctx, presentation.CATEGORY_NOT_FOUND)
+        await self._toggle_team_excluded(ctx, team, excluded=True)
+
+    @githubtickets_team.command(name="include")
+    @message_doc("githubtickets.help.githubtickets_team_include")
+    async def githubtickets_team_include(
+        self,
+        ctx: commands.Context,
+        *,
+        team: str,
+    ) -> None:
+        await self._toggle_team_excluded(ctx, team, excluded=False)
+
+    async def _toggle_team_excluded(
+        self,
+        ctx: commands.Context,
+        query: str,
+        *,
+        excluded: bool,
+    ) -> None:
+        matched = await self._find_synced_team(ctx.guild.id, query)
+        if matched is None:
+            await send_reply(ctx, catalog_text("githubtickets.team.not_found"))
             return
-        await self.store.delete_category(category.category_id)
-        await send_reply(ctx, presentation.category_removed(category.name))
+        updated = await self.store.set_team_excluded(
+            ctx.guild.id, matched.team_id, excluded
+        )
+        if updated is None:
+            await send_reply(ctx, catalog_text("githubtickets.team.not_found"))
+            return
+        key = "githubtickets.team.excluded" if excluded else "githubtickets.team.included"
+        await send_reply(
+            ctx,
+            catalog_text(key, team=updated.name),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    async def _find_synced_team(
+        self, guild_id: int, query: str
+    ) -> ReviewTeam | None:
+        target = query.strip().casefold()
+        if not target:
+            return None
+        for team in await self.store.list_teams(guild_id, include_excluded=True):
+            if team.slug.casefold() == target or team.name.casefold() == target:
+                return team
+        return None
 
     @githubtickets.command(name="maxpings")
     @message_doc("githubtickets.help.githubtickets_maxpings")
@@ -1258,7 +1446,12 @@ class GitHubTickets(commands.Cog):
     async def githubtickets_timing_protection(
         self, ctx: commands.Context, duration: str
     ) -> None:
-        await self._set_timing(ctx, "protection_seconds", catalog_text("githubtickets.timing_protection.protection_period"), duration)
+        await self._set_timing(
+            ctx,
+            "protection_seconds",
+            catalog_text("githubtickets.timing_protection.protection_period"),
+            duration,
+        )
 
     @githubtickets_timing.command(name="volunteer")
     @message_doc("githubtickets.help.githubtickets_timing_volunteer")
@@ -1277,14 +1470,24 @@ class GitHubTickets(commands.Cog):
     async def githubtickets_timing_online(
         self, ctx: commands.Context, duration: str
     ) -> None:
-        await self._set_timing(ctx, "online_response_seconds", catalog_text("githubtickets.timing_online.online_response_time"), duration)
+        await self._set_timing(
+            ctx,
+            "online_response_seconds",
+            catalog_text("githubtickets.timing_online.online_response_time"),
+            duration,
+        )
 
     @githubtickets_timing.command(name="idle")
     @message_doc("githubtickets.help.githubtickets_timing_idle")
     async def githubtickets_timing_idle(
         self, ctx: commands.Context, duration: str
     ) -> None:
-        await self._set_timing(ctx, "idle_response_seconds", catalog_text("githubtickets.timing_idle.idle_response_time"), duration)
+        await self._set_timing(
+            ctx,
+            "idle_response_seconds",
+            catalog_text("githubtickets.timing_idle.idle_response_time"),
+            duration,
+        )
 
     @githubtickets_timing.command(name="donotdisturb")
     @message_doc("githubtickets.help.githubtickets_timing_donotdisturb")
@@ -1294,7 +1497,9 @@ class GitHubTickets(commands.Cog):
         await self._set_timing(
             ctx,
             "dnd_response_seconds",
-            catalog_text("githubtickets.timing_donotdisturb.do_not_disturb_response_time"),
+            catalog_text(
+                "githubtickets.timing_donotdisturb.do_not_disturb_response_time"
+            ),
             duration,
         )
 
@@ -1315,7 +1520,12 @@ class GitHubTickets(commands.Cog):
     async def githubtickets_timing_direct(
         self, ctx: commands.Context, duration: str
     ) -> None:
-        await self._set_timing(ctx, "direct_response_seconds", catalog_text("githubtickets.timing_direct.direct_response_time"), duration)
+        await self._set_timing(
+            ctx,
+            "direct_response_seconds",
+            catalog_text("githubtickets.timing_direct.direct_response_time"),
+            duration,
+        )
 
     async def _set_timing(
         self,
@@ -1354,8 +1564,8 @@ class GitHubTickets(commands.Cog):
         await self.store.save_profile(
             guild_id=ctx.guild.id,
             user_id=parsed_user_id,
+            github_user_id=None,
             github_username=None,
-            category_ids=(),
             automatic_pings=False,
             updated_at=datetime.now(timezone.utc),
         )
@@ -1378,7 +1588,9 @@ class GitHubTickets(commands.Cog):
 
     @githubtickets_profile_pings.command(name="disabled")
     @message_doc("githubtickets.help.githubtickets_profile_pings_disabled")
-    async def githubtickets_profile_pings_disabled(self, ctx: commands.Context) -> None:
+    async def githubtickets_profile_pings_disabled(
+        self, ctx: commands.Context
+    ) -> None:
         await self._send_ping_report(ctx, automatic_pings=False)
 
     async def _send_ping_report(
@@ -1386,7 +1598,9 @@ class GitHubTickets(commands.Cog):
     ) -> None:
         if not command_overview.channel_is_private(ctx.guild, ctx.channel):
             raise commands.UserFeedbackCheckFailure(
-                catalog_text("githubtickets.send_ping_report.run_this_command_in_a_channel_hidden")
+                catalog_text(
+                    "githubtickets.send_ping_report.run_this_command_in_a_channel_hidden"
+                )
             )
         profiles = await self.store.list_profiles(ctx.guild.id)
         pages: tuple[str, ...]
@@ -1403,13 +1617,20 @@ class GitHubTickets(commands.Cog):
                 if profile.automatic_pings != automatic_pings:
                     continue
                 member = ctx.guild.get_member(profile.user_id)
-                name = member.name if member is not None else catalog_text("githubtickets.send_ping_report.discord_username_unavailable")
+                name = (
+                    member.name
+                    if member is not None
+                    else catalog_text(
+                        "githubtickets.send_ping_report.discord_username_unavailable"
+                    )
+                )
                 labels = [f"<@{profile.user_id}>", name]
                 if profile.github_username:
                     labels.append(profile.github_username)
                 line = " | ".join(
                     discord.utils.escape_mentions(discord.utils.escape_markdown(label))
-                    if index else label
+                    if index
+                    else label
                     for index, label in enumerate(labels)
                 )
                 users.append((name.casefold(), profile.user_id, line))
@@ -1418,4 +1639,6 @@ class GitHubTickets(commands.Cog):
                 enabled=automatic_pings, users=[line for _, _, line in users]
             )
         for page in pages:
-            await send_private_reply(ctx, page, allowed_mentions=discord.AllowedMentions.none())
+            await send_private_reply(
+                ctx, page, allowed_mentions=discord.AllowedMentions.none()
+            )

@@ -45,6 +45,16 @@ def _install_discord_stub():
     discord.Interaction = type("Interaction", (), {})
     sys.modules["discord"] = discord
     sys.modules["discord.ui"] = ui
+    if "redbot.core" not in sys.modules:
+        redbot = types.ModuleType("redbot")
+        redbot_core = types.ModuleType("redbot.core")
+        redbot_commands = types.ModuleType("redbot.core.commands")
+        redbot_commands.Context = type("Context", (), {})
+        redbot_core.commands = redbot_commands
+        redbot.core = redbot_core
+        sys.modules["redbot"] = redbot
+        sys.modules["redbot.core"] = redbot_core
+        sys.modules["redbot.core.commands"] = redbot_commands
     return discord
 
 

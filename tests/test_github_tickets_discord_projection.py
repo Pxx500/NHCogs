@@ -44,12 +44,17 @@ def _install_discord_stub():
 
     ui = types.ModuleType("discord.ui")
     ui.View = type("View", (), {})
+    utils = types.ModuleType("discord.utils")
+    utils.escape_mentions = lambda text: text
+    utils.escape_markdown = lambda text: text
     discord.ui = ui
+    discord.utils = utils
     discord.NotFound = NotFound
     discord.AllowedMentions = AllowedMentions
     discord.Object = Object
     sys.modules["discord"] = discord
     sys.modules["discord.ui"] = ui
+    sys.modules["discord.utils"] = utils
     return discord
 
 
@@ -90,7 +95,7 @@ def ticket(**changes):
         "author_id": 30,
         "pr_title": "Fix shader cache invalidation",
         "pr_url": "https://github.com/example/repository/pull/123",
-        "category_display": "rendering, performance",
+        "team_display": "rendering, performance",
         "routing_mode": models.RoutingMode.AUTOMATIC,
         "state": models.TicketState.CREATING,
         "direct_target_id": None,
@@ -107,7 +112,7 @@ def ticket(**changes):
         "created_at": now,
         "updated_at": now,
         "transition_version": 0,
-        "category_ids": (1, 2),
+        "team_ids": (1, 2),
     }
     values.update(changes)
     return models.Ticket(**values)
@@ -309,7 +314,7 @@ class DiscordTicketProjectionTests(unittest.IsolatedAsyncioTestCase):
                 title=current.pr_title,
                 url=current.pr_url,
                 author_mention="<@30>",
-                categories=("rendering, performance",),
+                teams=("rendering, performance",),
             ),
         )
         self.assertIs(kwargs["view"], view)
@@ -349,7 +354,7 @@ class DiscordTicketProjectionTests(unittest.IsolatedAsyncioTestCase):
                     title=current.pr_title,
                     url=current.pr_url,
                     author_mention="<@30>",
-                    categories=("rendering, performance",),
+                    teams=("rendering, performance",),
                     reviewer_mention="<@40>",
                     reviewer_github="nova-dev",
             ),
@@ -384,7 +389,7 @@ class DiscordTicketProjectionTests(unittest.IsolatedAsyncioTestCase):
                 title=current.pr_title,
                 url=current.pr_url,
                 author_mention="<@30>",
-                categories=("rendering, performance",),
+                teams=("rendering, performance",),
             ),
         )
 

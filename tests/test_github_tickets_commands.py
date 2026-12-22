@@ -12,9 +12,9 @@ COMMAND_SIGNATURES = {
     "githubtickets logchannel": "[channel|clear]",
     "githubtickets role add": "<role>",
     "githubtickets role remove": "<role>",
-    "githubtickets category add": "<name>",
-    "githubtickets category rename": "<old_name> <new_name>",
-    "githubtickets category remove": "<name>",
+    "githubtickets team parent": "[slug]",
+    "githubtickets team exclude": "<team>",
+    "githubtickets team include": "<team>",
     "githubtickets maxpings": "<count>",
     "githubtickets timing protection": "<duration>",
     "githubtickets timing volunteer": "<duration>",
@@ -196,9 +196,16 @@ class GitHubTicketsCommandTests(unittest.IsolatedAsyncioTestCase):
             await cog.config.guild_from_id(42).set_raw(
                 "log_channel_id", value=101
             )
-            await cog.store.add_category(
+            await cog.store.sync_teams(
                 42,
-                "Rendering",
+                [
+                    (
+                        modules.github_app.GitHubTeam(
+                            1, "rendering-review", "Rendering Review", 0
+                        ),
+                        [],
+                    )
+                ],
                 datetime.now(timezone.utc),
             )
             ctx = FakeContext()
@@ -216,10 +223,12 @@ class GitHubTicketsCommandTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(ctx.send.await_count, 2)
         configuration = ctx.send.await_args_list[0].args[0]
+        self.assertIn("GitHub App: Not configured", configuration)
+        self.assertIn("Parent team: developers", configuration)
         self.assertIn("Ticket channel: <#100>", configuration)
         self.assertIn("Log channel: <#101>", configuration)
         self.assertIn("Participant roles: <@&200>, <@&201>", configuration)
-        self.assertIn("Categories: rendering", configuration)
+        self.assertIn("Review teams: Rendering Review", configuration)
         self.assertIn("Maximum pings: 3", configuration)
 
         command_embed = ctx.send.await_args_list[1].kwargs["embed"]
@@ -337,12 +346,14 @@ class GitHubTicketsCommandTests(unittest.IsolatedAsyncioTestCase):
             cog = modules.githubtickets.GitHubTickets(SimpleNamespace(), mock.Mock())
             await cog.store.initialize()
             now = datetime.now(timezone.utc)
-            category = await cog.store.add_category(42, "python", now)
             for user_id, enabled in ((10, True), (20, False), (30, False)):
                 await cog.store.save_profile(
-                    guild_id=42, user_id=user_id, github_username=f"dev{user_id}",
-                    category_ids=(category.category_id,) if enabled else (),
-                    automatic_pings=enabled, updated_at=now,
+                    guild_id=42,
+                    user_id=user_id,
+                    github_user_id=1000 + user_id,
+                    github_username=f"dev{user_id}",
+                    automatic_pings=enabled,
+                    updated_at=now,
                 )
             ctx = FakeContext()
             await cog.githubtickets_profile_pings_summary(ctx)
@@ -367,7 +378,6 @@ class GitHubTicketsCommandTests(unittest.IsolatedAsyncioTestCase):
             cog = modules.githubtickets.GitHubTickets(SimpleNamespace(), mock.Mock())
             await cog.store.initialize()
             now = datetime.now(timezone.utc)
-            category = await cog.store.add_category(42, "python", now)
             members = {
                 user_id: SimpleNamespace(name=f"developer{100 - user_id:03}-long-discord-name")
                 for user_id in range(1, 61)
@@ -375,10 +385,12 @@ class GitHubTicketsCommandTests(unittest.IsolatedAsyncioTestCase):
             for user_id in range(1, 62):
                 enabled = user_id != 1
                 await cog.store.save_profile(
-                    guild_id=42, user_id=user_id,
+                    guild_id=42,
+                    user_id=user_id,
+                    github_user_id=2000 + user_id if enabled else None,
                     github_username=f"github{user_id}" if enabled else None,
-                    category_ids=(category.category_id,),
-                    automatic_pings=enabled, updated_at=now,
+                    automatic_pings=enabled,
+                    updated_at=now,
                 )
             ctx = FakeContext()
             ctx.guild.get_member = members.get
@@ -407,9 +419,8 @@ class GitHubTicketsCommandTests(unittest.IsolatedAsyncioTestCase):
                 await cog.githubtickets_profile_pings_disabled(ctx)
                 ctx.send.assert_awaited_once()
                 content = ctx.send.await_args.args[0]
-                self.assertIn("Automatic pings disabled: 1", content)
-                self.assertIn("<@1> | developer099", content)
-                self.assertNotIn("github1", content)
+                self.assertIn("Automatic pings disabled: 0", content)
+                self.assertIn("No users found", content)
                 self.assertNotIn("<@2>", content)
 
                 empty_ctx = FakeContext(guild_id=99)
@@ -422,12 +433,11 @@ class GitHubTicketsCommandTests(unittest.IsolatedAsyncioTestCase):
             cog = modules.githubtickets.GitHubTickets(SimpleNamespace(), mock.Mock())
             await cog.store.initialize()
             now = datetime.now(timezone.utc)
-            category = await cog.store.add_category(42, "rendering", now)
             await cog.store.save_profile(
                 guild_id=42,
                 user_id=10,
+                github_user_id=501,
                 github_username="developer",
-                category_ids=(category.category_id,),
                 automatic_pings=True,
                 updated_at=now,
             )
@@ -459,28 +469,39 @@ class GitHubTicketsCommandTests(unittest.IsolatedAsyncioTestCase):
             channel = FakeTextChannel()
             role = SimpleNamespace(id=200, mention="@GT:NH Devs")
 
+            await cog.store.sync_teams(
+                42,
+                [
+                    (
+                        modules.github_app.GitHubTeam(
+                            7, "game-balance-leads", "Game Balance Leads", 0
+                        ),
+                        [],
+                    )
+                ],
+                datetime.now(timezone.utc),
+            )
             await cog.githubtickets_channel(ctx, channel)
             await cog.githubtickets_logchannel(ctx, channel)
             await cog.githubtickets_role_add(ctx, role)
-            await cog.githubtickets_category_add(ctx, name="Rendring")
-            await cog.githubtickets_category_rename(
-                ctx,
-                "Rendring",
-                new_name="Rendering",
-            )
+            await cog.githubtickets_team_parent(ctx, slug=None)
+            await cog.githubtickets_team_parent(ctx, slug="reviewers")
+            await cog.githubtickets_team_exclude(ctx, team="Game Balance Leads")
+            await cog.githubtickets_team_include(ctx, team="game-balance-leads")
             await cog.githubtickets_maxpings(ctx, count=5)
             await cog.githubtickets_timing_donotdisturb(ctx, duration="8h")
             await cog.githubtickets_logchannel(ctx, "clear")
 
             config = await cog.config.guild_from_id(42).all()
-            categories = await cog.store.list_categories(42)
+            teams = await cog.store.list_teams(42)
 
         self.assertEqual(config["ticket_channel_id"], 100)
         self.assertIsNone(config["log_channel_id"])
         self.assertEqual(config["participant_role_ids"], [200])
+        self.assertEqual(config["parent_team_slug"], "reviewers")
         self.assertEqual(config["max_pings"], 5)
         self.assertEqual(config["dnd_response_seconds"], 8 * 60 * 60)
-        self.assertEqual(tuple(category.name for category in categories), ("rendering",))
+        self.assertEqual(tuple(team.name for team in teams), ("Game Balance Leads",))
         messages = [call.args[0] for call in ctx.send.await_args_list]
         self.assertEqual(
             messages,
@@ -488,8 +509,10 @@ class GitHubTicketsCommandTests(unittest.IsolatedAsyncioTestCase):
                 "Ticket channel set to #github-tickets",
                 "Log channel set to #github-tickets",
                 "Participant role added: @GT:NH Devs",
-                "Category added: rendring",
-                "Category renamed from rendring to rendering",
+                "Parent GitHub team: developers\nChange it with `??githubtickets team parent <slug>`",
+                "Parent GitHub team set to reviewers",
+                "Excluded review team: Game Balance Leads",
+                "Included review team: Game Balance Leads",
                 "Maximum pings set to 5",
                 "Do Not Disturb response time set to 8 hours",
                 "Log channel cleared",
@@ -513,8 +536,8 @@ class GitHubTicketsCommandTests(unittest.IsolatedAsyncioTestCase):
                 await cog.store.save_profile(
                     guild_id=42,
                     user_id=user_id,
+                    github_user_id=3000 + user_id,
                     github_username=f"dev{user_id}",
-                    category_ids=(),
                     automatic_pings=False,
                     updated_at=now,
                 )
@@ -579,32 +602,9 @@ class GitHubTicketsCommandTests(unittest.IsolatedAsyncioTestCase):
             await cog.store.initialize()
             ctx = FakeContext()
             role = SimpleNamespace(id=200, mention="@GT:NH Devs")
-            now = datetime.now(timezone.utc)
-            await cog.store.add_category(42, "rendering", now)
-            await cog.store.add_category(42, "python", now)
-
             await cog.githubtickets_role_remove(ctx, role)
-            await cog.githubtickets_category_add(ctx, name=" ")
-            await cog.githubtickets_category_rename(
-                ctx,
-                "missing",
-                new_name="scala",
-            )
-            await cog.githubtickets_category_rename(
-                ctx,
-                "rendering",
-                new_name="python",
-            )
-            await cog.githubtickets_category_rename(
-                ctx,
-                "rendering",
-                new_name=" ",
-            )
-            await cog.githubtickets_category_rename(
-                ctx,
-                "rendering",
-                new_name="x" * 101,
-            )
+            await cog.githubtickets_team_exclude(ctx, team="missing-team")
+            await cog.githubtickets_team_include(ctx, team="missing-team")
             await cog.githubtickets_maxpings(ctx, count=-1)
             await cog.githubtickets_timing_direct(ctx, duration="later")
 
@@ -612,11 +612,8 @@ class GitHubTicketsCommandTests(unittest.IsolatedAsyncioTestCase):
             [call.args[0] for call in ctx.send.await_args_list],
             [
                 "Participant role is not configured",
-                "Category name cannot be empty",
-                "Category not found",
-                "Category already exists",
-                "Category name cannot be empty",
-                "Category name cannot exceed 100 characters",
+                "Synced review team not found",
+                "Synced review team not found",
                 "Maximum pings cannot be negative",
                 "Invalid duration",
             ],

@@ -13,6 +13,7 @@ DEFAULT_DND_RESPONSE_SECONDS = 6 * 60 * 60
 DEFAULT_OFFLINE_RESPONSE_SECONDS = 24 * 60 * 60
 DEFAULT_DIRECT_RESPONSE_SECONDS = 24 * 60 * 60
 DEFAULT_MAX_PINGS = 3
+DEFAULT_PARENT_TEAM_SLUG = "developers"
 
 
 class InvalidDuration(ValueError):
@@ -22,10 +23,12 @@ class InvalidDuration(ValueError):
 class NegativeDuration(ValueError):
     pass
 
+
 DEFAULTS: dict[str, object] = {
     "ticket_channel_id": None,
     "log_channel_id": None,
     "participant_role_ids": [],
+    "parent_team_slug": DEFAULT_PARENT_TEAM_SLUG,
     "protection_seconds": DEFAULT_PROTECTION_SECONDS,
     "volunteer_seconds": DEFAULT_VOLUNTEER_SECONDS,
     "online_response_seconds": DEFAULT_ONLINE_RESPONSE_SECONDS,
@@ -87,11 +90,19 @@ def _nonnegative_int(raw: object, default: int) -> int:
     return raw
 
 
+def _parent_team_slug(raw: object) -> str:
+    if not isinstance(raw, str):
+        return DEFAULT_PARENT_TEAM_SLUG
+    cleaned = raw.strip()
+    return cleaned or DEFAULT_PARENT_TEAM_SLUG
+
+
 @dataclass(frozen=True, slots=True)
 class GuildSettings:
     ticket_channel_id: int | None
     log_channel_id: int | None
     participant_role_ids: tuple[int, ...]
+    parent_team_slug: str
     protection_seconds: int
     volunteer_seconds: int
     online_response_seconds: int
@@ -108,6 +119,7 @@ class GuildSettings:
             ticket_channel_id=_positive_id(values.get("ticket_channel_id")),
             log_channel_id=_positive_id(values.get("log_channel_id")),
             participant_role_ids=_role_ids(values.get("participant_role_ids")),
+            parent_team_slug=_parent_team_slug(values.get("parent_team_slug")),
             protection_seconds=_nonnegative_int(
                 values.get("protection_seconds"), DEFAULT_PROTECTION_SECONDS
             ),
