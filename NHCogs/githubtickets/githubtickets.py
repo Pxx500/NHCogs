@@ -248,6 +248,7 @@ class GitHubTickets(commands.Cog):
                 return
             if credentials is None:
                 return
+            await self.store.requeue_failed_outbox(datetime.now(timezone.utc))
             self._attach_github_runtime(credentials, start_loops=True)
 
     def _attach_github_runtime(
@@ -292,6 +293,7 @@ class GitHubTickets(commands.Cog):
         async with self._github_lock:
             await save_github_app_credentials(self.bot, self._data_path, credentials)
             await self._close_github_runtime_locked()
+            await self.store.requeue_failed_outbox(datetime.now(timezone.utc))
             self._attach_github_runtime(credentials, start_loops=True)
 
     async def _clear_github_app(self) -> None:

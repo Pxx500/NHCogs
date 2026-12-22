@@ -392,6 +392,11 @@ class TicketCoordinator:
             )
             if not activated:
                 raise RuntimeError("ticket activation lost its creating state")
+        except asyncio.CancelledError:
+            await finish_worker(
+                asyncio.create_task(self._defer_cleanup_retry(ticket.ticket_id))
+            )
+            raise
         except Exception as error:
             await self._report_failure(ticket, "publish ticket", error)
             await self._cleanup_failed_creation(

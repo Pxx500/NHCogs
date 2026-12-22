@@ -33,11 +33,10 @@ _MAX_SEARCH_PAGES = 5
 _MAX_TIMELINE_PAGES = 100
 _PAGE_SIZE = 100
 _SECONDARY_RATE_LIMIT_FLOOR_SECONDS = 60.0
-_PERMANENT_403_PHRASES = (
-    "resource not accessible by integration",
-    "not accessible",
-    "must have",
-    "suspended",
+_RATE_LIMIT_403_PHRASES = (
+    "rate limit",
+    "abuse",
+    "wait a few minutes",
 )
 
 _USERNAME_PATTERN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$")
@@ -176,7 +175,13 @@ class SearchPullRequestItem:
 
 @dataclass(frozen=True, slots=True)
 class TimelineEvent:
-    kind: Literal["assigned", "unassigned", "reviewed", "review_request_removed"]
+    kind: Literal[
+        "assigned",
+        "unassigned",
+        "reviewed",
+        "review_requested",
+        "review_request_removed",
+    ]
     actor: GitHubUser | None
     occurred_at: datetime
     event_id: str
@@ -546,6 +551,8 @@ class GitHubAppClient:
         except GitHubRequestError as error:
             if error.status != _HTTP_UNPROCESSABLE or len(slugs) <= 1:
                 raise
+            succeeded = False
+            last_error: GitHubRequestError | None = None
             for slug in slugs:
                 try:
                     await self._installation_request(
@@ -554,9 +561,13 @@ class GitHubAppClient:
                         operation="request team reviewers",
                         json={"team_reviewers": [slug]},
                     )
+                    succeeded = True
                 except GitHubRequestError as single_error:
                     if single_error.status != _HTTP_UNPROCESSABLE:
                         raise
+                    last_error = single_error
+            if not succeeded and last_error is not None:
+                raise last_error from None
 
     async def add_assignee(
         self,
@@ -970,8 +981,9 @@ def _decode_review_timeline_event(raw: Mapping[str, object]) -> TimelineEvent | 
     )
 
 
-def _decode_team_removed_timeline_event(
+def _decode_team_review_timeline_event(
     raw: Mapping[str, object],
+    kind: Literal["review_requested", "review_request_removed"],
 ) -> TimelineEvent | None:
     requested_team = raw.get("requested_team")
     created_at = raw.get("created_at")
@@ -988,10 +1000,10 @@ def _decode_team_removed_timeline_event(
     event_id = (
         str(raw_id)
         if raw_id is not None
-        else f"review_request_removed:{team.team_id}:{occurred_at.isoformat()}"
+        else f"{kind}:{team.team_id}:{occurred_at.isoformat()}"
     )
     return TimelineEvent(
-        kind="review_request_removed",
+        kind=kind,
         actor=None,
         occurred_at=occurred_at,
         event_id=event_id,
@@ -1007,8 +1019,8 @@ def _decode_timeline_event(raw: object) -> TimelineEvent | None:
         return _decode_assignment_timeline_event(raw, event)
     if event == "reviewed":
         return _decode_review_timeline_event(raw)
-    if event == "review_request_removed":
-        return _decode_team_removed_timeline_event(raw)
+    if event in ("review_requested", "review_request_removed"):
+        return _decode_team_review_timeline_event(raw, event)
     return None
 
 
@@ -1041,12 +1053,12 @@ def _response_error(
         and (retry_after is not None or headers.get("x-ratelimit-remaining") == "0")
     )
     message = _error_message(error_payload)
-    ambiguous_403 = status == _HTTP_FORBIDDEN and not any(
-        phrase in message for phrase in _PERMANENT_403_PHRASES
+    secondary_rate_limit = status == _HTTP_FORBIDDEN and any(
+        phrase in message for phrase in _RATE_LIMIT_403_PHRASES
     )
-    rate_limited = explicit_rate_limit or ambiguous_403
+    rate_limited = explicit_rate_limit or secondary_rate_limit
     retry_at = _retry_at(retry_after, rate_limit_reset, now) if rate_limited else None
-    if rate_limited and ambiguous_403:
+    if secondary_rate_limit:
         floor = now + timedelta(seconds=_SECONDARY_RATE_LIMIT_FLOOR_SECONDS)
         if retry_at is None or retry_at < floor:
             retry_at = floor

@@ -116,6 +116,13 @@ async def save_github_app_credentials(
     pem_bytes = await asyncio.to_thread(validate_private_key_pem, credentials.private_key)
     secret_path = data_path / _PRIVATE_KEY_PATH
     previous_pem = await asyncio.to_thread(_read_optional_secret_file, secret_path)
+    get_tokens = getattr(bot, "get_shared_api_tokens", None)
+    previous_raw = await get_tokens(_TOKEN_SERVICE) if callable(get_tokens) else None
+    previous_tokens = (
+        {str(k): str(v) for k, v in previous_raw.items() if v is not None}
+        if isinstance(previous_raw, Mapping)
+        else {}
+    )
     await asyncio.to_thread(_write_secret_file, secret_path, pem_bytes)
     try:
         remove_services = getattr(bot, "remove_shared_api_services", None)
@@ -134,6 +141,11 @@ async def save_github_app_credentials(
             await asyncio.to_thread(_delete_secret_file, secret_path)
         else:
             await asyncio.to_thread(_write_secret_file, secret_path, previous_pem)
+        if previous_tokens:
+            try:
+                await set_tokens(_TOKEN_SERVICE, **previous_tokens)
+            except Exception:
+                pass
         raise
 
 

@@ -142,22 +142,25 @@ def _resolve_synced_teams(
     snapshot: PullRequestSnapshot,
     guild_teams: Sequence[ReviewTeam],
     timeline_events: Sequence[TimelineEvent],
+    seen_event_ids: set[str],
 ) -> tuple[tuple[int, ...], str]:
     """Merge current PR requested teams without losing teams dropped by a member review."""
     active_by_id = {team.team_id: team for team in guild_teams if not team.excluded}
     requested_now = match_active_review_teams(snapshot.requested_teams, guild_teams)
     requested_ids = {team.team_id for team in requested_now}
 
-    removed_ids: set[int] = set()
-    removed_slugs: set[str] = set()
-    for event in timeline_events:
+    latest_team_event: dict[int, str] = {}
+    latest_slug_event: dict[str, str] = {}
+    for event in sorted(timeline_events, key=lambda item: (item.occurred_at, item.event_id)):
         if (
-            event.kind == "review_request_removed"
-            and event.team is not None
-            and event.occurred_at >= ticket.created_at
+            event.kind not in ("review_requested", "review_request_removed")
+            or event.team is None
+            or event.event_id in seen_event_ids
+            or event.occurred_at < ticket.created_at
         ):
-            removed_ids.add(event.team.team_id)
-            removed_slugs.add(event.team.slug.casefold())
+            continue
+        latest_team_event[event.team.team_id] = event.kind
+        latest_slug_event[event.team.slug.casefold()] = event.kind
 
     combined: dict[int, ReviewTeam] = {team.team_id: team for team in requested_now}
     for team_id in ticket.team_ids:
@@ -165,7 +168,9 @@ def _resolve_synced_teams(
         if existing is None or team_id in requested_ids:
             continue
         explicitly_removed = (
-            team_id in removed_ids or existing.slug.casefold() in removed_slugs
+            latest_team_event.get(team_id) == "review_request_removed"
+            or latest_slug_event.get(existing.slug.casefold())
+            == "review_request_removed"
         )
         if not explicitly_removed:
             combined[team_id] = existing
@@ -589,6 +594,7 @@ class GitHubSyncService:
             snapshot.repository_id,
             snapshot.pr_number,
             (GitHubOutboxOperation.REMOVE_LABEL,),
+            include_failed=True,
         ):
             return
 
@@ -703,11 +709,18 @@ class GitHubSyncService:
             ticket.guild_id, ticket.repository_id, ticket.pr_number
         )
         outbox_gen_before = self._outbox_generation
-        pending_label_or_teams = await self._store.has_pending_outbox(
+        pending_add_label = await self._store.has_pending_outbox(
             ticket.guild_id,
             ticket.repository_id,
             ticket.pr_number,
-            (GitHubOutboxOperation.ADD_LABEL, GitHubOutboxOperation.REQUEST_TEAMS),
+            (GitHubOutboxOperation.ADD_LABEL,),
+            include_failed=True,
+        )
+        pending_request_teams = await self._store.has_pending_outbox(
+            ticket.guild_id,
+            ticket.repository_id,
+            ticket.pr_number,
+            (GitHubOutboxOperation.REQUEST_TEAMS,),
         )
         pending_assignee_before = await self._store.has_pending_outbox(
             ticket.guild_id,
@@ -754,12 +767,15 @@ class GitHubSyncService:
             snapshot = fresh_pr.value
             pr_etag = fresh_pr.etag
 
+        seen_event_ids = set(sync_state.last_event_ids) if sync_state is not None else set()
         if snapshot_checked:
             updated_ticket = await self._apply_pr_snapshot_updates(
                 ticket,
                 snapshot,
                 timeline_events=timeline_events or (),
-                had_pending_write=pending_label_or_teams,
+                seen_event_ids=seen_event_ids,
+                had_pending_add_label=pending_add_label,
+                had_pending_request_teams=pending_request_teams,
             )
             if updated_ticket is None:
                 return
@@ -771,7 +787,6 @@ class GitHubSyncService:
             ticket.pr_number,
             (GitHubOutboxOperation.ADD_ASSIGNEE, GitHubOutboxOperation.REMOVE_ASSIGNEE),
         )
-        seen_event_ids = set(sync_state.last_event_ids) if sync_state is not None else set()
         observed_assignees = (
             frozenset(sync_state.observed_assignee_ids)
             if sync_state is not None
@@ -824,23 +839,26 @@ class GitHubSyncService:
         snapshot: PullRequestSnapshot | None,
         *,
         timeline_events: Sequence[TimelineEvent],
-        had_pending_write: bool,
+        seen_event_ids: set[str],
+        had_pending_add_label: bool,
+        had_pending_request_teams: bool,
     ) -> Ticket | None:
         if snapshot is None or not snapshot.is_open or snapshot.draft:
             await self._finish_ticket_from_github(ticket)
             return None
         if not snapshot.has_label(TICKET_LABEL):
-            pending_add = had_pending_write or await self._store.has_pending_outbox(
+            pending_add = had_pending_add_label or await self._store.has_pending_outbox(
                 ticket.guild_id,
                 ticket.repository_id,
                 ticket.pr_number,
                 (GitHubOutboxOperation.ADD_LABEL,),
+                include_failed=True,
             )
             if not pending_add:
                 await self._finish_ticket_from_github(ticket)
                 return None
 
-        pending_teams = had_pending_write or await self._store.has_pending_outbox(
+        pending_teams = had_pending_request_teams or await self._store.has_pending_outbox(
             ticket.guild_id,
             ticket.repository_id,
             ticket.pr_number,
@@ -852,7 +870,7 @@ class GitHubSyncService:
         else:
             guild_teams = await self._store.list_teams(ticket.guild_id)
             new_team_ids, new_team_display = _resolve_synced_teams(
-                ticket, snapshot, guild_teams, timeline_events
+                ticket, snapshot, guild_teams, timeline_events, seen_event_ids
             )
 
         new_title = snapshot.title.strip() or ticket.pr_title

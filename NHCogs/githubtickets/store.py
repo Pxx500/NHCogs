@@ -1306,6 +1306,8 @@ class GitHubTicketsStore(SQLiteStore):
         repository_id: int,
         pr_number: int,
         operations: Iterable[GitHubOutboxOperation],
+        *,
+        include_failed: bool = False,
     ) -> bool:
         ops = tuple(op.value for op in operations)
         if not ops:
@@ -1317,6 +1319,7 @@ class GitHubTicketsStore(SQLiteStore):
                 repository_id,
                 pr_number,
                 ops,
+                include_failed,
             )
 
     async def complete_outbox(self, outbox_id: int) -> bool:
@@ -1349,6 +1352,10 @@ class GitHubTicketsStore(SQLiteStore):
             return await asyncio.to_thread(
                 self._mark_outbox_failed_sync, outbox_id, updated_at
             )
+
+    async def requeue_failed_outbox(self, now: datetime) -> int:
+        async with self._lock:
+            return await asyncio.to_thread(self._requeue_failed_outbox_sync, now)
 
     # ------------------------------------------------------------------
     # Cache & Path Coordination
@@ -3481,6 +3488,29 @@ class GitHubTicketsStore(SQLiteStore):
                     ((int(row["ticket_id"]), int(row["reopen"])) for row in affected_rows),
                 )
 
+                user_profiles = connection.execute(
+                    """
+                    SELECT guild_id, github_username
+                    FROM profiles
+                    WHERE user_id = ? AND github_username IS NOT NULL
+                    """,
+                    (user_id,),
+                ).fetchall()
+                for profile_row in user_profiles:
+                    login_payload = json.dumps(
+                        str(profile_row["github_username"]),
+                        separators=(",", ":"),
+                        sort_keys=True,
+                    )
+                    connection.execute(
+                        """
+                        DELETE FROM github_outbox
+                        WHERE guild_id = ?
+                          AND operation IN ('add_assignee', 'remove_assignee')
+                          AND payload = ? COLLATE NOCASE
+                        """,
+                        (int(profile_row["guild_id"]), login_payload),
+                    )
                 connection.execute("DELETE FROM tickets WHERE author_id = ?", (user_id,))
                 connection.execute("DELETE FROM profiles WHERE user_id = ?", (user_id,))
                 connection.execute("DELETE FROM ticket_exclusions WHERE user_id = ?", (user_id,))
@@ -3726,6 +3756,16 @@ class GitHubTicketsStore(SQLiteStore):
         repo_full_name = str(row["repository_full_name"])
         if repository_id <= 0 or pr_number <= 0:
             return
+        connection.execute(
+            """
+            DELETE FROM github_outbox
+            WHERE guild_id = ? AND repository_id = ? AND pr_number = ?
+              AND operation IN (
+                  'add_label', 'request_teams', 'add_assignee', 'remove_assignee'
+              )
+            """,
+            (guild_id, repository_id, pr_number),
+        )
         if (
             queue_remove_label
             and str(row["state"]) in (TicketState.OPEN.value, TicketState.CLAIMED.value)
@@ -3976,13 +4016,16 @@ class GitHubTicketsStore(SQLiteStore):
         repository_id: int,
         pr_number: int,
         operations: tuple[str, ...],
+        include_failed: bool,
     ) -> bool:
         placeholders = ", ".join("?" for _ in operations)
+        status_clause = "" if include_failed else "AND status = 'pending'"
         with self._db.connection() as connection:
             row = connection.execute(
                 f"""
                 SELECT 1 FROM github_outbox
                 WHERE guild_id = ? AND repository_id = ? AND pr_number = ?
+                    {status_clause}
                     AND operation IN ({placeholders})
                 LIMIT 1
                 """,
@@ -4052,6 +4095,26 @@ class GitHubTicketsStore(SQLiteStore):
                 (_serialize_datetime(updated_at), outbox_id),
             )
             return cursor.rowcount > 0
+
+    def _requeue_failed_outbox_sync(self, now: datetime) -> int:
+        timestamp = _serialize_datetime(now)
+        with self._db.connection() as connection, connection:
+            has_table = connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'github_outbox'"
+            ).fetchone()
+            if has_table is None:
+                return 0
+            connection.execute("BEGIN IMMEDIATE")
+            cursor = connection.execute(
+                """
+                UPDATE github_outbox
+                SET status = 'pending', attempts = 0,
+                    next_attempt_at = ?, updated_at = ?
+                WHERE status = 'failed'
+                """,
+                (timestamp, timestamp),
+            )
+            return cursor.rowcount
 
     def _update_ticket_state(
         self,

@@ -719,6 +719,109 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                 finally:
                     await cog.cog_unload()
 
+    async def test_archived_repo_403_failed_outbox_scoping_and_team_rerequest(self):
+        now = datetime(2026, 12, 22, 3, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            with isolated_githubtickets_modules(Path(tmp)) as mods:
+                gh = mods.github_app
+                store, client, coordinator, sync, support, clock = await self._make_env(
+                    mods, Path(tmp), now
+                )
+                try:
+                    # Blocker 1: archived repository 403 is permanent, NOT a client-wide rate limit.
+                    archived_err = gh._response_error(
+                        "remove label",
+                        403,
+                        {},
+                        now,
+                        error_payload={"message": "Repository was archived so is read-only."},
+                    )
+                    self.assertFalse(archived_err.rate_limited)
+                    self.assertFalse(archived_err.retryable)
+
+                    # Blocker 2: failed REQUEST_TEAMS (422) does NOT block label removal or a second ticket.
+                    client.scripted_errors["request_teams"] = [
+                        gh.GitHubRequestError("request team reviewers", 422, retryable=False)
+                    ]
+                    client.bump_pr(requested_teams=())
+                    actor = mods.coordinator.TicketActor(101, True, True)
+                    created = await coordinator.create_ticket(
+                        mods.coordinator.TicketRequest(
+                            guild_id=1,
+                            pr_url=client.snapshot.url,
+                            routing_mode=mods.models.RoutingMode.AUTOMATIC,
+                            direct_target_id=None,
+                            team_ids=(50,),
+                        ),
+                        actor,
+                    )
+                    self.assertTrue(created.success)
+                    await sync.drain_outbox_once()
+                    self.assertEqual(len(support.operational_errors), 1)
+                    self.assertTrue(client.snapshot.has_label("discord-ticket"))
+
+                    # Removing discord-ticket on GitHub MUST still close the ticket!
+                    client.bump_pr(labels=())
+                    await sync.poll_active_tickets_once()
+                    self.assertIsNone(await store.get_active_ticket_by_pr(1, 77, 99))
+
+                    # Second ticket on same PR has no stale failed REQUEST_TEAMS row blocking it!
+                    self.assertFalse(
+                        await store.has_pending_outbox(
+                            1, 77, 99, (mods.models.GitHubOutboxOperation.REQUEST_TEAMS,),
+                            include_failed=True,
+                        )
+                    )
+
+                    # Failed ADD_ASSIGNEE does NOT block later GitHub assignment to DevB!
+                    client.bump_pr(labels=("discord-ticket",), requested_teams=(client.org_teams[1],))
+                    clock[0] += timedelta(minutes=5)
+                    await sync.poll_labeled_pull_requests_once()
+                    ticket2 = await store.get_active_ticket_by_pr(1, 77, 99)
+                    assert ticket2 is not None
+                    await store.enqueue_outbox(
+                        guild_id=1,
+                        repository_id=77,
+                        pr_number=99,
+                        repository_full_name=client.snapshot.repository_full_name,
+                        operation=mods.models.GitHubOutboxOperation.ADD_ASSIGNEE,
+                        payload="DevA",
+                        now=clock[0],
+                    )
+                    client.scripted_errors["add_assignee"] = [
+                        gh.GitHubRequestError("add assignee", 422, retryable=False)
+                    ]
+                    await sync.drain_outbox_once()
+                    client.bump_pr(assignees=(gh.GitHubUser(802, "DevB"),))
+                    await sync.poll_active_tickets_once()
+                    claimed = await store.get_ticket(ticket2.ticket_id)
+                    assert claimed is not None
+                    self.assertEqual(claimed.assignee_id, 102)
+
+                    # Medium 3: team removed -> re-requested -> member reviews (dropped from requested_teams) -> KEPT!
+                    client.bump_pr(requested_teams=())
+                    client.timeline.append(
+                        gh.TimelineEvent(
+                            kind="review_request_removed",
+                            actor=None,
+                            occurred_at=clock[0] + timedelta(minutes=1),
+                            event_id="rm-old-50",
+                            team=client.org_teams[1],
+                        )
+                    )
+                    await sync.poll_active_tickets_once()
+                    self.assertEqual((await store.get_ticket(ticket2.ticket_id)).team_ids, ())
+
+                    client.bump_pr(requested_teams=(client.org_teams[1],))
+                    await sync.poll_active_tickets_once()
+                    self.assertEqual((await store.get_ticket(ticket2.ticket_id)).team_ids, (50,))
+
+                    client.bump_pr(requested_teams=())
+                    await sync.poll_active_tickets_once()
+                    self.assertEqual((await store.get_ticket(ticket2.ticket_id)).team_ids, (50,))
+                finally:
+                    store.close()
+
 
 if __name__ == "__main__":
     unittest.main()
