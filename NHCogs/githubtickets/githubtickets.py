@@ -369,20 +369,30 @@ class GitHubTickets(commands.Cog):
         user_id: int,
         github_user_id: int,
         github_login: str,
+        expected_organization: str | None = None,
     ) -> str:
         guild_settings = await self._get_guild_settings(guild_id)
         guild = self.bot.get_guild(guild_id)
+        channel_id = guild_settings.invite_channel_id
         channel = (
-            guild.get_channel(guild_settings.invite_channel_id)
-            if guild is not None and guild_settings.invite_channel_id is not None
+            guild.get_channel(channel_id)
+            if guild is not None and channel_id is not None
             else None
         )
         client = self._github_client
+        profile = await self.store.get_profile(guild_id, user_id)
         if (
             client is None
             or guild is None
+            or channel_id is None
             or not isinstance(channel, discord.TextChannel)
             or not command_overview.channel_is_private(guild, channel)
+            or profile is None
+            or profile.github_user_id != github_user_id
+            or (
+                expected_organization is not None
+                and client.organization.casefold() != expected_organization.casefold()
+            )
         ):
             return catalog_text("githubtickets.invite.unavailable")
         try:
@@ -407,23 +417,44 @@ class GitHubTickets(commands.Cog):
         if not recorded:
             return catalog_text("githubtickets.invite.already_requested")
 
-        ping_mention, allowed_mentions = self._invite_ping_delivery(
-            guild, guild_settings
-        )
-        content = presentation.org_invite_notification(
-            user_id=user_id,
-            github_login=github_login,
-            ping_mention=ping_mention,
-        )
-        try:
-            await for_bot(self.bot).send_message(
-                Priority.REPLY,
-                channel,
-                content,
-                allowed_mentions=allowed_mentions,
+        async def publish() -> bool:
+            live_settings = await self._get_guild_settings(guild_id)
+            live_guild = self.bot.get_guild(guild_id)
+            if (
+                live_guild is None
+                or live_settings.invite_channel_id != channel_id
+            ):
+                return False
+            live_channel = live_guild.get_channel(channel_id)
+            if not isinstance(
+                live_channel, discord.TextChannel
+            ) or not command_overview.channel_is_private(live_guild, live_channel):
+                return False
+            ping_mention, allowed_mentions = self._invite_ping_delivery(
+                live_guild, live_settings
             )
+            content = presentation.org_invite_notification(
+                user_id=user_id,
+                github_login=github_login,
+                ping_mention=ping_mention,
+            )
+            await live_channel.send(content, allowed_mentions=allowed_mentions)
+            return True
+
+        delivered = False
+        try:
+            delivered = await for_bot(self.bot).run_message(
+                Priority.REPLY,
+                channel_id,
+                publish,
+            )
+        except asyncio.CancelledError:
+            await self._rollback_pending_invite_request(
+                guild_id, user_id, github_user_id
+            )
+            raise
         except Exception as error:
-            await self.store.delete_org_invite_request(
+            await self._rollback_pending_invite_request(
                 guild_id, user_id, github_user_id
             )
             await self.support.report_operational_error(
@@ -431,14 +462,41 @@ class GitHubTickets(commands.Cog):
                 source="GitHubTickets",
                 action="send organization invite request",
                 error=error,
-                channel_id=channel.id,
+                channel_id=channel_id,
             )
             log.exception("GitHub Tickets organization invite request send failed")
             return catalog_text("githubtickets.invite.unavailable")
-        return catalog_text(
-            "githubtickets.invite.sent",
-            github_username=github_login,
+        if not delivered:
+            await self._rollback_pending_invite_request(
+                guild_id, user_id, github_user_id
+            )
+            outcome = catalog_text("githubtickets.invite.unavailable")
+        else:
+            await self.store.mark_org_invite_request_sent(
+                guild_id, user_id, github_user_id
+            )
+            outcome = catalog_text(
+                "githubtickets.invite.sent",
+                github_username=github_login,
+            )
+        return outcome
+
+    async def _rollback_pending_invite_request(
+        self,
+        guild_id: int,
+        user_id: int,
+        github_user_id: int,
+    ) -> None:
+        task = asyncio.create_task(
+            self.store.delete_org_invite_request(guild_id, user_id, github_user_id)
         )
+        while True:
+            try:
+                await asyncio.shield(task)
+                return
+            except asyncio.CancelledError:
+                if task.done():
+                    return
 
     @staticmethod
     def _invite_ping_delivery(
@@ -489,6 +547,7 @@ class GitHubTickets(commands.Cog):
     async def _restore_runtime_once(self) -> None:
         self._restoring_ticket_id = None
         await self._refresh_participant_roles()
+        await self.store.clear_pending_org_invite_requests()
         for ticket in await self.store.list_projection_cleanup_tickets():
             self._restoring_ticket_id = ticket.ticket_id
             await self.coordinator.recover_projection_cleanup(ticket.ticket_id)
@@ -650,8 +709,8 @@ class GitHubTickets(commands.Cog):
             check_org_invite_eligibility=lambda user_id, gh_id, gh_login: (
                 self._check_org_invite_eligibility(guild_id, user_id, gh_id, gh_login)
             ),
-            send_org_invite_request=lambda user_id, gh_id, gh_login: (
-                self._send_org_invite_request(guild_id, user_id, gh_id, gh_login)
+            send_org_invite_request=lambda user_id, gh_id, gh_login, org: (
+                self._send_org_invite_request(guild_id, user_id, gh_id, gh_login, org)
             ),
         ).send(interaction)
 

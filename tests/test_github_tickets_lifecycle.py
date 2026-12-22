@@ -457,9 +457,10 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 )
                 await sync_service.poll_active_tickets_once()
                 self.assertEqual(
-                    [t.message_id for t in await cog.store.list_active_tickets()], [100]
+                    [t.message_id for t in await cog.store.list_active_tickets()],
+                    [100, 102],
                 )
-                self.assertEqual(cog._log_finished_ticket.await_count, 4)
+                self.assertEqual(cog._log_finished_ticket.await_count, 3)
             finally:
                 await cog.cog_unload()
 

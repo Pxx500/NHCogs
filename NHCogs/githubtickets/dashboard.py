@@ -33,7 +33,7 @@ OwnerCheck = Callable[[Any], Awaitable[bool]]
 ConfigureGitHubApp = Callable[[GitHubAppCredentials], Awaitable[None]]
 ClearGitHubApp = Callable[[], Awaitable[None]]
 CheckOrgInviteEligibility = Callable[[int, int, str], Awaitable[str | None]]
-SendOrgInviteRequest = Callable[[int, int, str], Awaitable[str]]
+SendOrgInviteRequest = Callable[[int, int, str, str], Awaitable[str]]
 log = logging.getLogger("red.NHCogs.GitHubTickets")
 
 
@@ -208,6 +208,7 @@ class OrgInviteRequestView(_DashboardView):
         user_id: int,
         github_user_id: int,
         github_login: str,
+        organization: str,
         actor_factory: ActorFactory,
         send_request: SendOrgInviteRequest,
     ) -> None:
@@ -216,6 +217,7 @@ class OrgInviteRequestView(_DashboardView):
         self._user_id = user_id
         self._github_user_id = github_user_id
         self._github_login = github_login
+        self._organization = organization
         self._actor_factory = actor_factory
         self._send_request = send_request
         self._consumed = False
@@ -244,6 +246,7 @@ class OrgInviteRequestView(_DashboardView):
             self._user_id,
             self._github_user_id,
             self._github_login,
+            self._organization,
         )
         await interaction.edit_original_response(
             content=outcome,
@@ -380,6 +383,7 @@ class EditProfileModal(_DashboardModal):
                         user_id=actor.user_id,
                         github_user_id=github_user_id,
                         github_login=github_login,
+                        organization=organization,
                         actor_factory=self._actor_factory,
                         send_request=self._send_org_invite_request,
                     ),

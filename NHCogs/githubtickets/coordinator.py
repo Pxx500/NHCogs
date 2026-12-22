@@ -23,7 +23,6 @@ from .github_app import (
 from .github_sync import match_active_review_teams
 from .models import (
     DuplicateTicketError,
-    GitHubOutboxOperation,
     NewTicket,
     NextAction,
     PingReservation,
@@ -226,7 +225,7 @@ class TicketCoordinator:
             return None, catalog_text("githubtickets.pr.unavailable")
         snapshot = pr_result.value
         error_key = None
-        if snapshot is None:
+        if snapshot is None or not snapshot.is_public:
             error_key = "githubtickets.pr.missing"
         elif not snapshot.is_open:
             error_key = "githubtickets.pr.closed"
@@ -469,6 +468,7 @@ class TicketCoordinator:
             user_id,
             protection_until,
             now,
+            queue_github_assign=queue_github_assign,
         ):
             current = await self._store.get_ticket(ticket.ticket_id)
             if current is not None and current.state is TicketState.CLAIMED:
@@ -479,18 +479,7 @@ class TicketCoordinator:
         if claimed is None:
             return TicketResult(False, INACTIVE_TICKET)
         if queue_github_assign and claimed.repository_id > 0 and claimed.pr_number > 0:
-            profile = await self._store.get_profile(claimed.guild_id, user_id)
-            if profile is not None and profile.github_username:
-                await self._store.enqueue_outbox(
-                    guild_id=claimed.guild_id,
-                    repository_id=claimed.repository_id,
-                    pr_number=claimed.pr_number,
-                    repository_full_name=claimed.repository_full_name,
-                    operation=GitHubOutboxOperation.ADD_ASSIGNEE,
-                    payload=profile.github_username,
-                    now=now,
-                )
-                self._wake_outbox()
+            self._wake_outbox()
         return await self._edit_after_transition(claimed)
 
     async def decline(self, ticket_id: int, actor: TicketActor) -> TicketResult:
@@ -597,22 +586,12 @@ class TicketCoordinator:
             next_action=next_action,
             next_action_at=next_action_at,
             updated_at=now,
+            queue_github_unassign=queue_github_unassign,
         )
         if former_assignee is None:
             return TicketResult(False, INACTIVE_TICKET)
         if queue_github_unassign and ticket.repository_id > 0 and ticket.pr_number > 0:
-            profile = await self._store.get_profile(ticket.guild_id, former_assignee)
-            if profile is not None and profile.github_username:
-                await self._store.enqueue_outbox(
-                    guild_id=ticket.guild_id,
-                    repository_id=ticket.repository_id,
-                    pr_number=ticket.pr_number,
-                    repository_full_name=ticket.repository_full_name,
-                    operation=GitHubOutboxOperation.REMOVE_ASSIGNEE,
-                    payload=profile.github_username,
-                    now=now,
-                )
-                self._wake_outbox()
+            self._wake_outbox()
         current = await self._store.get_ticket(ticket.ticket_id)
         if current is None:
             return TicketResult(False, INACTIVE_TICKET)

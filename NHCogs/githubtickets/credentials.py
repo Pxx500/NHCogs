@@ -136,7 +136,20 @@ async def save_github_app_credentials(
         if credentials.client_id:
             tokens["client_id"] = credentials.client_id
         await set_tokens(_TOKEN_SERVICE, **tokens)
-    except Exception:
+    except BaseException:
+        await _rollback_credentials(
+            secret_path, previous_pem, set_tokens, previous_tokens
+        )
+        raise
+
+
+async def _rollback_credentials(
+    secret_path: Path,
+    previous_pem: bytes | None,
+    set_tokens: Any,
+    previous_tokens: Mapping[str, str],
+) -> None:
+    async def _restore() -> None:
         if previous_pem is None:
             await asyncio.to_thread(_delete_secret_file, secret_path)
         else:
@@ -146,7 +159,15 @@ async def save_github_app_credentials(
                 await set_tokens(_TOKEN_SERVICE, **previous_tokens)
             except Exception:
                 pass
-        raise
+
+    task = asyncio.create_task(_restore())
+    while True:
+        try:
+            await asyncio.shield(task)
+            return
+        except asyncio.CancelledError:
+            if task.done():
+                return
 
 
 async def clear_github_app_credentials(

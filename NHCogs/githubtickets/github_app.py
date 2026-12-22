@@ -152,6 +152,7 @@ class PullRequestSnapshot:
     assignees: tuple[GitHubUser, ...]
     requested_teams: tuple[GitHubTeam, ...]
     etag: str | None = None
+    is_public: bool = True
 
     @property
     def is_open(self) -> bool:
@@ -375,7 +376,7 @@ class GitHubAppClient:
         *,
         etag: str | None = None,
     ) -> ConditionalResult[tuple[SearchPullRequestItem, ...]]:
-        query = f'org:{self._credentials.organization} is:pr is:open label:"{label}"'
+        query = f'org:{self._credentials.organization} is:public is:pr is:open label:"{label}"'
         items: list[SearchPullRequestItem] = []
         first_etag: str | None = None
         for page in range(1, _MAX_SEARCH_PAGES + 1):
@@ -624,7 +625,7 @@ class GitHubAppClient:
     async def verify_installation(self) -> None:
         await self._installation_token()
         perms = self._token_permissions
-        if perms and (
+        if (
             perms.get("issues") != "write"
             or perms.get("pull_requests") != "write"
             or perms.get("members") not in ("read", "write")
@@ -902,6 +903,7 @@ def _decode_pull_request_snapshot(
         assignees=assignees,
         requested_teams=requested_teams,
         etag=etag,
+        is_public=not bool(repository.get("private", False)),
     )
 
 

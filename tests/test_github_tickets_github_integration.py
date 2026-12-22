@@ -946,6 +946,10 @@ class GitHubAppAndSyncTests(unittest.IsolatedAsyncioTestCase):
                     await cog.githubtickets_invite_ping(ctx, ping_role)
                     self.assertIn("<@&77>", ctx.send.await_args.args[0])
 
+                    await cog.store.save_profile(
+                        guild_id=42, user_id=501, github_user_id=9002,
+                        github_username="NewDev", automatic_pings=False, updated_at=now,
+                    )
                     self.assertIsNone(
                         await cog._check_org_invite_eligibility(42, 500, 9001, "OrgDev")
                     )
@@ -955,7 +959,9 @@ class GitHubAppAndSyncTests(unittest.IsolatedAsyncioTestCase):
                     )
                     self.assertEqual(sent_messages, [])
 
-                    outcome = await cog._send_org_invite_request(42, 501, 9002, "NewDev")
+                    outcome = await cog._send_org_invite_request(
+                        42, 501, 9002, "NewDev", "GTNewHorizons"
+                    )
                     self.assertIn("NewDev", outcome)
                     self.assertEqual(len(sent_messages), 1)
                     msg_text = str(sent_messages[0][0][0])
@@ -968,7 +974,9 @@ class GitHubAppAndSyncTests(unittest.IsolatedAsyncioTestCase):
                     )
                     self.assertIn(
                         "already requested",
-                        await cog._send_org_invite_request(42, 501, 9002, "NewDev"),
+                        await cog._send_org_invite_request(
+                            42, 501, 9002, "NewDev", "GTNewHorizons"
+                        ),
                     )
                     self.assertEqual(len(sent_messages), 1)
                 finally:

@@ -69,13 +69,14 @@ def _is_pr_author(
     )
 
 
-def _order_assignees_by_timeline(
-    assignees: Sequence[GitHubUser],
+def _chronological_claim_candidates(
+    ticket: Ticket,
+    *,
+    snapshot: PullRequestSnapshot | None,
     timeline_events: Sequence[TimelineEvent],
-) -> tuple[GitHubUser, ...]:
-    """Order currently assigned GitHub users by their latest active assignment time."""
-    if len(assignees) <= 1:
-        return tuple(assignees)
+    seen_event_ids: set[str],
+) -> tuple[tuple[GitHubUser, bool], ...]:
+    """Merge current assignees and qualifying post-creation reviews in chronological order."""
     assigned_at_by_id: dict[int, datetime] = {}
     for event in sorted(timeline_events, key=lambda item: (item.occurred_at, item.event_id)):
         if event.actor is None:
@@ -84,15 +85,45 @@ def _order_assignees_by_timeline(
             assigned_at_by_id[event.actor.user_id] = event.occurred_at
         elif event.kind == "unassigned":
             assigned_at_by_id.pop(event.actor.user_id, None)
-    indexed = list(enumerate(assignees))
-    indexed.sort(
-        key=lambda pair: (
-            pair[1].user_id not in assigned_at_by_id,
-            assigned_at_by_id.get(pair[1].user_id, datetime.max.replace(tzinfo=timezone.utc)),
-            pair[0],
+
+    earliest = datetime.min.replace(tzinfo=timezone.utc)
+    entries: list[tuple[datetime, int, str, GitHubUser, bool]] = []
+    current_assignees = snapshot.assignees if snapshot is not None else ()
+    for index, assignee in enumerate(current_assignees):
+        if _is_pr_author(
+            assignee,
+            github_author_id=ticket.github_author_id,
+            github_author_login=ticket.github_author_login,
+        ):
+            continue
+        occurred_at = assigned_at_by_id.get(assignee.user_id, earliest)
+        entries.append((occurred_at, 0, f"{index:06d}", assignee, False))
+
+    for event in timeline_events:
+        if (
+            event.kind != "reviewed"
+            or event.actor is None
+            or event.event_id in seen_event_ids
+            or event.review_state not in _CLAIMING_REVIEW_STATES
+            or event.occurred_at < ticket.created_at
+            or _is_pr_author(
+                event.actor,
+                github_author_id=ticket.github_author_id,
+                github_author_login=ticket.github_author_login,
+            )
+        ):
+            continue
+        already_assigned = any(
+            assignee.user_id == event.actor.user_id
+            or assignee.login.casefold() == event.actor.login.casefold()
+            for assignee in current_assignees
         )
-    )
-    return tuple(user for _, user in indexed)
+        entries.append(
+            (event.occurred_at, 1, event.event_id, event.actor, not already_assigned)
+        )
+
+    entries.sort(key=lambda item: (item[0], item[1], item[2]))
+    return tuple((user, queue_assign) for _, _, _, user, queue_assign in entries)
 
 
 def _user_explicitly_unassigned(
@@ -374,6 +405,8 @@ class GitHubSyncService:
             await self._client.remove_assignee(owner, repo, item.pr_number, str(payload))
 
     async def _process_outbox_item(self, item: GitHubOutboxItem) -> None:
+        if not await self._store.is_outbox_pending(item.outbox_id):
+            return
         repo_parts = _split_repo(item.repository_full_name)
         if repo_parts is None:
             await self._store.complete_outbox(item.outbox_id)
@@ -475,18 +508,18 @@ class GitHubSyncService:
             self._search_etag = result.etag
             return
         active_keys = await self._active_pr_keys()
-        had_item_error = False
+        had_incomplete = False
         for item in result.value:
             if self._stopping:
                 return
-            item_error = await self._process_discovered_item(
+            item_incomplete = await self._process_discovered_item(
                 item, configured_guilds, active_keys
             )
-            if item_error is None:
+            if item_incomplete is None:
+                self._search_etag = None
                 return
-            had_item_error = had_item_error or item_error
-        if not had_item_error:
-            self._search_etag = result.etag
+            had_incomplete = had_incomplete or item_incomplete
+        self._search_etag = None if had_incomplete else result.etag
 
     async def _configured_guild_ids(self) -> list[int]:
         configured: list[int] = []
@@ -515,15 +548,17 @@ class GitHubSyncService:
         active_keys: set[tuple[int, str, int]],
     ) -> bool | None:
         repo_parts = None if item.draft else _split_repo(item.repository_full_name)
-        if repo_parts is None:
-            return False
-        needed_guilds = [
-            guild_id
-            for guild_id in configured_guilds
-            if (guild_id, item.repository_full_name.casefold(), item.pr_number)
-            not in active_keys
-        ]
-        if not needed_guilds:
+        needed_guilds = (
+            [
+                guild_id
+                for guild_id in configured_guilds
+                if (guild_id, item.repository_full_name.casefold(), item.pr_number)
+                not in active_keys
+            ]
+            if repo_parts is not None
+            else []
+        )
+        if repo_parts is None or not needed_guilds:
             return False
         owner, repo = repo_parts
         outbox_gen = self._outbox_generation
@@ -544,20 +579,26 @@ class GitHubSyncService:
         snapshot = pr_result.value
         if (
             snapshot is None
+            or not snapshot.is_public
             or not snapshot.is_open
             or snapshot.draft
             or not snapshot.has_label(TICKET_LABEL)
-            or self._outbox_generation != outbox_gen
         ):
             return False
-        had_error = False
+        if self._outbox_generation != outbox_gen:
+            return True
+        had_incomplete = False
         for guild_id in needed_guilds:
             try:
-                await self._maybe_create_ticket_from_snapshot(guild_id, snapshot)
+                completed = await self._maybe_create_ticket_from_snapshot(
+                    guild_id, snapshot
+                )
+                if not completed:
+                    had_incomplete = True
             except asyncio.CancelledError:
                 raise
             except Exception as error:
-                had_error = True
+                had_incomplete = True
                 log.exception(
                     "GitHub discovery failed creating ticket for %s#%s in guild %s",
                     snapshot.repository_full_name,
@@ -570,13 +611,13 @@ class GitHubSyncService:
                     action="create ticket from GitHub",
                     error=error,
                 )
-        return had_error
+        return had_incomplete
 
     async def _maybe_create_ticket_from_snapshot(
         self,
         guild_id: int,
         snapshot: PullRequestSnapshot,
-    ) -> None:
+    ) -> bool:
         now = self._clock()
         if (
             await self._store.get_active_ticket_by_pr(
@@ -584,19 +625,17 @@ class GitHubSyncService:
             )
             is not None
         ):
-            return
+            return True
         if self._is_recently_removed_label(
             guild_id, snapshot.repository_id, snapshot.pr_number, now
-        ):
-            return
-        if await self._store.has_pending_outbox(
+        ) or await self._store.has_pending_outbox(
             guild_id,
             snapshot.repository_id,
             snapshot.pr_number,
             (GitHubOutboxOperation.REMOVE_LABEL,),
             include_failed=True,
         ):
-            return
+            return False
 
         guild_teams = await self._store.list_teams(guild_id)
         matched_teams = match_active_review_teams(snapshot.requested_teams, guild_teams)
@@ -613,7 +652,7 @@ class GitHubSyncService:
             teams=matched_teams,
         )
         if not result.success:
-            return
+            return False
 
         repo_parts = _split_repo(snapshot.repository_full_name)
         timeline_events: tuple[TimelineEvent, ...] = ()
@@ -629,6 +668,16 @@ class GitHubSyncService:
                 timeline_page = tl.last_page
             except GitHubRequestError:
                 pass
+        ticket = await self._store.get_active_ticket_by_pr(
+            guild_id, snapshot.repository_id, snapshot.pr_number
+        )
+        if ticket is not None:
+            await self._claim_earliest_candidate(
+                ticket,
+                snapshot=snapshot,
+                timeline_events=timeline_events,
+                seen_event_ids=set(),
+            )
         now = self._clock()
         await self._store.save_pr_sync_state(
             PullRequestSyncState(
@@ -649,13 +698,7 @@ class GitHubSyncService:
                 ),
             )
         )
-        ticket = await self._store.get_active_ticket_by_pr(
-            guild_id, snapshot.repository_id, snapshot.pr_number
-        )
-        if ticket is not None and snapshot.assignees:
-            await self._claim_first_eligible_assignee(
-                ticket, snapshot.assignees, timeline_events
-            )
+        return True
 
     # ------------------------------------------------------------------
     # Active Ticket Reconciliation (REST + Timeline API)
@@ -801,37 +844,72 @@ class GitHubSyncService:
                 observed_assignees=observed_assignees,
             )
 
+        next_state = self._build_next_sync_state(
+            ticket,
+            sync_state=sync_state,
+            snapshot=snapshot,
+            pr_etag=pr_etag,
+            timeline_etag=timeline_etag,
+            timeline_page=timeline_page,
+            timeline_events=timeline_events,
+            suppress_timeline_advance=pending_assignee_now,
+        )
+        if _sync_state_changed(sync_state, next_state):
+            await self._store.save_pr_sync_state(next_state)
+
+    def _build_next_sync_state(
+        self,
+        ticket: Ticket,
+        *,
+        sync_state: PullRequestSyncState | None,
+        snapshot: PullRequestSnapshot | None,
+        pr_etag: str | None,
+        timeline_etag: str | None,
+        timeline_page: int,
+        timeline_events: tuple[TimelineEvent, ...] | None,
+        suppress_timeline_advance: bool,
+    ) -> PullRequestSyncState:
         now = self._clock()
-        last_timeline_at = sync_state.last_timeline_at if sync_state is not None else None
-        updated_event_ids = (
-            tuple(event.event_id for event in timeline_events[-100:])
-            if timeline_events is not None
-            else (sync_state.last_event_ids if sync_state is not None else ())
-        )
-        updated_timeline_at = (
-            max((event.occurred_at for event in timeline_events), default=last_timeline_at)
-            if timeline_events is not None
-            else last_timeline_at
-        )
-        updated_observed = (
+        prev_etag = sync_state.timeline_etag if sync_state is not None else None
+        prev_page = sync_state.timeline_page if sync_state is not None else 1
+        prev_at = sync_state.last_timeline_at if sync_state is not None else None
+        prev_ids = sync_state.last_event_ids if sync_state is not None else ()
+        if suppress_timeline_advance:
+            saved_etag, saved_page, saved_ids, saved_at = (
+                prev_etag,
+                prev_page,
+                prev_ids,
+                prev_at,
+            )
+        else:
+            saved_etag, saved_page = timeline_etag, timeline_page
+            saved_ids = (
+                tuple(event.event_id for event in timeline_events[-100:])
+                if timeline_events is not None
+                else prev_ids
+            )
+            saved_at = (
+                max((event.occurred_at for event in timeline_events), default=prev_at)
+                if timeline_events is not None
+                else prev_at
+            )
+        observed = (
             tuple(sorted({assignee.user_id for assignee in snapshot.assignees}))
             if snapshot is not None
             else (sync_state.observed_assignee_ids if sync_state is not None else ())
         )
-        next_state = PullRequestSyncState(
+        return PullRequestSyncState(
             guild_id=ticket.guild_id,
             repository_id=ticket.repository_id,
             pr_number=ticket.pr_number,
             pr_etag=pr_etag,
-            timeline_etag=timeline_etag,
-            last_timeline_at=updated_timeline_at,
-            last_event_ids=updated_event_ids,
+            timeline_etag=saved_etag,
+            last_timeline_at=saved_at,
+            last_event_ids=saved_ids,
             updated_at=now,
-            timeline_page=timeline_page,
-            observed_assignee_ids=updated_observed,
+            timeline_page=saved_page,
+            observed_assignee_ids=observed,
         )
-        if _sync_state_changed(sync_state, next_state):
-            await self._store.save_pr_sync_state(next_state)
 
     async def _apply_pr_snapshot_updates(
         self,
@@ -843,7 +921,15 @@ class GitHubSyncService:
         had_pending_add_label: bool,
         had_pending_request_teams: bool,
     ) -> Ticket | None:
-        if snapshot is None or not snapshot.is_open or snapshot.draft:
+        if snapshot is None:
+            log.warning(
+                "GitHub returned 404 for %s#%s; keeping active ticket %s intact",
+                ticket.repository_full_name,
+                ticket.pr_number,
+                ticket.ticket_id,
+            )
+            return None
+        if not snapshot.is_open or snapshot.draft:
             await self._finish_ticket_from_github(ticket)
             return None
         if not snapshot.has_label(TICKET_LABEL):
@@ -911,11 +997,7 @@ class GitHubSyncService:
         )
         if current is None or current.state is not TicketState.OPEN:
             return
-        if snapshot is not None and snapshot.assignees and await self._claim_first_eligible_assignee(
-            current, snapshot.assignees, timeline_events
-        ):
-            return
-        await self._claim_from_recent_reviews(
+        await self._claim_earliest_candidate(
             current,
             snapshot=snapshot,
             timeline_events=timeline_events,
@@ -969,65 +1051,28 @@ class GitHubSyncService:
         )
         return await self._store.get_ticket(ticket.ticket_id) if result.success else None
 
-    async def _claim_from_recent_reviews(
+    async def _claim_earliest_candidate(
         self,
         ticket: Ticket,
         *,
         snapshot: PullRequestSnapshot | None,
         timeline_events: Sequence[TimelineEvent],
         seen_event_ids: set[str],
-    ) -> None:
-        for event in sorted(timeline_events, key=lambda item: (item.occurred_at, item.event_id)):
-            if (
-                event.kind != "reviewed"
-                or event.actor is None
-                or event.event_id in seen_event_ids
-                or event.review_state not in _CLAIMING_REVIEW_STATES
-                or event.occurred_at < ticket.created_at
-                or _is_pr_author(
-                    event.actor,
-                    github_author_id=ticket.github_author_id,
-                    github_author_login=ticket.github_author_login,
-                )
-            ):
-                continue
-            member_id = await self._resolve_eligible_member(ticket.guild_id, event.actor)
-            if member_id is None or member_id == ticket.author_id:
-                continue
-            already_assigned = snapshot is not None and any(
-                assignee.user_id == event.actor.user_id
-                or assignee.login.casefold() == event.actor.login.casefold()
-                for assignee in snapshot.assignees
-            )
-            result = await self._coordinator.claim_from_github(
-                ticket.ticket_id,
-                user_id=member_id,
-                queue_github_assign=not already_assigned,
-            )
-            if result.success:
-                return
-
-    async def _claim_first_eligible_assignee(
-        self,
-        ticket: Ticket,
-        assignees: Sequence[GitHubUser],
-        timeline_events: Sequence[TimelineEvent],
     ) -> bool:
-        ordered = _order_assignees_by_timeline(assignees, timeline_events)
-        for assignee in ordered:
-            if _is_pr_author(
-                assignee,
-                github_author_id=ticket.github_author_id,
-                github_author_login=ticket.github_author_login,
-            ):
-                continue
-            member_id = await self._resolve_eligible_member(ticket.guild_id, assignee)
+        candidates = _chronological_claim_candidates(
+            ticket,
+            snapshot=snapshot,
+            timeline_events=timeline_events,
+            seen_event_ids=seen_event_ids,
+        )
+        for user, queue_github_assign in candidates:
+            member_id = await self._resolve_eligible_member(ticket.guild_id, user)
             if member_id is None or member_id == ticket.author_id:
                 continue
             result = await self._coordinator.claim_from_github(
                 ticket.ticket_id,
                 user_id=member_id,
-                queue_github_assign=False,
+                queue_github_assign=queue_github_assign,
             )
             if result.success:
                 return True

@@ -822,6 +822,154 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                 finally:
                     store.close()
 
+    async def test_astra_high_fixes_private_pr_404_outbox_revalidate_and_review_cursor(self):
+        now = datetime(2026, 12, 22, 16, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            with isolated_githubtickets_modules(Path(tmp)) as mods:
+                gh = mods.github_app
+                store, client, coordinator, sync, _support, clock = await self._make_env(
+                    mods, Path(tmp), now
+                )
+                try:
+                    # #1: Private PR is rejected by /newticket and discovery.
+                    client.bump_pr(is_public=False, labels=("discord-ticket",))
+                    res = await coordinator.create_ticket(
+                        mods.coordinator.TicketRequest(
+                            guild_id=1,
+                            pr_url=client.snapshot.url,
+                            routing_mode=mods.models.RoutingMode.NONE,
+                            direct_target_id=None,
+                            team_ids=(),
+                        ),
+                        mods.coordinator.TicketActor(101, True, True),
+                    )
+                    self.assertFalse(res.success)
+                    await sync.poll_labeled_pull_requests_once()
+                    self.assertIsNone(await store.get_active_ticket_by_pr(1, 77, 99))
+
+                    # Make PR public again and discover -> #11 post-creation review claimed too.
+                    client.bump_pr(is_public=True, labels=("discord-ticket",))
+                    await sync.poll_labeled_pull_requests_once()
+                    ticket = await store.get_active_ticket_by_pr(1, 77, 99)
+                    assert ticket is not None
+
+                    # #7: HTTP 404 on active PR keeps ticket intact instead of deleting it.
+                    orig_get = client.get_pull_request
+                    client.get_pull_request = mock.AsyncMock(
+                        return_value=gh.ConditionalResult(True, None, None)
+                    )
+                    await sync.poll_active_tickets_once()
+                    self.assertIsNotNone(await store.get_active_ticket_by_pr(1, 77, 99))
+                    client.get_pull_request = orig_get
+
+                    # #6: Approval during pending REMOVE_ASSIGNEE is NOT consumed & lost.
+                    await coordinator.claim(
+                        ticket.ticket_id, mods.coordinator.TicketActor(101, True, False)
+                    )
+                    await sync.drain_outbox_once()
+                    await coordinator.unassign(
+                        ticket.ticket_id, mods.coordinator.TicketActor(101, True, False)
+                    )
+                    client.timeline.append(
+                        gh.TimelineEvent(
+                            kind="reviewed",
+                            actor=gh.GitHubUser(802, "DevB"),
+                            occurred_at=clock[0] + timedelta(seconds=5),
+                            event_id="rev-during-unassign",
+                            review_state="approved",
+                        )
+                    )
+                    await sync.poll_active_tickets_once()
+                    self.assertEqual((await store.get_ticket(ticket.ticket_id)).state, mods.models.TicketState.OPEN)
+                    await sync.drain_outbox_once()
+                    await sync.poll_active_tickets_once()
+                    claimed = await store.get_ticket(ticket.ticket_id)
+                    assert claimed is not None
+                    self.assertEqual(claimed.assignee_id, 102)
+
+                    # #3: Outbox skips rows deleted by finish cleanup mid-batch.
+                    item = await store.enqueue_outbox(
+                        guild_id=1, repository_id=77, pr_number=99,
+                        repository_full_name=client.snapshot.repository_full_name,
+                        operation=mods.models.GitHubOutboxOperation.REQUEST_TEAMS,
+                        payload=["ae2-review"], now=clock[0],
+                    )
+                    await store.complete_outbox(item.outbox_id)
+                    calls_before = len(client.calls)
+                    await sync._process_outbox_item(item)
+                    self.assertEqual(len(client.calls), calls_before)
+                finally:
+                    store.close()
+
+    async def test_astra_medium_fixes_chronological_claim_redaction_and_empty_perms(self):
+        now = datetime(2026, 12, 22, 16, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            with isolated_githubtickets_modules(Path(tmp)) as mods:
+                gh = mods.github_app
+                store, client, coordinator, sync, _support, clock = await self._make_env(
+                    mods, Path(tmp), now
+                )
+                try:
+                    # #10: Earlier approval (+5s) beats later assignment (+10s) in same poll.
+                    client.bump_pr(labels=("discord-ticket",))
+                    await sync.poll_labeled_pull_requests_once()
+                    ticket = await store.get_active_ticket_by_pr(1, 77, 99)
+                    assert ticket is not None
+                    client.bump_pr(assignees=(gh.GitHubUser(802, "DevB"),))
+                    client.timeline.extend(
+                        (
+                            gh.TimelineEvent(
+                                kind="reviewed",
+                                actor=gh.GitHubUser(801, "DevA"),
+                                occurred_at=clock[0] + timedelta(seconds=5),
+                                event_id="rev-early-a",
+                                review_state="approved",
+                            ),
+                            gh.TimelineEvent(
+                                kind="assigned",
+                                actor=gh.GitHubUser(802, "DevB"),
+                                occurred_at=clock[0] + timedelta(seconds=10),
+                                event_id="asg-late-b",
+                            ),
+                        )
+                    )
+                    await sync.poll_active_tickets_once()
+                    self.assertEqual((await store.get_ticket(ticket.ticket_id)).assignee_id, 101)
+
+                    # #5 + #15: Atomic claim outbox tracks actor_user_id and redacts even after profile clear.
+                    await store.delete_profile(1, 101)
+                    await store.redact_user(101, protection_until_by_guild={1: clock[0]}, updated_at=clock[0])
+                    self.assertEqual(await store.list_due_outbox(clock[0] + timedelta(seconds=1)), ())
+
+                    # #13: verify_installation rejects missing/empty permissions metadata.
+                    class EmptyPermsSession:
+                        def request(self, _method, url, **_kwargs):
+                            class _Resp:
+                                status = 201 if url.endswith("/access_tokens") else 200
+                                headers = {}
+
+                                async def json(self, content_type=None):
+                                    del content_type
+                                    return {"token": "t", "expires_at": "2026-12-22T17:00:00Z"}
+
+                                async def __aenter__(self):
+                                    return self
+
+                                async def __aexit__(self, *args):
+                                    return False
+
+                            return _Resp()
+
+                    bad_client = gh.GitHubAppClient(
+                        gh.GitHubAppCredentials("GTNewHorizons", 1, 2, _generate_rsa_pem()),
+                        session=EmptyPermsSession(),
+                        clock=lambda: now,
+                    )
+                    with self.assertRaises(gh.GitHubRequestError):
+                        await bad_client.verify_installation()
+                finally:
+                    store.close()
+
 
 if __name__ == "__main__":
     unittest.main()
