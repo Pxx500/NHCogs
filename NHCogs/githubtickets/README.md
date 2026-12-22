@@ -25,7 +25,7 @@ GitHub Tickets requires a GitHub App installed on the target GitHub organization
 Configure the GitHub App with these permissions:
 
 - **Pull requests**: Read & write (read PR metadata and requested teams, request team reviewers)
-- **Issues**: Read & write (apply and remove the `discord-ticket` label, add and remove assignees, read issue timelines)
+- **Issues**: Read & write (apply and remove the `Discord Ticket` label, add and remove assignees, read issue timelines)
 - **Members**: Read-only (list organization teams and team members)
 - **Webhooks**: Disabled
 
@@ -78,7 +78,7 @@ Opens an ephemeral form for a pull request link, optional review teams, ping beh
 
 The bot fetches the PR title, author, state, assignees, and currently requested GitHub review teams (for example teams assigned by `CODEOWNERS`) through the GitHub App before saving or publishing the ticket. Only open PRs ready for review in the configured organization qualify, including contributions from forks. Duplicate active tickets for the same pull request are rejected. For a draft, mark the PR ready for review on GitHub before using `/newticket`.
 
-Teams selected in `/newticket` are merged with any active synced review teams already requested on the PR. Creating a ticket through `/newticket` also queues the `discord-ticket` label and any newly selected team review requests on GitHub for two-way parity.
+Teams selected in `/newticket` are merged with any active synced review teams already requested on the PR. Creating a ticket through `/newticket` also queues the `Discord Ticket` label and any newly selected team review requests on GitHub for two-way parity.
 
 Automatic routing requires at least one matched review team (either already requested on the PR or picked in `/newticket`). Direct routing requires a selected reviewer.
 
@@ -247,18 +247,18 @@ A pinged target is only being asked to review. The main ticket shows Reviewer on
 
 All GitHub writes go through a durable SQLite outbox with automatic retry and backoff:
 
-- Creating a ticket via `/newticket` adds the `discord-ticket` label and requests any selected review teams not already requested on the PR
+- Creating a ticket via `/newticket` adds the `Discord Ticket` label and requests any selected review teams not already requested on the PR
 - Claiming a ticket on Discord adds the reviewer's linked GitHub account as a PR assignee (without sending native GitHub user review requests)
 - Unassigning a ticket on Discord removes the reviewer's linked GitHub account from PR assignees
-- Marking a ticket finished on Discord (or deleting its Discord message or thread) removes the `discord-ticket` label from the PR
+- Marking a ticket finished on Discord (or deleting its Discord message or thread) removes the `Discord Ticket` label from the PR
 
 ### Inbound sync (GitHub to Discord)
 
 The cog polls GitHub and respects rate-limit headers, using conditional requests (`ETag` / `If-None-Match`) for PR state and Issue Timeline checks:
 
-- **Labeled PR discovery (every 30 seconds)**: searches open non-draft PRs with the `discord-ticket` label in the organization and creates a Discord ticket automatically (using `Automatic` routing when matched review teams exist, or `No ping` otherwise). Requesting a team review without the `discord-ticket` label does not create a ticket.
+- **Labeled PR discovery (every 30 seconds)**: searches open non-draft PRs with the `Discord Ticket` label in the organization and creates a Discord ticket automatically (using `Automatic` routing when matched review teams exist, or `No ping` otherwise). Requesting a team review without the `Discord Ticket` label does not create a ticket.
 - **Active ticket sync (every 60 seconds)**: checks each active ticket's PR snapshot and issue timeline.
-  - Closing, merging, converting to draft, or removing the `discord-ticket` label closes and removes the Discord ticket
+  - Closing, merging, converting to draft, or removing the `Discord Ticket` label closes and removes the Discord ticket
   - Title changes and requested review team changes update the Discord ticket message
   - GitHub assignee additions/removals and `Approve` or `Request changes` reviews submitted after ticket creation claim or update the Discord ticket for linked eligible participants (keeping the first eligible reviewer if already claimed, and syncing review-based claims back to GitHub assignees)
 - **Team reconciliation (every 24 hours)**: refreshes leaf sub-teams and team memberships under the configured parent team and backfills GitHub user IDs and renamed logins on stored profiles
@@ -269,7 +269,7 @@ After bot downtime, the poller silently catches up with current GitHub state and
 
 Manual and automatic completion immediately remove the local PR content, participant attribution, routing, ping history, exclusions, and ticket-team links. Developer profiles, linked GitHub accounts, and notification preferences remain. Deleting the Discord message and thread then removes the remaining technical cleanup record. If Discord cleanup fails, only location IDs and retry metadata remain in the finishing record for a later attempt. When a configured log channel is available, the completion log remains on Discord with the PR title and URL and the finisher, author, and reviewer details.
 
-Deleting the ticket message or its thread also removes the ticket and queues removal of the `discord-ticket` label on GitHub. The bot uses saved Discord IDs for normal updates and does not fetch messages merely to check whether they still exist.
+Deleting the ticket message or its thread also removes the ticket and queues removal of the `Discord Ticket` label on GitHub. The bot uses saved Discord IDs for normal updates and does not fetch messages merely to check whether they still exist.
 
 Profile dashboards and public profile lookups are ephemeral. Moderator ping reports are sent to the private channel where the command was invoked. The ticket channel and optional completed-ticket log channel are the other normal non-ephemeral surfaces created by this cog.
 

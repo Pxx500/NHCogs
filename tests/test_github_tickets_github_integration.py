@@ -218,7 +218,7 @@ class GitHubAppAndSyncTests(unittest.IsolatedAsyncioTestCase):
                                         "full_name": "GTNewHorizons/GT5-Unofficial",
                                     }
                                 },
-                                "labels": [{"name": "discord-ticket"}],
+                                "labels": [{"name": "Discord Ticket"}],
                                 "assignees": [{"id": 502, "login": "rev-dev"}],
                                 "requested_teams": [
                                     {"id": 3, "slug": "rendering-review", "name": "Rendering Review"}
@@ -284,6 +284,69 @@ class GitHubAppAndSyncTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(tl.value[0].kind, "assigned")
                 self.assertEqual(tl.value[1].kind, "reviewed")
                 self.assertEqual(tl.value[1].review_state, "approved")
+
+    async def test_spaced_ticket_label_search_and_remove_encoding(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_path = Path(tmp)
+            pem = _generate_test_pem()
+            with isolated_githubtickets_modules(data_path) as mods:
+                gh = mods.github_app
+                now = datetime(2026, 12, 22, 0, 0, tzinfo=timezone.utc)
+                token_expires = (now + timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+                search_urls: list[str] = []
+                delete_urls: list[str] = []
+
+                def handler(method, url, headers, body):
+                    if url.endswith("/access_tokens"):
+                        return FakeHTTPResponse(
+                            201, {"token": "ghs_test", "expires_at": token_expires}
+                        )
+                    if "/search/issues?" in url:
+                        search_urls.append(url)
+                        return FakeHTTPResponse(
+                            200,
+                            {
+                                "items": [
+                                    {
+                                        "number": 42,
+                                        "title": "Fix multiblock",
+                                        "html_url": "https://github.com/GTNewHorizons/GT5-Unofficial/pull/42",
+                                        "draft": False,
+                                        "updated_at": "2026-12-22T00:00:00Z",
+                                        "labels": [{"name": "Discord Ticket"}],
+                                    }
+                                ]
+                            },
+                            {"ETag": '"search-1"'},
+                        )
+                    if method == "DELETE" and "/issues/42/labels/" in url:
+                        delete_urls.append(url)
+                        return FakeHTTPResponse(204, None, {})
+                    return FakeHTTPResponse(404)
+
+                creds = gh.GitHubAppCredentials(
+                    organization="GTNewHorizons",
+                    app_id=10,
+                    installation_id=20,
+                    private_key=pem,
+                )
+                client = gh.GitHubAppClient(
+                    creds,
+                    session=FakeHTTPSession(handler),
+                    clock=lambda: now,
+                )
+
+                found = await client.search_labeled_pull_requests(mods.models.TICKET_LABEL)
+                self.assertTrue(found.modified)
+                assert found.value is not None
+                self.assertEqual(len(found.value), 1)
+                self.assertEqual(found.value[0].labels, ("Discord Ticket",))
+                self.assertIn("label%3A%22Discord+Ticket%22", search_urls[0])
+
+                await client.remove_label(
+                    "GTNewHorizons", "GT5-Unofficial", 42, mods.models.TICKET_LABEL
+                )
+                self.assertTrue(delete_urls[0].endswith("/issues/42/labels/Discord%20Ticket"))
 
     async def test_store_v2_to_v3_clean_reset_and_team_sync(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -419,7 +482,7 @@ class GitHubAppAndSyncTests(unittest.IsolatedAsyncioTestCase):
                         pr_number=5,
                         repository_full_name="GTNewHorizons/GT5-Unofficial",
                         operation=op.ADD_LABEL,
-                        payload="discord-ticket",
+                        payload="Discord Ticket",
                         now=now,
                     )
                     await store.enqueue_outbox(
@@ -428,7 +491,7 @@ class GitHubAppAndSyncTests(unittest.IsolatedAsyncioTestCase):
                         pr_number=5,
                         repository_full_name="GTNewHorizons/GT5-Unofficial",
                         operation=op.REMOVE_LABEL,
-                        payload="discord-ticket",
+                        payload="Discord Ticket",
                         now=now,
                     )
                     due = await store.list_due_outbox(now + timedelta(seconds=1))
@@ -613,13 +676,13 @@ class GitHubAppAndSyncTests(unittest.IsolatedAsyncioTestCase):
 
                     await sync_service.drain_outbox_once()
                     self.assertIn(
-                        ("add_label", ("GTNewHorizons", "Applied-Energistics-2-NH", 99, "discord-ticket")),
+                        ("add_label", ("GTNewHorizons", "Applied-Energistics-2-NH", 99, "Discord Ticket")),
                         state["calls"],
                     )
 
                     state["snapshot"] = replace(
                         state["snapshot"],
-                        labels=("discord-ticket",),
+                        labels=("Discord Ticket",),
                         etag='"pr-2"',
                     )
                     state["timeline"].append(
@@ -680,7 +743,7 @@ class GitHubAppAndSyncTests(unittest.IsolatedAsyncioTestCase):
                 try:
                     state["snapshot"] = replace(
                         state["snapshot"],
-                        labels=("discord-ticket",),
+                        labels=("Discord Ticket",),
                         assignees=(gh.GitHubUser(801, "DevA"),),
                     )
                     await sync_service.poll_labeled_pull_requests_once()
@@ -698,7 +761,7 @@ class GitHubAppAndSyncTests(unittest.IsolatedAsyncioTestCase):
 
                     await sync_service.drain_outbox_once()
                     self.assertIn(
-                        ("remove_label", ("GTNewHorizons", "Applied-Energistics-2-NH", 99, "discord-ticket")),
+                        ("remove_label", ("GTNewHorizons", "Applied-Energistics-2-NH", 99, "Discord Ticket")),
                         state["calls"],
                     )
 
@@ -706,7 +769,7 @@ class GitHubAppAndSyncTests(unittest.IsolatedAsyncioTestCase):
                     await sync_service.poll_labeled_pull_requests_once()
                     self.assertIsNone(await store.get_active_ticket_by_pr(1, 77, 99))
 
-                    # After the tombstone expires, re-adding discord-ticket creates a new ticket.
+                    # After the tombstone expires, re-adding Discord Ticket creates a new ticket.
                     state["clock"][0] += timedelta(minutes=3)
                     await sync_service.poll_labeled_pull_requests_once()
                     recreated = await store.get_active_ticket_by_pr(1, 77, 99)
