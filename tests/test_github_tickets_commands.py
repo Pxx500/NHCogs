@@ -13,7 +13,7 @@ COMMAND_SIGNATURES = {
     "githubtickets invite ping": "[role|member|clear]",
     "githubtickets role add": "<role>",
     "githubtickets role remove": "<role>",
-    "githubtickets onboardingdm": "[on|off]",
+    "githubtickets onboardingdm": "<on|off>",
     "githubtickets team parent": "[slug]",
     "githubtickets team exclude": "<team>",
     "githubtickets team include": "<team>",
@@ -52,6 +52,7 @@ def _registered_command_tree(cog_type, root):
             or "",
             hidden=getattr(command, "hidden", False),
             short_doc=docstring.strip().splitlines()[0] if docstring.strip() else "",
+            extras=dict(getattr(command, "extras", {}) or {}),
             commands=[
                 clone(child)
                 for child in commands
@@ -245,6 +246,8 @@ class GitHubTicketsCommandTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(f"??{qualified_name}", rendered_commands)
         self.assertIn("??githubtickets maxpings <count>", rendered_commands)
         self.assertIn("??githubtickets channel [channel|clear]", rendered_commands)
+        self.assertIn("`??githubtickets onboardingdm`", rendered_commands)
+        self.assertIn("`??githubtickets onboardingdm <on|off>`", rendered_commands)
         self.assertIn("Run a category below", command_embed.description)
 
         for call in ctx.send.await_args_list:

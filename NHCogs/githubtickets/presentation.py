@@ -267,8 +267,21 @@ def profile_dashboard_summary(
     notify_pr_reviews: bool = True,
     notify_pr_review_comments: bool = True,
     notify_author_pushes: bool = True,
+    guild_name: str | None = None,
 ) -> str:
-    header = catalog_text("githubtickets.ui.developer_profile")
+    safe_guild_name = (
+        " ".join(guild_name.splitlines()).strip().replace("@", "@\u200b")
+        if guild_name
+        else ""
+    )
+    header = (
+        catalog_text(
+            "githubtickets.dashboard.header_with_guild",
+            guild_name=safe_guild_name,
+        )
+        if safe_guild_name
+        else catalog_text("githubtickets.ui.developer_profile")
+    )
     if has_profile and github_username:
         safe_username = (
             " ".join(github_username.splitlines())

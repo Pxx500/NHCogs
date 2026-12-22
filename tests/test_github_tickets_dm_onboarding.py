@@ -259,7 +259,7 @@ class GitHubTicketsDMOnboardingTests(unittest.IsolatedAsyncioTestCase):
                 click
             )
             self.assertEqual(len(dm_posts), 2)
-            self.assertIn("Developer Profile", dm_posts[-1].content)
+            self.assertIn("Developer Profile · Alpha Guild", dm_posts[-1].content)
             self.assertIsInstance(
                 dm_posts[-1].view, modules.dashboard.GitHubTicketsDashboard
             )
@@ -435,9 +435,9 @@ class GitHubTicketsDMOnboardingTests(unittest.IsolatedAsyncioTestCase):
             await cog.githubtickets_onboardingdm(ctx, "on")
             self.assertIn("already in progress", ctx.sent[-1].content)
 
-            task = cog._onboarding_backfills.get(1)
-            if task is not None:
-                await task
+            run = cog._onboarding_backfills.get(1)
+            if run is not None:
+                await run.task
 
             # mod + unverified = 2 sent, blocked = 1, will_lose_role = 1 skipped, failed = 1
             prompt2.edit.assert_awaited_once()
@@ -549,17 +549,18 @@ class GitHubTicketsDMOnboardingTests(unittest.IsolatedAsyncioTestCase):
             )
 
             # Forbidden DM is silently ignored
-            closed_before = self._make_member(14, "Closed", role_ids=())
-            closed_after = self._make_member(
+            closed_member = self._make_member(
                 14,
                 "Closed",
                 role_ids=(100,),
                 send_side_effect=discord.Forbidden("DMs closed"),
             )
-            closed_before.guild = guild
-            closed_after.guild = guild
-            await cog.on_member_update(closed_before, closed_after)
-            closed_after.send.assert_awaited_once()
+            guild_with_closed = self._make_guild(1, "Alpha Guild", (member, closed_member))
+            cog.bot.get_guild = {1: guild_with_closed}.get
+            closed_before = self._make_member(14, "Closed", role_ids=())
+            closed_before.guild = guild_with_closed
+            await cog.on_member_update(closed_before, closed_member)
+            closed_member.send.assert_awaited_once()
 
     async def test_backfill_task_cancelled_cleanly_on_unload(self):
         with _isolated_dm_and_tickets(self.data_path) as (modules, _dm_menu_mod, _discord):
@@ -576,11 +577,360 @@ class GitHubTicketsDMOnboardingTests(unittest.IsolatedAsyncioTestCase):
             cog._participant_roles[1] = frozenset({100})
             ready = asyncio.Event()
             ready.set()
+            gen = cog._onboarding_generations.get(1, 0)
             task = asyncio.create_task(
-                cog._run_onboarding_backfill(1, (member.id,), None, ready)
+                cog._run_onboarding_backfill(
+                    1, (member.id,), None, ready, generation=gen
+                )
             )
-            cog._onboarding_backfills[1] = task
+            cog._onboarding_backfills[1] = modules.githubtickets._OnboardingBackfillRun(
+                generation=gen, task=task, message=None, started=True
+            )
             await asyncio.sleep(0)
             await cog.cog_unload()
             self.assertTrue(task.done())
             self.assertFalse(cog._onboarding_backfills)
+            self.assertFalse(cog._onboarding_inflight)
+            self.assertFalse(cog._onboarding_sent)
+
+    async def test_onboarding_disable_invalidates_pending_prompts_and_sequential_prompts(self):
+        with _isolated_dm_and_tickets(self.data_path) as (modules, _dm_menu_mod, discord):
+            mod = self._make_member(1, "Mod", role_ids=(100,), manage_messages=True)
+            dev = self._make_member(2, "Dev", role_ids=(100,))
+            guild = self._make_guild(1, "Alpha Guild", (mod, dev))
+            cog, bot, _support = await self._make_cog(modules, (guild,))
+            cog._participant_roles[1] = frozenset({100})
+            ctx = self._make_ctx(guild, mod, bot=bot)
+
+            # Prompt 1 invalidated by off -> clicking confirm does not run backfill
+            await cog.githubtickets_onboardingdm(ctx, "on")
+            prompt1 = ctx.sent[-1]
+            view1 = prompt1.kwargs["view"]
+            await cog.githubtickets_onboardingdm(ctx, "off")
+
+            click1 = self._make_interaction(
+                mod, guild_id=1, message=prompt1, manage_messages=True
+            )
+            self.assertTrue(await view1.interaction_check(click1))
+            await self._button(discord, view1, "Send to 2 participants").callback(click1)
+            self.assertEqual(
+                click1.response.edit_message.await_args.kwargs["content"],
+                "Skipped sending onboarding DMs to existing participants",
+            )
+            dev.send.assert_not_awaited()
+            self.assertFalse(cog._onboarding_backfills)
+
+            # Sequential prompts: second prompt invalidates the first
+            await cog.githubtickets_onboardingdm(ctx, "on")
+            prompt_old = ctx.sent[-1]
+            view_old = prompt_old.kwargs["view"]
+            await cog.githubtickets_onboardingdm(ctx, "on")
+            prompt_new = ctx.sent[-1]
+            view_new = prompt_new.kwargs["view"]
+
+            click_old = self._make_interaction(
+                mod, guild_id=1, message=prompt_old, manage_messages=True
+            )
+            self.assertTrue(await view_old.interaction_check(click_old))
+            await self._button(discord, view_old, "Send to 2 participants").callback(
+                click_old
+            )
+            self.assertEqual(
+                click_old.response.edit_message.await_args.kwargs["content"],
+                "Skipped sending onboarding DMs to existing participants",
+            )
+            dev.send.assert_not_awaited()
+
+            # Newer prompt still works
+            click_new = self._make_interaction(
+                mod, guild_id=1, message=prompt_new, manage_messages=True
+            )
+            self.assertTrue(await view_new.interaction_check(click_new))
+            await self._button(discord, view_new, "Send to 2 participants").callback(
+                click_new
+            )
+            run = cog._onboarding_backfills.get(1)
+            if run is not None:
+                await run.task
+            dev.send.assert_awaited_once()
+
+    async def test_onboarding_dedup_listener_backfill_and_rapid_role_toggle(self):
+        with _isolated_dm_and_tickets(self.data_path) as (modules, _dm_menu_mod, _discord):
+            gate = asyncio.Event()
+            send_started = asyncio.Event()
+            send_count = 0
+
+            async def slow_send(*_args, **_kwargs):
+                nonlocal send_count
+                send_count += 1
+                send_started.set()
+                await gate.wait()
+
+            dev = self._make_member(2, "Dev", role_ids=(100,), send_side_effect=slow_send)
+            before = self._make_member(2, "Dev", role_ids=())
+            guild = self._make_guild(1, "Alpha Guild", (dev,))
+            before.guild = guild
+            cog, _bot, _support = await self._make_cog(modules, (guild,))
+            cog._participant_roles[1] = frozenset({100})
+            await cog.config.guild(guild).onboarding_dm.set(True)
+
+            # Listener starts sending; concurrent backfill skips inflight member
+            listener_task = asyncio.create_task(cog.on_member_update(before, dev))
+            await send_started.wait()
+            backfill_outcome = await cog._send_onboarding_dm(1, 2)
+            self.assertEqual(backfill_outcome, "skipped")
+            gate.set()
+            await listener_task
+            self.assertEqual(send_count, 1)
+
+            # Rapid role remove + re-add in same session does not send a second DM
+            await cog.on_member_update(before, dev)
+            self.assertEqual(send_count, 1)
+
+            # Leaving server clears sent marker so rejoining can receive onboarding DM
+            await cog.on_member_remove(dev)
+            dev.send.side_effect = None
+            await cog.on_member_update(before, dev)
+            self.assertEqual(dev.send.await_count, 2)
+
+            # red_delete_data_for_user also clears sent marker
+            await cog.red_delete_data_for_user(requester="user", user_id=dev.id)
+            self.assertNotIn((1, dev.id), cog._onboarding_sent)
+
+    async def test_onboarding_off_cancels_running_backfill_and_edit_message_race(self):
+        with _isolated_dm_and_tickets(self.data_path) as (modules, _dm_menu_mod, discord):
+            mod = self._make_member(1, "Mod", role_ids=(100,), manage_messages=True)
+            dev1 = self._make_member(2, "Dev1", role_ids=(100,))
+            dev2 = self._make_member(3, "Dev2", role_ids=(100,))
+            guild = self._make_guild(1, "Alpha Guild", (mod, dev1, dev2))
+            cog, bot, _support = await self._make_cog(modules, (guild,))
+            cog._participant_roles[1] = frozenset({100})
+            ctx = self._make_ctx(guild, mod, bot=bot)
+
+            # Case 1: disable while running cancels worker and edits prompt message
+            gate = asyncio.Event()
+            started = asyncio.Event()
+
+            async def blocking_send(*_args, **_kwargs):
+                started.set()
+                await gate.wait()
+
+            dev1.send.side_effect = blocking_send
+            await cog.githubtickets_onboardingdm(ctx, "on")
+            prompt = ctx.sent[-1]
+            view = prompt.kwargs["view"]
+            click = self._make_interaction(
+                mod, guild_id=1, message=prompt, manage_messages=True
+            )
+            await view.interaction_check(click)
+            await self._button(discord, view, "Send to 3 participants").callback(click)
+            await started.wait()
+            running_task = cog._onboarding_backfills[1].task
+
+            await cog.githubtickets_onboardingdm(ctx, "off")
+            self.assertTrue(running_task.done())
+            self.assertFalse(cog._onboarding_backfills)
+            self.assertEqual(
+                prompt.edit.await_args.kwargs["content"],
+                "Skipped sending onboarding DMs to existing participants",
+            )
+
+            # Case 2: edit_message race during disable does not leave "Sending..." stuck
+            edit_started = asyncio.Event()
+            allow_edit = asyncio.Event()
+
+            async def slow_edit(**_kwargs):
+                edit_started.set()
+                await allow_edit.wait()
+
+            dev1.send.reset_mock()
+            dev2.send.reset_mock()
+            dev1.send.side_effect = None
+            await cog.githubtickets_onboardingdm(ctx, "on")
+            prompt2 = ctx.sent[-1]
+            view2 = prompt2.kwargs["view"]
+            click2 = self._make_interaction(
+                mod, guild_id=1, message=prompt2, manage_messages=True
+            )
+            click2.response.edit_message = AsyncMock(side_effect=slow_edit)
+            await view2.interaction_check(click2)
+            confirm_task = asyncio.create_task(
+                self._button(discord, view2, "Send to 3 participants").callback(click2)
+            )
+            await edit_started.wait()
+            await cog.githubtickets_onboardingdm(ctx, "off")
+            allow_edit.set()
+            await confirm_task
+
+            self.assertFalse(cog._onboarding_backfills)
+            self.assertEqual(
+                prompt2.edit.await_args_list[-1].kwargs["content"],
+                "Skipped sending onboarding DMs to existing participants",
+            )
+            dev1.send.assert_not_awaited()
+            dev2.send.assert_not_awaited()
+
+    async def test_onboarding_backfill_identity_checked_cleanup_preserves_newer_run(self):
+        with _isolated_dm_and_tickets(self.data_path) as (modules, _dm_menu_mod, _discord):
+            guild = self._make_guild(1, "Alpha Guild", ())
+            cog, _bot, _support = await self._make_cog(modules, (guild,))
+
+            old_task = asyncio.create_task(asyncio.sleep(0))
+            new_task = asyncio.create_task(asyncio.sleep(10))
+            old_run = modules.githubtickets._OnboardingBackfillRun(
+                generation=1, task=old_task, message=None
+            )
+            new_run = modules.githubtickets._OnboardingBackfillRun(
+                generation=2, task=new_task, message=None
+            )
+            cog._onboarding_backfills[1] = new_run
+            self.assertIsNone(
+                await cog._cancel_onboarding_backfill(1, expected_run=old_run)
+            )
+            self.assertIs(cog._onboarding_backfills.get(1), new_run)
+            new_task.cancel()
+            try:
+                await new_task
+            except asyncio.CancelledError:
+                pass
+            await old_task
+
+    async def test_onboarding_admission_time_recheck_skips_ineligible_members(self):
+        with _isolated_dm_and_tickets(self.data_path) as (modules, _dm_menu_mod, _discord):
+            dev = self._make_member(2, "Dev", role_ids=(100,))
+            guild = self._make_guild(1, "Alpha Guild", (dev,))
+            cog, _bot, _support = await self._make_cog(modules, (guild,))
+            cog._participant_roles[1] = frozenset({100})
+            await cog.config.guild(guild).onboarding_dm.set(True)
+
+            # Hook get_guild_settings via store/scheduler by monkeypatching for_bot run_message
+            orig_for_bot = modules.githubtickets.for_bot
+
+            def delayed_admission(mutate):
+                class _Adapter:
+                    async def run_message(self, _priority, _target_id, operation):
+                        await mutate()
+                        return await operation()
+
+                return _Adapter()
+
+            # 1) Loses role while waiting for P2 admission
+            async def remove_role():
+                dev.roles = []
+
+            modules.githubtickets.for_bot = lambda _bot: delayed_admission(remove_role)
+            try:
+                self.assertEqual(await cog._send_onboarding_dm(1, 2), "skipped")
+                dev.send.assert_not_awaited()
+
+                # 2) Verifies account while waiting for P2 admission
+                dev.roles = [SimpleNamespace(id=100)]
+
+                async def verify_account():
+                    await cog.store.link_verified_github_account(
+                        guild_id=1,
+                        user_id=2,
+                        github_user_id=200,
+                        github_username="dev-gh",
+                        updated_at=datetime.now(timezone.utc),
+                    )
+
+                modules.githubtickets.for_bot = lambda _bot: delayed_admission(
+                    verify_account
+                )
+                self.assertEqual(await cog._send_onboarding_dm(1, 2), "skipped")
+                dev.send.assert_not_awaited()
+
+                # 3) Setting disabled while waiting for P2 admission
+                await cog.store.delete_profile(1, 2)
+
+                async def disable_setting():
+                    await cog.config.guild(guild).onboarding_dm.set(False)
+
+                modules.githubtickets.for_bot = lambda _bot: delayed_admission(
+                    disable_setting
+                )
+                self.assertEqual(await cog._send_onboarding_dm(1, 2), "skipped")
+                dev.send.assert_not_awaited()
+            finally:
+                modules.githubtickets.for_bot = orig_for_bot
+
+    async def test_onboarding_transport_errors_and_unexpected_worker_failure(self):
+        with _isolated_dm_and_tickets(self.data_path) as (modules, _dm_menu_mod, _discord):
+            os_err = self._make_member(
+                2, "OSErr", role_ids=(100,), send_side_effect=OSError("reset")
+            )
+            timeout_err = self._make_member(
+                3,
+                "Timeout",
+                role_ids=(100,),
+                send_side_effect=asyncio.TimeoutError(),
+            )
+            ok = self._make_member(4, "Ok", role_ids=(100,))
+            guild = self._make_guild(1, "Alpha Guild", (os_err, timeout_err, ok))
+            cog, _bot, support = await self._make_cog(modules, (guild,))
+            cog._participant_roles[1] = frozenset({100})
+            await cog.config.guild(guild).onboarding_dm.set(True)
+
+            prompt = SimpleNamespace(
+                id=50, channel=SimpleNamespace(id=888), edit=AsyncMock()
+            )
+            ready = asyncio.Event()
+            ready.set()
+            await cog._run_onboarding_backfill(
+                1,
+                (os_err.id, timeout_err.id, ok.id),
+                prompt,
+                ready,
+                generation=0,
+            )
+            self.assertEqual(
+                prompt.edit.await_args.kwargs["content"],
+                "Onboarding DMs finished · Sent 1 · DMs closed 0 · Skipped 0 · Failed 2",
+            )
+            ok.send.assert_awaited_once()
+
+            # Unexpected worker error edits prompt with generic failure text
+            prompt_fail = SimpleNamespace(
+                id=51, channel=SimpleNamespace(id=888), edit=AsyncMock()
+            )
+            cog.store.get_profile = AsyncMock(side_effect=RuntimeError("db down"))
+            await cog._run_onboarding_backfill(
+                1, (ok.id,), prompt_fail, ready, generation=0
+            )
+            support.report_operational_error.assert_awaited()
+            self.assertEqual(
+                prompt_fail.edit.await_args.kwargs["content"],
+                modules.presentation.COULD_NOT_COMPLETE_ACTION,
+            )
+
+    async def test_onboarding_incomplete_member_cache_and_chunking(self):
+        with _isolated_dm_and_tickets(self.data_path) as (modules, _dm_menu_mod, _discord):
+            mod = self._make_member(1, "Mod", role_ids=(100,), manage_messages=True)
+            dev = self._make_member(2, "Dev", role_ids=(100,))
+            guild = self._make_guild(1, "Alpha Guild", (mod,))
+            guild.chunked = False
+            guild.member_count = 2
+            guild.chunk = AsyncMock(side_effect=asyncio.TimeoutError())
+            cog, bot, _support = await self._make_cog(modules, (guild,))
+            cog._participant_roles[1] = frozenset({100})
+            ctx = self._make_ctx(guild, mod, bot=bot)
+
+            await cog.githubtickets_onboardingdm(ctx, "on")
+            self.assertEqual(
+                ctx.sent[-1].content,
+                "Onboarding DMs enabled. The server member list is not fully loaded yet, so existing participants could not be checked",
+            )
+
+            # Successful chunk returning incomplete list also reports incomplete_cache
+            guild.chunk = AsyncMock(return_value=[mod])
+            await cog.githubtickets_onboardingdm(ctx, "on")
+            self.assertIn("not fully loaded yet", ctx.sent[-1].content)
+
+            # Successful chunk returning full member list finds all candidates
+            guild.chunk = AsyncMock(return_value=[mod, dev])
+            await cog.githubtickets_onboardingdm(ctx, "on")
+            self.assertIn(
+                "2 participants do not have a verified GitHub account yet",
+                ctx.sent[-1].content,
+            )

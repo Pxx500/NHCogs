@@ -126,7 +126,8 @@ In a channel visible to `@everyone`, configuration values are not read. The over
 | `[p]githubtickets channel [channel\|clear]` | Show, set, or clear the ticket channel |
 | `[p]githubtickets invite` | Show organization invite-request configuration and commands |
 | `[p]githubtickets role` | Show participant-role configuration and commands |
-| `[p]githubtickets onboardingdm [on\|off]` | Show or toggle onboarding DMs when members receive a participant role |
+| `[p]githubtickets onboardingdm` | Show whether onboarding DMs are enabled |
+| `[p]githubtickets onboardingdm <on\|off>` | Enable or disable onboarding DMs when members receive a participant role |
 | `[p]githubtickets team` | Show GitHub review-team sync configuration and commands |
 | `[p]githubtickets maxpings <count>` | Set the maximum number of pings per ticket |
 | `[p]githubtickets timing` | Show routing timing configuration and commands |
@@ -169,7 +170,8 @@ Members with Manage Messages always count as participants. Losing a participant 
 
 | Command | Description |
 |---|---|
-| `[p]githubtickets onboardingdm [on\|off]` | Show or toggle onboarding DMs sent when a member gains a participant role |
+| `[p]githubtickets onboardingdm` | Show whether onboarding DMs are enabled |
+| `[p]githubtickets onboardingdm <on\|off>` | Enable or disable onboarding DMs sent when a member gains a participant role |
 
 Onboarding DMs are disabled by default. When enabled, any non-bot member without a verified GitHub account who receives their first configured participant role receives a DM with the Developer Profile dashboard so they can verify their GitHub account and choose ping notifications right away. Closed DMs are ignored silently.
 
@@ -281,6 +283,6 @@ Manual and automatic completion immediately remove the local PR content, partici
 
 Deleting the ticket message or its thread also removes the ticket and queues removal of the `Discord Ticket` label on GitHub. The bot uses saved Discord IDs for normal updates and does not fetch messages merely to check whether they still exist.
 
-Profile dashboards and public profile lookups are ephemeral. Moderator ping reports are sent to the private channel where the command was invoked. The ticket channel is the other normal non-ephemeral surface created by this cog.
+Profile dashboards opened in servers and public profile lookups are ephemeral, while dashboards opened from the DM menu or an onboarding DM remain in the DM conversation. Moderator ping reports are sent to the private channel where the command was invoked. The ticket channel is the other normal non-ephemeral surface created by this cog.
 
 Technical failures are sent to the shared maintainer destination configured with `!nhcogs errors`. GitHubTickets keeps its ticket state, synced teams, outbox, and retry schedules in its own SQLite database. User-facing interaction failures contain a short generic message.

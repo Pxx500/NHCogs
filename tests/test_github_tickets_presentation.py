@@ -360,6 +360,18 @@ class GitHubTicketsPresentationTests(unittest.TestCase):
         self.assertIn("...", long_summary)
         self.assertTrue(long_summary.splitlines()[-1].startswith("Pings: "))
 
+        guild_summary = presentation.profile_dashboard_summary(
+            has_profile=False,
+            guild_name="Alpha @here\nGuild",
+        )
+        self.assertEqual(
+            guild_summary,
+            "Developer Profile · Alpha @\u200bhere Guild\n"
+            "GitHub: Not linked\n"
+            "Review teams: None\n"
+            "Pings: None",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
