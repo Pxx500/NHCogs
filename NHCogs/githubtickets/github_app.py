@@ -25,12 +25,20 @@ _HTTP_NOT_MODIFIED = 304
 _HTTP_UNAUTHORIZED = 401
 _HTTP_FORBIDDEN = 403
 _HTTP_NOT_FOUND = 404
+_HTTP_UNPROCESSABLE = 422
 _HTTP_TOO_MANY_REQUESTS = 429
 _TRANSIENT_STATUSES = frozenset({500, 502, 503, 504})
 _REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=30, connect=10)
 _MAX_SEARCH_PAGES = 5
-_MAX_TIMELINE_PAGES = 10
+_MAX_TIMELINE_PAGES = 100
 _PAGE_SIZE = 100
+_SECONDARY_RATE_LIMIT_FLOOR_SECONDS = 60.0
+_PERMANENT_403_PHRASES = (
+    "resource not accessible by integration",
+    "not accessible",
+    "must have",
+    "suspended",
+)
 
 _USERNAME_PATTERN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$")
 _PROFILE_URL_PATTERN = re.compile(
@@ -168,11 +176,12 @@ class SearchPullRequestItem:
 
 @dataclass(frozen=True, slots=True)
 class TimelineEvent:
-    kind: Literal["assigned", "unassigned", "reviewed"]
-    actor: GitHubUser
+    kind: Literal["assigned", "unassigned", "reviewed", "review_request_removed"]
+    actor: GitHubUser | None
     occurred_at: datetime
     event_id: str
     review_state: str | None = None
+    team: GitHubTeam | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -180,6 +189,7 @@ class ConditionalResult(Generic[T]):
     modified: bool
     value: T | None
     etag: str | None = None
+    last_page: int = 1
 
 
 class GitHubRequestError(RuntimeError):
@@ -207,13 +217,23 @@ class GitHubAssigneeUnavailable(RuntimeError):
         super().__init__(f"GitHub did not assign {login}")
 
 
+class ParentTeamNotFoundError(LookupError):
+    def __init__(self, parent_slug: str) -> None:
+        self.parent_slug = parent_slug
+        super().__init__(f"Parent GitHub team {parent_slug!r} was not found")
+
+
 def select_leaf_child_teams(
     teams: Sequence[GitHubTeam],
     parent_slug: str,
+    *,
+    raise_if_missing: bool = False,
 ) -> tuple[GitHubTeam, ...]:
     """Return leaf descendant teams strictly underneath parent_slug."""
     target = parent_slug.strip().casefold()
     if not target:
+        if raise_if_missing:
+            raise ParentTeamNotFoundError(parent_slug)
         return ()
     parent = next(
         (
@@ -224,6 +244,8 @@ def select_leaf_child_teams(
         None,
     )
     if parent is None:
+        if raise_if_missing:
+            raise ParentTeamNotFoundError(parent_slug)
         return ()
 
     children_by_parent: dict[int, list[GitHubTeam]] = {}
@@ -262,6 +284,7 @@ class GitHubAppClient:
         self._clock = clock or (lambda: datetime.now(tz=timezone.utc))
         self._token: str | None = None
         self._token_expires_at: datetime | None = None
+        self._token_permissions: dict[str, str] = {}
         self._token_lock = asyncio.Lock()
         self._core_retry_at: datetime | None = None
         self._search_retry_at: datetime | None = None
@@ -380,30 +403,40 @@ class GitHubAppClient:
         number: int,
         *,
         etag: str | None = None,
+        start_page: int = 1,
     ) -> ConditionalResult[tuple[TimelineEvent, ...]]:
         events: list[TimelineEvent] = []
-        first_etag: str | None = None
-        page = 1
-        while page <= _MAX_TIMELINE_PAGES:
+        first_page = max(1, start_page)
+        page = first_page
+        last_page = first_page
+        last_etag: str | None = etag
+        while page < first_page + _MAX_TIMELINE_PAGES:
             status, headers, payload = await self._installation_request(
                 "GET",
                 f"/repos/{quote(owner, safe='')}/{quote(repository, safe='')}/issues/{number}/timeline?per_page=100&page={page}",
                 operation="read pull request timeline",
-                etag=etag if page == 1 else None,
+                etag=etag if page == first_page else None,
                 allow_statuses=frozenset({_HTTP_NOT_MODIFIED, _HTTP_NOT_FOUND})
-                if page == 1
+                if page == first_page
                 else frozenset({_HTTP_NOT_FOUND}),
             )
-            if page == 1:
-                first_etag = headers.get("etag")
-                if status == _HTTP_NOT_MODIFIED:
-                    return ConditionalResult(
-                        modified=False,
-                        value=None,
-                        etag=first_etag or etag,
-                    )
+            page_etag = headers.get("etag")
+            if page == first_page and status == _HTTP_NOT_MODIFIED:
+                return ConditionalResult(
+                    modified=False,
+                    value=None,
+                    etag=page_etag or etag,
+                    last_page=first_page,
+                )
             if status == _HTTP_NOT_FOUND:
-                return ConditionalResult(modified=True, value=(), etag=None)
+                return ConditionalResult(
+                    modified=True,
+                    value=(),
+                    etag=None,
+                    last_page=first_page,
+                )
+            last_page = page
+            last_etag = page_etag
             batch = _sequence(payload)
             for raw_event in batch:
                 decoded = _decode_timeline_event(raw_event)
@@ -412,7 +445,12 @@ class GitHubAppClient:
             if len(batch) < _PAGE_SIZE:
                 break
             page += 1
-        return ConditionalResult(modified=True, value=tuple(events), etag=first_etag)
+        return ConditionalResult(
+            modified=True,
+            value=tuple(events),
+            etag=last_etag,
+            last_page=last_page,
+        )
 
     async def list_org_teams(self) -> tuple[GitHubTeam, ...]:
         teams: list[GitHubTeam] = []
@@ -494,12 +532,31 @@ class GitHubAppClient:
         slugs = tuple(dict.fromkeys(slug.strip() for slug in team_slugs if slug.strip()))
         if not slugs:
             return
-        await self._installation_request(
-            "POST",
-            f"/repos/{quote(owner, safe='')}/{quote(repository, safe='')}/pulls/{number}/requested_reviewers",
-            operation="request team reviewers",
-            json={"team_reviewers": list(slugs)},
+        path = (
+            f"/repos/{quote(owner, safe='')}/{quote(repository, safe='')}"
+            f"/pulls/{number}/requested_reviewers"
         )
+        try:
+            await self._installation_request(
+                "POST",
+                path,
+                operation="request team reviewers",
+                json={"team_reviewers": list(slugs)},
+            )
+        except GitHubRequestError as error:
+            if error.status != _HTTP_UNPROCESSABLE or len(slugs) <= 1:
+                raise
+            for slug in slugs:
+                try:
+                    await self._installation_request(
+                        "POST",
+                        path,
+                        operation="request team reviewers",
+                        json={"team_reviewers": [slug]},
+                    )
+                except GitHubRequestError as single_error:
+                    if single_error.status != _HTTP_UNPROCESSABLE:
+                        raise
 
     async def add_assignee(
         self,
@@ -538,8 +595,17 @@ class GitHubAppClient:
     def invalidate_installation_token(self) -> None:
         self._token = None
         self._token_expires_at = None
+        self._token_permissions = {}
 
     async def verify_installation(self) -> None:
+        await self._installation_token()
+        perms = self._token_permissions
+        if perms and (
+            perms.get("issues") != "write"
+            or perms.get("pull_requests") != "write"
+            or perms.get("members") not in ("read", "write")
+        ):
+            raise GitHubRequestError("verify installation", _HTTP_FORBIDDEN)
         await self._installation_request(
             "GET",
             f"/orgs/{quote(self._credentials.organization, safe='')}/teams?per_page=1",
@@ -588,7 +654,13 @@ class GitHubAppClient:
                 continue
             if status in allow_statuses or _HTTP_SUCCESS_MIN <= status < _HTTP_REDIRECT_MIN:
                 return status, response_headers, payload
-            error = _response_error(operation, status, response_headers, self._clock())
+            error = _response_error(
+                operation,
+                status,
+                response_headers,
+                self._clock(),
+                error_payload=payload,
+            )
             if error.rate_limited and error.retry_at is not None:
                 if search:
                     self._search_retry_at = error.retry_at
@@ -614,10 +686,22 @@ class GitHubAppClient:
                 read_json=True,
             )
             if not _HTTP_SUCCESS_MIN <= status < _HTTP_REDIRECT_MIN:
-                raise _response_error("installation token", status, headers, self._clock())
+                raise _response_error(
+                    "installation token",
+                    status,
+                    headers,
+                    self._clock(),
+                    error_payload=raw_payload,
+                )
             payload = _mapping(raw_payload)
             self._token = str(payload["token"])
             self._token_expires_at = _parse_datetime(payload["expires_at"])
+            raw_perms = payload.get("permissions")
+            self._token_permissions = (
+                {str(k).casefold(): str(v).casefold() for k, v in raw_perms.items()}
+                if isinstance(raw_perms, Mapping)
+                else {}
+            )
             return self._token
 
     async def _send(
@@ -643,11 +727,15 @@ class GitHubAppClient:
                     str(name).casefold(): str(value) for name, value in response.headers.items()
                 }
                 status = int(response.status)
-                payload = (
-                    await response.json(content_type=None)
-                    if read_json and _HTTP_SUCCESS_MIN <= status < _HTTP_REDIRECT_MIN
-                    else None
-                )
+                if read_json and _HTTP_SUCCESS_MIN <= status < _HTTP_REDIRECT_MIN:
+                    payload = await response.json(content_type=None)
+                elif status == _HTTP_FORBIDDEN:
+                    try:
+                        payload = await response.json(content_type=None)
+                    except Exception:
+                        payload = None
+                else:
+                    payload = None
                 return status, response_headers, payload
         except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
             raise GitHubRequestError(operation, retryable=True) from None
@@ -882,6 +970,35 @@ def _decode_review_timeline_event(raw: Mapping[str, object]) -> TimelineEvent | 
     )
 
 
+def _decode_team_removed_timeline_event(
+    raw: Mapping[str, object],
+) -> TimelineEvent | None:
+    requested_team = raw.get("requested_team")
+    created_at = raw.get("created_at")
+    if (
+        not isinstance(requested_team, Mapping)
+        or created_at is None
+        or requested_team.get("id") is None
+        or requested_team.get("slug") is None
+    ):
+        return None
+    team = _decode_team(requested_team)
+    occurred_at = _parse_datetime(created_at)
+    raw_id = raw.get("id") or raw.get("node_id")
+    event_id = (
+        str(raw_id)
+        if raw_id is not None
+        else f"review_request_removed:{team.team_id}:{occurred_at.isoformat()}"
+    )
+    return TimelineEvent(
+        kind="review_request_removed",
+        actor=None,
+        occurred_at=occurred_at,
+        event_id=event_id,
+        team=team,
+    )
+
+
 def _decode_timeline_event(raw: object) -> TimelineEvent | None:
     if not isinstance(raw, Mapping):
         return None
@@ -890,6 +1007,8 @@ def _decode_timeline_event(raw: object) -> TimelineEvent | None:
         return _decode_assignment_timeline_event(raw, event)
     if event == "reviewed":
         return _decode_review_timeline_event(raw)
+    if event == "review_request_removed":
+        return _decode_team_removed_timeline_event(raw)
     return None
 
 
@@ -899,19 +1018,38 @@ def _assignee_logins(payload: Mapping[str, object]) -> tuple[str, ...]:
     )
 
 
+def _error_message(error_payload: object) -> str:
+    if isinstance(error_payload, Mapping):
+        raw_message = error_payload.get("message")
+        if isinstance(raw_message, str):
+            return raw_message.casefold()
+    return ""
+
+
 def _response_error(
     operation: str,
     status: int,
     headers: Mapping[str, str],
     now: datetime,
+    *,
+    error_payload: object = None,
 ) -> GitHubRequestError:
     retry_after = headers.get("retry-after")
     rate_limit_reset = headers.get("x-ratelimit-reset")
-    rate_limited = status == _HTTP_TOO_MANY_REQUESTS or (
+    explicit_rate_limit = status == _HTTP_TOO_MANY_REQUESTS or (
         status == _HTTP_FORBIDDEN
         and (retry_after is not None or headers.get("x-ratelimit-remaining") == "0")
     )
+    message = _error_message(error_payload)
+    ambiguous_403 = status == _HTTP_FORBIDDEN and not any(
+        phrase in message for phrase in _PERMANENT_403_PHRASES
+    )
+    rate_limited = explicit_rate_limit or ambiguous_403
     retry_at = _retry_at(retry_after, rate_limit_reset, now) if rate_limited else None
+    if rate_limited and ambiguous_403:
+        floor = now + timedelta(seconds=_SECONDARY_RATE_LIMIT_FLOOR_SECONDS)
+        if retry_at is None or retry_at < floor:
+            retry_at = floor
     return GitHubRequestError(
         operation,
         status,

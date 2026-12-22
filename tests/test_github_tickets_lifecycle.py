@@ -665,7 +665,7 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(thread.delete_calls, 1)
 
             second_id = await active(41, 51)
-            await cog.on_thread_delete(SimpleNamespace(id=51, guild=SimpleNamespace(id=10)))
+            await cog.on_raw_thread_delete(SimpleNamespace(thread_id=51, guild_id=10))
             self.assertIsNone(await cog.store.get_ticket(second_id))
             self.assertEqual(channel.message.delete_calls, 1)
             self.assertEqual(bot.fetch_calls, 0)

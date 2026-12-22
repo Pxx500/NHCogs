@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import Counter
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from typing import Literal
 
@@ -41,6 +42,8 @@ from .github_app import (
     GitHubAppCredentials,
     GitHubRequestError,
     GitHubUser,
+    ParentTeamNotFoundError,
+    select_leaf_child_teams,
 )
 from .github_sync import GitHubSyncService
 from .models import PresenceTier, ReviewTeam, Ticket, TicketState
@@ -205,7 +208,7 @@ class GitHubTickets(commands.Cog):
             self._github_sync.wake_outbox()
 
     async def _ensure_github_runtime(
-        self, *, start_loops: bool = False
+        self, *, start_loops: bool = True
     ) -> GitHubSyncService | None:
         async with self._github_lock:
             if self._github_sync is not None:
@@ -226,6 +229,26 @@ class GitHubTickets(commands.Cog):
             if credentials is None:
                 return None
             return self._attach_github_runtime(credentials, start_loops=start_loops)
+
+    async def _reload_github_runtime(self) -> None:
+        async with self._github_lock:
+            await self._close_github_runtime_locked()
+            if self._stopping:
+                return
+            try:
+                credentials = await load_github_app_credentials(
+                    self.bot, self._data_path
+                )
+            except InvalidGitHubAppCredentials as error:
+                await self.support.report_global_error(
+                    source="GitHubTickets",
+                    action="reload GitHub App credentials",
+                    error=error,
+                )
+                return
+            if credentials is None:
+                return
+            self._attach_github_runtime(credentials, start_loops=True)
 
     def _attach_github_runtime(
         self,
@@ -295,7 +318,7 @@ class GitHubTickets(commands.Cog):
     async def _resolve_github_user(
         self, login: str
     ) -> tuple[str, GitHubUser | None]:
-        await self._ensure_github_runtime(start_loops=False)
+        await self._ensure_github_runtime(start_loops=True)
         client = self._github_client
         if client is None:
             return "unconfigured", None
@@ -883,11 +906,23 @@ class GitHubTickets(commands.Cog):
             )
 
     @commands.Cog.listener()
-    async def on_thread_delete(self, thread: discord.Thread) -> None:
+    async def on_raw_thread_delete(self, payload) -> None:
         await self._run_listener(
-            lambda: self.coordinator.handle_thread_deleted(int(thread.id)),
+            lambda: self.coordinator.handle_thread_deleted(int(payload.thread_id)),
             "thread deletion",
-            guild_id=thread.guild.id,
+            guild_id=getattr(payload, "guild_id", None),
+        )
+
+    @commands.Cog.listener()
+    async def on_red_api_tokens_update(
+        self, service_name: str, _entry: Mapping[str, str]
+    ) -> None:
+        if service_name != "githubtickets":
+            return
+        await self._run_listener(
+            self._reload_github_runtime,
+            "reload GitHub App credentials",
+            guild_id=None,
         )
 
     @commands.Cog.listener()
@@ -1023,7 +1058,7 @@ class GitHubTickets(commands.Cog):
     @commands.is_owner()
     @message_doc("githubtickets.help.githubtickets_setupapp")
     async def githubtickets_setupapp(self, ctx: commands.Context) -> None:
-        await self._ensure_github_runtime(start_loops=False)
+        await self._ensure_github_runtime(start_loops=True)
         organization = (
             self._github_client.organization
             if self._github_client is not None
@@ -1406,7 +1441,7 @@ class GitHubTickets(commands.Cog):
         *,
         slug: str | None = None,
     ) -> None:
-        if slug is None or not slug.strip():
+        if slug is None or not self._strip_matching_quotes(slug):
             guild_settings = await self._get_guild_settings(ctx.guild.id)
             prefix = getattr(ctx, "clean_prefix", "[p]")
             await send_reply(
@@ -1419,7 +1454,25 @@ class GitHubTickets(commands.Cog):
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
-        cleaned = slug.strip()
+        cleaned = self._strip_matching_quotes(slug)
+        if self._github_client is not None:
+            try:
+                all_teams = await self._github_client.list_org_teams()
+                select_leaf_child_teams(all_teams, cleaned, raise_if_missing=True)
+            except ParentTeamNotFoundError:
+                await send_reply(
+                    ctx,
+                    catalog_text(
+                        "githubtickets.team.parent_not_found",
+                        parent_team=cleaned,
+                        organization=self._github_client.organization,
+                    ),
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                return
+            except GitHubRequestError:
+                await send_reply(ctx, catalog_text("githubtickets.team.sync_failed"))
+                return
         await self.config.guild(ctx.guild).set_raw("parent_team_slug", value=cleaned)
         await send_reply(
             ctx,
@@ -1439,6 +1492,22 @@ class GitHubTickets(commands.Cog):
             teams = await sync_service.sync_guild_teams(
                 ctx.guild.id, parent_slug=guild_settings.parent_team_slug
             )
+        except ParentTeamNotFoundError:
+            org = (
+                self._github_client.organization
+                if self._github_client is not None
+                else "GitHub"
+            )
+            await send_reply(
+                ctx,
+                catalog_text(
+                    "githubtickets.team.parent_not_found",
+                    parent_team=guild_settings.parent_team_slug,
+                    organization=org,
+                ),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
         except GitHubRequestError:
             await send_reply(ctx, catalog_text("githubtickets.team.sync_failed"))
             return
@@ -1496,10 +1565,17 @@ class GitHubTickets(commands.Cog):
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
+    @staticmethod
+    def _strip_matching_quotes(value: str) -> str:
+        cleaned = value.strip()
+        if cleaned and cleaned[0] in ('"', "'") and cleaned.endswith(cleaned[0]) and len(cleaned) > 1:
+            cleaned = cleaned[1:-1].strip()
+        return cleaned
+
     async def _find_synced_team(
         self, guild_id: int, query: str
     ) -> ReviewTeam | None:
-        target = query.strip().casefold()
+        target = self._strip_matching_quotes(query).casefold()
         if not target:
             return None
         for team in await self.store.list_teams(guild_id, include_excluded=True):

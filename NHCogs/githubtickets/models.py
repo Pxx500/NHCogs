@@ -111,6 +111,8 @@ class NewTicket:
     github_pr_id: int = 0
     github_author_id: int | None = None
     github_author_login: str | None = None
+    queue_add_label: bool = False
+    teams_to_request: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,6 +149,8 @@ class Ticket:
     github_pr_id: int = 0
     github_author_id: int | None = None
     github_author_login: str | None = None
+    queue_add_label: bool = False
+    teams_to_request: tuple[str, ...] = ()
     public_token: str = ""
     pending_ping_reserved_at: datetime | None = None
 
@@ -193,10 +197,12 @@ class GitHubOutboxItem:
     next_attempt_at: datetime
     created_at: datetime
     updated_at: datetime
+    status: str = "pending"
 
 
 @dataclass(frozen=True, slots=True)
 class PullRequestSyncState:
+    guild_id: int
     repository_id: int
     pr_number: int
     pr_etag: str | None
@@ -204,3 +210,5 @@ class PullRequestSyncState:
     last_timeline_at: datetime | None
     last_event_ids: tuple[str, ...]
     updated_at: datetime
+    timeline_page: int = 1
+    observed_assignee_ids: tuple[int, ...] = ()

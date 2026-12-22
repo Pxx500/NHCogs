@@ -86,8 +86,29 @@ DURATION_NEGATIVE = catalog_text("githubtickets.ui.duration_negative")
 INVALID_USER_ID = catalog_text("githubtickets.ui.invalid_user_id")
 
 
+_MARKDOWN_ESCAPE_TABLE = str.maketrans(
+    {
+        "\\": "\\\\",
+        "[": "\\[",
+        "]": "\\]",
+        "*": "\\*",
+        "_": "\\_",
+        "`": "\\`",
+        "~": "\\~",
+        "|": "\\|",
+    }
+)
+
+
+def _escape_link_title(title: str) -> str:
+    single_line = " ".join(title.splitlines()).strip()
+    return single_line.translate(_MARKDOWN_ESCAPE_TABLE)
+
+
 def _linked_title(title: str, url: str) -> str:
-    return catalog_text("githubtickets.linked_title", title=title, url=url)
+    return catalog_text(
+        "githubtickets.linked_title", title=_escape_link_title(title), url=url
+    )
 
 
 def ticket_message(

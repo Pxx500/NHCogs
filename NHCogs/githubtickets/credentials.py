@@ -113,23 +113,28 @@ async def save_github_app_credentials(
     set_tokens = getattr(bot, "set_shared_api_tokens", None)
     if not callable(set_tokens):
         raise InvalidGitHubAppCredentials("Shared API token storage is unavailable")
-    pem_bytes = validate_private_key_pem(credentials.private_key)
-    await asyncio.to_thread(
-        _write_secret_file,
-        data_path / _PRIVATE_KEY_PATH,
-        pem_bytes,
-    )
-    remove_services = getattr(bot, "remove_shared_api_services", None)
-    if callable(remove_services):
-        await remove_services(_TOKEN_SERVICE)
-    tokens: dict[str, str] = {
-        "organization": credentials.organization,
-        "app_id": str(credentials.app_id),
-        "installation_id": str(credentials.installation_id),
-    }
-    if credentials.client_id:
-        tokens["client_id"] = credentials.client_id
-    await set_tokens(_TOKEN_SERVICE, **tokens)
+    pem_bytes = await asyncio.to_thread(validate_private_key_pem, credentials.private_key)
+    secret_path = data_path / _PRIVATE_KEY_PATH
+    previous_pem = await asyncio.to_thread(_read_optional_secret_file, secret_path)
+    await asyncio.to_thread(_write_secret_file, secret_path, pem_bytes)
+    try:
+        remove_services = getattr(bot, "remove_shared_api_services", None)
+        if callable(remove_services):
+            await remove_services(_TOKEN_SERVICE)
+        tokens: dict[str, str] = {
+            "organization": credentials.organization,
+            "app_id": str(credentials.app_id),
+            "installation_id": str(credentials.installation_id),
+        }
+        if credentials.client_id:
+            tokens["client_id"] = credentials.client_id
+        await set_tokens(_TOKEN_SERVICE, **tokens)
+    except Exception:
+        if previous_pem is None:
+            await asyncio.to_thread(_delete_secret_file, secret_path)
+        else:
+            await asyncio.to_thread(_write_secret_file, secret_path, previous_pem)
+        raise
 
 
 async def clear_github_app_credentials(
@@ -220,6 +225,13 @@ def _write_secret_file(path: Path, content: bytes) -> None:
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
+
+
+def _read_optional_secret_file(path: Path) -> bytes | None:
+    try:
+        return _read_secret_file(path)
+    except (OSError, ValueError):
+        return None
 
 
 def _delete_secret_file(path: Path) -> None:

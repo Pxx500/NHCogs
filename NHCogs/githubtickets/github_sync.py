@@ -12,6 +12,7 @@ from .github_app import (
     GitHubAssigneeUnavailable,
     GitHubRequestError,
     GitHubUser,
+    ParentTeamNotFoundError,
     PullRequestSnapshot,
     TimelineEvent,
     select_leaf_child_teams,
@@ -31,9 +32,11 @@ TICKET_LABEL = "discord-ticket"
 DEFAULT_SEARCH_POLL_SECONDS = 30.0
 DEFAULT_ACTIVE_POLL_SECONDS = 60.0
 DEFAULT_TEAM_SYNC_SECONDS = 24 * 60 * 60
-_OUTBOX_MAX_ATTEMPTS = 8
+_OUTBOX_ALERT_ATTEMPT = 8
 _OUTBOX_BASE_BACKOFF_SECONDS = 5.0
 _OUTBOX_MAX_BACKOFF_SECONDS = 300.0
+_OUTBOX_RATE_LIMIT_FLOOR_SECONDS = 60.0
+_REMOVE_LABEL_TOMBSTONE_SECONDS = 120.0
 _CLAIMING_REVIEW_STATES = frozenset({"approved", "changes_requested"})
 
 log = logging.getLogger(__name__)
@@ -75,6 +78,8 @@ def _order_assignees_by_timeline(
         return tuple(assignees)
     assigned_at_by_id: dict[int, datetime] = {}
     for event in sorted(timeline_events, key=lambda item: (item.occurred_at, item.event_id)):
+        if event.actor is None:
+            continue
         if event.kind == "assigned":
             assigned_at_by_id[event.actor.user_id] = event.occurred_at
         elif event.kind == "unassigned":
@@ -88,6 +93,30 @@ def _order_assignees_by_timeline(
         )
     )
     return tuple(user for _, user in indexed)
+
+
+def _user_explicitly_unassigned(
+    *,
+    github_user_id: int | None,
+    github_username: str | None,
+    since: datetime,
+    timeline_events: Sequence[TimelineEvent],
+) -> bool:
+    latest_kind: str | None = None
+    for event in sorted(timeline_events, key=lambda item: (item.occurred_at, item.event_id)):
+        if event.kind not in ("assigned", "unassigned") or event.actor is None:
+            continue
+        if event.occurred_at < since:
+            continue
+        matches = (
+            github_user_id is not None and event.actor.user_id == github_user_id
+        ) or (
+            github_username is not None
+            and event.actor.login.casefold() == github_username.casefold()
+        )
+        if matches:
+            latest_kind = event.kind
+    return latest_kind == "unassigned"
 
 
 def match_active_review_teams(
@@ -106,6 +135,62 @@ def match_active_review_teams(
             matched.append(team)
     matched.sort(key=lambda team: (team.name.casefold(), team.team_id))
     return tuple(matched)
+
+
+def _resolve_synced_teams(
+    ticket: Ticket,
+    snapshot: PullRequestSnapshot,
+    guild_teams: Sequence[ReviewTeam],
+    timeline_events: Sequence[TimelineEvent],
+) -> tuple[tuple[int, ...], str]:
+    """Merge current PR requested teams without losing teams dropped by a member review."""
+    active_by_id = {team.team_id: team for team in guild_teams if not team.excluded}
+    requested_now = match_active_review_teams(snapshot.requested_teams, guild_teams)
+    requested_ids = {team.team_id for team in requested_now}
+
+    removed_ids: set[int] = set()
+    removed_slugs: set[str] = set()
+    for event in timeline_events:
+        if (
+            event.kind == "review_request_removed"
+            and event.team is not None
+            and event.occurred_at >= ticket.created_at
+        ):
+            removed_ids.add(event.team.team_id)
+            removed_slugs.add(event.team.slug.casefold())
+
+    combined: dict[int, ReviewTeam] = {team.team_id: team for team in requested_now}
+    for team_id in ticket.team_ids:
+        existing = active_by_id.get(team_id)
+        if existing is None or team_id in requested_ids:
+            continue
+        explicitly_removed = (
+            team_id in removed_ids or existing.slug.casefold() in removed_slugs
+        )
+        if not explicitly_removed:
+            combined[team_id] = existing
+
+    ordered = sorted(
+        combined.values(),
+        key=lambda team: (team.name.casefold(), team.team_id),
+    )
+    return tuple(team.team_id for team in ordered), ", ".join(team.name for team in ordered)
+
+
+def _sync_state_changed(
+    previous: PullRequestSyncState | None,
+    candidate: PullRequestSyncState,
+) -> bool:
+    if previous is None:
+        return True
+    return (
+        previous.pr_etag != candidate.pr_etag
+        or previous.timeline_etag != candidate.timeline_etag
+        or previous.timeline_page != candidate.timeline_page
+        or previous.last_timeline_at != candidate.last_timeline_at
+        or previous.last_event_ids != candidate.last_event_ids
+        or previous.observed_assignee_ids != candidate.observed_assignee_ids
+    )
 
 
 class GitHubSyncService:
@@ -141,6 +226,8 @@ class GitHubSyncService:
         self._team_sync_seconds = team_sync_seconds
 
         self._search_etag: str | None = None
+        self._outbox_generation = 0
+        self._recently_removed_labels: dict[tuple[int, int, int], datetime] = {}
         self._outbox_wake = asyncio.Event()
         self._tasks: list[asyncio.Task[None]] = []
         self._stopping = False
@@ -169,6 +256,22 @@ class GitHubSyncService:
     def wake_outbox(self) -> None:
         self._outbox_wake.set()
 
+    def _is_recently_removed_label(
+        self,
+        guild_id: int,
+        repository_id: int,
+        pr_number: int,
+        now: datetime,
+    ) -> bool:
+        expired = [
+            key
+            for key, expires_at in self._recently_removed_labels.items()
+            if expires_at <= now
+        ]
+        for key in expired:
+            self._recently_removed_labels.pop(key, None)
+        return (guild_id, repository_id, pr_number) in self._recently_removed_labels
+
     # ------------------------------------------------------------------
     # Team Reconciliation
     # ------------------------------------------------------------------
@@ -183,7 +286,9 @@ class GitHubSyncService:
             guild_settings = await self._get_settings(guild_id)
             parent_slug = guild_settings.parent_team_slug
         all_teams = await self._client.list_org_teams()
-        leaf_teams = select_leaf_child_teams(all_teams, parent_slug)
+        leaf_teams = select_leaf_child_teams(
+            all_teams, parent_slug, raise_if_missing=True
+        )
         teams_with_members = []
         for team in leaf_teams:
             members = await self._client.list_team_members(team.slug)
@@ -207,9 +312,19 @@ class GitHubSyncService:
             except asyncio.CancelledError:
                 raise
             except GitHubRequestError as error:
-                if error.rate_limited:
-                    log.info("GitHub team sync deferred due to rate limit")
-                    return
+                if error.rate_limited or error.retryable:
+                    log.info("GitHub team sync deferred due to transient error: %s", error)
+                    if error.rate_limited:
+                        return
+                    continue
+                await self._support.report_operational_error(
+                    guild_id=guild_id,
+                    source="GitHubTickets",
+                    action="sync GitHub teams",
+                    error=error,
+                )
+            except ParentTeamNotFoundError as error:
+                log.warning("Parent GitHub team missing for guild %s: %s", guild_id, error)
                 await self._support.report_operational_error(
                     guild_id=guild_id,
                     source="GitHubTickets",
@@ -257,8 +372,10 @@ class GitHubSyncService:
         repo_parts = _split_repo(item.repository_full_name)
         if repo_parts is None:
             await self._store.complete_outbox(item.outbox_id)
+            self._outbox_generation += 1
             return
         owner, repo = repo_parts
+        now = self._clock()
         try:
             await self._execute_outbox_operation(owner, repo, item)
         except asyncio.CancelledError:
@@ -271,25 +388,9 @@ class GitHubSyncService:
                 item.pr_number,
             )
             await self._store.complete_outbox(item.outbox_id)
+            self._outbox_generation += 1
         except GitHubRequestError as error:
-            if error.retryable and item.attempts + 1 < _OUTBOX_MAX_ATTEMPTS:
-                now = self._clock()
-                backoff = min(
-                    _OUTBOX_MAX_BACKOFF_SECONDS,
-                    _OUTBOX_BASE_BACKOFF_SECONDS * (2 ** item.attempts),
-                )
-                retry_at = now + timedelta(seconds=backoff)
-                if error.retry_at is not None and error.retry_at > retry_at:
-                    retry_at = error.retry_at
-                await self._store.reschedule_outbox(item.outbox_id, retry_at, now)
-                return
-            await self._support.report_operational_error(
-                guild_id=item.guild_id,
-                source="GitHubTickets",
-                action=f"GitHub {item.operation.value}",
-                error=error,
-            )
-            await self._store.complete_outbox(item.outbox_id)
+            await self._handle_outbox_request_error(item, error, now)
         except Exception as error:
             log.exception(
                 "Unexpected failure processing GitHub outbox item %s", item.outbox_id
@@ -300,32 +401,99 @@ class GitHubSyncService:
                 action=f"GitHub {item.operation.value}",
                 error=error,
             )
-            await self._store.complete_outbox(item.outbox_id)
+            await self._store.mark_outbox_failed(item.outbox_id, now)
         else:
+            key = (item.guild_id, item.repository_id, item.pr_number)
+            if item.operation is GitHubOutboxOperation.REMOVE_LABEL:
+                self._recently_removed_labels[key] = now + timedelta(
+                    seconds=_REMOVE_LABEL_TOMBSTONE_SECONDS
+                )
+            elif item.operation is GitHubOutboxOperation.ADD_LABEL:
+                self._recently_removed_labels.pop(key, None)
             await self._store.complete_outbox(item.outbox_id)
+            self._outbox_generation += 1
+
+    async def _handle_outbox_request_error(
+        self,
+        item: GitHubOutboxItem,
+        error: GitHubRequestError,
+        now: datetime,
+    ) -> None:
+        if error.rate_limited:
+            retry_at = now + timedelta(seconds=_OUTBOX_RATE_LIMIT_FLOOR_SECONDS)
+            if error.retry_at is not None and error.retry_at > retry_at:
+                retry_at = error.retry_at
+            await self._store.reschedule_outbox(
+                item.outbox_id, retry_at, now, increment_attempts=False
+            )
+            return
+        if error.retryable:
+            next_attempts = item.attempts + 1
+            backoff = min(
+                _OUTBOX_MAX_BACKOFF_SECONDS,
+                _OUTBOX_BASE_BACKOFF_SECONDS * (2 ** min(item.attempts, 10)),
+            )
+            retry_at = now + timedelta(seconds=backoff)
+            if error.retry_at is not None and error.retry_at > retry_at:
+                retry_at = error.retry_at
+            await self._store.reschedule_outbox(
+                item.outbox_id, retry_at, now, increment_attempts=True
+            )
+            if next_attempts == _OUTBOX_ALERT_ATTEMPT:
+                await self._support.report_operational_error(
+                    guild_id=item.guild_id,
+                    source="GitHubTickets",
+                    action=f"GitHub {item.operation.value}",
+                    error=error,
+                )
+            return
+        await self._support.report_operational_error(
+            guild_id=item.guild_id,
+            source="GitHubTickets",
+            action=f"GitHub {item.operation.value}",
+            error=error,
+        )
+        await self._store.mark_outbox_failed(item.outbox_id, now)
 
     # ------------------------------------------------------------------
     # Discovery Polling (discord-ticket label -> create Discord ticket)
     # ------------------------------------------------------------------
 
     async def poll_labeled_pull_requests_once(self) -> None:
-        configured_guilds: list[int] = []
-        for guild_id in tuple(self._get_guild_ids()):
-            guild_settings = await self._get_settings(guild_id)
-            if guild_settings.ticket_channel_id is not None:
-                configured_guilds.append(guild_id)
+        configured_guilds = await self._configured_guild_ids()
         if not configured_guilds:
             return
-
         result = await self._client.search_labeled_pull_requests(
             TICKET_LABEL, etag=self._search_etag
         )
-        self._search_etag = result.etag
         if not result.modified or not result.value:
+            self._search_etag = result.etag
             return
+        active_keys = await self._active_pr_keys()
+        had_item_error = False
+        for item in result.value:
+            if self._stopping:
+                return
+            item_error = await self._process_discovered_item(
+                item, configured_guilds, active_keys
+            )
+            if item_error is None:
+                return
+            had_item_error = had_item_error or item_error
+        if not had_item_error:
+            self._search_etag = result.etag
 
+    async def _configured_guild_ids(self) -> list[int]:
+        configured: list[int] = []
+        for guild_id in tuple(self._get_guild_ids()):
+            guild_settings = await self._get_settings(guild_id)
+            if guild_settings.ticket_channel_id is not None:
+                configured.append(guild_id)
+        return configured
+
+    async def _active_pr_keys(self) -> set[tuple[int, str, int]]:
         active_tickets = await self._store.list_active_tickets()
-        active_keys = {
+        return {
             (
                 ticket.guild_id,
                 ticket.repository_full_name.casefold(),
@@ -335,43 +503,85 @@ class GitHubSyncService:
             if ticket.repository_full_name and ticket.pr_number > 0
         }
 
-        for item in result.value:
-            if item.draft:
-                continue
-            repo_parts = _split_repo(item.repository_full_name)
-            if repo_parts is None:
-                continue
-            needed_guilds = [
-                guild_id
-                for guild_id in configured_guilds
-                if (guild_id, item.repository_full_name.casefold(), item.pr_number)
-                not in active_keys
-            ]
-            if not needed_guilds:
-                continue
-            owner, repo = repo_parts
+    async def _process_discovered_item(
+        self,
+        item: Any,
+        configured_guilds: Sequence[int],
+        active_keys: set[tuple[int, str, int]],
+    ) -> bool | None:
+        repo_parts = None if item.draft else _split_repo(item.repository_full_name)
+        if repo_parts is None:
+            return False
+        needed_guilds = [
+            guild_id
+            for guild_id in configured_guilds
+            if (guild_id, item.repository_full_name.casefold(), item.pr_number)
+            not in active_keys
+        ]
+        if not needed_guilds:
+            return False
+        owner, repo = repo_parts
+        outbox_gen = self._outbox_generation
+        try:
             pr_result = await self._client.get_pull_request(owner, repo, item.pr_number)
-            snapshot = pr_result.value
-            if (
-                snapshot is None
-                or not snapshot.is_open
-                or snapshot.draft
-                or not snapshot.has_label(TICKET_LABEL)
-            ):
-                continue
-            for guild_id in needed_guilds:
+        except asyncio.CancelledError:
+            raise
+        except GitHubRequestError as error:
+            if error.rate_limited:
+                return None
+            log.warning(
+                "GitHub discovery failed reading %s#%s: %s",
+                item.repository_full_name,
+                item.pr_number,
+                error,
+            )
+            return True
+        snapshot = pr_result.value
+        if (
+            snapshot is None
+            or not snapshot.is_open
+            or snapshot.draft
+            or not snapshot.has_label(TICKET_LABEL)
+            or self._outbox_generation != outbox_gen
+        ):
+            return False
+        had_error = False
+        for guild_id in needed_guilds:
+            try:
                 await self._maybe_create_ticket_from_snapshot(guild_id, snapshot)
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                had_error = True
+                log.exception(
+                    "GitHub discovery failed creating ticket for %s#%s in guild %s",
+                    snapshot.repository_full_name,
+                    snapshot.pr_number,
+                    guild_id,
+                )
+                await self._support.report_operational_error(
+                    guild_id=guild_id,
+                    source="GitHubTickets",
+                    action="create ticket from GitHub",
+                    error=error,
+                )
+        return had_error
 
     async def _maybe_create_ticket_from_snapshot(
         self,
         guild_id: int,
         snapshot: PullRequestSnapshot,
     ) -> None:
+        now = self._clock()
         if (
             await self._store.get_active_ticket_by_pr(
                 guild_id, snapshot.repository_id, snapshot.pr_number
             )
             is not None
+        ):
+            return
+        if self._is_recently_removed_label(
+            guild_id, snapshot.repository_id, snapshot.pr_number, now
         ):
             return
         if await self._store.has_pending_outbox(
@@ -399,10 +609,10 @@ class GitHubSyncService:
         if not result.success:
             return
 
-        # Seed PR sync watermark and reflect any existing eligible assignee immediately.
         repo_parts = _split_repo(snapshot.repository_full_name)
         timeline_events: tuple[TimelineEvent, ...] = ()
         timeline_etag: str | None = None
+        timeline_page = 1
         if repo_parts is not None:
             try:
                 tl = await self._client.list_issue_timeline(
@@ -410,11 +620,13 @@ class GitHubSyncService:
                 )
                 timeline_events = tl.value or ()
                 timeline_etag = tl.etag
+                timeline_page = tl.last_page
             except GitHubRequestError:
                 pass
         now = self._clock()
         await self._store.save_pr_sync_state(
             PullRequestSyncState(
+                guild_id=guild_id,
                 repository_id=snapshot.repository_id,
                 pr_number=snapshot.pr_number,
                 pr_etag=snapshot.etag,
@@ -425,6 +637,10 @@ class GitHubSyncService:
                 ),
                 last_event_ids=tuple(event.event_id for event in timeline_events[-100:]),
                 updated_at=now,
+                timeline_page=timeline_page,
+                observed_assignee_ids=tuple(
+                    sorted({assignee.user_id for assignee in snapshot.assignees})
+                ),
             )
         )
         ticket = await self._store.get_active_ticket_by_pr(
@@ -484,33 +700,91 @@ class GitHubSyncService:
             return
         owner, repo = repo_parts
         sync_state = await self._store.get_pr_sync_state(
-            ticket.repository_id, ticket.pr_number
+            ticket.guild_id, ticket.repository_id, ticket.pr_number
         )
+        outbox_gen_before = self._outbox_generation
+        pending_label_or_teams = await self._store.has_pending_outbox(
+            ticket.guild_id,
+            ticket.repository_id,
+            ticket.pr_number,
+            (GitHubOutboxOperation.ADD_LABEL, GitHubOutboxOperation.REQUEST_TEAMS),
+        )
+        pending_assignee_before = await self._store.has_pending_outbox(
+            ticket.guild_id,
+            ticket.repository_id,
+            ticket.pr_number,
+            (GitHubOutboxOperation.ADD_ASSIGNEE, GitHubOutboxOperation.REMOVE_ASSIGNEE),
+        )
+
         pr_result = await self._client.get_pull_request(
             owner,
             repo,
             ticket.pr_number,
             etag=sync_state.pr_etag if sync_state is not None else None,
         )
-
-        snapshot: PullRequestSnapshot | None = None
-        if pr_result.modified:
-            snapshot = pr_result.value
-            ticket_or_closed = await self._apply_pr_snapshot_updates(ticket, snapshot)
-            if ticket_or_closed is None:
-                return
-            ticket = ticket_or_closed
-
-        pr_etag, timeline_etag, timeline_events = await self._sync_ticket_timeline(
-            ticket,
-            owner=owner,
-            repo=repo,
-            snapshot=snapshot,
-            pr_etag=pr_result.etag,
-            sync_state=sync_state,
-        )
-        if pr_etag is None and timeline_etag is None and timeline_events is None:
+        if self._outbox_generation != outbox_gen_before:
             return
+
+        timeline_etag = sync_state.timeline_etag if sync_state is not None else None
+        timeline_page = sync_state.timeline_page if sync_state is not None else 1
+        tl_result = await self._client.list_issue_timeline(
+            owner,
+            repo,
+            ticket.pr_number,
+            etag=timeline_etag,
+            start_page=timeline_page,
+        )
+        if self._outbox_generation != outbox_gen_before:
+            return
+
+        timeline_events: tuple[TimelineEvent, ...] | None = (
+            tl_result.value or () if tl_result.modified else None
+        )
+        timeline_etag = tl_result.etag
+        timeline_page = tl_result.last_page
+
+        snapshot_checked = pr_result.modified
+        snapshot: PullRequestSnapshot | None = pr_result.value if pr_result.modified else None
+        pr_etag = pr_result.etag
+        if not snapshot_checked and timeline_events:
+            fresh_pr = await self._client.get_pull_request(owner, repo, ticket.pr_number)
+            if self._outbox_generation != outbox_gen_before:
+                return
+            snapshot_checked = True
+            snapshot = fresh_pr.value
+            pr_etag = fresh_pr.etag
+
+        if snapshot_checked:
+            updated_ticket = await self._apply_pr_snapshot_updates(
+                ticket,
+                snapshot,
+                timeline_events=timeline_events or (),
+                had_pending_write=pending_label_or_teams,
+            )
+            if updated_ticket is None:
+                return
+            ticket = updated_ticket
+
+        pending_assignee_now = pending_assignee_before or await self._store.has_pending_outbox(
+            ticket.guild_id,
+            ticket.repository_id,
+            ticket.pr_number,
+            (GitHubOutboxOperation.ADD_ASSIGNEE, GitHubOutboxOperation.REMOVE_ASSIGNEE),
+        )
+        seen_event_ids = set(sync_state.last_event_ids) if sync_state is not None else set()
+        observed_assignees = (
+            frozenset(sync_state.observed_assignee_ids)
+            if sync_state is not None
+            else frozenset()
+        )
+        if not pending_assignee_now and (snapshot is not None or timeline_events is not None):
+            await self._reconcile_assignments_and_reviews(
+                ticket,
+                snapshot=snapshot,
+                timeline_events=timeline_events or (),
+                seen_event_ids=seen_event_ids,
+                observed_assignees=observed_assignees,
+            )
 
         now = self._clock()
         last_timeline_at = sync_state.last_timeline_at if sync_state is not None else None
@@ -524,28 +798,39 @@ class GitHubSyncService:
             if timeline_events is not None
             else last_timeline_at
         )
-        await self._store.save_pr_sync_state(
-            PullRequestSyncState(
-                repository_id=ticket.repository_id,
-                pr_number=ticket.pr_number,
-                pr_etag=pr_etag,
-                timeline_etag=timeline_etag,
-                last_timeline_at=updated_timeline_at,
-                last_event_ids=updated_event_ids,
-                updated_at=now,
-            )
+        updated_observed = (
+            tuple(sorted({assignee.user_id for assignee in snapshot.assignees}))
+            if snapshot is not None
+            else (sync_state.observed_assignee_ids if sync_state is not None else ())
         )
+        next_state = PullRequestSyncState(
+            guild_id=ticket.guild_id,
+            repository_id=ticket.repository_id,
+            pr_number=ticket.pr_number,
+            pr_etag=pr_etag,
+            timeline_etag=timeline_etag,
+            last_timeline_at=updated_timeline_at,
+            last_event_ids=updated_event_ids,
+            updated_at=now,
+            timeline_page=timeline_page,
+            observed_assignee_ids=updated_observed,
+        )
+        if _sync_state_changed(sync_state, next_state):
+            await self._store.save_pr_sync_state(next_state)
 
     async def _apply_pr_snapshot_updates(
         self,
         ticket: Ticket,
         snapshot: PullRequestSnapshot | None,
+        *,
+        timeline_events: Sequence[TimelineEvent],
+        had_pending_write: bool,
     ) -> Ticket | None:
         if snapshot is None or not snapshot.is_open or snapshot.draft:
             await self._finish_ticket_from_github(ticket)
             return None
         if not snapshot.has_label(TICKET_LABEL):
-            pending_add = await self._store.has_pending_outbox(
+            pending_add = had_pending_write or await self._store.has_pending_outbox(
                 ticket.guild_id,
                 ticket.repository_id,
                 ticket.pr_number,
@@ -555,7 +840,7 @@ class GitHubSyncService:
                 await self._finish_ticket_from_github(ticket)
                 return None
 
-        pending_teams = await self._store.has_pending_outbox(
+        pending_teams = had_pending_write or await self._store.has_pending_outbox(
             ticket.guild_id,
             ticket.repository_id,
             ticket.pr_number,
@@ -566,9 +851,9 @@ class GitHubSyncService:
             new_team_display = ticket.team_display
         else:
             guild_teams = await self._store.list_teams(ticket.guild_id)
-            matched = match_active_review_teams(snapshot.requested_teams, guild_teams)
-            new_team_ids = tuple(team.team_id for team in matched)
-            new_team_display = ", ".join(team.name for team in matched)
+            new_team_ids, new_team_display = _resolve_synced_teams(
+                ticket, snapshot, guild_teams, timeline_events
+            )
 
         new_title = snapshot.title.strip() or ticket.pr_title
         if (
@@ -591,53 +876,6 @@ class GitHubSyncService:
             return refreshed
         return ticket
 
-    async def _sync_ticket_timeline(
-        self,
-        ticket: Ticket,
-        *,
-        owner: str,
-        repo: str,
-        snapshot: PullRequestSnapshot | None,
-        pr_etag: str | None,
-        sync_state: PullRequestSyncState | None,
-    ) -> tuple[str | None, str | None, tuple[TimelineEvent, ...] | None]:
-        pending_assignee = await self._store.has_pending_outbox(
-            ticket.guild_id,
-            ticket.repository_id,
-            ticket.pr_number,
-            (GitHubOutboxOperation.ADD_ASSIGNEE, GitHubOutboxOperation.REMOVE_ASSIGNEE),
-        )
-        timeline_etag = sync_state.timeline_etag if sync_state is not None else None
-        if pending_assignee:
-            return pr_etag, timeline_etag, None
-
-        seen_event_ids = set(sync_state.last_event_ids) if sync_state is not None else set()
-        tl_result = await self._client.list_issue_timeline(
-            owner, repo, ticket.pr_number, etag=timeline_etag
-        )
-        timeline_etag = tl_result.etag
-        timeline_events: tuple[TimelineEvent, ...] | None = None
-        if tl_result.modified:
-            timeline_events = tl_result.value or ()
-            if snapshot is None and timeline_events:
-                fresh_pr = await self._client.get_pull_request(
-                    owner, repo, ticket.pr_number
-                )
-                snapshot = fresh_pr.value
-                pr_etag = fresh_pr.etag
-                if snapshot is None or not snapshot.is_open or snapshot.draft:
-                    await self._finish_ticket_from_github(ticket)
-                    return None, None, None
-
-        if snapshot is not None or timeline_events is not None:
-            await self._reconcile_assignments_and_reviews(
-                ticket,
-                snapshot=snapshot,
-                timeline_events=timeline_events or (),
-                seen_event_ids=seen_event_ids,
-            )
-        return pr_etag, timeline_etag, timeline_events
-
     async def _reconcile_assignments_and_reviews(
         self,
         ticket: Ticket,
@@ -645,8 +883,14 @@ class GitHubSyncService:
         snapshot: PullRequestSnapshot | None,
         timeline_events: Sequence[TimelineEvent],
         seen_event_ids: set[str],
+        observed_assignees: frozenset[int],
     ) -> None:
-        current = await self._reconcile_claimed_assignee(ticket, snapshot)
+        current = await self._reconcile_claimed_assignee(
+            ticket,
+            snapshot=snapshot,
+            timeline_events=timeline_events,
+            observed_assignees=observed_assignees,
+        )
         if current is None or current.state is not TicketState.OPEN:
             return
         if snapshot is not None and snapshot.assignees and await self._claim_first_eligible_assignee(
@@ -663,14 +907,19 @@ class GitHubSyncService:
     async def _reconcile_claimed_assignee(
         self,
         ticket: Ticket,
+        *,
         snapshot: PullRequestSnapshot | None,
+        timeline_events: Sequence[TimelineEvent],
+        observed_assignees: frozenset[int],
     ) -> Ticket | None:
         if ticket.state is not TicketState.CLAIMED or ticket.assignee_id is None:
             return ticket
         if snapshot is None:
             return None
         profile = await self._store.get_profile(ticket.guild_id, ticket.assignee_id)
-        if profile is None or (profile.github_user_id is None and not profile.github_username):
+        if profile is None or (
+            profile.github_user_id is None and not profile.github_username
+        ):
             return None
         still_assigned = any(
             (
@@ -683,15 +932,24 @@ class GitHubSyncService:
             )
             for assignee in snapshot.assignees
         )
-        if still_assigned:
+        was_observed = (
+            profile.github_user_id is not None
+            and profile.github_user_id in observed_assignees
+        )
+        explicitly_unassigned = _user_explicitly_unassigned(
+            github_user_id=profile.github_user_id,
+            github_username=profile.github_username,
+            since=ticket.updated_at,
+            timeline_events=timeline_events,
+        )
+        if still_assigned or (not was_observed and not explicitly_unassigned):
             return None
+
         result = await self._coordinator.unassign_from_github(
             ticket.ticket_id,
             expected_assignee_id=ticket.assignee_id,
         )
-        if not result.success:
-            return None
-        return await self._store.get_ticket(ticket.ticket_id)
+        return await self._store.get_ticket(ticket.ticket_id) if result.success else None
 
     async def _claim_from_recent_reviews(
         self,
@@ -704,6 +962,7 @@ class GitHubSyncService:
         for event in sorted(timeline_events, key=lambda item: (item.occurred_at, item.event_id)):
             if (
                 event.kind != "reviewed"
+                or event.actor is None
                 or event.event_id in seen_event_ids
                 or event.review_state not in _CLAIMING_REVIEW_STATES
                 or event.occurred_at < ticket.created_at
@@ -774,7 +1033,6 @@ class GitHubSyncService:
 
     async def _finish_ticket_from_github(self, ticket: Ticket) -> None:
         result = await self._coordinator.finish_from_github(ticket.ticket_id)
-        await self._store.delete_pr_sync_state(ticket.repository_id, ticket.pr_number)
         if result.finished_ticket is not None and self._on_ticket_finished is not None:
             await self._on_ticket_finished(result.finished_ticket)
 
@@ -799,13 +1057,12 @@ class GitHubSyncService:
                 continue
             if next_due is None:
                 await self._outbox_wake.wait()
-            else:
-                delay = max(0.0, (next_due - self._clock()).total_seconds())
-                if delay > 0:
-                    try:
-                        await asyncio.wait_for(self._outbox_wake.wait(), timeout=delay)
-                    except asyncio.TimeoutError:
-                        pass
+                continue
+            delay = max(0.0, (next_due - self._clock()).total_seconds())
+            try:
+                await asyncio.wait_for(self._outbox_wake.wait(), timeout=delay)
+            except asyncio.TimeoutError:
+                pass
 
     async def _team_sync_loop(self) -> None:
         while not self._stopping:
@@ -816,50 +1073,44 @@ class GitHubSyncService:
             except Exception as error:
                 log.exception("GitHub Tickets team sync loop failed")
                 await self._support.report_global_error(
-                    source="GitHubTickets", action="sync GitHub teams", error=error
+                    source="GitHubTickets", action="GitHub team sync loop", error=error
                 )
-            await asyncio.sleep(min(3600.0, self._team_sync_seconds))
+            await asyncio.sleep(min(3600.0, max(60.0, self._team_sync_seconds / 24)))
 
     async def _search_poll_loop(self) -> None:
-        await asyncio.sleep(5)
         while not self._stopping:
-            delay = self._search_poll_seconds
             try:
                 await self.poll_labeled_pull_requests_once()
             except asyncio.CancelledError:
                 raise
             except GitHubRequestError as error:
                 if error.rate_limited and error.retry_at is not None:
-                    delay = max(delay, (error.retry_at - self._clock()).total_seconds())
-                elif not error.retryable:
+                    delay = max(
+                        self._search_poll_seconds,
+                        (error.retry_at - self._clock()).total_seconds(),
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+                if not error.retryable:
                     await self._support.report_global_error(
-                        source="GitHubTickets", action="poll labeled pull requests", error=error
+                        source="GitHubTickets", action="GitHub discovery poll", error=error
                     )
             except Exception as error:
-                log.exception("GitHub Tickets search poll failed")
+                log.exception("GitHub Tickets discovery poll loop failed")
                 await self._support.report_global_error(
-                    source="GitHubTickets", action="poll labeled pull requests", error=error
+                    source="GitHubTickets", action="GitHub discovery poll", error=error
                 )
-            await asyncio.sleep(delay)
+            await asyncio.sleep(self._search_poll_seconds)
 
     async def _active_poll_loop(self) -> None:
-        await asyncio.sleep(10)
         while not self._stopping:
-            delay = self._active_poll_seconds
             try:
                 await self.poll_active_tickets_once()
             except asyncio.CancelledError:
                 raise
-            except GitHubRequestError as error:
-                if error.rate_limited and error.retry_at is not None:
-                    delay = max(delay, (error.retry_at - self._clock()).total_seconds())
-                elif not error.retryable:
-                    await self._support.report_global_error(
-                        source="GitHubTickets", action="poll active pull requests", error=error
-                    )
             except Exception as error:
-                log.exception("GitHub Tickets active ticket poll failed")
+                log.exception("GitHub Tickets active poll loop failed")
                 await self._support.report_global_error(
-                    source="GitHubTickets", action="poll active pull requests", error=error
+                    source="GitHubTickets", action="GitHub active poll", error=error
                 )
-            await asyncio.sleep(delay)
+            await asyncio.sleep(self._active_poll_seconds)

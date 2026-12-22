@@ -125,6 +125,7 @@
   "team.included": "Included review team: {team}",
   "team.not_found": "Synced review team not found",
   "team.parent_current": "Parent GitHub team: {parent_team}\nChange it with `{prefix}githubtickets team parent <slug>`",
+  "team.parent_not_found": "Parent GitHub team {parent_team} was not found in {organization}",
   "team.parent_set": "Parent GitHub team set to {parent_team}",
   "team.sync_failed": "Could not sync GitHub teams right now. Try again later",
   "team.synced": "Synced {count} review teams under {parent_team}",

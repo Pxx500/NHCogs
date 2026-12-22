@@ -522,9 +522,14 @@ class GitHubAppAndSyncTests(unittest.IsolatedAsyncioTestCase):
                 )
                 return gh.ConditionalResult(True, items, '"search-1"')
 
-            async def list_issue_timeline(self, owner, repo, number, *, etag=None):
+            async def list_issue_timeline(
+                self, owner, repo, number, *, etag=None, start_page=1
+            ):
+                del start_page
                 events = tuple(state["timeline"])
-                return gh.ConditionalResult(True, events, f'"tl-{len(events)}"')
+                return gh.ConditionalResult(
+                    True, events, f'"tl-{len(events)}"', last_page=1
+                )
 
             async def add_label(self, owner, repo, number, label):
                 state["calls"].append(("add_label", (owner, repo, number, label)))
@@ -552,6 +557,7 @@ class GitHubAppAndSyncTests(unittest.IsolatedAsyncioTestCase):
         async def get_candidates(_ticket):
             return ()
 
+        clock_box = [now]
         coordinator = mods.coordinator.TicketCoordinator(
             store,
             FakeProjection(),
@@ -560,7 +566,7 @@ class GitHubAppAndSyncTests(unittest.IsolatedAsyncioTestCase):
             get_candidates=get_candidates,
             wake_deadlines=lambda: None,
             get_github_client=lambda: client,
-            clock=lambda: now,
+            clock=lambda: clock_box[0],
         )
         sync_service = mods.github_sync.GitHubSyncService(
             store,
@@ -570,8 +576,9 @@ class GitHubAppAndSyncTests(unittest.IsolatedAsyncioTestCase):
             get_guild_ids=lambda: (1,),
             get_settings=get_settings,
             is_eligible_member=lambda gid, uid: uid in {101, 102, 103},
-            clock=lambda: now,
+            clock=lambda: clock_box[0],
         )
+        state["clock"] = clock_box
         return store, coordinator, sync_service, state
 
     async def test_bidirectional_sync_timeline_ordering_and_review_claim(self):
@@ -695,6 +702,12 @@ class GitHubAppAndSyncTests(unittest.IsolatedAsyncioTestCase):
                         state["calls"],
                     )
 
+                    # Short tombstone still blocks stale-index resurrection right after removal.
+                    await sync_service.poll_labeled_pull_requests_once()
+                    self.assertIsNone(await store.get_active_ticket_by_pr(1, 77, 99))
+
+                    # After the tombstone expires, re-adding discord-ticket creates a new ticket.
+                    state["clock"][0] += timedelta(minutes=3)
                     await sync_service.poll_labeled_pull_requests_once()
                     recreated = await store.get_active_ticket_by_pr(1, 77, 99)
                     assert recreated is not None

@@ -1,0 +1,724 @@
+from __future__ import annotations
+
+import tempfile
+import unittest
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+
+from tests.githubtickets_loader import isolated_githubtickets_modules
+
+
+def _generate_rsa_pem() -> bytes:
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    return key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    )
+
+
+class FakeSupport:
+    def __init__(self) -> None:
+        self.operational_errors: list[dict[str, object]] = []
+        self.global_errors: list[dict[str, object]] = []
+
+    async def report_operational_error(self, **kwargs):
+        self.operational_errors.append(kwargs)
+
+    async def report_global_error(self, **kwargs):
+        self.global_errors.append(kwargs)
+
+    def schedule_error(self, **kwargs):
+        self.global_errors.append(kwargs)
+
+
+class FakeProjection:
+    def __init__(
+        self,
+        *,
+        fail_once_on_thread: bool = False,
+        missing_on_edit: bool = False,
+        not_found_exc=RuntimeError,
+    ):
+        self.next_msg = 100
+        self.next_thread = 200
+        self.fail_once_on_thread = fail_once_on_thread
+        self.missing_on_edit = missing_on_edit
+        self._not_found_exc = not_found_exc
+        self.deleted_messages: list[int] = []
+        self.deleted_threads: list[int] = []
+
+    async def send_ticket(self, ticket, *, reviewer_github=None):
+        del ticket, reviewer_github
+        self.next_msg += 1
+        return self.next_msg
+
+    async def create_thread(self, ticket, message_id):
+        del ticket, message_id
+        if self.fail_once_on_thread:
+            self.fail_once_on_thread = False
+            raise RuntimeError("transient Discord thread failure")
+        self.next_thread += 1
+        return self.next_thread
+
+    async def find_ticket_message(self, ticket):
+        return ticket.message_id
+
+    async def find_ticket_thread(self, ticket):
+        return ticket.thread_id
+
+    async def edit_ticket(self, ticket, *, reviewer_github=None):
+        del ticket, reviewer_github
+        if self.missing_on_edit:
+            raise self._not_found_exc("deleted")
+
+    async def delete_message(self, channel_id, message_id):
+        del channel_id
+        self.deleted_messages.append(message_id)
+
+    async def delete_thread(self, thread_id):
+        self.deleted_threads.append(thread_id)
+
+    async def ping_reviewer(self, thread_id, target_user_id, automatic):
+        del thread_id, target_user_id, automatic
+
+
+class StatefulGitHubClient:
+    """Stateful fake GitHub supporting ETags, multi-page timelines, and scripted errors."""
+
+    organization = "GTNewHorizons"
+
+    def __init__(self, mods, snapshot):
+        self._gh = mods.github_app
+        self.snapshot = snapshot
+        self.pr_version = 1
+        self.timeline: list[object] = []
+        self.org_teams: list[object] = []
+        self.team_members: dict[str, list[object]] = {}
+        self.scripted_errors: dict[str, list[Exception]] = {}
+        self.on_get_pr = None
+        self.calls: list[tuple[str, object]] = []
+
+    def _pop_error(self, op: str) -> None:
+        queue = self.scripted_errors.get(op)
+        if queue:
+            raise queue.pop(0)
+
+    def bump_pr(self, **changes) -> None:
+        self.pr_version += 1
+        self.snapshot = replace(self.snapshot, etag=f'"pr-{self.pr_version}"', **changes)
+
+    async def list_org_teams(self):
+        self._pop_error("list_org_teams")
+        return tuple(self.org_teams)
+
+    async def list_team_members(self, slug: str):
+        self._pop_error("list_team_members")
+        return tuple(self.team_members.get(slug, ()))
+
+    async def get_pull_request(self, owner, repo, number, *, etag=None):
+        del owner, repo, number
+        self._pop_error("get_pull_request")
+        if self.on_get_pr is not None:
+            await self.on_get_pr()
+        if etag is not None and etag == self.snapshot.etag:
+            return self._gh.ConditionalResult(False, None, etag)
+        return self._gh.ConditionalResult(True, self.snapshot, self.snapshot.etag)
+
+    async def search_labeled_pull_requests(self, label, *, etag=None):
+        del etag
+        self._pop_error("search")
+        items = (
+            (
+                self._gh.SearchPullRequestItem(
+                    repository_full_name=self.snapshot.repository_full_name,
+                    pr_number=self.snapshot.pr_number,
+                    url=self.snapshot.url,
+                    title=self.snapshot.title,
+                    draft=self.snapshot.draft,
+                    updated_at=self.snapshot.updated_at,
+                    labels=self.snapshot.labels,
+                ),
+            )
+            if self.snapshot.has_label(label)
+            else ()
+        )
+        return self._gh.ConditionalResult(True, items, None)
+
+    async def list_issue_timeline(self, owner, repo, number, *, etag=None, start_page=1):
+        del owner, repo, number
+        self._pop_error("timeline")
+        page = max(1, start_page)
+        page_size = 100
+        start_idx = (page - 1) * page_size
+        first_slice = self.timeline[start_idx : start_idx + page_size]
+        first_etag = f'"tl-p{page}-n{len(first_slice)}"'
+        if etag is not None and etag == first_etag:
+            return self._gh.ConditionalResult(False, None, etag, last_page=page)
+        collected = []
+        last_page = page
+        last_etag = first_etag
+        while True:
+            idx = (page - 1) * page_size
+            batch = self.timeline[idx : idx + page_size]
+            last_page = page
+            last_etag = f'"tl-p{page}-n{len(batch)}"'
+            collected.extend(batch)
+            if len(batch) < page_size:
+                break
+            page += 1
+        return self._gh.ConditionalResult(
+            True, tuple(collected), last_etag, last_page=last_page
+        )
+
+    async def add_label(self, owner, repo, number, label):
+        del owner, repo, number
+        self.calls.append(("add_label", label))
+        self._pop_error("add_label")
+        if not self.snapshot.has_label(label):
+            self.bump_pr(labels=(*self.snapshot.labels, label))
+
+    async def remove_label(self, owner, repo, number, label):
+        del owner, repo, number
+        self.calls.append(("remove_label", label))
+        self._pop_error("remove_label")
+        remaining = tuple(x for x in self.snapshot.labels if x.casefold() != label.casefold())
+        self.bump_pr(labels=remaining)
+
+    async def request_team_reviewers(self, owner, repo, number, slugs):
+        del owner, repo, number
+        self.calls.append(("request_teams", tuple(slugs)))
+        self._pop_error("request_teams")
+
+    async def add_assignee(self, owner, repo, number, login):
+        del owner, repo, number
+        self.calls.append(("add_assignee", login))
+        self._pop_error("add_assignee")
+        existing = list(self.snapshot.assignees)
+        if not any(u.login.casefold() == login.casefold() for u in existing):
+            existing.append(self._gh.GitHubUser(801 if login == "DevA" else 802, login))
+            self.bump_pr(assignees=tuple(existing))
+
+    async def remove_assignee(self, owner, repo, number, login):
+        del owner, repo, number
+        self.calls.append(("remove_assignee", login))
+        self._pop_error("remove_assignee")
+        remaining = tuple(
+            u for u in self.snapshot.assignees if u.login.casefold() != login.casefold()
+        )
+        self.bump_pr(assignees=remaining)
+
+
+class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
+    async def _make_env(self, mods, data_path: Path, now: datetime, *, guilds=(1,), projection=None):
+        gh = mods.github_app
+        store = mods.store.GitHubTicketsStore(data_path / "tickets.sqlite")
+        store.open()
+        await store.initialize()
+        team_ae2 = gh.GitHubTeam(50, "ae2-review", "AE2 Review", 1)
+        team_leads = gh.GitHubTeam(51, "game-balance-leads", "Game Balance Leads", 1)
+        for gid in guilds:
+            await store.sync_teams(
+                gid,
+                [
+                    (team_ae2, [gh.GitHubUser(801, "DevA"), gh.GitHubUser(802, "DevB")]),
+                    (team_leads, [gh.GitHubUser(809, "Lead")]),
+                ],
+                now,
+            )
+            await store.save_profile(
+                guild_id=gid,
+                user_id=101,
+                github_user_id=801,
+                github_username="DevA",
+                automatic_pings=True,
+                updated_at=now,
+            )
+            await store.save_profile(
+                guild_id=gid,
+                user_id=102,
+                github_user_id=802,
+                github_username="DevB",
+                automatic_pings=True,
+                updated_at=now,
+            )
+        snapshot = gh.PullRequestSnapshot(
+            repository_id=77,
+            pr_number=99,
+            github_pr_id=9900,
+            repository_full_name="GTNewHorizons/Applied-Energistics-2-NH",
+            title="Optimize crafting",
+            url="https://github.com/GTNewHorizons/Applied-Energistics-2-NH/pull/99",
+            state="open",
+            draft=False,
+            merged=False,
+            author=gh.GitHubUser(803, "AuthorDev"),
+            updated_at=now,
+            labels=(),
+            assignees=(),
+            requested_teams=(team_ae2,),
+            etag='"pr-1"',
+        )
+        client = StatefulGitHubClient(mods, snapshot)
+        client.org_teams = [
+            gh.GitHubTeam(1, "developers", "Developers", None),
+            team_ae2,
+            team_leads,
+        ]
+        client.team_members = {
+            "ae2-review": [gh.GitHubUser(801, "DevA"), gh.GitHubUser(802, "DevB")],
+            "game-balance-leads": [gh.GitHubUser(809, "Lead")],
+        }
+        clock_box = [now]
+        support = FakeSupport()
+        guild_settings = mods.settings.GuildSettings.from_mapping(
+            {"ticket_channel_id": 500, "volunteer_seconds": 7200, "protection_seconds": 10}
+        )
+
+        async def get_settings(_gid):
+            return guild_settings
+
+        async def get_candidates(_ticket):
+            return ()
+
+        coordinator = mods.coordinator.TicketCoordinator(
+            store,
+            projection or FakeProjection(),
+            support=support,
+            get_settings=get_settings,
+            get_candidates=get_candidates,
+            wake_deadlines=lambda: None,
+            get_github_client=lambda: client,
+            clock=lambda: clock_box[0],
+        )
+        sync = mods.github_sync.GitHubSyncService(
+            store,
+            client,
+            coordinator,
+            support=support,
+            get_guild_ids=lambda: guilds,
+            get_settings=get_settings,
+            is_eligible_member=lambda _gid, uid: uid in {101, 102, 103, 104},
+            clock=lambda: clock_box[0],
+        )
+        return store, client, coordinator, sync, support, clock_box
+
+    async def test_h1_outbox_permanent_failure_guard_and_infinite_retry(self):
+        now = datetime(2026, 12, 22, 3, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            with isolated_githubtickets_modules(Path(tmp)) as mods:
+                gh = mods.github_app
+                store, client, coordinator, sync, support, clock = await self._make_env(
+                    mods, Path(tmp), now
+                )
+                try:
+                    # Ambiguous 403 without Retry-After is treated as rate limit >= 60s.
+                    err_403 = gh._response_error("add label", 403, {}, now, error_payload={"message": "You have exceeded a secondary rate limit"})
+                    self.assertTrue(err_403.rate_limited)
+                    self.assertTrue(err_403.retryable)
+                    self.assertGreaterEqual(err_403.retry_at, now + timedelta(seconds=60))
+
+                    perm_403 = gh._response_error(
+                        "remove label",
+                        403,
+                        {},
+                        now,
+                        error_payload={"message": "Resource not accessible by integration"},
+                    )
+                    self.assertFalse(perm_403.retryable)
+
+                    # Ticket created via GitHub, finished on Discord, REMOVE_LABEL permanently 403s ->
+                    # row stays in failed status as anti-resurrection guard!
+                    client.bump_pr(labels=("discord-ticket",))
+                    await sync.poll_labeled_pull_requests_once()
+                    ticket = await store.get_active_ticket_by_pr(1, 77, 99)
+                    assert ticket is not None
+
+                    client.scripted_errors["remove_label"] = [perm_403]
+                    actor = mods.coordinator.TicketActor(101, True, True)
+                    await coordinator.mark_finished(ticket.ticket_id, actor)
+                    await sync.drain_outbox_once()
+
+                    self.assertEqual(len(support.operational_errors), 1)
+                    # Discovery MUST NOT resurrect because failed REMOVE_LABEL still guards!
+                    await sync.poll_labeled_pull_requests_once()
+                    self.assertIsNone(await store.get_active_ticket_by_pr(1, 77, 99))
+
+                    # Transient errors keep retrying past 8 attempts without dropping the row.
+                    await store.enqueue_outbox(
+                        guild_id=1,
+                        repository_id=77,
+                        pr_number=99,
+                        repository_full_name=client.snapshot.repository_full_name,
+                        operation=mods.models.GitHubOutboxOperation.ADD_LABEL,
+                        payload="discord-ticket",
+                        now=clock[0],
+                    )
+                    for _ in range(10):
+                        client.scripted_errors["add_label"] = [
+                            gh.GitHubRequestError("add label", 502, retryable=True)
+                        ]
+                        await sync.drain_outbox_once()
+                        clock[0] += timedelta(minutes=10)
+                    due = await store.list_due_outbox(clock[0])
+                    self.assertEqual(len(due), 1)
+                    self.assertEqual(due[0].attempts, 10)
+                finally:
+                    store.close()
+
+    async def test_h2_missing_github_assignee_never_reverts_claim_unless_unassigned(self):
+        now = datetime(2026, 12, 22, 3, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            with isolated_githubtickets_modules(Path(tmp)) as mods:
+                gh = mods.github_app
+                store, client, coordinator, sync, _support, clock = await self._make_env(
+                    mods, Path(tmp), now
+                )
+                try:
+                    client.bump_pr(labels=("discord-ticket",))
+                    await sync.poll_labeled_pull_requests_once()
+                    ticket = await store.get_active_ticket_by_pr(1, 77, 99)
+                    assert ticket is not None
+
+                    # Case 1: DevA claims, GitHub rejects assignment (unassignable contributor).
+                    client.scripted_errors["add_assignee"] = [gh.GitHubAssigneeUnavailable("DevA")]
+                    await coordinator.claim(ticket.ticket_id, mods.coordinator.TicketActor(101, True, False))
+                    await sync.drain_outbox_once()
+
+                    # PR changes on GitHub (title edit); DevA is NOT in assignees -> MUST stay claimed!
+                    client.bump_pr(title="Optimize crafting v2")
+                    await sync.poll_active_tickets_once()
+                    still = await store.get_ticket(ticket.ticket_id)
+                    assert still is not None
+                    self.assertEqual(still.state, mods.models.TicketState.CLAIMED)
+                    self.assertEqual(still.assignee_id, 101)
+
+                    # Case 2: Once DevA IS observed on GitHub and later removed, Discord DOES unassign.
+                    client.bump_pr(assignees=(gh.GitHubUser(801, "DevA"),))
+                    await sync.poll_active_tickets_once()
+                    client.bump_pr(assignees=())
+                    clock[0] += timedelta(minutes=1)
+                    await sync.poll_active_tickets_once()
+                    reopened = await store.get_ticket(ticket.ticket_id)
+                    assert reopened is not None
+                    self.assertEqual(reopened.state, mods.models.TicketState.OPEN)
+                    self.assertIsNone(reopened.assignee_id)
+                finally:
+                    store.close()
+
+    async def test_h3_multipage_timeline_catches_review_past_100_events(self):
+        now = datetime(2026, 12, 22, 3, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            with isolated_githubtickets_modules(Path(tmp)) as mods:
+                gh = mods.github_app
+                store, client, _coordinator, sync, _support, _clock = await self._make_env(
+                    mods, Path(tmp), now
+                )
+                try:
+                    # Pre-fill 102 timeline events (page 1 full + 2 events on page 2).
+                    for idx in range(102):
+                        client.timeline.append(
+                            gh.TimelineEvent(
+                                kind="reviewed",
+                                actor=gh.GitHubUser(999, "Commenter"),
+                                occurred_at=now - timedelta(hours=2) + timedelta(seconds=idx),
+                                event_id=f"old-{idx}",
+                                review_state="commented",
+                            )
+                        )
+                    client.bump_pr(labels=("discord-ticket",))
+                    await sync.poll_labeled_pull_requests_once()
+                    ticket = await store.get_active_ticket_by_pr(1, 77, 99)
+                    assert ticket is not None
+
+                    state = await store.get_pr_sync_state(1, 77, 99)
+                    assert state is not None
+                    self.assertEqual(state.timeline_page, 2)
+
+                    # Event #103 (DevB Approve) lands on page 2 -> detected immediately!
+                    client.timeline.append(
+                        gh.TimelineEvent(
+                            kind="reviewed",
+                            actor=gh.GitHubUser(802, "DevB"),
+                            occurred_at=now + timedelta(minutes=5),
+                            event_id="approve-103",
+                            review_state="approved",
+                        )
+                    )
+                    await sync.poll_active_tickets_once()
+                    updated = await store.get_ticket(ticket.ticket_id)
+                    assert updated is not None
+                    self.assertEqual(updated.state, mods.models.TicketState.CLAIMED)
+                    self.assertEqual(updated.assignee_id, 102)
+                finally:
+                    store.close()
+
+    async def test_h4_missing_parent_preserves_teams_and_exclusions_and_m8_quotes(self):
+        now = datetime(2026, 12, 22, 3, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            with isolated_githubtickets_modules(Path(tmp)) as mods:
+                store, client, _coord, sync, _support, _clock = await self._make_env(
+                    mods, Path(tmp), now
+                )
+                try:
+                    await store.set_team_excluded(1, 51, True)
+                    with self.assertRaises(mods.github_app.ParentTeamNotFoundError):
+                        await sync.sync_guild_teams(1, parent_slug="nonexistent-typo")
+                    # Teams and exclusions stay intact!
+                    all_teams = await store.list_teams(1, include_excluded=True)
+                    self.assertEqual({t.team_id for t in all_teams}, {50, 51})
+                    self.assertEqual([t.team_id for t in await store.list_teams(1)], [50])
+
+                    # Even if team 51 temporarily vanishes and comes back, exclusion persists!
+                    await store.sync_teams(1, [(client.org_teams[1], [])], now + timedelta(hours=1))
+                    await store.sync_teams(
+                        1,
+                        [(client.org_teams[1], []), (client.org_teams[2], [])],
+                        now + timedelta(hours=2),
+                    )
+                    self.assertEqual([t.team_id for t in await store.list_teams(1)], [50])
+
+                    # M8: quoted team name matches in _find_synced_team.
+                    cog = mods.githubtickets.GitHubTickets(SimpleNamespace(), FakeSupport())
+                    cog.store = store
+                    matched = await cog._find_synced_team(1, '"Game Balance Leads"')
+                    assert matched is not None
+                    self.assertEqual(matched.team_id, 51)
+                finally:
+                    store.close()
+
+    async def test_h5_creation_recovery_projection_not_found_and_m1_recreate(self):
+        now = datetime(2026, 12, 22, 3, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            with isolated_githubtickets_modules(Path(tmp)) as mods:
+                projection = FakeProjection(
+                    fail_once_on_thread=True,
+                    not_found_exc=mods.projection.ProjectionNotFound,
+                )
+                store, client, coordinator, sync, _support, _clock = await self._make_env(
+                    mods, Path(tmp), now, projection=projection
+                )
+                try:
+                    actor = mods.coordinator.TicketActor(101, True, False)
+                    # Creation fails on thread -> stays CREATING with pending_github_sync.
+                    # Make discard leave row in CREATING by failing delete_message once.
+                    orig_del = projection.delete_message
+                    projection.delete_message = mock.AsyncMock(side_effect=RuntimeError("boom"))
+                    res = await coordinator.create_ticket(
+                        mods.coordinator.TicketRequest(
+                            guild_id=1,
+                            pr_url=client.snapshot.url,
+                            routing_mode=mods.models.RoutingMode.AUTOMATIC,
+                            direct_target_id=None,
+                            team_ids=(),
+                        ),
+                        actor,
+                    )
+                    self.assertFalse(res.success)
+                    projection.delete_message = orig_del
+
+                    creating = await store.get_active_ticket_by_pr(1, 77, 99)
+                    assert creating is not None
+                    self.assertEqual(creating.state, mods.models.TicketState.CREATING)
+
+                    # Recovery activates ticket AND atomically enqueues ADD_LABEL!
+                    rec = await coordinator.recover_projection_cleanup(creating.ticket_id)
+                    self.assertTrue(rec.success)
+                    self.assertTrue(
+                        await store.has_pending_outbox(
+                            1, 77, 99, (mods.models.GitHubOutboxOperation.ADD_LABEL,)
+                        )
+                    )
+                    await sync.drain_outbox_once()
+                    self.assertTrue(client.snapshot.has_label("discord-ticket"))
+
+                    # ProjectionNotFound during edit atomically enqueues REMOVE_LABEL!
+                    projection.missing_on_edit = True
+                    await coordinator.claim(creating.ticket_id, mods.coordinator.TicketActor(102, True, False))
+                    self.assertTrue(
+                        await store.has_pending_outbox(
+                            1, 77, 99, (mods.models.GitHubOutboxOperation.REMOVE_LABEL,)
+                        )
+                    )
+
+                    # M1: Recreating while REMOVE_LABEL is pending cancels REMOVE_LABEL and queues ADD_LABEL!
+                    projection.missing_on_edit = False
+                    recreate = await coordinator.create_ticket(
+                        mods.coordinator.TicketRequest(
+                            guild_id=1,
+                            pr_url=client.snapshot.url,
+                            routing_mode=mods.models.RoutingMode.AUTOMATIC,
+                            direct_target_id=None,
+                            team_ids=(),
+                        ),
+                        actor,
+                    )
+                    self.assertTrue(recreate.success)
+                    self.assertFalse(
+                        await store.has_pending_outbox(
+                            1, 77, 99, (mods.models.GitHubOutboxOperation.REMOVE_LABEL,)
+                        )
+                    )
+                    self.assertTrue(
+                        await store.has_pending_outbox(
+                            1, 77, 99, (mods.models.GitHubOutboxOperation.ADD_LABEL,)
+                        )
+                    )
+                finally:
+                    store.close()
+
+    async def test_m2_m3_m4_m5_m6_m10_m11_regressions(self):
+        now = datetime(2026, 12, 22, 3, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            with isolated_githubtickets_modules(Path(tmp)) as mods:
+                gh = mods.github_app
+                store, client, coordinator, sync, _support, _clock = await self._make_env(
+                    mods, Path(tmp), now, guilds=(1, 2)
+                )
+                try:
+                    # M10: PR title brackets & markdown escaped in linked title.
+                    rendered = mods.presentation.ticket_message(
+                        title="Fix [click](https://evil.test) **now**",
+                        url=client.snapshot.url,
+                        author_mention="<@101>",
+                    )
+                    self.assertIn(r"\[click\](https://evil.test) \*\*now\*\*", rendered)
+
+                    # M5: Recycled GitHub login never matches a profile bound to a different github_user_id.
+                    self.assertIsNone(
+                        await store.find_profile_by_github_user(
+                            1, github_user_id=99999, github_login="DevA"
+                        )
+                    )
+
+                    # M4: Two guilds share one PR and both receive title updates.
+                    client.bump_pr(labels=("discord-ticket",))
+                    await sync.poll_labeled_pull_requests_once()
+                    t1 = await store.get_active_ticket_by_pr(1, 77, 99)
+                    t2 = await store.get_active_ticket_by_pr(2, 77, 99)
+                    assert t1 is not None and t2 is not None
+                    client.bump_pr(title="Shared PR updated")
+                    await sync.poll_active_tickets_once()
+                    self.assertEqual((await store.get_ticket(t1.ticket_id)).pr_title, "Shared PR updated")
+                    self.assertEqual((await store.get_ticket(t2.ticket_id)).pr_title, "Shared PR updated")
+
+                    # M2: GitHub dropping requested_teams after a comment review preserves ticket teams!
+                    client.bump_pr(requested_teams=())
+                    await sync.poll_active_tickets_once()
+                    self.assertEqual((await store.get_ticket(t1.ticket_id)).team_ids, (50,))
+
+                    # Explicit review_request_removed timeline event DOES remove the team.
+                    client.timeline.append(
+                        gh.TimelineEvent(
+                            kind="review_request_removed",
+                            actor=None,
+                            occurred_at=now + timedelta(minutes=2),
+                            event_id="rm-team-50",
+                            team=client.org_teams[1],
+                        )
+                    )
+                    await sync.poll_active_tickets_once()
+                    self.assertEqual((await store.get_ticket(t1.ticket_id)).team_ids, ())
+
+                    # M11: Re-adding a team later grants full volunteer window.
+                    client.bump_pr(requested_teams=(client.org_teams[1],))
+                    await sync.poll_active_tickets_once()
+                    refreshed = await store.get_ticket(t1.ticket_id)
+                    assert refreshed is not None and refreshed.next_action_at is not None
+                    self.assertGreaterEqual(refreshed.next_action_at, now + timedelta(seconds=7200))
+
+                    # M3: Label removal detected even via timeline fallback PR fetch!
+                    client.snapshot = replace(client.snapshot, labels=())
+                    client.timeline.append(
+                        gh.TimelineEvent(
+                            kind="reviewed",
+                            actor=gh.GitHubUser(999, "Other"),
+                            occurred_at=now + timedelta(minutes=3),
+                            event_id="note-1",
+                            review_state="commented",
+                        )
+                    )
+                    await sync.poll_active_tickets_once()
+                    self.assertIsNone(await store.get_active_ticket_by_pr(1, 77, 99))
+                    self.assertIsNone(await store.get_active_ticket_by_pr(2, 77, 99))
+                finally:
+                    store.close()
+
+    async def test_m9_unchanged_username_toggles_pings_and_m12_token_reload(self):
+        now = datetime(2026, 12, 22, 3, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            data_path = Path(tmp)
+            with isolated_githubtickets_modules(data_path) as mods:
+                store = mods.store.GitHubTicketsStore(data_path / "tickets.sqlite")
+                store.open()
+                try:
+                    await store.initialize()
+                    saved = await store.save_profile(
+                        guild_id=1,
+                        user_id=101,
+                        github_user_id=801,
+                        github_username="DevA",
+                        automatic_pings=True,
+                        updated_at=now,
+                    )
+                    resolver = mock.AsyncMock(return_value=("unavailable", None))
+                    modal = mods.dashboard.EditProfileModal(
+                        store,
+                        FakeSupport(),
+                        guild_id=1,
+                        profile=saved,
+                        actor_factory=lambda _i: mods.coordinator.TicketActor(101, True, False),
+                        resolve_github_user=resolver,
+                        clock=lambda: now,
+                    )
+                    modal.github_username.value = "deva"
+                    modal.automatic_pings.value = False
+                    interaction = SimpleNamespace(
+                        user=SimpleNamespace(id=101),
+                        guild_id=1,
+                        response=mock.AsyncMock(),
+                        followup=SimpleNamespace(send=mock.AsyncMock()),
+                    )
+                    await modal.on_submit(interaction)
+                    resolver.assert_not_awaited()
+                    updated = await store.get_profile(1, 101)
+                    assert updated is not None
+                    self.assertFalse(updated.automatic_pings)
+                    self.assertEqual(updated.github_user_id, 801)
+                finally:
+                    store.close()
+
+                # M12: on_red_api_tokens_update attaches runtime and starts sync loops.
+                pem = _generate_rsa_pem()
+                (data_path / "secrets").mkdir(parents=True, exist_ok=True)
+                (data_path / "secrets" / "github-app.pem").write_bytes(pem)
+                tokens = {
+                    "organization": "GTNewHorizons",
+                    "app_id": "123",
+                    "installation_id": "456",
+                }
+
+                class BotWithTokens:
+                    guilds = ()
+
+                    async def get_shared_api_tokens(self, service):
+                        return dict(tokens) if service == "githubtickets" else {}
+
+                cog = mods.githubtickets.GitHubTickets(BotWithTokens(), FakeSupport())
+                try:
+                    await cog.on_red_api_tokens_update("githubtickets", tokens)
+                    self.assertIsNotNone(cog._github_client)
+                    self.assertIsNotNone(cog._github_sync)
+                    self.assertTrue(bool(cog._github_sync._tasks))
+                finally:
+                    await cog.cog_unload()
+
+
+if __name__ == "__main__":
+    unittest.main()

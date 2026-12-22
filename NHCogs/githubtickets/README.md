@@ -61,7 +61,7 @@ Configure at least one participant role, the ticket channel, and the GitHub App 
 [p]githubtickets channel #github-tickets
 [p]githubtickets logchannel #github-ticket-logs
 [p]githubtickets team sync
-[p]githubtickets team exclude "Game Balance Leads"
+[p]githubtickets team exclude Game Balance Leads
 ```
 
 ## Upgrade note
@@ -243,7 +243,7 @@ All GitHub writes go through a durable SQLite outbox with automatic retry and ba
 
 ### Inbound sync (GitHub to Discord)
 
-The cog polls GitHub using conditional requests (`ETag` / `If-None-Match`) and respects rate-limit headers:
+The cog polls GitHub and respects rate-limit headers, using conditional requests (`ETag` / `If-None-Match`) for PR state and Issue Timeline checks:
 
 - **Labeled PR discovery (every 30 seconds)**: searches open non-draft PRs with the `discord-ticket` label in the organization and creates a Discord ticket automatically (using `Automatic` routing when matched review teams exist, or `No ping` otherwise). Requesting a team review without the `discord-ticket` label does not create a ticket.
 - **Active ticket sync (every 60 seconds)**: checks each active ticket's PR snapshot and issue timeline.

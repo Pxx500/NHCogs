@@ -20,7 +20,7 @@ from .github_app import (
     PullRequest,
     PullRequestSnapshot,
 )
-from .github_sync import TICKET_LABEL, match_active_review_teams
+from .github_sync import match_active_review_teams
 from .models import (
     DuplicateTicketError,
     GitHubOutboxOperation,
@@ -160,6 +160,15 @@ class TicketCoordinator:
             return TicketResult(False, team_resolution)
         effective_teams, teams_to_request = team_resolution
 
+        if direct_target_id is not None:
+            author_profile = await self._store.find_profile_by_github_user(
+                request.guild_id,
+                github_user_id=snapshot.author.user_id,
+                github_login=snapshot.author.login,
+            )
+            if author_profile is not None and author_profile.user_id == direct_target_id:
+                return TicketResult(False, SELF_REVIEW_DENIED)
+
         async with self._lifecycle_lock:
             existing_ticket = await self._store.get_active_ticket_by_pr(
                 request.guild_id, snapshot.repository_id, snapshot.pr_number
@@ -173,7 +182,7 @@ class TicketCoordinator:
                 teams=effective_teams,
                 routing_mode=request.routing_mode,
                 direct_target_id=direct_target_id,
-                queue_add_label=not snapshot.has_label(TICKET_LABEL),
+                queue_add_label=True,
                 teams_to_request=teams_to_request,
             )
 
@@ -333,6 +342,8 @@ class TicketCoordinator:
                     github_pr_id=snapshot.github_pr_id,
                     github_author_id=snapshot.author.user_id,
                     github_author_login=snapshot.author.login,
+                    queue_add_label=queue_add_label,
+                    teams_to_request=teams_to_request,
                 )
             )
         except DuplicateTicketError:
@@ -392,6 +403,7 @@ class TicketCoordinator:
 
         await self._store.save_pr_sync_state(
             PullRequestSyncState(
+                guild_id=guild_id,
                 repository_id=snapshot.repository_id,
                 pr_number=snapshot.pr_number,
                 pr_etag=snapshot.etag,
@@ -399,32 +411,13 @@ class TicketCoordinator:
                 last_timeline_at=now,
                 last_event_ids=(),
                 updated_at=now,
+                timeline_page=1,
+                observed_assignee_ids=tuple(
+                    sorted({assignee.user_id for assignee in snapshot.assignees})
+                ),
             )
         )
-        enqueued = False
-        if queue_add_label and snapshot.repository_id > 0 and snapshot.pr_number > 0:
-            await self._store.enqueue_outbox(
-                guild_id=guild_id,
-                repository_id=snapshot.repository_id,
-                pr_number=snapshot.pr_number,
-                repository_full_name=snapshot.repository_full_name,
-                operation=GitHubOutboxOperation.ADD_LABEL,
-                payload=TICKET_LABEL,
-                now=now,
-            )
-            enqueued = True
-        if teams_to_request and snapshot.repository_id > 0 and snapshot.pr_number > 0:
-            await self._store.enqueue_outbox(
-                guild_id=guild_id,
-                repository_id=snapshot.repository_id,
-                pr_number=snapshot.pr_number,
-                repository_full_name=snapshot.repository_full_name,
-                operation=GitHubOutboxOperation.REQUEST_TEAMS,
-                payload=list(teams_to_request),
-                now=now,
-            )
-            enqueued = True
-        if enqueued:
+        if (queue_add_label or teams_to_request) and snapshot.repository_id > 0 and snapshot.pr_number > 0:
             self._wake_outbox()
         if next_action_at is not None:
             self._wake_deadlines()
@@ -666,7 +659,11 @@ class TicketCoordinator:
                 protection_until = ticket.protection_until or (
                     now + timedelta(seconds=settings.protection_seconds)
                 )
-                schedule_at = max(now, protection_until)
+                if not ticket.team_ids:
+                    volunteer_until = now + timedelta(seconds=settings.volunteer_seconds)
+                    schedule_at = max(now, protection_until, volunteer_until)
+                else:
+                    schedule_at = max(now, protection_until)
             updated = await self._store.update_ticket_from_github(
                 ticket_id,
                 pr_title=pr_title,
@@ -690,26 +687,19 @@ class TicketCoordinator:
     ) -> TicketResult:
         ticket_id = ticket.ticket_id
         now = self._clock()
-        if not await self._begin_finishing(ticket_id, now):
+        if not await self._begin_finishing(
+            ticket_id,
+            now,
+            queue_remove_label=queue_remove_label,
+        ):
             return TicketResult(False, INACTIVE_TICKET)
-        if queue_remove_label and ticket.repository_id > 0 and ticket.pr_number > 0:
-            await self._store.enqueue_outbox(
-                guild_id=ticket.guild_id,
-                repository_id=ticket.repository_id,
-                pr_number=ticket.pr_number,
-                repository_full_name=ticket.repository_full_name,
-                operation=GitHubOutboxOperation.REMOVE_LABEL,
-                payload=TICKET_LABEL,
-                now=now,
-            )
-            self._wake_outbox()
-        if ticket.repository_id > 0 and ticket.pr_number > 0:
-            await self._store.delete_pr_sync_state(ticket.repository_id, ticket.pr_number)
         finishing = await self._store.get_ticket(ticket_id)
         if finishing is None:
             return TicketResult(True, finished_ticket=ticket)
         try:
-            await self._delete_remaining_projection(finishing)
+            await self._delete_remaining_projection(
+                finishing, queue_remove_label=queue_remove_label
+            )
         except Exception as error:
             await self._report_failure(finishing, "finish ticket cleanup", error)
             await self._defer_cleanup_retry(ticket_id)
@@ -787,17 +777,6 @@ class TicketCoordinator:
         thread_absent: bool = False,
     ) -> None:
         now = self._clock()
-        was_active = current.state in (TicketState.OPEN, TicketState.CLAIMED)
-        repo_info = (
-            (
-                current.guild_id,
-                current.repository_id,
-                current.pr_number,
-                current.repository_full_name,
-            )
-            if was_active and current.repository_id > 0 and current.pr_number > 0
-            else None
-        )
         if current.state in (
             TicketState.CREATING,
             TicketState.OPEN,
@@ -809,20 +788,9 @@ class TicketCoordinator:
                 now,
                 message_absent=message_absent,
                 thread_absent=thread_absent,
+                queue_remove_label=True,
             ):
                 return
-            if repo_info is not None:
-                await self._store.enqueue_outbox(
-                    guild_id=repo_info[0],
-                    repository_id=repo_info[1],
-                    pr_number=repo_info[2],
-                    repository_full_name=repo_info[3],
-                    operation=GitHubOutboxOperation.REMOVE_LABEL,
-                    payload=TICKET_LABEL,
-                    now=now,
-                )
-                await self._store.delete_pr_sync_state(repo_info[1], repo_info[2])
-                self._wake_outbox()
             refreshed = await self._store.get_ticket(current.ticket_id)
             if refreshed is None:
                 return
@@ -832,6 +800,7 @@ class TicketCoordinator:
                 current,
                 message_absent=message_absent,
                 thread_absent=thread_absent,
+                queue_remove_label=True,
             )
         except Exception:
             await self._defer_cleanup_retry(current.ticket_id)
@@ -889,12 +858,18 @@ class TicketCoordinator:
             ticket = await self._store.get_ticket(ticket_id)
             if ticket is None or ticket.author_id != author_id:
                 return None
-            return await self._commit_ticket_cleanup(
+            cleanup = await self._commit_ticket_cleanup(
                 ticket_id,
                 self._store.begin_authored_ticket_cleanup(
-                    ticket_id, author_id=author_id, updated_at=updated_at
+                    ticket_id,
+                    author_id=author_id,
+                    updated_at=updated_at,
+                    queue_remove_label=True,
                 ),
             )
+            if cleanup is not None:
+                self._wake_outbox()
+            return cleanup
 
     async def redact_user(
         self,
@@ -934,10 +909,14 @@ class TicketCoordinator:
                 cleanup = await self._commit_ticket_cleanup(
                     current.ticket_id,
                     self._store.begin_authored_ticket_cleanup(
-                        current.ticket_id, author_id=user_id, updated_at=updated_at
+                        current.ticket_id,
+                        author_id=user_id,
+                        updated_at=updated_at,
+                        queue_remove_label=True,
                     ),
                 )
                 if cleanup is not None:
+                    self._wake_outbox()
                     await self._recover_projection_cleanup_locked(cleanup.ticket_id)
             protection_until_by_guild = {}
             for guild_id in await self._store.user_reference_guild_ids(user_id):
@@ -1004,6 +983,7 @@ class TicketCoordinator:
             return TicketResult(False, ACTION_FAILED)
         if not activated:
             return TicketResult(False, ACTION_FAILED)
+        self._wake_outbox()
         if next_action_at is not None:
             self._wake_deadlines()
         return TicketResult(True)
@@ -1014,13 +994,18 @@ class TicketCoordinator:
         now: datetime,
     ) -> TicketResult:
         if not await self._begin_finishing(
-            ticket.ticket_id, now, message_absent=True
+            ticket.ticket_id,
+            now,
+            message_absent=True,
+            queue_remove_label=False,
         ):
             return TicketResult(False, INACTIVE_TICKET)
         finishing = await self._store.get_ticket(ticket.ticket_id)
         if finishing is None:
             return TicketResult(True)
-        await self._delete_remaining_projection(finishing)
+        await self._delete_remaining_projection(
+            finishing, message_absent=True, queue_remove_label=False
+        )
         return TicketResult(True)
 
     async def process_due(self, ticket_id: int) -> TicketResult:
@@ -1117,7 +1102,10 @@ class TicketCoordinator:
                 )
             except ProjectionNotFound:
                 if not await self._begin_finishing(
-                    ticket.ticket_id, now, thread_absent=True
+                    ticket.ticket_id,
+                    now,
+                    thread_absent=True,
+                    queue_remove_label=True,
                 ):
                     return TicketResult(False, INACTIVE_TICKET)
                 return await self._recover_projection_cleanup_locked(
@@ -1197,7 +1185,9 @@ class TicketCoordinator:
         now: datetime,
     ) -> TicketResult | None:
         if ticket.thread_id is None:
-            await self._delete_remaining_projection(ticket, thread_absent=True)
+            await self._delete_remaining_projection(
+                ticket, thread_absent=True, queue_remove_label=True
+            )
             return TicketResult(True)
         if reservation.automatic:
             response_seconds = await self._automatic_target_response_seconds(
@@ -1222,7 +1212,9 @@ class TicketCoordinator:
                 reservation.automatic,
             )
         except ProjectionNotFound:
-            await self._delete_remaining_projection(ticket, thread_absent=True)
+            await self._delete_remaining_projection(
+                ticket, thread_absent=True, queue_remove_label=True
+            )
             return TicketResult(True)
         except Exception as error:
             await self._report_failure(ticket, "ping reviewer", error)
@@ -1342,7 +1334,9 @@ class TicketCoordinator:
                 ticket, reviewer_github=await self._reviewer_github(ticket)
             )
         except ProjectionNotFound:
-            await self._delete_remaining_projection(ticket, message_absent=True)
+            await self._delete_remaining_projection(
+                ticket, message_absent=True, queue_remove_label=True
+            )
         except Exception as error:
             await self._report_failure(ticket, "synchronize ticket message", error)
             retry_at = self._clock() + timedelta(seconds=PROJECTION_RETRY_SECONDS)
@@ -1417,16 +1411,21 @@ class TicketCoordinator:
         *,
         message_absent: bool = False,
         thread_absent: bool = False,
+        queue_remove_label: bool,
     ) -> bool:
-        return await self._commit_ticket_cleanup(
+        committed = await self._commit_ticket_cleanup(
             ticket_id,
             self._store.begin_finishing(
                 ticket_id,
                 updated_at,
                 message_absent=message_absent,
                 thread_absent=thread_absent,
+                queue_remove_label=queue_remove_label,
             ),
         )
+        if committed and queue_remove_label:
+            self._wake_outbox()
+        return committed
 
     async def _delete_remaining_projection(
         self,
@@ -1434,12 +1433,14 @@ class TicketCoordinator:
         *,
         message_absent: bool = False,
         thread_absent: bool = False,
+        queue_remove_label: bool = False,
     ) -> None:
         if ticket.state is not TicketState.FINISHING and not await self._begin_finishing(
             ticket.ticket_id,
             self._clock(),
             message_absent=message_absent,
             thread_absent=thread_absent,
+            queue_remove_label=queue_remove_label,
         ):
             return
         self._forget_ticket_ping_state(ticket.ticket_id)

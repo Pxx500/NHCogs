@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import datetime, timezone
@@ -213,6 +214,7 @@ class EditProfileModal(_DashboardModal):
         self._support = support
         self._store = store
         self._guild_id = guild_id
+        self._profile = profile
         self._actor_factory = actor_factory
         self._resolve_github_user = resolve_github_user
         self._clock = clock
@@ -255,17 +257,28 @@ class EditProfileModal(_DashboardModal):
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
                 return
+            unchanged = (
+                self._profile is not None
+                and self._profile.github_user_id is not None
+                and self._profile.github_username is not None
+                and self._profile.github_username.casefold() == normalized.casefold()
+            )
             await interaction.response.defer()
-            status, resolved = await self._resolve_github_user(normalized)
-            if status != "ok" or resolved is None:
-                message = {
-                    "not_found": presentation.GITHUB_USER_NOT_FOUND,
-                    "unconfigured": presentation.GITHUB_NOT_CONFIGURED,
-                }.get(status, presentation.GITHUB_USER_UNAVAILABLE)
-                await send_followup(interaction, message, ephemeral=True)
-                return
-            github_user_id = resolved.user_id
-            github_login = resolved.login
+            if unchanged:
+                assert self._profile is not None
+                github_user_id = self._profile.github_user_id
+                github_login = self._profile.github_username
+            else:
+                status, resolved = await self._resolve_github_user(normalized)
+                if status != "ok" or resolved is None:
+                    message = {
+                        "not_found": presentation.GITHUB_USER_NOT_FOUND,
+                        "unconfigured": presentation.GITHUB_NOT_CONFIGURED,
+                    }.get(status, presentation.GITHUB_USER_UNAVAILABLE)
+                    await send_followup(interaction, message, ephemeral=True)
+                    return
+                github_user_id = resolved.user_id
+                github_login = resolved.login
         else:
             await interaction.response.defer()
 
@@ -966,8 +979,10 @@ class GitHubAppSetupModal(_DashboardModal):
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
+        await interaction.response.defer(ephemeral=True, thinking=True)
         try:
-            credentials = parse_github_app_credentials(
+            credentials = await asyncio.to_thread(
+                parse_github_app_credentials,
                 organization=str(self.organization.value or ""),
                 app_id=str(self.app_id.value or ""),
                 installation_id=str(self.installation_id.value or ""),
@@ -978,14 +993,14 @@ class GitHubAppSetupModal(_DashboardModal):
                 error.field or "",
                 "githubtickets.app.verify_failed",
             )
-            await interaction.response.send_message(
+            await send_followup(
+                interaction,
                 catalog_text(key),
                 ephemeral=True,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
 
-        await interaction.response.defer(ephemeral=True, thinking=True)
         try:
             await self._configure_app(credentials)
         except (GitHubRequestError, InvalidGitHubAppCredentials):
