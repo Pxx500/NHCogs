@@ -892,7 +892,7 @@ class GitHubTicketsDMOnboardingTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(
                 prompt.edit.await_args.kwargs["content"],
-                "Onboarding DMs finished · Sent 1 · DMs closed 0 · Skipped 0 · Failed 2",
+                "Onboarding DMs finished · Sent 1 · Failed 2",
             )
             ok.send.assert_awaited_once()
 

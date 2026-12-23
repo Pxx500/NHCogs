@@ -97,8 +97,7 @@ class CleanupOrchestrationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((result.deleted, result.failed), (2, 0))
                 self.assertEqual(
                     result.public_message,
-                    "Cleanup complete: requested 2, selected 2, deleted 2, "
-                    "already missing 0, failed 0",
+                    "Deleted 2 messages",
                 )
 
     async def test_channel_cleanup_with_no_candidates_only_removes_invocation(self):
@@ -120,8 +119,7 @@ class CleanupOrchestrationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((result.requested, result.selected), (10, 0))
                 self.assertEqual(
                     result.public_message,
-                    "Cleanup complete: requested 10, selected 0, deleted 0, "
-                    "already missing 0, failed 0",
+                    "No messages deleted",
                 )
 
     async def test_permission_failure_retains_candidates_and_reports_aggregate(self):

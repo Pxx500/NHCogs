@@ -55,13 +55,13 @@ class MuteRoleTests(unittest.IsolatedAsyncioTestCase):
             self.assertIs(overwrite.speak, False)
             self.assertIs(overwrite.send_messages, True)
             reply = ctx.send.await_args.args[0]
-            self.assertIn("Voice ban overrides · Updated 1 · Failed 2", reply)
+            self.assertIn("Voice ban permissions updated in 1 channel · Failed 2", reply)
             self.assertIn("#locked", reply)
             self.assertIn("#rejected", reply)
             guild.voice_channels = [lounge]
             await command.callback(cog, ctx)
             lounge.set_permissions.assert_awaited_once()
-            self.assertIn("Updated 0 · Failed 0", ctx.send.await_args.args[0])
+            self.assertEqual("No voice ban permissions changed", ctx.send.await_args.args[0])
 
     async def test_voicesync_rejects_public_invocations_and_invalid_roles(self):
         with loaded_nhmoderation() as module:

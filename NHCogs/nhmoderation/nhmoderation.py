@@ -22,8 +22,8 @@ from redbot.core.utils.chat_formatting import pagify
 
 from NHCogs.command_reply import expire_message, send_private_reply, send_reply
 from NHCogs.discord_admission import DeletionReason, Priority, for_bot
+from NHCogs.messages import count_message, message_doc, users_message, with_problem_counts
 from NHCogs.messages import message as catalog_text
-from NHCogs.messages import message_doc
 from NHCogs.storage import close_sqlite_async
 
 from ..account_snapshot import account_snapshot
@@ -2522,7 +2522,7 @@ class NHModeration(commands.Cog):
             succeeded += 1
             if private:
                 details.append(mute_commands.text("target_case", target=member, number=case_number))
-        summary = mute_commands.text(f"done.{action}", succeeded=succeeded, failed=len(targets) - succeeded)
+        summary = users_message(f"nhmoderation_mutes.done.{action}", succeeded, len(targets))
         if private:
             await self._send_case_lines(ctx, [summary, *details])
         else:
@@ -2749,7 +2749,10 @@ class NHModeration(commands.Cog):
             reason=mute_commands.text("voicesync_audit" if voice_ban else "sync_audit"),
         )
         return [
-            mute_commands.text("voicesync_total" if voice_ban else "sync_total", updated=updated, failed=len(failed)),
+            with_problem_counts(
+                count_message(f"nhmoderation_mutes.{'voicesync' if voice_ban else 'sync'}_result", updated),
+                {"nhmoderation_mutes.sync_failures": len(failed)},
+            ),
             *(mute_commands.text("sync_failed", channel=channel) for channel in failed),
         ]
 
@@ -2784,7 +2787,7 @@ class NHModeration(commands.Cog):
         number, count = await self.sanctions.warn_group(
             ctx.guild, ctx.author, requests, f"masswarn:{ctx.message.id}", reason, points=points,
         )
-        summary = case_text("group_result", count=count, skipped=len(targets) - count)
+        summary = users_message("nhmoderation.cases.group_result", count, len(targets))
         if number and channel_is_private(ctx.guild, ctx.channel):
             await send_private_reply(
                 ctx, case_text("group_summary", number=number, summary=summary),

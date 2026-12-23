@@ -21,7 +21,7 @@ from NHCogs.gateway_capabilities import (
     require,
 )
 from NHCogs.messages import message as catalog_text
-from NHCogs.messages import message_doc
+from NHCogs.messages import message_doc, with_problem_counts
 
 from .. import command_overview
 from ..settings_store import resolve_settings_store
@@ -1481,12 +1481,13 @@ class GitHubTickets(commands.Cog):
                 or message is None
             ):
                 return
-            result_text = catalog_text(
-                "githubtickets.onboarding.backfill_result",
-                sent=counts["sent"],
-                blocked=counts["blocked"],
-                skipped=counts["skipped"],
-                failed=counts["failed"],
+            result_text = with_problem_counts(
+                catalog_text("githubtickets.onboarding.backfill_result", sent=counts["sent"]),
+                {
+                    "githubtickets.onboarding.backfill_blocked": counts["blocked"],
+                    "githubtickets.onboarding.backfill_skipped": counts["skipped"],
+                    "githubtickets.onboarding.backfill_failed": counts["failed"],
+                },
             )
             await self._edit_onboarding_message(
                 message, result_text, guild_id=guild_id
@@ -1753,12 +1754,13 @@ class GitHubTickets(commands.Cog):
                 counts["failed"] += len(tickets) - sum(counts.values())
                 break
             counts[await self.coordinator.rebuild(ticket)] += 1
-        return catalog_text(
-            "githubtickets.rebuild.result",
-            rebuilt=counts["rebuilt"] + counts["pending"],
-            skipped=counts["skipped"],
-            pending=counts["pending"],
-            failed=counts["failed"],
+        return with_problem_counts(
+            catalog_text("githubtickets.rebuild.result", rebuilt=counts["rebuilt"] + counts["pending"]),
+            {
+                "githubtickets.rebuild.skipped": counts["skipped"],
+                "githubtickets.rebuild.failed": counts["failed"],
+                "githubtickets.rebuild.pending_cleanup": counts["pending"],
+            },
         )
 
     @staticmethod
