@@ -195,30 +195,6 @@ class GitHubTicketsPresentationTests(unittest.TestCase):
         )
         self.assertEqual(truncated_even.title, "a" * 251 + r"\\...")
 
-    def test_ticket_team_selection_limit_respects_author_limit(self):
-        presentation = load_presentation_module()
-
-        self.assertEqual(presentation.ticket_team_selection_limit(()), 1)
-        self.assertEqual(presentation.ticket_team_selection_limit(["x" * 200]), 1)
-        teams = [f"Team-{i:02d}-Review" for i in range(25)]
-        limit = presentation.ticket_team_selection_limit(teams)
-        self.assertGreaterEqual(limit, 1)
-        self.assertLess(limit, len(teams))
-        worst_case_repo = "x" * 100
-        longest = sorted(teams, key=len, reverse=True)[:limit]
-        sample = presentation.ticket_embed(
-            title="Test",
-            url="not-a-url",
-            author_mention="@Mira",
-            repository_full_name=worst_case_repo,
-            pr_number=999_999,
-            teams=longest,
-        )
-        assert sample.author_name is not None
-        self.assertLessEqual(
-            len(sample.author_name), presentation.DISCORD_EMBED_AUTHOR_LIMIT
-        )
-
     def test_routing_notifications_only_contain_the_target_mention(self):
         presentation = load_presentation_module()
 

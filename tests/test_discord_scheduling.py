@@ -57,6 +57,8 @@ REVIEWED = {
     "githubtickets/coordinator.py:TicketCoordinator._replace_post:self._projection.create_thread": 1,
     "githubtickets/coordinator.py:TicketCoordinator._recover_creation:self._projection.create_thread": 1,
     "githubtickets/dashboard.py:GitHubTicketsDashboard.refresh.publish_dm:dm_message.edit": 1,
+    "githubtickets/discord_projection.py:DiscordTicketProjection.send_ticket.publish:channel.send": 1,
+    "githubtickets/discord_projection.py:DiscordTicketProjection.edit_ticket.publish:message.edit": 1,
     "githubtickets/githubtickets.py:GitHubTickets._open_profile_dashboard:self._build_dashboard.send": 1,
     "githubtickets/githubtickets.py:GitHubTickets._send_org_invite_request.publish:live_channel.send": 1,
     "githubtickets/githubtickets.py:GitHubTickets._send_onboarding_dm.publish:live_member.send": 1,

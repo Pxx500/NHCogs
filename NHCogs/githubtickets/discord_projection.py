@@ -37,17 +37,33 @@ class DiscordTicketProjection:
         reviewer_github: str | None = None,
     ) -> int:
         channel = self._cached_channel(ticket.channel_id)
+        embed = self._ticket_embed(ticket, reviewer_github=reviewer_github)
+        view = self._ticket_view(ticket)
+
+        async def publish():
+            self._ensure_embed_links(channel)
+            return await channel.send(
+                embed=embed,
+                view=view,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+
         try:
             message = await for_bot(self._bot).run_message(
                 Priority.BACKGROUND,
                 ticket.channel_id,
-                channel.send,
-                embed=self._ticket_embed(ticket, reviewer_github=reviewer_github),
-                view=self._ticket_view(ticket),
-                allowed_mentions=discord.AllowedMentions.none(),
+                publish,
             )
         except discord.NotFound as error:
             raise ProjectionNotFound from error
+        if self._has_empty_embeds(message):
+            message_id = getattr(message, "id", None)
+            if message_id is not None:
+                try:
+                    await self.delete_message(ticket.channel_id, message_id)
+                except Exception:
+                    pass
+            raise ProjectionUnavailable("Discord response omitted the ticket embed")
         self._sent_messages[message.id] = message
         return message.id
 
@@ -121,19 +137,33 @@ class DiscordTicketProjection:
     ) -> None:
         if ticket.message_id is None:
             raise ProjectionNotFound
-        message = self._partial_message(ticket.channel_id, ticket.message_id)
+        channel = self._cached_channel(ticket.channel_id)
+        get_partial_message = getattr(channel, "get_partial_message", None)
+        if not callable(get_partial_message):
+            raise ProjectionUnavailable("Discord channel cannot create partial messages")
+        message = get_partial_message(ticket.message_id)
+        embed = self._ticket_embed(ticket, reviewer_github=reviewer_github)
+        view = self._ticket_view(ticket)
+
+        async def publish():
+            self._ensure_embed_links(channel)
+            return await message.edit(
+                content=None,
+                embed=embed,
+                view=view,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+
         try:
-            await for_bot(self._bot).run_scoped(
+            result = await for_bot(self._bot).run_scoped(
                 Priority.BACKGROUND,
                 ("edit-message", ticket.channel_id),
-                message.edit,
-                content=None,
-                embed=self._ticket_embed(ticket, reviewer_github=reviewer_github),
-                view=self._ticket_view(ticket),
-                allowed_mentions=discord.AllowedMentions.none(),
+                publish,
             )
         except discord.NotFound as error:
             raise ProjectionNotFound from error
+        if self._has_empty_embeds(result):
+            raise ProjectionUnavailable("Discord response omitted the ticket embed")
 
     async def ping_reviewer(
         self,
@@ -264,6 +294,24 @@ class DiscordTicketProjection:
             return await for_bot(self._bot).run(Priority.BACKGROUND, self._bot.fetch_channel, channel_id)
         except discord.NotFound as error:
             raise ProjectionNotFound from error
+
+    @staticmethod
+    def _ensure_embed_links(channel) -> None:
+        guild = getattr(channel, "guild", None)
+        me = getattr(guild, "me", None)
+        permissions_for = getattr(channel, "permissions_for", None)
+        if guild is None or me is None or not callable(permissions_for):
+            return
+        permissions = permissions_for(me)
+        if not getattr(permissions, "embed_links", True):
+            raise ProjectionUnavailable(
+                "Discord channel is missing Embed Links permission"
+            )
+
+    @staticmethod
+    def _has_empty_embeds(message) -> bool:
+        embeds = getattr(message, "embeds", None)
+        return isinstance(embeds, (list, tuple)) and len(embeds) == 0
 
     def _is_bot_authored(self, message) -> bool:
         bot_user = getattr(self._bot, "user", None)

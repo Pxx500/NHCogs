@@ -15,8 +15,6 @@ MAX_GITHUB_USERNAME_LENGTH = 100
 TICKET_OPEN_COLOR = 0xF0B232
 TICKET_CLAIMED_COLOR = 0x23A55A
 _ELLIPSIS = "..."
-_MAX_REPO_NAME_LENGTH = 100
-_MAX_PR_NUMBER_FOR_BUDGET = 999_999
 _PR_URL_REF_PATTERN = re.compile(
     r"https://github\.com/([a-z0-9_.-]+)/([a-z0-9_.-]+)/pull/([1-9][0-9]{0,17})(?:/|\?|#|$)",
     re.ASCII | re.IGNORECASE,
@@ -285,28 +283,6 @@ def ticket_embed(
         description=description,
         color=color,
     )
-
-
-def ticket_team_selection_limit(teams: Sequence[str]) -> int:
-    if not teams:
-        return 1
-    repo_ref = catalog_text(
-        "githubtickets.ticket_embed.author_repo_pr",
-        repo="x" * _MAX_REPO_NAME_LENGTH,
-        pr_number=_MAX_PR_NUMBER_FOR_BUDGET,
-    )
-    selected: list[str] = []
-    for team in sorted((_single_line(t) for t in teams), key=len, reverse=True):
-        candidate = [*selected, team]
-        author_line = catalog_text(
-            "githubtickets.ticket_embed.author_repo_teams",
-            repo_ref=repo_ref,
-            teams=", ".join(candidate),
-        )
-        if len(author_line) > DISCORD_EMBED_AUTHOR_LIMIT:
-            break
-        selected.append(team)
-    return max(1, len(selected))
 
 
 def direct_review_notification(target_mention: str) -> str:

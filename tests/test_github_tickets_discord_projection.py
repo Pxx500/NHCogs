@@ -160,6 +160,8 @@ class FakeMessage:
         self.edit_calls = []
         self.delete_calls = 0
         self.error = None
+        self.delete_error = None
+        self.edit_result = None
 
     async def create_thread(self, *, name):
         if self.error is not None:
@@ -171,8 +173,11 @@ class FakeMessage:
         if self.error is not None:
             raise self.error
         self.edit_calls.append(kwargs)
+        return self.edit_result
 
     async def delete(self):
+        if self.delete_error is not None:
+            raise self.delete_error
         if self.error is not None:
             raise self.error
         self.delete_calls += 1
@@ -554,3 +559,113 @@ class DiscordTicketProjectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(bot.partial_messageables[67].send_calls), 1)
         self.assertEqual(archived.delete_calls, 1)
         self.assertEqual(bot.fetch_calls, 1)
+
+    async def test_send_and_edit_ticket_reject_missing_embed_links_permission(self):
+        me = object()
+        seen_members = []
+        channel = FakeChannel()
+        channel.guild = types.SimpleNamespace(me=me)
+
+        def deny_embed_links(member):
+            seen_members.append(member)
+            return types.SimpleNamespace(embed_links=False)
+
+        channel.permissions_for = deny_embed_links
+        adapter = adapter_module.DiscordTicketProjection(
+            FakeBot({channel.id: channel}), lambda _ticket: object()
+        )
+
+        with self.assertRaisesRegex(
+            projection_module.ProjectionUnavailable, "Embed Links"
+        ):
+            await adapter.send_ticket(ticket())
+        self.assertEqual(channel.send_calls, [])
+
+        with self.assertRaisesRegex(
+            projection_module.ProjectionUnavailable, "Embed Links"
+        ):
+            await adapter.edit_ticket(ticket(message_id=55))
+        self.assertEqual(channel.message.edit_calls, [])
+        self.assertEqual(seen_members, [me, me])
+
+    async def test_send_and_edit_ticket_recheck_embed_links_after_admission(self):
+        allowed = True
+        channel = FakeChannel()
+        channel.guild = types.SimpleNamespace(me=object())
+        channel.permissions_for = lambda _member: types.SimpleNamespace(
+            embed_links=allowed
+        )
+        bot = FakeBot({channel.id: channel})
+        adapter = adapter_module.DiscordTicketProjection(bot, lambda _ticket: object())
+
+        class FlipOnAdmit:
+            async def run_message(self, _priority, _channel_id, callback):
+                nonlocal allowed
+                allowed = False
+                return await callback()
+
+            async def run_scoped(self, _priority, _scope, callback):
+                nonlocal allowed
+                allowed = False
+                return await callback()
+
+        orig_for_bot = adapter_module.for_bot
+        adapter_module.for_bot = lambda _bot: FlipOnAdmit()
+        try:
+            with self.assertRaisesRegex(
+                projection_module.ProjectionUnavailable, "Embed Links"
+            ):
+                await adapter.send_ticket(ticket())
+            self.assertEqual(channel.send_calls, [])
+
+            allowed = True
+            with self.assertRaisesRegex(
+                projection_module.ProjectionUnavailable, "Embed Links"
+            ):
+                await adapter.edit_ticket(ticket(message_id=55))
+            self.assertEqual(channel.message.edit_calls, [])
+        finally:
+            adapter_module.for_bot = orig_for_bot
+
+    async def test_send_and_edit_ticket_reject_empty_embeds_response(self):
+        channel = FakeChannel()
+        channel.message.embeds = []
+        channel.message.edit_result = types.SimpleNamespace(embeds=[])
+        adapter = adapter_module.DiscordTicketProjection(
+            FakeBot({channel.id: channel}), lambda _ticket: object()
+        )
+
+        with self.assertRaisesRegex(
+            projection_module.ProjectionUnavailable, "omitted the ticket embed"
+        ):
+            await adapter.send_ticket(ticket())
+        self.assertEqual(channel.message.delete_calls, 1)
+        self.assertNotIn(55, adapter._sent_messages)
+
+        channel.message.delete_error = discord.NotFound("already gone")
+        with self.assertRaisesRegex(
+            projection_module.ProjectionUnavailable, "omitted the ticket embed"
+        ):
+            await adapter.send_ticket(ticket())
+
+        with self.assertRaisesRegex(
+            projection_module.ProjectionUnavailable, "omitted the ticket embed"
+        ):
+            await adapter.edit_ticket(ticket(message_id=55))
+
+    async def test_send_and_edit_ticket_succeed_with_embed_links_and_embeds(self):
+        channel = FakeChannel()
+        channel.guild = types.SimpleNamespace(me=object())
+        channel.permissions_for = lambda _member: types.SimpleNamespace(embed_links=True)
+        channel.message.embeds = [object()]
+        channel.message.edit_result = types.SimpleNamespace(embeds=[object()])
+        adapter = adapter_module.DiscordTicketProjection(
+            FakeBot({channel.id: channel}), lambda _ticket: object()
+        )
+
+        message_id = await adapter.send_ticket(ticket())
+        await adapter.edit_ticket(ticket(message_id=message_id))
+
+        self.assertEqual(message_id, 55)
+        self.assertEqual(len(channel.send_calls), 1)
+        self.assertEqual(len(channel.message.edit_calls), 1)

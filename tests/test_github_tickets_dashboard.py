@@ -1096,6 +1096,58 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(req.team_ids, (5,))
         self.assertIsNone(req.direct_target_id)
 
+    async def test_new_ticket_modal_allows_selecting_all_visible_teams_with_long_names(self):
+        now = datetime(2026, 8, 26, 12, 0, tzinfo=timezone.utc)
+        empty_modal = await self.open_ticket_modal(store=FakeStore())
+        self.assertEqual(empty_modal.teams.max_values, 1)
+        self.assertTrue(empty_modal.teams.disabled)
+
+        store = FakeStore()
+        store.teams = [
+            models.ReviewTeam(1, 100, "ui", "UI", False, now),
+            models.ReviewTeam(2, 100, "qa", "QA", False, now),
+            *[
+                models.ReviewTeam(
+                    idx,
+                    100,
+                    f"long-{idx}",
+                    f"Team-{idx:02d}-" + "x" * 72,
+                    False,
+                    now,
+                )
+                for idx in range(3, 10)
+            ],
+        ]
+        captured = []
+
+        async def create_ticket(request, actor):
+            captured.append((request, actor))
+            return coordinator.TicketResult(True)
+
+        modal = await self.open_ticket_modal(store=store, create_ticket=create_ticket)
+        self.assertEqual(modal.teams.max_values, 9)
+        modal.pr_link.value = "https://github.com/GTNewHorizons/GT5-Unofficial/pull/2"
+        modal.teams.values = ["1", "2", "3"]
+        modal.ping_behavior.value = models.RoutingMode.AUTOMATIC.value
+        await modal.on_submit(FakeInteraction())
+        self.assertEqual(captured[0][0].team_ids, (1, 2, 3))
+
+        store_many = FakeStore()
+        store_many.teams = [
+            models.ReviewTeam(
+                idx,
+                100,
+                f"team-{idx}",
+                f"Team-{idx:02d}-" + "x" * 72,
+                False,
+                now,
+            )
+            for idx in range(1, 31)
+        ]
+        capped_modal = await self.open_ticket_modal(store=store_many)
+        self.assertEqual(len(capped_modal.teams.options), 25)
+        self.assertEqual(capped_modal.teams.max_values, 25)
+
     async def test_new_ticket_rejects_missing_direct_reviewer_and_self_review(self):
         modal = await self.open_ticket_modal()
         modal.pr_link.value = "https://github.com/GTNewHorizons/GT5-Unofficial/pull/1"
