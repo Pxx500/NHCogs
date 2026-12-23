@@ -223,6 +223,8 @@ class ConditionalResult(Generic[T]):
     value: T | None
     etag: str | None = None
     last_page: int = 1
+    not_found: bool = False
+    truncated: bool = False
 
 
 class GitHubRequestError(RuntimeError):
@@ -590,6 +592,7 @@ class GitHubAppClient:
         page = first_page
         last_page = first_page
         last_etag: str | None = etag
+        truncated = False
         while page < first_page + _MAX_TIMELINE_PAGES:
             status, headers, payload = await self._installation_request(
                 "GET",
@@ -614,6 +617,7 @@ class GitHubAppClient:
                     value=(),
                     etag=None,
                     last_page=first_page,
+                    not_found=True,
                 )
             last_page = page
             last_etag = page_etag
@@ -625,11 +629,14 @@ class GitHubAppClient:
             if len(batch) < _PAGE_SIZE:
                 break
             page += 1
+        else:
+            truncated = True
         return ConditionalResult(
             modified=True,
             value=tuple(events),
             etag=last_etag,
             last_page=last_page,
+            truncated=truncated,
         )
 
     async def list_org_teams(self) -> tuple[GitHubTeam, ...]:

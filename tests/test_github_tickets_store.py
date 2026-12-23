@@ -882,6 +882,95 @@ class GitHubTicketsStoreTests(unittest.IsolatedAsyncioTestCase):
         assert loaded is not None
         self.assertTrue(loaded.github_verified)
 
+    async def test_v5_to_v6_migration_sets_initial_reviews_checked_by_baseline(self):
+        with closing(sqlite3.connect(self.path)) as connection:
+            connection.row_factory = sqlite3.Row
+            for migration in store_module.MIGRATIONS[:5]:
+                migration(connection)
+            connection.execute("PRAGMA user_version = 5")
+            connection.execute(
+                """
+                INSERT INTO github_pr_sync (
+                    guild_id, repository_id, pr_number, pr_etag, timeline_etag,
+                    timeline_page, last_timeline_at, last_event_ids,
+                    observed_assignee_ids, last_head_sha, notified_review_ids, updated_at
+                ) VALUES (10, 77, 1, '"e1"', '"t1"', 1, ?, '[]', '[]', NULL, '[]', ?)
+                """,
+                (self.now.isoformat(), self.now.isoformat()),
+            )
+            connection.execute(
+                """
+                INSERT INTO github_pr_sync (
+                    guild_id, repository_id, pr_number, pr_etag, timeline_etag,
+                    timeline_page, last_timeline_at, last_event_ids,
+                    observed_assignee_ids, last_head_sha, notified_review_ids, updated_at
+                ) VALUES (10, 77, 2, '"e2"', NULL, 1, NULL, '[]', '[]', NULL, '[]', ?)
+                """,
+                (self.now.isoformat(),),
+            )
+            connection.commit()
+
+        await self.store.initialize()
+        baselined = await self.store.get_pr_sync_state(10, 77, 1)
+        unbaselined = await self.store.get_pr_sync_state(10, 77, 2)
+        assert baselined is not None and unbaselined is not None
+        self.assertTrue(baselined.initial_reviews_checked)
+        self.assertFalse(unbaselined.initial_reviews_checked)
+
+    async def test_claim_respect_exclusions_rejects_declined_member_atomically(self):
+        await self.store.initialize()
+        ticket = await self.store.create_ticket(
+            models.NewTicket(
+                guild_id=10,
+                channel_id=20,
+                author_id=1,
+                pr_title="Fix bug",
+                pr_url="https://github.com/org/repo/pull/5",
+                team_display="",
+                routing_mode=models.RoutingMode.NONE,
+                direct_target_id=None,
+                team_ids=(),
+                created_at=self.now,
+                repository_id=77,
+                pr_number=5,
+                repository_full_name="org/repo",
+            )
+        )
+        await self.store.activate_ticket(
+            ticket.ticket_id,
+            message_id=30,
+            thread_id=40,
+            protection_until=self.now,
+            next_action=None,
+            next_action_at=None,
+            updated_at=self.now,
+        )
+        await self.store.decline(ticket.ticket_id, 2, self.now)
+
+        rejected = await self.store.claim(
+            ticket.ticket_id,
+            2,
+            self.now + timedelta(seconds=10),
+            self.now,
+            queue_github_assign=True,
+            respect_exclusions=True,
+        )
+        self.assertFalse(rejected)
+        self.assertEqual(
+            (await self.store.get_ticket(ticket.ticket_id)).state,
+            models.TicketState.OPEN,
+        )
+
+        allowed = await self.store.claim(
+            ticket.ticket_id,
+            2,
+            self.now + timedelta(seconds=10),
+            self.now,
+            queue_github_assign=False,
+            respect_exclusions=False,
+        )
+        self.assertTrue(allowed)
+
     async def test_verified_reclaim_deletes_inactive_unverified_and_blocks_steal(self):
         await self.store.initialize()
         await self.store.save_profile(

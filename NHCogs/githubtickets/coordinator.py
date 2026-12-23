@@ -419,6 +419,7 @@ class TicketCoordinator:
                 observed_assignee_ids=tuple(
                     sorted({assignee.user_id for assignee in snapshot.assignees})
                 ),
+                initial_reviews_checked=False,
             )
         )
         if (queue_add_label or teams_to_request) and snapshot.repository_id > 0 and snapshot.pr_number > 0:
@@ -444,13 +445,17 @@ class TicketCoordinator:
         *,
         user_id: int,
         queue_github_assign: bool = False,
+        respect_exclusions: bool = False,
     ) -> TicketResult:
         async with self._ticket_lock(ticket_id):
             ticket = await self._store.get_ticket(ticket_id)
             if ticket is None or ticket.state is not TicketState.OPEN:
                 return TicketResult(False, INACTIVE_TICKET)
             return await self._claim_open(
-                ticket, user_id, queue_github_assign=queue_github_assign
+                ticket,
+                user_id,
+                queue_github_assign=queue_github_assign,
+                respect_exclusions=respect_exclusions,
             )
 
     async def _claim_open(
@@ -459,6 +464,7 @@ class TicketCoordinator:
         user_id: int,
         *,
         queue_github_assign: bool,
+        respect_exclusions: bool = False,
     ) -> TicketResult:
         settings = await self._get_settings(ticket.guild_id)
         now = self._clock()
@@ -469,6 +475,7 @@ class TicketCoordinator:
             protection_until,
             now,
             queue_github_assign=queue_github_assign,
+            respect_exclusions=respect_exclusions,
         ):
             current = await self._store.get_ticket(ticket.ticket_id)
             if current is not None and current.state is TicketState.CLAIMED:

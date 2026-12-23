@@ -220,3 +220,4 @@ class PullRequestSyncState:
     observed_assignee_ids: tuple[int, ...] = ()
     last_head_sha: str | None = None
     notified_review_ids: tuple[str, ...] = ()
+    initial_reviews_checked: bool = False

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 import tempfile
 import unittest
@@ -1560,6 +1561,244 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(ticket.assignee_id, 101)
                 finally:
                     store.close()
+
+    async def test_pre_creation_review_flag_survives_ping_retry_and_manual_claim(self):
+        now = datetime(2026, 12, 23, 2, 14, tzinfo=timezone.utc)
+        # 1. Failed comment activity ping on initial poll must not re-enable historical reviews.
+        with tempfile.TemporaryDirectory() as tmp:
+            with isolated_githubtickets_modules(Path(tmp)) as mods:
+                gh = mods.github_app
+                store, client, coordinator, sync, _support, _clock = await self._make_env(
+                    mods, Path(tmp), now
+                )
+                fail_ping = {"fail": True}
+
+                async def flaky_ping(_tid: int, _uid: int, _content: str):
+                    if fail_ping["fail"]:
+                        raise RuntimeError("transient discord error")
+
+                sync._send_activity_ping = flaky_ping
+                try:
+                    await store.save_profile(
+                        guild_id=1, user_id=103, github_user_id=803, github_username="AuthorDev",
+                        automatic_pings=False, notify_pr_reviews=True,
+                        notify_pr_review_comments=True, updated_at=now,
+                    )
+                    client.timeline.extend(
+                        (
+                            gh.TimelineEvent("reviewed", gh.GitHubUser(801, "DevA"), now - timedelta(days=5), "pre-a", "approved"),
+                            gh.TimelineEvent("reviewed", gh.GitHubUser(802, "DevB"), now - timedelta(days=4), "pre-b", "approved"),
+                            gh.TimelineEvent("reviewed", gh.GitHubUser(802, "DevB"), now + timedelta(seconds=1), "post-c", "commented"),
+                        )
+                    )
+                    res = await coordinator.create_ticket(
+                        mods.coordinator.TicketRequest(1, client.snapshot.url, mods.models.RoutingMode.NONE, None, ()),
+                        mods.coordinator.TicketActor(103, True, False),
+                    )
+                    self.assertTrue(res.success)
+                    ticket = await store.get_active_ticket_by_pr(1, 77, 99)
+                    assert ticket is not None
+                    await sync.poll_active_tickets_once()
+                    self.assertEqual((await store.get_ticket(ticket.ticket_id)).assignee_id, 101)
+
+                    fail_ping["fail"] = False
+                    await coordinator.unassign(ticket.ticket_id, mods.coordinator.TicketActor(101, True, False))
+                    await sync.drain_outbox_once()
+                    await sync.poll_active_tickets_once()
+                    self.assertEqual((await store.get_ticket(ticket.ticket_id)).state, mods.models.TicketState.OPEN)
+                finally:
+                    store.close()
+
+        # 2. Manual claim before initial poll consumes historical reviews so unassign stays OPEN.
+        with tempfile.TemporaryDirectory() as tmp:
+            with isolated_githubtickets_modules(Path(tmp)) as mods:
+                gh = mods.github_app
+                store, client, coordinator, sync, _support, _clock = await self._make_env(
+                    mods, Path(tmp), now
+                )
+                try:
+                    client.timeline.append(
+                        gh.TimelineEvent("reviewed", gh.GitHubUser(802, "DevB"), now - timedelta(days=4), "pre-b", "approved")
+                    )
+                    await coordinator.create_ticket(
+                        mods.coordinator.TicketRequest(1, client.snapshot.url, mods.models.RoutingMode.NONE, None, ()),
+                        mods.coordinator.TicketActor(103, True, False),
+                    )
+                    ticket = await store.get_active_ticket_by_pr(1, 77, 99)
+                    assert ticket is not None
+                    await coordinator.claim(ticket.ticket_id, mods.coordinator.TicketActor(101, True, False))
+                    await sync.poll_active_tickets_once()
+                    await coordinator.unassign(ticket.ticket_id, mods.coordinator.TicketActor(101, True, False))
+                    await sync.drain_outbox_once()
+                    await sync.poll_active_tickets_once()
+                    self.assertEqual((await store.get_ticket(ticket.ticket_id)).state, mods.models.TicketState.OPEN)
+                finally:
+                    store.close()
+
+    async def test_discovery_refreshes_drifted_snapshot_for_newer_assignee(self):
+        now = datetime(2026, 12, 23, 2, 14, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            with isolated_githubtickets_modules(Path(tmp)) as mods:
+                gh = mods.github_app
+                store, client, _coordinator, sync, _support, _clock = await self._make_env(
+                    mods, Path(tmp), now
+                )
+                try:
+                    client.timeline.append(
+                        gh.TimelineEvent("reviewed", gh.GitHubUser(801, "DevA"), now - timedelta(days=5), "pre-a", "approved")
+                    )
+                    orig_list_timeline = client.list_issue_timeline
+
+                    async def timeline_with_new_assignee(*args, **kwargs):
+                        client.bump_pr(assignees=(gh.GitHubUser(802, "DevB"),))
+                        client.timeline.append(
+                            gh.TimelineEvent("assigned", gh.GitHubUser(802, "DevB"), now + timedelta(seconds=1), "asg-b")
+                        )
+                        return await orig_list_timeline(*args, **kwargs)
+
+                    client.list_issue_timeline = timeline_with_new_assignee
+                    client.bump_pr(labels=("Discord Ticket",))
+                    await sync.poll_labeled_pull_requests_once()
+                    ticket = await store.get_active_ticket_by_pr(1, 77, 99)
+                    assert ticket is not None
+                    self.assertEqual(ticket.assignee_id, 102)
+                    await sync.drain_outbox_once()
+                    self.assertNotIn(("add_assignee", "DevA"), client.calls)
+                finally:
+                    store.close()
+
+    async def test_discovery_serializes_with_active_poll_per_pr(self):
+        now = datetime(2026, 12, 23, 2, 14, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            with isolated_githubtickets_modules(Path(tmp)) as mods:
+                gh = mods.github_app
+                store, client, _coordinator, sync, _support, _clock = await self._make_env(
+                    mods, Path(tmp), now
+                )
+                try:
+                    client.timeline.append(
+                        gh.TimelineEvent("reviewed", gh.GitHubUser(801, "DevA"), now - timedelta(days=5), "pre-a", "approved")
+                    )
+                    entered = asyncio.Event()
+                    release = asyncio.Event()
+                    orig_list_timeline = client.list_issue_timeline
+                    calls = {"count": 0}
+
+                    async def gated_timeline(*args, **kwargs):
+                        calls["count"] += 1
+                        if calls["count"] == 1:
+                            entered.set()
+                            await release.wait()
+                        return await orig_list_timeline(*args, **kwargs)
+
+                    client.list_issue_timeline = gated_timeline
+                    client.bump_pr(labels=("Discord Ticket",))
+                    disc_task = asyncio.create_task(sync.poll_labeled_pull_requests_once())
+                    await entered.wait()
+                    active_task = asyncio.create_task(sync.poll_active_tickets_once())
+                    await asyncio.sleep(0)
+                    self.assertFalse(active_task.done())
+                    release.set()
+                    await asyncio.gather(disc_task, active_task)
+                    ticket = await store.get_active_ticket_by_pr(1, 77, 99)
+                    assert ticket is not None
+                    self.assertEqual(ticket.assignee_id, 101)
+                finally:
+                    store.close()
+
+    async def test_incomplete_timelines_404_retries_and_truncated_skips_historical(self):
+        now = datetime(2026, 12, 23, 2, 14, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            with isolated_githubtickets_modules(Path(tmp)) as mods:
+                gh = mods.github_app
+                store, client, coordinator, sync, _support, _clock = await self._make_env(
+                    mods, Path(tmp), now
+                )
+                try:
+                    client.timeline.append(
+                        gh.TimelineEvent("reviewed", gh.GitHubUser(801, "DevA"), now - timedelta(days=3), "pre-a", "approved")
+                    )
+                    orig_list_timeline = client.list_issue_timeline
+                    return_404 = {"active": True}
+
+                    async def timeline_404_once(*args, **kwargs):
+                        if return_404["active"]:
+                            return_404["active"] = False
+                            return gh.ConditionalResult(True, (), None, 1, not_found=True)
+                        return await orig_list_timeline(*args, **kwargs)
+
+                    client.list_issue_timeline = timeline_404_once
+                    await coordinator.create_ticket(
+                        mods.coordinator.TicketRequest(1, client.snapshot.url, mods.models.RoutingMode.NONE, None, ()),
+                        mods.coordinator.TicketActor(103, True, False),
+                    )
+                    ticket = await store.get_active_ticket_by_pr(1, 77, 99)
+                    assert ticket is not None
+                    await sync.poll_active_tickets_once()
+                    self.assertEqual((await store.get_ticket(ticket.ticket_id)).state, mods.models.TicketState.OPEN)
+                    await sync.poll_active_tickets_once()
+                    self.assertEqual((await store.get_ticket(ticket.ticket_id)).assignee_id, 101)
+                finally:
+                    store.close()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with isolated_githubtickets_modules(Path(tmp)) as mods:
+                gh = mods.github_app
+                store, client, coordinator, sync, _support, _clock = await self._make_env(
+                    mods, Path(tmp), now
+                )
+                try:
+                    events = (
+                        gh.TimelineEvent("reviewed", gh.GitHubUser(801, "DevA"), now - timedelta(days=3), "pre-a", "approved"),
+                    )
+
+                    async def truncated_timeline(*_args, **_kwargs):
+                        return gh.ConditionalResult(True, events, '"tl-trunc"', 100, truncated=True)
+
+                    client.list_issue_timeline = truncated_timeline
+                    await coordinator.create_ticket(
+                        mods.coordinator.TicketRequest(1, client.snapshot.url, mods.models.RoutingMode.NONE, None, ()),
+                        mods.coordinator.TicketActor(103, True, False),
+                    )
+                    ticket = await store.get_active_ticket_by_pr(1, 77, 99)
+                    assert ticket is not None
+                    await sync.poll_active_tickets_once()
+                    self.assertEqual((await store.get_ticket(ticket.ticket_id)).state, mods.models.TicketState.OPEN)
+                    sync_state = await store.get_pr_sync_state(1, 77, 99)
+                    assert sync_state is not None
+                    self.assertTrue(sync_state.initial_reviews_checked)
+                finally:
+                    store.close()
+
+    async def test_same_second_unassign_and_review_preserves_timeline_order(self):
+        now = datetime(2026, 12, 23, 2, 14, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            with isolated_githubtickets_modules(Path(tmp)) as mods:
+                gh = mods.github_app
+                same_ts = now - timedelta(days=2)
+                dummy_ticket = SimpleNamespace(
+                    created_at=now,
+                    github_author_id=803,
+                    github_author_login="AuthorDev",
+                )
+                unasg_first = (
+                    gh.TimelineEvent("unassigned", gh.GitHubUser(801, "DevA"), same_ts, "u1"),
+                    gh.TimelineEvent("reviewed", gh.GitHubUser(801, "DevA"), same_ts, "r1", "approved"),
+                )
+                rev_first = (
+                    gh.TimelineEvent("reviewed", gh.GitHubUser(801, "DevA"), same_ts, "r1", "approved"),
+                    gh.TimelineEvent("unassigned", gh.GitHubUser(801, "DevA"), same_ts, "u1"),
+                )
+                cand1 = mods.github_sync._chronological_claim_candidates(
+                    dummy_ticket, snapshot=None, timeline_events=unasg_first,
+                    seen_event_ids=set(), include_pre_creation_reviews=True,
+                )
+                cand2 = mods.github_sync._chronological_claim_candidates(
+                    dummy_ticket, snapshot=None, timeline_events=rev_first,
+                    seen_event_ids=set(), include_pre_creation_reviews=True,
+                )
+                self.assertEqual([c[0].login for c in cand1], ["DevA"])
+                self.assertEqual(cand2, ())
 
 
 if __name__ == "__main__":
