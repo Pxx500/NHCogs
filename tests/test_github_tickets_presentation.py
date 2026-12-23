@@ -407,7 +407,7 @@ class GitHubTicketsPresentationTests(unittest.TestCase):
             "Onboarding DMs: Disabled\n"
             "Review teams: Rendering Review, ASM / Mixins Review, Performance Review\n"
             "Excluded teams: Game Balance Leads\n"
-            "Maximum pings: 3\n"
+            "Maximum automatic pings: 3\n"
             "Protection period: 10 seconds\n"
             "Initial volunteer window: 2 hours\n"
             "Online response time: 2 hours\n"
@@ -442,7 +442,7 @@ class GitHubTicketsPresentationTests(unittest.TestCase):
         self.assertIn("Participant roles: None", overview)
         self.assertIn("Onboarding DMs: Disabled", overview)
         self.assertIn("Review teams: None", overview)
-        self.assertIn("Maximum pings: 0", overview)
+        self.assertIn("Maximum automatic pings: 0", overview)
 
     def test_long_configuration_overview_splits_without_losing_content(self):
         presentation = load_presentation_module()
@@ -483,7 +483,7 @@ class GitHubTicketsPresentationTests(unittest.TestCase):
         )
         self.assertEqual(
             presentation.maximum_pings_set(3),
-            "Maximum pings set to 3",
+            "Maximum automatic pings set to 3",
         )
         self.assertEqual(
             presentation.timing_set("Protection period", 10),

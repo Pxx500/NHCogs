@@ -1496,6 +1496,37 @@ class TicketCoordinatorTests(unittest.IsolatedAsyncioTestCase):
                     any(call[0] == "ping_reviewer" for call in self.projection.calls)
                 )
 
+    async def test_ping_limit_applies_only_to_automatic_pings(self):
+        self.settings = replace(self.settings, max_pings=0)
+        ticket = await self.create_active(
+            routing_mode=models.RoutingMode.DIRECT_WAIT, direct_target_id=20
+        )
+        self.now = ticket.next_action_at
+        await self.coordinator.process_due(ticket.ticket_id)
+        direct = await self.store.get_ticket(ticket.ticket_id)
+        self.assertEqual(direct.current_target_id, 20)
+        self.assertEqual((direct.ping_count, direct.automatic_ping_count), (1, 0))
+
+        automatic = await self.create_active()
+        scheduled = await self.coordinator.reconcile_github_direct_reviewer(
+            automatic.ticket_id, candidate_user_ids=(20,)
+        )
+        self.assertTrue(scheduled.success)
+        self.now = (await self.store.get_ticket(automatic.ticket_id)).next_action_at
+        await self.coordinator.process_due(automatic.ticket_id)
+        requested = await self.store.get_ticket(automatic.ticket_id)
+        self.assertEqual(requested.current_target_id, 20)
+
+        # A direct ping does not use up the automatic budget.
+        self.settings = replace(self.settings, max_pings=1)
+        self.candidates = (self.candidate(),)
+        self.now = requested.next_action_at
+        await self.coordinator.process_due(automatic.ticket_id)
+        self.now = (await self.store.get_ticket(automatic.ticket_id)).next_action_at
+        await self.coordinator.process_due(automatic.ticket_id)
+        rerouted = await self.store.get_ticket(automatic.ticket_id)
+        self.assertEqual((rerouted.ping_count, rerouted.automatic_ping_count), (2, 1))
+
     async def test_missing_gateway_data_defers_and_preserves_reserved_automatic_ping(self):
         for reserved in (False, True):
             with self.subTest(reserved=reserved):

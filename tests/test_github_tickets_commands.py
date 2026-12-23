@@ -263,7 +263,7 @@ class GitHubTicketsCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Ticket channel: <#100>", configuration)
         self.assertIn("Participant roles: <@&200>, <@&201>", configuration)
         self.assertIn("Review teams: Rendering Review", configuration)
-        self.assertIn("Maximum pings: 3", configuration)
+        self.assertIn("Maximum automatic pings: 3", configuration)
 
         command_embed = ctx.send.await_args_list[1].kwargs["embed"]
         self.assertEqual(command_embed.title, "GitHub Tickets")
@@ -826,7 +826,7 @@ class GitHubTicketsCommandTests(unittest.IsolatedAsyncioTestCase):
                 "Parent GitHub team set to reviewers",
                 "Excluded review team: Game Balance Leads",
                 "Included review team: Game Balance Leads",
-                "Maximum pings set to 5",
+                "Maximum automatic pings set to 5",
                 "Do Not Disturb response time set to 8 hours",
             ],
         )
@@ -926,7 +926,7 @@ class GitHubTicketsCommandTests(unittest.IsolatedAsyncioTestCase):
                 "Participant role is not configured",
                 "Synced review team not found",
                 "Synced review team not found",
-                "Maximum pings cannot be negative",
+                "Maximum automatic pings cannot be negative",
                 "Invalid duration",
             ],
         )

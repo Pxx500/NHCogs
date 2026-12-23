@@ -185,7 +185,16 @@ def _decode_ticket(connection: sqlite3.Connection, row: sqlite3.Row) -> Ticket:
             if row["github_direct_target_id"] is not None
             else None
         ),
+        automatic_ping_count=_automatic_ping_count(connection, int(row["ticket_id"])),
     )
+
+
+def _automatic_ping_count(connection: sqlite3.Connection, ticket_id: int) -> int:
+    row = connection.execute(
+        "SELECT COUNT(*) FROM ticket_pings WHERE ticket_id = ? AND automatic = 1",
+        (ticket_id,),
+    ).fetchone()
+    return int(row[0])
 
 
 def _decode_outbox_item(row: sqlite3.Row) -> GitHubOutboxItem:
@@ -1119,7 +1128,6 @@ class GitHubTicketsStore(SQLiteStore):
         target_user_id: int,
         next_action_at: datetime,
         updated_at: datetime,
-        maximum_pings: int,
         replace_existing_github_target: bool = False,
     ) -> Ticket | None:
         async with self._lock:
@@ -1129,7 +1137,6 @@ class GitHubTicketsStore(SQLiteStore):
                 target_user_id=target_user_id,
                 next_action_at=next_action_at,
                 updated_at=updated_at,
-                maximum_pings=maximum_pings,
                 replace_existing_github_target=replace_existing_github_target,
             )
 
@@ -3191,7 +3198,6 @@ class GitHubTicketsStore(SQLiteStore):
         target_user_id: int,
         next_action_at: datetime,
         updated_at: datetime,
-        maximum_pings: int,
         replace_existing_github_target: bool = False,
     ) -> Ticket | None:
         timestamp = _serialize_datetime(updated_at)
@@ -3209,7 +3215,6 @@ class GitHubTicketsStore(SQLiteStore):
                     not in (RoutingMode.AUTOMATIC.value, RoutingMode.DIRECT_AUTOMATIC.value)
                     or row["current_target_id"] is not None
                     or row["pending_target_id"] is not None
-                    or int(row["ping_count"]) >= maximum_pings
                     or self._target_was_used(connection, ticket_id, target_user_id)
                 ):
                     connection.rollback()
@@ -3821,8 +3826,6 @@ class GitHubTicketsStore(SQLiteStore):
         maximum_pings: int,
     ) -> PingReservation | None:
         target_user_id, _presence_tier, automatic, reserved_at, response_deadline = target
-        if maximum_pings <= 0:
-            return None
         with self._db.connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
@@ -3847,7 +3850,10 @@ class GitHubTicketsStore(SQLiteStore):
                 if (
                     row is None
                     or row["state"] != TicketState.OPEN.value
-                    or int(row["ping_count"]) >= maximum_pings
+                    or (
+                        automatic
+                        and _automatic_ping_count(connection, ticket_id) >= maximum_pings
+                    )
                     or self._target_was_used(connection, ticket_id, target_user_id)
                 ):
                     connection.rollback()

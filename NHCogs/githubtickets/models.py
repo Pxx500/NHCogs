@@ -164,6 +164,7 @@ class Ticket:
     public_token: str = ""
     pending_ping_reserved_at: datetime | None = None
     github_direct_target_id: int | None = None
+    automatic_ping_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)

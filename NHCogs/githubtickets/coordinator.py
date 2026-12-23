@@ -729,7 +729,6 @@ class TicketCoordinator:
                     target_user_id=user_id,
                     next_action_at=next_action_at,
                     updated_at=now,
-                    maximum_pings=settings.max_pings,
                     replace_existing_github_target=True,
                 )
                 if updated is not None:
@@ -741,7 +740,10 @@ class TicketCoordinator:
             ):
                 fallback_action: NextAction | None = None
                 fallback_at: datetime | None = None
-                if ticket.team_ids and ticket.ping_count < settings.max_pings:
+                if (
+                    ticket.team_ids
+                    and ticket.automatic_ping_count < settings.max_pings
+                ):
                     fallback_action = NextAction.AUTOMATIC_PING
                     if ticket.ping_count == 0:
                         volunteer_until = ticket.created_at + timedelta(
@@ -1182,17 +1184,18 @@ class TicketCoordinator:
     ) -> TicketResult:
         next_action = ticket.next_action
         assert next_action is not None
-        reservation = None
-        if ticket.ping_count < settings.max_pings:
-            reservation = self._pending_reservation(ticket)
-            if reservation is None:
-                reservation = await self._reserve_new_ping(ticket, settings, now)
-                if reservation is not None:
-                    self._locally_reserved_pings.add(ticket.ticket_id)
+        automatic_limit_reached = ticket.automatic_ping_count >= settings.max_pings
+        reservation = self._pending_reservation(ticket)
+        if reservation is None:
+            reservation = await self._reserve_new_ping(ticket, settings, now)
+            if reservation is not None:
+                self._locally_reserved_pings.add(ticket.ticket_id)
+        elif reservation.automatic and automatic_limit_reached:
+            reservation = None
         if reservation is None:
             if (
                 next_action is NextAction.DIRECT_PING
-                and ticket.ping_count < settings.max_pings
+                and not automatic_limit_reached
                 and ticket.team_ids
                 and ticket.routing_mode
                 in (RoutingMode.AUTOMATIC, RoutingMode.DIRECT_AUTOMATIC)
@@ -1369,8 +1372,6 @@ class TicketCoordinator:
         settings: GuildSettings,
         now: datetime,
     ) -> PingReservation | None:
-        if ticket.ping_count >= settings.max_pings:
-            return None
         if ticket.next_action is NextAction.DIRECT_PING:
             if ticket.github_direct_target_id is not None:
                 target_user_id = ticket.github_direct_target_id
@@ -1386,6 +1387,8 @@ class TicketCoordinator:
             automatic = False
             response_seconds = settings.direct_response_seconds
         else:
+            if ticket.automatic_ping_count >= settings.max_pings:
+                return None
             candidate = select_reviewer(await self._get_candidates(ticket))
             if candidate is None:
                 return None
