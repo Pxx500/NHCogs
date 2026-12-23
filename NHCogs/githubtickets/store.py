@@ -2399,7 +2399,10 @@ class GitHubTicketsStore(SQLiteStore):
         if github_user_id is not None:
             conflicts = connection.execute(
                 """
-                SELECT user_id, automatic_pings, github_verified FROM profiles
+                SELECT
+                    user_id, github_verified, automatic_pings, notify_pr_reviews,
+                    notify_pr_review_comments, notify_author_pushes
+                FROM profiles
                 WHERE guild_id = ?
                     AND user_id <> ?
                     AND (
@@ -2428,7 +2431,15 @@ class GitHubTicketsStore(SQLiteStore):
                         """,
                         (guild_id, reclaimed_user_id, github_user_id),
                     )
-                    if int(conflict["automatic_pings"]) == 0:
+                    if all(
+                        bool(conflict[preference])
+                        for preference in (
+                            "automatic_pings",
+                            "notify_pr_reviews",
+                            "notify_pr_review_comments",
+                            "notify_author_pushes",
+                        )
+                    ):
                         connection.execute(
                             "DELETE FROM profiles WHERE guild_id = ? AND user_id = ?",
                             (guild_id, reclaimed_user_id),
@@ -2615,7 +2626,8 @@ class GitHubTicketsStore(SQLiteStore):
                             user_id,
                         ),
                     )
-                elif not automatic_pings:
+                elif all(preferences):
+                    # Every ping is on by default, so an unlinked row would hold nothing
                     connection.execute(
                         "DELETE FROM profiles WHERE guild_id = ? AND user_id = ?",
                         (guild_id, user_id),
@@ -2698,7 +2710,7 @@ class GitHubTicketsStore(SQLiteStore):
                     automatic_pings=(
                         bool(existing["automatic_pings"])
                         if existing is not None
-                        else False
+                        else True
                     ),
                     updated_at=updated_at,
                     notify_pr_reviews=(

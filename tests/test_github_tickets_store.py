@@ -1073,9 +1073,10 @@ class GitHubTicketsStoreTests(unittest.IsolatedAsyncioTestCase):
             ),
             (True, False, True, False),
         )
-        self.assertIsNone(await self.store.get_profile(10, 1))
-        self.assertNotIn((10, 1), self.store._profiles_cache)
-        self.assertNotIn((10, 1), self.store._coord.snapshot["profiles"])
+        reclaimed_a = await self.store.get_profile(10, 1)
+        assert reclaimed_a is not None
+        self.assertIsNone(reclaimed_a.github_username)
+        self.assertFalse(reclaimed_a.automatic_pings)
         self.assertFalse(await self.store.has_org_invite_request(10, 1, 7001))
 
         with self.assertRaises(models.GitHubAccountAlreadyLinked):
@@ -1154,7 +1155,7 @@ class GitHubTicketsStoreTests(unittest.IsolatedAsyncioTestCase):
                 new_owner.notify_pr_review_comments,
                 new_owner.notify_author_pushes,
             ),
-            (False, True, True, True),
+            (True, True, True, True),
         )
         cleared = await self.store.get_profile(10, 10)
         assert cleared is not None
@@ -1195,7 +1196,7 @@ class GitHubTicketsStoreTests(unittest.IsolatedAsyncioTestCase):
             user_id=20,
             github_user_id=None,
             github_username="LegacyUser",
-            automatic_pings=False,
+            automatic_pings=True,
             updated_at=self.now,
             github_verified=False,
         )
@@ -1242,7 +1243,7 @@ class GitHubTicketsStoreTests(unittest.IsolatedAsyncioTestCase):
         snap = self.store._unpack_profile(self.store._coord.snapshot["profiles"][(10, 50)])
         self.assertEqual(snap, updated)
 
-        # Unlinked profile with automatic_pings=True creates a row; disabling deletes it.
+        # Unlinked profile with automatic_pings=True stores non-default choices; enabling every ping deletes the row.
         unlinked_on = await self.store.update_profile_ping_preferences(
             guild_id=10,
             user_id=60,
@@ -1258,16 +1259,34 @@ class GitHubTicketsStoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(unlinked_on.github_verified)
         self.assertTrue(unlinked_on.automatic_pings)
 
-        unlinked_off = await self.store.update_profile_ping_preferences(
+        unlinked_defaults = await self.store.update_profile_ping_preferences(
             guild_id=10,
             user_id=60,
-            automatic_pings=False,
+            automatic_pings=True,
             notify_pr_reviews=True,
             notify_pr_review_comments=True,
             notify_author_pushes=True,
             updated_at=self.now + timedelta(seconds=30),
         )
-        self.assertIsNone(unlinked_off)
+        self.assertIsNone(unlinked_defaults)
         self.assertIsNone(await self.store.get_profile(10, 60))
         self.assertNotIn((10, 60), self.store._profiles_cache)
         self.assertNotIn((10, 60), self.store._coord.snapshot["profiles"])
+
+        # Turning automatic pings off before linking survives the link.
+        await self.store.update_profile_ping_preferences(
+            guild_id=10,
+            user_id=61,
+            automatic_pings=False,
+            notify_pr_reviews=True,
+            notify_pr_review_comments=True,
+            notify_author_pushes=True,
+            updated_at=self.now,
+        )
+        linked = await self.store.link_unverified_github_account(
+            guild_id=10,
+            user_id=61,
+            github_user=github_app_module.GitHubUser(6100, "quiet-dev"),
+            updated_at=self.now,
+        )
+        self.assertFalse(linked.automatic_pings)
