@@ -412,7 +412,7 @@ class TicketCoordinator:
                 pr_number=snapshot.pr_number,
                 pr_etag=snapshot.etag,
                 timeline_etag=None,
-                last_timeline_at=now,
+                last_timeline_at=None,
                 last_event_ids=(),
                 updated_at=now,
                 timeline_page=1,

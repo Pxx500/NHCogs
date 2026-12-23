@@ -87,8 +87,15 @@ def _chronological_claim_candidates(
     snapshot: PullRequestSnapshot | None,
     timeline_events: Sequence[TimelineEvent],
     seen_event_ids: set[str],
-) -> tuple[tuple[GitHubUser, bool], ...]:
-    """Merge current assignees and qualifying post-creation reviews in chronological order."""
+    include_pre_creation_reviews: bool = False,
+) -> tuple[tuple[GitHubUser, bool, bool], ...]:
+    """Merge current assignees and qualifying reviews in claim priority order.
+
+    Current assignees and post-creation reviews share tier 0 (ordered chronologically).
+    When ``include_pre_creation_reviews`` is enabled on initial timeline baselining,
+    active pre-creation reviews (not dismissed and not superseded by a later explicit
+    unassign) are included in tier 1 as a fallback when no eligible tier-0 candidate exists.
+    """
     assigned_at_by_id: dict[int, datetime] = {}
     for event in sorted(timeline_events, key=lambda item: (item.occurred_at, item.event_id)):
         if event.actor is None:
@@ -99,7 +106,7 @@ def _chronological_claim_candidates(
             assigned_at_by_id.pop(event.actor.user_id, None)
 
     earliest = datetime.min.replace(tzinfo=timezone.utc)
-    entries: list[tuple[datetime, int, str, GitHubUser, bool]] = []
+    entries: list[tuple[int, datetime, int, str, GitHubUser, bool, bool]] = []
     current_assignees = snapshot.assignees if snapshot is not None else ()
     for index, assignee in enumerate(current_assignees):
         if _is_pr_author(
@@ -109,7 +116,7 @@ def _chronological_claim_candidates(
         ):
             continue
         occurred_at = assigned_at_by_id.get(assignee.user_id, earliest)
-        entries.append((occurred_at, 0, f"{index:06d}", assignee, False))
+        entries.append((0, occurred_at, 0, f"{index:06d}", assignee, False, False))
 
     for event in timeline_events:
         if (
@@ -118,7 +125,6 @@ def _chronological_claim_candidates(
             or event.actor.is_bot
             or event.event_id in seen_event_ids
             or event.review_state not in _CLAIMING_REVIEW_STATES
-            or event.occurred_at < ticket.created_at
             or _is_pr_author(
                 event.actor,
                 github_author_id=ticket.github_author_id,
@@ -126,17 +132,40 @@ def _chronological_claim_candidates(
             )
         ):
             continue
+        is_pre_creation = event.occurred_at < ticket.created_at
+        if is_pre_creation:
+            if not include_pre_creation_reviews:
+                continue
+            if _user_explicitly_unassigned(
+                github_user_id=event.actor.user_id,
+                github_username=event.actor.login,
+                since=event.occurred_at,
+                timeline_events=timeline_events,
+            ):
+                continue
         already_assigned = any(
             assignee.user_id == event.actor.user_id
             or assignee.login.casefold() == event.actor.login.casefold()
             for assignee in current_assignees
         )
+        tier = 1 if is_pre_creation else 0
         entries.append(
-            (event.occurred_at, 1, event.event_id, event.actor, not already_assigned)
+            (
+                tier,
+                event.occurred_at,
+                1,
+                event.event_id,
+                event.actor,
+                not already_assigned,
+                is_pre_creation,
+            )
         )
 
-    entries.sort(key=lambda item: (item[0], item[1], item[2]))
-    return tuple((user, queue_assign) for _, _, _, user, queue_assign in entries)
+    entries.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+    return tuple(
+        (user, queue_assign, is_pre_creation)
+        for _, _, _, _, user, queue_assign, is_pre_creation in entries
+    )
 
 
 def _user_explicitly_unassigned(
@@ -738,6 +767,7 @@ class GitHubSyncService:
         timeline_events: tuple[TimelineEvent, ...] = ()
         timeline_etag: str | None = None
         timeline_page = 1
+        timeline_fetched = False
         if repo_parts is not None:
             try:
                 tl = await self._client.list_issue_timeline(
@@ -746,6 +776,7 @@ class GitHubSyncService:
                 timeline_events = tl.value or ()
                 timeline_etag = tl.etag
                 timeline_page = tl.last_page
+                timeline_fetched = True
             except GitHubRequestError:
                 pass
         ticket = await self._store.get_active_ticket_by_pr(
@@ -758,6 +789,7 @@ class GitHubSyncService:
                 snapshot=snapshot,
                 timeline_events=timeline_events,
                 seen_event_ids=set(),
+                include_pre_creation_reviews=timeline_fetched,
             )
             pre_creation_review_ids = tuple(
                 event.event_id
@@ -788,9 +820,10 @@ class GitHubSyncService:
                 pr_number=snapshot.pr_number,
                 pr_etag=snapshot.etag,
                 timeline_etag=timeline_etag,
-                last_timeline_at=max(
-                    (event.occurred_at for event in timeline_events),
-                    default=now,
+                last_timeline_at=(
+                    max((event.occurred_at for event in timeline_events), default=now)
+                    if timeline_fetched
+                    else None
                 ),
                 last_event_ids=tuple(event.event_id for event in timeline_events[-100:]),
                 updated_at=now,
@@ -949,6 +982,10 @@ class GitHubSyncService:
                 sync_state.notified_review_ids if sync_state is not None else ()
             ),
         )
+        include_pre_creation_reviews = (
+            timeline_events is not None
+            and (sync_state is None or sync_state.last_timeline_at is None)
+        )
         if not pending_assignee_now and (snapshot is not None or timeline_events is not None):
             await self._reconcile_assignments_and_reviews(
                 ticket,
@@ -956,6 +993,7 @@ class GitHubSyncService:
                 timeline_events=timeline_events or (),
                 seen_event_ids=seen_event_ids,
                 observed_assignees=observed_assignees,
+                include_pre_creation_reviews=include_pre_creation_reviews,
             )
             ticket = await self._store.get_ticket(ticket.ticket_id) or ticket
 
@@ -1021,7 +1059,7 @@ class GitHubSyncService:
                 else prev_ids
             )
             saved_at = (
-                max((event.occurred_at for event in timeline_events), default=prev_at)
+                max((event.occurred_at for event in timeline_events), default=prev_at or now)
                 if timeline_events is not None
                 else prev_at
             )
@@ -1292,6 +1330,7 @@ class GitHubSyncService:
         timeline_events: Sequence[TimelineEvent],
         seen_event_ids: set[str],
         observed_assignees: frozenset[int],
+        include_pre_creation_reviews: bool = False,
     ) -> None:
         current = await self._reconcile_claimed_assignee(
             ticket,
@@ -1306,6 +1345,7 @@ class GitHubSyncService:
             snapshot=snapshot,
             timeline_events=timeline_events,
             seen_event_ids=seen_event_ids,
+            include_pre_creation_reviews=include_pre_creation_reviews,
         )
 
     async def _reconcile_claimed_assignee(
@@ -1362,17 +1402,28 @@ class GitHubSyncService:
         snapshot: PullRequestSnapshot | None,
         timeline_events: Sequence[TimelineEvent],
         seen_event_ids: set[str],
+        include_pre_creation_reviews: bool = False,
     ) -> bool:
         candidates = _chronological_claim_candidates(
             ticket,
             snapshot=snapshot,
             timeline_events=timeline_events,
             seen_event_ids=seen_event_ids,
+            include_pre_creation_reviews=include_pre_creation_reviews,
         )
-        for user, queue_github_assign in candidates:
+        excluded_ids: set[int] | None = None
+        for user, queue_github_assign, is_pre_creation_review in candidates:
             member_id = await self._resolve_eligible_member(ticket.guild_id, user)
             if member_id is None or member_id == ticket.author_id:
                 continue
+            if is_pre_creation_review:
+                if excluded_ids is None:
+                    excluded_ids = {
+                        item.user_id
+                        for item in await self._store.list_exclusions(ticket.ticket_id)
+                    }
+                if member_id in excluded_ids:
+                    continue
             result = await self._coordinator.claim_from_github(
                 ticket.ticket_id,
                 user_id=member_id,
