@@ -178,6 +178,7 @@ class PullRequestSnapshot:
     etag: str | None = None
     is_public: bool = True
     head_sha: str | None = None
+    requested_reviewers: tuple[GitHubUser, ...] = ()
 
     @property
     def is_open(self) -> bool:
@@ -1076,6 +1077,12 @@ def _decode_pull_request_snapshot(
         if isinstance(raw_teams, list)
         else ()
     )
+    raw_reviewers = payload.get("requested_reviewers")
+    requested_reviewers = (
+        tuple(_decode_user(reviewer) for reviewer in _sequence(raw_reviewers))
+        if isinstance(raw_reviewers, list)
+        else ()
+    )
     raw_assignees = payload.get("assignees")
     assignees = (
         tuple(_decode_user(assignee) for assignee in _sequence(raw_assignees))
@@ -1112,6 +1119,7 @@ def _decode_pull_request_snapshot(
         etag=etag,
         is_public=not bool(repository.get("private", False)),
         head_sha=head_sha,
+        requested_reviewers=requested_reviewers,
     )
 
 
@@ -1237,34 +1245,54 @@ def _decode_force_push_timeline_event(
     )
 
 
-def _decode_team_review_timeline_event(
+def _decode_review_request_timeline_event(
     raw: Mapping[str, object],
     kind: Literal["review_requested", "review_request_removed"],
 ) -> TimelineEvent | None:
-    requested_team = raw.get("requested_team")
     created_at = raw.get("created_at")
-    if (
-        not isinstance(requested_team, Mapping)
-        or created_at is None
-        or requested_team.get("id") is None
-        or requested_team.get("slug") is None
-    ):
+    if created_at is None:
         return None
-    team = _decode_team(requested_team)
     occurred_at = _parse_datetime(created_at)
     raw_id = raw.get("id") or raw.get("node_id")
-    event_id = (
-        str(raw_id)
-        if raw_id is not None
-        else f"{kind}:{team.team_id}:{occurred_at.isoformat()}"
-    )
-    return TimelineEvent(
-        kind=kind,
-        actor=None,
-        occurred_at=occurred_at,
-        event_id=event_id,
-        team=team,
-    )
+    requested_team = raw.get("requested_team")
+    if (
+        isinstance(requested_team, Mapping)
+        and requested_team.get("id") is not None
+        and requested_team.get("slug") is not None
+    ):
+        team = _decode_team(requested_team)
+        event_id = (
+            str(raw_id)
+            if raw_id is not None
+            else f"{kind}:{team.team_id}:{occurred_at.isoformat()}"
+        )
+        return TimelineEvent(
+            kind=kind,
+            actor=None,
+            occurred_at=occurred_at,
+            event_id=event_id,
+            team=team,
+        )
+    requested_reviewer = raw.get("requested_reviewer")
+    if (
+        isinstance(requested_reviewer, Mapping)
+        and requested_reviewer.get("id") is not None
+        and requested_reviewer.get("login") is not None
+    ):
+        reviewer = _decode_user(requested_reviewer)
+        event_id = (
+            str(raw_id)
+            if raw_id is not None
+            else f"{kind}:user:{reviewer.user_id}:{occurred_at.isoformat()}"
+        )
+        return TimelineEvent(
+            kind=kind,
+            actor=reviewer,
+            occurred_at=occurred_at,
+            event_id=event_id,
+            team=None,
+        )
+    return None
 
 
 def _decode_timeline_event(raw: object) -> TimelineEvent | None:
@@ -1276,7 +1304,7 @@ def _decode_timeline_event(raw: object) -> TimelineEvent | None:
     if event == "reviewed":
         return _decode_review_timeline_event(raw)
     if event in ("review_requested", "review_request_removed"):
-        return _decode_team_review_timeline_event(raw, event)
+        return _decode_review_request_timeline_event(raw, event)
     if event == "head_ref_force_pushed":
         return _decode_force_push_timeline_event(raw)
     return None

@@ -47,7 +47,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping, Sequence
 
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 _FUZZY_SEARCH_THRESHOLD = 0.6
 
 
@@ -179,6 +179,11 @@ def _decode_ticket(connection: sqlite3.Connection, row: sqlite3.Row) -> Ticket:
             else None
         ),
         public_token=str(row["public_token"]),
+        github_direct_target_id=(
+            int(row["github_direct_target_id"])
+            if row["github_direct_target_id"] is not None
+            else None
+        ),
     )
 
 
@@ -563,6 +568,7 @@ def _minimize_finishing_tickets(
             github_author_id = NULL, github_author_login = NULL,
             pending_github_sync = NULL,
             routing_mode = 'none', direct_target_id = NULL,
+            github_direct_target_id = NULL,
             current_target_id = NULL, assignee_id = NULL, ping_count = 0,
             protection_until = NULL, next_action = NULL, next_action_at = NULL,
             pending_target_id = NULL, pending_presence_tier = NULL,
@@ -621,6 +627,17 @@ def _add_initial_reviews_checked_v6(connection: sqlite3.Connection) -> None:
     )
 
 
+def _add_github_requested_reviewers_v7(connection: sqlite3.Connection) -> None:
+    connection.executescript(
+        """
+        ALTER TABLE tickets
+            ADD COLUMN github_direct_target_id INTEGER;
+        ALTER TABLE github_pr_sync
+            ADD COLUMN requested_reviewers TEXT NOT NULL DEFAULT '[]';
+        """
+    )
+
+
 MIGRATIONS = (
     _create_schema_v1,
     _minimize_persisted_data_v2,
@@ -628,6 +645,7 @@ MIGRATIONS = (
     _add_pr_activity_pings_v4,
     _add_github_verified_v5,
     _add_initial_reviews_checked_v6,
+    _add_github_requested_reviewers_v7,
 )
 
 
@@ -1068,6 +1086,76 @@ class GitHubTicketsStore(SQLiteStore):
                 team_display=team_display,
                 updated_at=updated_at,
                 schedule_automatic_at=schedule_automatic_at,
+            )
+
+    async def schedule_github_direct_ping(
+        self,
+        ticket_id: int,
+        *,
+        target_user_id: int,
+        next_action_at: datetime,
+        updated_at: datetime,
+        maximum_pings: int,
+        replace_existing_github_target: bool = False,
+    ) -> Ticket | None:
+        async with self._lock:
+            return await asyncio.to_thread(
+                self._schedule_github_direct_ping_sync,
+                ticket_id,
+                target_user_id=target_user_id,
+                next_action_at=next_action_at,
+                updated_at=updated_at,
+                maximum_pings=maximum_pings,
+                replace_existing_github_target=replace_existing_github_target,
+            )
+
+    async def cancel_github_direct_ping(
+        self,
+        ticket_id: int,
+        *,
+        fallback_action: NextAction | None,
+        fallback_at: datetime | None,
+        updated_at: datetime,
+    ) -> Ticket | None:
+        async with self._lock:
+            return await asyncio.to_thread(
+                self._cancel_github_direct_ping_sync,
+                ticket_id,
+                fallback_action=fallback_action,
+                fallback_at=fallback_at,
+                updated_at=updated_at,
+            )
+
+    async def arm_initial_automatic_schedule(
+        self,
+        ticket_id: int,
+        *,
+        next_action_at: datetime,
+        updated_at: datetime,
+    ) -> Ticket | None:
+        async with self._lock:
+            return await asyncio.to_thread(
+                self._arm_initial_automatic_schedule_sync,
+                ticket_id,
+                next_action_at=next_action_at,
+                updated_at=updated_at,
+            )
+
+    async def release_failed_direct_ping(
+        self,
+        ticket_id: int,
+        *,
+        next_action: NextAction | None,
+        next_action_at: datetime | None,
+        updated_at: datetime,
+    ) -> bool:
+        async with self._lock:
+            return await asyncio.to_thread(
+                self._release_failed_direct_ping_sync,
+                ticket_id,
+                next_action=next_action,
+                next_action_at=next_action_at,
+                updated_at=updated_at,
             )
 
     async def get_projection_sync_ticket(self, ticket_id: int) -> Ticket | None:
@@ -3066,6 +3154,201 @@ class GitHubTicketsStore(SQLiteStore):
             ).fetchone()
             return _decode_ticket(connection, row) if row is not None else None
 
+    def _schedule_github_direct_ping_sync(
+        self,
+        ticket_id: int,
+        *,
+        target_user_id: int,
+        next_action_at: datetime,
+        updated_at: datetime,
+        maximum_pings: int,
+        replace_existing_github_target: bool = False,
+    ) -> Ticket | None:
+        timestamp = _serialize_datetime(updated_at)
+        action_timestamp = _serialize_datetime(next_action_at)
+        with self._db.connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                row = connection.execute(
+                    "SELECT * FROM tickets WHERE ticket_id = ? AND state = 'open'",
+                    (ticket_id,),
+                ).fetchone()
+                if (
+                    row is None
+                    or row["routing_mode"]
+                    not in (RoutingMode.AUTOMATIC.value, RoutingMode.DIRECT_AUTOMATIC.value)
+                    or row["current_target_id"] is not None
+                    or row["pending_target_id"] is not None
+                    or int(row["ping_count"]) >= maximum_pings
+                    or self._target_was_used(connection, ticket_id, target_user_id)
+                ):
+                    connection.rollback()
+                    return None
+                if row["next_action"] == NextAction.DIRECT_PING.value:
+                    existing_github_target = row["github_direct_target_id"]
+                    if existing_github_target is None:
+                        connection.rollback()
+                        return None
+                    if int(existing_github_target) == target_user_id:
+                        connection.rollback()
+                        return _decode_ticket(connection, row)
+                    if not replace_existing_github_target:
+                        connection.rollback()
+                        return None
+                connection.execute(
+                    """
+                    UPDATE tickets
+                    SET github_direct_target_id = ?,
+                        next_action = ?, next_action_at = ?,
+                        updated_at = ?, transition_version = transition_version + 1
+                    WHERE ticket_id = ? AND state = 'open'
+                    """,
+                    (
+                        target_user_id,
+                        NextAction.DIRECT_PING.value,
+                        action_timestamp,
+                        timestamp,
+                        ticket_id,
+                    ),
+                )
+                refreshed = connection.execute(
+                    "SELECT * FROM tickets WHERE ticket_id = ?",
+                    (ticket_id,),
+                ).fetchone()
+                decoded = _decode_ticket(connection, refreshed) if refreshed is not None else None
+                connection.commit()
+                return decoded
+            except Exception:
+                connection.rollback()
+                raise
+
+    def _cancel_github_direct_ping_sync(
+        self,
+        ticket_id: int,
+        *,
+        fallback_action: NextAction | None,
+        fallback_at: datetime | None,
+        updated_at: datetime,
+    ) -> Ticket | None:
+        timestamp = _serialize_datetime(updated_at)
+        with self._db.connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                row = connection.execute(
+                    """
+                    SELECT * FROM tickets
+                    WHERE ticket_id = ? AND state = 'open'
+                        AND next_action = 'direct_ping'
+                        AND github_direct_target_id IS NOT NULL
+                        AND current_target_id IS NULL
+                        AND pending_target_id IS NULL
+                    """,
+                    (ticket_id,),
+                ).fetchone()
+                if row is None:
+                    connection.rollback()
+                    return None
+                connection.execute(
+                    """
+                    UPDATE tickets
+                    SET github_direct_target_id = NULL,
+                        next_action = ?, next_action_at = ?,
+                        updated_at = ?, transition_version = transition_version + 1
+                    WHERE ticket_id = ? AND state = 'open'
+                    """,
+                    (
+                        fallback_action.value if fallback_action is not None else None,
+                        _serialize_optional_datetime(fallback_at),
+                        timestamp,
+                        ticket_id,
+                    ),
+                )
+                refreshed = connection.execute(
+                    "SELECT * FROM tickets WHERE ticket_id = ?",
+                    (ticket_id,),
+                ).fetchone()
+                decoded = _decode_ticket(connection, refreshed) if refreshed is not None else None
+                connection.commit()
+                return decoded
+            except Exception:
+                connection.rollback()
+                raise
+
+    def _arm_initial_automatic_schedule_sync(
+        self,
+        ticket_id: int,
+        *,
+        next_action_at: datetime,
+        updated_at: datetime,
+    ) -> Ticket | None:
+        timestamp = _serialize_datetime(updated_at)
+        action_timestamp = _serialize_datetime(next_action_at)
+        with self._db.connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                row = connection.execute(
+                    """
+                    SELECT * FROM tickets
+                    WHERE ticket_id = ? AND state = 'open'
+                        AND next_action IS NULL
+                        AND current_target_id IS NULL
+                        AND pending_target_id IS NULL
+                        AND routing_mode IN ('automatic', 'direct_automatic')
+                    """,
+                    (ticket_id,),
+                ).fetchone()
+                if row is None:
+                    connection.rollback()
+                    return None
+                connection.execute(
+                    """
+                    UPDATE tickets
+                    SET next_action = 'automatic_ping', next_action_at = ?,
+                        updated_at = ?, transition_version = transition_version + 1
+                    WHERE ticket_id = ? AND state = 'open'
+                    """,
+                    (action_timestamp, timestamp, ticket_id),
+                )
+                refreshed = connection.execute(
+                    "SELECT * FROM tickets WHERE ticket_id = ?",
+                    (ticket_id,),
+                ).fetchone()
+                decoded = _decode_ticket(connection, refreshed) if refreshed is not None else None
+                connection.commit()
+                return decoded
+            except Exception:
+                connection.rollback()
+                raise
+
+    def _release_failed_direct_ping_sync(
+        self,
+        ticket_id: int,
+        *,
+        next_action: NextAction | None,
+        next_action_at: datetime | None,
+        updated_at: datetime,
+    ) -> bool:
+        changed = self._update_ticket_state(
+            """
+            UPDATE tickets
+            SET github_direct_target_id = NULL,
+                next_action = ?, next_action_at = ?,
+                pending_target_id = NULL, pending_presence_tier = NULL,
+                pending_ping_automatic = NULL,
+                pending_ping_reserved_at = NULL,
+                pending_response_deadline = NULL,
+                updated_at = ?, transition_version = transition_version + 1
+            WHERE ticket_id = ? AND state = 'open' AND next_action = 'direct_ping'
+            """,
+            (
+                next_action.value if next_action is not None else None,
+                _serialize_optional_datetime(next_action_at),
+                _serialize_datetime(updated_at),
+                ticket_id,
+            ),
+        )
+        return changed > 0
+
     def _update_ticket_from_github_sync(
         self,
         ticket_id: int,
@@ -3262,6 +3545,7 @@ class GitHubTicketsStore(SQLiteStore):
                 """
                 UPDATE tickets
                 SET state = 'claimed', assignee_id = ?, current_target_id = NULL,
+                    github_direct_target_id = NULL,
                     protection_until = ?, next_action = NULL, next_action_at = NULL,
                     pending_target_id = NULL, pending_presence_tier = NULL,
                     pending_ping_automatic = NULL,
@@ -3304,7 +3588,8 @@ class GitHubTicketsStore(SQLiteStore):
             try:
                 row = connection.execute(
                     """
-                    SELECT state, current_target_id, pending_target_id
+                    SELECT state, current_target_id, pending_target_id,
+                        direct_target_id, github_direct_target_id, next_action
                     FROM tickets WHERE ticket_id = ?
                     """,
                     (ticket_id,),
@@ -3323,14 +3608,20 @@ class GitHubTicketsStore(SQLiteStore):
                 if inserted == 0:
                     connection.rollback()
                     return False
+                is_scheduled_direct = (
+                    row["next_action"] == NextAction.DIRECT_PING.value
+                    and user_id in (row["direct_target_id"], row["github_direct_target_id"])
+                )
                 if (
                     row["current_target_id"] == user_id
                     or row["pending_target_id"] == user_id
+                    or is_scheduled_direct
                 ):
                     connection.execute(
                         """
                         UPDATE tickets
-                        SET current_target_id = NULL, protection_until = ?,
+                        SET current_target_id = NULL, github_direct_target_id = NULL,
+                            protection_until = ?,
                             next_action = ?, next_action_at = ?, updated_at = ?,
                             projection_sync_at = ?,
                             pending_target_id = NULL,
@@ -3622,6 +3913,7 @@ class GitHubTicketsStore(SQLiteStore):
                     """
                     UPDATE tickets
                     SET ping_count = ?, current_target_id = ?,
+                        github_direct_target_id = NULL,
                         next_action = 'target_timeout', next_action_at = ?,
                         pending_target_id = NULL, pending_presence_tier = NULL,
                         pending_ping_automatic = NULL,
@@ -3761,6 +4053,7 @@ class GitHubTicketsStore(SQLiteStore):
             """
             UPDATE tickets
             SET next_action = NULL, next_action_at = NULL,
+                github_direct_target_id = NULL,
                 pending_target_id = NULL, pending_presence_tier = NULL,
                 pending_ping_automatic = NULL,
                 pending_ping_reserved_at = NULL,
@@ -4008,10 +4301,11 @@ class GitHubTicketsStore(SQLiteStore):
                             OR pending_target_id = ?
                             OR assignee_id = ?
                             OR direct_target_id = ?
+                            OR github_direct_target_id = ?
                         )
                     ORDER BY ticket_id
                     """,
-                    (user_id,) * 8,
+                    (user_id,) * 9,
                 ).fetchall()
                 affected_guild_ids = {
                     int(row["guild_id"])
@@ -4086,6 +4380,7 @@ class GitHubTicketsStore(SQLiteStore):
                         UPDATE tickets
                         SET state = 'open',
                             direct_target_id = NULL,
+                            github_direct_target_id = NULL,
                             current_target_id = NULL,
                             assignee_id = NULL,
                             pending_target_id = NULL,
@@ -4120,11 +4415,20 @@ class GitHubTicketsStore(SQLiteStore):
                 connection.execute(
                     """
                     UPDATE tickets
-                    SET direct_target_id = NULL, updated_at = ?,
+                    SET direct_target_id = CASE
+                            WHEN direct_target_id = ? THEN NULL
+                            ELSE direct_target_id
+                        END,
+                        github_direct_target_id = CASE
+                            WHEN github_direct_target_id = ? THEN NULL
+                            ELSE github_direct_target_id
+                        END,
+                        updated_at = ?,
                         transition_version = transition_version + 1
-                    WHERE state IN ('open', 'claimed') AND direct_target_id = ?
+                    WHERE state IN ('open', 'claimed')
+                        AND (direct_target_id = ? OR github_direct_target_id = ?)
                     """,
-                    (updated_timestamp, user_id),
+                    (user_id, user_id, updated_timestamp, user_id, user_id),
                 )
 
                 connection.execute(
@@ -4399,6 +4703,17 @@ class GitHubTicketsStore(SQLiteStore):
             )
         except ValueError:
             notified_review_ids = ()
+        requested_reviewers_list: list[tuple[int, str]] = []
+        try:
+            raw_requested = json.loads(str(row["requested_reviewers"]))
+            if isinstance(raw_requested, list):
+                for item in raw_requested:
+                    if isinstance(item, list):
+                        uid, login = item
+                        requested_reviewers_list.append((int(uid), str(login)))
+        except (ValueError, TypeError):
+            requested_reviewers_list = []
+        requested_reviewers = tuple(requested_reviewers_list)
         return PullRequestSyncState(
             guild_id=int(row["guild_id"]),
             repository_id=int(row["repository_id"]),
@@ -4417,6 +4732,7 @@ class GitHubTicketsStore(SQLiteStore):
             ),
             notified_review_ids=notified_review_ids,
             initial_reviews_checked=bool(int(row["initial_reviews_checked"])),
+            requested_reviewers=requested_reviewers,
         )
 
     def _save_pr_sync_state_sync(self, state: PullRequestSyncState) -> None:
@@ -4428,8 +4744,8 @@ class GitHubTicketsStore(SQLiteStore):
                     guild_id, repository_id, pr_number, pr_etag, timeline_etag,
                     timeline_page, last_timeline_at, last_event_ids,
                     observed_assignee_ids, last_head_sha, notified_review_ids,
-                    initial_reviews_checked, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    initial_reviews_checked, requested_reviewers, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (guild_id, repository_id, pr_number) DO UPDATE SET
                     pr_etag = excluded.pr_etag,
                     timeline_etag = excluded.timeline_etag,
@@ -4440,6 +4756,7 @@ class GitHubTicketsStore(SQLiteStore):
                     last_head_sha = excluded.last_head_sha,
                     notified_review_ids = excluded.notified_review_ids,
                     initial_reviews_checked = excluded.initial_reviews_checked,
+                    requested_reviewers = excluded.requested_reviewers,
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -4459,6 +4776,10 @@ class GitHubTicketsStore(SQLiteStore):
                         list(state.notified_review_ids[-200:]), separators=(",", ":")
                     ),
                     int(state.initial_reviews_checked),
+                    json.dumps(
+                        [[int(uid), str(login)] for uid, login in state.requested_reviewers],
+                        separators=(",", ":"),
+                    ),
                     _serialize_datetime(state.updated_at),
                 ),
             )

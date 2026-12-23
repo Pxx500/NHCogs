@@ -90,7 +90,7 @@ The available ping behaviors are:
 - Direct then wait pings the selected reviewer immediately and does not fall back to automatic routing
 - Direct then automatic pings the selected reviewer immediately, waits for the direct response time, then starts automatic routing
 
-If the PR already has an eligible GitHub assignee or an active pre-creation `Approve` / `Request changes` review when initial GitHub sync runs, that reviewer claims the ticket and cancels any remaining scheduled pings (including direct routing).
+If the PR already has an eligible GitHub assignee or an active pre-creation `Approve` / `Request changes` review when initial GitHub sync runs, that reviewer claims the ticket and cancels any remaining scheduled pings (including direct routing). Individual GitHub `requested_reviewers` on automatic tickets bypass the volunteer window to schedule a direct reviewer ping (falling back to automatic team routing if matched teams exist).
 
 ### Manage your developer profile
 
@@ -278,10 +278,11 @@ All GitHub writes go through a durable SQLite outbox with automatic retry and ba
 
 The cog polls GitHub and respects rate-limit headers, using conditional requests (`ETag` / `If-None-Match`) for PR state and Issue Timeline checks:
 
-- **Labeled PR discovery (every 30 seconds)**: searches open non-draft PRs with the `Discord Ticket` label in the organization and creates a Discord ticket automatically (using `Automatic` routing when matched review teams exist, or `No ping` otherwise). Requesting a team review without the `Discord Ticket` label does not create a ticket.
+- **Labeled PR discovery (every 30 seconds)**: searches open non-draft PRs with the `Discord Ticket` label in the organization and creates a Discord ticket automatically (using `Automatic` routing when matched review teams exist, direct reviewer pings when linked individual GitHub `requested_reviewers` are present, or no automatic pings otherwise). Requesting a team or user review without the `Discord Ticket` label does not create a ticket.
 - **Active ticket sync (every 30 seconds)**: checks each active ticket's PR snapshot and issue timeline.
   - Closing, merging, converting to draft, or removing the `Discord Ticket` label closes and removes the Discord ticket
   - Title changes and requested review team changes update the Discord ticket message
+  - Individual GitHub `requested_reviewers` on open tickets schedule direct reviewer pings in the ticket thread for linked eligible participants (respecting `No ping`, `Direct then wait`, `maxpings`, active/pending pings, and previous pings or exclusions, and falling back to automatic team routing if matched review teams exist)
   - GitHub assignee additions/removals and active `Approve` or `Request changes` reviews claim or update the Discord ticket for linked eligible participants (keeping the first eligible reviewer if already claimed, and syncing review-based claims back to GitHub assignees). Existing active pre-creation reviews are checked once during initial timeline baselining as a fallback behind current GitHub assignees, skipping dismissed reviews, reviews superseded by a later GitHub unassign, truncated timelines, and Discord declines; already-baselined tickets from before upgrade are not backfilled
   - PR activity pings post in the ticket thread for opted-in participants: PR approvals, change requests, and review comments ping the linked PR author (skipping bots and self-reviews, collapsing multiple new reviews from the same reviewer in one poll), and new commits or force-pushes on claimed PRs ping the assigned reviewer (skipping initial baseline and reviewer self-force-pushes)
 - **Team reconciliation (every 24 hours)**: refreshes leaf sub-teams and team memberships under the configured parent team and backfills GitHub user IDs and renamed logins on stored profiles

@@ -101,6 +101,7 @@ class TicketCoordinator:
         wake_deadlines: Callable[[], None],
         get_github_client: GitHubClientGetter = lambda: None,
         wake_outbox: Callable[[], None] = lambda: None,
+        is_eligible_member: Callable[[int, int], bool] | None = None,
         clock: Callable[[], datetime] = _utc_now,
     ) -> None:
         self._support = support
@@ -111,6 +112,7 @@ class TicketCoordinator:
         self._wake_deadlines = wake_deadlines
         self._get_github_client = get_github_client
         self._wake_outbox = wake_outbox
+        self._is_eligible_member = is_eligible_member
         self._clock = clock
         self._locks: dict[int, asyncio.Lock] = {}
         self._lifecycle_lock = asyncio.Lock()
@@ -301,6 +303,7 @@ class TicketCoordinator:
                 direct_target_id=None,
                 queue_add_label=False,
                 teams_to_request=(),
+                defer_initial_schedule=True,
             )
 
     async def _create_ticket_locked(
@@ -314,6 +317,7 @@ class TicketCoordinator:
         direct_target_id: int | None,
         queue_add_label: bool,
         teams_to_request: tuple[str, ...],
+        defer_initial_schedule: bool = False,
     ) -> TicketResult:
         settings = await self._get_settings(guild_id)
         if settings.ticket_channel_id is None:
@@ -380,6 +384,9 @@ class TicketCoordinator:
                 now,
                 has_teams=bool(team_ids),
             )
+            if defer_initial_schedule:
+                next_action = None
+                next_action_at = None
             activated = await self._store.activate_ticket(
                 ticket.ticket_id,
                 message_id=message_id,
@@ -420,6 +427,11 @@ class TicketCoordinator:
                     sorted({assignee.user_id for assignee in snapshot.assignees})
                 ),
                 initial_reviews_checked=False,
+                requested_reviewers=tuple(
+                    (user.user_id, user.login)
+                    for user in snapshot.requested_reviewers
+                    if not user.is_bot
+                ),
             )
         )
         if (queue_add_label or teams_to_request) and snapshot.repository_id > 0 and snapshot.pr_number > 0:
@@ -505,6 +517,12 @@ class TicketCoordinator:
         is_current_target = actor.user_id in (
             ticket.current_target_id,
             ticket.pending_target_id,
+            ticket.direct_target_id if ticket.next_action is NextAction.DIRECT_PING else None,
+            (
+                ticket.github_direct_target_id
+                if ticket.next_action is NextAction.DIRECT_PING
+                else None
+            ),
         )
         next_action, next_action_at = (
             self._release_schedule(
@@ -669,6 +687,111 @@ class TicketCoordinator:
             if result.success and updated.next_action_at is not None:
                 self._wake_deadlines()
             return result
+
+    async def reconcile_github_direct_reviewer(
+        self,
+        ticket_id: int,
+        *,
+        candidate_user_ids: Sequence[int],
+    ) -> TicketResult:
+        async with self._ticket_lock(ticket_id):
+            ticket = await self._store.get_ticket(ticket_id)
+            if (
+                ticket is None
+                or ticket.state is not TicketState.OPEN
+                or ticket.routing_mode
+                not in (RoutingMode.AUTOMATIC, RoutingMode.DIRECT_AUTOMATIC)
+                or ticket.current_target_id is not None
+                or ticket.pending_target_id is not None
+                or (
+                    ticket.next_action is NextAction.DIRECT_PING
+                    and ticket.github_direct_target_id is None
+                )
+            ):
+                return TicketResult(False, INACTIVE_TICKET)
+            settings = await self._get_settings(ticket.guild_id)
+            now = self._clock()
+            next_action_at = (
+                max(now, ticket.protection_until)
+                if ticket.protection_until is not None
+                else now
+            )
+            for user_id in dict.fromkeys(candidate_user_ids):
+                if user_id == ticket.author_id:
+                    continue
+                if (
+                    ticket.next_action is NextAction.DIRECT_PING
+                    and ticket.github_direct_target_id == user_id
+                ):
+                    return TicketResult(True)
+                updated = await self._store.schedule_github_direct_ping(
+                    ticket_id,
+                    target_user_id=user_id,
+                    next_action_at=next_action_at,
+                    updated_at=now,
+                    maximum_pings=settings.max_pings,
+                    replace_existing_github_target=True,
+                )
+                if updated is not None:
+                    self._wake_deadlines()
+                    return TicketResult(True)
+            if (
+                ticket.next_action is NextAction.DIRECT_PING
+                and ticket.github_direct_target_id is not None
+            ):
+                fallback_action: NextAction | None = None
+                fallback_at: datetime | None = None
+                if ticket.team_ids and ticket.ping_count < settings.max_pings:
+                    fallback_action = NextAction.AUTOMATIC_PING
+                    if ticket.ping_count == 0:
+                        volunteer_until = ticket.created_at + timedelta(
+                            seconds=settings.volunteer_seconds
+                        )
+                        fallback_at = max(next_action_at, volunteer_until)
+                    else:
+                        fallback_at = next_action_at
+                cancelled = await self._store.cancel_github_direct_ping(
+                    ticket_id,
+                    fallback_action=fallback_action,
+                    fallback_at=fallback_at,
+                    updated_at=now,
+                )
+                if cancelled is not None and fallback_at is not None:
+                    self._wake_deadlines()
+            return TicketResult(False, ACTION_FAILED)
+
+    async def arm_initial_automatic_schedule(self, ticket_id: int) -> TicketResult:
+        async with self._ticket_lock(ticket_id):
+            ticket = await self._store.get_ticket(ticket_id)
+            if (
+                ticket is None
+                or ticket.state is not TicketState.OPEN
+                or ticket.next_action is not None
+                or ticket.current_target_id is not None
+                or ticket.pending_target_id is not None
+                or not ticket.team_ids
+                or ticket.routing_mode
+                not in (RoutingMode.AUTOMATIC, RoutingMode.DIRECT_AUTOMATIC)
+            ):
+                return TicketResult(False, INACTIVE_TICKET)
+            settings = await self._get_settings(ticket.guild_id)
+            now = self._clock()
+            protection_until = ticket.protection_until or (
+                now + timedelta(seconds=settings.protection_seconds)
+            )
+            volunteer_until = ticket.created_at + timedelta(
+                seconds=settings.volunteer_seconds
+            )
+            next_action_at = max(now, protection_until, volunteer_until)
+            updated = await self._store.arm_initial_automatic_schedule(
+                ticket_id,
+                next_action_at=next_action_at,
+                updated_at=now,
+            )
+            if updated is None:
+                return TicketResult(False, INACTIVE_TICKET)
+            self._wake_deadlines()
+            return TicketResult(True)
 
     async def _finish_locked(
         self,
@@ -1067,6 +1190,26 @@ class TicketCoordinator:
                 if reservation is not None:
                     self._locally_reserved_pings.add(ticket.ticket_id)
         if reservation is None:
+            if (
+                next_action is NextAction.DIRECT_PING
+                and ticket.ping_count < settings.max_pings
+                and ticket.team_ids
+                and ticket.routing_mode
+                in (RoutingMode.AUTOMATIC, RoutingMode.DIRECT_AUTOMATIC)
+            ):
+                protection_until = max(
+                    now,
+                    ticket.protection_until or now,
+                )
+                released = await self._store.release_failed_direct_ping(
+                    ticket.ticket_id,
+                    next_action=NextAction.AUTOMATIC_PING,
+                    next_action_at=protection_until,
+                    updated_at=now,
+                )
+                if released:
+                    self._wake_deadlines()
+                return TicketResult(True)
             await self._store.exhaust_due_routing(ticket.ticket_id, next_action, now)
             return TicketResult(True)
         return await self._settle_due_ping(ticket, reservation, settings, now)
@@ -1229,9 +1372,17 @@ class TicketCoordinator:
         if ticket.ping_count >= settings.max_pings:
             return None
         if ticket.next_action is NextAction.DIRECT_PING:
-            if ticket.direct_target_id is None:
+            if ticket.github_direct_target_id is not None:
+                target_user_id = ticket.github_direct_target_id
+                if (
+                    self._is_eligible_member is not None
+                    and not self._is_eligible_member(ticket.guild_id, target_user_id)
+                ):
+                    return None
+            elif ticket.direct_target_id is not None:
+                target_user_id = ticket.direct_target_id
+            else:
                 return None
-            target_user_id = ticket.direct_target_id
             automatic = False
             response_seconds = settings.direct_response_seconds
         else:

@@ -123,6 +123,7 @@ class GitHubTickets(commands.Cog):
             wake_deadlines=self._wake_deadlines,
             get_github_client=self._current_github_client,
             wake_outbox=self._wake_outbox,
+            is_eligible_member=self._is_eligible_member,
         )
         self.scheduler = DeadlineScheduler(
             self.store,
