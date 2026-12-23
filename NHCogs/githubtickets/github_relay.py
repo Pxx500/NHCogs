@@ -101,6 +101,13 @@ class GitHubRelay:
                     await self._receive(session)
                 except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as error:
                     await self._report_outage(error)
+                except Exception as error:
+                    log.exception("GitHub webhook relay client failed")
+                    await self._support.report_global_error(
+                        source="GitHubTickets",
+                        action="receive GitHub webhook relay events",
+                        error=error,
+                    )
                 if loop.time() - started_at >= _MAX_RETRY_SECONDS:
                     retry_seconds = self._min_retry_seconds
                 await asyncio.sleep(retry_seconds * random.uniform(0.5, 1.0))
@@ -116,16 +123,16 @@ class GitHubRelay:
             ),
             _CONNECT_TIMEOUT_SECONDS,
         )
-        async with connection:
+        try:
             log.info("Connected to the GitHub webhook relay")
             self._outage_reported = False
             self._set_connected(True)
-            try:
-                async for message in connection:
-                    if message.type is aiohttp.WSMsgType.TEXT:
-                        self._handle_message(message.data)
-            finally:
-                self._set_connected(False)
+            async for message in connection:
+                if message.type is aiohttp.WSMsgType.TEXT:
+                    self._handle_message(message.data)
+        finally:
+            self._set_connected(False)
+            await connection.close()
         log.info("Disconnected from the GitHub webhook relay")
 
     def _set_connected(self, connected: bool) -> None:

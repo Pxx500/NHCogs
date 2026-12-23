@@ -120,6 +120,23 @@ class RelayClientTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("bot-token", repr(error))
             self.assertEqual(states, [])
 
+    async def test_an_unexpected_failure_is_reported_and_does_not_stop_the_relay(self):
+        async with RelayServer() as server:
+            relay, events, _states, support = self._relay(server)
+            handled = relay._on_pull_request
+            relay._on_pull_request = mock.Mock(side_effect=[RuntimeError("boom"), None])
+            message = '{"type":"pull_request","repository":"o/r","number":9}'
+            relay.start()
+            await _wait_until(lambda: relay.connected and server.sockets)
+            with self.assertLogs(self.mods.github_relay.log, "ERROR"):
+                await server.sockets[0].send_str(message)
+                await _wait_until(lambda: len(server.sockets) == 2 and relay.connected)
+            support.report_global_error.assert_awaited_once()
+            relay._on_pull_request = handled
+            await server.sockets[1].send_str(message)
+            await _wait_until(lambda: events)
+            await relay.close()
+
     async def test_settings_require_an_https_origin_and_a_token(self):
         relay_module = self.mods.github_relay
 
