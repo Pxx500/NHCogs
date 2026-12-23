@@ -1245,34 +1245,54 @@ def _decode_force_push_timeline_event(
     )
 
 
-def _decode_team_review_timeline_event(
+def _decode_review_request_timeline_event(
     raw: Mapping[str, object],
     kind: Literal["review_requested", "review_request_removed"],
 ) -> TimelineEvent | None:
-    requested_team = raw.get("requested_team")
     created_at = raw.get("created_at")
-    if (
-        not isinstance(requested_team, Mapping)
-        or created_at is None
-        or requested_team.get("id") is None
-        or requested_team.get("slug") is None
-    ):
+    if created_at is None:
         return None
-    team = _decode_team(requested_team)
     occurred_at = _parse_datetime(created_at)
     raw_id = raw.get("id") or raw.get("node_id")
-    event_id = (
-        str(raw_id)
-        if raw_id is not None
-        else f"{kind}:{team.team_id}:{occurred_at.isoformat()}"
-    )
-    return TimelineEvent(
-        kind=kind,
-        actor=None,
-        occurred_at=occurred_at,
-        event_id=event_id,
-        team=team,
-    )
+    requested_team = raw.get("requested_team")
+    if (
+        isinstance(requested_team, Mapping)
+        and requested_team.get("id") is not None
+        and requested_team.get("slug") is not None
+    ):
+        team = _decode_team(requested_team)
+        event_id = (
+            str(raw_id)
+            if raw_id is not None
+            else f"{kind}:{team.team_id}:{occurred_at.isoformat()}"
+        )
+        return TimelineEvent(
+            kind=kind,
+            actor=None,
+            occurred_at=occurred_at,
+            event_id=event_id,
+            team=team,
+        )
+    requested_reviewer = raw.get("requested_reviewer")
+    if (
+        isinstance(requested_reviewer, Mapping)
+        and requested_reviewer.get("id") is not None
+        and requested_reviewer.get("login") is not None
+    ):
+        reviewer = _decode_user(requested_reviewer)
+        event_id = (
+            str(raw_id)
+            if raw_id is not None
+            else f"{kind}:user:{reviewer.user_id}:{occurred_at.isoformat()}"
+        )
+        return TimelineEvent(
+            kind=kind,
+            actor=reviewer,
+            occurred_at=occurred_at,
+            event_id=event_id,
+            team=None,
+        )
+    return None
 
 
 def _decode_timeline_event(raw: object) -> TimelineEvent | None:
@@ -1284,7 +1304,7 @@ def _decode_timeline_event(raw: object) -> TimelineEvent | None:
     if event == "reviewed":
         return _decode_review_timeline_event(raw)
     if event in ("review_requested", "review_request_removed"):
-        return _decode_team_review_timeline_event(raw, event)
+        return _decode_review_request_timeline_event(raw, event)
     if event == "head_ref_force_pushed":
         return _decode_force_push_timeline_event(raw)
     return None

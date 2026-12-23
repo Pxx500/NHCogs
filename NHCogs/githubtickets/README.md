@@ -90,7 +90,7 @@ The available ping behaviors are:
 - Direct then wait pings the selected reviewer immediately and does not fall back to automatic routing
 - Direct then automatic pings the selected reviewer immediately, waits for the direct response time, then starts automatic routing
 
-If the PR already has an eligible GitHub assignee or an active pre-creation `Approve` / `Request changes` review when initial GitHub sync runs, that reviewer claims the ticket and cancels any remaining scheduled pings (including direct routing).
+If the PR already has an eligible GitHub assignee or an active pre-creation `Approve` / `Request changes` review when initial GitHub sync runs, that reviewer claims the ticket and cancels any remaining scheduled pings (including direct routing). Individual GitHub `requested_reviewers` on automatic tickets bypass the volunteer window to schedule a direct reviewer ping (falling back to automatic team routing if matched teams exist).
 
 ### Manage your developer profile
 

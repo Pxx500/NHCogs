@@ -971,6 +971,57 @@ class GitHubTicketsStoreTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(allowed)
 
+    async def test_v6_to_v7_migration_and_schedule_github_direct_ping_nonpersistent_conn(self):
+        with closing(sqlite3.connect(self.path)) as connection:
+            connection.row_factory = sqlite3.Row
+            for migration in store_module.MIGRATIONS[:6]:
+                migration(connection)
+            connection.execute("PRAGMA user_version = 6")
+            connection.commit()
+
+        nonpersistent = store_module.GitHubTicketsStore(
+            self.path,
+            connection_factory=lambda path, **_kw: sqlite3.connect(path),
+        )
+        self.addCleanup(nonpersistent.close)
+        await nonpersistent.initialize()
+        ticket = await nonpersistent.create_ticket(
+            models.NewTicket(
+                guild_id=10,
+                channel_id=20,
+                author_id=1,
+                pr_title="Direct ping test",
+                pr_url="https://github.com/org/repo/pull/7",
+                team_display="",
+                routing_mode=models.RoutingMode.AUTOMATIC,
+                direct_target_id=None,
+                team_ids=(),
+                created_at=self.now,
+                repository_id=77,
+                pr_number=7,
+                repository_full_name="org/repo",
+            )
+        )
+        await nonpersistent.activate_ticket(
+            ticket.ticket_id,
+            message_id=31,
+            thread_id=41,
+            protection_until=self.now,
+            next_action=None,
+            next_action_at=None,
+            updated_at=self.now,
+        )
+        scheduled = await nonpersistent.schedule_github_direct_ping(
+            ticket.ticket_id,
+            target_user_id=2,
+            next_action_at=self.now,
+            updated_at=self.now,
+            maximum_pings=3,
+        )
+        assert scheduled is not None
+        self.assertEqual(scheduled.github_direct_target_id, 2)
+        self.assertIsNone(scheduled.direct_target_id)
+
     async def test_verified_reclaim_deletes_inactive_unverified_and_blocks_steal(self):
         await self.store.initialize()
         await self.store.save_profile(

@@ -159,6 +159,7 @@ class Ticket:
     teams_to_request: tuple[str, ...] = ()
     public_token: str = ""
     pending_ping_reserved_at: datetime | None = None
+    github_direct_target_id: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -221,3 +222,4 @@ class PullRequestSyncState:
     last_head_sha: str | None = None
     notified_review_ids: tuple[str, ...] = ()
     initial_reviews_checked: bool = False
+    requested_reviewers: tuple[tuple[int, str], ...] = ()

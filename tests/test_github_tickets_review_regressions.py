@@ -1817,7 +1817,6 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                     mods, Path(tmp), now
                 )
                 try:
-                    # Bot, author, and unlinked user are skipped; DevA is scheduled for direct ping.
                     client.bump_pr(
                         labels=("Discord Ticket",),
                         requested_teams=(),
@@ -1833,11 +1832,14 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                     ticket = await store.get_active_ticket_by_pr(1, 77, 99)
                     assert ticket is not None
                     self.assertEqual(ticket.state, mods.models.TicketState.OPEN)
-                    self.assertEqual(ticket.routing_mode, mods.models.RoutingMode.DIRECT_AUTOMATIC)
-                    self.assertEqual(ticket.direct_target_id, 101)
+                    self.assertIsNone(ticket.direct_target_id)
+                    self.assertEqual(ticket.github_direct_target_id, 101)
                     self.assertEqual(ticket.next_action, mods.models.NextAction.DIRECT_PING)
 
-                    # Firing the due ping pings DevA directly in the thread.
+                    # GitHub-derived target must not grant non-participant claim/decline auth.
+                    non_participant = mods.coordinator.TicketActor(101, False, False)
+                    self.assertFalse((await coordinator.claim(ticket.ticket_id, non_participant)).success)
+
                     clock[0] = now + timedelta(seconds=15)
                     await coordinator.process_due(ticket.ticket_id)
                     pinged = await store.get_ticket(ticket.ticket_id)
@@ -1845,49 +1847,63 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(pinged.current_target_id, 101)
                     self.assertEqual(pinged.ping_count, 1)
 
-                    # After DevA declines and PR updates, DevB (next unused requested reviewer) is scheduled.
+                    # After DevA declines with NO PR change (304 ETag), DevB still rolls over!
                     await coordinator.decline(
                         ticket.ticket_id, mods.coordinator.TicketActor(101, True, False)
                     )
-                    client.bump_pr(title="Updated title")
                     await sync.poll_active_tickets_once()
                     next_ticket = await store.get_ticket(ticket.ticket_id)
                     assert next_ticket is not None
-                    self.assertEqual(next_ticket.direct_target_id, 102)
+                    self.assertEqual(next_ticket.github_direct_target_id, 102)
                     self.assertEqual(next_ticket.next_action, mods.models.NextAction.DIRECT_PING)
                 finally:
                     store.close()
 
     async def test_requested_reviewers_respect_no_ping_direct_wait_and_claim_precedence(self):
         now = datetime(2026, 12, 23, 17, 0, tzinfo=timezone.utc)
-        # 1. Explicit No ping (/newticket RoutingMode.NONE) never pings requested_reviewers.
-        with tempfile.TemporaryDirectory() as tmp:
-            with isolated_githubtickets_modules(Path(tmp)) as mods:
-                gh = mods.github_app
-                store, client, coordinator, sync, _support, _clock = await self._make_env(
-                    mods, Path(tmp), now
-                )
-                try:
-                    client.bump_pr(
-                        labels=("Discord Ticket",),
-                        requested_reviewers=(gh.GitHubUser(801, "DevA"),),
+        # 1. Explicit No ping and Direct then wait never schedule GitHub requested_reviewers.
+        for mode, direct_id in (
+            (mods_mode, target)
+            for mods_mode, target in (("none", None), ("direct_wait", 102))
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                with isolated_githubtickets_modules(Path(tmp)) as mods:
+                    gh = mods.github_app
+                    store, client, coordinator, sync, _support, clock = await self._make_env(
+                        mods, Path(tmp), now
                     )
-                    await coordinator.create_ticket(
-                        mods.coordinator.TicketRequest(
-                            1, client.snapshot.url, mods.models.RoutingMode.NONE, None, ()
-                        ),
-                        mods.coordinator.TicketActor(103, True, False),
-                    )
-                    ticket = await store.get_active_ticket_by_pr(1, 77, 99)
-                    assert ticket is not None
-                    client.bump_pr(title="Bumped")
-                    await sync.poll_active_tickets_once()
-                    refreshed = await store.get_ticket(ticket.ticket_id)
-                    assert refreshed is not None
-                    self.assertIsNone(refreshed.direct_target_id)
-                    self.assertIsNone(refreshed.next_action)
-                finally:
-                    store.close()
+                    try:
+                        client.bump_pr(
+                            labels=("Discord Ticket",),
+                            requested_reviewers=(gh.GitHubUser(801, "DevA"),),
+                        )
+                        await coordinator.create_ticket(
+                            mods.coordinator.TicketRequest(
+                                1,
+                                client.snapshot.url,
+                                mods.models.RoutingMode(mode),
+                                direct_id,
+                                (),
+                            ),
+                            mods.coordinator.TicketActor(103, True, False),
+                        )
+                        ticket = await store.get_active_ticket_by_pr(1, 77, 99)
+                        assert ticket is not None
+                        if direct_id is not None:
+                            clock[0] = now + timedelta(seconds=15)
+                            await coordinator.process_due(ticket.ticket_id)
+                            await coordinator.decline(
+                                ticket.ticket_id,
+                                mods.coordinator.TicketActor(direct_id, True, False),
+                            )
+                        client.bump_pr(title="Bumped")
+                        await sync.poll_active_tickets_once()
+                        refreshed = await store.get_ticket(ticket.ticket_id)
+                        assert refreshed is not None
+                        self.assertIsNone(refreshed.github_direct_target_id)
+                        self.assertIsNone(refreshed.next_action)
+                    finally:
+                        store.close()
 
         # 2. Existing pre-creation review claims before requested_reviewers schedules any ping.
         with tempfile.TemporaryDirectory() as tmp:
@@ -1916,7 +1932,7 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                     assert ticket is not None
                     self.assertEqual(ticket.state, mods.models.TicketState.CLAIMED)
                     self.assertEqual(ticket.assignee_id, 102)
-                    self.assertIsNone(ticket.direct_target_id)
+                    self.assertIsNone(ticket.github_direct_target_id)
                     self.assertIsNone(ticket.next_action)
                 finally:
                     store.close()
@@ -1940,8 +1956,220 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                     await sync.poll_active_tickets_once()
                     refreshed = await store.get_ticket(ticket.ticket_id)
                     assert refreshed is not None
-                    self.assertEqual(refreshed.direct_target_id, 101)
+                    self.assertEqual(refreshed.github_direct_target_id, 101)
                     self.assertEqual(refreshed.next_action, mods.models.NextAction.DIRECT_PING)
+                finally:
+                    store.close()
+
+    async def test_requested_reviewers_304_newticket_and_discovery_404_recovery(self):
+        now = datetime(2026, 12, 23, 17, 0, tzinfo=timezone.utc)
+        # 1. /newticket AUTOMATIC on already-labeled PR with 304 + empty timeline still schedules.
+        with tempfile.TemporaryDirectory() as tmp:
+            with isolated_githubtickets_modules(Path(tmp)) as mods:
+                gh = mods.github_app
+                store, client, coordinator, sync, _support, _clock = await self._make_env(
+                    mods, Path(tmp), now
+                )
+                try:
+                    client.bump_pr(
+                        labels=("Discord Ticket",),
+                        requested_reviewers=(gh.GitHubUser(801, "DevA"),),
+                    )
+                    await coordinator.create_ticket(
+                        mods.coordinator.TicketRequest(
+                            1, client.snapshot.url, mods.models.RoutingMode.AUTOMATIC, None, ()
+                        ),
+                        mods.coordinator.TicketActor(103, True, False),
+                    )
+                    await sync.poll_active_tickets_once()
+                    ticket = await store.get_active_ticket_by_pr(1, 77, 99)
+                    assert ticket is not None
+                    self.assertEqual(ticket.github_direct_target_id, 101)
+                    self.assertEqual(ticket.next_action, mods.models.NextAction.DIRECT_PING)
+                finally:
+                    store.close()
+
+        # 2. Discovery timeline 404 -> subsequent empty timeline + 304 PR still schedules.
+        with tempfile.TemporaryDirectory() as tmp:
+            with isolated_githubtickets_modules(Path(tmp)) as mods:
+                gh = mods.github_app
+                store, client, _coordinator, sync, _support, _clock = await self._make_env(
+                    mods, Path(tmp), now
+                )
+                try:
+                    orig_tl = client.list_issue_timeline
+                    fail_404 = {"active": True}
+
+                    async def tl_404_once(*args, **kwargs):
+                        if fail_404["active"]:
+                            fail_404["active"] = False
+                            return gh.ConditionalResult(True, (), None, 1, not_found=True)
+                        return await orig_tl(*args, **kwargs)
+
+                    client.list_issue_timeline = tl_404_once
+                    client.bump_pr(
+                        labels=("Discord Ticket",),
+                        requested_teams=(),
+                        requested_reviewers=(gh.GitHubUser(801, "DevA"),),
+                    )
+                    await sync.poll_labeled_pull_requests_once()
+                    ticket = await store.get_active_ticket_by_pr(1, 77, 99)
+                    assert ticket is not None
+                    self.assertIsNone(ticket.github_direct_target_id)
+                    await sync.poll_active_tickets_once()
+                    refreshed = await store.get_ticket(ticket.ticket_id)
+                    assert refreshed is not None
+                    self.assertEqual(refreshed.github_direct_target_id, 101)
+                    self.assertEqual(refreshed.next_action, mods.models.NextAction.DIRECT_PING)
+                finally:
+                    store.close()
+
+    async def test_requested_reviewers_cancel_and_replace_before_delivery(self):
+        now = datetime(2026, 12, 23, 17, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            with isolated_githubtickets_modules(Path(tmp)) as mods:
+                gh = mods.github_app
+                store, client, _coordinator, sync, _support, _clock = await self._make_env(
+                    mods, Path(tmp), now
+                )
+                try:
+                    client.bump_pr(
+                        labels=("Discord Ticket",),
+                        requested_reviewers=(gh.GitHubUser(801, "DevA"),),
+                    )
+                    await sync.poll_labeled_pull_requests_once()
+                    ticket = await store.get_active_ticket_by_pr(1, 77, 99)
+                    assert ticket is not None
+                    self.assertEqual(ticket.github_direct_target_id, 101)
+
+                    client.bump_pr(requested_reviewers=(gh.GitHubUser(802, "DevB"),))
+                    await sync.poll_active_tickets_once()
+                    replaced = await store.get_ticket(ticket.ticket_id)
+                    assert replaced is not None
+                    self.assertEqual(replaced.github_direct_target_id, 102)
+                    self.assertEqual(replaced.next_action, mods.models.NextAction.DIRECT_PING)
+
+                    client.bump_pr(requested_reviewers=())
+                    await sync.poll_active_tickets_once()
+                    cancelled = await store.get_ticket(ticket.ticket_id)
+                    assert cancelled is not None
+                    self.assertIsNone(cancelled.github_direct_target_id)
+                    self.assertEqual(cancelled.next_action, mods.models.NextAction.AUTOMATIC_PING)
+                finally:
+                    store.close()
+
+    async def test_requested_reviewers_early_decline_and_eligibility_loss_fallback(self):
+        now = datetime(2026, 12, 23, 17, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            with isolated_githubtickets_modules(Path(tmp)) as mods:
+                gh = mods.github_app
+                store, client, coordinator, sync, _support, clock = await self._make_env(
+                    mods, Path(tmp), now
+                )
+                eligible = {101: True, 102: True, 103: True}
+                coordinator._is_eligible_member = lambda _gid, uid: eligible.get(uid, False)
+                try:
+                    client.bump_pr(
+                        labels=("Discord Ticket",),
+                        requested_reviewers=(gh.GitHubUser(801, "DevA"),),
+                    )
+                    await sync.poll_labeled_pull_requests_once()
+                    ticket = await store.get_active_ticket_by_pr(1, 77, 99)
+                    assert ticket is not None
+                    await coordinator.decline(
+                        ticket.ticket_id, mods.coordinator.TicketActor(101, True, False)
+                    )
+                    after_decline = await store.get_ticket(ticket.ticket_id)
+                    assert after_decline is not None
+                    self.assertIsNone(after_decline.github_direct_target_id)
+                    self.assertEqual(after_decline.next_action, mods.models.NextAction.AUTOMATIC_PING)
+
+                    client.bump_pr(requested_reviewers=(gh.GitHubUser(802, "DevB"),))
+                    await sync.poll_active_tickets_once()
+                    scheduled = await store.get_ticket(ticket.ticket_id)
+                    assert scheduled is not None
+                    self.assertEqual(scheduled.github_direct_target_id, 102)
+                    eligible[102] = False
+                    clock[0] = now + timedelta(seconds=30)
+                    await coordinator.process_due(ticket.ticket_id)
+                    fallback = await store.get_ticket(ticket.ticket_id)
+                    assert fallback is not None
+                    self.assertIsNone(fallback.github_direct_target_id)
+                    self.assertEqual(fallback.next_action, mods.models.NextAction.AUTOMATIC_PING)
+                finally:
+                    store.close()
+
+    async def test_discovery_defers_team_ping_until_baseline_and_closes_refreshed_closed_pr(self):
+        now = datetime(2026, 12, 23, 17, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            with isolated_githubtickets_modules(Path(tmp)) as mods:
+                gh = mods.github_app
+                store, client, coordinator, sync, _support, _clock = await self._make_env(
+                    mods, Path(tmp), now
+                )
+                try:
+                    base_settings = await coordinator._get_settings(1)
+                    zero_settings = replace(
+                        base_settings, volunteer_seconds=0, protection_seconds=0
+                    )
+                    coordinator._get_settings = lambda _gid: asyncio.sleep(0, result=zero_settings)
+                    sync._get_settings = lambda _gid: asyncio.sleep(0, result=zero_settings)
+                    entered = asyncio.Event()
+                    release = asyncio.Event()
+                    orig_tl = client.list_issue_timeline
+
+                    async def delayed_tl(*args, **kwargs):
+                        entered.set()
+                        await release.wait()
+                        return await orig_tl(*args, **kwargs)
+
+                    client.list_issue_timeline = delayed_tl
+                    client.bump_pr(
+                        labels=("Discord Ticket",),
+                        requested_reviewers=(gh.GitHubUser(801, "DevA"),),
+                    )
+                    task = asyncio.create_task(sync.poll_labeled_pull_requests_once())
+                    await entered.wait()
+                    mid_ticket = await store.get_active_ticket_by_pr(1, 77, 99)
+                    assert mid_ticket is not None
+                    self.assertIsNone(mid_ticket.next_action)
+                    release.set()
+                    await task
+                    final_ticket = await store.get_ticket(mid_ticket.ticket_id)
+                    assert final_ticket is not None
+                    self.assertEqual(final_ticket.github_direct_target_id, 101)
+                    self.assertEqual(final_ticket.next_action, mods.models.NextAction.DIRECT_PING)
+                finally:
+                    store.close()
+
+        # 2. Refreshed discovery snapshot showing closed PR finishes ticket without scheduling a ping.
+        with tempfile.TemporaryDirectory() as tmp:
+            with isolated_githubtickets_modules(Path(tmp)) as mods:
+                gh = mods.github_app
+                store, client, _coordinator, sync, _support, _clock = await self._make_env(
+                    mods, Path(tmp), now
+                )
+                try:
+                    orig_tl = client.list_issue_timeline
+
+                    async def tl_with_close(*args, **kwargs):
+                        client.bump_pr(
+                            state="closed",
+                            assignees=(gh.GitHubUser(802, "DevB"),),
+                            requested_reviewers=(gh.GitHubUser(801, "DevA"),),
+                        )
+                        client.timeline.append(
+                            gh.TimelineEvent("assigned", gh.GitHubUser(802, "DevB"), now + timedelta(seconds=1), "asg-b")
+                        )
+                        return await orig_tl(*args, **kwargs)
+
+                    client.list_issue_timeline = tl_with_close
+                    client.bump_pr(
+                        labels=("Discord Ticket",),
+                        requested_reviewers=(gh.GitHubUser(801, "DevA"),),
+                    )
+                    await sync.poll_labeled_pull_requests_once()
+                    self.assertIsNone(await store.get_active_ticket_by_pr(1, 77, 99))
                 finally:
                     store.close()
 

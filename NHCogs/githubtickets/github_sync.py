@@ -404,6 +404,7 @@ def _sync_state_changed(
         or previous.last_head_sha != candidate.last_head_sha
         or previous.notified_review_ids != candidate.notified_review_ids
         or previous.initial_reviews_checked != candidate.initial_reviews_checked
+        or previous.requested_reviewers != candidate.requested_reviewers
     )
 
 
@@ -915,6 +916,16 @@ class GitHubSyncService:
         ticket = await self._store.get_active_ticket_by_pr(
             guild_id, snapshot.repository_id, snapshot.pr_number
         )
+        if not snapshot_refresh_failed and (
+            not snapshot.is_public
+            or not snapshot.is_open
+            or snapshot.draft
+            or not snapshot.has_label(TICKET_LABEL)
+        ):
+            if ticket is not None:
+                await self._finish_ticket_from_github(ticket)
+            return
+
         existing_sync = await self._store.get_pr_sync_state(
             guild_id, snapshot.repository_id, snapshot.pr_number
         )
@@ -938,16 +949,13 @@ class GitHubSyncService:
                 ),
                 pending_assignee=pending_assignee,
             )
-            if (
-                initial_reviews_checked
-                and not pending_assignee
-                and not snapshot_refresh_failed
-                and snapshot.requested_reviewers
-            ):
-                refreshed = await self._store.get_ticket(ticket.ticket_id)
-                if refreshed is not None:
-                    await self._schedule_requested_reviewer(refreshed, snapshot)
-                    ticket = await self._store.get_ticket(ticket.ticket_id) or refreshed
+            ticket = await self._finish_discovered_routing(
+                ticket,
+                snapshot,
+                initial_reviews_checked=initial_reviews_checked,
+                pending_assignee=pending_assignee,
+                snapshot_refresh_failed=snapshot_refresh_failed,
+            )
             pre_creation_review_ids = tuple(
                 event.event_id
                 for event in timeline_events
@@ -992,8 +1000,43 @@ class GitHubSyncService:
                 last_head_sha=snapshot.head_sha,
                 notified_review_ids=notified_review_ids,
                 initial_reviews_checked=initial_reviews_checked,
+                requested_reviewers=tuple(
+                    (user.user_id, user.login)
+                    for user in snapshot.requested_reviewers
+                    if not user.is_bot
+                ),
             )
         )
+
+    async def _finish_discovered_routing(
+        self,
+        ticket: Ticket,
+        snapshot: PullRequestSnapshot,
+        *,
+        initial_reviews_checked: bool,
+        pending_assignee: bool,
+        snapshot_refresh_failed: bool,
+    ) -> Ticket:
+        refreshed = await self._store.get_ticket(ticket.ticket_id) or ticket
+        if (
+            initial_reviews_checked
+            and not pending_assignee
+            and not snapshot_refresh_failed
+            and refreshed.state is TicketState.OPEN
+        ):
+            if snapshot.requested_reviewers or refreshed.github_direct_target_id is not None:
+                await self._reconcile_requested_reviewers(
+                    refreshed, snapshot.requested_reviewers
+                )
+                refreshed = await self._store.get_ticket(refreshed.ticket_id) or refreshed
+            if (
+                refreshed.state is TicketState.OPEN
+                and refreshed.next_action is None
+                and refreshed.team_ids
+            ):
+                await self._coordinator.arm_initial_automatic_schedule(refreshed.ticket_id)
+                refreshed = await self._store.get_ticket(refreshed.ticket_id) or refreshed
+        return refreshed
 
     async def _claim_discovered_ticket(
         self,
@@ -1209,13 +1252,13 @@ class GitHubSyncService:
                 include_pre_creation_reviews=include_pre_creation_reviews,
             )
             ticket = await self._store.get_ticket(ticket.ticket_id) or ticket
-            if (
-                next_initial_reviews_checked
-                and snapshot is not None
-                and snapshot.requested_reviewers
-            ):
-                await self._schedule_requested_reviewer(ticket, snapshot)
-                ticket = await self._store.get_ticket(ticket.ticket_id) or ticket
+
+        if not pending_assignee_now and next_initial_reviews_checked:
+            ticket = await self._reconcile_active_requested_routing(
+                ticket,
+                snapshot=snapshot,
+                sync_state=sync_state,
+            )
 
         next_head_sha, retry_push = await self._notify_author_push(
             ticket,
@@ -1245,6 +1288,43 @@ class GitHubSyncService:
         )
         if _sync_state_changed(sync_state, next_state):
             await self._store.save_pr_sync_state(next_state)
+
+    async def _reconcile_active_requested_routing(
+        self,
+        ticket: Ticket,
+        *,
+        snapshot: PullRequestSnapshot | None,
+        sync_state: PullRequestSyncState | None,
+    ) -> Ticket:
+        effective_requested_reviewers = (
+            snapshot.requested_reviewers
+            if snapshot is not None
+            else (
+                tuple(
+                    GitHubUser(uid, login)
+                    for uid, login in sync_state.requested_reviewers
+                )
+                if sync_state is not None
+                else ()
+            )
+        )
+        if (
+            effective_requested_reviewers
+            or ticket.github_direct_target_id is not None
+        ):
+            await self._reconcile_requested_reviewers(
+                ticket, effective_requested_reviewers
+            )
+            ticket = await self._store.get_ticket(ticket.ticket_id) or ticket
+        if (
+            ticket.state is TicketState.OPEN
+            and ticket.next_action is None
+            and ticket.team_ids
+            and (sync_state is None or not sync_state.initial_reviews_checked)
+        ):
+            await self._coordinator.arm_initial_automatic_schedule(ticket.ticket_id)
+            ticket = await self._store.get_ticket(ticket.ticket_id) or ticket
+        return ticket
 
     @staticmethod
     def _resolve_initial_review_check(
@@ -1307,6 +1387,15 @@ class GitHubSyncService:
             if snapshot is not None
             else (sync_state.observed_assignee_ids if sync_state is not None else ())
         )
+        requested_reviewers = (
+            tuple(
+                (user.user_id, user.login)
+                for user in snapshot.requested_reviewers
+                if not user.is_bot
+            )
+            if snapshot is not None
+            else (sync_state.requested_reviewers if sync_state is not None else ())
+        )
         return PullRequestSyncState(
             guild_id=ticket.guild_id,
             repository_id=ticket.repository_id,
@@ -1321,6 +1410,7 @@ class GitHubSyncService:
             last_head_sha=last_head_sha,
             notified_review_ids=notified_review_ids,
             initial_reviews_checked=initial_reviews_checked,
+            requested_reviewers=requested_reviewers,
         )
 
     async def _resolve_pr_author_profile(self, ticket: Ticket) -> Profile | None:
@@ -1665,22 +1755,25 @@ class GitHubSyncService:
                 return True
         return False
 
-    async def _schedule_requested_reviewer(
+    async def _reconcile_requested_reviewers(
         self,
         ticket: Ticket,
-        snapshot: PullRequestSnapshot,
+        requested_reviewers: Sequence[GitHubUser],
     ) -> bool:
         if (
-            not snapshot.requested_reviewers
-            or ticket.state is not TicketState.OPEN
+            ticket.state is not TicketState.OPEN
             or ticket.routing_mode
             not in (RoutingMode.AUTOMATIC, RoutingMode.DIRECT_AUTOMATIC)
             or ticket.current_target_id is not None
             or ticket.pending_target_id is not None
-            or ticket.next_action is NextAction.DIRECT_PING
+            or (
+                ticket.next_action is NextAction.DIRECT_PING
+                and ticket.github_direct_target_id is None
+            )
         ):
             return False
-        for user in snapshot.requested_reviewers:
+        candidate_user_ids: list[int] = []
+        for user in requested_reviewers:
             if user.is_bot or _is_pr_author(
                 user,
                 github_author_id=ticket.github_author_id,
@@ -1690,13 +1783,13 @@ class GitHubSyncService:
             member_id = await self._resolve_eligible_member(ticket.guild_id, user)
             if member_id is None or member_id == ticket.author_id:
                 continue
-            result = await self._coordinator.schedule_direct_reviewer_from_github(
-                ticket.ticket_id,
-                user_id=member_id,
-            )
-            if result.success:
-                return True
-        return False
+            if member_id not in candidate_user_ids:
+                candidate_user_ids.append(member_id)
+        result = await self._coordinator.reconcile_github_direct_reviewer(
+            ticket.ticket_id,
+            candidate_user_ids=candidate_user_ids,
+        )
+        return result.success
 
     async def _resolve_eligible_member(
         self,
