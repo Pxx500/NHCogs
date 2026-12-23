@@ -439,7 +439,7 @@ class GitHubTicketsCommandTests(unittest.IsolatedAsyncioTestCase):
                 content = "\n".join(pages)
                 self.assertIn("Automatic pings enabled: 60", content)
                 self.assertNotIn("<@1>", content)
-                self.assertIn("<@61> | Discord username unavailable | github61", content)
+                self.assertIn("<@61> | Discord username unavailable | github61 (unverified)", content)
                 self.assertLess(content.index("<@60>"), content.index("<@2>"))
                 for user_id in range(2, 62):
                     self.assertEqual(content.count(f"<@{user_id}>"), 1)

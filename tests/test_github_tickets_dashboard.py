@@ -411,6 +411,7 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
         member_actor_factory=None,
         start_device_flow=None,
         get_github_client=None,
+        begin_unverified_link=None,
         on_profile_cleared=None,
     ):
         store = store or FakeStore()
@@ -432,6 +433,7 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
             member_actor_factory=member_actor_factory,
             start_device_flow=start_device_flow or default_start,
             get_github_client=get_github_client or mock.AsyncMock(return_value=None),
+            begin_unverified_link=begin_unverified_link or (lambda _guild, _user: lambda: True),
             on_profile_cleared=on_profile_cleared,
             clock=lambda: datetime(2026, 8, 26, 12, 0, tzinfo=timezone.utc),
         )
@@ -588,7 +590,7 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
         await modal.on_submit(submit_interaction)
 
         content, kwargs = submit_interaction.response.messages[0]
-        self.assertEqual(content, "<@10> | nova\\_dev | Nova")
+        self.assertEqual(content, "<@10> | nova\\_dev | Nova (unverified)")
         self.assertTrue(kwargs["ephemeral"])
         self.assertFalse(kwargs["allowed_mentions"].users)
 
@@ -697,6 +699,39 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
         )
         await view.render_content(10)
         self.assertTrue(button.disabled)
+
+    async def test_unverified_link_is_dropped_when_profile_is_cleared_during_lookup(self):
+        for cancel in ("cancel", "cancel_user", None):
+            with self.subTest(cancel=cancel):
+                flows = dashboard_module.DeviceFlowManager()
+                store = FakeStore()
+                store.link_unverified_github_account = mock.AsyncMock()
+
+                async def get_user(_login, flows=flows, cancel=cancel):
+                    if cancel == "cancel":
+                        await flows.cancel(100, 10)
+                    elif cancel == "cancel_user":
+                        await flows.cancel_user(10)
+                    return github_app_module.GitHubUser(501, "Octocat")
+
+                view, _store, _actor = self.make_dashboard(
+                    store,
+                    get_github_client=mock.AsyncMock(
+                        return_value=mock.Mock(get_user=get_user)
+                    ),
+                    begin_unverified_link=flows.begin_unverified_link,
+                )
+                opened = FakeInteraction()
+                await view.children[5].callback(opened)
+                interaction = FakeInteraction()
+                await opened.response.modals[0].on_submit(interaction)
+                reply = interaction.followup.send.await_args.args[0]
+                if cancel is None:
+                    self.assertIn("without verification", reply)
+                    store.link_unverified_github_account.assert_awaited_once()
+                else:
+                    self.assertIn("cancelled", reply)
+                    store.link_unverified_github_account.assert_not_awaited()
 
     async def test_device_flow_links_account_and_offers_org_invite(self):
         now = datetime(2026, 8, 26, 12, 0, tzinfo=timezone.utc)
@@ -922,6 +957,7 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
             ),
             start_device_flow=mock.AsyncMock(),
             get_github_client=mock.AsyncMock(return_value=None),
+            begin_unverified_link=mock.Mock(),
             clock=lambda: now,
             user_id=None,
         )
@@ -951,6 +987,7 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
             ),
             start_device_flow=mock.AsyncMock(),
             get_github_client=mock.AsyncMock(return_value=None),
+            begin_unverified_link=mock.Mock(),
             clock=lambda: now,
             user_id=10,
             guild_name="Alpha Guild",
@@ -1886,6 +1923,7 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
             member_actor_factory=lambda m: coordinator.TicketActor(m.id, True, False),
             start_device_flow=mock.AsyncMock(),
             get_github_client=mock.AsyncMock(return_value=None),
+            begin_unverified_link=mock.Mock(),
             clock=lambda: now,
             is_eligible=lambda _uid: eligible,
         )
@@ -1906,6 +1944,7 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
             member_actor_factory=lambda m: coordinator.TicketActor(m.id, True, False),
             start_device_flow=mock.AsyncMock(),
             get_github_client=mock.AsyncMock(return_value=None),
+            begin_unverified_link=mock.Mock(),
             clock=lambda: now,
             is_eligible=lambda _uid: eligible,
         )
@@ -1945,6 +1984,7 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
             member_actor_factory=lambda m: coordinator.TicketActor(m.id, True, False),
             start_device_flow=mock.AsyncMock(),
             get_github_client=mock.AsyncMock(return_value=None),
+            begin_unverified_link=mock.Mock(),
             clock=lambda: now,
             bot=types.SimpleNamespace(),
             user_id=10,

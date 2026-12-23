@@ -32,6 +32,7 @@ from .store import GitHubTicketsStore
 
 CreateTicket = Callable[[TicketRequest, TicketActor], Awaitable[TicketResult]]
 GetGitHubClient = Callable[[], Awaitable[GitHubAppClient | None]]
+BeginUnverifiedLink = Callable[[int, int], Callable[[], bool]]
 class StartDeviceFlow(Protocol):
     def __call__(
         self,
@@ -206,7 +207,9 @@ def _profile_line(profile: Profile, member: discord.Member) -> str:
     ) + (
         catalog_text(
             "githubtickets.profile_line_github_username",
-            github_username=profile.github_username,
+            github_username=presentation.linked_github_username(
+                profile.github_username, verified=profile.github_verified
+            ),
         )
         if profile.github_username
         else ""
@@ -364,6 +367,26 @@ class DeviceFlowManager:
         self._next_gen = 0
         self._generations: dict[tuple[int, int], int] = {}
         self._tasks: dict[tuple[int, int], asyncio.Task[None]] = {}
+        self._pending_links: dict[tuple[int, int], int] = {}
+
+    def begin_unverified_link(self, guild_id: int, user_id: int) -> Callable[[], bool]:
+        """Track an unverified link while its account is looked up.
+
+        The returned callable must be called right before saving. It returns ``False``
+        when the profile was cleared, the member left or a newer attempt started.
+        """
+        key = (guild_id, user_id)
+        self._next_gen += 1
+        generation = self._next_gen
+        self._pending_links[key] = generation
+
+        def claim() -> bool:
+            if self._closed or self._pending_links.get(key) != generation:
+                return False
+            del self._pending_links[key]
+            return True
+
+        return claim
 
     def _is_active(self, guild_id: int, user_id: int, generation: int) -> bool:
         return (
@@ -381,6 +404,8 @@ class DeviceFlowManager:
         key = (guild_id, user_id)
         if generation is not None and self._generations.get(key) != generation:
             return None
+        if generation is None:
+            self._pending_links.pop(key, None)
         self._generations.pop(key, None)
         task = self._tasks.pop(key, None)
         if task is not None and not task.done():
@@ -406,7 +431,7 @@ class DeviceFlowManager:
     async def cancel_user(self, user_id: int) -> None:
         keys = [
             key
-            for key in set(self._generations) | set(self._tasks)
+            for key in set(self._generations) | set(self._tasks) | set(self._pending_links)
             if key[1] == user_id
         ]
         tasks = [
@@ -420,6 +445,7 @@ class DeviceFlowManager:
     async def close(self) -> None:
         self._closed = True
         self._generations.clear()
+        self._pending_links.clear()
         tasks = list(self._tasks.values())
         self._tasks.clear()
         for task in tasks:
@@ -946,6 +972,7 @@ class LinkUnverifiedGitHubModal(_DashboardModal):
         guild_id: int,
         actor_factory: ActorFactory,
         get_github_client: GetGitHubClient,
+        begin_link: BeginUnverifiedLink,
         clock: Callable[[], datetime],
         on_linked: Callable[[], Awaitable[None]],
     ) -> None:
@@ -955,6 +982,7 @@ class LinkUnverifiedGitHubModal(_DashboardModal):
         self._guild_id = guild_id
         self._actor_factory = actor_factory
         self._get_github_client = get_github_client
+        self._begin_link = begin_link
         self._clock = clock
         self._on_linked = on_linked
         self.github_username = discord.ui.TextInput(
@@ -983,6 +1011,9 @@ class LinkUnverifiedGitHubModal(_DashboardModal):
         )
 
     async def _link(self, interaction: discord.Interaction) -> str:
+        claim_link = self._begin_link(
+            self._guild_id, self._actor_factory(interaction).user_id
+        )
         client = await self._get_github_client()
         if client is None:
             return presentation.GITHUB_NOT_CONFIGURED
@@ -992,14 +1023,19 @@ class LinkUnverifiedGitHubModal(_DashboardModal):
             return catalog_text("githubtickets.unverified_link.unavailable")
         if github_user is None:
             return catalog_text("githubtickets.unverified_link.not_found")
-        return await self._save(interaction, github_user)
+        return await self._save(interaction, github_user, claim_link)
 
     async def _save(
-        self, interaction: discord.Interaction, github_user: GitHubUser
+        self,
+        interaction: discord.Interaction,
+        github_user: GitHubUser,
+        claim_link: Callable[[], bool],
     ) -> str:
         actor = self._actor_factory(interaction)
         if not actor.can_participate:
             return presentation.CANNOT_USE_ACTION
+        if not claim_link():
+            return catalog_text("githubtickets.unverified_link.cancelled")
         try:
             await self._store.link_unverified_github_account(
                 guild_id=self._guild_id,
@@ -1601,6 +1637,7 @@ class GitHubTicketsDashboard(_DashboardView):
         member_actor_factory: MemberActorFactory,
         start_device_flow: StartDeviceFlow,
         get_github_client: GetGitHubClient,
+        begin_unverified_link: BeginUnverifiedLink,
         on_profile_cleared: Callable[[int, int], Awaitable[None]] | None = None,
         clock: Callable[[], datetime] = _utc_now,
         bot: Any = None,
@@ -1618,6 +1655,7 @@ class GitHubTicketsDashboard(_DashboardView):
         self._member_actor_factory = member_actor_factory
         self._start_device_flow = start_device_flow
         self._get_github_client = get_github_client
+        self._begin_unverified_link = begin_unverified_link
         self._on_profile_cleared = on_profile_cleared
         self._clock = clock
         self._bot = bot
@@ -1864,6 +1902,7 @@ class GitHubTicketsDashboard(_DashboardView):
                 guild_id=self._guild_id,
                 actor_factory=self._actor_factory,
                 get_github_client=self._get_github_client,
+                begin_link=self._begin_unverified_link,
                 clock=self._clock,
                 on_linked=lambda: self.refresh(actor.user_id),
             )

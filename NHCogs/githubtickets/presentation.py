@@ -371,6 +371,14 @@ def developer_profile(
     )
 
 
+def linked_github_username(github_username: str, *, verified: bool) -> str:
+    if verified:
+        return github_username
+    return catalog_text(
+        "githubtickets.developer_profile.unverified", github_username=github_username
+    )
+
+
 def profile_dashboard_summary(
     *,
     has_profile: bool,

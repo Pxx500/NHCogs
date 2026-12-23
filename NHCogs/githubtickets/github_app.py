@@ -46,7 +46,7 @@ _RATE_LIMIT_403_PHRASES = (
     "wait a few minutes",
 )
 
-_USERNAME_PATTERN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$")
+_USERNAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}$")
 _PROFILE_URL_PATTERN = re.compile(
     r"^(?:https?://)?(?:www\.)?github\.com/([^/?#\s]+)(?:/.*)?$",
     re.ASCII | re.IGNORECASE,

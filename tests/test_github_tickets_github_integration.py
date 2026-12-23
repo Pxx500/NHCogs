@@ -166,6 +166,7 @@ class GitHubAppAndSyncTests(unittest.IsolatedAsyncioTestCase):
                     "Pxx500",
                 )
                 self.assertIsNone(gh.normalize_github_username("-bad-name"))
+                self.assertEqual(gh.normalize_github_username("legacy-"), "legacy-")
                 self.assertIsNone(gh.normalize_github_username("bad--name"))
                 self.assertEqual(
                     gh.normalize_github_search_query("https://github.com/@Pxx50"),
