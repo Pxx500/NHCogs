@@ -1016,7 +1016,6 @@ class GitHubTicketsStoreTests(unittest.IsolatedAsyncioTestCase):
             target_user_id=2,
             next_action_at=self.now,
             updated_at=self.now,
-            maximum_pings=3,
         )
         assert scheduled is not None
         self.assertEqual(scheduled.github_direct_target_id, 2)

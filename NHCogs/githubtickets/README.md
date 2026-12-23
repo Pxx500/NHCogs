@@ -133,7 +133,7 @@ In a channel visible to `@everyone`, configuration values are not read. The over
 | `[p]githubtickets onboardingdm` | Show whether onboarding DMs are enabled |
 | `[p]githubtickets onboardingdm <on\|off>` | Enable or disable onboarding DMs when members receive a participant role |
 | `[p]githubtickets team` | Show GitHub review-team sync configuration and commands |
-| `[p]githubtickets maxpings <count>` | Set the maximum number of pings per ticket |
+| `[p]githubtickets maxpings <count>` | Set the maximum number of automatic pings per ticket |
 | `[p]githubtickets timing` | Show routing timing configuration and commands |
 | `[p]githubtickets profile` | Show developer-profile maintenance commands |
 
@@ -199,7 +199,7 @@ Teams are tracked by numeric GitHub team ID, so renaming a team on GitHub preser
 
 | Command | Description |
 |---|---|
-| `[p]githubtickets maxpings <count>` | Set the maximum number of pings per ticket |
+| `[p]githubtickets maxpings <count>` | Set the maximum number of automatic pings per ticket |
 | `[p]githubtickets timing` | Show all routing timing values and commands |
 | `[p]githubtickets timing protection <duration>` | Set the automatic-ping protection period after ticket activity |
 | `[p]githubtickets timing volunteer <duration>` | Set the initial period where anyone can claim before automatic routing |
@@ -209,11 +209,11 @@ Teams are tracked by numeric GitHub team ID, so renaming a team on GitHub preser
 | `[p]githubtickets timing offline <duration>` | Set the response time after pinging an Offline reviewer |
 | `[p]githubtickets timing direct <duration>` | Set the response time for a direct reviewer |
 
-Durations accept a nonnegative integer with an optional `s`, `m`, or `h` suffix. A value without a suffix is interpreted as seconds. Setting the maximum ping count to `0` disables scheduled pings without closing existing tickets.
+Durations accept a nonnegative integer with an optional `s`, `m`, or `h` suffix. A value without a suffix is interpreted as seconds. The ping limit covers only automatic pings. Direct pings, from `/newticket` or a review requested on GitHub, are always sent and do not count toward it. Setting it to `0` disables automatic pings without closing existing tickets.
 
 Defaults:
 
-- Maximum pings: `3`
+- Maximum automatic pings: `3`
 - Protection period: `10` seconds
 - Initial volunteer window: `2` hours
 - Online response time: `2` hours
@@ -222,7 +222,7 @@ Defaults:
 - Offline response time: `24` hours
 - Direct response time: `24` hours
 
-Automatic routing prefers Online members, then Idle, Do Not Disturb, and Offline members. It considers only cached server members with a participant role or Manage Messages, a stored profile with a linked GitHub account, automatic pings enabled, and membership in at least one of the ticket's active review teams. The ticket author (matched by Discord ID or GitHub account) is never selected as an automatic reviewer. If no eligible reviewer belongs to any of the ticket's teams, the ticket remains open without an automatic ping. A reviewer who declined, unassigned, timed out, or was already pinged cannot be selected again for the same ticket. When the ping limit is exhausted, the ticket remains open for a manual claim.
+Automatic routing prefers Online members, then Idle, Do Not Disturb, and Offline members. It considers only cached server members with a participant role or Manage Messages, a stored profile with a linked GitHub account, automatic pings enabled, and membership in at least one of the ticket's active review teams. The ticket author (matched by Discord ID or GitHub account) is never selected as an automatic reviewer. If no eligible reviewer belongs to any of the ticket's teams, the ticket remains open without an automatic ping. A reviewer who declined, unassigned, timed out, or was already pinged cannot be selected again for the same ticket. When the automatic ping limit is exhausted, the ticket remains open for a manual claim.
 
 Automatic routing reads a member's presence only after checking their profile opt-in, team match, permissions, and ticket exclusions. Disabling automatic pings or clearing the profile prevents new automatic selections using presence. Unsent queued automatic notifications are checked again before sending and cancelled or routed to another eligible reviewer. A notification whose sending is already underway may still complete. Current presence is used briefly to choose a reviewer and calculate the response deadline. Raw presence tiers are not saved in pending reservations or ping history. Before a fresh send, the target's eligibility and current status are checked again. Previously sent pings are recovered without another status read or duplicate send.
 
@@ -283,7 +283,7 @@ The cog polls GitHub and respects rate-limit headers, using conditional requests
 - **Active ticket sync (every 30 seconds)**: checks each active ticket's PR snapshot and issue timeline.
   - Closing, merging, converting to draft, or removing the `Discord Ticket` label closes and removes the Discord ticket
   - Title changes and requested review team changes update the Discord ticket message
-  - Individual GitHub `requested_reviewers` on open tickets schedule direct reviewer pings in the ticket thread for linked eligible participants (respecting `No ping`, `Direct then wait`, `maxpings`, active/pending pings, and previous pings or exclusions, and falling back to automatic team routing if matched review teams exist)
+  - Individual GitHub `requested_reviewers` on open tickets schedule direct reviewer pings in the ticket thread for linked eligible participants (respecting `No ping`, `Direct then wait`, active/pending pings, and previous pings or exclusions, and falling back to automatic team routing if matched review teams exist)
   - GitHub assignee additions/removals and active `Approve` or `Request changes` reviews claim or update the Discord ticket for linked eligible participants (keeping the first eligible reviewer if already claimed, and syncing review-based claims back to GitHub assignees). Existing active pre-creation reviews are checked once during initial timeline baselining as a fallback behind current GitHub assignees, skipping dismissed reviews, reviews superseded by a later GitHub unassign, truncated timelines, and Discord declines; already-baselined tickets from before upgrade are not backfilled
   - PR activity pings post in the ticket thread for opted-in participants: PR approvals, change requests, and review comments ping the linked PR author (skipping bots and self-reviews, collapsing multiple new reviews from the same reviewer in one poll), and new commits or force-pushes on claimed PRs ping the assigned reviewer (skipping initial baseline and reviewer self-force-pushes)
 - **Team reconciliation (every 24 hours)**: refreshes leaf sub-teams and team memberships under the configured parent team and backfills GitHub user IDs and renamed logins on stored profiles
