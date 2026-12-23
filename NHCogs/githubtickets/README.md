@@ -90,6 +90,8 @@ The available ping behaviors are:
 - Direct then wait pings the selected reviewer immediately and does not fall back to automatic routing
 - Direct then automatic pings the selected reviewer immediately, waits for the direct response time, then starts automatic routing
 
+If the PR already has an eligible GitHub assignee or an active pre-creation `Approve` / `Request changes` review when initial GitHub sync runs, that reviewer claims the ticket and cancels any remaining scheduled pings (including direct routing).
+
 ### Manage your developer profile
 
 `/developerprofile` (or **Developer Profile** in the DM menu)
@@ -280,7 +282,7 @@ The cog polls GitHub and respects rate-limit headers, using conditional requests
 - **Active ticket sync (every 30 seconds)**: checks each active ticket's PR snapshot and issue timeline.
   - Closing, merging, converting to draft, or removing the `Discord Ticket` label closes and removes the Discord ticket
   - Title changes and requested review team changes update the Discord ticket message
-  - GitHub assignee additions/removals and active `Approve` or `Request changes` reviews (including existing active reviews present when the ticket is first created and baselined, unless superseded by a current GitHub assignee or a later unassign/decline) claim or update the Discord ticket for linked eligible participants (keeping the first eligible reviewer if already claimed, and syncing review-based claims back to GitHub assignees)
+  - GitHub assignee additions/removals and active `Approve` or `Request changes` reviews claim or update the Discord ticket for linked eligible participants (keeping the first eligible reviewer if already claimed, and syncing review-based claims back to GitHub assignees). Existing active pre-creation reviews are checked once during initial timeline baselining as a fallback behind current GitHub assignees, skipping dismissed reviews, reviews superseded by a later GitHub unassign, truncated timelines, and Discord declines; already-baselined tickets from before upgrade are not backfilled
   - PR activity pings post in the ticket thread for opted-in participants: PR approvals, change requests, and review comments ping the linked PR author (skipping bots and self-reviews, collapsing multiple new reviews from the same reviewer in one poll), and new commits or force-pushes on claimed PRs ping the assigned reviewer (skipping initial baseline and reviewer self-force-pushes)
 - **Team reconciliation (every 24 hours)**: refreshes leaf sub-teams and team memberships under the configured parent team and backfills GitHub user IDs and renamed logins on stored profiles
 

@@ -47,7 +47,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping, Sequence
 
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 _FUZZY_SEARCH_THRESHOLD = 0.6
 
 
@@ -604,12 +604,30 @@ def _add_github_verified_v5(connection: sqlite3.Connection) -> None:
     )
 
 
+def _add_initial_reviews_checked_v6(connection: sqlite3.Connection) -> None:
+    connection.execute(
+        """
+        ALTER TABLE github_pr_sync
+            ADD COLUMN initial_reviews_checked INTEGER NOT NULL DEFAULT 1
+            CHECK (initial_reviews_checked IN (0, 1))
+        """
+    )
+    connection.execute(
+        """
+        UPDATE github_pr_sync
+        SET initial_reviews_checked = 0
+        WHERE last_timeline_at IS NULL
+        """
+    )
+
+
 MIGRATIONS = (
     _create_schema_v1,
     _minimize_persisted_data_v2,
     _upgrade_to_github_teams_polling_v3,
     _add_pr_activity_pings_v4,
     _add_github_verified_v5,
+    _add_initial_reviews_checked_v6,
 )
 
 
@@ -1107,6 +1125,7 @@ class GitHubTicketsStore(SQLiteStore):
         updated_at: datetime,
         *,
         queue_github_assign: bool = False,
+        respect_exclusions: bool = False,
     ) -> bool:
         async with self._lock:
             return await asyncio.to_thread(
@@ -1115,7 +1134,8 @@ class GitHubTicketsStore(SQLiteStore):
                 assignee_id,
                 protection_until,
                 updated_at,
-                queue_github_assign,
+                queue_github_assign=queue_github_assign,
+                respect_exclusions=respect_exclusions,
             )
 
     async def decline(
@@ -3212,7 +3232,9 @@ class GitHubTicketsStore(SQLiteStore):
         assignee_id: int,
         protection_until: datetime,
         updated_at: datetime,
+        *,
         queue_github_assign: bool = False,
+        respect_exclusions: bool = False,
     ) -> bool:
         with self._db.connection() as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -3226,6 +3248,16 @@ class GitHubTicketsStore(SQLiteStore):
             ).fetchone()
             if row is None:
                 return False
+            if respect_exclusions:
+                excluded = connection.execute(
+                    """
+                    SELECT 1 FROM ticket_exclusions
+                    WHERE ticket_id = ? AND user_id = ?
+                    """,
+                    (ticket_id, assignee_id),
+                ).fetchone()
+                if excluded is not None:
+                    return False
             cursor = connection.execute(
                 """
                 UPDATE tickets
@@ -4384,6 +4416,7 @@ class GitHubTicketsStore(SQLiteStore):
                 str(row["last_head_sha"]) if row["last_head_sha"] is not None else None
             ),
             notified_review_ids=notified_review_ids,
+            initial_reviews_checked=bool(int(row["initial_reviews_checked"])),
         )
 
     def _save_pr_sync_state_sync(self, state: PullRequestSyncState) -> None:
@@ -4395,8 +4428,8 @@ class GitHubTicketsStore(SQLiteStore):
                     guild_id, repository_id, pr_number, pr_etag, timeline_etag,
                     timeline_page, last_timeline_at, last_event_ids,
                     observed_assignee_ids, last_head_sha, notified_review_ids,
-                    updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    initial_reviews_checked, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (guild_id, repository_id, pr_number) DO UPDATE SET
                     pr_etag = excluded.pr_etag,
                     timeline_etag = excluded.timeline_etag,
@@ -4406,6 +4439,7 @@ class GitHubTicketsStore(SQLiteStore):
                     observed_assignee_ids = excluded.observed_assignee_ids,
                     last_head_sha = excluded.last_head_sha,
                     notified_review_ids = excluded.notified_review_ids,
+                    initial_reviews_checked = excluded.initial_reviews_checked,
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -4424,6 +4458,7 @@ class GitHubTicketsStore(SQLiteStore):
                     json.dumps(
                         list(state.notified_review_ids[-200:]), separators=(",", ":")
                     ),
+                    int(state.initial_reviews_checked),
                     _serialize_datetime(state.updated_at),
                 ),
             )
