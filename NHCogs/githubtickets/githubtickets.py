@@ -2201,13 +2201,10 @@ class GitHubTickets(commands.Cog):
                 return team
         return None
 
-    async def _collect_onboarding_candidates(
+    async def _load_complete_guild_members(
         self, guild: discord.Guild
-    ) -> tuple[int, ...] | None:
+    ) -> tuple[discord.Member, ...] | None:
         guild_id = int(guild.id)
-        participant_roles = self._participant_roles.get(guild_id, frozenset())
-        if not participant_roles:
-            return ()
         if getattr(guild, "unavailable", False):
             return None
         chunked_members = None
@@ -2220,17 +2217,25 @@ class GitHubTickets(commands.Cog):
                 )
             except (asyncio.TimeoutError, discord.HTTPException, OSError) as error:
                 log.warning(
-                    "GitHub Tickets guild member chunk failed for onboarding backfill (guild=%s, error=%s)",
+                    "GitHub Tickets guild member chunk failed (guild=%s, error=%s)",
                     guild_id,
                     type(error).__name__,
                 )
                 return None
         if hasattr(guild, "chunked"):
-            members = complete_guild_members(guild, chunked_members)
-            if members is None:
-                return None
-        else:
-            members = tuple(getattr(guild, "members", ()))
+            return complete_guild_members(guild, chunked_members)
+        return tuple(getattr(guild, "members", ()))
+
+    async def _collect_onboarding_candidates(
+        self, guild: discord.Guild
+    ) -> tuple[int, ...] | None:
+        guild_id = int(guild.id)
+        participant_roles = self._participant_roles.get(guild_id, frozenset())
+        if not participant_roles:
+            return ()
+        members = await self._load_complete_guild_members(guild)
+        if members is None:
+            return None
         profiles_by_id = {
             profile.user_id: profile
             for profile in await self.store.list_profiles(guild_id)
@@ -2668,3 +2673,154 @@ class GitHubTickets(commands.Cog):
             await send_private_reply(
                 ctx, page, allowed_mentions=discord.AllowedMentions.none()
             )
+
+    @githubtickets_profile.group(name="github", invoke_without_command=True)
+    @message_doc("githubtickets.help.githubtickets_profile_github")
+    async def githubtickets_profile_github(self, ctx: commands.Context) -> None:
+        await self._send_group_overview(ctx)
+
+    @githubtickets_profile_github.command(name="summary")
+    @message_doc("githubtickets.help.githubtickets_profile_github_summary")
+    async def githubtickets_profile_github_summary(self, ctx: commands.Context) -> None:
+        await self._send_github_verification_report(ctx)
+
+    @githubtickets_profile_github.command(name="verified")
+    @message_doc("githubtickets.help.githubtickets_profile_github_verified")
+    async def githubtickets_profile_github_verified(
+        self, ctx: commands.Context
+    ) -> None:
+        await self._send_github_verification_report(ctx, verified=True)
+
+    @githubtickets_profile_github.command(name="unverified")
+    @message_doc("githubtickets.help.githubtickets_profile_github_unverified")
+    async def githubtickets_profile_github_unverified(
+        self, ctx: commands.Context
+    ) -> None:
+        await self._send_github_verification_report(ctx, verified=False)
+
+    @staticmethod
+    def _github_verification_line(
+        member_id: int,
+        member_name: str,
+        github_username: str | None,
+        *,
+        is_verified: bool,
+    ) -> str:
+        escaped_name = discord.utils.escape_mentions(
+            discord.utils.escape_markdown(member_name)
+        )
+        line = catalog_text(
+            "githubtickets.profile_line",
+            user_id=member_id,
+            discord_name=escaped_name,
+        )
+        if not github_username:
+            return line
+        escaped_github = discord.utils.escape_mentions(
+            discord.utils.escape_markdown(github_username)
+        )
+        github_label = (
+            escaped_github
+            if is_verified
+            else catalog_text(
+                "githubtickets.developer_profile.unverified",
+                github_username=escaped_github,
+            )
+        )
+        return line + catalog_text(
+            "githubtickets.profile_line_github_username",
+            github_username=github_label,
+        )
+
+    async def _build_github_verification_pages(
+        self,
+        guild_id: int,
+        members: tuple[discord.Member, ...],
+        participant_roles: frozenset[int],
+        *,
+        verified: bool | None,
+    ) -> tuple[str, ...]:
+        profiles_by_id = {
+            profile.user_id: profile
+            for profile in await self.store.list_profiles(guild_id)
+        }
+        total = 0
+        verified_count = 0
+        unverified_linked = 0
+        users: list[tuple[str, int, str]] = []
+        for index, member in enumerate(members):
+            if index > 0 and index % 50 == 0:
+                await asyncio.sleep(0)
+            if getattr(member, "bot", False):
+                continue
+            role_ids = {int(role.id) for role in getattr(member, "roles", ())}
+            if not (role_ids & participant_roles):
+                continue
+            member_id = int(member.id)
+            profile = profiles_by_id.get(member_id)
+            github_username = profile.github_username if profile is not None else None
+            is_verified = (
+                profile is not None
+                and profile.github_verified
+                and bool(github_username)
+            )
+            total += 1
+            if is_verified:
+                verified_count += 1
+            elif github_username:
+                unverified_linked += 1
+            if verified is None or is_verified != verified:
+                continue
+            line = self._github_verification_line(
+                member_id, member.name, github_username, is_verified=is_verified
+            )
+            users.append((member.name.casefold(), member_id, line))
+        if verified is None:
+            return (
+                presentation.github_verification_summary(
+                    total=total,
+                    verified=verified_count,
+                    unverified_linked=unverified_linked,
+                ),
+            )
+        users.sort()
+        return presentation.github_verification_pages(
+            verified=verified, users=[line for _, _, line in users]
+        )
+
+    async def _send_github_verification_report(
+        self, ctx: commands.Context, *, verified: bool | None = None
+    ) -> None:
+        if not command_overview.channel_is_private(ctx.guild, ctx.channel):
+            raise commands.UserFeedbackCheckFailure(
+                catalog_text(
+                    "githubtickets.send_ping_report.run_this_command_in_a_channel_hidden"
+                )
+            )
+        guild_id = int(ctx.guild.id)
+        participant_roles = self._participant_roles.get(guild_id, frozenset())
+        no_mentions = discord.AllowedMentions.none()
+        if not participant_roles:
+            pages = (
+                (
+                    presentation.github_verification_summary(
+                        total=0, verified=0, unverified_linked=0
+                    ),
+                )
+                if verified is None
+                else presentation.github_verification_pages(verified=verified, users=())
+            )
+        else:
+            members = await self._load_complete_guild_members(ctx.guild)
+            if members is None:
+                await send_private_reply(
+                    ctx,
+                    catalog_text("githubtickets.github_verification.incomplete_cache"),
+                    allowed_mentions=no_mentions,
+                )
+                return
+            pages = await self._build_github_verification_pages(
+                guild_id, members, participant_roles, verified=verified
+            )
+        for page in pages:
+            await send_private_reply(ctx, page, allowed_mentions=no_mentions)

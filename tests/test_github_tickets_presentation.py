@@ -257,6 +257,64 @@ class GitHubTicketsPresentationTests(unittest.TestCase):
         self.assertGreater(len(pages), 1)
         self.assertTrue(pages[0].endswith(f"Page 1 of {len(pages)}"))
 
+    def test_github_verification_summary_handles_zero_and_breakdown(self):
+        presentation = load_presentation_module()
+
+        self.assertEqual(
+            presentation.github_verification_summary(total=0, verified=0),
+            "GitHub account verification\n"
+            "Total participants: 0\n"
+            "Verified: 0 (0.0%)\n"
+            "Unverified: 0 (0.0%)\n"
+            "Unverified link: 0 · Not linked: 0",
+        )
+        self.assertEqual(
+            presentation.github_verification_summary(
+                total=5, verified=2, unverified_linked=2
+            ),
+            "GitHub account verification\n"
+            "Total participants: 5\n"
+            "Verified: 2 (40.0%)\n"
+            "Unverified: 3 (60.0%)\n"
+            "Unverified link: 2 · Not linked: 1",
+        )
+        # Defensive clamp so not_linked never goes negative if caller over-reports
+        self.assertIn(
+            "Unverified link: 5 · Not linked: 0",
+            presentation.github_verification_summary(
+                total=3, verified=1, unverified_linked=5
+            ),
+        )
+
+    def test_github_verification_pages_handle_empty_single_and_multi_page(self):
+        presentation = load_presentation_module()
+
+        empty_verified = presentation.github_verification_pages(verified=True, users=[])
+        self.assertEqual(empty_verified, ("Verified GitHub accounts: 0\nNo users found",))
+        empty_unverified = presentation.github_verification_pages(
+            verified=False, users=[]
+        )
+        self.assertEqual(
+            empty_unverified, ("Unverified GitHub accounts: 0\nNo users found",)
+        )
+
+        single = presentation.github_verification_pages(
+            verified=True, users=["<@1> | Alice | alice-gh"]
+        )
+        self.assertEqual(len(single), 1)
+        self.assertIn("Verified GitHub accounts: 1", single[0])
+        self.assertNotIn("Page ", single[0])
+
+        multi = presentation.github_verification_pages(
+            verified=False,
+            users=[f"<@{i}> | user{i:03} | gh{i:03} (unverified)" for i in range(100)],
+        )
+        self.assertGreater(len(multi), 1)
+        self.assertTrue(all(len(page) <= presentation.DISCORD_MESSAGE_LIMIT for page in multi))
+        self.assertTrue(multi[0].startswith("Unverified GitHub accounts: 100\n"))
+        self.assertTrue(multi[0].endswith(f"Page 1 of {len(multi)}"))
+        self.assertTrue(multi[-1].endswith(f"Page {len(multi)} of {len(multi)}"))
+
     def test_team_page_is_flat_and_only_shows_pagination_when_needed(self):
         presentation = load_presentation_module()
 
