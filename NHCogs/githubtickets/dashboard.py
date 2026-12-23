@@ -905,7 +905,7 @@ class EditProfileModal(_DashboardModal):
                     label=presentation.AUTOMATIC_REVIEW_PINGS,
                     description=presentation.AUTOMATIC_REVIEW_PINGS_DESCRIPTION,
                     value="automatic_pings",
-                    default=profile.automatic_pings if profile is not None else False,
+                    default=profile.automatic_pings if profile is not None else True,
                 ),
                 discord.SelectOption(
                     label=presentation.PR_REVIEWS_PINGS,

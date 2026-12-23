@@ -474,7 +474,8 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
             "Developer Profile\n"
             "GitHub: Not linked\n"
             "Review teams: None\n"
-            "Pings: None",
+            "Pings: Automatic review assignments, PR approvals and change requests, "
+            "PR review comments, Author pushes on claimed PRs",
         )
         self.assertTrue(kwargs["ephemeral"])
         self.assertEqual(
@@ -1717,7 +1718,8 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
             "Developer Profile\n"
             "GitHub: Not linked\n"
             "Review teams: None\n"
-            "Pings: None",
+            "Pings: Automatic review assignments, PR approvals and change requests, "
+            "PR review comments, Author pushes on claimed PRs",
         )
         self.assertEqual(view.children[0].label, "Link GitHub")
         self.assertEqual(view.children[0].style, discord.ButtonStyle.primary)

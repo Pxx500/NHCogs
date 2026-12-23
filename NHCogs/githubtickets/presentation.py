@@ -385,7 +385,7 @@ def profile_dashboard_summary(
     github_username: str | None = None,
     github_verified: bool = False,
     teams: Sequence[str] = (),
-    automatic_pings: bool = False,
+    automatic_pings: bool = True,
     notify_pr_reviews: bool = True,
     notify_pr_review_comments: bool = True,
     notify_author_pushes: bool = True,
@@ -421,24 +421,21 @@ def profile_dashboard_summary(
     else:
         github_line = catalog_text("githubtickets.dashboard.github_not_linked")
 
-    if has_profile:
-        enabled_pings = [
-            label
-            for enabled, label in (
-                (automatic_pings, AUTOMATIC_REVIEW_PINGS),
-                (notify_pr_reviews, PR_REVIEWS_PINGS),
-                (notify_pr_review_comments, PR_REVIEW_COMMENTS_PINGS),
-                (notify_author_pushes, AUTHOR_PUSHES_PINGS),
-            )
-            if enabled
-        ]
-        pings_text = (
-            ", ".join(enabled_pings)
-            if enabled_pings
-            else catalog_text("githubtickets.dashboard.pings_none")
+    enabled_pings = [
+        label
+        for enabled, label in (
+            (automatic_pings, AUTOMATIC_REVIEW_PINGS),
+            (notify_pr_reviews, PR_REVIEWS_PINGS),
+            (notify_pr_review_comments, PR_REVIEW_COMMENTS_PINGS),
+            (notify_author_pushes, AUTHOR_PUSHES_PINGS),
         )
-    else:
-        pings_text = catalog_text("githubtickets.dashboard.pings_none")
+        if enabled
+    ]
+    pings_text = (
+        ", ".join(enabled_pings)
+        if enabled_pings
+        else catalog_text("githubtickets.dashboard.pings_none")
+    )
     pings_line = catalog_text("githubtickets.dashboard.pings", pings=pings_text)
 
     if has_profile and teams:

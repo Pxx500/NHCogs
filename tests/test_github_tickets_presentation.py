@@ -502,7 +502,8 @@ class GitHubTicketsPresentationTests(unittest.TestCase):
             "Developer Profile\n"
             "GitHub: Not linked\n"
             "Review teams: None\n"
-            "Pings: None",
+            "Pings: Automatic review assignments, PR approvals and change requests, "
+            "PR review comments, Author pushes on claimed PRs",
         )
         self.assertEqual(
             presentation.profile_dashboard_summary(
@@ -572,7 +573,8 @@ class GitHubTicketsPresentationTests(unittest.TestCase):
             "Developer Profile · Alpha @\u200bhere Guild\n"
             "GitHub: Not linked\n"
             "Review teams: None\n"
-            "Pings: None",
+            "Pings: Automatic review assignments, PR approvals and change requests, "
+            "PR review comments, Author pushes on claimed PRs",
         )
 
     def test_profile_dashboard_summary_respects_custom_max_length_for_intro(self):
