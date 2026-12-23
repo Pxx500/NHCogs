@@ -1310,6 +1310,257 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                 finally:
                     store.close()
 
+    async def test_pre_creation_reviews_claim_on_discovery_without_reclaim_or_stale_ping(self):
+        now = datetime(2026, 12, 23, 2, 14, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            with isolated_githubtickets_modules(Path(tmp)) as mods:
+                gh = mods.github_app
+                pings: list[tuple[int, int, str]] = []
+
+                async def capture_ping(thread_id: int, target_id: int, content: str):
+                    pings.append((thread_id, target_id, content))
+
+                store, client, coordinator, sync, _support, clock = await self._make_env(
+                    mods, Path(tmp), now
+                )
+                sync._send_activity_ping = capture_ping
+                try:
+                    await store.save_profile(
+                        guild_id=1,
+                        user_id=103,
+                        github_user_id=803,
+                        github_username="AuthorDev",
+                        automatic_pings=False,
+                        notify_pr_reviews=True,
+                        notify_pr_review_comments=True,
+                        updated_at=now,
+                    )
+                    client.timeline.extend(
+                        (
+                            gh.TimelineEvent(
+                                kind="reviewed",
+                                actor=gh.GitHubUser(801, "DevA"),
+                                occurred_at=now - timedelta(days=10),
+                                event_id="pre-cr-a",
+                                review_state="changes_requested",
+                            ),
+                            gh.TimelineEvent(
+                                kind="reviewed",
+                                actor=gh.GitHubUser(802, "DevB"),
+                                occurred_at=now - timedelta(days=5),
+                                event_id="pre-app-b",
+                                review_state="approved",
+                            ),
+                        )
+                    )
+                    client.bump_pr(labels=("Discord Ticket",))
+                    await sync.poll_labeled_pull_requests_once()
+
+                    ticket = await store.get_active_ticket_by_pr(1, 77, 99)
+                    assert ticket is not None
+                    self.assertEqual(ticket.state, mods.models.TicketState.CLAIMED)
+                    self.assertEqual(ticket.assignee_id, 101)
+                    self.assertEqual(pings, [])
+
+                    await sync.drain_outbox_once()
+                    self.assertIn(("add_assignee", "DevA"), client.calls)
+                    client.bump_pr(assignees=(gh.GitHubUser(801, "DevA"),))
+                    await sync.poll_active_tickets_once()
+
+                    # Unassigning DevA must leave the ticket OPEN and never re-claim old pre-creation reviews.
+                    res = await coordinator.unassign(
+                        ticket.ticket_id, mods.coordinator.TicketActor(101, True, False)
+                    )
+                    self.assertTrue(res.success)
+                    await sync.drain_outbox_once()
+                    client.bump_pr(assignees=())
+                    client.timeline.append(
+                        gh.TimelineEvent(
+                            kind="unassigned",
+                            actor=gh.GitHubUser(801, "DevA"),
+                            occurred_at=now + timedelta(minutes=1),
+                            event_id="unasg-a",
+                        )
+                    )
+                    await sync.poll_active_tickets_once()
+                    after_unassign = await store.get_ticket(ticket.ticket_id)
+                    assert after_unassign is not None
+                    self.assertEqual(after_unassign.state, mods.models.TicketState.OPEN)
+                    self.assertIsNone(after_unassign.assignee_id)
+                finally:
+                    store.close()
+
+    async def test_pre_creation_reviews_newticket_and_decline_exclusion(self):
+        now = datetime(2026, 12, 23, 2, 14, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            with isolated_githubtickets_modules(Path(tmp)) as mods:
+                gh = mods.github_app
+                store, client, coordinator, sync, _support, _clock = await self._make_env(
+                    mods, Path(tmp), now
+                )
+                try:
+                    client.timeline.extend(
+                        (
+                            gh.TimelineEvent(
+                                kind="reviewed",
+                                actor=gh.GitHubUser(801, "DevA"),
+                                occurred_at=now - timedelta(days=7),
+                                event_id="pre-cr-a",
+                                review_state="changes_requested",
+                            ),
+                            gh.TimelineEvent(
+                                kind="reviewed",
+                                actor=gh.GitHubUser(802, "DevB"),
+                                occurred_at=now - timedelta(days=6),
+                                event_id="pre-app-b",
+                                review_state="approved",
+                            ),
+                        )
+                    )
+                    res = await coordinator.create_ticket(
+                        mods.coordinator.TicketRequest(
+                            guild_id=1,
+                            pr_url=client.snapshot.url,
+                            routing_mode=mods.models.RoutingMode.NONE,
+                            direct_target_id=None,
+                            team_ids=(),
+                        ),
+                        mods.coordinator.TicketActor(103, True, False),
+                    )
+                    self.assertTrue(res.success)
+                    ticket = await store.get_active_ticket_by_pr(1, 77, 99)
+                    assert ticket is not None
+                    await coordinator.decline(
+                        ticket.ticket_id, mods.coordinator.TicketActor(101, True, False)
+                    )
+                    await sync.poll_active_tickets_once()
+                    claimed = await store.get_ticket(ticket.ticket_id)
+                    assert claimed is not None
+                    self.assertEqual(claimed.state, mods.models.TicketState.CLAIMED)
+                    self.assertEqual(claimed.assignee_id, 102)
+                finally:
+                    store.close()
+
+    async def test_pre_creation_reviews_skip_dismissed_and_unassigned(self):
+        now = datetime(2026, 12, 23, 2, 14, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            with isolated_githubtickets_modules(Path(tmp)) as mods:
+                gh = mods.github_app
+                store, client, _coordinator, sync, _support, _clock = await self._make_env(
+                    mods, Path(tmp), now
+                )
+                try:
+                    client.timeline.extend(
+                        (
+                            gh.TimelineEvent(
+                                kind="reviewed",
+                                actor=gh.GitHubUser(801, "DevA"),
+                                occurred_at=now - timedelta(days=12),
+                                event_id="pre-dismissed",
+                                review_state="dismissed",
+                            ),
+                            gh.TimelineEvent(
+                                kind="reviewed",
+                                actor=gh.GitHubUser(802, "DevB"),
+                                occurred_at=now - timedelta(days=10),
+                                event_id="pre-unassigned-cr",
+                                review_state="changes_requested",
+                            ),
+                            gh.TimelineEvent(
+                                kind="unassigned",
+                                actor=gh.GitHubUser(802, "DevB"),
+                                occurred_at=now - timedelta(days=9),
+                                event_id="pre-unasg",
+                            ),
+                        )
+                    )
+                    client.bump_pr(labels=("Discord Ticket",))
+                    await sync.poll_labeled_pull_requests_once()
+                    ticket = await store.get_active_ticket_by_pr(1, 77, 99)
+                    assert ticket is not None
+                    self.assertEqual(ticket.state, mods.models.TicketState.OPEN)
+                    self.assertIsNone(ticket.assignee_id)
+                finally:
+                    store.close()
+
+    async def test_pre_creation_review_yields_to_existing_assignee_and_retries_timeline(self):
+        now = datetime(2026, 12, 23, 2, 14, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            with isolated_githubtickets_modules(Path(tmp)) as mods:
+                gh = mods.github_app
+                store, client, _coordinator, sync, _support, _clock = await self._make_env(
+                    mods, Path(tmp), now
+                )
+                try:
+                    client.timeline.extend(
+                        (
+                            gh.TimelineEvent(
+                                kind="reviewed",
+                                actor=gh.GitHubUser(801, "DevA"),
+                                occurred_at=now - timedelta(days=10),
+                                event_id="pre-cr-a",
+                                review_state="changes_requested",
+                            ),
+                            gh.TimelineEvent(
+                                kind="assigned",
+                                actor=gh.GitHubUser(802, "DevB"),
+                                occurred_at=now - timedelta(days=2),
+                                event_id="pre-asg-b",
+                            ),
+                        )
+                    )
+                    client.bump_pr(
+                        labels=("Discord Ticket",),
+                        assignees=(gh.GitHubUser(802, "DevB"),),
+                    )
+                    await sync.poll_labeled_pull_requests_once()
+                    ticket = await store.get_active_ticket_by_pr(1, 77, 99)
+                    assert ticket is not None
+                    self.assertEqual(ticket.state, mods.models.TicketState.CLAIMED)
+                    self.assertEqual(ticket.assignee_id, 102)
+                finally:
+                    store.close()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with isolated_githubtickets_modules(Path(tmp)) as mods:
+                gh = mods.github_app
+                store, client, _coordinator, sync, _support, _clock = await self._make_env(
+                    mods, Path(tmp), now
+                )
+                try:
+                    client.timeline.append(
+                        gh.TimelineEvent(
+                            kind="reviewed",
+                            actor=gh.GitHubUser(801, "DevA"),
+                            occurred_at=now - timedelta(days=10),
+                            event_id="pre-cr-a",
+                            review_state="changes_requested",
+                        )
+                    )
+                    orig_list_timeline = client.list_issue_timeline
+                    failed_once = {"done": False}
+
+                    async def flaky_timeline(*args, **kwargs):
+                        if not failed_once["done"]:
+                            failed_once["done"] = True
+                            raise gh.GitHubRequestError("timeline", status=502, retryable=True)
+                        return await orig_list_timeline(*args, **kwargs)
+
+                    client.list_issue_timeline = flaky_timeline
+                    client.bump_pr(labels=("Discord Ticket",))
+                    await sync.poll_labeled_pull_requests_once()
+                    ticket = await store.get_active_ticket_by_pr(1, 77, 99)
+                    assert ticket is not None
+                    self.assertEqual(ticket.state, mods.models.TicketState.OPEN)
+
+                    await sync.poll_active_tickets_once()
+                    ticket = await store.get_ticket(ticket.ticket_id)
+                    assert ticket is not None
+                    self.assertEqual(ticket.state, mods.models.TicketState.CLAIMED)
+                    self.assertEqual(ticket.assignee_id, 101)
+                finally:
+                    store.close()
+
 
 if __name__ == "__main__":
     unittest.main()
