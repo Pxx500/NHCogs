@@ -234,14 +234,22 @@ Active tickets retain reviewer IDs, notification times, and deadlines needed for
 | `[p]githubtickets profile pings summary` | Show total profiles and enabled/disabled counts with percentages |
 | `[p]githubtickets profile pings enabled` | List developer profiles with automatic pings enabled |
 | `[p]githubtickets profile pings disabled` | List developer profiles with automatic pings disabled |
+| `[p]githubtickets profile github` | Show all GitHub verification report commands |
+| `[p]githubtickets profile github summary` | Show total participants and verified/unverified counts with percentages |
+| `[p]githubtickets profile github verified` | List participants with a verified GitHub account |
+| `[p]githubtickets profile github unverified` | List participants without a verified GitHub account |
 
 The `profile clear` command accepts a user mention or a digits-only Discord user ID. Participants clear their own profile from the `/developerprofile` dashboard. Leaving the server removes the member's profile, but does not rewrite or remove their existing ticket history.
 
 The `profile pings` group shows a command overview without running a report. The three report commands require Manage Messages and a channel hidden from `@everyone`. Public channels are rejected before profiles are read.
 
-Reports include every stored developer profile on the current server, even if the owner no longer has a participant role. People without profiles are excluded from percentages. An empty server report shows zero counts and `0.0%` for both preferences. These values describe the profile's automatic ping preference, not Discord notification settings or current eligibility for ticket routing.
+Ping reports include every stored developer profile on the current server, even if the owner no longer has a participant role. People without profiles are excluded from percentages. An empty server report shows zero counts and `0.0%` for both preferences. These values describe the profile's automatic ping preference, not Discord notification settings or current eligibility for ticket routing.
 
-Lists are sorted alphabetically by Discord username and show the member mention, Discord username, and optional GitHub username. Profiles missing from the member cache remain listed with `Discord username unavailable`. Long lists are sent as numbered message pages. Reports suppress all mentions, so listing someone does not ping them.
+The `profile github` group shows a command overview without running a report. Its three report commands require Manage Messages and a private channel hidden from `@everyone`. Public channels are rejected before member lists or profiles are read.
+
+GitHub verification reports cover all non-bot server members who hold at least one configured participant role, including participants without a stored profile. Verified participants have both a linked GitHub username and a verified flag. Unverified participants are broken down in the summary into unverified legacy links and participants who have not linked a GitHub account yet. If no participant roles are configured, reports show zero counts (`0.0%`) or `No users found`. If the server member list is not fully loaded yet, the command reports that status instead of showing incomplete counts.
+
+Lists are sorted alphabetically by Discord username and show the member mention, Discord username, and optional GitHub username (marked `(unverified)` for unverified links). Ping report profiles missing from the member cache remain listed with `Discord username unavailable`. Long lists are sent as numbered message pages. Reports suppress all mentions, so listing someone does not ping them.
 
 ## Ticket controls and two-way GitHub sync
 

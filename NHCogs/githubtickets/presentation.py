@@ -492,17 +492,7 @@ def ping_summary(*, total: int, enabled: int) -> str:
     )
 
 
-def ping_profile_pages(*, enabled: bool, users: Sequence[str]) -> tuple[str, ...]:
-    status = (
-        catalog_text("githubtickets.ping_profile_pages.enabled")
-        if enabled
-        else catalog_text("githubtickets.ping_profile_pages.disabled")
-    )
-    heading = catalog_text(
-        "githubtickets.ping_profile_pages.automatic_pings",
-        status=status,
-        user_count=len(users),
-    )
+def _report_pages(heading: str, users: Sequence[str]) -> tuple[str, ...]:
     page_counter_space = 50
     chunks = message_chunks(
         "\n".join(users) if users else NO_USERS_FOUND,
@@ -526,6 +516,54 @@ def ping_profile_pages(*, enabled: bool, users: Sequence[str]) -> tuple[str, ...
         )
         for index, chunk in enumerate(chunks, start=1)
     )
+
+
+def ping_profile_pages(*, enabled: bool, users: Sequence[str]) -> tuple[str, ...]:
+    status = (
+        catalog_text("githubtickets.ping_profile_pages.enabled")
+        if enabled
+        else catalog_text("githubtickets.ping_profile_pages.disabled")
+    )
+    heading = catalog_text(
+        "githubtickets.ping_profile_pages.automatic_pings",
+        status=status,
+        user_count=len(users),
+    )
+    return _report_pages(heading, users)
+
+
+def github_verification_summary(
+    *,
+    total: int,
+    verified: int,
+    unverified_linked: int = 0,
+) -> str:
+    unverified = total - verified
+    not_linked = max(0, unverified - unverified_linked)
+    verified_percent = verified / total * 100 if total else 0.0
+    unverified_percent = unverified / total * 100 if total else 0.0
+    return catalog_text(
+        "githubtickets.github_verification_summary",
+        total=total,
+        verified=verified,
+        verified_percent=verified_percent,
+        unverified=unverified,
+        unverified_percent=unverified_percent,
+        unverified_linked=unverified_linked,
+        not_linked=not_linked,
+    )
+
+
+def github_verification_pages(
+    *, verified: bool, users: Sequence[str]
+) -> tuple[str, ...]:
+    heading_key = (
+        "githubtickets.github_verification_pages.verified"
+        if verified
+        else "githubtickets.github_verification_pages.unverified"
+    )
+    heading = catalog_text(heading_key, user_count=len(users))
+    return _report_pages(heading, users)
 
 
 def team_page(

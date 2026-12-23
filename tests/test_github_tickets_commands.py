@@ -360,7 +360,9 @@ class GitHubTicketsCommandTests(unittest.IsolatedAsyncioTestCase):
                         )
                         if group.qualified_name == "githubtickets profile":
                             self.assertIn("`??githubtickets profile pings`", rendered)
+                            self.assertIn("`??githubtickets profile github`", rendered)
                             self.assertNotIn("profile pings summary", rendered)
+                            self.assertNotIn("profile github summary", rendered)
                             expected_commands = ["githubtickets profile clear"]
                         else:
                             expected_commands = _leaf_command_names(ctx.command)
@@ -487,6 +489,289 @@ class GitHubTicketsCommandTests(unittest.IsolatedAsyncioTestCase):
                     cog.store.list_profiles.assert_not_awaited()
                     profiles = await list_profiles(42)
                     self.assertEqual(tuple(profile.user_id for profile in profiles), (10,))
+
+    async def test_github_verification_reports_reject_public_channels_before_reads_or_chunk(self):
+        with isolated_githubtickets_modules(self.data_path) as modules:
+            cog = modules.githubtickets.GitHubTickets(SimpleNamespace(), mock.Mock())
+            await cog.store.initialize()
+            cog._participant_roles[42] = frozenset({200})
+            list_profiles = cog.store.list_profiles
+            cog.store.list_profiles = mock.AsyncMock(wraps=list_profiles)
+            for name in ("summary", "verified", "unverified"):
+                with self.subTest(command=name):
+                    ctx = FakeContext(private=False)
+                    ctx.guild.chunked = False
+                    ctx.guild.member_count = 1
+                    ctx.guild.members = []
+                    ctx.guild.chunk = mock.AsyncMock(return_value=[])
+                    with self.assertRaisesRegex(
+                        modules.githubtickets.commands.UserFeedbackCheckFailure,
+                        "channel hidden from `@everyone`",
+                    ):
+                        await getattr(cog, f"githubtickets_profile_github_{name}")(ctx)
+                    self.assertEqual(ctx.send.await_count, 0)
+                    cog.store.list_profiles.assert_not_awaited()
+                    ctx.guild.chunk.assert_not_awaited()
+
+    async def test_github_verification_reports_classify_sort_escape_and_suppress_mentions(self):
+        with isolated_githubtickets_modules(self.data_path) as modules:
+            cog = modules.githubtickets.GitHubTickets(SimpleNamespace(), mock.Mock())
+            await cog.store.initialize()
+            now = datetime.now(timezone.utc)
+            participant_role = SimpleNamespace(id=200)
+            other_role = SimpleNamespace(id=300)
+            cog._participant_roles[42] = frozenset({200})
+
+            verified_member = SimpleNamespace(
+                id=10, name="zoe_dev", bot=False, roles=(participant_role,)
+            )
+            legacy_unverified = SimpleNamespace(
+                id=20, name="Alice@here", bot=False, roles=(participant_role,)
+            )
+            no_profile = SimpleNamespace(
+                id=30, name="bob", bot=False, roles=(participant_role,)
+            )
+            verified_empty_username = SimpleNamespace(
+                id=35, name="charlie", bot=False, roles=(participant_role,)
+            )
+            same_name_high_id = SimpleNamespace(
+                id=50, name="amy", bot=False, roles=(participant_role,)
+            )
+            same_name_low_id = SimpleNamespace(
+                id=40, name="amy", bot=False, roles=(participant_role,)
+            )
+            bot_member = SimpleNamespace(
+                id=60, name="bot_user", bot=True, roles=(participant_role,)
+            )
+            non_participant = SimpleNamespace(
+                id=70, name="outsider", bot=False, roles=(other_role,)
+            )
+
+            await cog.store.save_profile(
+                guild_id=42,
+                user_id=10,
+                github_user_id=1010,
+                github_username="zoe_gh",
+                github_verified=True,
+                automatic_pings=True,
+                updated_at=now,
+            )
+            await cog.store.save_profile(
+                guild_id=42,
+                user_id=20,
+                github_user_id=1020,
+                github_username="alice_@everyone",
+                github_verified=False,
+                automatic_pings=False,
+                updated_at=now,
+            )
+            await cog.store.save_profile(
+                guild_id=42,
+                user_id=35,
+                github_user_id=None,
+                github_username="",
+                github_verified=True,
+                automatic_pings=False,
+                updated_at=now,
+            )
+            await cog.store.save_profile(
+                guild_id=42,
+                user_id=50,
+                github_user_id=1050,
+                github_username="amy50",
+                github_verified=True,
+                automatic_pings=False,
+                updated_at=now,
+            )
+            await cog.store.save_profile(
+                guild_id=42,
+                user_id=40,
+                github_user_id=1040,
+                github_username="amy40",
+                github_verified=True,
+                automatic_pings=False,
+                updated_at=now,
+            )
+            await cog.store.save_profile(
+                guild_id=42,
+                user_id=60,
+                github_user_id=1060,
+                github_username="bot_gh",
+                github_verified=True,
+                automatic_pings=False,
+                updated_at=now,
+            )
+            await cog.store.save_profile(
+                guild_id=42,
+                user_id=70,
+                github_user_id=1070,
+                github_username="outsider_gh",
+                github_verified=True,
+                automatic_pings=False,
+                updated_at=now,
+            )
+
+            ctx = FakeContext()
+            ctx.guild.members = (
+                verified_member,
+                legacy_unverified,
+                no_profile,
+                verified_empty_username,
+                same_name_high_id,
+                same_name_low_id,
+                bot_member,
+                non_participant,
+            )
+
+            def fake_escape_markdown(text):
+                return text.replace("_", r"\_")
+
+            def fake_escape_mentions(text):
+                return text.replace("@", "@\u200b")
+
+            with (
+                mock.patch.object(
+                    modules.githubtickets.discord.utils,
+                    "escape_markdown",
+                    fake_escape_markdown,
+                    create=True,
+                ),
+                mock.patch.object(
+                    modules.githubtickets.discord.utils,
+                    "escape_mentions",
+                    fake_escape_mentions,
+                    create=True,
+                ),
+            ):
+                await cog.githubtickets_profile_github_summary(ctx)
+                summary = ctx.send.await_args.args[0]
+                self.assertEqual(
+                    summary,
+                    "GitHub account verification\n"
+                    "Total participants: 6\n"
+                    "Verified: 3 (50.0%)\n"
+                    "Unverified: 3 (50.0%)\n"
+                    "Unverified link: 1 · Not linked: 2",
+                )
+                mentions = ctx.send.await_args.kwargs["allowed_mentions"]
+                self.assertFalse(mentions.users)
+                self.assertFalse(mentions.roles)
+                self.assertFalse(mentions.everyone)
+
+                ctx.send.reset_mock()
+                await cog.githubtickets_profile_github_verified(ctx)
+                verified_text = ctx.send.await_args.args[0]
+                self.assertEqual(
+                    verified_text,
+                    "Verified GitHub accounts: 3\n"
+                    "<@40> | amy | amy40\n"
+                    "<@50> | amy | amy50\n"
+                    "<@10> | zoe\\_dev | zoe\\_gh",
+                )
+                mentions = ctx.send.await_args.kwargs["allowed_mentions"]
+                self.assertFalse(mentions.users)
+                self.assertFalse(mentions.roles)
+                self.assertFalse(mentions.everyone)
+
+                ctx.send.reset_mock()
+                await cog.githubtickets_profile_github_unverified(ctx)
+                unverified_text = ctx.send.await_args.args[0]
+                self.assertEqual(
+                    unverified_text,
+                    "Unverified GitHub accounts: 3\n"
+                    "<@20> | Alice@\u200bhere | alice\\_@\u200beveryone (unverified)\n"
+                    "<@30> | bob\n"
+                    "<@35> | charlie",
+                )
+                mentions = ctx.send.await_args.kwargs["allowed_mentions"]
+                self.assertFalse(mentions.users)
+                self.assertFalse(mentions.roles)
+                self.assertFalse(mentions.everyone)
+
+    async def test_github_verification_reports_paginate_long_lists(self):
+        with isolated_githubtickets_modules(self.data_path) as modules:
+            cog = modules.githubtickets.GitHubTickets(SimpleNamespace(), mock.Mock())
+            await cog.store.initialize()
+            role = SimpleNamespace(id=200)
+            cog._participant_roles[42] = frozenset({200})
+            ctx = FakeContext()
+            ctx.guild.members = tuple(
+                SimpleNamespace(
+                    id=user_id,
+                    name=f"participant-{100 - user_id:03}-long-discord-name",
+                    bot=False,
+                    roles=(role,),
+                )
+                for user_id in range(1, 61)
+            )
+            with (
+                mock.patch.object(
+                    modules.githubtickets.discord.utils, "escape_markdown", str, create=True
+                ),
+                mock.patch.object(
+                    modules.githubtickets.discord.utils, "escape_mentions", str, create=True
+                ),
+            ):
+                await cog.githubtickets_profile_github_unverified(ctx)
+            pages = [call.args[0] for call in ctx.send.await_args_list]
+            self.assertGreater(len(pages), 1)
+            self.assertTrue(all(len(page) <= 2000 for page in pages))
+            combined = "\n".join(pages)
+            self.assertIn("Unverified GitHub accounts: 60", combined)
+            self.assertLess(combined.index("<@60>"), combined.index("<@1>"))
+            for call in ctx.send.await_args_list:
+                mentions = call.kwargs["allowed_mentions"]
+                self.assertFalse(mentions.users)
+                self.assertFalse(mentions.roles)
+                self.assertFalse(mentions.everyone)
+
+    async def test_github_verification_reports_handle_empty_roles_and_incomplete_cache(self):
+        with isolated_githubtickets_modules(self.data_path) as modules:
+            cog = modules.githubtickets.GitHubTickets(SimpleNamespace(), mock.Mock())
+            await cog.store.initialize()
+            ctx = FakeContext()
+            ctx.guild.chunked = False
+            ctx.guild.member_count = 1
+            ctx.guild.members = ()
+            ctx.guild.chunk = mock.AsyncMock(return_value=[])
+
+            # Empty participant roles: returns 0 / No users found without chunking
+            await cog.githubtickets_profile_github_summary(ctx)
+            self.assertEqual(
+                ctx.send.await_args.args[0],
+                "GitHub account verification\n"
+                "Total participants: 0\n"
+                "Verified: 0 (0.0%)\n"
+                "Unverified: 0 (0.0%)\n"
+                "Unverified link: 0 · Not linked: 0",
+            )
+            await cog.githubtickets_profile_github_verified(ctx)
+            self.assertEqual(
+                ctx.send.await_args.args[0],
+                "Verified GitHub accounts: 0\nNo users found",
+            )
+            await cog.githubtickets_profile_github_unverified(ctx)
+            self.assertEqual(
+                ctx.send.await_args.args[0],
+                "Unverified GitHub accounts: 0\nNo users found",
+            )
+            ctx.guild.chunk.assert_not_awaited()
+
+            # Configured role + incomplete member cache: reports incomplete message, not 0%
+            cog._participant_roles[42] = frozenset({200})
+            ctx.guild.chunk = mock.AsyncMock(side_effect=TimeoutError())
+            for name in ("summary", "verified", "unverified"):
+                with self.subTest(command=name):
+                    ctx.send.reset_mock()
+                    await getattr(cog, f"githubtickets_profile_github_{name}")(ctx)
+                    self.assertEqual(
+                        ctx.send.await_args.args[0],
+                        "The server member list is not fully loaded yet, so participant verification status could not be checked",
+                    )
+                    mentions = ctx.send.await_args.kwargs["allowed_mentions"]
+                    self.assertFalse(mentions.users)
+                    self.assertFalse(mentions.roles)
+                    self.assertFalse(mentions.everyone)
 
     async def test_resource_commands_store_values_and_use_accepted_confirmations(self):
         with isolated_githubtickets_modules(self.data_path) as modules:
