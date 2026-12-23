@@ -17,9 +17,8 @@ from ..command_reply import (
 )
 from ..discord_admission import DeletionReason, Priority, for_bot
 from ..discord_links import MESSAGE_LINK_PATTERN
-from ..messages import message
+from ..messages import message, users_message
 from .case_messages import pack
-from .case_messages import text as case_text
 from .reactions import emoji_key, flaggers
 from .removal_commands import SQLITE_ID_LIMIT, resolve_member
 from .sanctions import SanctionRejected, check_hierarchy
@@ -227,7 +226,7 @@ class WarningPrompt(discord.ui.View):
         )
         skipped = len(self.members) - warned
         if alert is None:
-            return case_text("group_result", count=warned, skipped=skipped)
+            return users_message("nhmoderation.cases.group_result", warned, len(self.members))
         if not warned:
             return text("empty")
         status = text("warned", count=warned)

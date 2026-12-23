@@ -26,7 +26,11 @@
   "usage.before": "[message_id] <count> [delete_pinned]",
   "operations.boundary_is_not_retained_in_this_channel": "boundary is not retained in this channel",
   "operations.boundary_must_be_older_than_the_cleanup": "boundary must be older than the cleanup command",
-  "operations.cleanup_complete_requested_selected_deleted_already_missing": "Cleanup complete: requested {requested}, selected {selected}, deleted {deleted}, already missing {missing}, failed {failed}",
+  "operations.deleted.none": "No messages deleted",
+  "operations.deleted.one": "Deleted 1 message",
+  "operations.deleted.many": "Deleted {count} messages",
+  "operations.already_missing": "Already gone {count}",
+  "operations.failed": "Failed {count}",
   "operations.cleanup_range_contains_more_than_1000_messages": "cleanup range contains more than 1000 messages",
   "operations.count_must_be_between_1_and_1000": "count must be between 1 and 1000",
   "operations.older_boundary_must_precede_newer_boundary": "older boundary must precede newer boundary"

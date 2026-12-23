@@ -407,7 +407,7 @@ class RemovalCommandTests(unittest.IsolatedAsyncioTestCase):
         for call in attempts:
             self.assertEqual(call.kwargs, {"reason": "Raid", "delete_message_seconds": 86400})
         summary, failure = ctx.send.await_args_list
-        self.assertEqual(summary.args, ("Mass ban complete\nBanned: 2\nFailed: 1",))
+        self.assertEqual(summary.args, ("Banned 2 · Failed 1",))
         self.assertFalse(summary.kwargs["allowed_mentions"].users)
         self.assertIn(f"`{SECOND}`", failure.args[0])
         detail = await self.cog.history.case_detail(10, 9535)
@@ -428,7 +428,7 @@ class RemovalCommandTests(unittest.IsolatedAsyncioTestCase):
         ctx.guild.ban.side_effect = [None, self.unknown_member()]
         await self.invoke("massban", ctx, f"{FIRST} {SECOND} 0 Raid")
         ctx.send.assert_awaited_once()
-        self.assertEqual(ctx.send.await_args.args, ("Mass ban complete\nBanned: 1\nFailed: 1",))
+        self.assertEqual(ctx.send.await_args.args, ("Banned 1 · Failed 1",))
         self.assertFalse(ctx.send.await_args.kwargs["allowed_mentions"].users)
 
     async def test_group_unwarn_checks_setup_and_case_before_parsing_target(self):

@@ -22,6 +22,7 @@ from redbot.core.utils.chat_formatting import box
 from NHCogs.command_reply import channel_is_private, send_private_reply, send_reply
 from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as discord_text
+from NHCogs.messages import with_problem_counts
 from NHCogs.storage import finish_thread
 
 from . import detection_runtime
@@ -1166,13 +1167,14 @@ async def imagescan_import_tp_zip(cog, ctx: commands.Context) -> None:
         )
         await for_bot(ctx.bot).run(Priority.REPLY, progress.edit, content=discord_text("honeypot_media.image_scan.rejected_tp_fp_overlap_model_unchanged"))
         return
-    final_message = discord_text("honeypot_media.image_scan.import_finished_added_already_known_conflicts_failed",
-        inserted=inserted,
-        duplicates=duplicates,
-        conflicts=conflicts,
-        errors=errors,
-        skipped=skipped,
-        threshold=state["effective_threshold"],
+    final_message = with_problem_counts(
+        discord_text("honeypot_media.image_scan.import_finished", inserted=inserted, threshold=state["effective_threshold"]),
+        {
+            "honeypot_media.image_scan.import_duplicates": duplicates,
+            "honeypot_media.image_scan.import_conflicts": conflicts,
+            "honeypot_media.image_scan.import_errors": errors,
+            "honeypot_media.image_scan.import_skipped": skipped,
+        },
     )
     if error_notes:
         shown_errors = "\n".join(f"- {note}" for note in error_notes[:5])

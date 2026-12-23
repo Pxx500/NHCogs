@@ -11,6 +11,7 @@ import discord
 
 from NHCogs.discord_admission import DeletionReason, Priority, for_bot
 from NHCogs.honeypot.message_registry import MESSAGE_REGISTRY_RETENTION_DAYS, MessageRecord
+from NHCogs.messages import count_message, with_problem_counts
 from NHCogs.messages import message as discord_text
 
 BULK_DELETE_LIMIT = 100
@@ -37,8 +38,9 @@ def _result(
     missing: int,
     failed: int,
 ) -> CleanupResult:
-    message = (
-        discord_text("cleanup.operations.cleanup_complete_requested_selected_deleted_already_missing", requested=requested, selected=selected, deleted=deleted, missing=missing, failed=failed)
+    message = with_problem_counts(
+        count_message("cleanup.operations.deleted", deleted),
+        {"cleanup.operations.already_missing": missing, "cleanup.operations.failed": failed},
     )
     return CleanupResult(requested, selected, deleted, missing, failed, message)
 

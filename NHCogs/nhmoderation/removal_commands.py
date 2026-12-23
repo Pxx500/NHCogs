@@ -19,7 +19,7 @@ from ..command_overview import (
 )
 from ..command_reply import send_private_reply, send_reply
 from ..discord_admission import Priority, for_bot
-from ..messages import message
+from ..messages import message, users_message
 from ..operational_support import stored_user_id
 from .case_messages import pack
 from .mute_commands import parse_duration
@@ -167,7 +167,7 @@ async def run_massban(cog, ctx, user: str, arguments: str) -> None:
             except commands.UserFeedbackCheckFailure as error:
                 failures.append((user_id, user_facing_command_message(error)))
     await send_reply(
-        ctx, message("removal.massban_summary", succeeded=len(targets) - len(failures), failed=len(failures)),
+        ctx, users_message("removal.massban_result", len(targets) - len(failures), len(targets)),
         allowed_mentions=discord.AllowedMentions.none(),
     )
     if group_overview_is_private(ctx):

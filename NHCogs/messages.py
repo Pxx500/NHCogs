@@ -23,6 +23,24 @@ def message(key: str, /, **fields: object) -> str:
     return template.format(**fields) if fields else template
 
 
+def with_problem_counts(text: str, problems: dict[str, int]) -> str:
+    """Append a count for each problem that occurred. A clean result stays free of zeroes."""
+    return " · ".join([text, *(message(key, count=count) for key, count in problems.items() if count)])
+
+
+def users_message(key: str, succeeded: int, total: int) -> str:
+    """Name the result for the selected users and show counts only when some of them failed."""
+    if 0 < succeeded < total:
+        return message(f"{key}.partial", succeeded=succeeded, failed=total - succeeded)
+    variant = "one" if total == 1 else "many"
+    return message(f"{key}.{variant}" if succeeded else f"{key}.none_{variant}")
+
+
+def count_message(key: str, count: int) -> str:
+    """Pick the wording for zero, one or several items."""
+    return message(f"{key}.{'none' if not count else 'one' if count == 1 else 'many'}", count=count)
+
+
 def message_doc(key: str) -> Callable[[_Documented], _Documented]:
     """Supply help before Red or discord.py inspects the callback's docstring."""
 
