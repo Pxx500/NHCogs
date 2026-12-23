@@ -680,13 +680,15 @@ class GitHubAppClient:
         repository: str,
         number: int,
         label: str,
-    ) -> None:
-        await self._installation_request(
+    ) -> datetime:
+        """Add a label and return GitHub's own time of the change."""
+        _status, headers, _payload = await self._installation_request(
             "POST",
             f"/repos/{quote(owner, safe='')}/{quote(repository, safe='')}/issues/{number}/labels",
             operation="add label",
             json={"labels": [label]},
         )
+        return _response_time(headers)
 
     async def remove_label(
         self,
@@ -703,7 +705,7 @@ class GitHubAppClient:
             allow_statuses=frozenset({_HTTP_NOT_FOUND}),
             read_json=False,
         )
-        return parsedate_to_datetime(headers["date"]).astimezone(timezone.utc)
+        return _response_time(headers)
 
     async def request_team_reviewers(
         self,
@@ -770,8 +772,9 @@ class GitHubAppClient:
         repository: str,
         number: int,
         login: str,
-    ) -> None:
-        _status, _headers, payload = await self._installation_request(
+    ) -> datetime:
+        """Remove an assignee and return GitHub's own time of the change."""
+        _status, headers, payload = await self._installation_request(
             "DELETE",
             f"/repos/{quote(owner, safe='')}/{quote(repository, safe='')}/issues/{number}/assignees",
             operation="remove assignee",
@@ -780,6 +783,7 @@ class GitHubAppClient:
         assignees = _assignee_logins(_mapping(payload))
         if login.casefold() in {candidate.casefold() for candidate in assignees}:
             raise GitHubRequestError("remove assignee")
+        return _response_time(headers)
 
     def invalidate_installation_token(self) -> None:
         self._token = None
@@ -1026,6 +1030,10 @@ def _integer(value: object) -> int:
     if not isinstance(value, int) or isinstance(value, bool):
         raise GitHubRequestError("decode response")
     return value
+
+
+def _response_time(headers: Mapping[str, str]) -> datetime:
+    return parsedate_to_datetime(headers["date"]).astimezone(timezone.utc)
 
 
 def _parse_datetime(value: object) -> datetime:

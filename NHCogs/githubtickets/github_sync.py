@@ -5,7 +5,9 @@ import json
 import logging
 import weakref
 from collections.abc import Awaitable, Callable, Iterable, Sequence
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from enum import Enum, auto
 from typing import Any
 
 from .github_app import (
@@ -414,6 +416,12 @@ def _sync_state_changed(
     )
 
 
+class _SyncOutcome(Enum):
+    COMPLETE = auto()
+    RETRY = auto()
+    RATE_LIMITED = auto()
+
+
 class GitHubSyncService:
     """Own GitHub team reconciliation, PR polling, timeline replay, and outbox delivery."""
 
@@ -454,13 +462,18 @@ class GitHubSyncService:
         self._event_check_delays = tuple(event_check_delays)
 
         self._relay_connected = False
+        self._relay_changed_at = 0.0
         self._search_wake = asyncio.Event()
         self._active_wake = asyncio.Event()
         self._event_wake = asyncio.Event()
         self._event_checks: dict[tuple[str, int], list[float]] = {}
         self._search_etag: str | None = None
         self._outbox_generation = 0
+        # GitHub can serve a snapshot from before the bot's own change, so remember
+        # when GitHub applied it
+        self._label_added_at: dict[tuple[int, int, int], datetime] = {}
         self._label_removed_at: dict[tuple[int, int, int], datetime] = {}
+        self._assignee_removed_at: dict[tuple[int, int, int, str], datetime] = {}
         self._pr_sync_locks: weakref.WeakValueDictionary[
             tuple[int, int, int], asyncio.Lock
         ] = weakref.WeakValueDictionary()
@@ -508,6 +521,7 @@ class GitHubSyncService:
         if connected == self._relay_connected:
             return
         self._relay_connected = connected
+        self._relay_changed_at = asyncio.get_running_loop().time()
         self._search_wake.set()
         self._active_wake.set()
 
@@ -539,6 +553,27 @@ class GitHubSyncService:
             (guild_id, snapshot.repository_id, snapshot.pr_number)
         )
         return removed_at is not None and snapshot.updated_at < removed_at
+
+    def _predates_label_addition(self, guild_id: int, snapshot: PullRequestSnapshot) -> bool:
+        """Return whether GitHub served a snapshot from before the bot added the label."""
+        added_at = self._label_added_at.get(
+            (guild_id, snapshot.repository_id, snapshot.pr_number)
+        )
+        return added_at is not None and snapshot.updated_at < added_at
+
+    def _without_removed_assignees(
+        self, guild_id: int, snapshot: PullRequestSnapshot
+    ) -> PullRequestSnapshot:
+        """Drop assignees that the bot removed after GitHub produced the snapshot."""
+        pr_key = (guild_id, snapshot.repository_id, snapshot.pr_number)
+        assignees = tuple(
+            user
+            for user in snapshot.assignees
+            if (removed_at := self._assignee_removed_at.get((*pr_key, user.login.casefold())))
+            is None
+            or snapshot.updated_at >= removed_at
+        )
+        return replace(snapshot, assignees=assignees)
 
     # ------------------------------------------------------------------
     # Team Reconciliation
@@ -624,22 +659,25 @@ class GitHubSyncService:
         self, owner: str, repo: str, item: GitHubOutboxItem
     ) -> None:
         payload = json.loads(item.payload)
+        pr_key = (item.guild_id, item.repository_id, item.pr_number)
         if item.operation is GitHubOutboxOperation.ADD_LABEL:
-            await self._client.add_label(owner, repo, item.pr_number, str(payload))
-        elif item.operation is GitHubOutboxOperation.REMOVE_LABEL:
-            removed_at = await self._client.remove_label(
+            self._label_added_at[pr_key] = await self._client.add_label(
                 owner, repo, item.pr_number, str(payload)
             )
-            self._label_removed_at[
-                (item.guild_id, item.repository_id, item.pr_number)
-            ] = removed_at
+        elif item.operation is GitHubOutboxOperation.REMOVE_LABEL:
+            self._label_removed_at[pr_key] = await self._client.remove_label(
+                owner, repo, item.pr_number, str(payload)
+            )
         elif item.operation is GitHubOutboxOperation.REQUEST_TEAMS:
             slugs = [str(slug) for slug in payload] if isinstance(payload, list) else []
             await self._client.request_team_reviewers(owner, repo, item.pr_number, slugs)
         elif item.operation is GitHubOutboxOperation.ADD_ASSIGNEE:
             await self._client.add_assignee(owner, repo, item.pr_number, str(payload))
+            self._assignee_removed_at.pop((*pr_key, str(payload).casefold()), None)
         elif item.operation is GitHubOutboxOperation.REMOVE_ASSIGNEE:
-            await self._client.remove_assignee(owner, repo, item.pr_number, str(payload))
+            self._assignee_removed_at[
+                (*pr_key, str(payload).casefold())
+            ] = await self._client.remove_assignee(owner, repo, item.pr_number, str(payload))
 
     async def _process_outbox_item(self, item: GitHubOutboxItem) -> None:
         if not await self._store.is_outbox_pending(item.outbox_id):
@@ -727,21 +765,22 @@ class GitHubSyncService:
     # Discovery Polling (Discord Ticket label -> create Discord ticket)
     # ------------------------------------------------------------------
 
-    async def poll_labeled_pull_requests_once(self) -> None:
+    async def poll_labeled_pull_requests_once(self) -> bool:
+        """Create missing tickets and return whether every labeled PR was handled."""
         configured_guilds = await self._configured_guild_ids()
         if not configured_guilds:
-            return
+            return True
         result = await self._client.search_labeled_pull_requests(
             TICKET_LABEL, etag=self._search_etag
         )
         if not result.modified or not result.value:
             self._search_etag = result.etag
-            return
+            return True
         active_keys = await self._active_pr_keys()
         had_incomplete = False
         for item in result.value:
             if self._stopping:
-                return
+                return False
             if item.draft:
                 continue
             item_incomplete = await self._discover_pull_request(
@@ -749,9 +788,10 @@ class GitHubSyncService:
             )
             if item_incomplete is None:
                 self._search_etag = None
-                return
+                return False
             had_incomplete = had_incomplete or item_incomplete
         self._search_etag = None if had_incomplete else result.etag
+        return not had_incomplete
 
     async def _configured_guild_ids(self) -> list[int]:
         configured: list[int] = []
@@ -1115,7 +1155,7 @@ class GitHubSyncService:
     # ------------------------------------------------------------------
 
     async def poll_active_tickets_once(self) -> bool:
-        """Sync every active ticket and return whether GitHub answered for all of them."""
+        """Sync every active ticket and return whether none of them needs a retry."""
         complete = True
         tickets = await self._store.list_active_tickets()
         for ticket in tickets:
@@ -1123,29 +1163,31 @@ class GitHubSyncService:
                 return False
             if ticket.repository_id <= 0 or ticket.pr_number <= 0 or not ticket.repository_full_name:
                 continue
-            error = await self._sync_ticket_reporting_errors(ticket)
-            if error is not None:
+            outcome = await self._sync_ticket_reporting_errors(ticket)
+            if outcome is not _SyncOutcome.COMPLETE:
                 complete = False
-                if error.rate_limited:
-                    break
+            if outcome is _SyncOutcome.RATE_LIMITED:
+                break
         return complete
 
-    async def _sync_ticket_reporting_errors(self, ticket: Ticket) -> GitHubRequestError | None:
-        """Sync one ticket and return the temporary GitHub error worth retrying, if any."""
+    async def _sync_ticket_reporting_errors(self, ticket: Ticket) -> _SyncOutcome:
         try:
-            await self.sync_active_ticket(ticket)
+            if not await self.sync_active_ticket(ticket):
+                return _SyncOutcome.RETRY
         except asyncio.CancelledError:
             raise
         except GitHubRequestError as error:
             if error.rate_limited:
                 log.info("GitHub active ticket sync deferred due to rate limit")
-            if error.rate_limited or error.retryable:
-                return error
+                return _SyncOutcome.RATE_LIMITED
+            if error.retryable:
+                return _SyncOutcome.RETRY
             await self._report_ticket_sync_error(ticket, error)
         except Exception as error:
             log.exception("GitHub Tickets active sync failed for ticket %s", ticket.ticket_id)
             await self._report_ticket_sync_error(ticket, error)
-        return None
+            return _SyncOutcome.RETRY
+        return _SyncOutcome.COMPLETE
 
     async def _report_ticket_sync_error(self, ticket: Ticket, error: Exception) -> None:
         await self._support.report_operational_error(
@@ -1170,17 +1212,20 @@ class GitHubSyncService:
             ):
                 continue
             active_keys.add((ticket.guild_id, repository_full_name.casefold(), pr_number))
-            error = await self._sync_ticket_reporting_errors(ticket)
-            if error is not None and error.rate_limited:
+            if (
+                await self._sync_ticket_reporting_errors(ticket)
+                is _SyncOutcome.RATE_LIMITED
+            ):
                 return
         await self._discover_pull_request(
             repository_full_name, pr_number, configured_guilds, active_keys
         )
 
-    async def sync_active_ticket(self, ticket: Ticket) -> None:
+    async def sync_active_ticket(self, ticket: Ticket) -> bool:
+        """Sync one ticket and return whether it needs no retry."""
         repo_parts = _split_repo(ticket.repository_full_name)
         if repo_parts is None:
-            return
+            return True
         async with self._pr_sync_lock(
             ticket.guild_id, ticket.repository_id, ticket.pr_number
         ):
@@ -1189,14 +1234,14 @@ class GitHubSyncService:
                 TicketState.OPEN,
                 TicketState.CLAIMED,
             ):
-                return
-            await self._sync_active_ticket_locked(fresh_ticket, repo_parts)
+                return True
+            return await self._sync_active_ticket_locked(fresh_ticket, repo_parts)
 
     async def _sync_active_ticket_locked(
         self,
         ticket: Ticket,
         repo_parts: tuple[str, str],
-    ) -> None:
+    ) -> bool:
         owner, repo = repo_parts
         sync_state = await self._store.get_pr_sync_state(
             ticket.guild_id, ticket.repository_id, ticket.pr_number
@@ -1229,7 +1274,7 @@ class GitHubSyncService:
             etag=sync_state.pr_etag if sync_state is not None else None,
         )
         if self._outbox_generation != outbox_gen_before:
-            return
+            return False
 
         timeline_etag = sync_state.timeline_etag if sync_state is not None else None
         timeline_page = sync_state.timeline_page if sync_state is not None else 1
@@ -1241,7 +1286,7 @@ class GitHubSyncService:
             start_page=timeline_page,
         )
         if self._outbox_generation != outbox_gen_before:
-            return
+            return False
 
         if tl_result.not_found:
             timeline_events: tuple[TimelineEvent, ...] | None = None
@@ -1256,12 +1301,14 @@ class GitHubSyncService:
         if not snapshot_checked and timeline_events:
             fresh_pr = await self._client.get_pull_request(owner, repo, ticket.pr_number)
             if self._outbox_generation != outbox_gen_before:
-                return
+                return False
             snapshot_checked = True
             snapshot = fresh_pr.value
             pr_etag = fresh_pr.etag
 
         seen_event_ids = set(sync_state.last_event_ids) if sync_state is not None else set()
+        if snapshot is not None:
+            snapshot = self._without_removed_assignees(ticket.guild_id, snapshot)
         if snapshot_checked:
             updated_ticket = await self._apply_pr_snapshot_updates(
                 ticket,
@@ -1272,7 +1319,7 @@ class GitHubSyncService:
                 had_pending_request_teams=pending_request_teams,
             )
             if updated_ticket is None:
-                return
+                return True
             ticket = updated_ticket
 
         pending_assignee_now = pending_assignee_before or await self._store.has_pending_outbox(
@@ -1351,6 +1398,7 @@ class GitHubSyncService:
         )
         if _sync_state_changed(sync_state, next_state):
             await self._store.save_pr_sync_state(next_state)
+        return not (retry_reviews or retry_push)
 
     async def _reconcile_active_requested_routing(
         self,
@@ -1668,12 +1716,16 @@ class GitHubSyncService:
             await self._finish_ticket_from_github(ticket)
             return None
         if not snapshot.has_label(TICKET_LABEL):
-            pending_add = had_pending_add_label or await self._store.has_pending_outbox(
-                ticket.guild_id,
-                ticket.repository_id,
-                ticket.pr_number,
-                (GitHubOutboxOperation.ADD_LABEL,),
-                include_failed=True,
+            pending_add = (
+                had_pending_add_label
+                or self._predates_label_addition(ticket.guild_id, snapshot)
+                or await self._store.has_pending_outbox(
+                    ticket.guild_id,
+                    ticket.repository_id,
+                    ticket.pr_number,
+                    (GitHubOutboxOperation.ADD_LABEL,),
+                    include_failed=True,
+                )
             )
             if not pending_add:
                 await self._finish_ticket_from_github(ticket)
@@ -1918,9 +1970,7 @@ class GitHubSyncService:
         while not self._stopping:
             complete = False
             try:
-                await self.poll_labeled_pull_requests_once()
-                # Discovery drops the ETag when it has to look at the results again
-                complete = self._search_etag is not None
+                complete = await self.poll_labeled_pull_requests_once()
             except asyncio.CancelledError:
                 raise
             except GitHubRequestError as error:
@@ -1963,7 +2013,9 @@ class GitHubSyncService:
     async def _wait_for_poll(
         self, wake: asyncio.Event, poll_seconds: float, *, complete: bool
     ) -> None:
-        relayed = self._relay_connected and complete
+        # GitHub search can lag, so poll once more soon after connecting
+        settled = asyncio.get_running_loop().time() - self._relay_changed_at >= poll_seconds
+        relayed = self._relay_connected and settled and complete
         delay = self._relayed_poll_seconds if relayed else poll_seconds
         try:
             await asyncio.wait_for(wake.wait(), delay)

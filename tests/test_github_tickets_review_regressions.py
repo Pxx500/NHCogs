@@ -185,6 +185,7 @@ class StatefulGitHubClient:
         self._pop_error("add_label")
         if not self.snapshot.has_label(label):
             self.bump_pr(labels=(*self.snapshot.labels, label))
+        return self.snapshot.updated_at
 
     async def remove_label(self, owner, repo, number, label):
         del owner, repo, number
@@ -216,6 +217,7 @@ class StatefulGitHubClient:
             u for u in self.snapshot.assignees if u.login.casefold() != login.casefold()
         )
         self.bump_pr(assignees=remaining)
+        return self.snapshot.updated_at
 
 
 class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):

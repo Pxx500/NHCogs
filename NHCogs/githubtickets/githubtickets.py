@@ -255,7 +255,6 @@ class GitHubTickets(commands.Cog):
             if self._github_sync is not None:
                 if start_loops and not self._stopping:
                     self._github_sync.start()
-                    await self._start_github_relay_locked()
                 return self._github_sync
             try:
                 credentials = await load_github_app_credentials(

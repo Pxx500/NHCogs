@@ -287,7 +287,7 @@ All GitHub writes go through a durable SQLite outbox with automatic retry and ba
 
 ### Inbound sync (GitHub to Discord)
 
-With a connected [webhook relay](#webhook-relay), the cog checks a pull request about 1 second after GitHub reports a change and again after 30 seconds. Discovery and active ticket sync then run every 5 minutes to recover missed events, and changes made only on Discord, such as linking a GitHub account after a review was requested, can take that long to apply. The cog polls immediately when the relay connects or disconnects and returns to the intervals below while it is disconnected.
+With a connected [webhook relay](#webhook-relay), the cog checks a pull request about 1 second after GitHub reports a change and again after 30 seconds. Discovery and active ticket sync then run every 5 minutes to recover missed events, and changes made only on Discord, such as linking a GitHub account after a review was requested, can take that long to apply. The cog polls immediately when the relay connects, again after 30 seconds, and retries incomplete polls after 30 seconds. While the relay is disconnected, it uses the intervals below.
 
 The cog polls GitHub and respects rate-limit headers, using conditional requests (`ETag` / `If-None-Match`) for PR state and Issue Timeline checks:
 

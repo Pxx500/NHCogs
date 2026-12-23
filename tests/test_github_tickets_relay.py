@@ -120,6 +120,42 @@ class RelayClientTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("bot-token", repr(error))
             self.assertEqual(states, [])
 
+    async def test_silent_connection_is_replaced(self):
+        async with RelayServer() as server:
+            relay, _events, states, _support = self._relay(server)
+            with mock.patch.object(
+                self.mods.github_relay, "_RECEIVE_TIMEOUT_SECONDS", 0.05
+            ):
+                relay.start()
+                await _wait_until(lambda: len(server.sockets) >= 2)
+                await relay.close()
+            self.assertEqual(states[:3], [True, False, True])
+
+    async def test_close_wins_when_the_connection_completes_at_the_same_time(self):
+        async with RelayServer() as server:
+            relay, _events, states, _support = self._relay(server)
+            receive = relay._receive
+
+            async def receive_after_close(session):
+                relay._closing = True
+                await receive(session)
+
+            relay._receive = receive_after_close
+            relay.start()
+            await asyncio.wait_for(relay._task, 3)
+            self.assertEqual(states, [])
+
+    async def test_reports_a_rejected_token_after_another_failure(self):
+        async with RelayServer() as server:
+            server.status = 503
+            relay, _events, _states, support = self._relay(server)
+            relay.start()
+            await _wait_until(lambda: len(server.tokens) >= 2)
+            support.report_global_error.assert_not_awaited()
+            server.status = 401
+            await _wait_until(lambda: support.report_global_error.await_count)
+            await relay.close()
+
     async def test_an_unexpected_failure_is_reported_and_does_not_stop_the_relay(self):
         async with RelayServer() as server:
             relay, events, _states, support = self._relay(server)
@@ -186,11 +222,7 @@ class RelaySyncTests(unittest.IsolatedAsyncioTestCase):
         )
         service._outbox_loop = mock.AsyncMock()
         service._team_sync_loop = mock.AsyncMock()
-
-        async def search():
-            service._search_etag = "etag"
-
-        service.poll_labeled_pull_requests_once = mock.AsyncMock(side_effect=search)
+        service.poll_labeled_pull_requests_once = mock.AsyncMock(return_value=True)
         service.poll_active_tickets_once = mock.AsyncMock(return_value=True)
         self.addAsyncCleanup(service.close)
         return service
@@ -235,7 +267,11 @@ class RelaySyncTests(unittest.IsolatedAsyncioTestCase):
         service.start()
         await _wait_until(lambda: all(poll.await_count >= 3 for poll in polls))
         service.set_relay_connected(True)
-        await asyncio.sleep(0.05)
+        before = [poll.await_count for poll in polls]
+        await asyncio.sleep(0.15)
+        # One poll right after connecting and another after the short interval
+        for poll, count in zip(polls, before, strict=True):
+            self.assertGreaterEqual(poll.await_count, count + 2)
         connected = [poll.await_count for poll in polls]
         await asyncio.sleep(0.1)
         self.assertEqual([poll.await_count for poll in polls], connected)
@@ -251,7 +287,7 @@ class RelaySyncTests(unittest.IsolatedAsyncioTestCase):
         service = self._service(
             search_poll_seconds=0.02, active_poll_seconds=0.02, relayed_poll_seconds=30
         )
-        service.poll_labeled_pull_requests_once = mock.AsyncMock()
+        service.poll_labeled_pull_requests_once = mock.AsyncMock(return_value=False)
         service.poll_active_tickets_once = mock.AsyncMock(return_value=False)
         service.set_relay_connected(True)
         service.start()
