@@ -268,6 +268,7 @@ def profile_dashboard_summary(
     notify_pr_review_comments: bool = True,
     notify_author_pushes: bool = True,
     guild_name: str | None = None,
+    max_length: int = DISCORD_MESSAGE_LIMIT,
 ) -> str:
     safe_guild_name = (
         " ".join(guild_name.splitlines()).strip().replace("@", "@\u200b")
@@ -322,7 +323,7 @@ def profile_dashboard_summary(
         full_teams = ", ".join(teams)
         teams_line = catalog_text("githubtickets.dashboard.teams", teams=full_teams)
         fixed_len = len(header) + len(github_line) + len(pings_line) + 3
-        max_teams_line = DISCORD_MESSAGE_LIMIT - fixed_len
+        max_teams_line = max_length - fixed_len
         if len(teams_line) > max_teams_line:
             wrapper_len = len(catalog_text("githubtickets.dashboard.teams", teams=""))
             available = max(0, max_teams_line - wrapper_len)

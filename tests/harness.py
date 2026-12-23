@@ -746,6 +746,9 @@ def _isolated_honeypot_modules(data_path: Path):
         def stop(self):
             self.stopped = True
 
+        def is_finished(self):
+            return self.stopped
+
         def clear_items(self):
             self.children.clear()
 

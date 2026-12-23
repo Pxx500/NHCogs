@@ -50,6 +50,21 @@ def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+async def _run_best_effort(
+    callback: Callable[[], Awaitable[None]] | None,
+    *,
+    action: str,
+) -> None:
+    if callback is None:
+        return
+    try:
+        await callback()
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        log.warning("GitHub Tickets %s failed", action, exc_info=True)
+
+
 async def _check_participant(
     interaction: discord.Interaction,
     actor_factory: ActorFactory,
@@ -445,15 +460,10 @@ class DeviceFlowManager:
 
     @staticmethod
     async def _notify_linked(on_linked: Callable[[], Awaitable[None]] | None) -> None:
-        if on_linked is None:
-            return
-        try:
-            await on_linked()
-        except Exception:
-            log.warning(
-                "GitHub Tickets dashboard refresh failed after account link",
-                exc_info=True,
-            )
+        await _run_best_effort(
+            on_linked,
+            action="dashboard refresh after account link",
+        )
 
     @staticmethod
     async def _build_linked_outcome(
@@ -914,8 +924,10 @@ class EditProfileModal(_DashboardModal):
             notify_author_pushes="notify_author_pushes" in selected_pings,
             updated_at=self._clock(),
         )
-        if self._on_updated is not None:
-            await self._on_updated()
+        await _run_best_effort(
+            self._on_updated,
+            action="dashboard refresh after ping settings update",
+        )
 
 
 class NewTicketModal(_DashboardModal):
@@ -1287,9 +1299,14 @@ class ClearProfileConfirmation(_DashboardView):
             automatic_pings=False,
             updated_at=self._clock(),
         )
-        await interaction.delete_original_response()
-        if self._on_updated is not None:
-            await self._on_updated()
+        try:
+            await interaction.delete_original_response()
+        except (discord.NotFound, discord.HTTPException, OSError, asyncio.TimeoutError):
+            pass
+        await _run_best_effort(
+            self._on_updated,
+            action="dashboard refresh after profile clear",
+        )
 
 
 class TeamBrowser(_DashboardView):
@@ -1396,12 +1413,19 @@ class TeamBrowser(_DashboardView):
 
     async def _back(self, interaction: discord.Interaction) -> None:
         actor = self._actor_factory(interaction)
-        content = await self._back_view.render_content(actor.user_id)
-        await interaction.response.edit_message(
-            content=content,
-            view=self._back_view,
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
+        async with self._back_view._view_lock:
+            self._back_view._browsing_teams = False
+            content = await self._back_view.render_content(actor.user_id)
+            if self._back_view.is_finished():
+                self.stop()
+                next_view: discord.ui.View | None = None
+            else:
+                next_view = self._back_view
+            await interaction.response.edit_message(
+                content=content,
+                view=next_view,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
 
     @property
     def _page_count(self) -> int:
@@ -1497,6 +1521,7 @@ class GitHubTicketsDashboard(_DashboardView):
         user_id: int | None = None,
         guild_name: str | None = None,
         intro: str | None = None,
+        is_eligible: Callable[[int], bool] | None = None,
     ) -> None:
         super().__init__()
         self._support = support
@@ -1511,9 +1536,12 @@ class GitHubTicketsDashboard(_DashboardView):
         self._bot = bot
         self._user_id = user_id
         self._guild_name = guild_name
+        self._is_eligible = is_eligible
         self._origin_interaction: discord.Interaction | None = None
         self._dm_message: discord.Message | None = None
         self._intro: str | None = intro
+        self._view_lock = asyncio.Lock()
+        self._browsing_teams = False
         self._link_button = discord.ui.Button(
             label=presentation.LINK_GITHUB,
             style=discord.ButtonStyle.primary,
@@ -1557,7 +1585,12 @@ class GitHubTicketsDashboard(_DashboardView):
             return False
         return await _check_participant(interaction, self._actor_factory)
 
-    async def _render_state(self, user_id: int) -> str:
+    async def _render_state(
+        self,
+        user_id: int,
+        *,
+        max_length: int = presentation.DISCORD_MESSAGE_LIMIT,
+    ) -> str:
         profile = await self._store.get_profile(self._guild_id, user_id)
         teams = (
             await self._store.list_teams_for_profile(self._guild_id, profile)
@@ -1578,6 +1611,7 @@ class GitHubTicketsDashboard(_DashboardView):
             return presentation.profile_dashboard_summary(
                 has_profile=False,
                 guild_name=self._guild_name,
+                max_length=max_length,
             )
         return presentation.profile_dashboard_summary(
             has_profile=True,
@@ -1589,56 +1623,94 @@ class GitHubTicketsDashboard(_DashboardView):
             notify_pr_review_comments=profile.notify_pr_review_comments,
             notify_author_pushes=profile.notify_author_pushes,
             guild_name=self._guild_name,
+            max_length=max_length,
         )
 
     async def render_content(self, user_id: int) -> str:
-        summary = await self._render_state(user_id)
-        return f"{self._intro}\n\n{summary}" if self._intro else summary
+        if self._intro:
+            budget = max(
+                1, presentation.DISCORD_MESSAGE_LIMIT - len(self._intro) - 2
+            )
+            summary = await self._render_state(user_id, max_length=budget)
+            return f"{self._intro}\n\n{summary}"
+        return await self._render_state(user_id)
+
+    def _can_refresh(self, user_id: int) -> bool:
+        if self.is_finished() or self._browsing_teams:
+            return False
+        return self._is_eligible is None or self._is_eligible(user_id)
 
     def attach_dm_message(self, message: discord.Message | None) -> None:
         self._dm_message = message
 
     async def refresh(self, user_id: int) -> None:
-        content = await self.render_content(user_id)
-        allowed = discord.AllowedMentions.none()
-        if self._dm_message is not None and self._bot is not None:
-            try:
-                await for_bot(self._bot).run_scoped(
-                    Priority.REPLY,
-                    ("edit-message", self._dm_message.channel.id),
-                    self._dm_message.edit,
-                    content=content,
-                    view=self,
-                    allowed_mentions=allowed,
-                )
-            except discord.NotFound:
-                pass
-            except discord.HTTPException as error:
-                log.warning(
-                    "GitHub Tickets DM dashboard refresh failed (status=%s, code=%s)",
-                    getattr(error, "status", None),
-                    getattr(error, "code", None),
-                )
-        elif self._origin_interaction is not None:
-            try:
-                await for_bot(
-                    self._origin_interaction.client
-                ).run_interaction_reply(
-                    self._origin_interaction.edit_original_response,
-                    content=content,
-                    view=self,
-                    allowed_mentions=allowed,
-                )
-            except discord.NotFound:
-                pass
-            except discord.HTTPException as error:
-                if getattr(error, "code", None) in _EXPIRED_INTERACTION_CODES:
-                    return
-                log.warning(
-                    "GitHub Tickets dashboard refresh failed (status=%s, code=%s)",
-                    getattr(error, "status", None),
-                    getattr(error, "code", None),
-                )
+        async with self._view_lock:
+            if not self._can_refresh(user_id):
+                return
+            content = await self.render_content(user_id)
+            allowed = discord.AllowedMentions.none()
+            if self._dm_message is not None and self._bot is not None:
+                dm_message = self._dm_message
+
+                async def publish_dm() -> None:
+                    if not self._can_refresh(user_id):
+                        return
+                    await dm_message.edit(
+                        content=content,
+                        view=self,
+                        allowed_mentions=allowed,
+                    )
+
+                try:
+                    await for_bot(self._bot).run_scoped(
+                        Priority.REPLY,
+                        ("edit-message", dm_message.channel.id),
+                        publish_dm,
+                    )
+                except discord.NotFound:
+                    pass
+                except discord.HTTPException as error:
+                    log.warning(
+                        "GitHub Tickets DM dashboard refresh failed (status=%s, code=%s)",
+                        getattr(error, "status", None),
+                        getattr(error, "code", None),
+                    )
+                except (OSError, asyncio.TimeoutError) as error:
+                    log.warning(
+                        "GitHub Tickets DM dashboard refresh failed (%s)",
+                        type(error).__name__,
+                    )
+            elif self._origin_interaction is not None:
+                origin = self._origin_interaction
+
+                async def publish_interaction() -> None:
+                    if not self._can_refresh(user_id):
+                        return
+                    await origin.edit_original_response(
+                        content=content,
+                        view=self,
+                        allowed_mentions=allowed,
+                    )
+
+                try:
+                    await for_bot(origin.client).run_interaction_reply(
+                        publish_interaction
+                    )
+                except discord.NotFound:
+                    pass
+                except discord.HTTPException as error:
+                    if getattr(error, "code", None) in _EXPIRED_INTERACTION_CODES:
+                        return
+                    log.warning(
+                        "GitHub Tickets dashboard refresh failed (status=%s, code=%s)",
+                        getattr(error, "status", None),
+                        getattr(error, "code", None),
+                    )
+                except (OSError, asyncio.TimeoutError) as error:
+                    log.warning(
+                        "GitHub Tickets dashboard refresh failed (%s)",
+                        type(error).__name__,
+                    )
 
     async def send(self, interaction: discord.Interaction) -> None:
         actor = self._actor_factory(interaction)
@@ -1710,21 +1782,29 @@ class GitHubTicketsDashboard(_DashboardView):
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
-        await interaction.edit_original_response(
-            content=presentation.BROWSE_TEAMS,
-            view=TeamBrowser(
-                self._store,
-                self._support,
-                guild_id=self._guild_id,
-                teams=teams,
-                back_view=self,
-                actor_factory=self._actor_factory,
-                member_lookup=self._member_lookup,
-                member_actor_factory=self._member_actor_factory,
-                user_id=self._user_id,
-            ),
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
+        async with self._view_lock:
+            if self.is_finished():
+                return
+            self._browsing_teams = True
+            try:
+                await interaction.edit_original_response(
+                    content=presentation.BROWSE_TEAMS,
+                    view=TeamBrowser(
+                        self._store,
+                        self._support,
+                        guild_id=self._guild_id,
+                        teams=teams,
+                        back_view=self,
+                        actor_factory=self._actor_factory,
+                        member_lookup=self._member_lookup,
+                        member_actor_factory=self._member_actor_factory,
+                        user_id=self._user_id,
+                    ),
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+            except BaseException:
+                self._browsing_teams = False
+                raise
 
     async def _find_by_github_username(
         self,

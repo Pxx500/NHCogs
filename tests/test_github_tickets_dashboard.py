@@ -1684,6 +1684,295 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
             )
             warn_mock.assert_called_once()
 
+    async def test_refresh_suppressed_while_browsing_teams_and_back_renders_latest(self):
+        now = datetime(2026, 8, 26, 12, 0, tzinfo=timezone.utc)
+        store = FakeStore()
+        store.teams = [
+            models.ReviewTeam(1, 100, "perf", "Performance Review", False, now)
+        ]
+        view, _s, _a = self.make_dashboard(store)
+        origin = FakeInteraction(user_id=10)
+        await view.send(origin)
+
+        # Open Browse Teams.
+        browse_click = FakeInteraction(user_id=10)
+        await view.children[2].callback(browse_click)
+        self.assertTrue(view._browsing_teams)
+        browser = browse_click.original_edits[0]["view"]
+
+        # Update profile while browsing; refresh must be suppressed.
+        store.profiles[(100, 10)] = models.Profile(
+            100, 10, 501, "octocat", True, now, github_verified=True
+        )
+        await view.refresh(10)
+        self.assertEqual(origin.original_edits, [])
+
+        # Back clears _browsing_teams and renders the latest profile state.
+        back_click = FakeInteraction(user_id=10)
+        await browser.children[3].callback(back_click)
+        self.assertFalse(view._browsing_teams)
+        self.assertIn("GitHub: `octocat` (verified)", back_click.response.edits[0]["content"])
+        self.assertIs(back_click.response.edits[0]["view"], view)
+        self.assertEqual(view.children[0].label, "Change GitHub")
+
+        # Subsequent refresh works again.
+        store.profiles[(100, 10)] = models.Profile(
+            100, 10, 501, "octocat-2", True, now, github_verified=True
+        )
+        await view.refresh(10)
+        self.assertEqual(len(origin.original_edits), 1)
+        self.assertIn("GitHub: `octocat-2` (verified)", origin.original_edits[0]["content"])
+
+    async def test_browse_teams_resets_flag_on_edit_error_and_skips_when_finished(self):
+        now = datetime(2026, 8, 26, 12, 0, tzinfo=timezone.utc)
+        store = FakeStore()
+        store.teams = [
+            models.ReviewTeam(1, 100, "perf", "Performance Review", False, now)
+        ]
+        view, _s, _a = self.make_dashboard(store)
+        failing_browse = FakeInteraction(user_id=10)
+        failing_browse.edit_original_response = mock.AsyncMock(
+            side_effect=discord.HTTPException("boom", status=500, code=50000)
+        )
+        with self.assertRaises(discord.HTTPException):
+            await view.children[2].callback(failing_browse)
+        self.assertFalse(view._browsing_teams)
+
+        view.stop()
+        finished_browse = FakeInteraction(user_id=10)
+        await view.children[2].callback(finished_browse)
+        self.assertFalse(view._browsing_teams)
+        self.assertEqual(finished_browse.original_edits, [])
+
+    async def test_team_browser_back_never_reattaches_finished_view(self):
+        now = datetime(2026, 8, 26, 12, 0, tzinfo=timezone.utc)
+        store = FakeStore()
+        store.teams = [
+            models.ReviewTeam(1, 100, "perf", "Performance Review", False, now)
+        ]
+        view, _s, _a = self.make_dashboard(store)
+        browse_click = FakeInteraction(user_id=10)
+        await view.children[2].callback(browse_click)
+        browser = browse_click.original_edits[0]["view"]
+
+        view.stop()
+        back_click = FakeInteraction(user_id=10)
+        await browser.children[3].callback(back_click)
+        self.assertFalse(view._browsing_teams)
+        self.assertTrue(browser.is_finished())
+        self.assertIsNone(back_click.response.edits[0]["view"])
+
+    async def test_refresh_skips_when_finished_or_ineligible_before_and_at_admission(self):
+        now = datetime(2026, 8, 26, 12, 0, tzinfo=timezone.utc)
+        store = FakeStore()
+        store.profiles[(100, 10)] = models.Profile(
+            100, 10, 501, "octocat", True, now, github_verified=True
+        )
+        eligible = True
+        actor = coordinator.TicketActor(10, True, False)
+
+        # Finished before refresh -> skips edit.
+        finished_view = dashboard_module.GitHubTicketsDashboard(
+            store,
+            support=mock.Mock(report_operational_error=mock.AsyncMock()),
+            guild_id=100,
+            member_lookup=lambda _id: None,
+            actor_factory=lambda _i: actor,
+            member_actor_factory=lambda m: coordinator.TicketActor(m.id, True, False),
+            start_device_flow=mock.AsyncMock(),
+            clock=lambda: now,
+            is_eligible=lambda _uid: eligible,
+        )
+        origin = FakeInteraction(user_id=10)
+        await finished_view.send(origin)
+        finished_view.stop()
+        await finished_view.refresh(10)
+        self.assertEqual(origin.original_edits, [])
+
+        # Ineligible before refresh -> skips edit.
+        eligible = False
+        ineligible_view = dashboard_module.GitHubTicketsDashboard(
+            store,
+            support=mock.Mock(report_operational_error=mock.AsyncMock()),
+            guild_id=100,
+            member_lookup=lambda _id: None,
+            actor_factory=lambda _i: actor,
+            member_actor_factory=lambda m: coordinator.TicketActor(m.id, True, False),
+            start_device_flow=mock.AsyncMock(),
+            clock=lambda: now,
+            is_eligible=lambda _uid: eligible,
+        )
+        origin2 = FakeInteraction(user_id=10)
+        await ineligible_view.send(origin2)
+        await ineligible_view.refresh(10)
+        self.assertEqual(origin2.original_edits, [])
+
+        # Finished while waiting for admission -> skips interaction edit.
+        eligible = True
+        origin3 = FakeInteraction(user_id=10)
+        await ineligible_view.send(origin3)
+
+        def finish_on_admit(_bot):
+            class _Adapter:
+                async def run_interaction_reply(self, callback):
+                    ineligible_view.stop()
+                    return await callback()
+
+            return _Adapter()
+
+        with mock.patch.object(dashboard_module, "for_bot", side_effect=finish_on_admit):
+            await ineligible_view.refresh(10)
+        self.assertEqual(origin3.original_edits, [])
+
+        # Loses eligibility while waiting for admission -> skips DM and interaction edits.
+        dm_channel = types.SimpleNamespace(id=90)
+        dm_message = types.SimpleNamespace(
+            id=501, channel=dm_channel, edit=mock.AsyncMock()
+        )
+        dm_view = dashboard_module.GitHubTicketsDashboard(
+            store,
+            support=mock.Mock(report_operational_error=mock.AsyncMock()),
+            guild_id=100,
+            member_lookup=lambda _id: None,
+            actor_factory=lambda _i: actor,
+            member_actor_factory=lambda m: coordinator.TicketActor(m.id, True, False),
+            start_device_flow=mock.AsyncMock(),
+            clock=lambda: now,
+            bot=types.SimpleNamespace(),
+            user_id=10,
+            is_eligible=lambda _uid: eligible,
+        )
+        dm_view.attach_dm_message(dm_message)
+
+        def revoke_on_admit(_bot):
+            class _Adapter:
+                async def run_scoped(self, _priority, _scope, callback):
+                    nonlocal eligible
+                    eligible = False
+                    return await callback()
+
+            return _Adapter()
+
+        with mock.patch.object(dashboard_module, "for_bot", side_effect=revoke_on_admit):
+            await dm_view.refresh(10)
+        dm_message.edit.assert_not_awaited()
+
+    async def test_modal_and_clear_isolate_callback_and_delete_errors(self):
+        now = datetime(2026, 8, 26, 12, 0, tzinfo=timezone.utc)
+        store = FakeStore()
+        actor = coordinator.TicketActor(10, True, False)
+
+        for err in (OSError("network down"), asyncio.TimeoutError()):
+            with mock.patch.object(dashboard_module.log, "warning") as warn_mock:
+                modal = dashboard_module.EditProfileModal(
+                    store,
+                    mock.Mock(report_operational_error=mock.AsyncMock()),
+                    guild_id=100,
+                    profile=None,
+                    actor_factory=lambda _i: actor,
+                    clock=lambda: now,
+                    on_updated=mock.AsyncMock(side_effect=err),
+                )
+                modal.ping_preferences.values = ["automatic_pings"]
+                submit = FakeInteraction(user_id=10)
+                await modal.on_submit(submit)
+                self.assertTrue(store.profiles[(100, 10)].automatic_pings)
+                warn_mock.assert_called_once()
+
+            with mock.patch.object(dashboard_module.log, "warning") as warn_mock:
+                confirm = dashboard_module.ClearProfileConfirmation(
+                    store,
+                    mock.Mock(report_operational_error=mock.AsyncMock()),
+                    guild_id=100,
+                    actor_factory=lambda _i: actor,
+                    clock=lambda: now,
+                    on_updated=mock.AsyncMock(side_effect=err),
+                )
+                clear_i = FakeInteraction(user_id=10)
+                clear_i.delete_original_response = mock.AsyncMock(
+                    side_effect=discord.NotFound("gone", code=10008)
+                )
+                await confirm.children[0].callback(clear_i)
+                self.assertNotIn((100, 10), store.profiles)
+                warn_mock.assert_called_once()
+
+        # Refresh catches OSError and TimeoutError on both DM and interaction edits.
+        view, _s, _a = self.make_dashboard(store)
+        origin = FakeInteraction(user_id=10)
+        await view.send(origin)
+        for err in (OSError("reset"), asyncio.TimeoutError()):
+            origin.edit_original_response = mock.AsyncMock(side_effect=err)
+            with mock.patch.object(dashboard_module.log, "warning") as warn_mock:
+                await view.refresh(10)
+                warn_mock.assert_called_once()
+
+        dm_channel = types.SimpleNamespace(id=91)
+        dm_message = types.SimpleNamespace(id=502, channel=dm_channel)
+        view._bot = types.SimpleNamespace()
+        view.attach_dm_message(dm_message)
+        for err in (OSError("reset"), asyncio.TimeoutError()):
+            dm_message.edit = mock.AsyncMock(side_effect=err)
+            with mock.patch.object(dashboard_module.log, "warning") as warn_mock:
+                await view.refresh(10)
+                warn_mock.assert_called_once()
+
+    async def test_concurrent_refreshes_are_serialized_with_matching_button_state(self):
+        now = datetime(2026, 8, 26, 12, 0, tzinfo=timezone.utc)
+        store = FakeStore()
+        unlinked_entered = asyncio.Event()
+        release_first = asyncio.Event()
+        get_calls = 0
+
+        orig_get = store.get_profile
+
+        async def gated_get(guild_id, user_id):
+            nonlocal get_calls
+            get_calls += 1
+            if get_calls == 2:
+                result = await orig_get(guild_id, user_id)
+                unlinked_entered.set()
+                await release_first.wait()
+                return result
+            return await orig_get(guild_id, user_id)
+
+        store.get_profile = gated_get
+        view, _s, _a = self.make_dashboard(store)
+        origin = FakeInteraction(user_id=10)
+        await view.send(origin)
+
+        snapshots = []
+
+        async def record_edit(**kwargs):
+            snapshots.append(
+                (
+                    kwargs["content"],
+                    kwargs["view"].children[0].label,
+                    kwargs["view"].children[0].style,
+                    kwargs["view"].children[4].disabled,
+                )
+            )
+
+        origin.edit_original_response = mock.AsyncMock(side_effect=record_edit)
+        t1 = asyncio.create_task(view.refresh(10))
+        await unlinked_entered.wait()
+
+        store.profiles[(100, 10)] = models.Profile(
+            100, 10, 501, "octocat", True, now, github_verified=True
+        )
+        t2 = asyncio.create_task(view.refresh(10))
+        await asyncio.sleep(0)
+        self.assertEqual(get_calls, 2)
+        release_first.set()
+        await asyncio.gather(t1, t2)
+
+        self.assertEqual(len(snapshots), 2)
+        self.assertIn("GitHub: Not linked", snapshots[0][0])
+        self.assertEqual(snapshots[0][1:], ("Link GitHub", discord.ButtonStyle.primary, True))
+        self.assertIn("GitHub: `octocat` (verified)", snapshots[1][0])
+        self.assertEqual(
+            snapshots[1][1:], ("Change GitHub", discord.ButtonStyle.secondary, False)
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -372,6 +372,31 @@ class GitHubTicketsPresentationTests(unittest.TestCase):
             "Pings: None",
         )
 
+    def test_profile_dashboard_summary_respects_custom_max_length_for_intro(self):
+        presentation = load_presentation_module()
+        intro = (
+            "You now have access to GitHub Tickets on Alpha Guild. "
+            "Verify your GitHub account and choose your ping notifications below. "
+            "You can return here anytime by messaging me in DMs or running "
+            "`/developerprofile` on the server"
+        )
+        budget = max(1, presentation.DISCORD_MESSAGE_LIMIT - len(intro) - 2)
+        summary = presentation.profile_dashboard_summary(
+            has_profile=True,
+            github_username="Pxx500",
+            github_verified=True,
+            teams=tuple(f"Team-{index:02d}-" + "x" * 80 for index in range(20)),
+            automatic_pings=True,
+            guild_name="Alpha Guild",
+            max_length=budget,
+        )
+        combined = f"{intro}\n\n{summary}"
+        self.assertLessEqual(len(combined), presentation.DISCORD_MESSAGE_LIMIT)
+        self.assertTrue(combined.startswith(f"{intro}\n\n"))
+        self.assertIn("GitHub: `Pxx500` (verified)", summary)
+        self.assertTrue(summary.splitlines()[-1].startswith("Pings: "))
+        self.assertIn("...", summary)
+
 
 if __name__ == "__main__":
     unittest.main()
