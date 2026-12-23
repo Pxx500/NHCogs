@@ -7,13 +7,13 @@ from typing import Any
 import discord
 
 from ..discord_admission import DeletionReason, Priority, for_bot
-from .models import Ticket
+from .models import Ticket, TicketState
 from .presentation import (
     UNKNOWN_AUTHOR,
     automatic_review_notification,
     direct_review_notification,
     thread_name,
-    ticket_message,
+    ticket_embed,
 )
 from .projection import ProjectionNotFound, ProjectionUnavailable
 
@@ -39,8 +39,10 @@ class DiscordTicketProjection:
         channel = self._cached_channel(ticket.channel_id)
         try:
             message = await for_bot(self._bot).run_message(
-                Priority.BACKGROUND, ticket.channel_id, channel.send,
-                self._ticket_content(ticket, reviewer_github=reviewer_github),
+                Priority.BACKGROUND,
+                ticket.channel_id,
+                channel.send,
+                embed=self._ticket_embed(ticket, reviewer_github=reviewer_github),
                 view=self._ticket_view(ticket),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
@@ -97,8 +99,14 @@ class DiscordTicketProjection:
             message = partial_message(message_id)
         try:
             thread = await for_bot(self._bot).run_scoped(
-                Priority.BACKGROUND, ("threads", ticket.channel_id), message.create_thread,
-                name=thread_name(ticket.pr_title)
+                Priority.BACKGROUND,
+                ("threads", ticket.channel_id),
+                message.create_thread,
+                name=thread_name(
+                    ticket.pr_title,
+                    repository_full_name=ticket.repository_full_name,
+                    pr_url=ticket.pr_url,
+                ),
             )
         except discord.NotFound as error:
             raise ProjectionNotFound from error
@@ -116,11 +124,11 @@ class DiscordTicketProjection:
         message = self._partial_message(ticket.channel_id, ticket.message_id)
         try:
             await for_bot(self._bot).run_scoped(
-                Priority.BACKGROUND, ("edit-message", ticket.channel_id), message.edit,
-                content=self._ticket_content(
-                    ticket,
-                    reviewer_github=reviewer_github,
-                ),
+                Priority.BACKGROUND,
+                ("edit-message", ticket.channel_id),
+                message.edit,
+                content=None,
+                embed=self._ticket_embed(ticket, reviewer_github=reviewer_github),
                 view=self._ticket_view(ticket),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
@@ -274,14 +282,15 @@ class DiscordTicketProjection:
         return self._view_factory(ticket)
 
     @staticmethod
-    def _ticket_content(
+    def _ticket_embed(
         ticket: Ticket,
         *,
         reviewer_github: str | None = None,
-    ) -> str:
+    ) -> discord.Embed:
         teams = (ticket.team_display,) if ticket.team_display else ()
         reviewer_id = ticket.assignee_id
         reviewer_mention = f"<@{reviewer_id}>" if reviewer_id is not None else None
+        claimed = ticket.state is TicketState.CLAIMED or reviewer_id is not None
         if ticket.author_id is not None:
             author_mention = f"<@{ticket.author_id}>"
         elif ticket.github_author_login:
@@ -290,11 +299,23 @@ class DiscordTicketProjection:
             )
         else:
             author_mention = UNKNOWN_AUTHOR
-        return ticket_message(
+        spec = ticket_embed(
             title=ticket.pr_title,
             url=ticket.pr_url,
             author_mention=author_mention,
+            repository_full_name=ticket.repository_full_name,
+            pr_number=ticket.pr_number,
             teams=teams,
             reviewer_mention=reviewer_mention,
             reviewer_github=reviewer_github,
+            claimed=claimed,
         )
+        embed = discord.Embed(
+            title=spec.title,
+            url=spec.url,
+            description=spec.description,
+            color=discord.Color(spec.color),
+        )
+        if spec.author_name:
+            embed.set_author(name=spec.author_name)
+        return embed

@@ -1,15 +1,35 @@
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
+from dataclasses import dataclass
 
 from NHCogs.messages import message as catalog_text
 
 DISCORD_MESSAGE_LIMIT = 2_000
+DISCORD_EMBED_AUTHOR_LIMIT = 256
 DISCORD_EMBED_DESCRIPTION_LIMIT = 4_096
 MAX_PR_TITLE_LENGTH = 256
 MAX_PR_URL_LENGTH = 1_024
 MAX_GITHUB_USERNAME_LENGTH = 100
-_MAX_USER_MENTION = "<@18446744073709551615>"
+TICKET_OPEN_COLOR = 0xF0B232
+TICKET_CLAIMED_COLOR = 0x23A55A
+_ELLIPSIS = "..."
+_MAX_REPO_NAME_LENGTH = 100
+_MAX_PR_NUMBER_FOR_BUDGET = 999_999
+_PR_URL_REF_PATTERN = re.compile(
+    r"https://github\.com/([a-z0-9_.-]+)/([a-z0-9_.-]+)/pull/([1-9][0-9]{0,17})(?:/|\?|#|$)",
+    re.ASCII | re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class TicketEmbed:
+    author_name: str | None
+    title: str
+    url: str
+    description: str
+    color: int
 
 NEW_TICKET_COMMAND = "newticket"
 NEW_TICKET_COMMAND_DESCRIPTION = catalog_text("githubtickets.ui.new_ticket_command_description")
@@ -86,7 +106,7 @@ GITHUB_NOT_CONFIGURED = catalog_text("githubtickets.ui.github_not_configured")
 GITHUB_ACCOUNT_ALREADY_LINKED = catalog_text(
     "githubtickets.ui.github_account_already_linked"
 )
-UNKNOWN_AUTHOR = catalog_text("githubtickets.ticket_message.unknown_author")
+UNKNOWN_AUTHOR = catalog_text("githubtickets.ticket_embed.unknown_author")
 TICKET_CHANNEL_CLEARED = catalog_text("githubtickets.ui.ticket_channel_cleared")
 TICKET_CHANNEL_MUST_BE_TEXT = catalog_text("githubtickets.ui.ticket_channel_must_be_text")
 ROLE_ALREADY_CONFIGURED = catalog_text("githubtickets.ui.role_already_configured")
@@ -111,9 +131,52 @@ _MARKDOWN_ESCAPE_TABLE = str.maketrans(
 )
 
 
+def _single_line(text: str) -> str:
+    return " ".join(text.split())
+
+
+def _parse_pr_url_ref(pr_url: str) -> tuple[str | None, int]:
+    match = _PR_URL_REF_PATTERN.match(pr_url.strip())
+    if match is None:
+        return None, 0
+    return match.group(2), int(match.group(3))
+
+
+def repository_short_name(
+    repository_full_name: str = "", pr_url: str = ""
+) -> str | None:
+    cleaned = _single_line(repository_full_name)
+    if cleaned:
+        short = cleaned.rsplit("/", 1)[-1].strip()
+        if short:
+            return short
+    repo, _ = _parse_pr_url_ref(pr_url)
+    return repo
+
+
+def _truncate_text(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    if limit <= len(_ELLIPSIS):
+        return _ELLIPSIS[:limit]
+    return text[: limit - len(_ELLIPSIS)].rstrip(" ,·") + _ELLIPSIS
+
+
+def _truncate_escaped_markdown(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    if limit <= len(_ELLIPSIS):
+        return _ELLIPSIS[:limit]
+    prefix = text[: limit - len(_ELLIPSIS)]
+    # Escaped markdown pairs backslashes; an odd trailing run splits an escape sequence
+    trailing_backslashes = len(prefix) - len(prefix.rstrip("\\"))
+    if trailing_backslashes % 2 == 1:
+        prefix = prefix[:-1]
+    return prefix + _ELLIPSIS
+
+
 def _escape_link_title(title: str) -> str:
-    single_line = " ".join(title.splitlines()).strip()
-    return single_line.translate(_MARKDOWN_ESCAPE_TABLE)
+    return _single_line(title).translate(_MARKDOWN_ESCAPE_TABLE)
 
 
 def _linked_title(title: str, url: str) -> str:
@@ -122,53 +185,125 @@ def _linked_title(title: str, url: str) -> str:
     )
 
 
-def ticket_message(
+def _ticket_author_name(repo_ref: str | None, teams_text: str) -> str | None:
+    if not repo_ref:
+        return _truncate_text(teams_text, DISCORD_EMBED_AUTHOR_LIMIT) if teams_text else None
+    if not teams_text:
+        return _truncate_text(repo_ref, DISCORD_EMBED_AUTHOR_LIMIT)
+    full = catalog_text(
+        "githubtickets.ticket_embed.author_repo_teams",
+        repo_ref=repo_ref,
+        teams=teams_text,
+    )
+    if len(full) <= DISCORD_EMBED_AUTHOR_LIMIT:
+        return full
+    if len(repo_ref) >= DISCORD_EMBED_AUTHOR_LIMIT:
+        return _truncate_text(repo_ref, DISCORD_EMBED_AUTHOR_LIMIT)
+    wrapper_len = len(
+        catalog_text(
+            "githubtickets.ticket_embed.author_repo_teams",
+            repo_ref=repo_ref,
+            teams="",
+        )
+    )
+    available = DISCORD_EMBED_AUTHOR_LIMIT - wrapper_len
+    trimmed_teams = (
+        teams_text[: available - len(_ELLIPSIS)].rstrip(" ,")
+        if available > len(_ELLIPSIS)
+        else ""
+    )
+    if trimmed_teams:
+        return catalog_text(
+            "githubtickets.ticket_embed.author_repo_teams",
+            repo_ref=repo_ref,
+            teams=f"{trimmed_teams}{_ELLIPSIS}",
+        )
+    return repo_ref
+
+
+def ticket_embed(
     *,
     title: str,
     url: str,
     author_mention: str,
+    repository_full_name: str = "",
+    pr_number: int = 0,
     teams: Sequence[str] = (),
     reviewer_mention: str | None = None,
     reviewer_github: str | None = None,
-) -> str:
-    metadata = [
-        catalog_text("githubtickets.ticket_message.author", author_mention=author_mention)
-    ]
-    if teams:
-        metadata.append(", ".join(teams))
-    if reviewer_mention is not None:
-        reviewer = catalog_text(
-            "githubtickets.ticket_message.reviewer", reviewer_mention=reviewer_mention
+    claimed: bool = False,
+) -> TicketEmbed:
+    repo = repository_short_name(repository_full_name, url)
+    number = pr_number if pr_number > 0 else _parse_pr_url_ref(url)[1]
+    if repo and number > 0:
+        repo_ref: str | None = catalog_text(
+            "githubtickets.ticket_embed.author_repo_pr",
+            repo=repo,
+            pr_number=number,
         )
-        if reviewer_github:
-            reviewer = catalog_text(
-                "githubtickets.ticket_message",
-                reviewer=reviewer,
-                reviewer_github=reviewer_github,
+    else:
+        repo_ref = repo
+    cleaned_teams = [cleaned for team in teams if (cleaned := _single_line(team))]
+    teams_text = ", ".join(cleaned_teams)
+    author_name = _ticket_author_name(repo_ref, teams_text)
+    safe_title = _truncate_escaped_markdown(
+        _escape_link_title(title), MAX_PR_TITLE_LENGTH
+    )
+    if reviewer_mention is not None:
+        safe_github = (
+            _single_line(reviewer_github.replace("`", "")).replace("@", "@\u200b")
+            if reviewer_github
+            else ""
+        )
+        if safe_github:
+            description = catalog_text(
+                "githubtickets.ticket_embed.description_claimed_github",
+                author_mention=author_mention,
+                reviewer_mention=reviewer_mention,
+                reviewer_github=safe_github,
             )
-        metadata.append(reviewer)
-    return catalog_text(
-        "githubtickets.ticket_message_linked_title_metadata",
-        linked_title=_linked_title(title, url),
-        metadata=" | ".join(metadata),
+        else:
+            description = catalog_text(
+                "githubtickets.ticket_embed.description_claimed",
+                author_mention=author_mention,
+                reviewer_mention=reviewer_mention,
+            )
+    else:
+        description = catalog_text(
+            "githubtickets.ticket_embed.description_open",
+            author_mention=author_mention,
+        )
+    color = (
+        TICKET_CLAIMED_COLOR
+        if claimed or reviewer_mention is not None
+        else TICKET_OPEN_COLOR
+    )
+    return TicketEmbed(
+        author_name=author_name,
+        title=safe_title,
+        url=url,
+        description=description,
+        color=color,
     )
 
 
 def ticket_team_selection_limit(teams: Sequence[str]) -> int:
     if not teams:
         return 1
+    repo_ref = catalog_text(
+        "githubtickets.ticket_embed.author_repo_pr",
+        repo="x" * _MAX_REPO_NAME_LENGTH,
+        pr_number=_MAX_PR_NUMBER_FOR_BUDGET,
+    )
     selected: list[str] = []
-    for team in sorted(teams, key=len, reverse=True):
+    for team in sorted((_single_line(t) for t in teams), key=len, reverse=True):
         candidate = [*selected, team]
-        content = ticket_message(
-            title="x" * MAX_PR_TITLE_LENGTH,
-            url="x" * MAX_PR_URL_LENGTH,
-            author_mention=_MAX_USER_MENTION,
-            teams=candidate,
-            reviewer_mention=_MAX_USER_MENTION,
-            reviewer_github="x" * MAX_GITHUB_USERNAME_LENGTH,
+        author_line = catalog_text(
+            "githubtickets.ticket_embed.author_repo_teams",
+            repo_ref=repo_ref,
+            teams=", ".join(candidate),
         )
-        if len(content) > DISCORD_MESSAGE_LIMIT:
+        if len(author_line) > DISCORD_EMBED_AUTHOR_LIMIT:
             break
         selected.append(team)
     return max(1, len(selected))
@@ -438,8 +573,17 @@ def team_page(
     return "\n".join(lines)
 
 
-def thread_name(title: str) -> str:
-    return title[:100]
+def thread_name(
+    title: str,
+    *,
+    repository_full_name: str = "",
+    pr_url: str = "",
+) -> str:
+    clean_title = _single_line(title)
+    repo = repository_short_name(repository_full_name, pr_url)
+    if repo:
+        return f"[{repo}] {clean_title}"[:100]
+    return clean_title[:100]
 
 
 def duration_text(seconds: int) -> str:

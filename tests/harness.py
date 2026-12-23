@@ -687,7 +687,23 @@ def _isolated_honeypot_modules(data_path: Path):
 
     discord.File = _File
 
+    class _Color:
+        def __init__(self, value):
+            self.value = value
+
+    discord.Color = _Color
+
     class _ImageEmbed:
+        def __init__(self, *, title=None, url=None, description=None, color=None):
+            self.title = title
+            self.url = url
+            self.description = description
+            self.color = color
+            self.author_name = None
+
+        def set_author(self, *, name):
+            self.author_name = name
+
         def set_image(self, *, url):
             self.image = SimpleNamespace(url=url)
 

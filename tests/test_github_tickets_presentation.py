@@ -23,51 +23,200 @@ def load_presentation_module():
 
 
 class GitHubTicketsPresentationTests(unittest.TestCase):
-    def test_ticket_message_uses_every_accepted_compact_variant(self):
+    def test_ticket_embed_uses_every_variant_and_colors(self):
         presentation = load_presentation_module()
         base = {
             "title": "Fix shader cache invalidation",
-            "url": "https://github.com/example/repository/pull/123",
+            "url": "https://github.com/GTNewHorizons/GT5-Unofficial/pull/5261",
             "author_mention": "@Mira",
+            "repository_full_name": "GTNewHorizons/GT5-Unofficial",
+            "pr_number": 5261,
         }
 
+        claimed_full = presentation.ticket_embed(
+            **base,
+            teams=("Rendering Review", "Performance Review"),
+            reviewer_mention="@Nova",
+            reviewer_github="nova-dev",
+            claimed=True,
+        )
         self.assertEqual(
-            presentation.ticket_message(
-                **base,
-                teams=("Rendering Review", "Performance Review"),
-                reviewer_mention="@Nova",
-                reviewer_github="nova-dev",
+            claimed_full,
+            presentation.TicketEmbed(
+                author_name="GT5-Unofficial #5261 · Rendering Review, Performance Review",
+                title="Fix shader cache invalidation",
+                url=base["url"],
+                description="By @Mira · Reviewer: @Nova (`nova-dev`)",
+                color=presentation.TICKET_CLAIMED_COLOR,
             ),
-            "[Fix shader cache invalidation]"
-            "(<https://github.com/example/repository/pull/123>)\n"
-            "Author: @Mira | Rendering Review, Performance Review | Reviewer: @Nova | nova-dev",
+        )
+        self.assertEqual(presentation.TICKET_OPEN_COLOR, 0xF0B232)
+        self.assertEqual(presentation.TICKET_CLAIMED_COLOR, 0x23A55A)
+
+        claimed_no_github = presentation.ticket_embed(
+            **base,
+            teams=("Performance Review",),
+            reviewer_mention="@Nova",
+        )
+        self.assertEqual(claimed_no_github.color, presentation.TICKET_CLAIMED_COLOR)
+        self.assertEqual(claimed_no_github.author_name, "GT5-Unofficial #5261 · Performance Review")
+        self.assertEqual(claimed_no_github.description, "By @Mira · Reviewer: @Nova")
+
+        open_with_teams = presentation.ticket_embed(
+            **base,
+            teams=("Rendering Review", "Performance Review"),
+        )
+        self.assertEqual(open_with_teams.color, presentation.TICKET_OPEN_COLOR)
+        self.assertEqual(open_with_teams.description, "By @Mira")
+        self.assertEqual(
+            open_with_teams.author_name,
+            "GT5-Unofficial #5261 · Rendering Review, Performance Review",
+        )
+
+        open_no_teams = presentation.ticket_embed(**base)
+        self.assertEqual(open_no_teams.color, presentation.TICKET_OPEN_COLOR)
+        self.assertEqual(open_no_teams.author_name, "GT5-Unofficial #5261")
+        self.assertEqual(open_no_teams.description, "By @Mira")
+
+        claimed_flag_only = presentation.ticket_embed(**base, claimed=True)
+        self.assertEqual(claimed_flag_only.color, presentation.TICKET_CLAIMED_COLOR)
+        self.assertEqual(claimed_flag_only.description, "By @Mira")
+
+    def test_ticket_embed_fallbacks_sanitization_and_truncation(self):
+        presentation = load_presentation_module()
+
+        self.assertEqual(
+            presentation.repository_short_name(
+                "GTNewHorizons/GT5-Unofficial",
+                "https://github.com/Other/Fallback/pull/1",
+            ),
+            "GT5-Unofficial",
         )
         self.assertEqual(
-            presentation.ticket_message(
-                **base,
-                teams=("Rendering Review", "Performance Review"),
-                reviewer_mention="@Nova",
-            ).splitlines()[1],
-            "Author: @Mira | Rendering Review, Performance Review | Reviewer: @Nova",
+            presentation.repository_short_name(
+                " ",
+                "https://github.com/GTNewHorizons/GT5-Unofficial/pull/5261?tab=files",
+            ),
+            "GT5-Unofficial",
+        )
+        self.assertIsNone(presentation.repository_short_name("", "not-a-github-url"))
+
+        fallback = presentation.ticket_embed(
+            title="Fix **bold** _em_ ~strike~ [link](https://evil.test)\nline two",
+            url="https://github.com/GTNewHorizons/GT5-Unofficial/pull/5261",
+            author_mention="@Mira",
+            reviewer_mention="@Nova",
+            reviewer_github="nova`dev\n@here",
+        )
+        self.assertEqual(fallback.author_name, "GT5-Unofficial #5261")
+        self.assertEqual(
+            fallback.title,
+            r"Fix \*\*bold\*\* \_em\_ \~strike\~ \[link\](https://evil.test) line two",
         )
         self.assertEqual(
-            presentation.ticket_message(
-                **base,
-                teams=("Rendering Review", "Performance Review"),
-            ).splitlines()[1],
-            "Author: @Mira | Rendering Review, Performance Review",
+            fallback.description,
+            "By @Mira · Reviewer: @Nova (`novadev @\u200bhere`)",
         )
-        self.assertEqual(
-            presentation.ticket_message(**base).splitlines()[1],
-            "Author: @Mira",
+
+        empty_sanitized_github = presentation.ticket_embed(
+            title="Test",
+            url="not-a-url",
+            author_mention="@Mira",
+            reviewer_mention="@Nova",
+            reviewer_github=" ` \n ` ",
         )
-        self.assertEqual(
-            presentation.ticket_message(
-                **base,
-                reviewer_mention="@Nova",
-                reviewer_github="nova-dev",
-            ).splitlines()[1],
-            "Author: @Mira | Reviewer: @Nova | nova-dev",
+        self.assertIsNone(empty_sanitized_github.author_name)
+        self.assertEqual(empty_sanitized_github.description, "By @Mira · Reviewer: @Nova")
+
+        teams_only = presentation.ticket_embed(
+            title="Test",
+            url="not-a-url",
+            author_mention="@Mira",
+            teams=("  Rendering\nReview  ", "   "),
+        )
+        self.assertEqual(teams_only.author_name, "Rendering Review")
+
+        repo_only_no_number = presentation.ticket_embed(
+            title="Test",
+            url="not-a-url",
+            author_mention="@Mira",
+            repository_full_name="org/MyRepo",
+        )
+        self.assertEqual(repo_only_no_number.author_name, "MyRepo")
+
+        long_author = presentation.ticket_embed(
+            title="Test",
+            url="https://github.com/GTNewHorizons/GT5-Unofficial/pull/5261",
+            author_mention="@Mira",
+            repository_full_name="GTNewHorizons/GT5-Unofficial",
+            pr_number=5261,
+            teams=tuple(f"Team-{i}-" + "x" * 60 for i in range(6)),
+        )
+        assert long_author.author_name is not None
+        self.assertLessEqual(
+            len(long_author.author_name), presentation.DISCORD_EMBED_AUTHOR_LIMIT
+        )
+        self.assertTrue(long_author.author_name.startswith("GT5-Unofficial #5261 · "))
+        self.assertTrue(long_author.author_name.endswith("..."))
+
+        long_repo = presentation.ticket_embed(
+            title="Test",
+            url="not-a-url",
+            author_mention="@Mira",
+            repository_full_name="org/" + "r" * 280,
+            pr_number=42,
+            teams=("Rendering Review",),
+        )
+        assert long_repo.author_name is not None
+        self.assertLessEqual(
+            len(long_repo.author_name), presentation.DISCORD_EMBED_AUTHOR_LIMIT
+        )
+        self.assertTrue(long_repo.author_name.endswith("..."))
+
+        # Odd cut hits backslash in \* -> trim the dangling backslash
+        odd_title = "a" * 252 + "*bcd"
+        truncated_odd = presentation.ticket_embed(
+            title=odd_title,
+            url="not-a-url",
+            author_mention="@Mira",
+        )
+        self.assertLessEqual(len(truncated_odd.title), presentation.MAX_PR_TITLE_LENGTH)
+        self.assertTrue(truncated_odd.title.endswith("..."))
+        prefix_odd = truncated_odd.title[:-3]
+        self.assertEqual((len(prefix_odd) - len(prefix_odd.rstrip("\\"))) % 2, 0)
+        self.assertEqual(prefix_odd, "a" * 252)
+
+        # Even cut keeps literal escaped backslash pair \\
+        even_title = "a" * 251 + "\\" + "bcde"
+        truncated_even = presentation.ticket_embed(
+            title=even_title,
+            url="not-a-url",
+            author_mention="@Mira",
+        )
+        self.assertEqual(truncated_even.title, "a" * 251 + r"\\...")
+
+    def test_ticket_team_selection_limit_respects_author_limit(self):
+        presentation = load_presentation_module()
+
+        self.assertEqual(presentation.ticket_team_selection_limit(()), 1)
+        self.assertEqual(presentation.ticket_team_selection_limit(["x" * 200]), 1)
+        teams = [f"Team-{i:02d}-Review" for i in range(25)]
+        limit = presentation.ticket_team_selection_limit(teams)
+        self.assertGreaterEqual(limit, 1)
+        self.assertLess(limit, len(teams))
+        worst_case_repo = "x" * 100
+        longest = sorted(teams, key=len, reverse=True)[:limit]
+        sample = presentation.ticket_embed(
+            title="Test",
+            url="not-a-url",
+            author_mention="@Mira",
+            repository_full_name=worst_case_repo,
+            pr_number=999_999,
+            teams=longest,
+        )
+        assert sample.author_name is not None
+        self.assertLessEqual(
+            len(sample.author_name), presentation.DISCORD_EMBED_AUTHOR_LIMIT
         )
 
     def test_routing_notifications_only_contain_the_target_mention(self):
@@ -163,15 +312,35 @@ class GitHubTicketsPresentationTests(unittest.TestCase):
             "Rendering Review\nNo users found",
         )
 
-    def test_thread_name_uses_title_and_truncates_without_an_ellipsis(self):
+    def test_thread_name_prefixes_repo_normalizes_newlines_and_truncates(self):
         presentation = load_presentation_module()
 
         self.assertEqual(
             presentation.thread_name("Fix shader cache invalidation"),
             "Fix shader cache invalidation",
         )
+        self.assertEqual(
+            presentation.thread_name(
+                "  Fix shader\ncache invalidation  ",
+                repository_full_name="GTNewHorizons/GT5-Unofficial",
+            ),
+            "[GT5-Unofficial] Fix shader cache invalidation",
+        )
+        self.assertEqual(
+            presentation.thread_name(
+                "Fix shader cache invalidation",
+                pr_url="https://github.com/GTNewHorizons/GT5-Unofficial/pull/5261",
+            ),
+            "[GT5-Unofficial] Fix shader cache invalidation",
+        )
         long_title = "x" * 120
         self.assertEqual(presentation.thread_name(long_title), "x" * 100)
+        prefixed_long = presentation.thread_name(
+            long_title, repository_full_name="GTNewHorizons/GT5-Unofficial"
+        )
+        self.assertEqual(len(prefixed_long), 100)
+        self.assertTrue(prefixed_long.startswith("[GT5-Unofficial] xxx"))
+        self.assertFalse(prefixed_long.endswith("..."))
 
     def test_configuration_overview_uses_the_accepted_labels(self):
         presentation = load_presentation_module()

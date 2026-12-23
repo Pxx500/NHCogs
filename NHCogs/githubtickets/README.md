@@ -49,6 +49,7 @@ The bot needs these permissions in the ticket channel:
 - View Channel
 - Read Message History
 - Send Messages
+- Embed Links
 - Create Public Threads
 - Send Messages in Threads
 - Manage Threads
