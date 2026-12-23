@@ -1070,6 +1070,25 @@ class GitHubTicketsStore(SQLiteStore):
                 schedule_automatic_at=schedule_automatic_at,
             )
 
+    async def schedule_direct_ping(
+        self,
+        ticket_id: int,
+        *,
+        target_user_id: int,
+        next_action_at: datetime,
+        updated_at: datetime,
+        maximum_pings: int,
+    ) -> Ticket | None:
+        async with self._lock:
+            return await asyncio.to_thread(
+                self._schedule_direct_ping_sync,
+                ticket_id,
+                target_user_id=target_user_id,
+                next_action_at=next_action_at,
+                updated_at=updated_at,
+                maximum_pings=maximum_pings,
+            )
+
     async def get_projection_sync_ticket(self, ticket_id: int) -> Ticket | None:
         async with self._lock:
             return await asyncio.to_thread(
@@ -3065,6 +3084,63 @@ class GitHubTicketsStore(SQLiteStore):
                 (guild_id, repository_id, pr_number),
             ).fetchone()
             return _decode_ticket(connection, row) if row is not None else None
+
+    def _schedule_direct_ping_sync(
+        self,
+        ticket_id: int,
+        *,
+        target_user_id: int,
+        next_action_at: datetime,
+        updated_at: datetime,
+        maximum_pings: int,
+    ) -> Ticket | None:
+        timestamp = _serialize_datetime(updated_at)
+        action_timestamp = _serialize_datetime(next_action_at)
+        with self._db.connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                row = connection.execute(
+                    "SELECT * FROM tickets WHERE ticket_id = ? AND state = 'open'",
+                    (ticket_id,),
+                ).fetchone()
+                if (
+                    row is None
+                    or row["routing_mode"]
+                    not in (RoutingMode.AUTOMATIC.value, RoutingMode.DIRECT_AUTOMATIC.value)
+                    or row["current_target_id"] is not None
+                    or row["pending_target_id"] is not None
+                    or row["next_action"] == NextAction.DIRECT_PING.value
+                    or int(row["ping_count"]) >= maximum_pings
+                    or self._target_was_used(connection, ticket_id, target_user_id)
+                ):
+                    connection.rollback()
+                    return None
+                connection.execute(
+                    """
+                    UPDATE tickets
+                    SET routing_mode = ?, direct_target_id = ?,
+                        next_action = ?, next_action_at = ?,
+                        updated_at = ?, transition_version = transition_version + 1
+                    WHERE ticket_id = ? AND state = 'open'
+                    """,
+                    (
+                        RoutingMode.DIRECT_AUTOMATIC.value,
+                        target_user_id,
+                        NextAction.DIRECT_PING.value,
+                        action_timestamp,
+                        timestamp,
+                        ticket_id,
+                    ),
+                )
+                refreshed = connection.execute(
+                    "SELECT * FROM tickets WHERE ticket_id = ?",
+                    (ticket_id,),
+                ).fetchone()
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+        return _decode_ticket(connection, refreshed) if refreshed is not None else None
 
     def _update_ticket_from_github_sync(
         self,

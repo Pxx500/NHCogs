@@ -22,9 +22,11 @@ from .models import (
     TICKET_LABEL,
     GitHubOutboxItem,
     GitHubOutboxOperation,
+    NextAction,
     Profile,
     PullRequestSyncState,
     ReviewTeam,
+    RoutingMode,
     Ticket,
     TicketState,
 )
@@ -846,6 +848,37 @@ class GitHubSyncService:
             await self._baseline_discovered_ticket(guild_id, snapshot)
             return True
 
+    async def _refresh_drifted_discovery_snapshot(
+        self,
+        snapshot: PullRequestSnapshot,
+        repo_parts: tuple[str, str] | None,
+        timeline_events: tuple[TimelineEvent, ...],
+        *,
+        timeline_available: bool,
+        timeline_truncated: bool,
+    ) -> tuple[PullRequestSnapshot, bool]:
+        if (
+            not timeline_available
+            or timeline_truncated
+            or repo_parts is None
+            or not _timeline_indicates_snapshot_assignee_drift(snapshot, timeline_events)
+        ):
+            return snapshot, False
+        try:
+            fresh = await self._client.get_pull_request(
+                repo_parts[0],
+                repo_parts[1],
+                snapshot.pr_number,
+                etag=snapshot.etag,
+            )
+        except GitHubRequestError:
+            return snapshot, True
+        if not fresh.modified:
+            return snapshot, False
+        if fresh.value is None:
+            return snapshot, True
+        return fresh.value, False
+
     async def _baseline_discovered_ticket(
         self,
         guild_id: int,
@@ -871,28 +904,13 @@ class GitHubSyncService:
             except GitHubRequestError:
                 pass
 
-        snapshot_refresh_failed = False
-        if (
-            timeline_available
-            and not timeline_truncated
-            and repo_parts is not None
-            and _timeline_indicates_snapshot_assignee_drift(snapshot, timeline_events)
-        ):
-            try:
-                fresh = await self._client.get_pull_request(
-                    repo_parts[0],
-                    repo_parts[1],
-                    snapshot.pr_number,
-                    etag=snapshot.etag,
-                )
-            except GitHubRequestError:
-                snapshot_refresh_failed = True
-            else:
-                if fresh.modified:
-                    if fresh.value is not None:
-                        snapshot = fresh.value
-                    else:
-                        snapshot_refresh_failed = True
+        snapshot, snapshot_refresh_failed = await self._refresh_drifted_discovery_snapshot(
+            snapshot,
+            repo_parts,
+            timeline_events,
+            timeline_available=timeline_available,
+            timeline_truncated=timeline_truncated,
+        )
 
         ticket = await self._store.get_active_ticket_by_pr(
             guild_id, snapshot.repository_id, snapshot.pr_number
@@ -920,6 +938,16 @@ class GitHubSyncService:
                 ),
                 pending_assignee=pending_assignee,
             )
+            if (
+                initial_reviews_checked
+                and not pending_assignee
+                and not snapshot_refresh_failed
+                and snapshot.requested_reviewers
+            ):
+                refreshed = await self._store.get_ticket(ticket.ticket_id)
+                if refreshed is not None:
+                    await self._schedule_requested_reviewer(refreshed, snapshot)
+                    ticket = await self._store.get_ticket(ticket.ticket_id) or refreshed
             pre_creation_review_ids = tuple(
                 event.event_id
                 for event in timeline_events
@@ -1181,6 +1209,13 @@ class GitHubSyncService:
                 include_pre_creation_reviews=include_pre_creation_reviews,
             )
             ticket = await self._store.get_ticket(ticket.ticket_id) or ticket
+            if (
+                next_initial_reviews_checked
+                and snapshot is not None
+                and snapshot.requested_reviewers
+            ):
+                await self._schedule_requested_reviewer(ticket, snapshot)
+                ticket = await self._store.get_ticket(ticket.ticket_id) or ticket
 
         next_head_sha, retry_push = await self._notify_author_push(
             ticket,
@@ -1625,6 +1660,39 @@ class GitHubSyncService:
                 user_id=member_id,
                 queue_github_assign=queue_github_assign,
                 respect_exclusions=is_pre_creation_review,
+            )
+            if result.success:
+                return True
+        return False
+
+    async def _schedule_requested_reviewer(
+        self,
+        ticket: Ticket,
+        snapshot: PullRequestSnapshot,
+    ) -> bool:
+        if (
+            not snapshot.requested_reviewers
+            or ticket.state is not TicketState.OPEN
+            or ticket.routing_mode
+            not in (RoutingMode.AUTOMATIC, RoutingMode.DIRECT_AUTOMATIC)
+            or ticket.current_target_id is not None
+            or ticket.pending_target_id is not None
+            or ticket.next_action is NextAction.DIRECT_PING
+        ):
+            return False
+        for user in snapshot.requested_reviewers:
+            if user.is_bot or _is_pr_author(
+                user,
+                github_author_id=ticket.github_author_id,
+                github_author_login=ticket.github_author_login,
+            ):
+                continue
+            member_id = await self._resolve_eligible_member(ticket.guild_id, user)
+            if member_id is None or member_id == ticket.author_id:
+                continue
+            result = await self._coordinator.schedule_direct_reviewer_from_github(
+                ticket.ticket_id,
+                user_id=member_id,
             )
             if result.success:
                 return True

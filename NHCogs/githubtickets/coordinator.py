@@ -670,6 +670,44 @@ class TicketCoordinator:
                 self._wake_deadlines()
             return result
 
+    async def schedule_direct_reviewer_from_github(
+        self,
+        ticket_id: int,
+        *,
+        user_id: int,
+    ) -> TicketResult:
+        async with self._ticket_lock(ticket_id):
+            ticket = await self._store.get_ticket(ticket_id)
+            if (
+                ticket is None
+                or ticket.state is not TicketState.OPEN
+                or ticket.routing_mode
+                not in (RoutingMode.AUTOMATIC, RoutingMode.DIRECT_AUTOMATIC)
+                or ticket.current_target_id is not None
+                or ticket.pending_target_id is not None
+                or ticket.next_action is NextAction.DIRECT_PING
+                or user_id == ticket.author_id
+            ):
+                return TicketResult(False, INACTIVE_TICKET)
+            settings = await self._get_settings(ticket.guild_id)
+            now = self._clock()
+            next_action_at = (
+                max(now, ticket.protection_until)
+                if ticket.protection_until is not None
+                else now
+            )
+            updated = await self._store.schedule_direct_ping(
+                ticket_id,
+                target_user_id=user_id,
+                next_action_at=next_action_at,
+                updated_at=now,
+                maximum_pings=settings.max_pings,
+            )
+            if updated is None:
+                return TicketResult(False, ACTION_FAILED)
+            self._wake_deadlines()
+            return TicketResult(True)
+
     async def _finish_locked(
         self,
         ticket: Ticket,

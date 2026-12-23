@@ -178,6 +178,7 @@ class PullRequestSnapshot:
     etag: str | None = None
     is_public: bool = True
     head_sha: str | None = None
+    requested_reviewers: tuple[GitHubUser, ...] = ()
 
     @property
     def is_open(self) -> bool:
@@ -1076,6 +1077,12 @@ def _decode_pull_request_snapshot(
         if isinstance(raw_teams, list)
         else ()
     )
+    raw_reviewers = payload.get("requested_reviewers")
+    requested_reviewers = (
+        tuple(_decode_user(reviewer) for reviewer in _sequence(raw_reviewers))
+        if isinstance(raw_reviewers, list)
+        else ()
+    )
     raw_assignees = payload.get("assignees")
     assignees = (
         tuple(_decode_user(assignee) for assignee in _sequence(raw_assignees))
@@ -1112,6 +1119,7 @@ def _decode_pull_request_snapshot(
         etag=etag,
         is_public=not bool(repository.get("private", False)),
         head_sha=head_sha,
+        requested_reviewers=requested_reviewers,
     )
 
 
