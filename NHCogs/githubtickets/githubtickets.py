@@ -53,6 +53,12 @@ from .github_app import (
     ParentTeamNotFoundError,
     select_leaf_child_teams,
 )
+from .github_relay import (
+    RELAY_TOKEN_SERVICE,
+    GitHubRelay,
+    InvalidRelaySettings,
+    load_relay_settings,
+)
 from .github_sync import GitHubSyncService
 from .models import PresenceTier, ReviewTeam, Ticket, TicketState
 from .routing import CandidateFacts
@@ -112,6 +118,7 @@ class GitHubTickets(commands.Cog):
         self._participant_roles: dict[int, frozenset[int]] = {}
         self._github_client: GitHubAppClient | None = None
         self._github_sync: GitHubSyncService | None = None
+        self._github_relay: GitHubRelay | None = None
         self._github_lock = asyncio.Lock()
         self.projection = DiscordTicketProjection(bot, self._ticket_view)
         self.coordinator = TicketCoordinator(
@@ -222,6 +229,7 @@ class GitHubTickets(commands.Cog):
             task.cancel()
         if backfill_tasks:
             await asyncio.gather(*backfill_tasks, return_exceptions=True)
+        await self._close_github_relay()
         sync_service = self._github_sync
         self._github_sync = None
         if sync_service is not None:
@@ -261,7 +269,10 @@ class GitHubTickets(commands.Cog):
                 return None
             if credentials is None:
                 return None
-            return self._attach_github_runtime(credentials, start_loops=start_loops)
+            sync_service = self._attach_github_runtime(credentials, start_loops=start_loops)
+            if start_loops:
+                await self._start_github_relay_locked()
+            return sync_service
 
     async def _reload_github_runtime(self) -> None:
         async with self._github_lock:
@@ -283,6 +294,7 @@ class GitHubTickets(commands.Cog):
                 return
             await self.store.requeue_failed_outbox(datetime.now(timezone.utc))
             self._attach_github_runtime(credentials, start_loops=True)
+            await self._start_github_relay_locked()
 
     def _attach_github_runtime(
         self,
@@ -307,7 +319,40 @@ class GitHubTickets(commands.Cog):
             sync_service.start()
         return sync_service
 
+    async def _start_github_relay_locked(self) -> None:
+        sync_service = self._github_sync
+        if self._github_relay is not None or sync_service is None:
+            return
+        try:
+            settings = await load_relay_settings(self.bot)
+        except InvalidRelaySettings as error:
+            await self.support.report_global_error(
+                source="GitHubTickets", action="load GitHub relay settings", error=error
+            )
+            return
+        if settings is None or self._stopping:
+            return
+        self._github_relay = GitHubRelay(
+            settings,
+            support=self.support,
+            on_pull_request=sync_service.notify_pull_request,
+            on_connection_change=sync_service.set_relay_connected,
+        )
+        self._github_relay.start()
+
+    async def _close_github_relay(self) -> None:
+        relay = self._github_relay
+        self._github_relay = None
+        if relay is not None:
+            await relay.close()
+
+    async def _reload_github_relay(self) -> None:
+        async with self._github_lock:
+            await self._close_github_relay()
+            await self._start_github_relay_locked()
+
     async def _close_github_runtime_locked(self) -> None:
+        await self._close_github_relay()
         sync_service = self._github_sync
         self._github_sync = None
         if sync_service is not None:
@@ -328,6 +373,7 @@ class GitHubTickets(commands.Cog):
             await self._close_github_runtime_locked()
             await self.store.requeue_failed_outbox(datetime.now(timezone.utc))
             self._attach_github_runtime(credentials, start_loops=True)
+            await self._start_github_relay_locked()
 
     async def _clear_github_app(self) -> None:
         async with self._github_lock:
@@ -1177,6 +1223,11 @@ class GitHubTickets(commands.Cog):
     async def on_red_api_tokens_update(
         self, service_name: str, _entry: Mapping[str, str]
     ) -> None:
+        if service_name == RELAY_TOKEN_SERVICE:
+            await self._run_listener(
+                self._reload_github_relay, "reload GitHub relay settings", guild_id=None
+            )
+            return
         if service_name != "githubtickets":
             return
         await self._run_listener(
@@ -1629,6 +1680,13 @@ class GitHubTickets(commands.Cog):
             if organization is not None
             else catalog_text("githubtickets.app.status_not_configured")
         )
+        if self._github_relay is not None:
+            relay_status = (
+                catalog_text("githubtickets.app.relay_connected")
+                if self._github_relay.connected
+                else catalog_text("githubtickets.app.relay_disconnected")
+            )
+            status = f"{status}\n{relay_status}"
         view = GitHubAppSetupView(
             self.support,
             owner_id=ctx.author.id,

@@ -1,6 +1,6 @@
 # GitHub Tickets
 
-GitHub Tickets publishes pull request review tickets in Discord and keeps them synchronized with a GitHub organization through a GitHub App using polling (Search API, REST API, and Issue Timeline API with conditional requests). Developers can link their GitHub account, find people by GitHub review team or GitHub username, request a specific reviewer, or let the bot route tickets to eligible members of the PR's GitHub review teams over time.
+GitHub Tickets publishes pull request review tickets in Discord and keeps them synchronized with a GitHub organization through a GitHub App using an optional webhook relay and polling (Search API, REST API, and Issue Timeline API with conditional requests). Developers can link their GitHub account, find people by GitHub review team or GitHub username, request a specific reviewer, or let the bot route tickets to eligible members of the PR's GitHub review teams over time.
 
 `[p]` means your bot prefix. If your bot prefix is `!`, then `[p]githubtickets` is typed as `!githubtickets`.
 
@@ -20,14 +20,14 @@ Run `[p]slash sync` again after an update that changes the application commands.
 
 ## GitHub App setup
 
-GitHub Tickets requires a GitHub App installed on the target GitHub organization. Webhooks stay disabled because all synchronization runs over outbound HTTPS polling.
+GitHub Tickets requires a GitHub App installed on the target GitHub organization. All connections from the bot are outbound, so it needs no open port or reverse proxy. The cog works by polling alone, and an optional [webhook relay](#webhook-relay) delivers changes within seconds.
 
 Configure the GitHub App with these permissions:
 
 - **Pull requests**: Read & write (read PR metadata and requested teams, request team reviewers)
 - **Issues**: Read & write (apply and remove the `Discord Ticket` label, add and remove assignees, read issue timelines)
 - **Members**: Read-only (list organization teams and team members)
-- **Webhooks**: Disabled
+- **Webhooks**: Disabled, unless you use the [webhook relay](#webhook-relay)
 - **Enable Device Flow**: Enabled (under **General → Identifying and authorizing users**, required for **Link GitHub** account verification in `/developerprofile`)
 
 Then run `[p]githubtickets setupapp` as the bot owner and click **Configure GitHub App** to enter the **Organization**, **App ID**, **Installation ID**, and the full contents of the downloaded `.pem` private key inside an ephemeral Discord modal. The bot verifies the credentials against GitHub before saving them (no filesystem access required) and immediately starts syncing. You can also clear stored credentials from the same panel.
@@ -39,6 +39,16 @@ For self-hosted setups with filesystem access, the same configuration can altern
 ```
 
 Optionally include `client_id <client_id>` if your GitHub App uses a separate client ID as the JWT issuer (otherwise `app_id` is used), and place the PEM file at `<cog_data_path>/secrets/github-app.pem` with owner-only read permissions.
+
+### Webhook relay
+
+The relay is a small Cloudflare Worker in [`workers/github-relay`](../../workers/github-relay/README.md). GitHub sends webhooks to the Worker, and the bot receives them over a WebSocket that it opens itself. The Worker forwards only the repository name and pull request number and stores nothing. Follow its README to deploy the Worker and enable webhooks in the GitHub App, then connect the bot as the bot owner. Send the command in a DM because it contains a secret:
+
+```ini
+[p]set api githubrelay url <relay_url> token <bot_token>
+```
+
+`url` is the Worker origin, such as `https://github-relay.example.workers.dev`. The cog connects immediately, and `[p]githubtickets setupapp` shows whether the relay is connected. Remove the relay with `[p]set api remove githubrelay`.
 
 ## Permissions and initial setup
 
@@ -276,6 +286,8 @@ All GitHub writes go through a durable SQLite outbox with automatic retry and ba
 - Deleting a ticket message or thread on Discord removes the ticket from the database and removes the `Discord Ticket` label from the PR
 
 ### Inbound sync (GitHub to Discord)
+
+With a connected [webhook relay](#webhook-relay), the cog checks a pull request about 1 second after GitHub reports a change and again after 30 seconds. Discovery and active ticket sync then run every 5 minutes to recover missed events, and changes made only on Discord, such as linking a GitHub account after a review was requested, can take that long to apply. The cog polls immediately when the relay connects, again after 30 seconds, and retries incomplete polls after 30 seconds. While the relay is disconnected, it uses the intervals below.
 
 The cog polls GitHub and respects rate-limit headers, using conditional requests (`ETag` / `If-None-Match`) for PR state and Issue Timeline checks:
 

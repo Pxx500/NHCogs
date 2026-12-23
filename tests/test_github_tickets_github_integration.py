@@ -613,6 +613,7 @@ class GitHubAppAndSyncTests(unittest.IsolatedAsyncioTestCase):
 
             async def add_label(self, owner, repo, number, label):
                 state["calls"].append(("add_label", (owner, repo, number, label)))
+                return state["clock"][0]
 
             async def remove_label(self, owner, repo, number, label):
                 state["calls"].append(("remove_label", (owner, repo, number, label)))
@@ -626,6 +627,7 @@ class GitHubAppAndSyncTests(unittest.IsolatedAsyncioTestCase):
 
             async def remove_assignee(self, owner, repo, number, login):
                 state["calls"].append(("remove_assignee", login))
+                return state["clock"][0]
 
         client = StubClient()
         guild_settings = mods.settings.GuildSettings.from_mapping(
@@ -746,6 +748,171 @@ class GitHubAppAndSyncTests(unittest.IsolatedAsyncioTestCase):
                     assert ticket is not None
                     self.assertEqual(ticket.state, mods.models.TicketState.CLAIMED)
                     self.assertEqual(ticket.assignee_id, 101)
+                finally:
+                    store.close()
+
+    async def test_outdated_snapshots_do_not_undo_the_bots_own_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_path = Path(tmp)
+            now = datetime(2026, 12, 22, 2, 0, tzinfo=timezone.utc)
+            with isolated_githubtickets_modules(data_path) as mods:
+                gh = mods.github_app
+                store, coordinator, sync_service, state = await self._build_sync_harness(
+                    mods, data_path, now
+                )
+                repository = state["snapshot"].repository_full_name
+                unlabeled = state["snapshot"]
+                dev_a = gh.GitHubUser(801, "DevA")
+                try:
+                    actor = mods.coordinator.TicketActor(103, True, True)
+                    created = await coordinator.create_ticket(
+                        mods.coordinator.TicketRequest(
+                            guild_id=1,
+                            pr_url=unlabeled.url,
+                            routing_mode=mods.models.RoutingMode.AUTOMATIC,
+                            direct_target_id=None,
+                            team_ids=(),
+                        ),
+                        actor,
+                    )
+                    self.assertTrue(created.success, created.response)
+                    ticket = await store.get_active_ticket_by_pr(1, 77, 99)
+                    state["clock"][0] += timedelta(seconds=10)
+                    await sync_service.drain_outbox_once()
+
+                    # GitHub still serves the state from before the label was added
+                    await sync_service.check_pull_request(repository, 99)
+                    self.assertEqual(
+                        (await store.get_active_ticket_by_pr(1, 77, 99)).ticket_id,
+                        ticket.ticket_id,
+                    )
+
+                    assigned = replace(
+                        unlabeled,
+                        labels=("Discord Ticket",),
+                        assignees=(dev_a,),
+                        updated_at=state["clock"][0],
+                        etag='"assigned"',
+                    )
+                    state["snapshot"] = assigned
+                    await sync_service.check_pull_request(repository, 99)
+                    ticket = await store.get_active_ticket_by_pr(1, 77, 99)
+                    self.assertEqual(ticket.assignee_id, 101)
+
+                    released = await coordinator.unassign(ticket.ticket_id, actor)
+                    self.assertTrue(released.success, released.response)
+                    state["clock"][0] += timedelta(seconds=10)
+                    await sync_service.drain_outbox_once()
+                    self.assertIn(("remove_assignee", "DevA"), state["calls"])
+                    state["snapshot"] = replace(assigned, etag='"outdated"')
+                    await sync_service.check_pull_request(repository, 99)
+                    ticket = await store.get_active_ticket_by_pr(1, 77, 99)
+                    self.assertIsNone(ticket.assignee_id)
+
+                    # Assigning the same person again on GitHub claims the ticket
+                    state["clock"][0] += timedelta(seconds=10)
+                    state["snapshot"] = replace(
+                        assigned, updated_at=state["clock"][0], etag='"reassigned"'
+                    )
+                    await sync_service.check_pull_request(repository, 99)
+                    ticket = await store.get_active_ticket_by_pr(1, 77, 99)
+                    self.assertEqual(ticket.assignee_id, 101)
+
+                    # Removing the label on GitHub still finishes the ticket
+                    state["clock"][0] += timedelta(seconds=10)
+                    state["snapshot"] = replace(
+                        unlabeled, updated_at=state["clock"][0], etag='"unlabeled"'
+                    )
+                    await sync_service.check_pull_request(repository, 99)
+                    self.assertIsNone(await store.get_active_ticket_by_pr(1, 77, 99))
+                finally:
+                    store.close()
+
+    async def test_polls_report_work_that_needs_a_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_path = Path(tmp)
+            now = datetime(2026, 12, 22, 2, 0, tzinfo=timezone.utc)
+            with isolated_githubtickets_modules(data_path) as mods:
+                store, _coordinator, sync_service, state = await self._build_sync_harness(
+                    mods, data_path, now
+                )
+                client = sync_service._client
+                state["snapshot"] = replace(state["snapshot"], labels=("Discord Ticket",))
+                search, read = client.search_labeled_pull_requests, client.get_pull_request
+
+                async def search_without_etag(label, *, etag=None):
+                    return replace(await search(label, etag=etag), etag=None)
+
+                async def read_during_outbox_delivery(*args, **kwargs):
+                    sync_service._outbox_generation += 1
+                    return await read(*args, **kwargs)
+
+                try:
+                    # GitHub search responses carry no ETag
+                    client.search_labeled_pull_requests = search_without_etag
+                    self.assertTrue(await sync_service.poll_labeled_pull_requests_once())
+                    self.assertIsNotNone(await store.get_active_ticket_by_pr(1, 77, 99))
+                    self.assertTrue(await sync_service.poll_active_tickets_once())
+
+                    client.get_pull_request = read_during_outbox_delivery
+                    self.assertFalse(await sync_service.poll_active_tickets_once())
+                    client.get_pull_request = mock.AsyncMock(
+                        side_effect=mods.github_app.GitHubRequestError(
+                            "read", retryable=True
+                        )
+                    )
+                    self.assertFalse(await sync_service.poll_active_tickets_once())
+                finally:
+                    store.close()
+
+    async def test_event_check_creates_updates_and_closes_the_ticket(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_path = Path(tmp)
+            now = datetime(2026, 12, 22, 2, 0, tzinfo=timezone.utc)
+            with isolated_githubtickets_modules(data_path) as mods:
+                gh = mods.github_app
+                store, _coordinator, sync_service, state = await self._build_sync_harness(
+                    mods, data_path, now
+                )
+                repository = state["snapshot"].repository_full_name.casefold()
+                try:
+                    await sync_service.check_pull_request(repository, 99)
+                    self.assertIsNone(await store.get_active_ticket_by_pr(1, 77, 99))
+
+                    labeled = replace(state["snapshot"], labels=("Discord Ticket",))
+                    state["snapshot"] = replace(labeled, draft=True, etag='"draft"')
+                    await sync_service.check_pull_request(repository, 99)
+                    self.assertIsNone(await store.get_active_ticket_by_pr(1, 77, 99))
+
+                    state["snapshot"] = replace(labeled, etag='"labeled"')
+                    await sync_service.check_pull_request(repository, 99)
+                    ticket = await store.get_active_ticket_by_pr(1, 77, 99)
+                    assert ticket is not None
+
+                    await sync_service.check_pull_request(repository, 99)
+                    self.assertEqual(len(await store.list_active_tickets()), 1)
+
+                    state["timeline"].append(
+                        gh.TimelineEvent(
+                            kind="reviewed",
+                            actor=gh.GitHubUser(802, "DevB"),
+                            occurred_at=now + timedelta(minutes=1),
+                            event_id="rev-1",
+                            review_state="approved",
+                        )
+                    )
+                    await sync_service.check_pull_request(repository, 100)
+                    ticket = await store.get_active_ticket_by_pr(1, 77, 99)
+                    self.assertIsNone(ticket.assignee_id)
+                    await sync_service.check_pull_request(repository, 99)
+                    ticket = await store.get_active_ticket_by_pr(1, 77, 99)
+                    self.assertEqual(ticket.assignee_id, 102)
+
+                    state["snapshot"] = replace(
+                        state["snapshot"], state="closed", merged=True, etag='"merged"'
+                    )
+                    await sync_service.check_pull_request(repository, 99)
+                    self.assertIsNone(await store.get_active_ticket_by_pr(1, 77, 99))
                 finally:
                     store.close()
 

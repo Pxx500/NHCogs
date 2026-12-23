@@ -27,3 +27,18 @@ jobs:
         run: mypy
       - name: Unit tests
         run: python -m pytest tests -q -n 4 --dist loadscope
+
+  github-relay:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: workers/github-relay
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Install dependencies
+        run: npm ci
+      - name: Unit tests
+        run: npm test
