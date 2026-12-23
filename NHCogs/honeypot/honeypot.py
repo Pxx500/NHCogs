@@ -1577,6 +1577,12 @@ class Honeypot(commands.Cog):
     async def on_member_join(self, member: discord.Member) -> None:
         return await joinwatch.on_member_join(self, member)
 
+    @commands.Cog.listener()
+    async def on_raw_member_remove(self, payload: typing.Any) -> None:
+        guild = self.bot.get_guild(payload.guild_id)
+        if guild is not None:
+            await self._joinwatch_verification.end_departed_test(guild, payload.user.id)
+
     # ─── Baited role trap ─────────────────────────────────────────────
 
     @commands.Cog.listener()
@@ -2269,9 +2275,9 @@ class Honeypot(commands.Cog):
     async def captcha_status(self, ctx: commands.Context, member: discord.Member) -> None:
         return await captcha_commands.status(self, ctx, member)
 
-    @captcha.command(name="resolve", usage="<member> <reason>")
+    @captcha.command(name="resolve", usage="<user ID or mention> <reason>")
     @message_doc("honeypot.help.captcha_resolve")
-    async def captcha_resolve(self, ctx: commands.Context, member: discord.Member, *, reason: str) -> None:
+    async def captcha_resolve(self, ctx: commands.Context, member: commands.RawUserIdConverter, *, reason: str) -> None:
         return await captcha_commands.resolve(self, ctx, member, reason)
 
     @honeypot.group(invoke_without_command=True)

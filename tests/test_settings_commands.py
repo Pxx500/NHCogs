@@ -379,6 +379,9 @@ class JoinwatchCommandTests(unittest.IsolatedAsyncioTestCase):
                         cog._case_store.initialize()
                         if timed:
                             cog._case_store.upsert(100, 11, "pending_role", pending["11"])
+                            cog._case_store.upsert(100, 13, "pending_role", {
+                                "role_id": 99, "test": True, "expires_at": "2020-01-01T00:00:00+00:00",
+                            })
                         cog.config = SimpleNamespace(guild=mock.Mock(
                             return_value=SimpleNamespace(all=mock.AsyncMock(return_value=config))
                         ))
@@ -393,6 +396,8 @@ class JoinwatchCommandTests(unittest.IsolatedAsyncioTestCase):
                         self.assertIn("Without JoinWatch timer: 1", output)
                         self.assertIn("manual (12)", output)
                         self.assertIn(f"With timer: {int(timed)}", output)
+                        self.assertEqual("CAPTCHA tests, no deadline: 1" in output, timed)
+                        self.assertNotIn("due now", output)
                         self.assertEqual(len(pending), int(timed))
                         cog._get_member_or_fetch.assert_not_awaited()
                         self.assertNotIn("cache is incomplete", output)

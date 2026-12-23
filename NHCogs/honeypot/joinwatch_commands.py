@@ -229,6 +229,7 @@ async def joinwatch_bantimers(cog, ctx: commands.Context) -> None:
     now = datetime.now(timezone.utc)
     invalid = 0
     entries: list[tuple[datetime, str]] = []
+    tests: list[str] = []
     for member_id_str, data in pending_roles.items():
         try:
             member_id = int(member_id_str)
@@ -251,15 +252,18 @@ async def joinwatch_bantimers(cog, ctx: commands.Context) -> None:
                 )
             except (TypeError, ValueError):
                 applied_at = None
-        deadline = (
-            discord_text("honeypot_joinwatch.commands.due_now")
-            if expires_at <= now
-            else discord.utils.format_dt(expires_at, style="R")
-        )
         applied = (
             discord.utils.format_dt(applied_at, style="R")
             if applied_at is not None
             else discord_text("honeypot_joinwatch.commands.unknown")
+        )
+        if data.get("test"):
+            tests.append(discord_text("honeypot_joinwatch.commands.test_applied", member=member_label, applied=applied))
+            continue
+        deadline = (
+            discord_text("honeypot_joinwatch.commands.due_now")
+            if expires_at <= now
+            else discord.utils.format_dt(expires_at, style="R")
         )
         entries.append(
             (
@@ -284,6 +288,9 @@ async def joinwatch_bantimers(cog, ctx: commands.Context) -> None:
         lines.append(discord_text("honeypot_joinwatch.commands.skipped_invalid_timers", count=invalid))
     lines.extend(["", discord_text("honeypot_joinwatch.commands.with_timer", count=len(entries))])
     lines.extend(f"{index}. {entry}" for index, (_, entry) in enumerate(entries, 1))
+    if tests:
+        lines.extend(["", discord_text("honeypot_joinwatch.commands.captcha_tests", count=len(tests))])
+        lines.extend(f"{index}. {entry}" for index, entry in enumerate(tests, 1))
     lines.extend(["", discord_text("honeypot_joinwatch.commands.without_joinwatch_timer", count=len(without_timer))])
     lines.extend(
         f"{index}. {member.display_name} ({member.id})"

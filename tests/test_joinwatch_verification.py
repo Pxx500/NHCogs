@@ -1469,3 +1469,75 @@ class VerificationLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotEqual(fresh["incident_id"], "incident")
             finally:
                 await runtime.owner.close()
+
+
+class DepartedTestMemberTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        directory = self.enterContext_(TemporaryDirectory())
+        self.hp = self.enterContext_(_isolated_honeypot_modules(Path(directory)))
+        self.runtime = _runtime(self.hp)
+        self.guild = self.runtime.member.guild
+        self.runtime.cog.bot.get_guild = {10: self.guild}.get
+        self.pending = self.runtime.raw["joinwatch_pending_roles"]
+        self.addAsyncCleanup(self.runtime.owner.close)
+
+    def enterContext_(self, manager):
+        value = manager.__enter__()
+        self.addCleanup(manager.__exit__, None, None, None)
+        return value
+
+    def depart(self, *, code=10007):
+        error = self.hp.discord.NotFound() if code else self.hp.discord.HTTPException()
+        error.code = code
+        self.guild.get_member = lambda _user_id: None
+        self.guild.fetch_member = mock.AsyncMock(side_effect=error)
+
+    async def leave(self):
+        await self.hp.Honeypot.on_raw_member_remove(
+            self.runtime.cog, SimpleNamespace(guild_id=10, user=SimpleNamespace(id=20))
+        )
+
+    async def test_leaving_ends_a_test_but_keeps_a_real_check(self):
+        self.depart()
+        await self.leave()
+        self.assertIn("20", self.pending)
+        self.pending["20"].update(test=True)
+        with mock.patch.object(self.runtime.module.joinwatch_publication, "publish_joinwatch_incident") as publish:
+            await self.leave()
+        self.assertEqual(publish.await_args.args[2]["captcha_status"], "Completed (left)")
+        self.assertNotIn("20", self.pending)
+        history = await self.runtime.owner.export_history(10)
+        self.assertEqual(history["incidents"][0]["outcome"], "left")
+
+    async def test_a_returned_or_unconfirmed_member_keeps_the_test(self):
+        self.pending["20"].update(test=True)
+        await self.leave()
+        self.assertIn("20", self.pending)
+        self.depart(code=None)
+        await self.leave()
+        self.assertIn("20", self.pending)
+
+    async def test_startup_ends_tests_left_behind_by_departed_members(self):
+        self.pending["20"].update(test=True)
+        self.pending["21"] = {**self.pending["20"], "incident_id": "real", "test": False}
+        self.depart()
+        await self.runtime.owner._restore_guild(self.guild)
+        self.assertEqual(set(self.pending), {"21"})
+
+    async def test_resolve_accepts_a_departed_member(self):
+        self.runtime.cog._channel_is_private = lambda _guild, _channel: True
+        ctx = moderator_context(
+            guild=self.guild, author=SimpleNamespace(id=99), send=mock.AsyncMock(),
+            channel=SimpleNamespace(permissions_for=lambda _role: SimpleNamespace(view_channel=False)),
+        )
+        self.depart(code=None)
+        await self.hp.Honeypot.captcha_resolve(self.runtime.cog, ctx, 20, reason="Old test")
+        self.assertIn("20", self.pending)
+        self.assertIn("couldn't be resolved", ctx.send.await_args.args[0])
+        self.depart()
+        await self.hp.Honeypot.captcha_resolve(self.runtime.cog, ctx, 20, reason="Old test")
+        self.assertNotIn("20", self.pending)
+        self.assertIn("check is resolved", ctx.send.await_args.args[0])
+        incident = (await self.runtime.owner.export_history(10))["incidents"][0]
+        self.assertEqual((incident["outcome"], incident["completion_moderator"], incident["completion_reason"]),
+                         ("manual", "99", "Old test"))
