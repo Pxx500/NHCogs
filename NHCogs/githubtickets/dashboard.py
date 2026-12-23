@@ -960,12 +960,7 @@ class NewTicketModal(_DashboardModal):
             placeholder=presentation.SELECT_TEAMS,
             options=_team_options(visible_teams),
             min_values=0,
-            max_values=min(
-                max(1, len(visible_teams)),
-                presentation.ticket_team_selection_limit(
-                    tuple(team.name for team in visible_teams)
-                ),
-            ),
+            max_values=max(1, len(visible_teams)),
             required=False,
             disabled=not visible_teams,
         )

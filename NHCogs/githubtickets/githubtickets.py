@@ -1707,6 +1707,7 @@ class GitHubTickets(commands.Cog):
             permissions.view_channel
             and permissions.read_message_history
             and permissions.send_messages
+            and permissions.embed_links
             and permissions.create_public_threads
             and permissions.send_messages_in_threads
             and permissions.manage_messages

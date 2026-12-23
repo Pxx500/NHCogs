@@ -42,6 +42,21 @@ def _install_discord_stub():
         def __init__(self, *, id):
             self.id = id
 
+    class Color:
+        def __init__(self, value):
+            self.value = value
+
+    class Embed:
+        def __init__(self, *, title=None, url=None, description=None, color=None):
+            self.title = title
+            self.url = url
+            self.description = description
+            self.color = color
+            self.author_name = None
+
+        def set_author(self, *, name):
+            self.author_name = name
+
     ui = types.ModuleType("discord.ui")
     ui.View = type("View", (), {})
     utils = types.ModuleType("discord.utils")
@@ -52,6 +67,8 @@ def _install_discord_stub():
     discord.NotFound = NotFound
     discord.AllowedMentions = AllowedMentions
     discord.Object = Object
+    discord.Color = Color
+    discord.Embed = Embed
     sys.modules["discord"] = discord
     sys.modules["discord.ui"] = ui
     sys.modules["discord.utils"] = utils
@@ -143,6 +160,8 @@ class FakeMessage:
         self.edit_calls = []
         self.delete_calls = 0
         self.error = None
+        self.delete_error = None
+        self.edit_result = None
 
     async def create_thread(self, *, name):
         if self.error is not None:
@@ -154,8 +173,11 @@ class FakeMessage:
         if self.error is not None:
             raise self.error
         self.edit_calls.append(kwargs)
+        return self.edit_result
 
     async def delete(self):
+        if self.delete_error is not None:
+            raise self.delete_error
         if self.error is not None:
             raise self.error
         self.delete_calls += 1
@@ -173,7 +195,7 @@ class FakeChannel:
         self.history_after = []
         self.fetched_message = None
 
-    async def send(self, content, **kwargs):
+    async def send(self, content=None, **kwargs):
         if self.error is not None:
             raise self.error
         self.send_calls.append((content, kwargs))
@@ -298,7 +320,11 @@ class DiscordTicketProjectionTests(unittest.IsolatedAsyncioTestCase):
             return view
 
         adapter = adapter_module.DiscordTicketProjection(bot, view_factory)
-        current = ticket(pr_title="x" * 101)
+        current = ticket(
+            pr_title="x" * 101,
+            repository_full_name="GTNewHorizons/GT5-Unofficial",
+            pr_number=5261,
+        )
 
         message_id = await adapter.send_ticket(current)
         thread_id = await adapter.create_thread(current, message_id)
@@ -308,24 +334,54 @@ class DiscordTicketProjectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(view_tickets, [(current.ticket_id, False)])
         self.assertEqual(len(channel.send_calls), 1)
         content, kwargs = channel.send_calls[0]
-        self.assertEqual(
-            content,
-            presentation.ticket_message(
-                title=current.pr_title,
-                url=current.pr_url,
-                author_mention="<@30>",
-                teams=("rendering, performance",),
-            ),
+        self.assertIsNone(content)
+        expected = presentation.ticket_embed(
+            title=current.pr_title,
+            url=current.pr_url,
+            author_mention="<@30>",
+            repository_full_name=current.repository_full_name,
+            pr_number=current.pr_number,
+            teams=("rendering, performance",),
         )
+        embed = kwargs["embed"]
+        self.assertEqual(embed.author_name, expected.author_name)
+        self.assertEqual(embed.title, expected.title)
+        self.assertEqual(embed.url, expected.url)
+        self.assertEqual(embed.description, expected.description)
+        self.assertEqual(embed.color.value, presentation.TICKET_OPEN_COLOR)
         self.assertIs(kwargs["view"], view)
         allowed_mentions = kwargs["allowed_mentions"]
         self.assertFalse(allowed_mentions.everyone)
         self.assertFalse(allowed_mentions.users)
         self.assertFalse(allowed_mentions.roles)
         self.assertFalse(allowed_mentions.replied_user)
-        self.assertEqual(channel.message.created_thread_names, [presentation.thread_name(current.pr_title)])
+        self.assertEqual(
+            channel.message.created_thread_names,
+            [
+                presentation.thread_name(
+                    current.pr_title,
+                    repository_full_name=current.repository_full_name,
+                    pr_url=current.pr_url,
+                )
+            ],
+        )
+        self.assertTrue(channel.message.created_thread_names[0].startswith("[GT5-Unofficial] "))
         self.assertEqual(channel.fetch_calls, 0)
         self.assertEqual(bot.fetch_calls, 0)
+
+    async def test_create_thread_falls_back_to_pr_url_repository_name(self):
+        channel = FakeChannel()
+        bot = FakeBot({channel.id: channel})
+        adapter = adapter_module.DiscordTicketProjection(bot, lambda _ticket: object())
+        current = ticket(
+            pr_title="Fix cache",
+            repository_full_name="",
+            pr_url="https://github.com/GTNewHorizons/AE2/pull/77",
+        )
+
+        await adapter.create_thread(current, 55)
+
+        self.assertEqual(channel.message.created_thread_names, ["[AE2] Fix cache"])
 
     async def test_edit_uses_one_partial_message_mutation_with_claimed_copy_and_view(self):
         channel = FakeChannel()
@@ -342,25 +398,35 @@ class DiscordTicketProjectionTests(unittest.IsolatedAsyncioTestCase):
             message_id=55,
             state=models.TicketState.CLAIMED,
             assignee_id=40,
+            repository_full_name="GTNewHorizons/GT5-Unofficial",
+            pr_number=5261,
         )
 
         await adapter.edit_ticket(current, reviewer_github="nova-dev")
 
         self.assertEqual(channel.partial_calls, [55])
         self.assertEqual(len(channel.message.edit_calls), 1)
-        self.assertEqual(
-            channel.message.edit_calls[0]["content"],
-            presentation.ticket_message(
-                    title=current.pr_title,
-                    url=current.pr_url,
-                    author_mention="<@30>",
-                    teams=("rendering, performance",),
-                    reviewer_mention="<@40>",
-                    reviewer_github="nova-dev",
-            ),
+        edit_kwargs = channel.message.edit_calls[0]
+        self.assertIsNone(edit_kwargs["content"])
+        expected = presentation.ticket_embed(
+            title=current.pr_title,
+            url=current.pr_url,
+            author_mention="<@30>",
+            repository_full_name=current.repository_full_name,
+            pr_number=current.pr_number,
+            teams=("rendering, performance",),
+            reviewer_mention="<@40>",
+            reviewer_github="nova-dev",
+            claimed=True,
         )
-        self.assertIs(channel.message.edit_calls[0]["view"], view)
-        allowed_mentions = channel.message.edit_calls[0]["allowed_mentions"]
+        embed = edit_kwargs["embed"]
+        self.assertEqual(embed.author_name, expected.author_name)
+        self.assertEqual(embed.title, expected.title)
+        self.assertEqual(embed.url, expected.url)
+        self.assertEqual(embed.description, expected.description)
+        self.assertEqual(embed.color.value, presentation.TICKET_CLAIMED_COLOR)
+        self.assertIs(edit_kwargs["view"], view)
+        allowed_mentions = edit_kwargs["allowed_mentions"]
         self.assertFalse(allowed_mentions.users)
         self.assertFalse(allowed_mentions.roles)
         self.assertFalse(allowed_mentions.everyone)
@@ -383,15 +449,20 @@ class DiscordTicketProjectionTests(unittest.IsolatedAsyncioTestCase):
 
         await adapter.edit_ticket(current, reviewer_github="reviewer-gh")
 
-        self.assertEqual(
-            channel.message.edit_calls[0]["content"],
-            presentation.ticket_message(
-                title=current.pr_title,
-                url=current.pr_url,
-                author_mention="<@30>",
-                teams=("rendering, performance",),
-            ),
+        edit_kwargs = channel.message.edit_calls[0]
+        self.assertIsNone(edit_kwargs["content"])
+        expected = presentation.ticket_embed(
+            title=current.pr_title,
+            url=current.pr_url,
+            author_mention="<@30>",
+            repository_full_name=current.repository_full_name,
+            pr_number=current.pr_number,
+            teams=("rendering, performance",),
         )
+        embed = edit_kwargs["embed"]
+        self.assertEqual(embed.author_name, expected.author_name)
+        self.assertEqual(embed.description, expected.description)
+        self.assertEqual(embed.color.value, presentation.TICKET_OPEN_COLOR)
 
     async def test_ping_uses_exact_copy_and_allows_only_the_new_target_mention(self):
         thread = FakeThread(66)
@@ -488,3 +559,113 @@ class DiscordTicketProjectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(bot.partial_messageables[67].send_calls), 1)
         self.assertEqual(archived.delete_calls, 1)
         self.assertEqual(bot.fetch_calls, 1)
+
+    async def test_send_and_edit_ticket_reject_missing_embed_links_permission(self):
+        me = object()
+        seen_members = []
+        channel = FakeChannel()
+        channel.guild = types.SimpleNamespace(me=me)
+
+        def deny_embed_links(member):
+            seen_members.append(member)
+            return types.SimpleNamespace(embed_links=False)
+
+        channel.permissions_for = deny_embed_links
+        adapter = adapter_module.DiscordTicketProjection(
+            FakeBot({channel.id: channel}), lambda _ticket: object()
+        )
+
+        with self.assertRaisesRegex(
+            projection_module.ProjectionUnavailable, "Embed Links"
+        ):
+            await adapter.send_ticket(ticket())
+        self.assertEqual(channel.send_calls, [])
+
+        with self.assertRaisesRegex(
+            projection_module.ProjectionUnavailable, "Embed Links"
+        ):
+            await adapter.edit_ticket(ticket(message_id=55))
+        self.assertEqual(channel.message.edit_calls, [])
+        self.assertEqual(seen_members, [me, me])
+
+    async def test_send_and_edit_ticket_recheck_embed_links_after_admission(self):
+        allowed = True
+        channel = FakeChannel()
+        channel.guild = types.SimpleNamespace(me=object())
+        channel.permissions_for = lambda _member: types.SimpleNamespace(
+            embed_links=allowed
+        )
+        bot = FakeBot({channel.id: channel})
+        adapter = adapter_module.DiscordTicketProjection(bot, lambda _ticket: object())
+
+        class FlipOnAdmit:
+            async def run_message(self, _priority, _channel_id, callback):
+                nonlocal allowed
+                allowed = False
+                return await callback()
+
+            async def run_scoped(self, _priority, _scope, callback):
+                nonlocal allowed
+                allowed = False
+                return await callback()
+
+        orig_for_bot = adapter_module.for_bot
+        adapter_module.for_bot = lambda _bot: FlipOnAdmit()
+        try:
+            with self.assertRaisesRegex(
+                projection_module.ProjectionUnavailable, "Embed Links"
+            ):
+                await adapter.send_ticket(ticket())
+            self.assertEqual(channel.send_calls, [])
+
+            allowed = True
+            with self.assertRaisesRegex(
+                projection_module.ProjectionUnavailable, "Embed Links"
+            ):
+                await adapter.edit_ticket(ticket(message_id=55))
+            self.assertEqual(channel.message.edit_calls, [])
+        finally:
+            adapter_module.for_bot = orig_for_bot
+
+    async def test_send_and_edit_ticket_reject_empty_embeds_response(self):
+        channel = FakeChannel()
+        channel.message.embeds = []
+        channel.message.edit_result = types.SimpleNamespace(embeds=[])
+        adapter = adapter_module.DiscordTicketProjection(
+            FakeBot({channel.id: channel}), lambda _ticket: object()
+        )
+
+        with self.assertRaisesRegex(
+            projection_module.ProjectionUnavailable, "omitted the ticket embed"
+        ):
+            await adapter.send_ticket(ticket())
+        self.assertEqual(channel.message.delete_calls, 1)
+        self.assertNotIn(55, adapter._sent_messages)
+
+        channel.message.delete_error = discord.NotFound("already gone")
+        with self.assertRaisesRegex(
+            projection_module.ProjectionUnavailable, "omitted the ticket embed"
+        ):
+            await adapter.send_ticket(ticket())
+
+        with self.assertRaisesRegex(
+            projection_module.ProjectionUnavailable, "omitted the ticket embed"
+        ):
+            await adapter.edit_ticket(ticket(message_id=55))
+
+    async def test_send_and_edit_ticket_succeed_with_embed_links_and_embeds(self):
+        channel = FakeChannel()
+        channel.guild = types.SimpleNamespace(me=object())
+        channel.permissions_for = lambda _member: types.SimpleNamespace(embed_links=True)
+        channel.message.embeds = [object()]
+        channel.message.edit_result = types.SimpleNamespace(embeds=[object()])
+        adapter = adapter_module.DiscordTicketProjection(
+            FakeBot({channel.id: channel}), lambda _ticket: object()
+        )
+
+        message_id = await adapter.send_ticket(ticket())
+        await adapter.edit_ticket(ticket(message_id=message_id))
+
+        self.assertEqual(message_id, 55)
+        self.assertEqual(len(channel.send_calls), 1)
+        self.assertEqual(len(channel.message.edit_calls), 1)

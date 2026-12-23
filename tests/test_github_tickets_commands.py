@@ -133,6 +133,41 @@ class GitHubTicketsCommandTests(unittest.IsolatedAsyncioTestCase):
             click.response.edit_message.assert_awaited_once_with(content="Ticket rebuild cancelled", view=None)
             rebuild.assert_not_awaited()
 
+    async def test_rebuild_requires_embed_links_permission(self):
+        with isolated_githubtickets_modules(self.data_path) as modules:
+            ctx = FakeContext(private=False)
+            cog = modules.githubtickets.GitHubTickets(ctx.bot, mock.Mock())
+            all_perms = {
+                "view_channel": True,
+                "read_message_history": True,
+                "send_messages": True,
+                "embed_links": True,
+                "create_public_threads": True,
+                "send_messages_in_threads": True,
+                "manage_messages": True,
+                "manage_threads": True,
+            }
+            me = object()
+            full_channel = SimpleNamespace(
+                guild=SimpleNamespace(me=me),
+                mention="<#100>",
+                permissions_for=lambda _target: SimpleNamespace(**all_perms),
+            )
+            missing_embed_channel = SimpleNamespace(
+                guild=SimpleNamespace(me=me),
+                mention="<#100>",
+                permissions_for=lambda _target: SimpleNamespace(**{**all_perms, "embed_links": False}),
+            )
+            self.assertTrue(cog._can_rebuild(full_channel))
+            self.assertFalse(cog._can_rebuild(missing_embed_channel))
+            ctx.guild.get_channel = {100: missing_embed_channel}.get
+            await cog.config.guild_from_id(42).set_raw("ticket_channel_id", value=100)
+            cog.store.list_active_tickets = mock.AsyncMock(
+                return_value=(SimpleNamespace(guild_id=42, channel_id=100),)
+            )
+            await cog.githubtickets_rebuild(ctx)
+            self.assertIn("Embed Links", ctx.send.await_args.args[0])
+
     async def test_public_rebuild_is_scoped_confirmed_and_single_use(self):
         with isolated_githubtickets_modules(self.data_path) as modules:
             ctx = FakeContext(private=False)

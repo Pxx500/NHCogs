@@ -7,13 +7,13 @@ from typing import Any
 import discord
 
 from ..discord_admission import DeletionReason, Priority, for_bot
-from .models import Ticket
+from .models import Ticket, TicketState
 from .presentation import (
     UNKNOWN_AUTHOR,
     automatic_review_notification,
     direct_review_notification,
     thread_name,
-    ticket_message,
+    ticket_embed,
 )
 from .projection import ProjectionNotFound, ProjectionUnavailable
 
@@ -37,15 +37,33 @@ class DiscordTicketProjection:
         reviewer_github: str | None = None,
     ) -> int:
         channel = self._cached_channel(ticket.channel_id)
+        embed = self._ticket_embed(ticket, reviewer_github=reviewer_github)
+        view = self._ticket_view(ticket)
+
+        async def publish():
+            self._ensure_embed_links(channel)
+            return await channel.send(
+                embed=embed,
+                view=view,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+
         try:
             message = await for_bot(self._bot).run_message(
-                Priority.BACKGROUND, ticket.channel_id, channel.send,
-                self._ticket_content(ticket, reviewer_github=reviewer_github),
-                view=self._ticket_view(ticket),
-                allowed_mentions=discord.AllowedMentions.none(),
+                Priority.BACKGROUND,
+                ticket.channel_id,
+                publish,
             )
         except discord.NotFound as error:
             raise ProjectionNotFound from error
+        if self._has_empty_embeds(message):
+            message_id = getattr(message, "id", None)
+            if message_id is not None:
+                try:
+                    await self.delete_message(ticket.channel_id, message_id)
+                except Exception:
+                    pass
+            raise ProjectionUnavailable("Discord response omitted the ticket embed")
         self._sent_messages[message.id] = message
         return message.id
 
@@ -97,8 +115,14 @@ class DiscordTicketProjection:
             message = partial_message(message_id)
         try:
             thread = await for_bot(self._bot).run_scoped(
-                Priority.BACKGROUND, ("threads", ticket.channel_id), message.create_thread,
-                name=thread_name(ticket.pr_title)
+                Priority.BACKGROUND,
+                ("threads", ticket.channel_id),
+                message.create_thread,
+                name=thread_name(
+                    ticket.pr_title,
+                    repository_full_name=ticket.repository_full_name,
+                    pr_url=ticket.pr_url,
+                ),
             )
         except discord.NotFound as error:
             raise ProjectionNotFound from error
@@ -113,19 +137,33 @@ class DiscordTicketProjection:
     ) -> None:
         if ticket.message_id is None:
             raise ProjectionNotFound
-        message = self._partial_message(ticket.channel_id, ticket.message_id)
-        try:
-            await for_bot(self._bot).run_scoped(
-                Priority.BACKGROUND, ("edit-message", ticket.channel_id), message.edit,
-                content=self._ticket_content(
-                    ticket,
-                    reviewer_github=reviewer_github,
-                ),
-                view=self._ticket_view(ticket),
+        channel = self._cached_channel(ticket.channel_id)
+        get_partial_message = getattr(channel, "get_partial_message", None)
+        if not callable(get_partial_message):
+            raise ProjectionUnavailable("Discord channel cannot create partial messages")
+        message = get_partial_message(ticket.message_id)
+        embed = self._ticket_embed(ticket, reviewer_github=reviewer_github)
+        view = self._ticket_view(ticket)
+
+        async def publish():
+            self._ensure_embed_links(channel)
+            return await message.edit(
+                content=None,
+                embed=embed,
+                view=view,
                 allowed_mentions=discord.AllowedMentions.none(),
+            )
+
+        try:
+            result = await for_bot(self._bot).run_scoped(
+                Priority.BACKGROUND,
+                ("edit-message", ticket.channel_id),
+                publish,
             )
         except discord.NotFound as error:
             raise ProjectionNotFound from error
+        if self._has_empty_embeds(result):
+            raise ProjectionUnavailable("Discord response omitted the ticket embed")
 
     async def ping_reviewer(
         self,
@@ -257,6 +295,24 @@ class DiscordTicketProjection:
         except discord.NotFound as error:
             raise ProjectionNotFound from error
 
+    @staticmethod
+    def _ensure_embed_links(channel) -> None:
+        guild = getattr(channel, "guild", None)
+        me = getattr(guild, "me", None)
+        permissions_for = getattr(channel, "permissions_for", None)
+        if guild is None or me is None or not callable(permissions_for):
+            return
+        permissions = permissions_for(me)
+        if not getattr(permissions, "embed_links", True):
+            raise ProjectionUnavailable(
+                "Discord channel is missing Embed Links permission"
+            )
+
+    @staticmethod
+    def _has_empty_embeds(message) -> bool:
+        embeds = getattr(message, "embeds", None)
+        return isinstance(embeds, (list, tuple)) and len(embeds) == 0
+
     def _is_bot_authored(self, message) -> bool:
         bot_user = getattr(self._bot, "user", None)
         author = getattr(message, "author", None)
@@ -274,14 +330,15 @@ class DiscordTicketProjection:
         return self._view_factory(ticket)
 
     @staticmethod
-    def _ticket_content(
+    def _ticket_embed(
         ticket: Ticket,
         *,
         reviewer_github: str | None = None,
-    ) -> str:
+    ) -> discord.Embed:
         teams = (ticket.team_display,) if ticket.team_display else ()
         reviewer_id = ticket.assignee_id
         reviewer_mention = f"<@{reviewer_id}>" if reviewer_id is not None else None
+        claimed = ticket.state is TicketState.CLAIMED or reviewer_id is not None
         if ticket.author_id is not None:
             author_mention = f"<@{ticket.author_id}>"
         elif ticket.github_author_login:
@@ -290,11 +347,23 @@ class DiscordTicketProjection:
             )
         else:
             author_mention = UNKNOWN_AUTHOR
-        return ticket_message(
+        spec = ticket_embed(
             title=ticket.pr_title,
             url=ticket.pr_url,
             author_mention=author_mention,
+            repository_full_name=ticket.repository_full_name,
+            pr_number=ticket.pr_number,
             teams=teams,
             reviewer_mention=reviewer_mention,
             reviewer_github=reviewer_github,
+            claimed=claimed,
         )
+        embed = discord.Embed(
+            title=spec.title,
+            url=spec.url,
+            description=spec.description,
+            color=discord.Color(spec.color),
+        )
+        if spec.author_name:
+            embed.set_author(name=spec.author_name)
+        return embed

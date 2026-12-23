@@ -583,13 +583,13 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                     mods, Path(tmp), now, guilds=(1, 2)
                 )
                 try:
-                    # M10: PR title brackets & markdown escaped in linked title.
-                    rendered = mods.presentation.ticket_message(
+                    # M10: PR title brackets & markdown escaped in embed title.
+                    rendered = mods.presentation.ticket_embed(
                         title="Fix [click](https://evil.test) **now**",
                         url=client.snapshot.url,
                         author_mention="<@101>",
                     )
-                    self.assertIn(r"\[click\](https://evil.test) \*\*now\*\*", rendered)
+                    self.assertIn(r"\[click\](https://evil.test) \*\*now\*\*", rendered.title)
 
                     # M5: Recycled GitHub login never matches a profile bound to a different github_user_id.
                     self.assertIsNone(
