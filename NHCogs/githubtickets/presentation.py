@@ -40,6 +40,9 @@ DEVELOPER_PROFILE_COMMAND = "Developer Profile"
 DASHBOARD_TITLE = catalog_text("githubtickets.send_group_overview.github_tickets")
 NEW_TICKET = catalog_text("githubtickets.ui.new_ticket")
 LINK_GITHUB = catalog_text("githubtickets.ui.link_github")
+LINK_WITHOUT_VERIFICATION = catalog_text(
+    "githubtickets.ui.link_without_verification"
+)
 VERIFY_GITHUB = catalog_text("githubtickets.ui.verify_github")
 CHANGE_GITHUB = catalog_text("githubtickets.ui.change_github")
 PING_SETTINGS = catalog_text("githubtickets.ui.ping_settings")
@@ -365,6 +368,14 @@ def developer_profile(
         "githubtickets.developer_profile_first_line_teams",
         first_line=first_line,
         teams=", ".join(teams),
+    )
+
+
+def linked_github_username(github_username: str, *, verified: bool) -> str:
+    if verified:
+        return github_username
+    return catalog_text(
+        "githubtickets.developer_profile.unverified", github_username=github_username
     )
 
 

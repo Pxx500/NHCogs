@@ -1091,6 +1091,39 @@ class GitHubTicketsStoreTests(unittest.IsolatedAsyncioTestCase):
         assert still_b is not None
         self.assertTrue(still_b.github_verified)
 
+    async def test_unverified_link_claims_only_free_accounts_and_yields_to_owner(self):
+        await self.store.initialize()
+
+        async def link(user_id, github_user_id, login):
+            return await self.store.link_unverified_github_account(
+                guild_id=10,
+                user_id=user_id,
+                github_user=github_app_module.GitHubUser(github_user_id, login),
+                updated_at=self.now,
+            )
+
+        linked = await link(1, 7001, "alice")
+        self.assertEqual((linked.github_user_id, linked.github_verified), (7001, False))
+        with self.assertRaises(models.GitHubAccountAlreadyLinked):
+            await link(2, 7001, "alice")
+        self.assertEqual((await link(1, 7002, "bob")).github_user_id, 7002)
+
+        await self.store.link_verified_github_account(
+            guild_id=10,
+            user_id=2,
+            github_user_id=7002,
+            github_username="bob",
+            updated_at=self.now,
+        )
+        self.assertIsNone(await self.store.get_profile(10, 1))
+        with self.assertRaises(models.GitHubAccountAlreadyLinked):
+            await link(1, 7002, "bob")
+        with self.assertRaises(models.GitHubAccountAlreadyVerified):
+            await link(2, 7003, "carol")
+        kept = await self.store.get_profile(10, 2)
+        assert kept is not None
+        self.assertEqual((kept.github_user_id, kept.github_verified), (7002, True))
+
     async def test_verified_reclaim_clears_github_fields_keeping_active_ping_prefs(self):
         await self.store.initialize()
         await self.store.save_profile(

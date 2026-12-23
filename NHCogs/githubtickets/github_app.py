@@ -46,7 +46,7 @@ _RATE_LIMIT_403_PHRASES = (
     "wait a few minutes",
 )
 
-_USERNAME_PATTERN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$")
+_USERNAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}$")
 _PROFILE_URL_PATTERN = re.compile(
     r"^(?:https?://)?(?:www\.)?github\.com/([^/?#\s]+)(?:/.*)?$",
     re.ASCII | re.IGNORECASE,
@@ -478,6 +478,7 @@ class GitHubAppClient:
         return _decode_user(payload)
 
     async def get_user(self, login: str) -> GitHubUser | None:
+        """Look up a personal account, treating organizations and bots as missing."""
         normalized = normalize_github_username(login)
         if normalized is None:
             return None
@@ -489,11 +490,9 @@ class GitHubAppClient:
         )
         if status == _HTTP_NOT_FOUND:
             return None
-        data = _mapping(payload)
-        return GitHubUser(
-            user_id=_integer(data["id"]),
-            login=str(data["login"]),
-        )
+        if _mapping(payload).get("type") != "User":
+            return None
+        return _decode_user(payload)
 
     async def is_org_member(self, login: str) -> bool:
         normalized = normalize_github_username(login)

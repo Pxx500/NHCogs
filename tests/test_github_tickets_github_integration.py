@@ -166,6 +166,7 @@ class GitHubAppAndSyncTests(unittest.IsolatedAsyncioTestCase):
                     "Pxx500",
                 )
                 self.assertIsNone(gh.normalize_github_username("-bad-name"))
+                self.assertEqual(gh.normalize_github_username("legacy-"), "legacy-")
                 self.assertIsNone(gh.normalize_github_username("bad--name"))
                 self.assertEqual(
                     gh.normalize_github_search_query("https://github.com/@Pxx50"),
@@ -322,6 +323,13 @@ class GitHubAppAndSyncTests(unittest.IsolatedAsyncioTestCase):
                     if method == "DELETE" and "/issues/42/labels/" in url:
                         delete_urls.append(url)
                         return FakeHTTPResponse(204, None, {"Date": "Wed, 23 Dec 2026 17:36:45 GMT"})
+                    if "/users/" in url:
+                        login = url.rsplit("/", 1)[1]
+                        kind = {"octocat": "User", "GTNewHorizons": "Organization"}.get(login)
+                        if kind is not None:
+                            return FakeHTTPResponse(
+                                200, {"id": 5, "login": login, "type": kind}, {}
+                            )
                     return FakeHTTPResponse(404)
 
                 creds = gh.GitHubAppCredentials(
@@ -350,6 +358,12 @@ class GitHubAppAndSyncTests(unittest.IsolatedAsyncioTestCase):
                     removed_at, datetime(2026, 12, 23, 17, 36, 45, tzinfo=timezone.utc)
                 )
                 self.assertTrue(delete_urls[0].endswith("/issues/42/labels/Discord%20Ticket"))
+
+                self.assertEqual(
+                    await client.get_user("@octocat"), gh.GitHubUser(5, "octocat")
+                )
+                self.assertIsNone(await client.get_user("GTNewHorizons"))
+                self.assertIsNone(await client.get_user("missing"))
 
     async def test_store_v2_to_v3_clean_reset_and_team_sync(self):
         with tempfile.TemporaryDirectory() as tmp:

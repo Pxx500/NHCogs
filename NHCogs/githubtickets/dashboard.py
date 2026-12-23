@@ -19,12 +19,20 @@ from .github_app import (
     GitHubAppClient,
     GitHubAppCredentials,
     GitHubRequestError,
+    GitHubUser,
 )
-from .models import GitHubAccountAlreadyLinked, Profile, ReviewTeam, RoutingMode
+from .models import (
+    GitHubAccountAlreadyLinked,
+    GitHubAccountAlreadyVerified,
+    Profile,
+    ReviewTeam,
+    RoutingMode,
+)
 from .store import GitHubTicketsStore
 
 CreateTicket = Callable[[TicketRequest, TicketActor], Awaitable[TicketResult]]
 GetGitHubClient = Callable[[], Awaitable[GitHubAppClient | None]]
+BeginUnverifiedLink = Callable[[int, int], Callable[[], bool]]
 class StartDeviceFlow(Protocol):
     def __call__(
         self,
@@ -199,7 +207,9 @@ def _profile_line(profile: Profile, member: discord.Member) -> str:
     ) + (
         catalog_text(
             "githubtickets.profile_line_github_username",
-            github_username=profile.github_username,
+            github_username=presentation.linked_github_username(
+                profile.github_username, verified=profile.github_verified
+            ),
         )
         if profile.github_username
         else ""
@@ -357,6 +367,26 @@ class DeviceFlowManager:
         self._next_gen = 0
         self._generations: dict[tuple[int, int], int] = {}
         self._tasks: dict[tuple[int, int], asyncio.Task[None]] = {}
+        self._pending_links: dict[tuple[int, int], int] = {}
+
+    def begin_unverified_link(self, guild_id: int, user_id: int) -> Callable[[], bool]:
+        """Track an unverified link while its account is looked up.
+
+        The returned callable must be called right before saving. It returns ``False``
+        when the profile was cleared, the member left or a newer attempt started.
+        """
+        key = (guild_id, user_id)
+        self._next_gen += 1
+        generation = self._next_gen
+        self._pending_links[key] = generation
+
+        def claim() -> bool:
+            if self._closed or self._pending_links.get(key) != generation:
+                return False
+            del self._pending_links[key]
+            return True
+
+        return claim
 
     def _is_active(self, guild_id: int, user_id: int, generation: int) -> bool:
         return (
@@ -374,6 +404,8 @@ class DeviceFlowManager:
         key = (guild_id, user_id)
         if generation is not None and self._generations.get(key) != generation:
             return None
+        if generation is None:
+            self._pending_links.pop(key, None)
         self._generations.pop(key, None)
         task = self._tasks.pop(key, None)
         if task is not None and not task.done():
@@ -399,7 +431,7 @@ class DeviceFlowManager:
     async def cancel_user(self, user_id: int) -> None:
         keys = [
             key
-            for key in set(self._generations) | set(self._tasks)
+            for key in set(self._generations) | set(self._tasks) | set(self._pending_links)
             if key[1] == user_id
         ]
         tasks = [
@@ -413,6 +445,7 @@ class DeviceFlowManager:
     async def close(self) -> None:
         self._closed = True
         self._generations.clear()
+        self._pending_links.clear()
         tasks = list(self._tasks.values())
         self._tasks.clear()
         for task in tasks:
@@ -927,6 +960,99 @@ class EditProfileModal(_DashboardModal):
         await _run_best_effort(
             self._on_updated,
             action="dashboard refresh after ping settings update",
+        )
+
+
+class LinkUnverifiedGitHubModal(_DashboardModal):
+    def __init__(
+        self,
+        store: GitHubTicketsStore,
+        support,
+        *,
+        guild_id: int,
+        actor_factory: ActorFactory,
+        get_github_client: GetGitHubClient,
+        begin_link: BeginUnverifiedLink,
+        clock: Callable[[], datetime],
+        on_linked: Callable[[], Awaitable[None]],
+    ) -> None:
+        super().__init__(title=presentation.LINK_WITHOUT_VERIFICATION)
+        self._support = support
+        self._store = store
+        self._guild_id = guild_id
+        self._actor_factory = actor_factory
+        self._get_github_client = get_github_client
+        self._begin_link = begin_link
+        self._clock = clock
+        self._on_linked = on_linked
+        self.github_username = discord.ui.TextInput(
+            placeholder=presentation.ENTER_GITHUB_USERNAME,
+            required=True,
+            max_length=presentation.MAX_GITHUB_USERNAME_LENGTH,
+        )
+        self.add_item(
+            discord.ui.Label(
+                text=presentation.GITHUB_USERNAME,
+                description=catalog_text("githubtickets.unverified_link.description"),
+                component=self.github_username,
+            )
+        )
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        if not await _check_participant(interaction, self._actor_factory):
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        content = await self._link(interaction)
+        await send_followup(
+            interaction,
+            content,
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    async def _link(self, interaction: discord.Interaction) -> str:
+        claim_link = self._begin_link(
+            self._guild_id, self._actor_factory(interaction).user_id
+        )
+        client = await self._get_github_client()
+        if client is None:
+            return presentation.GITHUB_NOT_CONFIGURED
+        try:
+            github_user = await client.get_user(str(self.github_username.value or ""))
+        except GitHubRequestError:
+            return catalog_text("githubtickets.unverified_link.unavailable")
+        if github_user is None:
+            return catalog_text("githubtickets.unverified_link.not_found")
+        return await self._save(interaction, github_user, claim_link)
+
+    async def _save(
+        self,
+        interaction: discord.Interaction,
+        github_user: GitHubUser,
+        claim_link: Callable[[], bool],
+    ) -> str:
+        actor = self._actor_factory(interaction)
+        if not actor.can_participate:
+            return presentation.CANNOT_USE_ACTION
+        if not claim_link():
+            return catalog_text("githubtickets.unverified_link.cancelled")
+        try:
+            await self._store.link_unverified_github_account(
+                guild_id=self._guild_id,
+                user_id=actor.user_id,
+                github_user=github_user,
+                updated_at=self._clock(),
+            )
+        except GitHubAccountAlreadyLinked:
+            return catalog_text("githubtickets.unverified_link.already_linked")
+        except GitHubAccountAlreadyVerified:
+            return catalog_text("githubtickets.unverified_link.already_verified")
+        await _run_best_effort(
+            self._on_linked,
+            action="dashboard refresh after unverified account link",
+        )
+        return catalog_text(
+            "githubtickets.unverified_link.linked", github_username=github_user.login
         )
 
 
@@ -1510,6 +1636,8 @@ class GitHubTicketsDashboard(_DashboardView):
         member_lookup: MemberLookup,
         member_actor_factory: MemberActorFactory,
         start_device_flow: StartDeviceFlow,
+        get_github_client: GetGitHubClient,
+        begin_unverified_link: BeginUnverifiedLink,
         on_profile_cleared: Callable[[int, int], Awaitable[None]] | None = None,
         clock: Callable[[], datetime] = _utc_now,
         bot: Any = None,
@@ -1526,6 +1654,8 @@ class GitHubTicketsDashboard(_DashboardView):
         self._member_lookup = member_lookup
         self._member_actor_factory = member_actor_factory
         self._start_device_flow = start_device_flow
+        self._get_github_client = get_github_client
+        self._begin_unverified_link = begin_unverified_link
         self._on_profile_cleared = on_profile_cleared
         self._clock = clock
         self._bot = bot
@@ -1540,6 +1670,7 @@ class GitHubTicketsDashboard(_DashboardView):
         self._link_button = discord.ui.Button(
             label=presentation.LINK_GITHUB,
             style=discord.ButtonStyle.primary,
+            row=0,
         )
         self._link_button.callback = self._link_github
         self.add_item(self._link_button)
@@ -1560,15 +1691,23 @@ class GitHubTicketsDashboard(_DashboardView):
                 self._find_by_github_username,
             ),
         ):
-            button = discord.ui.Button(label=label, style=style)
+            button = discord.ui.Button(label=label, style=style, row=1)
             button.callback = callback
             self.add_item(button)
         self._clear_button = discord.ui.Button(
             label=presentation.CLEAR_PROFILE,
             style=discord.ButtonStyle.danger,
+            row=1,
         )
         self._clear_button.callback = self._clear_profile
         self.add_item(self._clear_button)
+        self._link_unverified_button = discord.ui.Button(
+            label=presentation.LINK_WITHOUT_VERIFICATION,
+            style=discord.ButtonStyle.secondary,
+            row=0,
+        )
+        self._link_unverified_button.callback = self._link_unverified_github
+        self.add_item(self._link_unverified_button)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if self._user_id is not None and interaction.user.id != self._user_id:
@@ -1601,6 +1740,9 @@ class GitHubTicketsDashboard(_DashboardView):
         else:
             self._link_button.label = presentation.CHANGE_GITHUB
             self._link_button.style = discord.ButtonStyle.secondary
+        self._link_unverified_button.disabled = (
+            profile is not None and profile.github_verified
+        )
         self._clear_button.disabled = profile is None
         if profile is None:
             return presentation.profile_dashboard_summary(
@@ -1749,6 +1891,21 @@ class GitHubTicketsDashboard(_DashboardView):
         await self._start_device_flow(
             interaction,
             on_linked=lambda: self.refresh(actor.user_id),
+        )
+
+    async def _link_unverified_github(self, interaction: discord.Interaction) -> None:
+        actor = self._actor_factory(interaction)
+        await interaction.response.send_modal(
+            LinkUnverifiedGitHubModal(
+                self._store,
+                self._support,
+                guild_id=self._guild_id,
+                actor_factory=self._actor_factory,
+                get_github_client=self._get_github_client,
+                begin_link=self._begin_unverified_link,
+                clock=self._clock,
+                on_linked=lambda: self.refresh(actor.user_id),
+            )
         )
 
     async def _edit_profile(self, interaction: discord.Interaction) -> None:

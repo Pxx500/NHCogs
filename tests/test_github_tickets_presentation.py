@@ -579,7 +579,7 @@ class GitHubTicketsPresentationTests(unittest.TestCase):
         presentation = load_presentation_module()
         intro = (
             "You now have access to GitHub Tickets on Alpha Guild. "
-            "Verify your GitHub account and choose your ping notifications below. "
+            "Link your GitHub account and choose your ping notifications below. "
             "You can return here anytime by messaging me in DMs or running "
             "`/developerprofile` on the server"
         )

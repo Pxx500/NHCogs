@@ -52,6 +52,10 @@ class GitHubAccountAlreadyLinked(ValueError):
     pass
 
 
+class GitHubAccountAlreadyVerified(ValueError):
+    pass
+
+
 class DuplicateTicketError(ValueError):
     pass
 

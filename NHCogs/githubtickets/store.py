@@ -26,6 +26,7 @@ from .models import (
     DuplicateTicketError,
     ExclusionReason,
     GitHubAccountAlreadyLinked,
+    GitHubAccountAlreadyVerified,
     GitHubOutboxItem,
     GitHubOutboxOperation,
     NewTicket,
@@ -897,12 +898,35 @@ class GitHubTicketsStore(SQLiteStore):
             raise ValueError("github_username must not be empty")
         async with self._lock:
             return await finish_thread(
-                self._link_verified_github_account_sync,
+                self._link_github_account_sync,
                 guild_id,
                 user_id,
-                github_user_id,
-                normalized_username,
+                GitHubUser(github_user_id, normalized_username),
                 updated_at,
+                True,
+            )
+
+    async def link_unverified_github_account(
+        self,
+        *,
+        guild_id: int,
+        user_id: int,
+        github_user: GitHubUser,
+        updated_at: datetime,
+    ) -> Profile:
+        """Link a GitHub account the member has not proven to own.
+
+        Raises ``GitHubAccountAlreadyLinked`` when any other profile holds the account
+        and ``GitHubAccountAlreadyVerified`` when the member has a verified link.
+        """
+        async with self._lock:
+            return await finish_thread(
+                self._link_github_account_sync,
+                guild_id,
+                user_id,
+                github_user,
+                updated_at,
+                False,
             )
 
     async def get_profile(self, guild_id: int, user_id: int) -> Profile | None:
@@ -2638,13 +2662,13 @@ class GitHubTicketsStore(SQLiteStore):
             self._publish_profile_mutation(saved, ())
             return saved
 
-    def _link_verified_github_account_sync(
+    def _link_github_account_sync(
         self,
         guild_id: int,
         user_id: int,
-        github_user_id: int,
-        github_username: str,
+        github_user: GitHubUser,
         updated_at: datetime,
+        verified: bool,
     ) -> Profile:
         with self._coord.write_lock, self._db.connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -2653,11 +2677,17 @@ class GitHubTicketsStore(SQLiteStore):
                     "SELECT * FROM profiles WHERE guild_id = ? AND user_id = ?",
                     (guild_id, user_id),
                 ).fetchone()
+                if (
+                    not verified
+                    and existing is not None
+                    and bool(existing["github_verified"])
+                ):
+                    raise GitHubAccountAlreadyVerified(str(user_id))
                 profile = Profile(
                     guild_id=guild_id,
                     user_id=user_id,
-                    github_user_id=github_user_id,
-                    github_username=github_username,
+                    github_user_id=github_user.user_id,
+                    github_username=github_user.login,
                     automatic_pings=(
                         bool(existing["automatic_pings"])
                         if existing is not None
@@ -2679,7 +2709,7 @@ class GitHubTicketsStore(SQLiteStore):
                         if existing is not None
                         else True
                     ),
-                    github_verified=True,
+                    github_verified=verified,
                 )
                 saved, reclaimed = self._upsert_profile_in_txn(connection, profile)
                 connection.commit()

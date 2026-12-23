@@ -759,6 +759,8 @@ class GitHubTickets(commands.Cog):
                 ),
                 on_linked=on_linked,
             ),
+            get_github_client=self._get_github_client,
+            begin_unverified_link=self._device_flows.begin_unverified_link,
             on_profile_cleared=self._device_flows.cancel,
             bot=self.bot,
             user_id=user_id,
@@ -2658,7 +2660,11 @@ class GitHubTickets(commands.Cog):
                 )
                 labels = [f"<@{profile.user_id}>", name]
                 if profile.github_username:
-                    labels.append(profile.github_username)
+                    labels.append(
+                        presentation.linked_github_username(
+                            profile.github_username, verified=profile.github_verified
+                        )
+                    )
                 line = " | ".join(
                     discord.utils.escape_mentions(discord.utils.escape_markdown(label))
                     if index
