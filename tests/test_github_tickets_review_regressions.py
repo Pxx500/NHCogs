@@ -653,7 +653,7 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                 finally:
                     store.close()
 
-    async def test_m9_unchanged_username_toggles_pings_and_m12_token_reload(self):
+    async def test_m9_unchanged_username_toggles_pings(self):
         now = datetime(2026, 12, 22, 3, 0, tzinfo=timezone.utc)
         with tempfile.TemporaryDirectory() as tmp:
             data_path = Path(tmp)
@@ -699,6 +699,10 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                 finally:
                     store.close()
 
+    async def test_token_updates_reload_the_github_runtime_and_the_relay(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_path = Path(tmp)
+            with isolated_githubtickets_modules(data_path) as mods:
                 # M12: on_red_api_tokens_update attaches runtime and starts sync loops.
                 pem = _generate_rsa_pem()
                 (data_path / "secrets").mkdir(parents=True, exist_ok=True)
@@ -709,18 +713,48 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                     "installation_id": "456",
                 }
 
+                relay_tokens = {}
+
                 class BotWithTokens:
                     guilds = ()
 
                     async def get_shared_api_tokens(self, service):
-                        return dict(tokens) if service == "githubtickets" else {}
+                        return dict(
+                            {"githubtickets": tokens, "githubrelay": relay_tokens}[service]
+                        )
 
                 cog = mods.githubtickets.GitHubTickets(BotWithTokens(), FakeSupport())
+                cog.store.open()
+                await cog.store.initialize()
                 try:
                     await cog.on_red_api_tokens_update("githubtickets", tokens)
                     self.assertIsNotNone(cog._github_client)
                     self.assertIsNotNone(cog._github_sync)
                     self.assertTrue(bool(cog._github_sync._tasks))
+                    self.assertIsNone(cog._github_relay)
+
+                    # Relay settings start and stop only the relay.
+                    sync_service = cog._github_sync
+                    with mock.patch.object(mods.github_relay.GitHubRelay, "_run") as run:
+                        relay_tokens.update(url="https://relay.test", token="secret")
+                        await cog.on_red_api_tokens_update("githubrelay", relay_tokens)
+                        first = cog._github_relay
+                        self.assertIsNotNone(first)
+                        await cog.on_red_api_tokens_update("githubrelay", relay_tokens)
+                        self.assertIsNot(cog._github_relay, first)
+                        await cog.on_red_api_tokens_update("githubtickets", tokens)
+                        self.assertIsNotNone(cog._github_relay)
+                        self.assertIsNot(cog._github_sync, sync_service)
+                        sync_service = cog._github_sync
+                        self.assertEqual(run.call_count, 3)
+                        relay_tokens["url"] = "http://relay.test"
+                        await cog.on_red_api_tokens_update("githubrelay", relay_tokens)
+                        self.assertIsNone(cog._github_relay)
+                        self.assertEqual(len(cog.support.global_errors), 1)
+                        relay_tokens.clear()
+                        await cog.on_red_api_tokens_update("githubrelay", relay_tokens)
+                        self.assertIsNone(cog._github_relay)
+                    self.assertIs(cog._github_sync, sync_service)
                 finally:
                     await cog.cog_unload()
 

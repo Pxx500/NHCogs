@@ -21,6 +21,8 @@
   "app.private_key": "Private key (PEM)",
   "app.private_key_description": "Paste the full contents of the downloaded .pem file",
   "app.private_key_placeholder": "-----BEGIN RSA PRIVATE KEY-----",
+  "app.relay_connected": "Webhook relay: Connected",
+  "app.relay_disconnected": "Webhook relay: Disconnected, checking GitHub every 30 seconds",
   "app.status_connected": "GitHub App: Connected ({organization})",
   "app.status_not_configured": "GitHub App: Not configured",
   "app.verify_failed": "Could not authenticate with GitHub using those credentials. Check the organization, IDs, private key, and app permissions",

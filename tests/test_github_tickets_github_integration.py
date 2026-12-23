@@ -749,6 +749,57 @@ class GitHubAppAndSyncTests(unittest.IsolatedAsyncioTestCase):
                 finally:
                     store.close()
 
+    async def test_event_check_creates_updates_and_closes_the_ticket(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_path = Path(tmp)
+            now = datetime(2026, 12, 22, 2, 0, tzinfo=timezone.utc)
+            with isolated_githubtickets_modules(data_path) as mods:
+                gh = mods.github_app
+                store, _coordinator, sync_service, state = await self._build_sync_harness(
+                    mods, data_path, now
+                )
+                repository = state["snapshot"].repository_full_name.casefold()
+                try:
+                    await sync_service.check_pull_request(repository, 99)
+                    self.assertIsNone(await store.get_active_ticket_by_pr(1, 77, 99))
+
+                    labeled = replace(state["snapshot"], labels=("Discord Ticket",))
+                    state["snapshot"] = replace(labeled, draft=True, etag='"draft"')
+                    await sync_service.check_pull_request(repository, 99)
+                    self.assertIsNone(await store.get_active_ticket_by_pr(1, 77, 99))
+
+                    state["snapshot"] = replace(labeled, etag='"labeled"')
+                    await sync_service.check_pull_request(repository, 99)
+                    ticket = await store.get_active_ticket_by_pr(1, 77, 99)
+                    assert ticket is not None
+
+                    await sync_service.check_pull_request(repository, 99)
+                    self.assertEqual(len(await store.list_active_tickets()), 1)
+
+                    state["timeline"].append(
+                        gh.TimelineEvent(
+                            kind="reviewed",
+                            actor=gh.GitHubUser(802, "DevB"),
+                            occurred_at=now + timedelta(minutes=1),
+                            event_id="rev-1",
+                            review_state="approved",
+                        )
+                    )
+                    await sync_service.check_pull_request(repository, 100)
+                    ticket = await store.get_active_ticket_by_pr(1, 77, 99)
+                    self.assertIsNone(ticket.assignee_id)
+                    await sync_service.check_pull_request(repository, 99)
+                    ticket = await store.get_active_ticket_by_pr(1, 77, 99)
+                    self.assertEqual(ticket.assignee_id, 102)
+
+                    state["snapshot"] = replace(
+                        state["snapshot"], state="closed", merged=True, etag='"merged"'
+                    )
+                    await sync_service.check_pull_request(repository, 99)
+                    self.assertIsNone(await store.get_active_ticket_by_pr(1, 77, 99))
+                finally:
+                    store.close()
+
     async def test_bidirectional_label_parity_and_anti_resurrection(self):
         with tempfile.TemporaryDirectory() as tmp:
             data_path = Path(tmp)

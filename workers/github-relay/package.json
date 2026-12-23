@@ -1,0 +1,17 @@
+{
+  "name": "github-relay",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test",
+    "build": "cf build",
+    "deploy": "cf deploy"
+  },
+  "devDependencies": {
+    "@cloudflare/vite-plugin": "^2.2.3",
+    "cf": "^1.4.0",
+    "miniflare": "^5.20261217.1",
+    "vite": "^8.4.5",
+    "ws": "^8.23.4"
+  }
+}

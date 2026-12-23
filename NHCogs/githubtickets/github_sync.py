@@ -40,6 +40,13 @@ from .store import GitHubTicketsStore
 
 DEFAULT_SEARCH_POLL_SECONDS = 30.0
 DEFAULT_ACTIVE_POLL_SECONDS = 30.0
+# Webhook events carry updates while the relay is connected, so polling only
+# recovers deliveries that GitHub or the relay dropped
+DEFAULT_RELAYED_POLL_SECONDS = 300.0
+# One GitHub action often sends several events
+_EVENT_DEBOUNCE_SECONDS = 1.0
+# Covers stale GitHub responses, transient failures and races with the outbox
+_EVENT_RECHECK_SECONDS = 30.0
 DEFAULT_TEAM_SYNC_SECONDS = 24 * 60 * 60
 _OUTBOX_ALERT_ATTEMPT = 8
 _OUTBOX_BASE_BACKOFF_SECONDS = 5.0
@@ -425,6 +432,11 @@ class GitHubSyncService:
         search_poll_seconds: float = DEFAULT_SEARCH_POLL_SECONDS,
         active_poll_seconds: float = DEFAULT_ACTIVE_POLL_SECONDS,
         team_sync_seconds: float = DEFAULT_TEAM_SYNC_SECONDS,
+        relayed_poll_seconds: float = DEFAULT_RELAYED_POLL_SECONDS,
+        event_check_delays: Sequence[float] = (
+            _EVENT_DEBOUNCE_SECONDS,
+            _EVENT_RECHECK_SECONDS,
+        ),
     ) -> None:
         self._store = store
         self._client = client
@@ -438,7 +450,14 @@ class GitHubSyncService:
         self._search_poll_seconds = search_poll_seconds
         self._active_poll_seconds = active_poll_seconds
         self._team_sync_seconds = team_sync_seconds
+        self._relayed_poll_seconds = relayed_poll_seconds
+        self._event_check_delays = tuple(event_check_delays)
 
+        self._relay_connected = False
+        self._search_wake = asyncio.Event()
+        self._active_wake = asyncio.Event()
+        self._event_wake = asyncio.Event()
+        self._event_checks: dict[tuple[str, int], list[float]] = {}
         self._search_etag: str | None = None
         self._outbox_generation = 0
         self._label_removed_at: dict[tuple[int, int, int], datetime] = {}
@@ -468,6 +487,7 @@ class GitHubSyncService:
             asyncio.create_task(self._team_sync_loop(), name="github-tickets-team-sync"),
             asyncio.create_task(self._search_poll_loop(), name="github-tickets-search-poll"),
             asyncio.create_task(self._active_poll_loop(), name="github-tickets-active-poll"),
+            asyncio.create_task(self._event_loop(), name="github-tickets-events"),
         ]
 
     async def close(self) -> None:
@@ -482,6 +502,32 @@ class GitHubSyncService:
 
     def wake_outbox(self) -> None:
         self._outbox_wake.set()
+
+    def set_relay_connected(self, connected: bool) -> None:
+        """Poll now to catch up, then at the interval that fits the relay state."""
+        if connected == self._relay_connected:
+            return
+        self._relay_connected = connected
+        self._search_wake.set()
+        self._active_wake.set()
+
+    def notify_pull_request(self, repository_full_name: str, pr_number: int) -> None:
+        """Schedule checks of a pull request that GitHub reported as changed."""
+        repo_parts = _split_repo(repository_full_name)
+        if (
+            repo_parts is None
+            or repo_parts[0].casefold() != self._client.organization.casefold()
+        ):
+            return
+        key = (repository_full_name.casefold(), pr_number)
+        now = asyncio.get_running_loop().time()
+        checks = [now + delay for delay in self._event_check_delays]
+        pending = self._event_checks.get(key)
+        if pending:
+            # A steady stream of events must not postpone a check that is already due
+            checks[0] = min(checks[0], pending[0])
+        self._event_checks[key] = checks
+        self._event_wake.set()
 
     def _predates_label_removal(self, guild_id: int, snapshot: PullRequestSnapshot) -> bool:
         """Return whether GitHub served a snapshot from before the bot removed the label.
@@ -696,8 +742,10 @@ class GitHubSyncService:
         for item in result.value:
             if self._stopping:
                 return
-            item_incomplete = await self._process_discovered_item(
-                item, configured_guilds, active_keys
+            if item.draft:
+                continue
+            item_incomplete = await self._discover_pull_request(
+                item.repository_full_name, item.pr_number, configured_guilds, active_keys
             )
             if item_incomplete is None:
                 self._search_etag = None
@@ -725,29 +773,29 @@ class GitHubSyncService:
             if ticket.repository_full_name and ticket.pr_number > 0
         }
 
-    async def _process_discovered_item(
+    async def _discover_pull_request(
         self,
-        item: Any,
+        repository_full_name: str,
+        pr_number: int,
         configured_guilds: Sequence[int],
         active_keys: set[tuple[int, str, int]],
     ) -> bool | None:
-        repo_parts = None if item.draft else _split_repo(item.repository_full_name)
-        needed_guilds = (
-            [
-                guild_id
-                for guild_id in configured_guilds
-                if (guild_id, item.repository_full_name.casefold(), item.pr_number)
-                not in active_keys
-            ]
-            if repo_parts is not None
-            else []
-        )
+        """Create missing tickets for a labeled pull request.
+
+        Returns whether the work is incomplete, or ``None`` when GitHub rate limits it.
+        """
+        repo_parts = _split_repo(repository_full_name)
+        needed_guilds = [
+            guild_id
+            for guild_id in configured_guilds
+            if (guild_id, repository_full_name.casefold(), pr_number) not in active_keys
+        ]
         if repo_parts is None or not needed_guilds:
             return False
         owner, repo = repo_parts
         outbox_gen = self._outbox_generation
         try:
-            pr_result = await self._client.get_pull_request(owner, repo, item.pr_number)
+            pr_result = await self._client.get_pull_request(owner, repo, pr_number)
         except asyncio.CancelledError:
             raise
         except GitHubRequestError as error:
@@ -755,8 +803,8 @@ class GitHubSyncService:
                 return None
             log.warning(
                 "GitHub discovery failed reading %s#%s: %s",
-                item.repository_full_name,
-                item.pr_number,
+                repository_full_name,
+                pr_number,
                 error,
             )
             return True
@@ -1066,44 +1114,68 @@ class GitHubSyncService:
     # Active Ticket Reconciliation (REST + Timeline API)
     # ------------------------------------------------------------------
 
-    async def poll_active_tickets_once(self) -> None:
+    async def poll_active_tickets_once(self) -> bool:
+        """Sync every active ticket and return whether GitHub answered for all of them."""
+        complete = True
         tickets = await self._store.list_active_tickets()
         for ticket in tickets:
             if self._stopping:
-                return
+                return False
             if ticket.repository_id <= 0 or ticket.pr_number <= 0 or not ticket.repository_full_name:
                 continue
-            try:
-                await self.sync_active_ticket(ticket)
-            except asyncio.CancelledError:
-                raise
-            except GitHubRequestError as error:
+            error = await self._sync_ticket_reporting_errors(ticket)
+            if error is not None:
+                complete = False
                 if error.rate_limited:
-                    log.info("GitHub active ticket sync deferred due to rate limit")
-                    return
-                if not error.retryable:
-                    await self._support.report_operational_error(
-                        guild_id=ticket.guild_id,
-                        source="GitHubTickets",
-                        action="sync pull request",
-                        error=error,
-                        channel_id=ticket.channel_id,
-                        thread_id=ticket.thread_id,
-                        message_id=ticket.message_id,
-                    )
-            except Exception as error:
-                log.exception(
-                    "GitHub Tickets active sync failed for ticket %s", ticket.ticket_id
-                )
-                await self._support.report_operational_error(
-                    guild_id=ticket.guild_id,
-                    source="GitHubTickets",
-                    action="sync pull request",
-                    error=error,
-                    channel_id=ticket.channel_id,
-                    thread_id=ticket.thread_id,
-                    message_id=ticket.message_id,
-                )
+                    break
+        return complete
+
+    async def _sync_ticket_reporting_errors(self, ticket: Ticket) -> GitHubRequestError | None:
+        """Sync one ticket and return the temporary GitHub error worth retrying, if any."""
+        try:
+            await self.sync_active_ticket(ticket)
+        except asyncio.CancelledError:
+            raise
+        except GitHubRequestError as error:
+            if error.rate_limited:
+                log.info("GitHub active ticket sync deferred due to rate limit")
+            if error.rate_limited or error.retryable:
+                return error
+            await self._report_ticket_sync_error(ticket, error)
+        except Exception as error:
+            log.exception("GitHub Tickets active sync failed for ticket %s", ticket.ticket_id)
+            await self._report_ticket_sync_error(ticket, error)
+        return None
+
+    async def _report_ticket_sync_error(self, ticket: Ticket, error: Exception) -> None:
+        await self._support.report_operational_error(
+            guild_id=ticket.guild_id,
+            source="GitHubTickets",
+            action="sync pull request",
+            error=error,
+            channel_id=ticket.channel_id,
+            thread_id=ticket.thread_id,
+            message_id=ticket.message_id,
+        )
+
+    async def check_pull_request(self, repository_full_name: str, pr_number: int) -> None:
+        """Sync active tickets of one pull request and create the missing ones."""
+        configured_guilds = await self._configured_guild_ids()
+        active_keys: set[tuple[int, str, int]] = set()
+        for ticket in await self._store.list_active_tickets():
+            if (
+                ticket.pr_number != pr_number
+                or ticket.repository_id <= 0
+                or ticket.repository_full_name.casefold() != repository_full_name.casefold()
+            ):
+                continue
+            active_keys.add((ticket.guild_id, repository_full_name.casefold(), pr_number))
+            error = await self._sync_ticket_reporting_errors(ticket)
+            if error is not None and error.rate_limited:
+                return
+        await self._discover_pull_request(
+            repository_full_name, pr_number, configured_guilds, active_keys
+        )
 
     async def sync_active_ticket(self, ticket: Ticket) -> None:
         repo_parts = _split_repo(ticket.repository_full_name)
@@ -1844,8 +1916,11 @@ class GitHubSyncService:
 
     async def _search_poll_loop(self) -> None:
         while not self._stopping:
+            complete = False
             try:
                 await self.poll_labeled_pull_requests_once()
+                # Discovery drops the ETag when it has to look at the results again
+                complete = self._search_etag is not None
             except asyncio.CancelledError:
                 raise
             except GitHubRequestError as error:
@@ -1865,12 +1940,15 @@ class GitHubSyncService:
                 await self._support.report_global_error(
                     source="GitHubTickets", action="GitHub discovery poll", error=error
                 )
-            await asyncio.sleep(self._search_poll_seconds)
+            await self._wait_for_poll(
+                self._search_wake, self._search_poll_seconds, complete=complete
+            )
 
     async def _active_poll_loop(self) -> None:
         while not self._stopping:
+            complete = False
             try:
-                await self.poll_active_tickets_once()
+                complete = await self.poll_active_tickets_once()
             except asyncio.CancelledError:
                 raise
             except Exception as error:
@@ -1878,4 +1956,47 @@ class GitHubSyncService:
                 await self._support.report_global_error(
                     source="GitHubTickets", action="GitHub active poll", error=error
                 )
-            await asyncio.sleep(self._active_poll_seconds)
+            await self._wait_for_poll(
+                self._active_wake, self._active_poll_seconds, complete=complete
+            )
+
+    async def _wait_for_poll(
+        self, wake: asyncio.Event, poll_seconds: float, *, complete: bool
+    ) -> None:
+        relayed = self._relay_connected and complete
+        delay = self._relayed_poll_seconds if relayed else poll_seconds
+        try:
+            await asyncio.wait_for(wake.wait(), delay)
+        except asyncio.TimeoutError:
+            pass
+        wake.clear()
+
+    async def _event_loop(self) -> None:
+        loop = asyncio.get_running_loop()
+        while not self._stopping:
+            self._event_wake.clear()
+            now = loop.time()
+            for key in tuple(self._event_checks):
+                checks = self._event_checks[key]
+                if checks[0] > now:
+                    continue
+                checks.pop(0)
+                if not checks:
+                    del self._event_checks[key]
+                try:
+                    await self.check_pull_request(*key)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as error:
+                    log.exception("GitHub Tickets event check failed for %s#%s", *key)
+                    await self._support.report_global_error(
+                        source="GitHubTickets", action="GitHub event check", error=error
+                    )
+            next_check = min((checks[0] for checks in self._event_checks.values()), default=None)
+            try:
+                await asyncio.wait_for(
+                    self._event_wake.wait(),
+                    None if next_check is None else max(0.0, next_check - loop.time()),
+                )
+            except asyncio.TimeoutError:
+                pass
