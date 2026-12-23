@@ -322,6 +322,13 @@ class GitHubAppAndSyncTests(unittest.IsolatedAsyncioTestCase):
                     if method == "DELETE" and "/issues/42/labels/" in url:
                         delete_urls.append(url)
                         return FakeHTTPResponse(204, None, {})
+                    if "/users/" in url:
+                        login = url.rsplit("/", 1)[1]
+                        kind = {"octocat": "User", "GTNewHorizons": "Organization"}.get(login)
+                        if kind is not None:
+                            return FakeHTTPResponse(
+                                200, {"id": 5, "login": login, "type": kind}, {}
+                            )
                     return FakeHTTPResponse(404)
 
                 creds = gh.GitHubAppCredentials(
@@ -347,6 +354,12 @@ class GitHubAppAndSyncTests(unittest.IsolatedAsyncioTestCase):
                     "GTNewHorizons", "GT5-Unofficial", 42, mods.models.TICKET_LABEL
                 )
                 self.assertTrue(delete_urls[0].endswith("/issues/42/labels/Discord%20Ticket"))
+
+                self.assertEqual(
+                    await client.get_user("@octocat"), gh.GitHubUser(5, "octocat")
+                )
+                self.assertIsNone(await client.get_user("GTNewHorizons"))
+                self.assertIsNone(await client.get_user("missing"))
 
     async def test_store_v2_to_v3_clean_reset_and_team_sync(self):
         with tempfile.TemporaryDirectory() as tmp:

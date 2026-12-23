@@ -547,7 +547,7 @@ class GitHubTicketsDMOnboardingTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("/developerprofile", sent_args.args[0])
             self.assertEqual(
                 sent_args.args[0].splitlines()[0],
-                "You now have access to GitHub Tickets on Alpha Guild. Verify your GitHub account and choose your ping notifications below. You can return here anytime by messaging me in DMs or running `/developerprofile` on the server",
+                "You now have access to GitHub Tickets on Alpha Guild. Link your GitHub account and choose your ping notifications below. You can return here anytime by messaging me in DMs or running `/developerprofile` on the server",
             )
             self.assertIsInstance(
                 sent_args.kwargs["view"], modules.dashboard.GitHubTicketsDashboard

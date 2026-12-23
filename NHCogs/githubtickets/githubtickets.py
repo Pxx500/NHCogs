@@ -759,6 +759,7 @@ class GitHubTickets(commands.Cog):
                 ),
                 on_linked=on_linked,
             ),
+            get_github_client=self._get_github_client,
             on_profile_cleared=self._device_flows.cancel,
             bot=self.bot,
             user_id=user_id,

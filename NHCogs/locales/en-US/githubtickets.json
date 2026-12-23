@@ -150,7 +150,7 @@
   "onboarding.backfill_running": "Sending onboarding DMs to {count} participants",
   "onboarding.backfill_skip": "Skip",
   "onboarding.disabled": "Onboarding DMs disabled",
-  "onboarding.dm_intro": "You now have access to GitHub Tickets on {guild}. Verify your GitHub account and choose your ping notifications below. You can return here anytime by messaging me in DMs or running `/developerprofile` on the server",
+  "onboarding.dm_intro": "You now have access to GitHub Tickets on {guild}. Link your GitHub account and choose your ping notifications below. You can return here anytime by messaging me in DMs or running `/developerprofile` on the server",
   "onboarding.enabled": "Onboarding DMs enabled",
   "onboarding.incomplete_cache": "Onboarding DMs enabled. The server member list is not fully loaded yet, so existing participants could not be checked",
   "onboarding.status": "Onboarding DMs: {status}\nChange it with `{prefix}githubtickets onboardingdm <on|off>`",
@@ -243,6 +243,7 @@
   "ui.invalid_duration": "Invalid duration",
   "ui.invalid_user_id": "Invalid user ID",
   "ui.link_github": "Link GitHub",
+  "ui.link_without_verification": "Link without verification",
   "ui.maximum_pings_negative": "Maximum pings cannot be negative",
   "ui.new_ticket": "New Ticket",
   "ui.new_ticket_command_description": "Create a new GitHub ticket",
@@ -277,5 +278,11 @@
   "ui.ticket_channel_must_be_text": "Ticket channel must be a text channel",
   "ui.ticket_not_active": "This ticket is no longer active",
   "ui.unassign": "Unassign",
-  "ui.verify_github": "Verify GitHub"
+  "ui.verify_github": "Verify GitHub",
+  "unverified_link.already_linked": "That GitHub account is already linked to another developer profile. If it is yours, verify it to claim it",
+  "unverified_link.already_verified": "Your linked GitHub account is already verified. Use Change GitHub to link a different one",
+  "unverified_link.description": "Features that require a verified account will be unavailable",
+  "unverified_link.linked": "GitHub account linked as `{github_username}` without verification. You can verify it anytime from your developer profile",
+  "unverified_link.not_found": "No GitHub user found with that username",
+  "unverified_link.unavailable": "Could not look up that GitHub account right now. Try again later"
 }
