@@ -469,9 +469,13 @@ class JoinwatchWaveTests(unittest.IsolatedAsyncioTestCase):
                     # A departed participant still owns a timer. Rollback must cancel it.
                     del members[ids[0]]
                     guild.get_member = members.get
+                    unknown_member = honeypot.discord.NotFound()
+                    unknown_member.code = 10007
+                    guild.fetch_member = AsyncMock(side_effect=unknown_member)
                     rollback = await owner.rollback_preview(guild, preview["id"], 42, True, now=now)
                     self.assertEqual(rollback["rollback_count"], 3)
-                    result = await owner.rollback(guild, preview["id"], 42, True, rollback["confirmation_token"], now=now)
+                    with patch.object(honeypot.joinwatch.joinwatch_publication, "publish_joinwatch_incident"):
+                        result = await owner.rollback(guild, preview["id"], 42, True, rollback["confirmation_token"], now=now)
                     self.assertEqual(result["status"], "rolled_back")
                     self.assertEqual(await cfg.joinwatch_pending_roles(), {})
                     self.assertIn(role, members[ids[1]].roles)

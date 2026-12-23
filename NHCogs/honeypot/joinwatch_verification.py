@@ -29,6 +29,7 @@ from .captcha import (
     question_index,
     test_challenges,
 )
+from .effects import resolve_member
 
 UNKNOWN_MEMBER = 10007
 MAX_ATTEMPTS = 2
@@ -995,7 +996,9 @@ class JoinwatchVerification:
         moderator_id=None,
         reason=None,
     ):
-        member = await self.cog._get_member_or_fetch(guild, user_id)
+        confirmed, member = await self._confirm_membership(guild, user_id)
+        if not confirmed:
+            return VerificationResult("unavailable")
         if member is not None:
             return await self.release(
                 member,
@@ -1010,14 +1013,39 @@ class JoinwatchVerification:
                 incident_id is not None and entry.get("incident_id") != incident_id
             ):
                 return VerificationResult("stale")
-            await joinwatch_state.delete_pending_assignment(self.cog, guild, user_id)
-            entry["completion_moderator"] = moderator_id
-            entry["completion_reason"] = reason
-            await self.finish(guild, user_id, entry, outcome)
-            self.preparation.forget(
-                (guild.id, user_id, entry.get("incident_id"), entry.get("failures", 0))
+            return await self._finish_absent(
+                guild, user_id, entry, outcome, moderator_id=moderator_id, reason=reason
             )
-            return self._result("complete", entry)
+
+    async def _confirm_membership(self, guild, user_id):
+        """Tell a departed member apart from a failed lookup."""
+        try:
+            return True, await resolve_member(self.cog.bot, guild, user_id)
+        except (discord.HTTPException, discord.RateLimited, aiohttp.ClientError, OSError, asyncio.TimeoutError):
+            log.warning("Could not confirm a CAPTCHA member's presence in guild %s", guild.id, exc_info=True)
+            return False, None
+
+    async def _finish_absent(self, guild, user_id, entry, outcome, *, moderator_id=None, reason=None):
+        """Close a check whose member is gone, so there is no role to remove. Caller holds member_lock."""
+        await joinwatch_state.delete_pending_assignment(self.cog, guild, user_id)
+        entry.update(completion_outcome=outcome, completion_moderator=moderator_id, completion_reason=reason)
+        await self.finish(guild, user_id, entry, outcome)
+        self._forget_challenge(guild.id, user_id, entry)
+        entry["captcha_status"] = self._completion_status(entry)
+        await joinwatch_publication.publish_joinwatch_incident(
+            self.cog, guild, entry, discord_text("honeypot_joinwatch.activity.left_server")
+        )
+        return self._result("complete", entry)
+
+    async def end_departed_test(self, guild, user_id) -> None:
+        """End a test once its member is confirmed gone. Real checks keep their deadline."""
+        async with joinwatch_state.member_lock(self.cog, guild.id, user_id):
+            entry = await joinwatch_state.read_row(self.cog, guild, user_id, "pending_role")
+            if entry is None or not entry.get("test") or entry.get("history_terminal"):
+                return
+            confirmed, member = await self._confirm_membership(guild, user_id)
+            if confirmed and member is None:
+                await self._finish_absent(guild, user_id, entry, "left")
 
     async def _audit(self, member, entry, text, *, role_status=None):
         settings = await self._settings(member.guild)
@@ -1142,6 +1170,7 @@ class JoinwatchVerification:
                 continue
             member = guild.get_member(int(user_id))
             if member is None:
+                await self.end_departed_test(guild, int(user_id))
                 continue
             if entry.get("verification_state") == "release_pending":
                 await self.start(member)

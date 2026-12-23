@@ -261,11 +261,11 @@ async def status(cog, ctx, member) -> None:
     await cog._send_config_dump(ctx, discord_text("honeypot_captcha.commands.member_check"), [(discord_text("honeypot_captcha.commands.current_state"), "\n".join(rows))])
 
 
-async def resolve(cog, ctx, member, reason: str) -> None:
+async def resolve(cog, ctx, member_id: int, reason: str) -> None:
     if not _private(cog, ctx):
         await send_reply(ctx, discord_text("honeypot_captcha.commands.run_this_command_in_a_private_moderator"))
         return
-    result = await cog._joinwatch_verification.release(member, outcome="manual", moderator_id=ctx.author.id, reason=reason)
+    result = await cog._joinwatch_verification.release_id(ctx.guild, member_id, outcome="manual", moderator_id=ctx.author.id, reason=reason)
     messages = {
         "complete": discord_text("honeypot_captcha.commands.the_member_s_check_is_resolved"),
         "complete_restricted": discord_text("honeypot_captcha.commands.the_check_is_resolved_but_an_independent"),
