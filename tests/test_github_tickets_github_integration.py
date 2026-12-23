@@ -321,7 +321,7 @@ class GitHubAppAndSyncTests(unittest.IsolatedAsyncioTestCase):
                         )
                     if method == "DELETE" and "/issues/42/labels/" in url:
                         delete_urls.append(url)
-                        return FakeHTTPResponse(204, None, {})
+                        return FakeHTTPResponse(204, None, {"Date": "Wed, 23 Dec 2026 17:36:45 GMT"})
                     if "/users/" in url:
                         login = url.rsplit("/", 1)[1]
                         kind = {"octocat": "User", "GTNewHorizons": "Organization"}.get(login)
@@ -350,8 +350,11 @@ class GitHubAppAndSyncTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(found.value[0].labels, ("Discord Ticket",))
                 self.assertIn("label%3A%22Discord+Ticket%22", search_urls[0])
 
-                await client.remove_label(
+                removed_at = await client.remove_label(
                     "GTNewHorizons", "GT5-Unofficial", 42, mods.models.TICKET_LABEL
+                )
+                self.assertEqual(
+                    removed_at, datetime(2026, 12, 23, 17, 36, 45, tzinfo=timezone.utc)
                 )
                 self.assertTrue(delete_urls[0].endswith("/issues/42/labels/Discord%20Ticket"))
 
@@ -612,6 +615,7 @@ class GitHubAppAndSyncTests(unittest.IsolatedAsyncioTestCase):
 
             async def remove_label(self, owner, repo, number, label):
                 state["calls"].append(("remove_label", (owner, repo, number, label)))
+                return state["clock"][0]
 
             async def request_team_reviewers(self, owner, repo, number, slugs):
                 state["calls"].append(("request_teams", tuple(slugs)))
@@ -768,6 +772,7 @@ class GitHubAppAndSyncTests(unittest.IsolatedAsyncioTestCase):
                     fin = await coordinator.mark_finished(ticket.ticket_id, actor)
                     self.assertTrue(fin.success)
                     self.assertIsNone(await store.get_active_ticket_by_pr(1, 77, 99))
+                    state["clock"][0] += timedelta(seconds=30)
 
                     await sync_service.poll_labeled_pull_requests_once()
                     self.assertIsNone(await store.get_active_ticket_by_pr(1, 77, 99))
@@ -778,12 +783,17 @@ class GitHubAppAndSyncTests(unittest.IsolatedAsyncioTestCase):
                         state["calls"],
                     )
 
-                    # Short tombstone still blocks stale-index resurrection right after removal.
+                    # A snapshot from before the removal never recreates the ticket.
+                    state["clock"][0] += timedelta(minutes=3)
                     await sync_service.poll_labeled_pull_requests_once()
                     self.assertIsNone(await store.get_active_ticket_by_pr(1, 77, 99))
 
-                    # After the tombstone expires, re-adding Discord Ticket creates a new ticket.
-                    state["clock"][0] += timedelta(minutes=3)
+                    # Relabeling creates a new ticket on the next poll, even seconds after removal.
+                    state["snapshot"] = replace(
+                        state["snapshot"],
+                        updated_at=now + timedelta(seconds=41),
+                        etag='"pr-relabeled"',
+                    )
                     await sync_service.poll_labeled_pull_requests_once()
                     recreated = await store.get_active_ticket_by_pr(1, 77, 99)
                     assert recreated is not None

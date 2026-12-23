@@ -694,14 +694,16 @@ class GitHubAppClient:
         repository: str,
         number: int,
         label: str,
-    ) -> None:
-        await self._installation_request(
+    ) -> datetime:
+        """Remove a label and return GitHub's own time of the removal."""
+        _status, headers, _payload = await self._installation_request(
             "DELETE",
             f"/repos/{quote(owner, safe='')}/{quote(repository, safe='')}/issues/{number}/labels/{quote(label, safe='')}",
             operation="remove label",
             allow_statuses=frozenset({_HTTP_NOT_FOUND}),
             read_json=False,
         )
+        return parsedate_to_datetime(headers["date"]).astimezone(timezone.utc)
 
     async def request_team_reviewers(
         self,
