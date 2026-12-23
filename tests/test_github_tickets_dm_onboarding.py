@@ -1073,3 +1073,51 @@ class GitHubTicketsDMOnboardingTests(unittest.IsolatedAsyncioTestCase):
                 "Pings: Automatic review assignments, PR approvals and change requests",
                 picker_msg.edit.await_args.kwargs["content"],
             )
+
+    async def test_dm_onboarding_intro_with_long_teams_fits_discord_message_limit(self):
+        with _isolated_dm_and_tickets(self.data_path) as (modules, _dm_menu_mod, _discord):
+            now = datetime(2026, 8, 26, 12, 0, tzinfo=timezone.utc)
+            dev = self._make_member(10, "Dev", role_ids=(100,))
+            guild = self._make_guild(1, "Alpha Guild", (dev,))
+            cog, _bot, _support = await self._make_cog(modules, (guild,))
+            cog._participant_roles[1] = frozenset({100})
+            await cog.store.link_verified_github_account(
+                guild_id=1,
+                user_id=10,
+                github_user_id=777,
+                github_username="octocat",
+                updated_at=now,
+            )
+            gh_user = modules.github_app.GitHubUser(777, "octocat")
+            teams = [
+                modules.github_app.GitHubTeam(
+                    idx + 1,
+                    f"team-{idx:02d}",
+                    f"Team-{idx:02d}-" + "x" * 72,
+                )
+                for idx in range(20)
+            ]
+            await cog.store.sync_teams(
+                1,
+                [(team, (gh_user,)) for team in teams],
+                now,
+            )
+            intro = modules.dashboard.catalog_text(
+                "githubtickets.onboarding.dm_intro", guild="Alpha Guild"
+            )
+            dm_channel = SimpleNamespace(id=90)
+            dm_message = SimpleNamespace(id=501, channel=dm_channel, edit=AsyncMock())
+            dm_channel.send = AsyncMock(return_value=dm_message)
+            dashboard = cog._build_dashboard(
+                1,
+                actor_factory=cog._actor_factory_for_guild(1),
+                user_id=10,
+                guild_name="Alpha Guild",
+            )
+            await dashboard.send_dm(dm_channel, 10, intro=intro)
+            content = dm_channel.send.await_args.args[0]
+            self.assertLessEqual(len(content), modules.presentation.DISCORD_MESSAGE_LIMIT)
+            self.assertTrue(content.startswith(f"{intro}\n\n"))
+            self.assertIn("GitHub: `octocat` (verified)", content)
+            self.assertTrue(content.splitlines()[-1].startswith("Pings: "))
+            self.assertIn("...", content)

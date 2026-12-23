@@ -763,6 +763,7 @@ class GitHubTickets(commands.Cog):
             user_id=user_id,
             guild_name=guild_name,
             intro=intro,
+            is_eligible=lambda uid: self._is_eligible_member(guild_id, uid),
         )
 
     async def open_dm_profile_menu(
