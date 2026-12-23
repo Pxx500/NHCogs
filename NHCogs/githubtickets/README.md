@@ -278,7 +278,7 @@ All GitHub writes go through a durable SQLite outbox with automatic retry and ba
 
 The cog polls GitHub and respects rate-limit headers, using conditional requests (`ETag` / `If-None-Match`) for PR state and Issue Timeline checks:
 
-- **Labeled PR discovery (every 30 seconds)**: searches open non-draft PRs with the `Discord Ticket` label in the organization and creates a Discord ticket automatically (using `Automatic` routing when matched review teams exist, direct reviewer pings when linked individual GitHub `requested_reviewers` are present, or no automatic pings otherwise). Requesting a team or user review without the `Discord Ticket` label does not create a ticket.
+- **Labeled PR discovery (every 30 seconds)**: searches open non-draft PRs with the `Discord Ticket` label in the organization and creates a Discord ticket automatically (using `Automatic` routing when matched review teams exist, direct reviewer pings when linked individual GitHub `requested_reviewers` are present, or no automatic pings otherwise). Requesting a team or user review without the `Discord Ticket` label does not create a ticket. Adding the label again after the bot removed it creates a new ticket on the next poll, while outdated GitHub responses from before the removal are ignored.
 - **Active ticket sync (every 30 seconds)**: checks each active ticket's PR snapshot and issue timeline.
   - Closing, merging, converting to draft, or removing the `Discord Ticket` label closes and removes the Discord ticket
   - Title changes and requested review team changes update the Discord ticket message

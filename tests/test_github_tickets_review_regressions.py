@@ -192,6 +192,7 @@ class StatefulGitHubClient:
         self._pop_error("remove_label")
         remaining = tuple(x for x in self.snapshot.labels if x.casefold() != label.casefold())
         self.bump_pr(labels=remaining)
+        return self.snapshot.updated_at
 
     async def request_team_reviewers(self, owner, repo, number, slugs):
         del owner, repo, number

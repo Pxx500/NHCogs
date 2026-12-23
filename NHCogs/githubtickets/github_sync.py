@@ -45,7 +45,6 @@ _OUTBOX_ALERT_ATTEMPT = 8
 _OUTBOX_BASE_BACKOFF_SECONDS = 5.0
 _OUTBOX_MAX_BACKOFF_SECONDS = 300.0
 _OUTBOX_RATE_LIMIT_FLOOR_SECONDS = 60.0
-_REMOVE_LABEL_TOMBSTONE_SECONDS = 120.0
 _MAX_NOTIFIED_REVIEW_IDS = 200
 _CLAIMING_REVIEW_STATES = frozenset({"approved", "changes_requested"})
 _REVIEW_ACTIVITY_PRIORITY = {
@@ -442,7 +441,7 @@ class GitHubSyncService:
 
         self._search_etag: str | None = None
         self._outbox_generation = 0
-        self._recently_removed_labels: dict[tuple[int, int, int], datetime] = {}
+        self._label_removed_at: dict[tuple[int, int, int], datetime] = {}
         self._pr_sync_locks: weakref.WeakValueDictionary[
             tuple[int, int, int], asyncio.Lock
         ] = weakref.WeakValueDictionary()
@@ -484,21 +483,16 @@ class GitHubSyncService:
     def wake_outbox(self) -> None:
         self._outbox_wake.set()
 
-    def _is_recently_removed_label(
-        self,
-        guild_id: int,
-        repository_id: int,
-        pr_number: int,
-        now: datetime,
-    ) -> bool:
-        expired = [
-            key
-            for key, expires_at in self._recently_removed_labels.items()
-            if expires_at <= now
-        ]
-        for key in expired:
-            self._recently_removed_labels.pop(key, None)
-        return (guild_id, repository_id, pr_number) in self._recently_removed_labels
+    def _predates_label_removal(self, guild_id: int, snapshot: PullRequestSnapshot) -> bool:
+        """Return whether GitHub served a snapshot from before the bot removed the label.
+
+        Relabeling advances ``updated_at``, so a labeled snapshot that is not older than
+        the removal is a new request for a ticket. Both times come from GitHub.
+        """
+        removed_at = self._label_removed_at.get(
+            (guild_id, snapshot.repository_id, snapshot.pr_number)
+        )
+        return removed_at is not None and snapshot.updated_at < removed_at
 
     # ------------------------------------------------------------------
     # Team Reconciliation
@@ -587,7 +581,12 @@ class GitHubSyncService:
         if item.operation is GitHubOutboxOperation.ADD_LABEL:
             await self._client.add_label(owner, repo, item.pr_number, str(payload))
         elif item.operation is GitHubOutboxOperation.REMOVE_LABEL:
-            await self._client.remove_label(owner, repo, item.pr_number, str(payload))
+            removed_at = await self._client.remove_label(
+                owner, repo, item.pr_number, str(payload)
+            )
+            self._label_removed_at[
+                (item.guild_id, item.repository_id, item.pr_number)
+            ] = removed_at
         elif item.operation is GitHubOutboxOperation.REQUEST_TEAMS:
             slugs = [str(slug) for slug in payload] if isinstance(payload, list) else []
             await self._client.request_team_reviewers(owner, repo, item.pr_number, slugs)
@@ -633,13 +632,6 @@ class GitHubSyncService:
             )
             await self._store.mark_outbox_failed(item.outbox_id, now)
         else:
-            key = (item.guild_id, item.repository_id, item.pr_number)
-            if item.operation is GitHubOutboxOperation.REMOVE_LABEL:
-                self._recently_removed_labels[key] = now + timedelta(
-                    seconds=_REMOVE_LABEL_TOMBSTONE_SECONDS
-                )
-            elif item.operation is GitHubOutboxOperation.ADD_LABEL:
-                self._recently_removed_labels.pop(key, None)
             await self._store.complete_outbox(item.outbox_id)
             self._outbox_generation += 1
 
@@ -811,7 +803,6 @@ class GitHubSyncService:
         snapshot: PullRequestSnapshot,
     ) -> bool:
         async with self._pr_sync_lock(guild_id, snapshot.repository_id, snapshot.pr_number):
-            now = self._clock()
             if (
                 await self._store.get_active_ticket_by_pr(
                     guild_id, snapshot.repository_id, snapshot.pr_number
@@ -819,8 +810,8 @@ class GitHubSyncService:
                 is not None
             ):
                 return True
-            if self._is_recently_removed_label(
-                guild_id, snapshot.repository_id, snapshot.pr_number, now
+            if self._predates_label_removal(
+                guild_id, snapshot
             ) or await self._store.has_pending_outbox(
                 guild_id,
                 snapshot.repository_id,
