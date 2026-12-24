@@ -37,6 +37,7 @@ from ..command_overview import send_group_overview
 from ..operational_errors import OperationalFailure
 from ..operational_support import NHMISC_CONFIG_IDENTIFIER, OperationalSupport
 from ..ranked_donut_chart import OTHER_COLOR, SERIES_COLORS, render_ranked_donut_chart
+from ..role_hierarchy import require_role_below_member
 from .achievement_definitions import (
     SOLO_GATER_DEFINITION,
     SOLO_GATER_KEY,
@@ -3385,6 +3386,7 @@ class NHMisc(commands.Cog):
             raise commands.UserFeedbackCheckFailure(
                 discord_text('nhmisc_achievements.gate_progression_roles_cannot_be_bound_as')
             )
+        await require_role_below_member(self.bot, ctx.guild, ctx.author, role)
         definitions = await self._achievement_store.list_definitions(ctx.guild.id)
         if any(definition.role_id == role.id for definition in definitions):
             raise commands.UserFeedbackCheckFailure(
@@ -3562,6 +3564,18 @@ class NHMisc(commands.Cog):
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
+        # The moderator's roles can change while the review is open
+        try:
+            await require_role_below_member(
+                self.bot, interaction.guild, interaction.user, view.role
+            )
+        except commands.UserFeedbackCheckFailure as error:
+            await interaction.edit_original_response(
+                embed=view.render_embed(notice=str(error)),
+                view=view,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
         result = await self._achievement_store.bind_role(
             interaction.guild.id,
             selected.key,
@@ -3648,6 +3662,7 @@ class NHMisc(commands.Cog):
             raise commands.UserFeedbackCheckFailure(
                 discord_text('nhmisc_achievements.gate_progression_roles_cannot_be_bound_as')
             )
+        await require_role_below_member(self.bot, ctx.guild, ctx.author, new_role)
         definitions = await self._achievement_store.list_definitions(ctx.guild.id)
         definition = next(
             (
@@ -3762,6 +3777,18 @@ class NHMisc(commands.Cog):
             )
             return
 
+        # The moderator's roles can change while the review is open
+        try:
+            await require_role_below_member(
+                self.bot, interaction.guild, interaction.user, view.new_role
+            )
+        except commands.UserFeedbackCheckFailure as error:
+            await interaction.edit_original_response(
+                embed=view.render_embed(notice=str(error)),
+                view=view,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
         replacement_holder_ids = tuple(
             sorted(set(view.old_holder_ids) | set(view.new_holder_ids))
         )
@@ -6396,6 +6423,7 @@ class NHMisc(commands.Cog):
             raise commands.UserFeedbackCheckFailure(
                 discord_text('nhmisc.i_cannot_restore_that_role_check_manage')
             )
+        await require_role_below_member(self.bot, ctx.guild, ctx.author, discord_role)
 
         added = await self._sticky_roles.add_sticky_role(ctx.guild.id, role_id)
         if added:
@@ -8383,7 +8411,7 @@ class NHMisc(commands.Cog):
                 return
             if command == "change" and argument:
                 await self._handle_sticky_role_db_change(
-                    channel, guild, role_id, argument
+                    channel, message.author, role_id, argument
                 )
                 return
 
@@ -8416,14 +8444,11 @@ class NHMisc(commands.Cog):
     async def _handle_sticky_role_db_change(
         self,
         channel: discord.abc.Messageable,
-        guild: discord.Guild,
+        moderator: discord.Member,
         old_role_id: int,
         role_argument: str,
     ) -> None:
-        if not role_argument:
-            await for_bot(self.bot).send_message(Priority.REPLY, channel, discord_text('nhmisc.missing_replacement_role_no_changes_made'))
-            return
-
+        guild = moderator.guild
         try:
             new_role_id = self._parse_role_id(role_argument)
         except commands.UserFeedbackCheckFailure as exc:
@@ -8445,6 +8470,11 @@ class NHMisc(commands.Cog):
             await for_bot(self.bot).send_message(Priority.REPLY, channel,
                 discord_text('nhmisc.i_cannot_restore_the_replacement_role_check')
             )
+            return
+        try:
+            await require_role_below_member(self.bot, guild, moderator, new_role)
+        except commands.UserFeedbackCheckFailure as exc:
+            await for_bot(self.bot).send_message(Priority.REPLY, channel, discord_text('nhmisc.no_changes_were_made', exc=exc))
             return
 
         config_moved, old_rows_removed, new_rows_inserted = await self._sticky_roles.replace_sticky_role(

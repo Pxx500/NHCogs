@@ -456,6 +456,7 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
             list_definitions=mock.AsyncMock(return_value=(definition,)),
         )
         cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = SimpleNamespace()
         cog._achievement_store = store
         cog._role_analytics_users_with_roles = mock.AsyncMock(
             return_value=((10, 11),)
@@ -463,7 +464,7 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
         role = SimpleNamespace(id=123, mention="<@&123>")
         ctx = SimpleNamespace(
             bot=SimpleNamespace(),
-            guild=SimpleNamespace(id=1),
+            guild=SimpleNamespace(id=1, owner_id=99),
             author=SimpleNamespace(id=99),
             send=mock.AsyncMock(return_value=SimpleNamespace()),
         )
@@ -1056,6 +1057,7 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
         )
         result = SimpleNamespace(definition=definition, imported_count=2)
         cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = SimpleNamespace()
         cog._achievement_store = SimpleNamespace(
             list_definitions=mock.AsyncMock(return_value=(definition,)),
             bind_role=mock.AsyncMock(return_value=result),
@@ -1065,7 +1067,7 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
         )
         cog._reconcile_achievement_roles_for_guild = mock.AsyncMock()
         cog._send_moderation_log = mock.AsyncMock(return_value=True)
-        guild = SimpleNamespace(id=1)
+        guild = SimpleNamespace(id=1, owner_id=99)
         interaction = self._interaction(guild)
         view = SimpleNamespace(
             selected_key="all_quests",
@@ -1161,9 +1163,10 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
             projected_users_for_boolean=mock.AsyncMock(return_value=(20, 21)),
             replace_role=mock.AsyncMock(),
         )
-        guild = SimpleNamespace(id=1)
+        guild = SimpleNamespace(id=1, owner_id=3)
         author = SimpleNamespace(id=3)
         cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = SimpleNamespace()
         cog._achievement_store = store
         cog._role_analytics_users_with_roles = mock.AsyncMock(
             return_value=((10, 20), (20, 30))
@@ -1260,6 +1263,7 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
                 }
                 guild = SimpleNamespace(
                     id=1,
+                    owner_id=99,
                     get_member={10: members[10], 11: members[11]}.get,
                     get_role=roles.get,
                     fetch_member=mock.AsyncMock(return_value=members[12]),
@@ -1434,11 +1438,12 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
             replace_role=mock.AsyncMock(side_effect=LookupError("not bound")),
         )
         cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = SimpleNamespace()
         cog._achievement_store = store
         cog._role_analytics_users_with_roles = mock.AsyncMock(
             return_value=((10,), ())
         )
-        guild = SimpleNamespace(id=1, get_role=roles.get)
+        guild = SimpleNamespace(id=1, owner_id=99, get_role=roles.get)
         interaction = self._interaction(guild)
         view = SimpleNamespace(
             definition=definition,
@@ -1476,6 +1481,7 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
         member = SimpleNamespace(id=10)
         guild = SimpleNamespace(
             id=1,
+            owner_id=99,
             get_member=lambda user_id: member if user_id == 10 else None,
             get_role=lambda role_id: SimpleNamespace(id=role_id),
             fetch_member=mock.AsyncMock(),

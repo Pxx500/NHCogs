@@ -227,9 +227,9 @@ Use the mute settings in a private channel. The bot needs Manage Roles to create
 | --- | --- |
 | `[p]nhmod mute` | Show the server mute role, voice ban role, default mute duration, and settings commands |
 | `[p]nhmod mute role` | Show the current server mute role |
-| `[p]nhmod mute role <role>` | Select the server mute role |
+| `[p]nhmod mute role <role>` | Select the server mute role. It must be below your highest role, unless you own the server or the bot |
 | `[p]nhmod mute voicerole` | Show the current voice ban role |
-| `[p]nhmod mute voicerole <role\|clear>` | Select or clear the voice ban role |
+| `[p]nhmod mute voicerole <role\|clear>` | Select or clear the voice ban role, with the same limit |
 | `[p]nhmod mute voicereplies` | Show the numbered voice ban replies or the default `User banned from voice` |
 | `[p]nhmod mute voicereplies add <text>` | Add a voice ban reply of up to 1,024 characters |
 | `[p]nhmod mute voicereplies remove <number>` | Remove a reply by number. Removing the last reply restores the default |

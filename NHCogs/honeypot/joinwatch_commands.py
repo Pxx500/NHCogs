@@ -23,6 +23,7 @@ from ..gateway_capabilities import (
     complete_guild_members,
     describe_incomplete_member_cache,
 )
+from ..role_hierarchy import require_role_below_member
 from . import joinwatch_publication, joinwatch_state
 from .captcha_commands import check_configuration
 from .joinwatch_groups import (
@@ -157,6 +158,7 @@ async def joinwatch_autorole_role(
         role_permission_error = cog._missing_role_assignment_permission(ctx.guild, role)
         if role_permission_error is not None:
             raise commands.UserFeedbackCheckFailure(role_permission_error)
+        await require_role_below_member(cog.bot, ctx.guild, ctx.author, role)
         await cog.config.guild(ctx.guild).joinwatch_auto_role_id.set(role.id)
         await send_reply(ctx, discord_text("honeypot_joinwatch.commands.joinwatch_auto_role_set_to_2", role_mention=role.mention))
 

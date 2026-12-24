@@ -366,6 +366,8 @@ without proof. Unbinding stops role tracking without removing the role or achiev
 history. Replacing a binding opens a review with two choices: move current holders from
 the old role to the new role, or keep the old role and add the new role. Both choices keep
 existing achievement history and import current holders of the new role.
+The bound or new role must be below your highest role. The server owner and bot owners can
+choose any role the bot can assign.
 Deleting a bound Discord role automatically stops tracking it without deleting awards.
 `achievement rename` changes only the display name; the key and existing awards stay
 unchanged. `achievement delete` (or `achievement del`) requires an unbound, non-system
@@ -414,7 +416,8 @@ in NHModeration removes its manual configuration and preserves saved member assi
 ```
 
 Marks a role as sticky. The role must exist on the server and the bot must be able to
-assign it.
+assign it. It must also be below your highest role, unless you own the server or the bot.
+The same applies to a replacement chosen with `change`.
 
 ```ini
 [p]nhmisc stickyroles remove @Role

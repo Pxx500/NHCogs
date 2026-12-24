@@ -27,6 +27,8 @@ The bot needs View Channel, Send Messages, Embed Links, and Manage Messages wher
 
 Honeypot's kicks, bans, role mutes and kick-avoidance warnings use NHModeration. Activate NHModeration's case store for the server before enabling these actions. Configure the shared mute role with `[p]nhmod mute role` to enable manual and GIF detector mutes. The temporary review containment role set with `[p]honeypot punishment mute_role` is separate. Run `[p]honeypot doctor` to check availability and role configuration.
 
+A role that the bot assigns can only be chosen by someone whose highest role is above it. The server owner and bot owners can choose any role the bot can assign.
+
 Manual punishments still require private evidence to be saved before the source message is deleted or the punishment is applied. When the automated kick-avoidance warning option is enabled, a confirmed departure before the kick records a zero-point warning instead of a successful kick. JoinWatch stores the resulting NHModeration case number on its incident.
 
 Enable the privileged Server Members and Message Content intents. Configure technical error reporting through the shared `[p]nhcogs errors` commands in the [shared README](../README.md).
@@ -123,10 +125,10 @@ Groups: `[p]honeypot review`, `[p]honeypot evidence`, `[p]honeypot punishment`, 
 | `[p]honeypot review toggle [true\|false]` | Route detections to review |
 | `[p]honeypot review channel [channel\|clear]` | Review destination |
 | `[p]honeypot review kick_fail_warn [false\|true\|manual]` | Missing kick-target warning: false, true, manual |
-| `[p]honeypot punishment mute_role [role\|clear]` | Temporary review containment role |
+| `[p]honeypot punishment mute_role [role\|clear]` | Temporary review containment role. It must be below your highest role |
 | `[p]honeypot evidence status` | Show manual evidence settings |
 | `[p]honeypot evidence channel [channel\|clear]` | Private evidence destination |
-| `[p]honeypot punishment role-nt add <role> <channel> [channels...]` | Assign source channels to a Role n't |
+| `[p]honeypot punishment role-nt add <role> <channel> [channels...]` | Assign source channels to a Role n't. The role must be below your highest role |
 | `[p]honeypot punishment role-nt remove-channel <role> <channel> [channels...]` | Remove source channels from a Role n't |
 | `[p]honeypot punishment role-nt notification <role> [channel]` | Show or set its notification destination |
 | `[p]honeypot punishment role-nt notification-clear <role>` | Restore source-channel notifications |
@@ -148,7 +150,7 @@ Groups: `[p]honeypot joinwatch`, `[p]honeypot joinwatch alert`, `[p]honeypot joi
 | `[p]honeypot joinwatch channel [channel\|clear]` | Alert destination |
 | `[p]honeypot joinwatch max_age [hours]` | Account-age limit, 1–1000000 hours |
 | `[p]honeypot joinwatch autorole toggle [true\|false]` | Enable temporary role assignment |
-| `[p]honeypot joinwatch autorole role [role\|clear]` | Temporary role |
+| `[p]honeypot joinwatch autorole role [role\|clear]` | Temporary role. It must be below your highest role |
 | `[p]honeypot joinwatch autorole timer [minutes]` | Time until escalation, 1–10080 minutes |
 | `[p]honeypot joinwatch autorole action [none\|kick\|ban]` | Timer action: none, kick, ban |
 | `[p]honeypot joinwatch bantimers` | Privately list timers, active CAPTCHA tests and untimed role holders |
