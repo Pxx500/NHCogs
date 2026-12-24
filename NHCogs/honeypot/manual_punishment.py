@@ -32,6 +32,8 @@ from .settings import (
 
 log = logging.getLogger("red.Honeypot")
 UNKNOWN_INTERACTION_CODE = 10062
+UNKNOWN_MESSAGE_CODE = 10008
+MAX_CLAIMED_MESSAGES = 1024
 MAX_MUTE_SECONDS = 28 * 24 * 60 * 60
 PREVIEW_LENGTH = 1200
 MAX_REASON_LENGTH = publication.MAX_REASON_LENGTH
@@ -303,6 +305,7 @@ class ManualPunishmentController:
         self.context_menu.guild_only = True
         self.context_menu.add_check(interaction_allowed)
         self._registered = False
+        self._claimed: dict[int, None] = {}
 
     def register(self) -> None:
         command_type = discord.AppCommandType.message
@@ -579,6 +582,15 @@ class ManualPunishmentController:
             return None, discord_text("honeypot_manual_punishment.commands_and_controls.the_source_author_is_protected_from_moderation")
         return member, None
 
+    def _claim(self, message_id: int) -> bool:
+        """Let one punishment run per message. A failed deletion can't tell authors and moderators apart."""
+        if message_id in self._claimed:
+            return False
+        self._claimed[message_id] = None
+        if len(self._claimed) > MAX_CLAIMED_MESSAGES:
+            self._claimed.pop(next(iter(self._claimed)))
+        return True
+
     async def execute(
         self,
         interaction: Any,
@@ -599,6 +611,13 @@ class ManualPunishmentController:
         prepared = await self._prepare(interaction, source_message, selection)
         if prepared is None:
             return
+        if selection.has_punishment and not self._claim(source_message.id):
+            await for_bot(self.cog.bot).run_interaction_reply(
+                interaction.followup.send,
+                discord_text("honeypot_manual_punishment.commands_and_controls.another_action_covers_this_message"),
+                ephemeral=True,
+            )
+            return
         role_names = tuple(role.name for role, _entry in prepared.roles)
         try:
             audit = await publication.create_private_audit(
@@ -612,34 +631,41 @@ class ManualPunishmentController:
                 role_names=role_names,
             )
         except (discord.HTTPException, OSError):
+            if selection.has_punishment:
+                self._claimed.pop(source_message.id, None)
             await for_bot(self.cog.bot).run_interaction_reply(interaction.followup.send,
                 discord_text("honeypot_manual_punishment.commands_and_controls.the_private_audit_could_not_be_created"),
                 ephemeral=True,
             )
             return
 
+        source_deletion = discord_text("honeypot_manual_punishment.commands_and_controls.completed")
         try:
             await for_bot(self.cog.bot).delete_message(
                 Priority.ENFORCEMENT, source_message, reason=DeletionReason.MODERATOR,
             )
-        except discord.HTTPException:
-            await self._finalize_audit(
-                source_message,
-                interaction.user,
-                selection,
-                audit,
-                reason=reason,
-                mute_duration_label=mute_duration_label,
-                role_names=role_names,
-                source_deletion=discord_text("honeypot_manual_punishment.commands_and_controls.failed_2"),
-                outcomes=(),
-                notification_result=None,
-            )
-            await for_bot(self.cog.bot).run_interaction_reply(interaction.followup.send,
-                discord_text("honeypot_manual_punishment.commands_and_controls.the_private_audit_was_created_but_the", primary_jump_url=audit.primary.jump_url),
-                ephemeral=True,
-            )
-            return
+        except discord.HTTPException as error:
+            if getattr(error, "code", None) != UNKNOWN_MESSAGE_CODE:
+                if selection.has_punishment:
+                    self._claimed.pop(source_message.id, None)
+                await self._finalize_audit(
+                    source_message,
+                    interaction.user,
+                    selection,
+                    audit,
+                    reason=reason,
+                    mute_duration_label=mute_duration_label,
+                    role_names=role_names,
+                    source_deletion=discord_text("honeypot_manual_punishment.commands_and_controls.failed_2"),
+                    outcomes=(),
+                    notification_result=None,
+                )
+                await for_bot(self.cog.bot).run_interaction_reply(interaction.followup.send,
+                    discord_text("honeypot_manual_punishment.commands_and_controls.the_private_audit_was_created_but_the", primary_jump_url=audit.primary.jump_url),
+                    ephemeral=True,
+                )
+                return
+            source_deletion = discord_text("honeypot_manual_punishment.commands_and_controls.already_deleted")
 
         outcomes = await self._execute_punishments(
             source_message,
@@ -658,7 +684,7 @@ class ManualPunishmentController:
             reason=reason,
             mute_duration_label=mute_duration_label,
             role_names=role_names,
-            source_deletion=discord_text("honeypot_manual_punishment.commands_and_controls.completed"),
+            source_deletion=source_deletion,
             outcomes=outcomes,
             notification_result=None,
         )
@@ -688,7 +714,7 @@ class ManualPunishmentController:
                 reason=reason,
                 mute_duration_label=mute_duration_label,
                 role_names=role_names,
-                source_deletion=discord_text("honeypot_manual_punishment.commands_and_controls.completed"),
+                source_deletion=source_deletion,
                 outcomes=outcomes,
                 notification_result=notification_result,
             )
