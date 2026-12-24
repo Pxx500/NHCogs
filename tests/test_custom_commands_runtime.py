@@ -327,7 +327,7 @@ class CustomCommandInvocationTests(unittest.IsolatedAsyncioTestCase):
         parser = mock.Mock(signature="<member>")
         parser.invoke = mock.AsyncMock(side_effect=[runtime.commands.UserInputError("missing"), None, None])
         with (mock.patch.object(runtime.commands, "command", return_value=lambda callback: parser),
-              mock.patch.object(runtime.time, "monotonic", side_effect=[1000, 1000, 1010, 1010])):
+              mock.patch.object(runtime.time, "monotonic", side_effect=[1000, 1000, 1000, 1010, 1010, 1010])):
             await engine.handle_message(message)
             ctx.send.assert_awaited_once_with(
                 "missing\nUsage: !weighted <member>", allowed_mentions=mock.sentinel.no_mentions,
@@ -337,6 +337,38 @@ class CustomCommandInvocationTests(unittest.IsolatedAsyncioTestCase):
             await engine.handle_message(message)
             ctx.send.assert_awaited_with("Try again in 50 seconds", allowed_mentions=mock.sentinel.no_mentions)
         store.record_usage.assert_awaited_once()
+
+    async def test_prefix_argument_errors_are_clipped_and_do_not_flood_the_channel(self):
+        ctx, message = self.invocation_context()
+        ctx.interaction = None
+        ctx.clean_prefix = "!"
+        bot = SimpleNamespace(get_context=mock.AsyncMock(return_value=ctx), can_run=mock.AsyncMock(return_value=True),
+                              message_eligible_as_command=mock.AsyncMock(return_value=True))
+        store = SimpleNamespace(get=mock.AsyncMock(return_value=command_with_weights(100)), record_usage=mock.AsyncMock())
+        engine = runtime.CustomCommandRuntime(bot, store, mock.Mock(), logger=mock.Mock())
+        parser = mock.Mock(signature="<member>")
+        parser.invoke = mock.AsyncMock(side_effect=runtime.commands.UserInputError("x" * 2000))
+        now = 1000
+        with (mock.patch.object(runtime.commands, "command", return_value=lambda callback: parser),
+              mock.patch.object(runtime.time, "monotonic", side_effect=lambda: now)):
+            await asyncio.gather(*(engine.handle_message(message) for _ in range(5)))
+            ctx.send.assert_awaited_once()
+            content = ctx.send.await_args.args[0]
+            self.assertLess(len(content), 2000)
+            self.assertTrue(content.endswith("…\nUsage: !weighted <member>"))
+            now = 1005
+            await engine.handle_message(message)
+            self.assertEqual(ctx.send.await_count, 2)
+            # A corrected command runs without waiting for the feedback limit
+            parser.invoke.side_effect = None
+            await engine.handle_message(message)
+            ctx.send.assert_awaited_with(content="response 0")
+
+    async def test_long_prefix_response_uses_a_layout(self):
+        ctx, _ = self.invocation_context()
+        ctx.interaction = None
+        await runtime.CustomCommandRuntime._deliver_response(ctx, "long", "a" * 2001, None)
+        ctx.send.await_args.kwargs["view"].add_item.assert_called_once_with("a" * 2001)
 
     async def test_prefix_permission_denial_stays_silent(self):
         ctx, message = self.invocation_context()

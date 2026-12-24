@@ -27,6 +27,8 @@ from .catalog import MAX_RESPONSE_LENGTH, CustomCommand, CustomCommandCatalog, C
 
 MIN_PREFIX_MESSAGE_LENGTH = 2
 INVOCATION_CHANNEL_COOLDOWN_SECONDS = 5
+# Discord.py errors can quote the whole invalid argument
+MAX_ARGUMENT_ERROR_LENGTH = 500
 
 
 class RuntimeArgumentError(ValueError):
@@ -308,12 +310,15 @@ class CustomCommandRuntime:
                 raise commands.CheckFailure()
             await fake_command.invoke(ctx)
         except commands.UserInputError as error:
+            clipped = str(error)
+            if len(clipped) > MAX_ARGUMENT_ERROR_LENGTH:
+                clipped = clipped[: MAX_ARGUMENT_ERROR_LENGTH - 1] + "…"
             prefix = "/cc " if ctx.interaction is not None else ctx.clean_prefix
             await self._send_feedback(
                 ctx,
                 msg(
                     "custom_commands.runtime.usage",
-                    error=error,
+                    error=clipped,
                     invocation=f"{prefix}{ctx.invoked_with}",
                     signature=fake_command.signature,
                 ),
@@ -386,6 +391,12 @@ class CustomCommandRuntime:
 
     async def _send_feedback(self, ctx, content: str) -> None:
         if ctx.interaction is None:
+            # Separate from the invocation cooldown so a corrected command can run immediately
+            key = (ctx.invoked_with, ctx.guild.id, "feedback_channel", ctx.channel.id)
+            now = time.monotonic()
+            if self._cooldown_deadlines.get(key, 0.0) > now:
+                return
+            self._cooldown_deadlines[key] = now + INVOCATION_CHANNEL_COOLDOWN_SECONDS
             await send_reply(ctx, content, allowed_mentions=discord.AllowedMentions.none())
         else:
             await self.send_private_feedback(ctx.interaction, content)

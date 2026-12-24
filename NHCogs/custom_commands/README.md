@@ -10,7 +10,7 @@ alias.
 `[p]lookup copper pipe`. It uses the same access rules, cooldowns and usage statistics as `/cc`.
 If an argument is missing or invalid, the bot replies in the channel with the syntax,
 without consuming the cooldown. Repeating a command in the same channel within 5 seconds
-gets no reply. Names are lowercase and must match exactly. Use `/cc` to browse, search or ping a member.
+gets no reply. Syntax and cooldown replies for a command appear at most once every 5 seconds per channel. Names are lowercase and must match exactly. Use `/cc` to browse, search or ping a member.
 
 ## Slash command
 
