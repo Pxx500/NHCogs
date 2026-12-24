@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import asyncio
 import unittest
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from importlib import import_module
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import mock
+
+import aiohttp
 
 from tests.harness import _isolated_honeypot_modules
 
@@ -659,7 +663,8 @@ class ManualPunishmentControllerTests(unittest.IsolatedAsyncioTestCase):
                     [500, 501],
                 )
 
-    async def test_kick_delegates_to_the_central_manual_action_path(self):
+    @contextmanager
+    def _kick_environment(self):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)):
                 module = import_module("NHCogs.honeypot.manual_punishment")
@@ -719,40 +724,105 @@ class ManualPunishmentControllerTests(unittest.IsolatedAsyncioTestCase):
                     permissions=SimpleNamespace(manage_messages=True),
                     followup=SimpleNamespace(send=mock.AsyncMock()),
                 )
-                controller = module.ManualPunishmentController(cog)
-                calls = mock.Mock()
-                calls.attach_mock(module.publication.create_private_audit, "evidence")
-                calls.attach_mock(source.delete, "delete")
-                calls.attach_mock(cog._execute_action, "kick")
-                selection = module.PunishmentSelection(
-                    capture_evidence=False, member_action=module.MemberAction.KICK,
-                )
-                await controller.execute(
-                    interaction,
-                    source,
-                    selection,
-                    reason="repeated abuse",
-                    mute_duration_label=None,
-                    mute_duration_seconds=None,
-                )
+                yield module, cog, source, target, interaction
 
-                action_call = cog._execute_action.await_args
-                self.assertEqual(action_call.kwargs["action"], "kick")
-                self.assertEqual(action_call.kwargs["reason"], "repeated abuse")
-                self.assertEqual(action_call.kwargs["moderator"], moderator)
-                self.assertEqual(action_call.kwargs["request_id"], f"honeypot:manual:{source.id}:kick:{target.id}")
-                module.publication.publish_public_result.assert_awaited_once()
-                self.assertEqual([call[0] for call in calls.mock_calls], ["evidence", "delete", "kick"])
+    async def test_kick_delegates_to_the_central_manual_action_path(self):
+        with self._kick_environment() as kick:
+            module, cog, source, target, interaction = kick
+            controller = module.ManualPunishmentController(cog)
+            calls = mock.Mock()
+            calls.attach_mock(module.publication.create_private_audit, "evidence")
+            calls.attach_mock(source.delete, "delete")
+            calls.attach_mock(cog._execute_action, "kick")
+            selection = module.PunishmentSelection(
+                capture_evidence=False, member_action=module.MemberAction.KICK,
+            )
+            await controller.execute(
+                interaction,
+                source,
+                selection,
+                reason="repeated abuse",
+                mute_duration_label=None,
+                mute_duration_seconds=None,
+            )
 
-                source.delete.reset_mock()
-                cog._execute_action.reset_mock()
-                module.publication.create_private_audit.side_effect = OSError("private evidence could not be saved")
+            action_call = cog._execute_action.await_args
+            self.assertEqual(action_call.kwargs["action"], "kick")
+            self.assertEqual(action_call.kwargs["reason"], "repeated abuse")
+            self.assertEqual(action_call.kwargs["moderator"], interaction.user)
+            self.assertEqual(action_call.kwargs["request_id"], f"honeypot:manual:{source.id}:kick:{target.id}")
+            module.publication.publish_public_result.assert_awaited_once()
+            self.assertEqual([call[0] for call in calls.mock_calls], ["evidence", "delete", "kick"])
+
+    async def test_deleted_messages_are_punished_once_and_failures_allow_a_retry(self):
+        with self._kick_environment() as (module, cog, source, _, interaction):
+            controller = module.ManualPunishmentController(cog)
+            selection = module.PunishmentSelection(
+                capture_evidence=False, member_action=module.MemberAction.KICK,
+            )
+
+            async def execute(chosen=selection):
                 await controller.execute(
-                    interaction, source, selection, reason="repeated abuse",
+                    interaction, source, chosen, reason="repeated abuse",
                     mute_duration_label=None, mute_duration_seconds=None,
                 )
-                source.delete.assert_not_awaited()
+
+            def deletion_error(code):
+                error = module.discord.HTTPException()
+                error.code = code
+                return error
+
+            def reset():
+                source.delete.reset_mock()
+                cog._execute_action.reset_mock()
+                module.publication.create_private_audit.reset_mock()
+                module.publication.publish_public_result.reset_mock()
+
+            await execute()
+            # A second moderator can't punish the same message again
+            reset()
+            source.delete.side_effect = deletion_error(10008)
+            await execute()
+            module.publication.create_private_audit.assert_not_awaited()
+            cog._execute_action.assert_not_awaited()
+
+            # Failing to save evidence for it doesn't reopen it either
+            source.delete.side_effect = deletion_error(50013)
+            await execute(module.PunishmentSelection(capture_evidence=True))
+            await execute()
+            cog._execute_action.assert_not_awaited()
+
+            reset()
+            source.id += 1
+            module.publication.create_private_audit.side_effect = OSError("private evidence could not be saved")
+            await execute()
+            source.delete.assert_not_awaited()
+            cog._execute_action.assert_not_awaited()
+
+            # Failed evidence and failed deletion both leave the message available for a retry
+            module.publication.create_private_audit.side_effect = None
+            source.delete.side_effect = deletion_error(50013)
+            await execute()
+            source.delete.assert_awaited_once()
+            cog._execute_action.assert_not_awaited()
+
+            for failure in (aiohttp.ServerDisconnectedError(), ConnectionResetError()):
+                source.delete.side_effect = failure
+                await execute()
                 cog._execute_action.assert_not_awaited()
+            source.delete.side_effect = asyncio.CancelledError()
+            with self.assertRaises(asyncio.CancelledError):
+                await execute()
+
+            # The author deleted the message, so the punishment still applies, but only once
+            reset()
+            source.delete.side_effect = deletion_error(10008)
+            await asyncio.gather(execute(), execute())
+            cog._execute_action.assert_awaited_once()
+            module.publication.publish_public_result.assert_awaited_once()
+            self.assertEqual(
+                module.publication.finalize_private_audit.await_args.kwargs["source_deletion"], "Already deleted",
+            )
 
     async def test_manual_mute_delegates_to_case_service_with_moderator_and_expiry(self):
         with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)):
