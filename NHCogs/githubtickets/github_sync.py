@@ -33,6 +33,8 @@ from .models import (
     ReviewStatus,
     ReviewTeam,
     RoutingMode,
+    SkippedPing,
+    SkippedPingReason,
     Ticket,
     TicketState,
 )
@@ -41,6 +43,7 @@ from .presentation import (
     pr_push_activity_notification,
     pr_rereview_activity_notification,
     pr_review_activity_notification,
+    pr_review_request_notification,
 )
 from .projection import ProjectionNotFound
 from .pushes import Push, classify_push
@@ -365,13 +368,51 @@ def _is_self_review(
 ) -> bool:
     if event.actor is None:
         return False
-    if ticket.github_author_id is not None and event.actor.user_id == ticket.github_author_id:
+    if _is_pr_author(
+        event.actor,
+        github_author_id=ticket.github_author_id,
+        github_author_login=ticket.github_author_login,
+    ):
         return True
     return (
         author_profile is not None
         and author_profile.github_user_id is not None
         and event.actor.user_id == author_profile.github_user_id
     )
+
+
+def _requested_users(snapshot: PullRequestSnapshot) -> tuple[tuple[int, str], ...]:
+    return tuple(
+        (user.user_id, user.login) for user in snapshot.requested_reviewers if not user.is_bot
+    )
+
+
+def _review_ping_target(
+    ticket: Ticket, author: Profile | None, review_state: str
+) -> int | SkippedPing | None:
+    if author is None:
+        login = ticket.github_author_login
+        return SkippedPing(login, SkippedPingReason.UNKNOWN_USER) if login else None
+    enabled = (
+        author.notify_pr_reviews
+        if review_state in ("approved", "changes_requested")
+        else author.notify_pr_review_comments
+    )
+    return _ping_target(author, enabled=enabled)
+
+
+def _push_ping_target(reviewer: Profile | None) -> int | SkippedPing | None:
+    if reviewer is None:
+        return None
+    return _ping_target(reviewer, enabled=reviewer.notify_author_pushes)
+
+
+def _ping_target(profile: Profile, *, enabled: bool) -> int | SkippedPing | None:
+    if enabled:
+        return profile.user_id
+    if not profile.github_username:
+        return None
+    return SkippedPing(profile.github_username, SkippedPingReason.PINGS_DISABLED)
 
 
 def _group_review_candidates(
@@ -465,7 +506,7 @@ class GitHubSyncService:
         get_guild_ids: Callable[[], Iterable[int]],
         get_settings: Callable[[int], Awaitable[GuildSettings]],
         is_eligible_member: Callable[[int, int], bool],
-        send_activity_ping: Callable[[int, int, str], Awaitable[None]] | None = None,
+        send_activity_ping: Callable[[int, int | None, str], Awaitable[None]] | None = None,
         clock: Callable[[], datetime] = _utc_now,
         search_poll_seconds: float = DEFAULT_SEARCH_POLL_SECONDS,
         active_poll_seconds: float = DEFAULT_ACTIVE_POLL_SECONDS,
@@ -1080,7 +1121,11 @@ class GitHubSyncService:
             if retry_reviews:
                 timeline_etag = None
             await self._sync_conflicts(ticket, snapshot)
+            reported_reviewers, retry_requests = await self._report_skipped_requests(
+                ticket, snapshot, None
+            )
         else:
+            reported_reviewers, retry_requests = _requested_users(snapshot), False
             initial_reviews_checked = True
             notified_review_ids = _append_notified_ids(
                 (),
@@ -1096,7 +1141,7 @@ class GitHubSyncService:
                 guild_id=guild_id,
                 repository_id=snapshot.repository_id,
                 pr_number=snapshot.pr_number,
-                pr_etag=_settled_etag(snapshot, snapshot.etag),
+                pr_etag=None if retry_requests else _settled_etag(snapshot, snapshot.etag),
                 timeline_etag=timeline_etag,
                 last_timeline_at=(
                     max((event.occurred_at for event in timeline_events), default=now)
@@ -1112,11 +1157,7 @@ class GitHubSyncService:
                 last_head_sha=snapshot.head_sha,
                 notified_review_ids=notified_review_ids,
                 initial_reviews_checked=initial_reviews_checked,
-                requested_reviewers=tuple(
-                    (user.user_id, user.login)
-                    for user in snapshot.requested_reviewers
-                    if not user.is_bot
-                ),
+                requested_reviewers=reported_reviewers,
             )
         )
 
@@ -1406,6 +1447,9 @@ class GitHubSyncService:
                 sync_state=sync_state,
             )
 
+        reported_reviewers, retry_requests = await self._report_skipped_requests(
+            ticket, snapshot, sync_state
+        )
         progress, retry_history = await self._advance_review_progress(
             ticket, timeline_events=timeline_events
         )
@@ -1426,8 +1470,8 @@ class GitHubSyncService:
             sync_state=sync_state,
             snapshot=snapshot,
             pr_etag=(
-                sync_state.pr_etag
-                if retry_push and sync_state is not None
+                (sync_state.pr_etag if sync_state is not None else None)
+                if retry_push or retry_requests
                 else _settled_etag(snapshot, pr_etag)
             ),
             timeline_etag=timeline_etag,
@@ -1437,11 +1481,13 @@ class GitHubSyncService:
             last_head_sha=next_head_sha,
             notified_review_ids=next_notified_review_ids,
             initial_reviews_checked=next_initial_reviews_checked,
+            requested_reviewers=reported_reviewers,
         )
         if _sync_state_changed(sync_state, next_state):
             await self._store.save_pr_sync_state(next_state)
         return not (
             retry_reviews
+            or retry_requests
             or retry_push
             or retry_history
             or progress.rereview_ping_pending
@@ -1522,6 +1568,7 @@ class GitHubSyncService:
         last_head_sha: str | None,
         notified_review_ids: tuple[str, ...],
         initial_reviews_checked: bool,
+        requested_reviewers: tuple[tuple[int, str], ...],
     ) -> PullRequestSyncState:
         now = self._clock()
         prev_etag = sync_state.timeline_etag if sync_state is not None else None
@@ -1551,15 +1598,6 @@ class GitHubSyncService:
             tuple(sorted({assignee.user_id for assignee in snapshot.assignees}))
             if snapshot is not None
             else (sync_state.observed_assignee_ids if sync_state is not None else ())
-        )
-        requested_reviewers = (
-            tuple(
-                (user.user_id, user.login)
-                for user in snapshot.requested_reviewers
-                if not user.is_bot
-            )
-            if snapshot is not None
-            else (sync_state.requested_reviewers if sync_state is not None else ())
         )
         return PullRequestSyncState(
             guild_id=ticket.guild_id,
@@ -1593,12 +1631,13 @@ class GitHubSyncService:
         self,
         ticket: Ticket,
         *,
-        target_user_id: int,
+        target: int | SkippedPing,
         content: str,
         action: str,
     ) -> bool:
         if self._send_activity_ping is None or ticket.thread_id is None:
             return True
+        target_user_id = None if isinstance(target, SkippedPing) else target
         try:
             await self._send_activity_ping(ticket.thread_id, target_user_id, content)
         except asyncio.CancelledError:
@@ -1622,6 +1661,83 @@ class GitHubSyncService:
             )
             return False
         return True
+
+    async def _report_skipped_requests(
+        self,
+        ticket: Ticket,
+        snapshot: PullRequestSnapshot | None,
+        sync_state: PullRequestSyncState | None,
+    ) -> tuple[tuple[tuple[int, str], ...], bool]:
+        """Report new review requests that ping nobody.
+
+        Returns the reviewers to remember and whether some reports must be retried.
+        """
+        known = sync_state.requested_reviewers if sync_state is not None else ()
+        if snapshot is None:
+            return known, False
+        requested = _requested_users(snapshot)
+        # /newticket saves the reviewers without reporting them. No head is saved until then
+        first_sync = sync_state is None or sync_state.last_head_sha is None
+        known_ids = set() if first_sync else {user_id for user_id, _login in known}
+        failed_ids: set[int] = set()
+        for user_id, login in requested:
+            if user_id in known_ids:
+                continue
+            reason = await self._skipped_request_reason(ticket, GitHubUser(user_id, login))
+            if reason is None:
+                continue
+            skipped = SkippedPing(login, reason)
+            if not await self._deliver_activity_ping(
+                ticket,
+                target=skipped,
+                content=pr_review_request_notification(skipped),
+                action="report review request",
+            ):
+                failed_ids.add(user_id)
+        return tuple(user for user in requested if user[0] not in failed_ids), bool(failed_ids)
+
+    async def _skipped_request_reason(
+        self, ticket: Ticket, user: GitHubUser
+    ) -> SkippedPingReason | None:
+        """Return why a requested reviewer gets no ping, or None if no report is needed."""
+        if _is_pr_author(
+            user,
+            github_author_id=ticket.github_author_id,
+            github_author_login=ticket.github_author_login,
+        ):
+            return None
+        profile = await self._store.find_profile_by_github_user(
+            ticket.guild_id, github_user_id=user.user_id, github_login=user.login
+        )
+        if profile is None:
+            return SkippedPingReason.UNKNOWN_USER
+        if profile.user_id in (
+            ticket.author_id,
+            ticket.assignee_id,
+            ticket.current_target_id,
+            ticket.pending_target_id,
+            ticket.github_direct_target_id,
+            ticket.direct_target_id,
+        ):
+            return None
+        if not self._is_eligible_member(ticket.guild_id, profile.user_id):
+            return SkippedPingReason.NO_ACCESS
+        return await self._skipped_member_reason(ticket, profile.user_id)
+
+    async def _skipped_member_reason(
+        self, ticket: Ticket, user_id: int
+    ) -> SkippedPingReason | None:
+        if ticket.state is TicketState.CLAIMED:
+            return SkippedPingReason.TICKET_CLAIMED
+        if ticket.routing_mode not in (RoutingMode.AUTOMATIC, RoutingMode.DIRECT_AUTOMATIC):
+            return SkippedPingReason.TICKET_PINGS_DISABLED
+        reason = None
+        for history in await self._store.candidate_history(ticket.ticket_id, (user_id,)):
+            if history.declined or history.unassigned:
+                reason = SkippedPingReason.OPTED_OUT
+            elif history.was_pinged or history.timed_out:
+                reason = SkippedPingReason.ALREADY_PINGED
+        return reason
 
     async def _notify_pr_reviews(
         self,
@@ -1650,29 +1766,19 @@ class GitHubSyncService:
         )
         for event, event_ids in ordered:
             review_state = event.review_state or "commented"
-            opted_in = author_profile is not None and (
-                author_profile.notify_pr_reviews
-                if review_state in ("approved", "changes_requested")
-                else author_profile.notify_pr_review_comments
-            )
-            if (
-                author_profile is None
-                or not opted_in
-                or self._send_activity_ping is None
-                or ticket.thread_id is None
-                or event.actor is None
-            ):
+            target = _review_ping_target(ticket, author_profile, review_state)
+            if target is None or event.actor is None:
                 handled_ids.extend(event_ids)
                 continue
             content = pr_review_activity_notification(
-                f"<@{author_profile.user_id}>",
+                target,
                 reviewer_login=event.actor.login,
                 review_state=review_state,
                 url=event.html_url or ticket.pr_url,
             )
             delivered = await self._deliver_activity_ping(
                 ticket,
-                target_user_id=author_profile.user_id,
+                target=target,
                 content=content,
                 action="send PR review ping",
             )
@@ -1744,14 +1850,13 @@ class GitHubSyncService:
             return progress, False
         settled = replace(progress, rereview_ping_pending=False)
         reviewer = await self._store.get_profile(ticket.guild_id, ticket.assignee_id)
-        if reviewer is None or not reviewer.notify_author_pushes:
+        target = _push_ping_target(reviewer)
+        if target is None:
             return settled, False
         delivered = await self._deliver_activity_ping(
             ticket,
-            target_user_id=ticket.assignee_id,
-            content=pr_rereview_activity_notification(
-                f"<@{ticket.assignee_id}>", url=ticket.pr_url
-            ),
+            target=target,
+            content=pr_rereview_activity_notification(target, url=ticket.pr_url),
             action="send PR re-review ping",
         )
         return (settled, True) if delivered else (progress, False)
@@ -1907,8 +2012,8 @@ class GitHubSyncService:
             return (settled, False) if unresolved else (progress, True)
         delivered = await self._ping_reviewer_about_push(
             ticket,
-            pr_conflicts_resolved_notification(
-                f"<@{ticket.assignee_id}>", url=_push_url(ticket, head)
+            lambda target: pr_conflicts_resolved_notification(
+                target, url=_push_url(ticket, head)
             ),
         )
         return (settled, False) if delivered else (progress, True)
@@ -1918,8 +2023,8 @@ class GitHubSyncService:
     ) -> bool:
         return await self._ping_reviewer_about_push(
             ticket,
-            pr_push_activity_notification(
-                f"<@{ticket.assignee_id}>",
+            lambda target: pr_push_activity_notification(
+                target,
                 url=_push_url(ticket, head),
                 force_pushed=bool(force_pushes),
             ),
@@ -1929,15 +2034,16 @@ class GitHubSyncService:
     async def _ping_reviewer_about_push(
         self,
         ticket: Ticket,
-        content: str,
+        notification: Callable[[int | SkippedPing], str],
         *,
         force_pushes: Sequence[TimelineEvent] = (),
     ) -> bool:
-        """Return whether the ping was sent or is not wanted."""
+        """Return whether the message was sent or is not needed."""
         if ticket.assignee_id is None:
             return True
         reviewer = await self._store.get_profile(ticket.guild_id, ticket.assignee_id)
-        if reviewer is None or not reviewer.notify_author_pushes:
+        target = _push_ping_target(reviewer)
+        if reviewer is None or target is None:
             return True
         if force_pushes:
             pusher = max(
@@ -1953,8 +2059,8 @@ class GitHubSyncService:
                 return True
         return await self._deliver_activity_ping(
             ticket,
-            target_user_id=ticket.assignee_id,
-            content=content,
+            target=target,
+            content=notification(target),
             action="send PR push ping",
         )
 

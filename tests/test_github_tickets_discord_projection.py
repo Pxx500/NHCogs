@@ -489,6 +489,21 @@ class DiscordTicketProjectionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([user.id for user in allowed_mentions.users], [expected_id])
         self.assertEqual(bot.fetch_calls, 0)
 
+    async def test_activity_message_mentions_only_its_target(self):
+        thread = FakeThread(66)
+        adapter = adapter_module.DiscordTicketProjection(
+            FakeBot({thread.id: thread}), lambda _ticket: object()
+        )
+
+        await adapter.send_thread_activity_ping(66, 41, "<@41> hello")
+        await adapter.send_thread_activity_ping(66, None, "Alice (pings disabled)")
+
+        pinged, unpinged = (kwargs["allowed_mentions"] for _, kwargs in thread.send_calls)
+        self.assertEqual([user.id for user in pinged.users], [41])
+        for mentions in (pinged, unpinged):
+            self.assertFalse(mentions.everyone or mentions.roles or mentions.replied_user)
+        self.assertIs(unpinged.users, False)
+
     async def test_deletes_use_saved_ids_partial_message_and_cached_thread(self):
         channel = FakeChannel()
         thread = FakeThread(66)

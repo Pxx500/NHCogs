@@ -7,7 +7,7 @@ from datetime import datetime
 
 from NHCogs.messages import message as catalog_text
 
-from .models import ReviewProgress, ReviewStatus
+from .models import ReviewProgress, ReviewStatus, SkippedPing
 
 DISCORD_MESSAGE_LIMIT = 2_000
 DISCORD_EMBED_AUTHOR_LIMIT = 256
@@ -417,55 +417,63 @@ def automatic_review_notification(target_mention: str) -> str:
     )
 
 
+def _safe_login(login: str) -> str:
+    return _escape_link_title(login).replace("@", "@\u200b")
+
+
+def _activity_notification(event: str, target: int | SkippedPing, **values: object) -> str:
+    if not isinstance(target, SkippedPing):
+        return catalog_text(
+            f"githubtickets.activity.{event}", target_mention=f"<@{target}>", **values
+        )
+    return catalog_text(
+        f"githubtickets.activity_without_ping.{event}",
+        recipient=catalog_text(
+            f"githubtickets.skipped_ping.{target.reason.value}",
+            login=_safe_login(target.github_login),
+        ),
+        **values,
+    )
+
+
 def pr_review_activity_notification(
-    target_mention: str,
+    target: int | SkippedPing,
     *,
     reviewer_login: str,
     review_state: str,
     url: str,
 ) -> str:
-    key = {
-        "approved": "githubtickets.activity.pr_approved",
-        "changes_requested": "githubtickets.activity.pr_changes_requested",
-        "commented": "githubtickets.activity.pr_review_commented",
+    event = {
+        "approved": "pr_approved",
+        "changes_requested": "pr_changes_requested",
+        "commented": "pr_review_commented",
     }[review_state]
-    safe_reviewer = _escape_link_title(reviewer_login).replace("@", "@\u200b")
-    return catalog_text(
-        key,
-        target_mention=target_mention,
-        reviewer=safe_reviewer,
-        url=url,
+    return _activity_notification(
+        event, target, reviewer=_safe_login(reviewer_login), url=url
     )
 
 
-def pr_rereview_activity_notification(target_mention: str, *, url: str) -> str:
-    return catalog_text(
-        "githubtickets.activity.pr_rereview_requested",
-        target_mention=target_mention,
-        url=url,
-    )
+def pr_review_request_notification(skipped: SkippedPing) -> str:
+    return _activity_notification("pr_review_requested", skipped)
 
 
-def pr_conflicts_resolved_notification(target_mention: str, *, url: str) -> str:
-    return catalog_text(
-        "githubtickets.activity.pr_conflicts_resolved",
-        target_mention=target_mention,
-        url=url,
-    )
+def pr_rereview_activity_notification(target: int | SkippedPing, *, url: str) -> str:
+    return _activity_notification("pr_rereview_requested", target, url=url)
+
+
+def pr_conflicts_resolved_notification(target: int | SkippedPing, *, url: str) -> str:
+    return _activity_notification("pr_conflicts_resolved", target, url=url)
 
 
 def pr_push_activity_notification(
-    target_mention: str,
+    target: int | SkippedPing,
     *,
     url: str,
     force_pushed: bool = False,
 ) -> str:
-    key = (
-        "githubtickets.activity.pr_force_pushed"
-        if force_pushed
-        else "githubtickets.activity.pr_commits_pushed"
+    return _activity_notification(
+        "pr_force_pushed" if force_pushed else "pr_commits_pushed", target, url=url
     )
-    return catalog_text(key, target_mention=target_mention, url=url)
 
 
 def developer_profile(
