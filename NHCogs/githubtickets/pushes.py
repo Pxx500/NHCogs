@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from enum import Enum, auto
 
 from .github_app import TimelineEvent
@@ -28,6 +28,7 @@ def classify_push(
     commits = {event.event_id: event for event in events if event.kind == "committed"}
     if head not in commits:
         return Push.UNLISTED
+    known = _listed_ancestors(commits, previous_head)
     lists_conflicts = False
     connected = False
     visited: set[str] = set()
@@ -36,7 +37,7 @@ def classify_push(
         sha = pending.pop()
         connected = connected or sha == previous_head
         commit = commits.get(sha)
-        if sha in visited or sha == previous_head or commit is None:
+        if sha in visited or sha in known or commit is None:
             continue
         visited.add(sha)
         if len(commit.parent_shas) < _MERGE_PARENTS:
@@ -46,3 +47,17 @@ def classify_push(
     if not connected:
         return Push.UNLISTED
     return Push.CONFLICT_MERGE if lists_conflicts else Push.BASE_MERGE
+
+
+def _listed_ancestors(commits: Mapping[str, TimelineEvent], head: str) -> set[str]:
+    """Return the head and the commits that were already in the PR with it."""
+    ancestors: set[str] = set()
+    pending = [head]
+    while pending:
+        sha = pending.pop()
+        if sha in ancestors:
+            continue
+        ancestors.add(sha)
+        if sha in commits:
+            pending.extend(commits[sha].parent_shas)
+    return ancestors

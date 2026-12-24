@@ -56,7 +56,8 @@ _EVENT_DEBOUNCE_SECONDS = 1.0
 # Covers stale GitHub responses, transient failures and races with the outbox
 _EVENT_RECHECK_SECONDS = 30.0
 DEFAULT_TEAM_SYNC_SECONDS = 24 * 60 * 60
-_UNLISTED_PUSH_GRACE = timedelta(seconds=20)
+# GitHub can briefly return an outdated timeline or conflict check after a push
+_PUSH_SETTLE_TIME = timedelta(seconds=20)
 _OUTBOX_ALERT_ATTEMPT = 8
 _OUTBOX_BASE_BACKOFF_SECONDS = 5.0
 _OUTBOX_MAX_BACKOFF_SECONDS = 300.0
@@ -1718,16 +1719,14 @@ class GitHubSyncService:
         )
 
     async def _reread_timeline(
-        self, ticket: Ticket, *, start_page: int = 1
+        self, ticket: Ticket
     ) -> Sequence[TimelineEvent] | None:
         """Read the timeline without moving the cursor the rest of the sync uses."""
         repo_parts = _split_repo(ticket.repository_full_name)
         if repo_parts is None:
             return None
         try:
-            result = await self._client.list_issue_timeline(
-                *repo_parts, ticket.pr_number, start_page=start_page
-            )
+            result = await self._client.list_issue_timeline(*repo_parts, ticket.pr_number)
         except GitHubRequestError:
             # Failing the sync here would repeat the activity pings it already sent
             log.info("GitHub timeline is unavailable for ticket %s", ticket.ticket_id)
@@ -1819,11 +1818,11 @@ class GitHubSyncService:
 
         self._unlisted_heads.pop(self._ticket_pr_key(ticket), None)
         if silent or push is Push.COMMITS:
-            progress = replace(progress, conflict_ping_pending=False)
+            progress = replace(progress, conflict_merge_at=None)
         elif push is Push.CONFLICT_MERGE or (
             push is Push.BASE_MERGE and ticket.has_conflicts
         ):
-            progress = replace(progress, conflict_ping_pending=True)
+            progress = replace(progress, conflict_merge_at=self._clock())
         progress, retry = await self._deliver_conflict_ping(
             ticket, progress, snapshot, next_head
         )
@@ -1851,10 +1850,9 @@ class GitHubSyncService:
             return None
         if force_pushed:
             return Push.COMMITS
-        if timeline_events is None:
-            timeline_events = await self._reread_timeline(
-                ticket, start_page=sync_state.timeline_page
-            )
+        if timeline_events is None or sync_state.timeline_page > 1:
+            # Merged commits are listed by date, so they can be on an earlier page
+            timeline_events = await self._reread_timeline(ticket)
         return classify_push(
             timeline_events or (),
             head=snapshot.head_sha,
@@ -1867,7 +1865,7 @@ class GitHubSyncService:
         pr_key = self._ticket_pr_key(ticket)
         known_head, since = self._unlisted_heads.get(pr_key, (None, now))
         if known_head == head:
-            return now - since >= _UNLISTED_PUSH_GRACE
+            return now - since >= _PUSH_SETTLE_TIME
         self._unlisted_heads[pr_key] = (head, now)
         return False
 
@@ -1895,18 +1893,22 @@ class GitHubSyncService:
     ) -> tuple[ReviewProgress, bool]:
         """Send a pending ping once GitHub confirms the merge, and return whether to retry."""
         if (
-            not progress.conflict_ping_pending
+            progress.conflict_merge_at is None
             or snapshot is None
-            or not snapshot.mergeable
+            or snapshot.mergeable is None
         ):
             return progress, False
+        settled = replace(progress, conflict_merge_at=None)
+        if not snapshot.mergeable:
+            unresolved = self._clock() - progress.conflict_merge_at >= _PUSH_SETTLE_TIME
+            return (settled, False) if unresolved else (progress, True)
         delivered = await self._ping_reviewer_about_push(
             ticket,
             pr_conflicts_resolved_notification(
                 f"<@{ticket.assignee_id}>", url=_push_url(ticket, head)
             ),
         )
-        return replace(progress, conflict_ping_pending=not delivered), not delivered
+        return (settled, False) if delivered else (progress, True)
 
     async def _ping_new_commits(
         self, ticket: Ticket, head: str | None, force_pushes: Sequence[TimelineEvent]

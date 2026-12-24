@@ -226,6 +226,10 @@ class ReviewProgressSyncTests(unittest.IsolatedAsyncioTestCase):
         for minute in (6, 7, 8):
             await self.poll(minute)
         self.assertTrue(await self.has_conflicts())
+        # The base branch changed later, so this merge did not resolve them
+        self.client.bump_pr(mergeable=True)
+        await self.poll(600)
+        self.assertFalse(await self.has_conflicts())
         self.assertEqual(self.pings, [])
 
     async def test_listed_conflicts_are_reported_even_if_the_bot_never_saw_them(self):
@@ -269,6 +273,20 @@ class ReviewProgressSyncTests(unittest.IsolatedAsyncioTestCase):
         await self.poll(7)
         self.assertEqual(len(self.pings), 1)
         self.assertIn("New commits", self.pings[0][1])
+
+    async def test_a_merged_branch_listed_on_an_earlier_page_pings(self):
+        self.client.timeline.append(
+            self.mods.github_app.TimelineEvent(
+                kind="committed", actor=None, occurred_at=at(0), event_id="feature",
+                parent_shas=("base",),
+            )
+        )
+        for index in range(110):
+            self.add_event("head_ref_force_pushed", 0, f"f{index}")
+        await self.poll(5)
+        self.client.push("merge1", at(6), "feature")
+        await self.poll(6)
+        self.assertEqual(len(self.pings), 1)
 
     async def test_a_rereview_ping_replaces_the_conflict_ping(self):
         self.add_event("reviewed", 5, "r1", review_state="changes_requested")
@@ -428,7 +446,7 @@ class ReviewProgressSyncTests(unittest.IsolatedAsyncioTestCase):
             for column in (
                 "review_status", "review_status_at", "review_event_id", "commits_pushed_at",
                 "review_history_read", "rereview_ping_pending", "has_conflicts",
-                "conflict_ping_pending",
+                "conflict_merge_at",
             ):
                 connection.execute(f"ALTER TABLE tickets DROP COLUMN {column}")
             connection.execute("PRAGMA user_version = 7")
@@ -446,7 +464,7 @@ class ReviewProgressSyncTests(unittest.IsolatedAsyncioTestCase):
         self.store.close()
         with closing(sqlite3.connect(self.path / "tickets.sqlite")) as connection:
             connection.execute("ALTER TABLE tickets DROP COLUMN has_conflicts")
-            connection.execute("ALTER TABLE tickets DROP COLUMN conflict_ping_pending")
+            connection.execute("ALTER TABLE tickets DROP COLUMN conflict_merge_at")
             connection.execute("PRAGMA user_version = 8")
             connection.commit()
         # The conflict alone does not change what the timeline request returns
@@ -463,6 +481,30 @@ class ReviewProgressSyncTests(unittest.IsolatedAsyncioTestCase):
         await self.sync.poll_labeled_pull_requests_once()
         self.ticket_id = (await self.store.get_active_ticket_by_pr(1, 77, 99)).ticket_id
         self.assertTrue(await self.has_conflicts())
+
+    def test_pulling_a_base_merge_into_another_one_is_not_new_work(self):
+        gh, pushes = self.mods.github_app, self.mods.pushes
+
+        def commit(sha, *parents):
+            return gh.TimelineEvent(
+                kind="committed", actor=None, occurred_at=NOW, event_id=sha, parent_shas=parents
+            )
+
+        history = [
+            commit("sha1", "base0"),
+            commit("web", "sha1", "base1"),
+            commit("local", "sha1", "base2"),
+            commit("pull", "local", "web"),
+        ]
+        self.assertIs(
+            pushes.classify_push(history, head="pull", previous_head="web"),
+            pushes.Push.BASE_MERGE,
+        )
+        history[2:3] = [commit("work", "sha1"), commit("local", "work", "base2")]
+        self.assertIs(
+            pushes.classify_push(history, head="pull", previous_head="web"),
+            pushes.Push.COMMITS,
+        )
 
     def test_commit_events_recognize_merges_and_listed_conflicts(self):
         def decode(parents, message):
