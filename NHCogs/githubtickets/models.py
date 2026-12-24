@@ -193,6 +193,7 @@ class Ticket:
     github_direct_target_id: int | None = None
     automatic_ping_count: int = 0
     review_progress: ReviewProgress = ReviewProgress()
+    has_conflicts: bool = False
 
     @property
     def status_since(self) -> datetime:

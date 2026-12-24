@@ -116,6 +116,14 @@ class StatefulGitHubClient:
         self.pr_version += 1
         self.snapshot = replace(self.snapshot, etag=f'"pr-{self.pr_version}"', **changes)
 
+    def push(self, sha: str, occurred_at: datetime, **fields) -> None:
+        self.bump_pr(head_sha=sha)
+        self.timeline.append(
+            self._gh.TimelineEvent(
+                kind="committed", actor=None, occurred_at=occurred_at, event_id=sha, **fields
+            )
+        )
+
     async def list_org_teams(self):
         self._pop_error("list_org_teams")
         return tuple(self.org_teams)
@@ -269,6 +277,7 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
             assignees=(),
             requested_teams=(team_ae2,),
             etag='"pr-1"',
+            mergeable=True,
         )
         client = StatefulGitHubClient(mods, snapshot)
         client.org_teams = [
@@ -1300,7 +1309,7 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                         ticket.ticket_id, mods.coordinator.TicketActor(101, True, False)
                     )
                     await sync.drain_outbox_once()
-                    client.bump_pr(head_sha="sha3333")
+                    client.push("sha3333", clock[0])
                     await sync.poll_active_tickets_once()
                     self.assertEqual(len(pings), 1)
                     self.assertEqual(pings[0][1], 101)
@@ -1351,7 +1360,7 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                         notify_author_pushes=False,
                         updated_at=clock[0] + timedelta(seconds=30),
                     )
-                    client.bump_pr(head_sha="sha6666")
+                    client.push("sha6666", clock[0])
                     await sync.poll_active_tickets_once()
                     self.assertEqual(len(pings), 2)
                 finally:
