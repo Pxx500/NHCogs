@@ -1,9 +1,16 @@
 # Custom Commands
 
 Custom Commands stores server-owned text commands in SQLite. Regular members invoke them
-with `/cc`. When a member uses the old bot prefix with an accessible custom command,
-the bot replies `Use /cc`. The management group is `[p]customcom`, with `[p]cc` as an
+with `/cc` or by typing `[p]<name> [arguments]` in chat. The management group is `[p]customcom`, with `[p]cc` as an
 alias.
+
+## Chat command
+
+`[p]<name> [arguments]` posts the command's response in the channel, for example
+`[p]lookup copper pipe`. It uses the same access rules, cooldowns and usage statistics as `/cc`.
+If an argument is missing or invalid, the bot replies in the channel with the syntax,
+without consuming the cooldown. Repeating a command in the same channel within 5 seconds
+gets no reply. Names are lowercase and must match exactly. Use `/cc` to browse, search or ping a member.
 
 ## Slash command
 
