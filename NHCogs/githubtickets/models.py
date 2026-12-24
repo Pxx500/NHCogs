@@ -143,6 +143,8 @@ class ReviewProgress:
     # A new claim has to read the whole timeline once to find the reviewer's earlier reviews
     history_read: bool = False
     rereview_ping_pending: bool = False
+    # Waits for GitHub to confirm that a merge resolved the conflicts
+    conflict_ping_pending: bool = False
 
     def looks_like(self, other: ReviewProgress) -> bool:
         return (self.status, self.since, self.commits_pushed_at) == (

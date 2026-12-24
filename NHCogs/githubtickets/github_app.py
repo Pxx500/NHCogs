@@ -221,7 +221,7 @@ class TimelineEvent:
     team: GitHubTeam | None = None
     review_id: str | None = None
     html_url: str | None = None
-    is_merge: bool = False
+    parent_shas: tuple[str, ...] = ()
     lists_conflicts: bool = False
 
 
@@ -1272,7 +1272,11 @@ def _decode_commit_timeline_event(raw: Mapping[str, object]) -> TimelineEvent | 
         actor=None,
         occurred_at=_parse_datetime(committer["date"]),
         event_id=sha,
-        is_merge=len(parents) > 1,
+        parent_shas=tuple(
+            str(parent["sha"])
+            for parent in parents
+            if isinstance(parent, Mapping) and parent.get("sha") is not None
+        ),
         # Git can append this section to the message of a merge that had conflicts
         lists_conflicts=isinstance(message, str)
         and "# Conflicts:" in message.splitlines(),

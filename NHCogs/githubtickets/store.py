@@ -53,7 +53,8 @@ if TYPE_CHECKING:
 SCHEMA_VERSION = 9
 _FUZZY_SEARCH_THRESHOLD = 0.6
 _RESET_REVIEW_PROGRESS = """review_status = 'waiting', review_event_id = NULL,
-    commits_pushed_at = NULL, review_history_read = 0, rereview_ping_pending = 0"""
+    commits_pushed_at = NULL, review_history_read = 0, rereview_ping_pending = 0,
+    conflict_ping_pending = 0"""
 
 
 def _serialize_datetime(value: datetime) -> str:
@@ -199,6 +200,7 @@ def _decode_ticket(connection: sqlite3.Connection, row: sqlite3.Row) -> Ticket:
             commits_pushed_at=_deserialize_optional_datetime(row["commits_pushed_at"]),
             history_read=bool(row["review_history_read"]),
             rereview_ping_pending=bool(row["rereview_ping_pending"]),
+            conflict_ping_pending=bool(row["conflict_ping_pending"]),
         ),
         has_conflicts=bool(row["has_conflicts"]),
     )
@@ -697,12 +699,13 @@ def _add_review_progress_v8(connection: sqlite3.Connection) -> None:
 
 
 def _add_ticket_conflicts_v9(connection: sqlite3.Connection) -> None:
-    connection.execute(
-        """
-        ALTER TABLE tickets ADD COLUMN has_conflicts INTEGER NOT NULL DEFAULT 0
-            CHECK (has_conflicts IN (0, 1))
-        """
-    )
+    for column in ("has_conflicts", "conflict_ping_pending"):
+        connection.execute(
+            f"""
+            ALTER TABLE tickets ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0
+                CHECK ({column} IN (0, 1))
+            """
+        )
     # Unchanged PRs would otherwise never report the conflicts they already have
     connection.execute("UPDATE github_pr_sync SET pr_etag = NULL")
 
@@ -3587,7 +3590,7 @@ class GitHubTicketsStore(SQLiteStore):
                 UPDATE tickets
                 SET review_status = ?, review_status_at = ?, review_event_id = ?,
                     commits_pushed_at = ?, review_history_read = ?,
-                    rereview_ping_pending = ?,
+                    rereview_ping_pending = ?, conflict_ping_pending = ?,
                     projection_sync_at = CASE WHEN ? THEN ? ELSE projection_sync_at END,
                     transition_version = transition_version + ?
                 WHERE ticket_id = ? AND state = 'claimed' AND assignee_id = ?
@@ -3599,6 +3602,7 @@ class GitHubTicketsStore(SQLiteStore):
                     _serialize_optional_datetime(progress.commits_pushed_at),
                     int(progress.history_read),
                     int(progress.rereview_ping_pending),
+                    int(progress.conflict_ping_pending),
                     int(refresh_message),
                     _serialize_datetime(updated_at),
                     int(refresh_message),

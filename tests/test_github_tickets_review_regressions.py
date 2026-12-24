@@ -116,11 +116,14 @@ class StatefulGitHubClient:
         self.pr_version += 1
         self.snapshot = replace(self.snapshot, etag=f'"pr-{self.pr_version}"', **changes)
 
-    def push(self, sha: str, occurred_at: datetime, **fields) -> None:
+    def push(self, sha: str, occurred_at: datetime, *merged_shas: str, **fields) -> None:
+        """Push a commit, or a merge of the given commits."""
+        parents = (self.snapshot.head_sha, *merged_shas)
         self.bump_pr(head_sha=sha)
         self.timeline.append(
             self._gh.TimelineEvent(
-                kind="committed", actor=None, occurred_at=occurred_at, event_id=sha, **fields
+                kind="committed", actor=None, occurred_at=occurred_at, event_id=sha,
+                parent_shas=parents, **fields,
             )
         )
 
