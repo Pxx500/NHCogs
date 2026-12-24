@@ -17,6 +17,7 @@ from typing import Generic, TypeVar
 
 import discord
 
+from NHCogs.approved_guilds import is_approved
 from NHCogs.messages import message as text
 
 from ..command_overview import channel_is_private
@@ -434,6 +435,8 @@ class AuditLog:
         while True:
             settings = await self.cog.config.all_guilds()
             for guild_id, config in settings.items():
+                if not is_approved(guild_id):
+                    continue
                 if not config["audit_events"].get("user_join", {}).get("enabled"):
                     continue
                 guild = bot.get_guild(guild_id)

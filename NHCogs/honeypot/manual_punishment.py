@@ -14,6 +14,7 @@ import discord
 from redbot.core import commands
 from redbot.core.utils.chat_formatting import pagify
 
+from NHCogs.approved_guilds import interaction_allowed
 from NHCogs.command_reply import INTERACTIVE_VIEW_TIMEOUT_SECONDS, send_private_reply, send_reply
 from NHCogs.discord_admission import DeletionReason, Priority, for_bot
 from NHCogs.messages import message as discord_text
@@ -300,6 +301,7 @@ class ManualPunishmentController:
         )
         self.context_menu.default_permissions = discord.Permissions(manage_messages=True)
         self.context_menu.guild_only = True
+        self.context_menu.add_check(interaction_allowed)
         self._registered = False
 
     def register(self) -> None:

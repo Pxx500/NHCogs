@@ -9,6 +9,7 @@ import discord
 from redbot.core import commands
 from redbot.core.utils.chat_formatting import pagify
 
+from NHCogs.approved_guilds import add_persistent_view
 from NHCogs.command_reply import expire_message, send_private_reply, send_reply
 from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as discord_text
@@ -88,7 +89,7 @@ async def restore_panels(cog) -> None:
         if any(getattr(item, "custom_id", None) == VERIFY_CUSTOM_ID for item in view.children):
             view.stop()
     # A global persistent handler also restores invitation buttons after restart.
-    cog.bot.add_view(VerifyPanelView(cog))
+    add_persistent_view(cog.bot, VerifyPanelView(cog))
 
 
 def can_read_panel_after_assignment(channel, member, restriction_role):

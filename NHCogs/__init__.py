@@ -5,7 +5,7 @@ from importlib import import_module
 from redbot.core.bot import Red
 from redbot.core.utils import get_end_user_data_statement
 
-from . import discord_admission, loop_lag
+from . import approved_guilds, discord_admission, loop_lag
 
 __red_end_user_data_statement__ = get_end_user_data_statement(file=__file__)
 log = logging.getLogger("red.NHCogs")
@@ -62,6 +62,7 @@ async def _cleanup_failed_subcog(
 
 
 async def _add_subcog(bot: Red, cog, name: str) -> bool:
+    approved_guilds.gate_listeners(cog)
     lifecycle = _LifecycleTracker(cog)
     lifecycle.install()
     try:
@@ -148,13 +149,19 @@ async def _cleanup_cancelled_setup(bot: Red, loaded: list) -> None:
             log.exception("NHCogs subcog %s cancellation cleanup failed", cog.qualified_name)
 
 
+def _stop_shared_services(bot: Red) -> None:
+    bot.remove_check(approved_guilds.command_allowed)
+    discord_admission.close_for_bot(bot)
+
+
 async def setup(bot: Red) -> None:
     discord_admission.start_for_bot(bot)
+    bot.add_check(approved_guilds.command_allowed)
     loaded = []
     try:
         support = await _load_subcog(bot, ".operational_support", "OperationalSupport")
         if support is None:
-            discord_admission.close_for_bot(bot)
+            _stop_shared_services(bot)
             return
         loaded.append(support)
         if consoledump := await _load_subcog(bot, ".consoledump", "ConsoleDump", support):
@@ -179,12 +186,12 @@ async def setup(bot: Red) -> None:
         await loop_lag.note_suite_loaded(bot)
     except asyncio.CancelledError:
         await _cleanup_cancelled_setup(bot, loaded)
-        discord_admission.close_for_bot(bot)
+        _stop_shared_services(bot)
         raise
 
 
 async def teardown(bot: Red) -> None:
-    discord_admission.close_for_bot(bot)
+    _stop_shared_services(bot)
     cog = bot.get_cog("CustomCommands")
     if cog is not None and type(cog).__module__.startswith("NHCogs.custom_commands"):
         await bot.remove_cog("CustomCommands")

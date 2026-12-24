@@ -6,6 +6,7 @@ from typing import Any
 
 from redbot.core.data_manager import cog_data_path
 
+from NHCogs.approved_guilds import approved_guilds, gate_listeners
 from NHCogs.messages import message as msg
 from NHCogs.storage import close_sqlite_async
 
@@ -77,6 +78,7 @@ class ReplacementActivator:
                 raise CustomCommandsActivationError(msg("custom_commands.lifecycle.name_taken"))
             runtime = CustomCommands(self.bot, self.support, catalog=self.catalog)
             try:
+                gate_listeners(runtime)
                 await self.bot.add_cog(runtime)
                 self.verify_public_commands(runtime)
             except Exception:
@@ -130,7 +132,7 @@ async def build_custom_commands_component(bot: Any, support: Any) -> CustomComma
             except Exception:
                 log.exception("Failed to close Custom Commands catalog after startup error")
         log.exception("Custom Commands replacement startup failed")
-        guilds = tuple(bot.guilds)
+        guilds = approved_guilds(bot)
         if guilds:
             await support.report_operational_error(
                 guild_id=guilds[0].id,

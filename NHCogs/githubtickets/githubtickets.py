@@ -13,6 +13,7 @@ from redbot.core import Config, commands
 from redbot.core.bot import Red
 from redbot.core.data_manager import cog_data_path
 
+from NHCogs.approved_guilds import add_persistent_view, approved_guilds, interaction_allowed
 from NHCogs.command_reply import send_interaction_reply, send_private_reply, send_reply
 from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.gateway_capabilities import (
@@ -183,6 +184,8 @@ class GitHubTickets(commands.Cog):
             name=presentation.DEVELOPER_PROFILE_COMMAND,
             callback=self._safe_open_developer_profile,
         )
+        for command in self._application_commands():
+            command.add_check(interaction_allowed)
         self._application_commands_registered = False
         self._replaced_application_commands: dict[
             tuple[str, discord.AppCommandType],
@@ -409,8 +412,7 @@ class GitHubTickets(commands.Cog):
         return bool(await check(user))
 
     def _guild_ids(self) -> tuple[int, ...]:
-        guilds = getattr(self.bot, "guilds", ())
-        return tuple(int(guild.id) for guild in guilds)
+        return tuple(int(guild.id) for guild in approved_guilds(self.bot))
 
     def _is_eligible_member(self, guild_id: int, user_id: int) -> bool:
         member = self._cached_member(guild_id, user_id)
@@ -649,7 +651,9 @@ class GitHubTickets(commands.Cog):
             ):
                 continue
             self._restoring_ticket_id = ticket.ticket_id
-            self.bot.add_view(self._ticket_view(ticket), message_id=ticket.message_id)
+            add_persistent_view(
+                self.bot, self._ticket_view(ticket), message_id=ticket.message_id
+            )
             self._restored_view_message_ids.add(ticket.message_id)
         self._restoring_ticket_id = None
         now = datetime.now(timezone.utc)
@@ -775,7 +779,7 @@ class GitHubTickets(commands.Cog):
 
     def eligible_dm_guilds(self, user_id: int) -> tuple[discord.Guild, ...]:
         guilds: list[discord.Guild] = []
-        for guild in getattr(self.bot, "guilds", ()):
+        for guild in approved_guilds(self.bot):
             member = guild.get_member(user_id)
             if member is None:
                 continue

@@ -10,6 +10,8 @@ from dataclasses import dataclass, field
 import discord
 from redbot.core import commands
 
+from NHCogs.approved_guilds import is_approved
+
 from ..command_reply import INTERACTIVE_VIEW_TIMEOUT_SECONDS
 from ..discord_admission import Priority, for_bot
 from .removal_commands import parse_user_id
@@ -436,7 +438,8 @@ class ReportIntake:
                 [
                     guild
                     for guild in user.mutual_guilds
-                    if guild.id in active or await self.reports.destination(guild)
+                    if is_approved(guild.id)
+                    and (guild.id in active or await self.reports.destination(guild))
                 ],
                 key=lambda guild: (guild.name.casefold(), guild.id),
             )

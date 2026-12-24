@@ -8,6 +8,7 @@ from datetime import date, datetime, time, timedelta, timezone
 
 import discord
 
+from NHCogs.approved_guilds import approved_guilds
 from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as discord_text
 
@@ -133,7 +134,7 @@ async def publish_completed_day(cog, now: datetime) -> None:
         return
     published_at = _utc(now)
     report_date = completed_report_date(published_at)
-    for guild in cog.bot.guilds:
+    for guild in approved_guilds(cog.bot):
         try:
             await _publish_guild(cog, guild, report_date, published_at)
         except Exception as error:
@@ -156,7 +157,7 @@ async def publish_completed_day(cog, now: datetime) -> None:
 
 async def observe_current_day(cog, now: datetime) -> None:
     current_date = _utc(now).date()
-    for guild in cog.bot.guilds:
+    for guild in approved_guilds(cog.bot):
         try:
             await asyncio.to_thread(
                 cog._case_store.observe_daily_stats_day,

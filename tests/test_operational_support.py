@@ -6,6 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+from NHCogs import approved_guilds
 from tests.test_forum_autopin import (
     ALLOWED_MENTIONS_NONE,
     FakeConfigRoot,
@@ -164,6 +165,16 @@ class OperationalSupportTests(unittest.IsolatedAsyncioTestCase):
     async def test_missing_required_error_destination_is_rejected(self):
         with self.assertRaises(UserFeedbackCheckFailure):
             await self.support.require_private_error_channel(self.guild)
+
+    async def test_global_errors_reach_only_approved_servers(self):
+        self.support.config = SimpleNamespace(
+            all_guilds=mock.AsyncMock(return_value={1: {"error_channel": 5}, 2: {"error_channel": 6}})
+        )
+        self.support.report_operational_error = mock.AsyncMock()
+        with mock.patch.object(approved_guilds, "APPROVED_GUILD_IDS", frozenset({1})):
+            await self.support.report_global_error(source="A", action="b", error=RuntimeError("c"))
+        (call,) = self.support.report_operational_error.await_args_list
+        self.assertEqual(call.kwargs["guild_id"], 1)
 
     async def test_undelivered_ping_notice_is_persisted_without_raising(self):
         await self.support.cog_load()

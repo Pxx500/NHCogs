@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import mock
 
+from NHCogs import approved_guilds
 from tests.storage_loader import load_shared_storage
 from tests.test_chatchart import nhmisc
 from tests.test_forum_autopin import FakeConfigRoot, FakeGuild, make_support
@@ -258,6 +259,20 @@ class OperationalErrorReporterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sent.args[0], "Sticky role deleted")
         self.assertNotIn("<@300>", sent.args[0])
         self.assertIs(sent.kwargs["allowed_mentions"].users, False)
+
+    async def test_alerts_do_not_reach_other_servers(self):
+        channel = _Channel(200)
+        with TemporaryDirectory() as directory, mock.patch.object(
+            approved_guilds, "APPROVED_GUILD_IDS", frozenset({1})
+        ):
+            reporter = operational_errors.OperationalErrorReporter(
+                _Bot(100, _Guild(channel, None)),
+                _Config(channel_id=channel.id, maintainer_id=None),
+                Path(directory) / "operational_errors.sqlite",
+                logger=mock.Mock(),
+            )
+            self.assertIsNone(await reporter.send_alert(100, "Private failure"))
+        channel.send.assert_not_awaited()
 
     async def test_ping_mentions_only_the_configured_maintainer(self):
         guild_id = 100

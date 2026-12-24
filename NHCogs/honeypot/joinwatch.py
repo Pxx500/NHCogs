@@ -12,6 +12,7 @@ import discord
 from redbot.core import commands
 
 from NHCogs.account_snapshot import account_snapshot
+from NHCogs.approved_guilds import approved_guilds
 from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as discord_text
 
@@ -711,7 +712,7 @@ async def _apply_joinwatch_selected_work(
 
 async def joinwatch_auto_role_loop(cog) -> None:
     now = datetime.now(timezone.utc)
-    for guild in cog.bot.guilds:
+    for guild in approved_guilds(cog.bot):
         try:
             owner = getattr(cog, "_joinwatch_verification", None)
             if owner is not None:

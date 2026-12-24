@@ -16,6 +16,8 @@ from weakref import WeakValueDictionary
 import discord
 from redbot.core import commands
 
+from NHCogs.approved_guilds import add_persistent_view
+
 from ..command_reply import INTERACTIVE_VIEW_TIMEOUT_SECONDS, channel_is_private
 from ..discord_admission import DeletionReason, Priority, for_bot
 from ..storage import finish_worker
@@ -161,7 +163,7 @@ class Reports:
         self._running = True
         self._views = (StaffReportView(), ReporterReplyView())
         for view in self._views:
-            self.bot.add_view(view)
+            add_persistent_view(self.bot, view)
         self._worker = asyncio.create_task(self._recover(), name="nhmoderation-report-delivery")
 
     async def stop(self):

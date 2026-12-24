@@ -24,6 +24,7 @@ def load_lifecycle_module():
 
     class CustomCommands:
         qualified_name = "CustomCommands"
+        __cog_listeners__ = ()
 
         def __init__(self, bot, support, *, catalog):
             self.bot = bot

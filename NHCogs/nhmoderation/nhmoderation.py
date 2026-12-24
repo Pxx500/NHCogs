@@ -20,6 +20,7 @@ from redbot.core.bot import Red
 from redbot.core.data_manager import cog_data_path
 from redbot.core.utils.chat_formatting import pagify
 
+from NHCogs.approved_guilds import add_persistent_view, approved_guilds
 from NHCogs.command_reply import expire_message, send_private_reply, send_reply
 from NHCogs.discord_admission import DeletionReason, Priority, for_bot
 from NHCogs.messages import count_message, message_doc, users_message, with_problem_counts
@@ -274,7 +275,7 @@ class NHModeration(commands.Cog):
             await self.reports.start()
         if self.cases_active:
             self._reaction_review_view = reaction_review.ReactionAlertView()
-            self.bot.add_view(self._reaction_review_view)
+            add_persistent_view(self.bot, self._reaction_review_view)
             self._expiry_task = asyncio.create_task(self.sanctions.run(), name="nhmoderation-expiry")
             self._publication_task = asyncio.create_task(
                 self.case_publications.run(), name="nhmoderation-case-publications"
@@ -943,7 +944,7 @@ class NHModeration(commands.Cog):
                 except Exception as error:
                     await self.report_operational_error(guild_id=channel.guild.id, action="restore channel notice",
                                                         error=error, channel_id=channel_id)
-        for guild in getattr(self.bot, "guilds", ()):
+        for guild in approved_guilds(self.bot):
             try:
                 await self._claim_sticky_roles(guild)
             except Exception as error:
@@ -961,7 +962,7 @@ class NHModeration(commands.Cog):
 
     async def _debounced_gateway_catchup(self) -> None:
         await asyncio.sleep(5)
-        for guild in getattr(self.bot, "guilds", ()):
+        for guild in approved_guilds(self.bot):
             try:
                 state = await self.history.status(guild.id)
                 if state.migration_state != "complete":
@@ -993,7 +994,7 @@ class NHModeration(commands.Cog):
             now = datetime.now(timezone.utc)
             due = next_weekly_reconciliation(now)
             await asyncio.sleep(max(0.0, (due - now).total_seconds()))
-            for guild in getattr(self.bot, "guilds", ()):
+            for guild in approved_guilds(self.bot):
                 try:
                     state = await self.history.status(guild.id)
                     if state.migration_state != "complete":

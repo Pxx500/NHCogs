@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from NHCogs import approved_guilds
 from tests.harness import command_stubs, moderator_context, permission_context
 from tests.storage_loader import load_shared_storage
 
@@ -526,6 +527,22 @@ class CustomCommandSlashTests(unittest.IsolatedAsyncioTestCase):
 
     async def invoke(self, entry, **options):
         await self.subject.slash_cc.callback(self.subject, self.interaction, entry, **options)
+
+    async def test_slash_command_and_completion_are_unavailable_in_other_servers(self):
+        del self.subject.cc_available
+        self.subject.qualified_name = "CustomCommands"
+        self.subject.bot = types.SimpleNamespace(
+            get_cog=lambda name: self.subject,
+            cog_disabled_in_guild=mock.AsyncMock(return_value=False),
+        )
+        self.interaction.guild = types.SimpleNamespace(id=5)
+        self.interaction.user = cog.discord.Member()
+        autocomplete = self.interaction.type = object()
+        kinds = types.SimpleNamespace(autocomplete=autocomplete)
+        with mock.patch.object(cog.discord, "InteractionType", kinds, create=True):
+            self.assertTrue(await self.subject.cc_available(self.interaction))
+            with mock.patch.object(approved_guilds, "APPROVED_GUILD_IDS", frozenset({1})):
+                self.assertFalse(await self.subject.cc_available(self.interaction))
 
     async def test_successful_use_removes_private_results_and_ignores_queued_click(self):
         origin = mock.AsyncMock()
