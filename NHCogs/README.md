@@ -5,6 +5,21 @@ error configuration.
 
 `[p]` means your bot prefix.
 
+## Approved servers
+
+NHCogs works only in the servers listed in `APPROVED_GUILD_IDS` in
+[approved_guilds.py](approved_guilds.py). In any other server it ignores commands, slash
+commands, context menus, buttons on restored messages and events. Background work, GitHub
+writes, technical error reports and direct-message reports skip other servers too. This
+also applies to the bot owner.
+
+Direct messages stay available. Data stored for a server is still deleted when the bot
+leaves it.
+
+To approve another server, add its ID to the list and reload NHCogs. Commands from Red and
+other cogs are not affected. Use Red's `[p]serverlock` to stop the bot from joining new
+servers.
+
 ## Discord REST diagnostics
 
 For new Discord requests, see [Discord request scheduling](discord-scheduling.md) for priorities, code examples and offline tests.

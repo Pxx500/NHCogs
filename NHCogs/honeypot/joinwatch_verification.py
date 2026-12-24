@@ -15,6 +15,7 @@ import aiohttp
 import discord
 
 from NHCogs.account_snapshot import account_snapshot
+from NHCogs.approved_guilds import approved_guilds
 from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as discord_text
 
@@ -1157,8 +1158,9 @@ class JoinwatchVerification:
     async def restore(self):
         # Red records its first ready event in UTC and keeps it across cog reloads
         started = self.cog.bot.uptime.replace(tzinfo=timezone.utc)
-        self._startup_grace_pending = {guild.id: _StartupTimers(started) for guild in self.cog.bot.guilds}
-        for guild in self.cog.bot.guilds:
+        guilds = approved_guilds(self.cog.bot)
+        self._startup_grace_pending = {guild.id: _StartupTimers(started) for guild in guilds}
+        for guild in guilds:
             await self.prepare_timers(guild)
 
     async def _restore_guild(self, guild):

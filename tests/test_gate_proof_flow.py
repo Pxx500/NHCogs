@@ -1,3 +1,4 @@
+import functools
 import importlib.util
 import sys
 import unittest
@@ -640,7 +641,8 @@ class GateProofEntryPointTests(unittest.IsolatedAsyncioTestCase):
         views, _ = _load_achievement_views()
         cog = object.__new__(nhmisc.NHMisc)
         cog.bot = SimpleNamespace(tree=mock.Mock())
-        constructors = SimpleNamespace(ContextMenu=SimpleNamespace, Command=SimpleNamespace)
+        app_command = functools.partial(SimpleNamespace, add_check=mock.Mock())
+        constructors = SimpleNamespace(ContextMenu=app_command, Command=app_command)
         with mock.patch.object(nhmisc.discord, "app_commands", constructors, create=True), mock.patch.object(
             nhmisc.discord, "Permissions", SimpleNamespace, create=True
         ):

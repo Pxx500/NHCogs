@@ -10,6 +10,8 @@ from datetime import datetime, timedelta, timezone
 from enum import Enum, auto
 from typing import Any
 
+from NHCogs.approved_guilds import is_approved
+
 from .github_app import (
     GitHubAppClient,
     GitHubAssigneeUnavailable,
@@ -712,7 +714,8 @@ class GitHubSyncService:
         if not await self._store.is_outbox_pending(item.outbox_id):
             return
         repo_parts = _split_repo(item.repository_full_name)
-        if repo_parts is None:
+        # The GitHub App has write access, so other servers must never reach it
+        if repo_parts is None or not is_approved(item.guild_id):
             await self._store.complete_outbox(item.outbox_id)
             self._outbox_generation += 1
             return

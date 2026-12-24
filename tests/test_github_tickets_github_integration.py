@@ -12,6 +12,7 @@ from unittest import mock
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
+from NHCogs import approved_guilds
 from tests.githubtickets_loader import isolated_githubtickets_modules
 
 
@@ -664,6 +665,35 @@ class GitHubAppAndSyncTests(unittest.IsolatedAsyncioTestCase):
         )
         state["clock"] = clock_box
         return store, coordinator, sync_service, state
+
+    async def test_other_servers_never_write_to_github(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_path = Path(tmp)
+            now = datetime(2026, 12, 22, 2, 0, tzinfo=timezone.utc)
+            with isolated_githubtickets_modules(data_path) as mods:
+                store, coordinator, sync_service, state = await self._build_sync_harness(
+                    mods, data_path, now
+                )
+                try:
+                    created = await coordinator.create_ticket(
+                        mods.coordinator.TicketRequest(
+                            guild_id=1,
+                            pr_url=state["snapshot"].url,
+                            routing_mode=mods.models.RoutingMode.AUTOMATIC,
+                            direct_target_id=None,
+                            team_ids=(),
+                        ),
+                        mods.coordinator.TicketActor(103, True, False),
+                    )
+                    self.assertTrue(created.success, created.response)
+                    self.assertTrue(await store.list_due_outbox(now))
+                    state["calls"].clear()
+                    with mock.patch.object(approved_guilds, "APPROVED_GUILD_IDS", frozenset({2})):
+                        await sync_service.drain_outbox_once()
+                    self.assertEqual(state["calls"], [])
+                    self.assertFalse(await store.list_due_outbox(now))
+                finally:
+                    store.close()
 
     async def test_bidirectional_sync_timeline_ordering_and_review_claim(self):
         with tempfile.TemporaryDirectory() as tmp:

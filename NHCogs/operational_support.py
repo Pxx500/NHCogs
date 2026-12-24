@@ -9,6 +9,7 @@ import discord
 from redbot.core import Config, commands
 from redbot.core.data_manager import cog_data_path
 
+from NHCogs.approved_guilds import is_approved
 from NHCogs.command_reply import send_private_reply, send_reply
 from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as discord_text
@@ -161,7 +162,7 @@ class OperationalSupport(commands.Cog):
             log.exception("Could not read technical error destinations")
             return
         for guild_id, settings in configured_guilds.items():
-            if settings.get("error_channel") is not None:
+            if is_approved(int(guild_id)) and settings.get("error_channel") is not None:
                 await self.report_operational_error(
                     guild_id=int(guild_id), source=source, action=action, error=error
                 )

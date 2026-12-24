@@ -8,6 +8,8 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
+from NHCogs import approved_guilds
+
 
 class ReportsTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
@@ -1444,6 +1446,18 @@ class ReportsTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(form.body.value)
         self.assertEqual(form.report["guild_id"], 7)
         self.assertFalse(self.staff_posts)
+
+    async def test_menu_offers_only_approved_servers(self):
+        self.reporter.mutual_guilds = [self.guild]
+        with (
+            patch.object(approved_guilds, "APPROVED_GUILD_IDS", frozenset({8})),
+            patch.object(self.reports, "destination", new=AsyncMock(return_value=self.channel)),
+        ):
+            await self.reports.intake.start_menu(self.dm_message("private DM"), "private DM", ())
+        self.assertEqual(
+            self.dm_posts[-1].content, "Reporting is currently unavailable on your servers"
+        )
+        self.assertFalse(self.reports.intake.sessions)
 
     async def test_menu_offers_guild_selection_and_shows_selected_guild_in_preview(self):
         other = SimpleNamespace(

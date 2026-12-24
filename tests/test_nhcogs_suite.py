@@ -17,6 +17,8 @@ def _record_construction(bot, name):
 
 
 class StubLifecycle:
+    __cog_listeners__ = ()
+
     async def cog_load(self):
         self.bot.started.append(self.qualified_name)
         if self.bot.failure == (self.qualified_name, "cog_load"):
@@ -230,6 +232,12 @@ class FakeBot:
         self.unloaded = []
         self.preflight_calls = 0
         self.cleanup_preflight_calls = 0
+        self.checks = []
+        self.add_check = self.checks.append
+
+    def remove_check(self, check):
+        if check in self.checks:
+            self.checks.remove(check)
 
     async def add_cog(self, cog):
         name = cog.qualified_name
@@ -329,10 +337,13 @@ class NHCogsSuiteTests(unittest.IsolatedAsyncioTestCase):
             },
         )
         self.assertEqual(bot.removed, [])
+        self.assertEqual(bot.checks, [suite.approved_guilds.command_allowed])
         self.assertEqual(bot.preflight_calls, 1)
         self.assertEqual(bot.cleanup_preflight_calls, 1)
         self.assertFalse(bot.cogs["NHModeration"].cleanup_disabled)
         self.assertIs(bot.cogs["NHMisc"].support, bot.cogs["CustomCommands"].support)
+        await suite.teardown(bot)
+        self.assertEqual(bot.checks, [])
 
     async def test_custom_commands_conflict_does_not_block_other_subcogs(self):
         with load_suite_module() as suite:

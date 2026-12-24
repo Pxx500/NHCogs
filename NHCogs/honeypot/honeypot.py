@@ -11,6 +11,7 @@ from redbot.core import Config, commands
 from redbot.core.bot import Red
 from redbot.core.data_manager import cog_data_path
 
+from NHCogs.approved_guilds import add_persistent_view, approved_guilds
 from NHCogs.command_reply import send_reply
 from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as discord_text
@@ -1239,7 +1240,7 @@ class Honeypot(commands.Cog):
                 moderation_actions=projection.moderation_actions,
             )
             self._case_views[snapshot.case.case_id] = view
-            self.bot.add_view(view, message_id=message_id)
+            add_persistent_view(self.bot, view, message_id=message_id)
             await asyncio.to_thread(
                 self._case_store.invalidate_case_timeline_renders,
                 snapshot.case.case_id,
@@ -1513,10 +1514,13 @@ class Honeypot(commands.Cog):
     async def _restore_joinwatch(self) -> None:
         await self.bot.wait_until_red_ready()
         await self._joinwatch_verification.restore()
-        for guild in self.bot.guilds:
+        for guild in approved_guilds(self.bot):
             for record in await self._joinwatch_waves.restore(guild):
                 if record.get("message_id"):
-                    self.bot.add_view(joinwatch_commands.WaveControlView(self, record), message_id=record["message_id"])
+                    add_persistent_view(
+                        self.bot, joinwatch_commands.WaveControlView(self, record),
+                        message_id=record["message_id"],
+                    )
 
     @tasks.loop(seconds=15)
     async def joinwatch_raid_notice_loop(self) -> None:
@@ -1537,7 +1541,7 @@ class Honeypot(commands.Cog):
         except Exception:
             log.exception("Could not check for expired JoinWatch raids")
             expired = set()
-        for guild in self.bot.guilds:
+        for guild in approved_guilds(self.bot):
             try:
                 if guild.id in expired and not await self.bot.cog_disabled_in_guild(self, guild):
                     await self._joinwatch_groups.end_expired_raid(guild, now)
@@ -1551,7 +1555,7 @@ class Honeypot(commands.Cog):
 
     @tasks.loop(seconds=5)
     async def joinwatch_wave_loop(self) -> None:
-        for guild in self.bot.guilds:
+        for guild in approved_guilds(self.bot):
             try:
                 record = await self._joinwatch_waves.tick(guild)
                 if record is not None:

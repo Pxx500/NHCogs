@@ -20,6 +20,7 @@ import discord
 from redbot.core import commands
 from redbot.core.data_manager import cog_data_path
 
+from NHCogs.approved_guilds import approved_guilds, interaction_allowed
 from NHCogs.command_reply import send_followup, send_private_reply, send_reply
 from NHCogs.discord_admission import DeletionReason, Priority, for_bot
 from NHCogs.discord_links import MESSAGE_LINK_PATTERN
@@ -792,6 +793,14 @@ class NHMisc(commands.Cog):
         )
         self._achievements_message_context_menu.default_permissions = discord.Permissions(manage_messages=True)
         self._achievements_message_context_menu.guild_only = True
+        for command in (
+            self._gate_revoke_slash_command,
+            self._gate_revoke_user_context_menu,
+            self._achievements_slash_command,
+            self._achievements_user_context_menu,
+            self._achievements_message_context_menu,
+        ):
+            command.add_check(interaction_allowed)
         self._achievement_commands_registered = False
 
     def _init_activity_coordination(self) -> None:
@@ -859,7 +868,7 @@ class NHMisc(commands.Cog):
         action: str,
         error: BaseException,
     ) -> None:
-        for guild in tuple(self.bot.guilds):
+        for guild in approved_guilds(self.bot):
             await self.report_operational_error(
                 guild_id=guild.id,
                 source="NHMisc",
@@ -1449,8 +1458,8 @@ class NHMisc(commands.Cog):
     async def _role_analytics_startup_reconcile(self) -> None:
         await self.bot.wait_until_ready()
         try:
-            await self._role_analytics.reconcile_enabled_guilds(tuple(self.bot.guilds))
-            for guild in self.bot.guilds:
+            await self._role_analytics.reconcile_enabled_guilds(approved_guilds(self.bot))
+            for guild in approved_guilds(self.bot):
                 if await self._achievement_store.is_bootstrapped(guild.id):
                     await self._reconcile_achievement_roles_for_guild(guild)
                 elif await self._support.config.guild(guild).error_channel() is not None:
@@ -1472,9 +1481,9 @@ class NHMisc(commands.Cog):
             await asyncio.sleep(24 * 60 * 60)
             try:
                 await self._role_analytics.run_daily_reconciliation(
-                    tuple(self.bot.guilds)
+                    approved_guilds(self.bot)
                 )
-                for guild in self.bot.guilds:
+                for guild in approved_guilds(self.bot):
                     if await self._achievement_store.is_bootstrapped(guild.id):
                         await self._reconcile_achievement_roles_for_guild(guild)
             except Exception as error:
@@ -1498,9 +1507,9 @@ class NHMisc(commands.Cog):
                 self._resume_reconcile_pending = False
                 try:
                     await self._role_analytics.reconcile_enabled_guilds(
-                        tuple(self.bot.guilds)
+                        approved_guilds(self.bot)
                     )
-                    for guild in self.bot.guilds:
+                    for guild in approved_guilds(self.bot):
                         if await self._achievement_store.is_bootstrapped(guild.id):
                             await self._reconcile_achievement_roles_for_guild(guild)
                 except Exception as error:
@@ -6286,7 +6295,7 @@ class NHMisc(commands.Cog):
             interrupted = await self._gate_increment_store.list_interrupted_operations()
         except Exception as error:
             log.exception("Failed to read interrupted Gate increments")
-            guilds = tuple(getattr(self.bot, "guilds", ()))
+            guilds = approved_guilds(self.bot)
             if guilds:
                 await self.report_operational_error(
                     guild_id=guilds[0].id,
@@ -8036,7 +8045,7 @@ class NHMisc(commands.Cog):
                 raise
 
     async def _close_stale_activity_days_for_all_guilds(self, send_reports: bool) -> None:
-        for guild in list(self.bot.guilds):
+        for guild in approved_guilds(self.bot):
             await self._activity_store.begin_emoji_tracking(guild.id, self._utc_today())
             await self._close_stale_activity_days_for_guild(guild, send_reports=send_reports)
             await self._activity_store.prune_emoji_history(guild.id, self._utc_today())

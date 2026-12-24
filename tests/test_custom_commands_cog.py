@@ -130,7 +130,7 @@ def load_cog_module():  # noqa: PLR0915
         return decorate
 
     discord.app_commands = types.SimpleNamespace(
-        command=app_command, guild_only=lambda: lambda fn: fn,
+        command=app_command, guild_only=lambda: lambda fn: fn, check=lambda predicate: lambda fn: fn,
         describe=lambda **_params: lambda fn: fn,
         Choice=types.SimpleNamespace,
     )

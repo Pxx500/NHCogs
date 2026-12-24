@@ -15,6 +15,7 @@ from redbot.core.data_manager import cog_data_path
 from redbot.core.utils import menus
 from redbot.core.utils.chat_formatting import pagify
 
+from NHCogs.approved_guilds import interaction_allowed
 from NHCogs.command_reply import (
     INTERACTIVE_VIEW_TIMEOUT_SECONDS,
     send_followup,
@@ -469,6 +470,7 @@ class CustomCommands(commands.Cog):
         name="cc", description=msg("custom_commands.cog.slash_description")
     )
     @discord.app_commands.guild_only()
+    @discord.app_commands.check(interaction_allowed)
     @discord.app_commands.describe(
         name=msg("custom_commands.cog.slash_name_description"),
         ping=msg("custom_commands.cog.slash_ping_description"),

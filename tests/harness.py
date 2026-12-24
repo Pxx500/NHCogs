@@ -725,6 +725,8 @@ def _isolated_honeypot_modules(data_path: Path):
                 if "Member" in target_annotation or "User" in target_annotation
                 else discord.AppCommandType.message
             )
+            self.checks = []
+            self.add_check = self.checks.append
 
     class _AppCommand:
         def __init__(self, *, name, description, callback):
@@ -735,6 +737,8 @@ def _isolated_honeypot_modules(data_path: Path):
             self.guild_only = bool(
                 getattr(callback, "__discord_app_commands_guild_only__", False)
             )
+            self.checks = []
+            self.add_check = self.checks.append
 
     discord.AppCommandType.chat_input = "chat_input"
     def _app_guild_only():
@@ -751,6 +755,9 @@ def _isolated_honeypot_modules(data_path: Path):
     )
 
     class _View:
+        async def interaction_check(self, interaction):
+            return True
+
         def __init__(self, *, timeout=None):
             self.timeout = timeout
             self.children = []
