@@ -69,6 +69,16 @@ class GitHubTicketsPresentationTests(unittest.TestCase):
         self.assertEqual(
             render(progress(), reviewer=None), (f"🔍 **Needs reviewer** · {when}", 0xF0B232)
         )
+        conflicted = presentation.ticket_status(
+            author_mention="@Mira",
+            reviewer_mention=None,
+            progress=progress(),
+            since=since,
+            has_conflicts=True,
+        )
+        self.assertEqual(
+            conflicted.text, f"🔍 **Needs reviewer** · {when} · ⚠️ **Has conflicts**"
+        )
         self.assertEqual(
             render(progress()), (f"⏳ **Waiting for review** from @Nova · {when}", 0x5865F2)
         )

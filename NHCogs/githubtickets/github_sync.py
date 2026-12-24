@@ -35,11 +35,13 @@ from .models import (
     TicketState,
 )
 from .presentation import (
+    pr_conflicts_resolved_notification,
     pr_push_activity_notification,
     pr_rereview_activity_notification,
     pr_review_activity_notification,
 )
 from .projection import ProjectionNotFound
+from .pushes import Push, classify_push
 from .review_progress import advance_review_progress
 from .settings import GuildSettings
 from .store import GitHubTicketsStore
@@ -54,6 +56,8 @@ _EVENT_DEBOUNCE_SECONDS = 1.0
 # Covers stale GitHub responses, transient failures and races with the outbox
 _EVENT_RECHECK_SECONDS = 30.0
 DEFAULT_TEAM_SYNC_SECONDS = 24 * 60 * 60
+# GitHub can briefly return an outdated timeline or conflict check after a push
+_PUSH_SETTLE_TIME = timedelta(seconds=20)
 _OUTBOX_ALERT_ATTEMPT = 8
 _OUTBOX_BASE_BACKOFF_SECONDS = 5.0
 _OUTBOX_MAX_BACKOFF_SECONDS = 300.0
@@ -429,6 +433,17 @@ def _sync_state_changed(
     )
 
 
+def _push_url(ticket: Ticket, head: str | None) -> str:
+    return f"{ticket.pr_url.rstrip('/')}/commits/{head}" if head else ticket.pr_url
+
+
+def _settled_etag(
+    snapshot: PullRequestSnapshot | None, etag: str | None
+) -> str | None:
+    """Drop the ETag while GitHub is still checking for conflicts, so the result is read."""
+    return None if snapshot is not None and snapshot.mergeable is None else etag
+
+
 class _SyncOutcome(Enum):
     COMPLETE = auto()
     RETRY = auto()
@@ -474,6 +489,7 @@ class GitHubSyncService:
         self._relayed_poll_seconds = relayed_poll_seconds
         self._event_check_delays = tuple(event_check_delays)
 
+        self._unlisted_heads: dict[tuple[int, int, int], tuple[str | None, datetime]] = {}
         self._relay_connected = False
         self._relay_changed_at = 0.0
         self._search_wake = asyncio.Event()
@@ -1060,6 +1076,7 @@ class GitHubSyncService:
             )
             if retry_reviews:
                 timeline_etag = None
+            await self._sync_conflicts(ticket, snapshot)
         else:
             initial_reviews_checked = True
             notified_review_ids = _append_notified_ids(
@@ -1076,7 +1093,7 @@ class GitHubSyncService:
                 guild_id=guild_id,
                 repository_id=snapshot.repository_id,
                 pr_number=snapshot.pr_number,
-                pr_etag=snapshot.etag,
+                pr_etag=_settled_etag(snapshot, snapshot.etag),
                 timeline_etag=timeline_etag,
                 last_timeline_at=(
                     max((event.occurred_at for event in timeline_events), default=now)
@@ -1390,24 +1407,15 @@ class GitHubSyncService:
             ticket, timeline_events=timeline_events
         )
         progress, rereview_pinged = await self._deliver_rereview_ping(ticket, progress)
-        next_head_sha, retry_push = await self._notify_author_push(
+        next_head_sha, retry_push = await self._sync_push(
             ticket,
+            progress,
             rereview_pinged=rereview_pinged,
             prior_assignee_id=prior_assignee_id,
             snapshot=snapshot,
             sync_state=sync_state,
             timeline_events=timeline_events,
             seen_event_ids=seen_event_ids,
-        )
-
-        await self._save_review_progress(
-            ticket,
-            progress,
-            commits_pushed=(
-                sync_state is not None
-                and sync_state.last_head_sha is not None
-                and next_head_sha != sync_state.last_head_sha
-            ),
         )
 
         next_state = self._build_next_sync_state(
@@ -1417,7 +1425,7 @@ class GitHubSyncService:
             pr_etag=(
                 sync_state.pr_etag
                 if retry_push and sync_state is not None
-                else pr_etag
+                else _settled_etag(snapshot, pr_etag)
             ),
             timeline_etag=timeline_etag,
             timeline_page=timeline_page,
@@ -1434,6 +1442,13 @@ class GitHubSyncService:
             or retry_push
             or retry_history
             or progress.rereview_ping_pending
+            # Only the first unfinished conflict check asks for an early retry
+            or (
+                snapshot is not None
+                and snapshot.mergeable is None
+                and sync_state is not None
+                and sync_state.pr_etag is not None
+            )
         )
 
     async def _reconcile_active_requested_routing(
@@ -1680,7 +1695,7 @@ class GitHubSyncService:
         ):
             return previous, False
         if not previous.history_read:
-            timeline_events = await self._read_review_history(ticket)
+            timeline_events = await self._reread_timeline(ticket)
         if timeline_events is None:
             return previous, not previous.history_read
         progress = advance_review_progress(
@@ -1703,10 +1718,10 @@ class GitHubSyncService:
             False,
         )
 
-    async def _read_review_history(
+    async def _reread_timeline(
         self, ticket: Ticket
     ) -> Sequence[TimelineEvent] | None:
-        """Read the whole timeline without moving the cursor the rest of the sync uses."""
+        """Read the timeline without moving the cursor the rest of the sync uses."""
         repo_parts = _split_repo(ticket.repository_full_name)
         if repo_parts is None:
             return None
@@ -1714,7 +1729,7 @@ class GitHubSyncService:
             result = await self._client.list_issue_timeline(*repo_parts, ticket.pr_number)
         except GitHubRequestError:
             # Failing the sync here would repeat the activity pings it already sent
-            log.info("GitHub review history is unavailable for ticket %s", ticket.ticket_id)
+            log.info("GitHub timeline is unavailable for ticket %s", ticket.ticket_id)
             return None
         return None if result.not_found else result.value or ()
 
@@ -1762,9 +1777,10 @@ class GitHubSyncService:
                 progress=progress,
             )
 
-    async def _notify_author_push(
+    async def _sync_push(
         self,
         ticket: Ticket,
+        progress: ReviewProgress,
         *,
         rereview_pinged: bool,
         prior_assignee_id: int | None,
@@ -1773,62 +1789,171 @@ class GitHubSyncService:
         timeline_events: Sequence[TimelineEvent] | None,
         seen_event_ids: set[str],
     ) -> tuple[str | None, bool]:
-        prev_head = sync_state.last_head_sha if sync_state is not None else None
-        if snapshot is None or not snapshot.head_sha:
-            return prev_head, False
-        new_head = snapshot.head_sha
-        if (
-            not prev_head
-            or new_head == prev_head
-            or rereview_pinged
-            or prior_assignee_id is None
-            or ticket.state is not TicketState.CLAIMED
-            or ticket.assignee_id != prior_assignee_id
-            or ticket.thread_id is None
-            or self._send_activity_ping is None
-        ):
-            return new_head, False
-        reviewer_profile = await self._store.get_profile(
-            ticket.guild_id, ticket.assignee_id
-        )
-        if reviewer_profile is None or not reviewer_profile.notify_author_pushes:
-            return new_head, False
+        """Report new commits and conflicts, and return the settled head and whether to retry."""
+        previous_head = sync_state.last_head_sha if sync_state is not None else None
+        next_head = (snapshot.head_sha if snapshot is not None else None) or previous_head
         force_pushes = [
             event
-            for event in (timeline_events or ())
+            for event in timeline_events or ()
             if event.kind == "head_ref_force_pushed"
             and event.occurred_at >= ticket.created_at
             and event.event_id not in seen_event_ids
         ]
-        if force_pushes:
-            latest_fp = max(
-                force_pushes, key=lambda item: (item.occurred_at, item.event_id)
+        push = None
+        if ticket.state is TicketState.CLAIMED and snapshot is not None:
+            push = await self._classify_push(
+                ticket, snapshot, sync_state, timeline_events, force_pushed=bool(force_pushes)
             )
-            if latest_fp.actor is not None and (
-                latest_fp.actor.is_bot
+        # A re-review ping replaces the push ping, and a new reviewer starts from this head
+        silent = rereview_pinged or ticket.assignee_id != prior_assignee_id
+        settled = True
+        if push is Push.UNLISTED:
+            settled = silent or self._listing_overdue(ticket, next_head)
+            push = Push.COMMITS
+        if settled and push is Push.COMMITS and not silent:
+            settled = await self._ping_new_commits(ticket, next_head, force_pushes)
+        if not settled:
+            await self._save_review_progress(ticket, progress, commits_pushed=False)
+            return previous_head, True
+
+        self._unlisted_heads.pop(self._ticket_pr_key(ticket), None)
+        if silent or push is Push.COMMITS:
+            progress = replace(progress, conflict_merge_at=None)
+        elif push is Push.CONFLICT_MERGE or (
+            push is Push.BASE_MERGE and ticket.has_conflicts
+        ):
+            progress = replace(progress, conflict_merge_at=self._clock())
+        progress, retry = await self._deliver_conflict_ping(
+            ticket, progress, snapshot, next_head
+        )
+        await self._save_review_progress(
+            ticket, progress, commits_pushed=push is Push.COMMITS
+        )
+        await self._sync_conflicts(ticket, snapshot)
+        return next_head, retry
+
+    async def _classify_push(
+        self,
+        ticket: Ticket,
+        snapshot: PullRequestSnapshot,
+        sync_state: PullRequestSyncState | None,
+        timeline_events: Sequence[TimelineEvent] | None,
+        *,
+        force_pushed: bool,
+    ) -> Push | None:
+        if (
+            sync_state is None
+            or not sync_state.last_head_sha
+            or not snapshot.head_sha
+            or snapshot.head_sha == sync_state.last_head_sha
+        ):
+            return None
+        if force_pushed:
+            return Push.COMMITS
+        if timeline_events is None or sync_state.timeline_page > 1:
+            # Merged commits are listed by date, so they can be on an earlier page
+            timeline_events = await self._reread_timeline(ticket)
+        return classify_push(
+            timeline_events or (),
+            head=snapshot.head_sha,
+            previous_head=sync_state.last_head_sha,
+        )
+
+    def _listing_overdue(self, ticket: Ticket, head: str | None) -> bool:
+        """Give the timeline time to catch up with the PR before assuming new commits."""
+        now = self._clock()
+        pr_key = self._ticket_pr_key(ticket)
+        known_head, since = self._unlisted_heads.get(pr_key, (None, now))
+        if known_head == head:
+            return now - since >= _PUSH_SETTLE_TIME
+        self._unlisted_heads[pr_key] = (head, now)
+        return False
+
+    @staticmethod
+    def _ticket_pr_key(ticket: Ticket) -> tuple[int, int, int]:
+        return ticket.guild_id, ticket.repository_id, ticket.pr_number
+
+    async def _sync_conflicts(
+        self, ticket: Ticket, snapshot: PullRequestSnapshot | None
+    ) -> None:
+        if snapshot is None or snapshot.mergeable is None:
+            return
+        has_conflicts = not snapshot.mergeable
+        if has_conflicts != ticket.has_conflicts:
+            await self._coordinator.sync_conflicts(
+                ticket.ticket_id, has_conflicts=has_conflicts
+            )
+
+    async def _deliver_conflict_ping(
+        self,
+        ticket: Ticket,
+        progress: ReviewProgress,
+        snapshot: PullRequestSnapshot | None,
+        head: str | None,
+    ) -> tuple[ReviewProgress, bool]:
+        """Send a pending ping once GitHub confirms the merge, and return whether to retry."""
+        if (
+            progress.conflict_merge_at is None
+            or snapshot is None
+            or snapshot.mergeable is None
+        ):
+            return progress, False
+        settled = replace(progress, conflict_merge_at=None)
+        if not snapshot.mergeable:
+            unresolved = self._clock() - progress.conflict_merge_at >= _PUSH_SETTLE_TIME
+            return (settled, False) if unresolved else (progress, True)
+        delivered = await self._ping_reviewer_about_push(
+            ticket,
+            pr_conflicts_resolved_notification(
+                f"<@{ticket.assignee_id}>", url=_push_url(ticket, head)
+            ),
+        )
+        return (settled, False) if delivered else (progress, True)
+
+    async def _ping_new_commits(
+        self, ticket: Ticket, head: str | None, force_pushes: Sequence[TimelineEvent]
+    ) -> bool:
+        return await self._ping_reviewer_about_push(
+            ticket,
+            pr_push_activity_notification(
+                f"<@{ticket.assignee_id}>",
+                url=_push_url(ticket, head),
+                force_pushed=bool(force_pushes),
+            ),
+            force_pushes=force_pushes,
+        )
+
+    async def _ping_reviewer_about_push(
+        self,
+        ticket: Ticket,
+        content: str,
+        *,
+        force_pushes: Sequence[TimelineEvent] = (),
+    ) -> bool:
+        """Return whether the ping was sent or is not wanted."""
+        if ticket.assignee_id is None:
+            return True
+        reviewer = await self._store.get_profile(ticket.guild_id, ticket.assignee_id)
+        if reviewer is None or not reviewer.notify_author_pushes:
+            return True
+        if force_pushes:
+            pusher = max(
+                force_pushes, key=lambda item: (item.occurred_at, item.event_id)
+            ).actor
+            if pusher is not None and (
+                pusher.is_bot
                 or (
-                    reviewer_profile.github_user_id is not None
-                    and latest_fp.actor.user_id == reviewer_profile.github_user_id
+                    reviewer.github_user_id is not None
+                    and pusher.user_id == reviewer.github_user_id
                 )
             ):
-                return new_head, False
-        url = (
-            f"{ticket.pr_url.rstrip('/')}/commits/{new_head}"
-            if ticket.pr_url
-            else snapshot.url
-        )
-        content = pr_push_activity_notification(
-            f"<@{ticket.assignee_id}>",
-            url=url,
-            force_pushed=bool(force_pushes),
-        )
-        delivered = await self._deliver_activity_ping(
+                return True
+        return await self._deliver_activity_ping(
             ticket,
             target_user_id=ticket.assignee_id,
             content=content,
             action="send PR push ping",
         )
-        return (new_head, False) if delivered else (prev_head, True)
 
     async def _apply_pr_snapshot_updates(
         self,

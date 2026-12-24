@@ -42,6 +42,7 @@ def ticket_status_of(ticket: Ticket) -> TicketStatus:
         reviewer_mention=_reviewer_mention(ticket),
         progress=ticket.review_progress,
         since=ticket.status_since,
+        has_conflicts=ticket.has_conflicts,
     )
 
 

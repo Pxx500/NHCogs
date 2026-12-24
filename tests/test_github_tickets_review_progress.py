@@ -2,6 +2,7 @@ import sqlite3
 import tempfile
 import unittest
 from contextlib import closing
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -152,13 +153,13 @@ class ReviewProgressSyncTests(unittest.IsolatedAsyncioTestCase):
         progress = await self.poll(5)
         self.assertEqual((progress.status, progress.since), (status.CHANGES_REQUESTED, at(5)))
 
-        self.client.bump_pr(head_sha="sha2")
+        self.client.push("sha2", at(8))
         progress = await self.poll(8)
         self.assertIs(progress.status, status.CHANGES_REQUESTED)
         self.assertEqual(progress.commits_pushed_at, at(8))
         self.assertEqual(len(self.pings), 1)
 
-        self.client.bump_pr(head_sha="sha3")
+        self.client.push("sha3", at(10))
         self.add_event("review_requested", 10, "q1")
         progress = await self.poll(10)
         self.assertIs(progress.status, status.REREVIEW_REQUESTED)
@@ -169,6 +170,155 @@ class ReviewProgressSyncTests(unittest.IsolatedAsyncioTestCase):
 
         await self.poll(11)
         self.assertEqual(len(self.pings), 2)
+
+    async def has_conflicts(self):
+        return (await self.store.get_ticket(self.ticket_id)).has_conflicts
+
+    async def test_merging_the_base_branch_is_not_reported_as_new_commits(self):
+        self.add_event("reviewed", 5, "r1", review_state="changes_requested")
+        await self.poll(5)
+        self.client.push("merge1", at(6), "base")
+        progress = await self.poll(6)
+        self.assertIsNone(progress.commits_pushed_at)
+        self.assertEqual(self.pings, [])
+
+        self.client.push("feature", at(7))
+        self.client.push("merge2", at(7), "base")
+        progress = await self.poll(7)
+        self.assertEqual(progress.commits_pushed_at, at(7))
+        self.assertEqual(len(self.pings), 1)
+        self.assertIn("New commits", self.pings[0][1])
+
+    async def test_resolved_conflicts_ping_once_github_confirms_them(self):
+        self.client.bump_pr(mergeable=False)
+        await self.poll(5)
+        self.assertTrue(await self.has_conflicts())
+        self.assertEqual(self.pings, [])
+
+        # GitHub first repeats the old result, then checks again
+        self.client.push("merge1", at(6), "base")
+        await self.poll(6)
+        self.client.bump_pr(mergeable=None)
+        await self.poll(7)
+        self.assertTrue(await self.has_conflicts())
+        self.assertEqual(self.pings, [])
+
+        self.client.bump_pr(mergeable=True)
+        await self.poll(8)
+        self.assertFalse(await self.has_conflicts())
+        self.assertEqual(len(self.pings), 1)
+        self.assertIn("conflicts were resolved", self.pings[0][1])
+        await self.poll(9)
+        self.assertEqual(len(self.pings), 1)
+
+    async def test_conflicts_that_disappear_without_a_push_do_not_ping(self):
+        self.client.bump_pr(mergeable=False)
+        await self.poll(5)
+        self.client.bump_pr(mergeable=True)
+        await self.poll(6)
+        self.assertFalse(await self.has_conflicts())
+        self.assertEqual(self.pings, [])
+
+    async def test_a_merge_that_leaves_conflicts_does_not_ping(self):
+        self.client.bump_pr(mergeable=False)
+        await self.poll(5)
+        self.client.push("merge1", at(6), "base")
+        for minute in (6, 7, 8):
+            await self.poll(minute)
+        self.assertTrue(await self.has_conflicts())
+        # The base branch changed later, so this merge did not resolve them
+        self.client.bump_pr(mergeable=True)
+        await self.poll(600)
+        self.assertFalse(await self.has_conflicts())
+        self.assertEqual(self.pings, [])
+
+    async def test_listed_conflicts_are_reported_even_if_the_bot_never_saw_them(self):
+        self.client.push("merge1", at(6), "base", lists_conflicts=True)
+        await self.poll(6)
+        self.assertEqual(len(self.pings), 1)
+        self.assertIn("conflicts were resolved", self.pings[0][1])
+
+    async def test_a_push_missing_from_the_timeline_waits_for_one_more_poll(self):
+        self.client.bump_pr(head_sha="sha2")
+        await self.poll(6)
+        self.assertEqual(self.pings, [])
+        await self.poll(7)
+        self.assertEqual(len(self.pings), 1)
+
+        self.client.bump_pr(head_sha="merge1")
+        await self.poll(8)
+        self.client.bump_pr(head_sha="sha2")
+        self.client.push("merge1", at(8), "base")
+        await self.poll(9)
+        self.assertEqual(len(self.pings), 1)
+
+    async def test_a_push_between_the_two_github_reads_is_still_recognized(self):
+        self.client.push("merge1", at(6), "base")
+        self.client.bump_pr(head_sha="sha1")
+        await self.poll(6)
+        self.client.bump_pr(head_sha="merge1")
+        for minute in (7, 8, 9):
+            await self.poll(minute)
+        self.assertEqual(self.pings, [])
+
+    async def test_a_merge_on_top_of_an_older_commit_from_another_page_pings(self):
+        # GitHub lists commits by date, so the merged local commit is not on the last page
+        for index in range(110):
+            self.add_event("head_ref_force_pushed", 0, f"f{index}")
+        await self.poll(5)
+        self.client.push("merge1", at(6), "base")
+        event = self.client.timeline.pop()
+        self.client.timeline.append(replace(event, parent_shas=("older", "base")))
+        await self.poll(6)
+        await self.poll(7)
+        self.assertEqual(len(self.pings), 1)
+        self.assertIn("New commits", self.pings[0][1])
+
+    async def test_a_merged_branch_listed_on_an_earlier_page_pings(self):
+        self.client.timeline.append(
+            self.mods.github_app.TimelineEvent(
+                kind="committed", actor=None, occurred_at=at(0), event_id="feature",
+                parent_shas=("base",),
+            )
+        )
+        for index in range(110):
+            self.add_event("head_ref_force_pushed", 0, f"f{index}")
+        await self.poll(5)
+        self.client.push("merge1", at(6), "feature")
+        await self.poll(6)
+        self.assertEqual(len(self.pings), 1)
+
+    async def test_a_rereview_ping_replaces_the_conflict_ping(self):
+        self.add_event("reviewed", 5, "r1", review_state="changes_requested")
+        self.client.bump_pr(mergeable=False)
+        await self.poll(5)
+        self.client.push("merge1", at(6), "base")
+        self.client.bump_pr(mergeable=None)
+        self.add_event("review_requested", 6, "q1")
+        await self.poll(6)
+        self.client.bump_pr(mergeable=True)
+        await self.poll(7)
+        self.assertFalse(await self.has_conflicts())
+        self.assertEqual(len(self.pings), 1)
+        self.assertIn("requested again", self.pings[0][1])
+
+    async def test_a_failed_conflict_ping_is_retried(self):
+        self.client.bump_pr(mergeable=False)
+        await self.poll(5)
+        self.client.push("merge1", at(6), "base")
+        self.client.bump_pr(mergeable=True)
+        self.fail_pings = True
+        await self.poll(6)
+        self.fail_pings = False
+        await self.poll(7)
+        await self.poll(8)
+        self.assertEqual(len(self.pings), 1)
+        self.assertIn("conflicts were resolved", self.pings[0][1])
+
+    async def test_an_unfinished_conflict_check_asks_for_one_early_retry(self):
+        self.client.bump_pr(mergeable=None)
+        self.assertFalse(await self.sync.poll_active_tickets_once())
+        self.assertTrue(await self.sync.poll_active_tickets_once())
 
     async def test_failed_rereview_ping_is_retried_without_delaying_the_status(self):
         status = self.mods.models.ReviewStatus
@@ -295,7 +445,8 @@ class ReviewProgressSyncTests(unittest.IsolatedAsyncioTestCase):
         with closing(sqlite3.connect(path)) as connection:
             for column in (
                 "review_status", "review_status_at", "review_event_id", "commits_pushed_at",
-                "review_history_read", "rereview_ping_pending",
+                "review_history_read", "rereview_ping_pending", "has_conflicts",
+                "conflict_merge_at",
             ):
                 connection.execute(f"ALTER TABLE tickets DROP COLUMN {column}")
             connection.execute("PRAGMA user_version = 7")
@@ -308,6 +459,68 @@ class ReviewProgressSyncTests(unittest.IsolatedAsyncioTestCase):
             (progress.status, progress.since), (self.mods.models.ReviewStatus.APPROVED, at(5))
         )
         self.assertEqual(self.pings, [])
+
+    async def test_upgrade_rereads_pull_requests_that_already_conflict(self):
+        self.store.close()
+        with closing(sqlite3.connect(self.path / "tickets.sqlite")) as connection:
+            connection.execute("ALTER TABLE tickets DROP COLUMN has_conflicts")
+            connection.execute("ALTER TABLE tickets DROP COLUMN conflict_merge_at")
+            connection.execute("PRAGMA user_version = 8")
+            connection.commit()
+        # The conflict alone does not change what the timeline request returns
+        self.client.snapshot = replace(self.client.snapshot, mergeable=False)
+        self.store.open()
+        await self.store.initialize()
+        await self.poll(6)
+        self.assertTrue(await self.has_conflicts())
+
+    async def test_discovery_shows_existing_conflicts(self):
+        await self.store.begin_finishing(self.ticket_id, at(3), queue_remove_label=False)
+        await self.store.delete_ticket(self.ticket_id)
+        self.client.bump_pr(mergeable=False)
+        await self.sync.poll_labeled_pull_requests_once()
+        self.ticket_id = (await self.store.get_active_ticket_by_pr(1, 77, 99)).ticket_id
+        self.assertTrue(await self.has_conflicts())
+
+    def test_pulling_a_base_merge_into_another_one_is_not_new_work(self):
+        gh, pushes = self.mods.github_app, self.mods.pushes
+
+        def commit(sha, *parents):
+            return gh.TimelineEvent(
+                kind="committed", actor=None, occurred_at=NOW, event_id=sha, parent_shas=parents
+            )
+
+        history = [
+            commit("sha1", "base0"),
+            commit("web", "sha1", "base1"),
+            commit("local", "sha1", "base2"),
+            commit("pull", "local", "web"),
+        ]
+        self.assertIs(
+            pushes.classify_push(history, head="pull", previous_head="web"),
+            pushes.Push.BASE_MERGE,
+        )
+        history[2:3] = [commit("work", "sha1"), commit("local", "work", "base2")]
+        self.assertIs(
+            pushes.classify_push(history, head="pull", previous_head="web"),
+            pushes.Push.COMMITS,
+        )
+
+    def test_commit_events_recognize_merges_and_listed_conflicts(self):
+        def decode(parents, message):
+            return self.mods.github_app._decode_timeline_event(
+                {
+                    "event": "committed", "sha": "abc", "message": message,
+                    "committer": {"date": "2026-12-24T14:56:20Z"},
+                    "parents": [{"sha": str(index)} for index in range(parents)],
+                }
+            )
+
+        self.assertEqual(decode(1, "Fix").event_id, "abc")
+        self.assertEqual(decode(1, "Fix").parent_shas, ("0",))
+        merge = decode(2, "Merge branch 'master' into fix")
+        self.assertEqual((merge.parent_shas, merge.lists_conflicts), (("0", "1"), False))
+        self.assertTrue(decode(2, "Merge\n\n# Conflicts:\n#\tA.java").lists_conflicts)
 
     async def test_my_tickets_groups_by_who_acts_next(self):
         async def groups(user_id):

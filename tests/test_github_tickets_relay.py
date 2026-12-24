@@ -127,7 +127,7 @@ class RelayClientTests(unittest.IsolatedAsyncioTestCase):
                 self.mods.github_relay, "_RECEIVE_TIMEOUT_SECONDS", 0.05
             ):
                 relay.start()
-                await _wait_until(lambda: len(server.sockets) >= 2)
+                await _wait_until(lambda: len(states) >= 3)
                 await relay.close()
             self.assertEqual(states[:3], [True, False, True])
 

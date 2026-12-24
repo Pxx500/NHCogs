@@ -569,6 +569,7 @@ class GitHubAppAndSyncTests(unittest.IsolatedAsyncioTestCase):
                 assignees=(),
                 requested_teams=(team_ae2,),
                 etag='"pr-1"',
+                mergeable=True,
             ),
             "timeline": [],
             "calls": [],

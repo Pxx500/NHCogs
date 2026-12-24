@@ -50,10 +50,11 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping, Sequence
 
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 _FUZZY_SEARCH_THRESHOLD = 0.6
 _RESET_REVIEW_PROGRESS = """review_status = 'waiting', review_event_id = NULL,
-    commits_pushed_at = NULL, review_history_read = 0, rereview_ping_pending = 0"""
+    commits_pushed_at = NULL, review_history_read = 0, rereview_ping_pending = 0,
+    conflict_merge_at = NULL"""
 
 
 def _serialize_datetime(value: datetime) -> str:
@@ -199,7 +200,9 @@ def _decode_ticket(connection: sqlite3.Connection, row: sqlite3.Row) -> Ticket:
             commits_pushed_at=_deserialize_optional_datetime(row["commits_pushed_at"]),
             history_read=bool(row["review_history_read"]),
             rereview_ping_pending=bool(row["rereview_ping_pending"]),
+            conflict_merge_at=_deserialize_optional_datetime(row["conflict_merge_at"]),
         ),
+        has_conflicts=bool(row["has_conflicts"]),
     )
 
 
@@ -598,7 +601,7 @@ def _minimize_finishing_tickets(
             pending_target_id = NULL, pending_presence_tier = NULL,
             pending_ping_automatic = NULL, pending_ping_reserved_at = NULL,
             pending_response_deadline = NULL, review_status_at = NULL,
-            {_RESET_REVIEW_PROGRESS}, created_at = '1970-01-01T00:00:00+00:00'
+            {_RESET_REVIEW_PROGRESS}, has_conflicts = 0, created_at = '1970-01-01T00:00:00+00:00'
             WHERE {condition}""",
         parameters,
     )
@@ -695,6 +698,18 @@ def _add_review_progress_v8(connection: sqlite3.Connection) -> None:
     )
 
 
+def _add_ticket_conflicts_v9(connection: sqlite3.Connection) -> None:
+    connection.execute(
+        """
+        ALTER TABLE tickets ADD COLUMN has_conflicts INTEGER NOT NULL DEFAULT 0
+            CHECK (has_conflicts IN (0, 1))
+        """
+    )
+    connection.execute("ALTER TABLE tickets ADD COLUMN conflict_merge_at TEXT")
+    # Unchanged PRs would otherwise never report the conflicts they already have
+    connection.execute("UPDATE github_pr_sync SET pr_etag = NULL")
+
+
 MIGRATIONS = (
     _create_schema_v1,
     _minimize_persisted_data_v2,
@@ -704,6 +719,7 @@ MIGRATIONS = (
     _add_initial_reviews_checked_v6,
     _add_github_requested_reviewers_v7,
     _add_review_progress_v8,
+    _add_ticket_conflicts_v9,
 )
 
 
@@ -1186,6 +1202,14 @@ class GitHubTicketsStore(SQLiteStore):
                 progress,
                 updated_at,
                 refresh_message,
+            )
+
+    async def update_conflicts(
+        self, ticket_id: int, *, has_conflicts: bool, updated_at: datetime
+    ) -> Ticket | None:
+        async with self._lock:
+            return await asyncio.to_thread(
+                self._update_conflicts_sync, ticket_id, has_conflicts, updated_at
             )
 
     async def excluded_ticket_ids(self, guild_id: int, user_id: int) -> frozenset[int]:
@@ -3566,7 +3590,7 @@ class GitHubTicketsStore(SQLiteStore):
                 UPDATE tickets
                 SET review_status = ?, review_status_at = ?, review_event_id = ?,
                     commits_pushed_at = ?, review_history_read = ?,
-                    rereview_ping_pending = ?,
+                    rereview_ping_pending = ?, conflict_merge_at = ?,
                     projection_sync_at = CASE WHEN ? THEN ? ELSE projection_sync_at END,
                     transition_version = transition_version + ?
                 WHERE ticket_id = ? AND state = 'claimed' AND assignee_id = ?
@@ -3578,12 +3602,35 @@ class GitHubTicketsStore(SQLiteStore):
                     _serialize_optional_datetime(progress.commits_pushed_at),
                     int(progress.history_read),
                     int(progress.rereview_ping_pending),
+                    _serialize_optional_datetime(progress.conflict_merge_at),
                     int(refresh_message),
                     _serialize_datetime(updated_at),
                     int(refresh_message),
                     ticket_id,
                     assignee_id,
                 ),
+            )
+            if cursor.rowcount == 0:
+                return None
+            row = connection.execute(
+                "SELECT * FROM tickets WHERE ticket_id = ?", (ticket_id,)
+            ).fetchone()
+            return _decode_ticket(connection, row)
+
+    def _update_conflicts_sync(
+        self, ticket_id: int, has_conflicts: bool, updated_at: datetime
+    ) -> Ticket | None:
+        with self._db.connection() as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            # updated_at stays put because assignment sync compares it with GitHub events
+            cursor = connection.execute(
+                """
+                UPDATE tickets
+                SET has_conflicts = ?, projection_sync_at = ?,
+                    transition_version = transition_version + 1
+                WHERE ticket_id = ? AND state IN ('open', 'claimed')
+                """,
+                (int(has_conflicts), _serialize_datetime(updated_at), ticket_id),
             )
             if cursor.rowcount == 0:
                 return None

@@ -143,6 +143,8 @@ class ReviewProgress:
     # A new claim has to read the whole timeline once to find the reviewer's earlier reviews
     history_read: bool = False
     rereview_ping_pending: bool = False
+    # When a merge was found that may have resolved the conflicts, until GitHub confirms it
+    conflict_merge_at: datetime | None = None
 
     def looks_like(self, other: ReviewProgress) -> bool:
         return (self.status, self.since, self.commits_pushed_at) == (
@@ -193,6 +195,7 @@ class Ticket:
     github_direct_target_id: int | None = None
     automatic_ping_count: int = 0
     review_progress: ReviewProgress = ReviewProgress()
+    has_conflicts: bool = False
 
     @property
     def status_since(self) -> datetime:

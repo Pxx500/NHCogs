@@ -262,15 +262,13 @@ def ticket_status(
     reviewer_mention: str | None,
     progress: ReviewProgress,
     since: datetime,
+    has_conflicts: bool = False,
 ) -> TicketStatus:
-    if reviewer_mention is None:
-        return TicketStatus(
-            catalog_text(
-                "githubtickets.ticket_status.needs_reviewer", since=_relative_time(since)
-            ),
-            TICKET_OPEN_COLOR,
-        )
-    key, color = _CLAIMED_STATUS_PRESENTATION[progress.status]
+    key, color = (
+        _CLAIMED_STATUS_PRESENTATION[progress.status]
+        if reviewer_mention is not None
+        else ("githubtickets.ticket_status.needs_reviewer", TICKET_OPEN_COLOR)
+    )
     text = catalog_text(
         key,
         author_mention=author_mention,
@@ -283,6 +281,8 @@ def ticket_status(
             status=text,
             pushed=_relative_time(progress.commits_pushed_at),
         )
+    if has_conflicts:
+        text = catalog_text("githubtickets.ticket_status.with_conflicts", status=text)
     return TicketStatus(text, color)
 
 
@@ -441,6 +441,14 @@ def pr_review_activity_notification(
 def pr_rereview_activity_notification(target_mention: str, *, url: str) -> str:
     return catalog_text(
         "githubtickets.activity.pr_rereview_requested",
+        target_mention=target_mention,
+        url=url,
+    )
+
+
+def pr_conflicts_resolved_notification(target_mention: str, *, url: str) -> str:
+    return catalog_text(
+        "githubtickets.activity.pr_conflicts_resolved",
         target_mention=target_mention,
         url=url,
     )

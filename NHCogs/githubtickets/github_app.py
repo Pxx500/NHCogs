@@ -179,6 +179,8 @@ class PullRequestSnapshot:
     is_public: bool = True
     head_sha: str | None = None
     requested_reviewers: tuple[GitHubUser, ...] = ()
+    # None while GitHub is still checking
+    mergeable: bool | None = None
 
     @property
     def is_open(self) -> bool:
@@ -210,6 +212,7 @@ class TimelineEvent:
         "review_request_removed",
         "review_dismissed",
         "head_ref_force_pushed",
+        "committed",
     ]
     actor: GitHubUser | None
     occurred_at: datetime
@@ -218,6 +221,8 @@ class TimelineEvent:
     team: GitHubTeam | None = None
     review_id: str | None = None
     html_url: str | None = None
+    parent_shas: tuple[str, ...] = ()
+    lists_conflicts: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -1088,6 +1093,7 @@ def _decode_pull_request_snapshot(
         if isinstance(raw_teams, list)
         else ()
     )
+    raw_mergeable = payload.get("mergeable")
     raw_reviewers = payload.get("requested_reviewers")
     requested_reviewers = (
         tuple(_decode_user(reviewer) for reviewer in _sequence(raw_reviewers))
@@ -1131,6 +1137,7 @@ def _decode_pull_request_snapshot(
         is_public=not bool(repository.get("private", False)),
         head_sha=head_sha,
         requested_reviewers=requested_reviewers,
+        mergeable=raw_mergeable if isinstance(raw_mergeable, bool) else None,
     )
 
 
@@ -1248,6 +1255,34 @@ def _decode_review_dismissed_timeline_event(
     )
 
 
+def _decode_commit_timeline_event(raw: Mapping[str, object]) -> TimelineEvent | None:
+    sha = raw.get("sha")
+    committer = raw.get("committer")
+    parents = raw.get("parents")
+    if (
+        not isinstance(sha, str)
+        or not isinstance(committer, Mapping)
+        or committer.get("date") is None
+        or not isinstance(parents, list)
+    ):
+        return None
+    message = raw.get("message")
+    return TimelineEvent(
+        kind="committed",
+        actor=None,
+        occurred_at=_parse_datetime(committer["date"]),
+        event_id=sha,
+        parent_shas=tuple(
+            str(parent["sha"])
+            for parent in parents
+            if isinstance(parent, Mapping) and parent.get("sha") is not None
+        ),
+        # Git can append this section to the message of a merge that had conflicts
+        lists_conflicts=isinstance(message, str)
+        and "# Conflicts:" in message.splitlines(),
+    )
+
+
 def _decode_force_push_timeline_event(
     raw: Mapping[str, object],
 ) -> TimelineEvent | None:
@@ -1339,6 +1374,7 @@ def _decode_timeline_event(raw: object) -> TimelineEvent | None:
     decoder = {
         "reviewed": _decode_review_timeline_event,
         "review_dismissed": _decode_review_dismissed_timeline_event,
+        "committed": _decode_commit_timeline_event,
         "head_ref_force_pushed": _decode_force_push_timeline_event,
     }.get(str(event))
     return decoder(raw) if decoder is not None else None
