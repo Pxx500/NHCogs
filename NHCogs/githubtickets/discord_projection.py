@@ -7,17 +7,42 @@ from typing import Any
 import discord
 
 from ..discord_admission import DeletionReason, Priority, for_bot
-from .models import Ticket, TicketState
+from .models import Ticket
 from .presentation import (
     UNKNOWN_AUTHOR,
+    TicketStatus,
     automatic_review_notification,
     direct_review_notification,
     thread_name,
     ticket_embed,
+    ticket_status,
 )
 from .projection import ProjectionNotFound, ProjectionUnavailable
 
 RECOVERY_LOOKBACK = timedelta(seconds=5)
+
+
+def _reviewer_mention(ticket: Ticket) -> str | None:
+    return f"<@{ticket.assignee_id}>" if ticket.assignee_id is not None else None
+
+
+def _author_mention(ticket: Ticket) -> str:
+    if ticket.author_id is not None:
+        return f"<@{ticket.author_id}>"
+    if ticket.github_author_login:
+        return discord.utils.escape_mentions(
+            discord.utils.escape_markdown(ticket.github_author_login)
+        )
+    return UNKNOWN_AUTHOR
+
+
+def ticket_status_of(ticket: Ticket) -> TicketStatus:
+    return ticket_status(
+        author_mention=_author_mention(ticket),
+        reviewer_mention=_reviewer_mention(ticket),
+        progress=ticket.review_progress,
+        since=ticket.status_since,
+    )
 
 
 class DiscordTicketProjection:
@@ -336,17 +361,8 @@ class DiscordTicketProjection:
         reviewer_github: str | None = None,
     ) -> discord.Embed:
         teams = (ticket.team_display,) if ticket.team_display else ()
-        reviewer_id = ticket.assignee_id
-        reviewer_mention = f"<@{reviewer_id}>" if reviewer_id is not None else None
-        claimed = ticket.state is TicketState.CLAIMED or reviewer_id is not None
-        if ticket.author_id is not None:
-            author_mention = f"<@{ticket.author_id}>"
-        elif ticket.github_author_login:
-            author_mention = discord.utils.escape_mentions(
-                discord.utils.escape_markdown(ticket.github_author_login)
-            )
-        else:
-            author_mention = UNKNOWN_AUTHOR
+        reviewer_mention = _reviewer_mention(ticket)
+        author_mention = _author_mention(ticket)
         spec = ticket_embed(
             title=ticket.pr_title,
             url=ticket.pr_url,
@@ -356,7 +372,7 @@ class DiscordTicketProjection:
             teams=teams,
             reviewer_mention=reviewer_mention,
             reviewer_github=reviewer_github,
-            claimed=claimed,
+            status=ticket_status_of(ticket),
         )
         embed = discord.Embed(
             title=spec.title,

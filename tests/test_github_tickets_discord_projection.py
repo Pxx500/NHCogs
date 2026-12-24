@@ -342,6 +342,7 @@ class DiscordTicketProjectionTests(unittest.IsolatedAsyncioTestCase):
             repository_full_name=current.repository_full_name,
             pr_number=current.pr_number,
             teams=("rendering, performance",),
+            status=adapter_module.ticket_status_of(current),
         )
         embed = kwargs["embed"]
         self.assertEqual(embed.author_name, expected.author_name)
@@ -417,14 +418,14 @@ class DiscordTicketProjectionTests(unittest.IsolatedAsyncioTestCase):
             teams=("rendering, performance",),
             reviewer_mention="<@40>",
             reviewer_github="nova-dev",
-            claimed=True,
+            status=adapter_module.ticket_status_of(current),
         )
         embed = edit_kwargs["embed"]
         self.assertEqual(embed.author_name, expected.author_name)
         self.assertEqual(embed.title, expected.title)
         self.assertEqual(embed.url, expected.url)
         self.assertEqual(embed.description, expected.description)
-        self.assertEqual(embed.color.value, presentation.TICKET_CLAIMED_COLOR)
+        self.assertEqual(embed.color.value, presentation.TICKET_WAITING_COLOR)
         self.assertIs(edit_kwargs["view"], view)
         allowed_mentions = edit_kwargs["allowed_mentions"]
         self.assertFalse(allowed_mentions.users)
@@ -458,6 +459,7 @@ class DiscordTicketProjectionTests(unittest.IsolatedAsyncioTestCase):
             repository_full_name=current.repository_full_name,
             pr_number=current.pr_number,
             teams=("rendering, performance",),
+            status=adapter_module.ticket_status_of(current),
         )
         embed = edit_kwargs["embed"]
         self.assertEqual(embed.author_name, expected.author_name)

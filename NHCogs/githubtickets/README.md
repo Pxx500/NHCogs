@@ -102,6 +102,16 @@ The available ping behaviors are:
 
 If the PR already has an eligible GitHub assignee or an active pre-creation `Approve` / `Request changes` review when initial GitHub sync runs, that reviewer claims the ticket and cancels any remaining scheduled pings (including direct routing). Individual GitHub `requested_reviewers` on automatic tickets bypass the volunteer window to schedule a direct reviewer ping (falling back to automatic team routing if matched teams exist).
 
+### See your tickets
+
+`/mytickets`
+
+Shows a private list of the server's active tickets that involve you, with the longest wait first. Available to participants. Each entry links to the pull request and the Discord ticket. Long lists are split into several messages.
+
+- **Waiting for you**: tickets you claimed that wait for your review, your own PRs with requested changes, and tickets that pinged you and are waiting for your response
+- **Waiting for others**: your other PRs, and tickets you claimed that you approved or requested changes on
+- **Open in your teams**: tickets without a reviewer in your GitHub review teams, except your own and those you declined or unassigned yourself from
+
 ### Manage your developer profile
 
 `/developerprofile` (or **Developer Profile** in the DM menu)
@@ -110,7 +120,7 @@ Opens an ephemeral dashboard (or a direct message dashboard when opened from the
 
 - **Link GitHub** (shown as **Verify GitHub** for an unverified link and **Change GitHub** for a verified link) to verify and link their GitHub account through GitHub App Device Flow (the bot shows a short one-time code and an **Open GitHub** link button, then binds the authenticated account's numeric GitHub user ID once approved on GitHub). Unverified links are shown as `(unverified)` until verified. When a user verifies ownership of a GitHub account that is currently linked to an unverified profile on the same server, the verified link automatically reclaims that GitHub account (removing the old profile if all its pings are enabled, or clearing only its GitHub fields otherwise, and clearing pending invite requests for that account). Verified links cannot be reclaimed. If an invite channel is configured and the verified account is not yet a member of the configured GitHub organization, the bot offers an optional ephemeral button to request an organization invite from moderators
 - **Link without verification** to link a personal GitHub account by username without authorizing the GitHub App. The bot confirms that the account exists and marks the link as `(unverified)`. An account already linked to another profile on the server cannot be linked this way, and its owner can claim it later by verifying it. Tickets, review teams and pings work the same for both kinds of link, while features that act on proven account ownership require a verified one. The button is disabled while the profile has a verified link
-- **Ping Settings** to customize ping notifications (multi-select for automatic review assignments, PR approvals and change requests, PR review comments, and author pushes on claimed PRs) without altering the linked GitHub account. All four are enabled by default, and choices made before linking an account are kept
+- **Ping Settings** to customize ping notifications (multi-select for automatic review assignments, PR approvals and change requests, PR review comments, and author pushes on claimed PRs, which also covers repeated review requests) without altering the linked GitHub account. All four are enabled by default, and choices made before linking an account are kept
 - View their synced GitHub review teams
 - **Browse Teams** to browse synced review teams and their linked Discord members
 - **Find by GitHub username** to find Discord members by GitHub username using flexible matching (handles `@` prefixes, GitHub profile URLs, prefix/substring matches, and close typos)
@@ -268,6 +278,18 @@ Lists are sorted alphabetically by Discord username and show the member mention,
 
 Open tickets show Assign and Decline. Claimed tickets show Unassign.
 
+Every ticket shows its status and how long it has lasted. The status follows the reviewer who claimed the ticket, so reviews from other people do not change it:
+
+| Status | Meaning | Color |
+|---|---|---|
+| Needs reviewer | Nobody has claimed the ticket | Yellow |
+| Waiting for review | The reviewer has not approved or requested changes, or that review was dismissed | Blue |
+| Changes requested | The reviewer requested changes and the author has to respond | Red |
+| Re-review requested | The reviewer has reviewed the PR and the author requested their review again on GitHub | Blue |
+| Approved | The reviewer approved the PR | Green |
+
+New commits do not change the status. **Changes requested** and **Approved** show when the bot last noticed new commits. Review comments do not change the status either.
+
 A pinged target is only being asked to review. The main ticket shows Reviewer only after that person or another participant successfully assigns themselves to the ticket.
 
 - A participant, a member with Manage Messages, or the selected direct reviewer can assign or decline an open ticket
@@ -297,7 +319,7 @@ The cog polls GitHub and respects rate-limit headers, using conditional requests
   - Title changes and requested review team changes update the Discord ticket message
   - Individual GitHub `requested_reviewers` on open tickets schedule direct reviewer pings in the ticket thread for linked eligible participants (respecting `No ping`, `Direct then wait`, active/pending pings, and previous pings or exclusions, and falling back to automatic team routing if matched review teams exist)
   - GitHub assignee additions/removals and active `Approve` or `Request changes` reviews claim or update the Discord ticket for linked eligible participants (keeping the first eligible reviewer if already claimed, and syncing review-based claims back to GitHub assignees). Existing active pre-creation reviews are checked once during initial timeline baselining as a fallback behind current GitHub assignees, skipping dismissed reviews, reviews superseded by a later GitHub unassign, truncated timelines, and Discord declines; already-baselined tickets from before upgrade are not backfilled
-  - PR activity pings post in the ticket thread for participants who have them enabled: PR approvals, change requests, and review comments ping the linked PR author (skipping bots and self-reviews, collapsing multiple new reviews from the same reviewer in one poll), and new commits or force-pushes on claimed PRs ping the assigned reviewer (skipping initial baseline and reviewer self-force-pushes)
+  - PR activity pings post in the ticket thread for participants who have them enabled: PR approvals, change requests, and review comments ping the linked PR author (skipping bots and self-reviews, collapsing multiple new reviews from the same reviewer in one poll), and new commits or force-pushes on claimed PRs ping the assigned reviewer (skipping initial baseline and reviewer self-force-pushes). Requesting a review again from the assigned reviewer pings them once per request and replaces the push ping when both are found together. It uses the same preference as author pushes
 - **Team reconciliation (every 24 hours)**: refreshes leaf sub-teams and team memberships under the configured parent team and backfills GitHub user IDs and renamed logins on stored profiles
 
 After bot downtime, the poller silently catches up with current GitHub state and reconciles active tickets, logging normally and alerting the maintainer only on real operational errors.

@@ -3,8 +3,11 @@ from __future__ import annotations
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import datetime
 
 from NHCogs.messages import message as catalog_text
+
+from .models import ReviewProgress, ReviewStatus
 
 DISCORD_MESSAGE_LIMIT = 2_000
 DISCORD_EMBED_AUTHOR_LIMIT = 256
@@ -13,7 +16,9 @@ MAX_PR_TITLE_LENGTH = 256
 MAX_PR_URL_LENGTH = 1_024
 MAX_GITHUB_USERNAME_LENGTH = 100
 TICKET_OPEN_COLOR = 0xF0B232
-TICKET_CLAIMED_COLOR = 0x23A55A
+TICKET_WAITING_COLOR = 0x5865F2
+TICKET_CHANGES_REQUESTED_COLOR = 0xF23F43
+TICKET_APPROVED_COLOR = 0x23A55A
 _ELLIPSIS = "..."
 _PR_URL_REF_PATTERN = re.compile(
     r"https://github\.com/([a-z0-9_.-]+)/([a-z0-9_.-]+)/pull/([1-9][0-9]{0,17})(?:/|\?|#|$)",
@@ -29,8 +34,19 @@ class TicketEmbed:
     description: str
     color: int
 
+
+@dataclass(frozen=True, slots=True)
+class TicketStatus:
+    text: str
+    color: int
+
+
 NEW_TICKET_COMMAND = "newticket"
 NEW_TICKET_COMMAND_DESCRIPTION = catalog_text("githubtickets.ui.new_ticket_command_description")
+MY_TICKETS_COMMAND = "mytickets"
+MY_TICKETS_COMMAND_DESCRIPTION = catalog_text(
+    "githubtickets.ui.my_tickets_command_description"
+)
 DEVELOPER_PROFILE_SLASH_COMMAND = "developerprofile"
 DEVELOPER_PROFILE_SLASH_DESCRIPTION = catalog_text(
     "githubtickets.ui.developer_profile_slash_description"
@@ -222,6 +238,110 @@ def _ticket_author_name(repo_ref: str | None, teams_text: str) -> str | None:
     return repo_ref
 
 
+def _relative_time(moment: datetime) -> str:
+    return f"<t:{int(moment.timestamp())}:R>"
+
+
+_CLAIMED_STATUS_PRESENTATION = {
+    ReviewStatus.WAITING: ("githubtickets.ticket_status.waiting", TICKET_WAITING_COLOR),
+    ReviewStatus.CHANGES_REQUESTED: (
+        "githubtickets.ticket_status.changes_requested",
+        TICKET_CHANGES_REQUESTED_COLOR,
+    ),
+    ReviewStatus.REREVIEW_REQUESTED: (
+        "githubtickets.ticket_status.rereview_requested",
+        TICKET_WAITING_COLOR,
+    ),
+    ReviewStatus.APPROVED: ("githubtickets.ticket_status.approved", TICKET_APPROVED_COLOR),
+}
+
+
+def ticket_status(
+    *,
+    author_mention: str,
+    reviewer_mention: str | None,
+    progress: ReviewProgress,
+    since: datetime,
+) -> TicketStatus:
+    if reviewer_mention is None:
+        return TicketStatus(
+            catalog_text(
+                "githubtickets.ticket_status.needs_reviewer", since=_relative_time(since)
+            ),
+            TICKET_OPEN_COLOR,
+        )
+    key, color = _CLAIMED_STATUS_PRESENTATION[progress.status]
+    text = catalog_text(
+        key,
+        author_mention=author_mention,
+        reviewer_mention=reviewer_mention,
+        since=_relative_time(since),
+    )
+    if progress.commits_pushed_at is not None:
+        text = catalog_text(
+            "githubtickets.ticket_status.with_new_commits",
+            status=text,
+            pushed=_relative_time(progress.commits_pushed_at),
+        )
+    return TicketStatus(text, color)
+
+
+def my_tickets_entry(
+    *,
+    title: str,
+    url: str,
+    repository_full_name: str,
+    pr_number: int,
+    status: TicketStatus,
+    ticket_url: str | None,
+) -> str:
+    link_title = catalog_text(
+        "githubtickets.my_tickets.entry_title",
+        repo=repository_short_name(repository_full_name, url) or repository_full_name,
+        pr_number=pr_number,
+        title=_truncate_text(_single_line(title), MAX_PR_TITLE_LENGTH),
+    )
+    if ticket_url is None:
+        details = status.text
+    else:
+        details = catalog_text(
+            "githubtickets.my_tickets.entry_details",
+            status=status.text,
+            ticket_url=ticket_url,
+        )
+    return f"{_linked_title(link_title, url)}\n{details}"
+
+
+def my_tickets_pages(
+    *,
+    waiting_for_you: Sequence[str],
+    waiting_for_others: Sequence[str],
+    open_in_your_teams: Sequence[str],
+) -> tuple[str, ...]:
+    """Render embed descriptions, repeating a section heading when it spans pages."""
+    pages: list[str] = []
+    page = ""
+    for key, entries in (
+        ("githubtickets.my_tickets.waiting_for_you", waiting_for_you),
+        ("githubtickets.my_tickets.waiting_for_others", waiting_for_others),
+        ("githubtickets.my_tickets.open_in_your_teams", open_in_your_teams),
+    ):
+        heading = catalog_text(key, count=len(entries))
+        for index, entry in enumerate(entries):
+            block = entry if index else f"{heading}\n{entry}"
+            separator = "\n" if index else "\n\n"
+            if not page:
+                page = block
+            elif len(page) + len(separator) + len(block) > DISCORD_EMBED_DESCRIPTION_LIMIT:
+                pages.append(page)
+                page = f"{heading}\n{entry}"
+            else:
+                page += separator + block
+    if page:
+        pages.append(page)
+    return tuple(pages) or (catalog_text("githubtickets.my_tickets.empty"),)
+
+
 def ticket_embed(
     *,
     title: str,
@@ -232,7 +352,7 @@ def ticket_embed(
     teams: Sequence[str] = (),
     reviewer_mention: str | None = None,
     reviewer_github: str | None = None,
-    claimed: bool = False,
+    status: TicketStatus,
 ) -> TicketEmbed:
     repo = repository_short_name(repository_full_name, url)
     number = pr_number if pr_number > 0 else _parse_pr_url_ref(url)[1]
@@ -274,17 +394,12 @@ def ticket_embed(
             "githubtickets.ticket_embed.description_open",
             author_mention=author_mention,
         )
-    color = (
-        TICKET_CLAIMED_COLOR
-        if claimed or reviewer_mention is not None
-        else TICKET_OPEN_COLOR
-    )
     return TicketEmbed(
         author_name=author_name,
         title=safe_title,
         url=url,
-        description=description,
-        color=color,
+        description=f"{description}\n{status.text}",
+        color=status.color,
     )
 
 
@@ -319,6 +434,14 @@ def pr_review_activity_notification(
         key,
         target_mention=target_mention,
         reviewer=safe_reviewer,
+        url=url,
+    )
+
+
+def pr_rereview_activity_notification(target_mention: str, *, url: str) -> str:
+    return catalog_text(
+        "githubtickets.activity.pr_rereview_requested",
+        target_mention=target_mention,
         url=url,
     )
 

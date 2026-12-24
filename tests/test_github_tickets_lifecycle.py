@@ -43,7 +43,7 @@ class FakeInteractionResponse:
     async def defer(self, **_kwargs):
         self.defer_calls += 1
 
-    async def send_message(self, content, **kwargs):
+    async def send_message(self, content=None, **kwargs):
         self.messages.append((content, kwargs))
 
     async def send_modal(self, modal):
@@ -500,6 +500,24 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
                     modules.dashboard.NewTicketModal,
                 )
 
+                my_tickets_command = bot.tree.get_command("mytickets", type="chat_input")
+                self.assertTrue(my_tickets_command.guild_only)
+                rejected_list = FakeInteraction()
+                await my_tickets_command.callback(rejected_list)
+                self.assertEqual(
+                    rejected_list.response.messages[0][0],
+                    modules.presentation.CANNOT_USE_ACTION,
+                )
+                listed = FakeInteraction(role_ids=(99,))
+                await my_tickets_command.callback(listed)
+                self.assertEqual(
+                    listed.response.messages[0][1]["embed"].description,
+                    modules.presentation.my_tickets_pages(
+                        waiting_for_you=(), waiting_for_others=(), open_in_your_teams=()
+                    )[0],
+                )
+                self.assertTrue(listed.response.messages[0][1]["ephemeral"])
+
                 profile_dashboard_interaction = FakeInteraction(role_ids=(99,))
                 await developer_profile_command.callback(profile_dashboard_interaction)
                 self.assertEqual(
@@ -523,6 +541,9 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
 
             self.assertIsNone(
                 bot.tree.get_command("newticket", type="chat_input")
+            )
+            self.assertIsNone(
+                bot.tree.get_command("mytickets", type="chat_input")
             )
             self.assertIsNone(
                 bot.tree.get_command("developerprofile", type="chat_input")
