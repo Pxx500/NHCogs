@@ -1,5 +1,7 @@
 """Check that a moderator may choose which role the bot assigns."""
 
+from __future__ import annotations
+
 import discord
 from redbot.core import commands
 
