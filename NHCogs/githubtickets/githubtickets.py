@@ -45,7 +45,7 @@ from .dashboard import (
     send_developer_profile,
     send_new_ticket_modal,
 )
-from .discord_projection import DiscordTicketProjection
+from .discord_projection import DiscordTicketProjection, ticket_status_of
 from .github_app import (
     GitHubAppClient,
     GitHubAppCredentials,
@@ -61,6 +61,7 @@ from .github_relay import (
 )
 from .github_sync import GitHubSyncService
 from .models import PresenceTier, ReviewTeam, Ticket, TicketState
+from .my_tickets import group_my_tickets
 from .routing import CandidateFacts
 from .scheduler import DeadlineScheduler
 from .store import GitHubTicketsStore
@@ -75,6 +76,22 @@ class _OnboardingBackfillRun:
     task: asyncio.Task[None]
     message: discord.Message | None
     started: bool = False
+
+
+def _my_ticket_entry(ticket: Ticket) -> str:
+    return presentation.my_tickets_entry(
+        title=ticket.pr_title,
+        url=ticket.pr_url,
+        repository_full_name=ticket.repository_full_name,
+        pr_number=ticket.pr_number,
+        status=ticket_status_of(ticket),
+        ticket_url=(
+            f"https://discord.com/channels/{ticket.guild_id}/{ticket.channel_id}"
+            f"/{ticket.message_id}"
+            if ticket.message_id is not None
+            else None
+        ),
+    )
 
 
 def profile_user_id(value: str) -> int | None:
@@ -151,6 +168,11 @@ class GitHubTickets(commands.Cog):
             name=presentation.NEW_TICKET_COMMAND,
             description=presentation.NEW_TICKET_COMMAND_DESCRIPTION,
             callback=self._safe_open_new_ticket,
+        )
+        self._my_tickets_command = discord.app_commands.Command(
+            name=presentation.MY_TICKETS_COMMAND,
+            description=presentation.MY_TICKETS_COMMAND_DESCRIPTION,
+            callback=self._safe_open_my_tickets,
         )
         self._developer_profile_slash_command = discord.app_commands.Command(
             name=presentation.DEVELOPER_PROFILE_SLASH_COMMAND,
@@ -721,6 +743,7 @@ class GitHubTickets(commands.Cog):
     def _application_commands(self):
         return (
             self._new_ticket_command,
+            self._my_tickets_command,
             self._developer_profile_slash_command,
             self._developer_profile_context_command,
         )
@@ -885,6 +908,69 @@ class GitHubTickets(commands.Cog):
                 channel_id=getattr(interaction, "channel_id", None),
             )
             log.exception("GitHub Tickets new ticket callback failed")
+            await self._send_interaction_failure(interaction)
+
+    @discord.app_commands.guild_only()
+    async def _open_my_tickets(self, interaction: discord.Interaction) -> None:
+        guild_id = self._interaction_guild_id(interaction)
+        actor = self._actor_from_interaction(interaction)
+        if guild_id is None or not actor.can_participate:
+            await interaction.response.send_message(
+                presentation.CANNOT_USE_ACTION,
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+        for description in await self._my_tickets_pages(guild_id, actor.user_id):
+            await send_interaction_reply(
+                interaction,
+                embed=discord.Embed(
+                    title=catalog_text("githubtickets.my_tickets.title"),
+                    description=description,
+                ),
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+
+    async def _my_tickets_pages(self, guild_id: int, user_id: int) -> tuple[str, ...]:
+        profile = await self.store.get_profile(guild_id, user_id)
+        teams = (
+            await self.store.list_teams_for_profile(guild_id, profile)
+            if profile is not None
+            else ()
+        )
+        groups = group_my_tickets(
+            (
+                ticket
+                for ticket in await self.store.list_active_tickets()
+                if ticket.guild_id == guild_id
+            ),
+            user_id=user_id,
+            profile=profile,
+            team_ids={team.team_id for team in teams},
+            excluded_ticket_ids=await self.store.excluded_ticket_ids(guild_id, user_id),
+        )
+        return presentation.my_tickets_pages(
+            waiting_for_you=[_my_ticket_entry(t) for t in groups.waiting_for_you],
+            waiting_for_others=[_my_ticket_entry(t) for t in groups.waiting_for_others],
+            open_in_your_teams=[_my_ticket_entry(t) for t in groups.open_in_your_teams],
+        )
+
+    @discord.app_commands.guild_only()
+    async def _safe_open_my_tickets(self, interaction: discord.Interaction) -> None:
+        try:
+            await self._open_my_tickets(interaction)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            await self.support.report_operational_error(
+                guild_id=interaction.guild_id,
+                source="GitHubTickets",
+                action="open my tickets",
+                error=error,
+                channel_id=getattr(interaction, "channel_id", None),
+            )
+            log.exception("GitHub Tickets my tickets callback failed")
             await self._send_interaction_failure(interaction)
 
     @discord.app_commands.guild_only()

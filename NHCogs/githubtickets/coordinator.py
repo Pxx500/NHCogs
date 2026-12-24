@@ -28,6 +28,7 @@ from .models import (
     PingReservation,
     PresenceTier,
     PullRequestSyncState,
+    ReviewProgress,
     ReviewTeam,
     RoutingMode,
     Ticket,
@@ -687,6 +688,31 @@ class TicketCoordinator:
             if result.success and updated.next_action_at is not None:
                 self._wake_deadlines()
             return result
+
+    async def sync_review_progress(
+        self,
+        ticket_id: int,
+        *,
+        assignee_id: int,
+        progress: ReviewProgress,
+    ) -> TicketResult:
+        async with self._ticket_lock(ticket_id):
+            ticket = await self._store.get_ticket(ticket_id)
+            if ticket is None:
+                return TicketResult(False, INACTIVE_TICKET)
+            refresh_message = not progress.looks_like(ticket.review_progress)
+            updated = await self._store.update_review_progress(
+                ticket_id,
+                assignee_id=assignee_id,
+                progress=progress,
+                updated_at=self._clock(),
+                refresh_message=refresh_message,
+            )
+            if updated is None:
+                return TicketResult(False, INACTIVE_TICKET)
+            if not refresh_message:
+                return TicketResult(True)
+            return await self._edit_after_transition(updated)
 
     async def reconcile_github_direct_reviewer(
         self,

@@ -1,0 +1,340 @@
+import sqlite3
+import tempfile
+import unittest
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from tests import test_github_tickets_review_regressions as regressions
+from tests.githubtickets_loader import isolated_githubtickets_modules
+
+NOW = datetime(2026, 12, 24, 12, 0, tzinfo=timezone.utc)
+
+
+def at(minutes: int) -> datetime:
+    return NOW + timedelta(minutes=minutes)
+
+
+class AdvanceReviewProgressTests(unittest.TestCase):
+    def setUp(self):
+        context = isolated_githubtickets_modules(Path("unused"))
+        self.mods = context.__enter__()
+        self.addCleanup(context.__exit__, None, None, None)
+        self.status = self.mods.models.ReviewStatus
+        self.claimed = self.mods.models.ReviewProgress(since=NOW)
+
+    def event(self, kind, minute, event_id, *, user=801, **fields):
+        gh = self.mods.github_app
+        return gh.TimelineEvent(
+            kind=kind,
+            actor=gh.GitHubUser(user, f"user{user}") if user is not None else None,
+            occurred_at=at(minute),
+            event_id=event_id,
+            **fields,
+        )
+
+    def review(self, state, minute, event_id, **fields):
+        return self.event("reviewed", minute, event_id, review_state=state, **fields)
+
+    def advance(self, progress, *events):
+        return self.mods.review_progress.advance_review_progress(
+            progress, events, is_reviewer=lambda user: user.user_id == 801
+        )
+
+    def test_repeated_request_hands_the_ticket_back_to_the_reviewer(self):
+        changes = self.review("changes_requested", 1, "r1")
+        result = self.advance(self.claimed, changes)
+        self.assertEqual((result.status, result.since), (self.status.CHANGES_REQUESTED, at(1)))
+
+        again = self.event("review_requested", 5, "q1")
+        requested = self.advance(result, changes, again)
+        self.assertEqual(
+            (requested.status, requested.since), (self.status.REREVIEW_REQUESTED, at(5))
+        )
+        self.assertEqual(self.advance(requested, changes, again), requested)
+
+        approved = self.advance(requested, changes, again, self.review("approved", 9, "r2"))
+        self.assertEqual((approved.status, approved.since), (self.status.APPROVED, at(9)))
+
+    def test_other_people_comments_and_first_requests_change_nothing(self):
+        for event in (
+            self.review("approved", 1, "r1", user=802),
+            self.event("review_requested", 1, "q1"),
+            self.review("commented", 1, "r1"),
+        ):
+            result = self.advance(self.claimed, event)
+            self.assertEqual((result.status, result.since), (self.status.WAITING, NOW))
+
+        commented = self.advance(self.claimed, self.review("commented", 1, "r1"))
+        self.assertIs(
+            self.advance(commented, self.event("review_requested", 2, "q1")).status,
+            self.status.REREVIEW_REQUESTED,
+        )
+        first_request = self.event("review_requested", 0, "q0")
+        self.assertEqual(
+            self.advance(commented, first_request, self.review("commented", 1, "r1")), commented
+        )
+        self.assertIs(
+            self.advance(commented, self.event("review_requested", 2, "q1", user=802)).status,
+            self.status.WAITING,
+        )
+
+    def test_dismissal_only_reverts_the_review_that_decided_the_status(self):
+        approved = self.advance(self.claimed, self.review("approved", 1, "r1"))
+        other = self.event("review_dismissed", 3, "d0", user=None, review_id="r0")
+        self.assertEqual(self.advance(approved, other), approved)
+
+        dismissal = self.event("review_dismissed", 3, "d1", user=None, review_id="r1")
+        # The approval may be on an earlier timeline page or come back rewritten as dismissed
+        for events in ((dismissal,), (self.review("dismissed", 1, "r1"), dismissal)):
+            for start in (approved, self.claimed) if len(events) == 2 else (approved,):
+                result = self.advance(start, *events)
+                self.assertEqual((result.status, result.since), (self.status.WAITING, at(3)))
+                self.assertEqual(self.advance(result, *events), result)
+
+
+class ReviewProgressSyncTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name)
+        context = isolated_githubtickets_modules(self.path)
+        self.mods = context.__enter__()
+        self.addCleanup(context.__exit__, None, None, None)
+        self.projection = regressions.FakeProjection()
+        self.store, self.client, self.coordinator, self.sync, _, self.clock = (
+            await regressions.ReviewRegressionTests()._make_env(
+                self.mods, self.path, NOW, projection=self.projection
+            )
+        )
+        self.addCleanup(self.store.close)
+        self.pings = []
+        self.fail_pings = False
+
+        async def ping(_thread_id, target_id, content):
+            if self.fail_pings:
+                raise RuntimeError("controlled send failure")
+            self.pings.append((target_id, content))
+
+        self.sync._send_activity_ping = ping
+        self.client.bump_pr(labels=("Discord Ticket",), head_sha="sha1")
+        await self.sync.poll_labeled_pull_requests_once()
+        ticket = await self.store.get_active_ticket_by_pr(1, 77, 99)
+        self.ticket_id = ticket.ticket_id
+        self.clock[0] = at(1)
+        await self.coordinator.claim(
+            self.ticket_id, self.mods.coordinator.TicketActor(101, True, False)
+        )
+        await self.sync.drain_outbox_once()
+        await self.poll()
+
+    async def poll(self, minute=None):
+        if minute is not None:
+            self.clock[0] = at(minute)
+        await self.sync.poll_active_tickets_once()
+        return (await self.store.get_ticket(self.ticket_id)).review_progress
+
+    def add_event(self, kind, minute, event_id, **fields):
+        gh = self.mods.github_app
+        self.client.timeline.append(
+            gh.TimelineEvent(
+                kind=kind,
+                actor=gh.GitHubUser(801, "DevA"),
+                occurred_at=at(minute),
+                event_id=event_id,
+                **fields,
+            )
+        )
+
+    async def test_push_keeps_the_status_until_the_author_requests_another_review(self):
+        status = self.mods.models.ReviewStatus
+        self.add_event("reviewed", 5, "r1", review_state="changes_requested")
+        progress = await self.poll(5)
+        self.assertEqual((progress.status, progress.since), (status.CHANGES_REQUESTED, at(5)))
+
+        self.client.bump_pr(head_sha="sha2")
+        progress = await self.poll(8)
+        self.assertIs(progress.status, status.CHANGES_REQUESTED)
+        self.assertEqual(progress.commits_pushed_at, at(8))
+        self.assertEqual(len(self.pings), 1)
+
+        self.client.bump_pr(head_sha="sha3")
+        self.add_event("review_requested", 10, "q1")
+        progress = await self.poll(10)
+        self.assertIs(progress.status, status.REREVIEW_REQUESTED)
+        self.assertIsNone(progress.commits_pushed_at)
+        self.assertEqual(len(self.pings), 2)
+        self.assertEqual(self.pings[-1][0], 101)
+        self.assertIn("requested again", self.pings[-1][1])
+
+        await self.poll(11)
+        self.assertEqual(len(self.pings), 2)
+
+    async def test_failed_rereview_ping_is_retried_without_delaying_the_status(self):
+        status = self.mods.models.ReviewStatus
+        self.add_event("reviewed", 5, "r1", review_state="changes_requested")
+        await self.poll(5)
+        self.add_event("review_requested", 10, "q1")
+        self.fail_pings = True
+        self.assertIs((await self.poll(10)).status, status.REREVIEW_REQUESTED)
+        self.assertEqual(self.pings, [])
+        self.fail_pings = False
+        self.assertIs((await self.poll(11)).status, status.REREVIEW_REQUESTED)
+        self.assertEqual(len(self.pings), 1)
+
+    async def test_requests_older_than_the_claim_do_not_ping(self):
+        actor = self.mods.coordinator.TicketActor(101, True, False)
+        self.add_event("reviewed", 5, "r1", review_state="changes_requested")
+        await self.poll(5)
+        await self.coordinator.unassign(self.ticket_id, actor)
+        released = await self.store.get_ticket(self.ticket_id)
+        self.assertEqual(released.status_since, at(5))
+        self.add_event("review_requested", 6, "q1")
+        await self.sync.drain_outbox_once()
+        await self.poll(7)
+        self.clock[0] = at(8)
+        await self.coordinator.claim(self.ticket_id, actor)
+        await self.sync.drain_outbox_once()
+        self.add_event("assigned", 8, "a1")
+        progress = await self.poll(9)
+        self.assertIs(progress.status, self.mods.models.ReviewStatus.REREVIEW_REQUESTED)
+        self.assertEqual(self.pings, [])
+
+    async def test_claim_finds_reviews_on_earlier_timeline_pages(self):
+        actor = self.mods.coordinator.TicketActor(101, True, False)
+        await self.coordinator.unassign(self.ticket_id, actor)
+        await self.sync.drain_outbox_once()
+        self.add_event("reviewed", 0, "r1", review_state="changes_requested")
+        for index in range(110):
+            self.add_event("head_ref_force_pushed", 1, f"f{index}")
+        await self.poll(2)
+        self.clock[0] = at(3)
+        await self.coordinator.claim(self.ticket_id, actor)
+        await self.sync.drain_outbox_once()
+        progress = await self.poll(4)
+        self.assertIs(progress.status, self.mods.models.ReviewStatus.CHANGES_REQUESTED)
+        self.assertEqual(self.pings, [])
+        self.add_event("review_requested", 5, "q1")
+        progress = await self.poll(5)
+        self.assertIs(progress.status, self.mods.models.ReviewStatus.REREVIEW_REQUESTED)
+        self.assertEqual(len(self.pings), 1)
+
+    async def test_reading_the_history_keeps_teams_and_linking_later_still_finds_reviews(self):
+        gh = self.mods.github_app
+        actor = self.mods.coordinator.TicketActor(104, True, False)
+        await self.coordinator.unassign(
+            self.ticket_id, self.mods.coordinator.TicketActor(101, True, False)
+        )
+        await self.sync.drain_outbox_once()
+        team = self.client.snapshot.requested_teams[0]
+        self.add_event("review_request_removed", 1, "t1", team=team)
+        self.client.timeline.append(
+            gh.TimelineEvent(
+                kind="reviewed", actor=gh.GitHubUser(804, "DevD"), occurred_at=at(1),
+                event_id="r1", review_state="commented",
+            )
+        )
+        for index in range(110):
+            self.add_event("head_ref_force_pushed", 1, f"f{index}")
+        self.add_event("review_requested", 2, "t2", team=team)
+        await self.poll(2)
+        self.client.bump_pr(requested_teams=())
+        await self.poll(3)
+        await self.coordinator.claim(self.ticket_id, actor)
+        self.assertFalse((await self.poll(4)).history_read)
+
+        await self.store.save_profile(
+            guild_id=1, user_id=104, github_user_id=804, github_username="DevD",
+            automatic_pings=True, updated_at=at(5),
+        )
+        self.client.scripted_errors["timeline"] = [
+            gh.GitHubRequestError("read pull request timeline", 502, retryable=True)
+        ]
+        self.assertFalse((await self.poll(5)).history_read)
+        progress = await self.poll(6)
+        self.assertTrue(progress.history_read)
+        self.assertEqual(progress.event_id, "r1")
+        self.assertEqual((await self.store.get_ticket(self.ticket_id)).team_ids, (50,))
+
+    async def test_discovery_finds_the_review_of_an_existing_assignee(self):
+        await self.coordinator.finish_from_github(self.ticket_id)
+        gh = self.mods.github_app
+        self.sync._label_removed_at.clear()
+        self.add_event("reviewed", 0, "r1", review_state="changes_requested")
+        self.client.bump_pr(
+            labels=("Discord Ticket",), assignees=(gh.GitHubUser(801, "DevA"),)
+        )
+        self.clock[0] = at(3)
+        await self.sync.drain_outbox_once()
+        self.client.bump_pr(labels=("Discord Ticket",))
+        self.sync._label_removed_at.clear()
+        await self.sync.poll_labeled_pull_requests_once()
+        self.ticket_id = (await self.store.get_active_ticket_by_pr(1, 77, 99)).ticket_id
+        progress = await self.poll(4)
+        self.assertIs(progress.status, self.mods.models.ReviewStatus.CHANGES_REQUESTED)
+
+    async def test_comment_reviews_do_not_edit_the_ticket(self):
+        edits = []
+
+        async def edit_ticket(ticket, *, reviewer_github=None):
+            edits.append((ticket, reviewer_github))
+
+        self.projection.edit_ticket = edit_ticket
+        for minute in (5, 6):
+            self.add_event("reviewed", minute, f"r{minute}", review_state="commented")
+            await self.poll(minute)
+        self.assertEqual(edits, [])
+
+    async def test_upgrade_finds_the_status_of_tickets_claimed_earlier(self):
+        self.add_event("reviewed", 3, "r0", review_state="commented")
+        self.add_event("review_requested", 4, "q1")
+        self.add_event("reviewed", 5, "r1", review_state="approved")
+        await self.poll(5)
+        self.store.close()
+        path = self.path / "tickets.sqlite"
+        with closing(sqlite3.connect(path)) as connection:
+            for column in (
+                "review_status", "review_status_at", "review_event_id", "commits_pushed_at",
+                "review_history_read", "rereview_ping_pending",
+            ):
+                connection.execute(f"ALTER TABLE tickets DROP COLUMN {column}")
+            connection.execute("PRAGMA user_version = 7")
+            connection.commit()
+        self.store.open()
+        await self.store.initialize()
+        self.assertEqual(await self.store.due_ticket_ids(at(6)), (self.ticket_id,))
+        progress = await self.poll(6)
+        self.assertEqual(
+            (progress.status, progress.since), (self.mods.models.ReviewStatus.APPROVED, at(5))
+        )
+        self.assertEqual(self.pings, [])
+
+    async def test_my_tickets_groups_by_who_acts_next(self):
+        async def groups(user_id):
+            return self.mods.my_tickets.group_my_tickets(
+                await self.store.list_active_tickets(),
+                user_id=user_id,
+                profile=await self.store.get_profile(1, user_id),
+                team_ids={50},
+                excluded_ticket_ids=await self.store.excluded_ticket_ids(1, user_id),
+            )
+
+        await self.store.save_profile(
+            guild_id=1, user_id=103, github_user_id=803, github_username="AuthorDev",
+            automatic_pings=True, updated_at=NOW,
+        )
+        self.assertEqual(len((await groups(101)).waiting_for_you), 1)
+        self.assertEqual(len((await groups(103)).waiting_for_others), 1)
+        self.assertEqual(await groups(102), self.mods.my_tickets.MyTickets((), (), ()))
+
+        self.add_event("reviewed", 5, "r1", review_state="changes_requested")
+        await self.poll(5)
+        self.assertEqual(len((await groups(101)).waiting_for_others), 1)
+        self.assertEqual(len((await groups(103)).waiting_for_you), 1)
+
+        await self.coordinator.unassign(
+            self.ticket_id, self.mods.coordinator.TicketActor(101, True, False)
+        )
+        self.assertEqual(await groups(101), self.mods.my_tickets.MyTickets((), (), ()))
+        self.assertEqual(len((await groups(102)).open_in_your_teams), 1)
+        self.assertEqual(len((await groups(103)).waiting_for_others), 1)

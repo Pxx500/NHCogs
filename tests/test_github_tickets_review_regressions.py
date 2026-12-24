@@ -592,6 +592,7 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                         title="Fix [click](https://evil.test) **now**",
                         url=client.snapshot.url,
                         author_mention="<@101>",
+                        status=mods.presentation.TicketStatus("Status", 0),
                     )
                     self.assertIn(r"\[click\](https://evil.test) \*\*now\*\*", rendered.title)
 

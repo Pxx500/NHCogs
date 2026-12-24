@@ -1,25 +1,13 @@
-import importlib.util
-import sys
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 
-PRESENTATION_PATH = (
-    Path(__file__).parents[1] / "NHCogs" / "githubtickets" / "presentation.py"
-)
+from tests.githubtickets_loader import isolated_githubtickets_modules
 
 
 def load_presentation_module():
-    name = "githubtickets_presentation_test"
-    spec = importlib.util.spec_from_file_location(name, PRESENTATION_PATH)
-    assert spec is not None
-    assert spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    try:
-        spec.loader.exec_module(module)
-        return module
-    finally:
-        sys.modules.pop(name, None)
+    with isolated_githubtickets_modules(Path("unused")) as modules:
+        return modules.presentation
 
 
 class GitHubTicketsPresentationTests(unittest.TestCase):
@@ -33,54 +21,92 @@ class GitHubTicketsPresentationTests(unittest.TestCase):
             "pr_number": 5261,
         }
 
-        claimed_full = presentation.ticket_embed(
+        status = presentation.TicketStatus("Status line", 0x123456)
+
+        claimed = presentation.ticket_embed(
             **base,
             teams=("Rendering Review", "Performance Review"),
             reviewer_mention="@Nova",
             reviewer_github="nova-dev",
-            claimed=True,
+            status=status,
         )
         self.assertEqual(
-            claimed_full,
+            claimed,
             presentation.TicketEmbed(
                 author_name="GT5-Unofficial #5261 · Rendering Review, Performance Review",
                 title="Fix shader cache invalidation",
                 url=base["url"],
-                description="By @Mira · Reviewer: @Nova (`nova-dev`)",
-                color=presentation.TICKET_CLAIMED_COLOR,
+                description="By @Mira · Reviewer: @Nova (`nova-dev`)\nStatus line",
+                color=0x123456,
             ),
         )
-        self.assertEqual(presentation.TICKET_OPEN_COLOR, 0xF0B232)
-        self.assertEqual(presentation.TICKET_CLAIMED_COLOR, 0x23A55A)
 
         claimed_no_github = presentation.ticket_embed(
-            **base,
-            teams=("Performance Review",),
-            reviewer_mention="@Nova",
+            **base, teams=("Performance Review",), reviewer_mention="@Nova", status=status
         )
-        self.assertEqual(claimed_no_github.color, presentation.TICKET_CLAIMED_COLOR)
         self.assertEqual(claimed_no_github.author_name, "GT5-Unofficial #5261 · Performance Review")
-        self.assertEqual(claimed_no_github.description, "By @Mira · Reviewer: @Nova")
-
-        open_with_teams = presentation.ticket_embed(
-            **base,
-            teams=("Rendering Review", "Performance Review"),
-        )
-        self.assertEqual(open_with_teams.color, presentation.TICKET_OPEN_COLOR)
-        self.assertEqual(open_with_teams.description, "By @Mira")
         self.assertEqual(
-            open_with_teams.author_name,
-            "GT5-Unofficial #5261 · Rendering Review, Performance Review",
+            claimed_no_github.description, "By @Mira · Reviewer: @Nova\nStatus line"
         )
 
-        open_no_teams = presentation.ticket_embed(**base)
-        self.assertEqual(open_no_teams.color, presentation.TICKET_OPEN_COLOR)
+        open_no_teams = presentation.ticket_embed(**base, status=status)
         self.assertEqual(open_no_teams.author_name, "GT5-Unofficial #5261")
-        self.assertEqual(open_no_teams.description, "By @Mira")
+        self.assertEqual(open_no_teams.description, "By @Mira\nStatus line")
 
-        claimed_flag_only = presentation.ticket_embed(**base, claimed=True)
-        self.assertEqual(claimed_flag_only.color, presentation.TICKET_CLAIMED_COLOR)
-        self.assertEqual(claimed_flag_only.description, "By @Mira")
+    def test_ticket_status_names_the_person_expected_to_act(self):
+        presentation = load_presentation_module()
+        since = datetime(2026, 12, 24, 12, 0, tzinfo=timezone.utc)
+        when = f"<t:{int(since.timestamp())}:R>"
+        progress = presentation.ReviewProgress
+        status = presentation.ReviewStatus
+
+        def render(value, reviewer="@Nova"):
+            result = presentation.ticket_status(
+                author_mention="@Mira", reviewer_mention=reviewer, progress=value, since=since
+            )
+            return result.text, result.color
+
+        self.assertEqual(
+            render(progress(), reviewer=None), (f"🔍 **Needs reviewer** · {when}", 0xF0B232)
+        )
+        self.assertEqual(
+            render(progress()), (f"⏳ **Waiting for review** from @Nova · {when}", 0x5865F2)
+        )
+        self.assertEqual(
+            render(progress(status.CHANGES_REQUESTED, commits_pushed_at=since)),
+            (
+                f"✏️ **Changes requested**, waiting for @Mira · {when} · new commits {when}",
+                0xF23F43,
+            ),
+        )
+        self.assertEqual(
+            render(progress(status.REREVIEW_REQUESTED)),
+            (f"🔄 **Re-review requested**, waiting for @Nova · {when}", 0x5865F2),
+        )
+        self.assertEqual(
+            render(progress(status.APPROVED)),
+            (f"✅ **Approved** by @Nova · {when}", 0x23A55A),
+        )
+
+    def test_my_tickets_pages_keep_every_entry_within_the_embed_limit(self):
+        presentation = load_presentation_module()
+        entries = [f"ticket-{index:03d} " + "x" * 300 for index in range(40)]
+        pages = presentation.my_tickets_pages(
+            waiting_for_you=entries[:1],
+            waiting_for_others=entries[1:39],
+            open_in_your_teams=entries[39:],
+        )
+        self.assertGreater(len(pages), 1)
+        self.assertTrue(all(len(page) <= 4096 for page in pages))
+        self.assertTrue(all(page.startswith("**") for page in pages))
+        text = "\n".join(pages)
+        self.assertEqual([text.count(entry[:10]) for entry in entries], [1] * 40)
+        self.assertEqual(
+            presentation.my_tickets_pages(
+                waiting_for_you=(), waiting_for_others=(), open_in_your_teams=()
+            ),
+            ("You have no active tickets and there are none to pick up in your review teams",),
+        )
 
     def test_ticket_embed_fallbacks_sanitization_and_truncation(self):
         presentation = load_presentation_module()
@@ -107,6 +133,7 @@ class GitHubTicketsPresentationTests(unittest.TestCase):
             author_mention="@Mira",
             reviewer_mention="@Nova",
             reviewer_github="nova`dev\n@here",
+            status=presentation.TicketStatus("Status", 0),
         )
         self.assertEqual(fallback.author_name, "GT5-Unofficial #5261")
         self.assertEqual(
@@ -115,7 +142,7 @@ class GitHubTicketsPresentationTests(unittest.TestCase):
         )
         self.assertEqual(
             fallback.description,
-            "By @Mira · Reviewer: @Nova (`novadev @\u200bhere`)",
+            "By @Mira · Reviewer: @Nova (`novadev @\u200bhere`)\nStatus",
         )
 
         empty_sanitized_github = presentation.ticket_embed(
@@ -124,15 +151,17 @@ class GitHubTicketsPresentationTests(unittest.TestCase):
             author_mention="@Mira",
             reviewer_mention="@Nova",
             reviewer_github=" ` \n ` ",
+            status=presentation.TicketStatus("Status", 0),
         )
         self.assertIsNone(empty_sanitized_github.author_name)
-        self.assertEqual(empty_sanitized_github.description, "By @Mira · Reviewer: @Nova")
+        self.assertEqual(empty_sanitized_github.description, "By @Mira · Reviewer: @Nova\nStatus")
 
         teams_only = presentation.ticket_embed(
             title="Test",
             url="not-a-url",
             author_mention="@Mira",
             teams=("  Rendering\nReview  ", "   "),
+            status=presentation.TicketStatus("Status", 0),
         )
         self.assertEqual(teams_only.author_name, "Rendering Review")
 
@@ -141,6 +170,7 @@ class GitHubTicketsPresentationTests(unittest.TestCase):
             url="not-a-url",
             author_mention="@Mira",
             repository_full_name="org/MyRepo",
+            status=presentation.TicketStatus("Status", 0),
         )
         self.assertEqual(repo_only_no_number.author_name, "MyRepo")
 
@@ -151,6 +181,7 @@ class GitHubTicketsPresentationTests(unittest.TestCase):
             repository_full_name="GTNewHorizons/GT5-Unofficial",
             pr_number=5261,
             teams=tuple(f"Team-{i}-" + "x" * 60 for i in range(6)),
+            status=presentation.TicketStatus("Status", 0),
         )
         assert long_author.author_name is not None
         self.assertLessEqual(
@@ -166,6 +197,7 @@ class GitHubTicketsPresentationTests(unittest.TestCase):
             repository_full_name="org/" + "r" * 280,
             pr_number=42,
             teams=("Rendering Review",),
+            status=presentation.TicketStatus("Status", 0),
         )
         assert long_repo.author_name is not None
         self.assertLessEqual(
@@ -179,6 +211,7 @@ class GitHubTicketsPresentationTests(unittest.TestCase):
             title=odd_title,
             url="not-a-url",
             author_mention="@Mira",
+            status=presentation.TicketStatus("Status", 0),
         )
         self.assertLessEqual(len(truncated_odd.title), presentation.MAX_PR_TITLE_LENGTH)
         self.assertTrue(truncated_odd.title.endswith("..."))
@@ -192,6 +225,7 @@ class GitHubTicketsPresentationTests(unittest.TestCase):
             title=even_title,
             url="not-a-url",
             author_mention="@Mira",
+            status=presentation.TicketStatus("Status", 0),
         )
         self.assertEqual(truncated_even.title, "a" * 251 + r"\\...")
 

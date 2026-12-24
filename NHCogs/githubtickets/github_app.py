@@ -208,6 +208,7 @@ class TimelineEvent:
         "reviewed",
         "review_requested",
         "review_request_removed",
+        "review_dismissed",
         "head_ref_force_pushed",
     ]
     actor: GitHubUser | None
@@ -215,6 +216,7 @@ class TimelineEvent:
     event_id: str
     review_state: str | None = None
     team: GitHubTeam | None = None
+    review_id: str | None = None
     html_url: str | None = None
 
 
@@ -1224,6 +1226,28 @@ def _decode_review_timeline_event(raw: Mapping[str, object]) -> TimelineEvent | 
     )
 
 
+def _decode_review_dismissed_timeline_event(
+    raw: Mapping[str, object],
+) -> TimelineEvent | None:
+    created_at = raw.get("created_at")
+    dismissed_review = raw.get("dismissed_review")
+    if (
+        created_at is None
+        or not isinstance(dismissed_review, Mapping)
+        or dismissed_review.get("review_id") is None
+    ):
+        return None
+    review_id = str(dismissed_review["review_id"])
+    raw_id = raw.get("id") or raw.get("node_id")
+    return TimelineEvent(
+        kind="review_dismissed",
+        actor=None,
+        occurred_at=_parse_datetime(created_at),
+        event_id=str(raw_id) if raw_id is not None else f"review_dismissed:{review_id}",
+        review_id=review_id,
+    )
+
+
 def _decode_force_push_timeline_event(
     raw: Mapping[str, object],
 ) -> TimelineEvent | None:
@@ -1310,13 +1334,14 @@ def _decode_timeline_event(raw: object) -> TimelineEvent | None:
     event = raw.get("event")
     if event in ("assigned", "unassigned"):
         return _decode_assignment_timeline_event(raw, event)
-    if event == "reviewed":
-        return _decode_review_timeline_event(raw)
     if event in ("review_requested", "review_request_removed"):
         return _decode_review_request_timeline_event(raw, event)
-    if event == "head_ref_force_pushed":
-        return _decode_force_push_timeline_event(raw)
-    return None
+    decoder = {
+        "reviewed": _decode_review_timeline_event,
+        "review_dismissed": _decode_review_dismissed_timeline_event,
+        "head_ref_force_pushed": _decode_force_push_timeline_event,
+    }.get(str(event))
+    return decoder(raw) if decoder is not None else None
 
 
 def _assignee_logins(payload: Mapping[str, object]) -> tuple[str, ...]:

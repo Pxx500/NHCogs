@@ -40,6 +40,13 @@ class ExclusionReason(str, Enum):
     TIMED_OUT = "timed_out"
 
 
+class ReviewStatus(str, Enum):
+    WAITING = "waiting"
+    CHANGES_REQUESTED = "changes_requested"
+    REREVIEW_REQUESTED = "rereview_requested"
+    APPROVED = "approved"
+
+
 class GitHubOutboxOperation(str, Enum):
     ADD_LABEL = "add_label"
     REMOVE_LABEL = "remove_label"
@@ -126,6 +133,26 @@ class NewTicket:
 
 
 @dataclass(frozen=True, slots=True)
+class ReviewProgress:
+    """Where the claimed reviewer's review stands and the GitHub event that decided it."""
+
+    status: ReviewStatus = ReviewStatus.WAITING
+    since: datetime | None = None
+    event_id: str | None = None
+    commits_pushed_at: datetime | None = None
+    # A new claim has to read the whole timeline once to find the reviewer's earlier reviews
+    history_read: bool = False
+    rereview_ping_pending: bool = False
+
+    def looks_like(self, other: ReviewProgress) -> bool:
+        return (self.status, self.since, self.commits_pushed_at) == (
+            other.status,
+            other.since,
+            other.commits_pushed_at,
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class Ticket:
     ticket_id: int
     guild_id: int
@@ -165,6 +192,11 @@ class Ticket:
     pending_ping_reserved_at: datetime | None = None
     github_direct_target_id: int | None = None
     automatic_ping_count: int = 0
+    review_progress: ReviewProgress = ReviewProgress()
+
+    @property
+    def status_since(self) -> datetime:
+        return self.review_progress.since or self.created_at
 
 
 @dataclass(frozen=True, slots=True)
