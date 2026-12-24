@@ -9,14 +9,16 @@ error configuration.
 
 NHCogs works only in the servers listed in `APPROVED_GUILD_IDS` in
 [approved_guilds.py](approved_guilds.py). In any other server it ignores commands, slash
-commands, context menus, buttons on restored messages and events. Background work, GitHub
-writes, technical error reports and direct-message reports skip other servers too. This
-also applies to the bot owner.
+commands, context menus, buttons on restored messages and events. Scheduled server work,
+GitHub writes, technical error reports and new direct-message reports skip other servers
+too. This also applies to the bot owner.
 
 Direct messages stay available. Data stored for a server is still deleted when the bot
 leaves it.
 
-To approve another server, add its ID to the list and reload NHCogs. Commands from Red and
+To approve another server, add its ID to the list and reload NHCogs. Before removing a
+server from the list, make the bot leave it while NHCogs is loaded. This deletes its open
+cases, tickets and reports, which would otherwise continue. Commands from Red and
 other cogs are not affected. Use Red's `[p]serverlock` to stop the bot from joining new
 servers.
 

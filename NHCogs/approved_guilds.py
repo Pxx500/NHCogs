@@ -39,7 +39,7 @@ def add_persistent_view(bot, view: discord.ui.View, *, message_id: int | None = 
     async def interaction_check(interaction: discord.Interaction) -> bool:
         return await interaction_allowed(interaction) and await own_check(interaction)
 
-    view.interaction_check = interaction_check  # type: ignore[method-assign]
+    view.interaction_check = interaction_check
     bot.add_view(view, message_id=message_id)
 
 

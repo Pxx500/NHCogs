@@ -12,6 +12,7 @@ from typing import Any
 
 import discord
 
+from NHCogs.approved_guilds import is_approved
 from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as discord_text
 from NHCogs.storage import SQLiteConnectionManager, SQLiteStore, apply_migrations
@@ -299,7 +300,7 @@ class OperationalErrorReporter(SQLiteStore):
         ``ping=False`` and are posted without a mention. A caller that already
         resolved the channel can pass it so a guild-cache miss does not drop it.
         """
-        guild = self._bot.get_guild(guild_id)
+        guild = self._bot.get_guild(guild_id) if is_approved(guild_id) else None
         if guild is None:
             self._logger.error(
                 "Cannot publish NH operational error because guild %s is unavailable", guild_id

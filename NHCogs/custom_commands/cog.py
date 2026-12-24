@@ -15,7 +15,7 @@ from redbot.core.data_manager import cog_data_path
 from redbot.core.utils import menus
 from redbot.core.utils.chat_formatting import pagify
 
-from NHCogs.approved_guilds import interaction_allowed
+from NHCogs.approved_guilds import is_approved
 from NHCogs.command_reply import (
     INTERACTIVE_VIEW_TIMEOUT_SECONDS,
     send_followup,
@@ -445,7 +445,7 @@ class CustomCommands(commands.Cog):
             await close_sqlite_async(self.catalog.close)
 
     async def cc_available(self, interaction) -> bool:
-        if (interaction.guild is not None and isinstance(interaction.user, discord.Member)
+        if (interaction.guild is not None and is_approved(interaction.guild.id) and isinstance(interaction.user, discord.Member)
                 and interaction.channel is not None and not isinstance(interaction.channel, discord.PartialMessageable)
                 and self.bot.get_cog(self.qualified_name) is self
                 and not await self.bot.cog_disabled_in_guild(self, interaction.guild)):
@@ -470,7 +470,6 @@ class CustomCommands(commands.Cog):
         name="cc", description=msg("custom_commands.cog.slash_description")
     )
     @discord.app_commands.guild_only()
-    @discord.app_commands.check(interaction_allowed)
     @discord.app_commands.describe(
         name=msg("custom_commands.cog.slash_name_description"),
         ping=msg("custom_commands.cog.slash_ping_description"),
