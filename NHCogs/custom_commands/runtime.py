@@ -18,9 +18,10 @@ from NHCogs.messages import message as msg
 
 from ..slash_response import slash_response_header
 from .arguments import (
-    MAX_ARGUMENT_INDEX,
+    CONTEXT_FIELDS,
     PLACEHOLDER_PATTERN,
-    normalized_converter_name,
+    ArgumentSignatureError,
+    argument_signature,
     numeric_placeholders,
 )
 from .catalog import MAX_RESPONSE_LENGTH, CustomCommand, CustomCommandCatalog, CustomResponse
@@ -29,10 +30,6 @@ MIN_PREFIX_MESSAGE_LENGTH = 2
 INVOCATION_CHANNEL_COOLDOWN_SECONDS = 5
 # Discord.py errors can quote the whole invalid argument
 MAX_ARGUMENT_ERROR_LENGTH = 500
-
-
-class RuntimeArgumentError(ValueError):
-    pass
 
 
 class InvalidStoredResponse(ValueError):
@@ -84,10 +81,6 @@ class CustomCommandRuntime:
 
     @staticmethod
     def prepare_args(raw_response: str) -> Mapping[str, Any]:
-        placeholders = numeric_placeholders(raw_response)
-        if not placeholders:
-            return {}
-
         converter_types = {
             "bool": bool,
             "complex": complex,
@@ -95,53 +88,19 @@ class CustomCommandRuntime:
             "frozenset": frozenset,
             "int": int,
             "list": list,
+            "member": discord.Member,
+            "partialemoji": discord.PartialEmoji,
+            "query": quote_plus,
+            "role": discord.Role,
             "set": set,
             "str": str,
             "tuple": tuple,
-            "query": quote_plus,
         }
-        first_index = min(item.index for item in placeholders)
-        positions = {item.index - first_index for item in placeholders}
-        final_position = max(positions)
-        if final_position > MAX_ARGUMENT_INDEX:
-            raise RuntimeArgumentError(msg("custom_commands.runtime.too_many_arguments"))
-        missing = set(range(final_position + 1)) - positions
-        if missing:
-            rendered = ", ".join(
-                str(position + first_index) for position in sorted(missing)
-            )
-            raise RuntimeArgumentError(
-                msg("custom_commands.runtime.missing_arguments", rendered=rendered)
-            )
-
-        annotations: list[Any] = [Parameter.empty] * (final_position + 1)
-        for placeholder in placeholders:
-            converter_name = normalized_converter_name(placeholder.converter)
-            if converter_name is None:
-                continue
-            annotation = converter_types.get(converter_name)
-            if annotation is None:
-                annotation = next(
-                    (
-                        value
-                        for name, value in vars(discord).items()
-                        if name.casefold() == converter_name
-                        and isinstance(value, type)
-                    ),
-                    Parameter.empty,
-                )
-            position = placeholder.index - first_index
-            current = annotations[position]
-            if (
-                annotation is not Parameter.empty
-                and current is not Parameter.empty
-                and annotation != current
-            ):
-                raise RuntimeArgumentError(
-                    msg("custom_commands.runtime.conflicting_converters", index=placeholder.index)
-                )
-            if annotation is not Parameter.empty:
-                annotations[position] = annotation
+        annotations: list[Any] = [
+            Parameter.empty if converter is None else converter_types[converter]
+            for converter in argument_signature(raw_response)
+        ]
+        final_position = len(annotations) - 1
 
         parameters = {}
         for position, annotation in enumerate(annotations):
@@ -163,6 +122,8 @@ class CustomCommandRuntime:
         raw_response: str,
         arguments: Sequence[Any],
     ) -> str:
+        # Reject unsupported fields before reading anything from Discord objects
+        argument_signature(raw_response)
         numeric = numeric_placeholders(raw_response)
         first_index = min((item.index for item in numeric), default=0)
         numeric_by_token = {item.token: item for item in numeric}
@@ -198,25 +159,18 @@ class CustomCommandRuntime:
     def _render_value(cls, token: str, attribute: str | None, value: Any) -> str:
         if attribute is None:
             return cls._stringify_value(value)
-        name = attribute.removeprefix(".")
-        original = "{" + token + "}"
-        if not name or name.startswith("_") or "." in name:
-            return original
-        return cls._stringify_value(getattr(value, name, original))
+        return cls._stringify_value(
+            getattr(value, attribute.removeprefix("."), "{" + token + "}")
+        )
 
     @staticmethod
     def _render_context(token: str, context: Mapping[str, Any]) -> str:
-        if token in context:
+        # A message has no readable text form of its own
+        if token in context and token != "message":
             return str(context[token])
-        owner, separator, attribute = token.partition(".")
+        owner, _, attribute = token.partition(".")
         original = "{" + token + "}"
-        if (
-            not separator
-            or owner not in context
-            or not attribute
-            or attribute.startswith("_")
-            or "." in attribute
-        ):
+        if attribute not in CONTEXT_FIELDS.get(owner, ()):
             return original
         return str(getattr(context[owner], attribute, original))
 
@@ -281,7 +235,12 @@ class CustomCommandRuntime:
                 )
             return False
         response = self.choose_response(command)
-        if not await self._parse_invocation(ctx, self.prepare_args(response.content)):
+        try:
+            parameters = self.prepare_args(response.content)
+        except ArgumentSignatureError as error:
+            await self._send_feedback(ctx, str(error))
+            return False
+        if not await self._parse_invocation(ctx, parameters):
             return False
         now = time.monotonic()
         channel_key = self._invocation_channel_key(command, ctx)

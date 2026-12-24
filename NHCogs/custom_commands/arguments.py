@@ -3,9 +3,6 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-import discord
-from redbot.core import commands
-
 from NHCogs.messages import message as msg
 
 PLACEHOLDER_PATTERN = re.compile(r"{([^{}]+)}")
@@ -22,7 +19,43 @@ BUILTIN_CONVERTERS = {
     "str",
     "tuple",
 }
+MEMBER_FIELDS = frozenset(
+    {
+        "avatar",
+        "color",
+        "colour",
+        "created_at",
+        "display_avatar",
+        "display_name",
+        "global_name",
+        "guild_avatar",
+        "id",
+        "joined_at",
+        "mention",
+        "name",
+        "nick",
+    }
+)
+# discord.py resolves types such as Message, Guild and User across every server the bot can see.
+# Only add types and fields that are safe to show to anyone who can run a custom command.
+DISCORD_ARGUMENT_FIELDS = {
+    "Member": MEMBER_FIELDS,
+    "PartialEmoji": frozenset({"animated", "id", "name", "url"}),
+    "Role": frozenset({"color", "colour", "created_at", "id", "mention", "name"}),
+}
+GUILD_FIELDS = frozenset({"created_at", "icon", "id", "member_count", "name"})
+CONTEXT_FIELDS = {
+    "author": MEMBER_FIELDS,
+    "channel": frozenset({"id", "mention", "name"}),
+    "guild": GUILD_FIELDS,
+    "message": frozenset({"content", "created_at", "id", "jump_url"}),
+    "server": GUILD_FIELDS,
+}
+CONVERTER_NAMES = {
+    name.casefold(): name for name in (*BUILTIN_CONVERTERS, *DISCORD_ARGUMENT_FIELDS)
+}
 MAX_ARGUMENT_INDEX = 9
+MAX_QUOTED_NAME_LENGTH = 50
 
 
 class ArgumentSignatureError(ValueError):
@@ -63,25 +96,50 @@ def numeric_placeholders(response: str) -> tuple[NumericPlaceholder, ...]:
     return tuple(placeholders)
 
 
-def normalized_converter_name(raw: str | None) -> str | None:
+def _quoted(name: str) -> str:
+    clipped = name[:MAX_QUOTED_NAME_LENGTH].replace("`", "'")
+    return f"`{clipped}`"
+
+
+def _normalized_converter_name(raw: str | None) -> str | None:
     if raw is None:
         return None
-    name = raw[:-9] if raw.casefold().endswith("converter") else raw
-    if not name or name.startswith("_"):
-        return None
-    folded = name.casefold()
-    if folded in BUILTIN_CONVERTERS:
-        return folded
-    try:
-        converter_type = getattr(discord, name)
-        getattr(commands, converter_type.__name__ + "Converter")
-    except (AttributeError, ImportError):
-        return None
-    return converter_type.__name__.casefold()
+    name = raw.casefold().removesuffix("converter")
+    if name not in CONVERTER_NAMES:
+        raise ArgumentSignatureError(
+            msg(
+                "custom_commands.arguments.unsupported_type",
+                converter=_quoted(raw),
+                supported=", ".join(sorted(CONVERTER_NAMES.values(), key=str.casefold)),
+            )
+        )
+    return name
+
+
+def _check_argument_field(converter: str | None, attribute: str) -> None:
+    name = CONVERTER_NAMES[converter] if converter is not None else "str"
+    if name not in DISCORD_ARGUMENT_FIELDS:
+        raise ArgumentSignatureError(
+            msg(
+                "custom_commands.arguments.type_without_fields",
+                field=_quoted(attribute.removeprefix(".")),
+                supported=", ".join(DISCORD_ARGUMENT_FIELDS),
+            )
+        )
+    field = attribute.removeprefix(".")
+    if field not in DISCORD_ARGUMENT_FIELDS[name]:
+        raise ArgumentSignatureError(
+            msg(
+                "custom_commands.arguments.unsupported_field",
+                owner=name,
+                field=_quoted(field),
+                supported=", ".join(sorted(DISCORD_ARGUMENT_FIELDS[name])),
+            )
+        )
 
 
 def argument_signature(response: str) -> tuple[str | None, ...]:
-    """Return the normalized positional converter contract used by Red."""
+    """Return the converter for each position after checking every numeric placeholder."""
     placeholders = numeric_placeholders(response)
     if not placeholders:
         return ()
@@ -100,7 +158,7 @@ def argument_signature(response: str) -> tuple[str | None, ...]:
     signature: list[str | None] = [None] * (final_index + 1)
     for placeholder in placeholders:
         position = placeholder.index - first_index
-        converter = normalized_converter_name(placeholder.converter)
+        converter = _normalized_converter_name(placeholder.converter)
         existing = signature[position]
         if existing is not None and converter is not None and existing != converter:
             raise ArgumentSignatureError(
@@ -113,4 +171,8 @@ def argument_signature(response: str) -> tuple[str | None, ...]:
             )
         if converter is not None:
             signature[position] = converter
+    # The type can be set by any placeholder for the same argument
+    for placeholder in placeholders:
+        if placeholder.attribute is not None:
+            _check_argument_field(signature[placeholder.index - first_index], placeholder.attribute)
     return tuple(signature)

@@ -169,9 +169,33 @@ Each response has a stable ID, display order, and integer weight from `1` throug
 `1000`. Weights are proportional and do not need to total `100`. New and imported
 responses use weight `100` by default.
 
-Placeholders, positional arguments, converters, `query`, public object attributes, and
-the ten-argument limit follow Red's CustomCom behavior. Every response in one command
-must use the same argument signature.
+A placeholder such as `{0}` inserts an argument the user types after the command name. A
+command can have up to ten arguments. Add a type after a colon, as in `{0:Member}`, and a
+field after a dot, as in `{0.display_avatar:Member}` or `{0:Member.display_avatar}`. Every
+response in one command must use the same argument signature.
+
+| Argument type | Fields |
+| --- | --- |
+| None, `str`, `query`, `int`, `float`, `complex`, `bool`, `list`, `set`, `frozenset`, `tuple` | None |
+| `Member` | `name`, `display_name`, `global_name`, `nick`, `id`, `mention`, `avatar`, `display_avatar`, `guild_avatar`, `color`, `colour`, `created_at`, `joined_at` |
+| `Role` | `name`, `id`, `mention`, `color`, `colour`, `created_at` |
+| `PartialEmoji` | `name`, `id`, `url`, `animated` |
+
+Responses can also describe the invocation. `{author}`, `{channel}`, `{guild}` and
+`{server}` work on their own or with a field. `{message}` needs a field.
+
+| Placeholder | Fields |
+| --- | --- |
+| `author` | The `Member` fields |
+| `channel` | `name`, `id`, `mention` |
+| `guild`, `server` | `name`, `id`, `icon`, `member_count`, `created_at` |
+| `message` | `content`, `id`, `jump_url`, `created_at` |
+
+Other argument types and fields are rejected when a command is saved. Types such as
+`Message`, `Guild` and `User` are not supported because the bot would search every server
+it can see and could show content the user cannot. A stored command that uses an
+unsupported argument replies with the reason instead of its response until a moderator
+edits it. Other text in braces, such as `{server.properties}`, is posted unchanged.
 
 ## Stored data
 
