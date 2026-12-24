@@ -219,6 +219,43 @@ class ReviewProgressSyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(progress.status, self.mods.models.ReviewStatus.REREVIEW_REQUESTED)
         self.assertEqual(len(self.pings), 1)
 
+    async def test_reading_the_history_keeps_teams_and_linking_later_still_finds_reviews(self):
+        gh = self.mods.github_app
+        actor = self.mods.coordinator.TicketActor(104, True, False)
+        await self.coordinator.unassign(
+            self.ticket_id, self.mods.coordinator.TicketActor(101, True, False)
+        )
+        await self.sync.drain_outbox_once()
+        team = self.client.snapshot.requested_teams[0]
+        self.add_event("review_request_removed", 1, "t1", team=team)
+        self.client.timeline.append(
+            gh.TimelineEvent(
+                kind="reviewed", actor=gh.GitHubUser(804, "DevD"), occurred_at=at(1),
+                event_id="r1", review_state="commented",
+            )
+        )
+        for index in range(110):
+            self.add_event("head_ref_force_pushed", 1, f"f{index}")
+        self.add_event("review_requested", 2, "t2", team=team)
+        await self.poll(2)
+        self.client.bump_pr(requested_teams=())
+        await self.poll(3)
+        await self.coordinator.claim(self.ticket_id, actor)
+        self.assertFalse((await self.poll(4)).history_read)
+
+        await self.store.save_profile(
+            guild_id=1, user_id=104, github_user_id=804, github_username="DevD",
+            automatic_pings=True, updated_at=at(5),
+        )
+        self.client.scripted_errors["timeline"] = [
+            gh.GitHubRequestError("read pull request timeline", 502, retryable=True)
+        ]
+        self.assertFalse((await self.poll(5)).history_read)
+        progress = await self.poll(6)
+        self.assertTrue(progress.history_read)
+        self.assertEqual(progress.event_id, "r1")
+        self.assertEqual((await self.store.get_ticket(self.ticket_id)).team_ids, (50,))
+
     async def test_discovery_finds_the_review_of_an_existing_assignee(self):
         await self.coordinator.finish_from_github(self.ticket_id)
         gh = self.mods.github_app
