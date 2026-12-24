@@ -224,16 +224,17 @@ class DiscordTicketProjection:
     async def send_thread_activity_ping(
         self,
         thread_id: int,
-        target_user_id: int,
+        target_user_id: int | None,
         content: str,
     ) -> None:
+        """Post in the thread, pinging only the given user if there is one."""
         partial_messageable = getattr(self._bot, "get_partial_messageable", None)
         if not callable(partial_messageable):
             raise ProjectionUnavailable("Discord partial messageable is unavailable")
         thread = partial_messageable(thread_id)
         allowed_mentions = discord.AllowedMentions(
             everyone=False,
-            users=[discord.Object(id=target_user_id)],
+            users=[discord.Object(id=target_user_id)] if target_user_id is not None else False,
             roles=False,
             replied_user=False,
         )

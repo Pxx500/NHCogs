@@ -110,12 +110,14 @@ class ReviewProgressSyncTests(unittest.IsolatedAsyncioTestCase):
         )
         self.addCleanup(self.store.close)
         self.pings = []
+        self.unpinged = []
         self.fail_pings = False
 
         async def ping(_thread_id, target_id, content):
             if self.fail_pings:
                 raise RuntimeError("controlled send failure")
-            self.pings.append((target_id, content))
+            messages = self.pings if target_id is not None else self.unpinged
+            messages.append((target_id, content))
 
         self.sync._send_activity_ping = ping
         self.client.bump_pr(labels=("Discord Ticket",), head_sha="sha1")
@@ -551,3 +553,159 @@ class ReviewProgressSyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await groups(101), self.mods.my_tickets.MyTickets((), (), ()))
         self.assertEqual(len((await groups(102)).open_in_your_teams), 1)
         self.assertEqual(len((await groups(103)).waiting_for_others), 1)
+
+    async def set_push_pings(self, enabled):
+        await self.store.save_profile(
+            guild_id=1, user_id=101, github_user_id=801, github_username="DevA",
+            automatic_pings=True, notify_author_pushes=enabled, updated_at=self.clock[0],
+        )
+
+    async def test_disabled_pings_are_replaced_by_a_message_with_the_reason(self):
+        await self.set_push_pings(False)
+        self.add_event("reviewed", 5, "r1", review_state="commented")
+        await self.poll(5)
+        self.assertEqual(len(self.unpinged), 1)
+        self.assertIsNone(self.unpinged[0][0])
+        self.assertIn("AuthorDev (unknown Discord user)", self.unpinged[0][1])
+
+        self.client.push("sha2", at(6))
+        await self.poll(6)
+        self.client.push("sha3", at(7))
+        self.add_event("review_requested", 7, "q1")
+        await self.poll(7)
+        self.assertEqual([target for target, _ in self.unpinged], [None, None, None])
+        self.assertIn("New commits were pushed", self.unpinged[1][1])
+        self.assertIn("Review requested again from DevA (pings disabled)", self.unpinged[2][1])
+        self.assertNotIn("<@", "".join(content for _, content in self.unpinged))
+
+    async def request(self, *users):
+        gh = self.mods.github_app
+        self.client.bump_pr(
+            requested_reviewers=tuple(gh.GitHubUser(uid, login) for uid, login in users)
+        )
+
+    async def test_requests_that_ping_nobody_are_reported_once_and_retried(self):
+        await self.request((900, "Stranger"), (802, "DevB"), (801, "DevA"), (803, "AuthorDev"))
+        self.fail_pings = True
+        self.assertFalse(await self.sync.poll_active_tickets_once())
+        self.fail_pings = False
+        await self.poll(3)
+        await self.poll(4)
+        self.assertEqual(
+            self.unpinged,
+            [
+                (None, "Review requested from Stranger (unknown Discord user)"),
+                (None, "Review requested from DevB (ticket already claimed)"),
+            ],
+        )
+
+        await self.request((802, "DevB"))
+        await self.poll(5)
+        await self.request((802, "DevB"), (900, "Stranger"))
+        await self.poll(6)
+        self.assertEqual(len(self.unpinged), 3)
+
+    async def test_open_ticket_reports_only_reviewers_it_cannot_ping(self):
+        await self.coordinator.unassign(
+            self.ticket_id, self.mods.coordinator.TicketActor(101, True, False)
+        )
+        await self.sync.drain_outbox_once()
+        await self.poll(3)
+        await self.request((801, "DevA"), (802, "DevB"))
+        await self.poll(4)
+        self.assertEqual(
+            self.unpinged, [(None, "Review requested from DevA (previously unassigned from this ticket)")]
+        )
+        ticket = await self.store.get_ticket(self.ticket_id)
+        self.assertEqual(ticket.github_direct_target_id, 102)
+
+
+    async def test_former_direct_target_and_ticket_opener_get_a_reason(self):
+        modes, actions = self.mods.models.RoutingMode, self.mods.models.NextAction
+        reasons = self.mods.models.SkippedPingReason
+        ticket = replace(
+            await self.store.get_ticket(self.ticket_id),
+            state=self.mods.models.TicketState.OPEN,
+            assignee_id=None,
+            routing_mode=modes.DIRECT_AUTOMATIC,
+            direct_target_id=102,
+            next_action=actions.DIRECT_PING,
+        )
+        reviewer = self.mods.github_app.GitHubUser(802, "DevB")
+        reason = self.sync._skipped_request_reason
+        self.assertIsNone(await reason(ticket, reviewer))
+        replaced = replace(ticket, routing_mode=modes.NONE, github_direct_target_id=103)
+        self.assertIs(await reason(replaced, reviewer), reasons.TICKET_PINGS_DISABLED)
+        claimed = replace(
+            ticket, state=self.mods.models.TicketState.CLAIMED, assignee_id=101, next_action=None
+        )
+        self.assertIs(await reason(claimed, reviewer), reasons.TICKET_CLAIMED)
+        opened = replace(ticket, author_id=102, direct_target_id=None, next_action=None)
+        self.assertIs(await reason(opened, reviewer), reasons.OPENED_TICKET)
+
+    async def test_report_is_retried_when_the_saved_etag_already_matches(self):
+        await self.request((900, "Stranger"))
+        state = await self.store.get_pr_sync_state(1, 77, 99)
+        await self.store.save_pr_sync_state(replace(state, pr_etag=self.client.snapshot.etag))
+        self.add_event("labeled", 3, "l1")
+        self.fail_pings = True
+        await self.poll(3)
+        self.fail_pings = False
+        await self.poll(4)
+        await self.poll(5)
+        self.assertEqual(len(self.unpinged), 1)
+
+    async def test_reviews_of_bot_pull_requests_are_not_reported(self):
+        target = self.mods.github_sync._review_ping_target
+        ticket = await self.store.get_ticket(self.ticket_id)
+        self.assertIsNone(
+            target(replace(ticket, github_author_login="dependabot[bot]"), None, "approved")
+        )
+
+
+class SkippedRequestCreationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_requests_made_before_the_ticket_are_reported(self):
+        for discovered in (True, False):
+            with (
+                self.subTest(discovered=discovered),
+                tempfile.TemporaryDirectory() as tmp,
+                isolated_githubtickets_modules(Path(tmp)) as mods,
+            ):
+                gh = mods.github_app
+                store, client, coordinator, sync, _, _ = (
+                    await regressions.ReviewRegressionTests()._make_env(mods, Path(tmp), NOW)
+                )
+                try:
+                    pings = []
+
+                    async def ping(_thread_id, target, content, pings=pings):
+                        pings.append((target, content))
+
+                    sync._send_activity_ping = ping
+                    client.bump_pr(
+                        requested_reviewers=(gh.GitHubUser(900, "Stranger"),), head_sha="sha1"
+                    )
+                    client.timeline.append(
+                        gh.TimelineEvent("review_requested", gh.GitHubUser(900, "Stranger"), NOW, "q0")
+                    )
+                    if discovered:
+                        client.bump_pr(labels=("Discord Ticket",))
+                        await sync.poll_labeled_pull_requests_once()
+                    else:
+                        result = await coordinator.create_ticket(
+                            mods.coordinator.TicketRequest(
+                                guild_id=1, pr_url=client.snapshot.url,
+                                routing_mode=mods.models.RoutingMode.AUTOMATIC,
+                                direct_target_id=None, team_ids=(50,),
+                            ),
+                            mods.coordinator.TicketActor(102, True, False),
+                        )
+                        self.assertTrue(result.success)
+                    for _ in range(3):
+                        await sync.poll_active_tickets_once()
+                        await sync.drain_outbox_once()
+                    self.assertEqual(
+                        pings, [(None, "Review requested from Stranger (unknown Discord user)")]
+                    )
+                finally:
+                    store.close()

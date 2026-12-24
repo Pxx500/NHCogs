@@ -47,6 +47,18 @@ class ReviewStatus(str, Enum):
     APPROVED = "approved"
 
 
+class SkippedPingReason(str, Enum):
+    UNKNOWN_USER = "unknown_user"
+    PINGS_DISABLED = "pings_disabled"
+    NO_ACCESS = "no_access"
+    TICKET_CLAIMED = "ticket_claimed"
+    TICKET_PINGS_DISABLED = "ticket_pings_disabled"
+    ALREADY_PINGED = "already_pinged"
+    DECLINED = "declined"
+    UNASSIGNED = "unassigned"
+    OPENED_TICKET = "opened_ticket"
+
+
 class GitHubOutboxOperation(str, Enum):
     ADD_LABEL = "add_label"
     REMOVE_LABEL = "remove_label"
@@ -97,6 +109,14 @@ class Profile:
     notify_pr_review_comments: bool = True
     notify_author_pushes: bool = True
     github_verified: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class SkippedPing:
+    """A GitHub user named in a message instead of being pinged, and why."""
+
+    github_login: str
+    reason: SkippedPingReason
 
 
 @dataclass(frozen=True, slots=True)

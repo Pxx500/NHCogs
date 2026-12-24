@@ -1262,7 +1262,9 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                         gh.TimelineEvent("reviewed", gh.GitHubUser(802, "DevB"), clock[0] + timedelta(seconds=11), "rev-b-optout-comment", "commented")
                     )
                     await sync.poll_active_tickets_once()
-                    self.assertEqual(len(pings), 2)
+                    self.assertEqual(len(pings), 3)
+                    self.assertIsNone(pings[2][1])
+                    self.assertIn("by AuthorDev (pings disabled)", pings[2][2])
 
                     # Pending REMOVE_ASSIGNEE pauses assignment cursor, yet approval pings ONCE.
                     await coordinator.unassign(
@@ -1272,11 +1274,11 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                         gh.TimelineEvent("reviewed", gh.GitHubUser(802, "DevB"), clock[0] + timedelta(seconds=20), "rev-b-during-pending", "approved")
                     )
                     await sync.poll_active_tickets_once()
-                    self.assertEqual(len(pings), 3)
-                    self.assertIn("approved", pings[2][2])
+                    self.assertEqual(len(pings), 4)
+                    self.assertIn("approved", pings[3][2])
                     await sync.drain_outbox_once()
                     await sync.poll_active_tickets_once()
-                    self.assertEqual(len(pings), 3)
+                    self.assertEqual(len(pings), 4)
                 finally:
                     store.close()
 
@@ -1351,7 +1353,7 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                     await sync.poll_active_tickets_once()
                     self.assertEqual(len(pings), 2)
 
-                    # Opted-out reviewer does not get pinged.
+                    # Opted-out reviewer is named without a ping.
                     await store.save_profile(
                         guild_id=1,
                         user_id=101,
@@ -1365,7 +1367,9 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                     )
                     client.push("sha6666", clock[0])
                     await sync.poll_active_tickets_once()
-                    self.assertEqual(len(pings), 2)
+                    self.assertEqual(len(pings), 3)
+                    self.assertIsNone(pings[2][1])
+                    self.assertIn("reviewed by DevA (pings disabled)", pings[2][2])
                 finally:
                     store.close()
 
