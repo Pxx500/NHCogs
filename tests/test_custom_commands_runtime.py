@@ -33,14 +33,14 @@ def load_runtime_modules():
 
     discord.AllowedMentions = AllowedMentions
     discord.member = types.ModuleType("discord.member")
-    discord.Member = type("Member", (), {})
+    for name in ("Member", "PartialEmoji", "Role"):
+        setattr(discord, name, type(name, (), {}))
     discord.InteractionType = SimpleNamespace(application_command=2, component=3)
     discord.PartialMessageable = type("PartialMessageable", (), {})
     discord.Thread = type("Thread", (), {})
     commands = types.ModuleType("redbot.core.commands")
     commands.Parameter = inspect.Parameter
     commands.UserInputError = type("UserInputError", (Exception,), {})
-    commands.MemberConverter = object
 
     class DynamicCommand:
         def __init__(self, callback):
@@ -213,9 +213,9 @@ class CustomCommandRuntimeTests(unittest.TestCase):
         )
 
     def test_prepare_args_rejects_gaps_and_more_than_ten_positions(self):
-        with self.assertRaisesRegex(runtime.RuntimeArgumentError, "Missing"):
+        with self.assertRaisesRegex(runtime.ArgumentSignatureError, "Missing"):
             runtime.CustomCommandRuntime.prepare_args("{1} {3}")
-        with self.assertRaisesRegex(runtime.RuntimeArgumentError, "Too many"):
+        with self.assertRaisesRegex(runtime.ArgumentSignatureError, "Too many"):
             runtime.CustomCommandRuntime.prepare_args("{1} {11}")
 
     def test_render_response_supports_context_attributes_and_collections(self):
@@ -227,7 +227,7 @@ class CustomCommandRuntimeTests(unittest.TestCase):
         member = SimpleNamespace(display_name="Player")
         rendered = runtime.CustomCommandRuntime.render_response(
             message,
-            "{author.mention}: {1.display_name} used {2}",
+            "{author.mention}: {1.display_name:Member} used {2}",
             (member, ("one", "two")),
         )
 
@@ -241,26 +241,101 @@ class CustomCommandRuntimeTests(unittest.TestCase):
         self.assertEqual(tuple(parameters), ("member_0", "quote_plus_final"))
         self.assertEqual(parameters["member_0"].annotation.__name__, "Member")
 
-    def test_renderer_preserves_unknown_private_and_nested_placeholders(self):
+    def test_renderer_preserves_unknown_placeholders(self):
         message = SimpleNamespace(
-            author=SimpleNamespace(name="User", _secret="hidden"),
+            author=SimpleNamespace(name="User"),
             channel=SimpleNamespace(name="general"),
             guild=SimpleNamespace(name="Guild"),
         )
-        argument = SimpleNamespace(name="Value", _secret="hidden")
 
         rendered = runtime.CustomCommandRuntime.render_response(
-            message,
-            "{server.name} {missing} {author._secret} "
-            "{author.profile.name} {1._secret} {1.profile.name}",
-            (argument,),
+            message, "{server.name} {missing} {missing.name}", ()
         )
 
-        self.assertEqual(
-            rendered,
-            "Guild {missing} {author._secret} "
-            "{author.profile.name} {1._secret} {1.profile.name}",
+        self.assertEqual(rendered, "Guild {missing} {missing.name}")
+
+    def test_unsupported_types_and_fields_are_rejected_everywhere(self):
+        message = SimpleNamespace(
+            author=mock.Mock(), channel=mock.Mock(), guild=mock.Mock()
         )
+        for template in (
+            "{0:Message}",
+            "{0:Message.content}",
+            "{0:message}",
+            "{0:MessageConverter.content}",
+            "{0.content:Message}",
+            "{0:PartialMessage.jump_url}",
+            "{0:Guild.text_channels}",
+            "{0:TextChannel.topic}",
+            "{0:Thread}",
+            "{0:Invite.code}",
+            "{0:Emoji.guild}",
+            "{0:Unknown}",
+            "{0:User}",
+            "{0:Member.guild}",
+            "{0:Member._state}",
+            "{0:Member.guild.name}",
+            "{0.guild} {0:Member}",
+            "{0:Role.members}",
+            "{0.upper}",
+            "{0.real:int}",
+        ):
+            with self.subTest(template=template):
+                with self.assertRaises(runtime.ArgumentSignatureError):
+                    runtime.CustomCommandRuntime.prepare_args(template)
+                with self.assertRaises(runtime.ArgumentSignatureError):
+                    runtime.CustomCommandRuntime.render_response(message, template, (mock.Mock(),))
+                with self.assertRaises(catalog.InvalidCommand):
+                    catalog.CustomCommandCatalog._validated_responses(
+                        (catalog.ResponseDraft(template),)
+                    )
+
+    def test_context_placeholders_render_only_supported_fields(self):
+        message = mock.Mock(content="!hello", author=mock.Mock(), channel=mock.Mock(), guild=mock.Mock())
+        message.author.mention = "<@1>"
+        message.channel.mention = "<#2>"
+        message.guild.member_count = 3
+        for template in (
+            "{message}",
+            "{message.reference}",
+            "{guild.text_channels}",
+            "{server.properties}",
+            "{channel.members}",
+            "{author.guild}",
+            "{author._secret}",
+            "{author.guild.name}",
+            "{author.}",
+        ):
+            with self.subTest(template=template):
+                rendered = runtime.CustomCommandRuntime.render_response(message, template, ())
+                self.assertEqual(rendered, template)
+        self.assertEqual(
+            runtime.CustomCommandRuntime.render_response(
+                message, "{author.mention} {channel.mention} {guild.member_count} {message.content}", ()
+            ),
+            "<@1> <#2> 3 !hello",
+        )
+
+    def test_one_placeholder_can_set_the_type_for_another(self):
+        template = "{0:Member.mention} is {0.name}"
+        rendered = runtime.CustomCommandRuntime.render_response(
+            SimpleNamespace(author=None, channel=None, guild=None),
+            template,
+            (SimpleNamespace(mention="<@1>", name="Bob"),),
+        )
+        self.assertEqual(rendered, "<@1> is Bob")
+
+    def test_member_avatar_placeholder_renders(self):
+        template = "{0.display_avatar:Member}"
+        parameters = runtime.CustomCommandRuntime.prepare_args(template)
+        rendered = runtime.CustomCommandRuntime.render_response(
+            SimpleNamespace(author=None, channel=None, guild=None),
+            template,
+            (SimpleNamespace(display_avatar="https://cdn.example/avatar.png"),),
+        )
+
+        self.assertIs(parameters["member_final"].annotation, runtime.discord.Member)
+        self.assertEqual(rendered, "https://cdn.example/avatar.png")
 
     def test_cooldown_scopes_are_evaluated_before_any_deadline_changes(self):
         command = command_with_weights(100)
@@ -666,13 +741,30 @@ class CustomCommandInvocationTests(unittest.IsolatedAsyncioTestCase):
             "read stored custom command",
         )
 
+    async def test_stored_unsupported_placeholder_replies_with_reason_before_converting(self):
+        ctx, _ = self.invocation_context()
+        command = command_with_weights(100)
+        response = catalog.CustomResponse("response-0", 0, "{0:Message.content}", 100)
+        command = catalog.CustomCommand(**{**command.__dict__, "responses": (response,)})
+        store = SimpleNamespace(record_usage=mock.AsyncMock())
+        engine = runtime.CustomCommandRuntime(mock.Mock(), store, mock.Mock(), logger=mock.Mock())
+        engine._parse_invocation = mock.AsyncMock()
+        engine._send_feedback = mock.AsyncMock()
+
+        self.assertFalse(await engine.execute(ctx, command))
+
+        engine._parse_invocation.assert_not_awaited()
+        engine._send_feedback.assert_awaited_once()
+        self.assertIn("`Message`", engine._send_feedback.await_args.args[1])
+        store.record_usage.assert_not_awaited()
+
     async def test_render_failure_does_not_publish_or_record_usage(self):
         ctx, _ = self.invocation_context()
         command = command_with_weights(100)
-        response = catalog.CustomResponse("response-0", 0, "{1.name}", 100)
+        response = catalog.CustomResponse("response-0", 0, "{1.name:Member}", 100)
         store = SimpleNamespace(record_usage=mock.AsyncMock())
         engine = runtime.CustomCommandRuntime(mock.Mock(), store, mock.Mock(), logger=mock.Mock())
-        with self.assertRaises((IndexError, runtime.RuntimeArgumentError)):
+        with self.assertRaises(IndexError):
             await engine._send_response(ctx, command, response)
         ctx.channel.send.assert_not_awaited()
         store.record_usage.assert_not_awaited()

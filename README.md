@@ -14,7 +14,7 @@ The combined `NHCogs` extension loads the maintained cogs:
 - [`NHMisc`](NHCogs/nhmisc/README.md) provides voice logging, sticky roles, activity
   statistics, and other server utilities.
 - [`CustomCommands`](NHCogs/custom_commands/README.md) provides weighted text commands,
-  Red-compatible placeholders, and thread-based moderator editing.
+  typed argument placeholders, and thread-based moderator editing.
 - [`MessageTriggers`](NHCogs/trigger/README.md) sends automatic replies to configured words and phrases.
 - [`GitHubTickets`](NHCogs/githubtickets/README.md) publishes pull request review tickets,
   manages developer expertise profiles, and routes reviewer requests.
