@@ -291,21 +291,94 @@ class CustomCommandRuntimeTests(unittest.TestCase):
 
 
 class CustomCommandInvocationTests(unittest.IsolatedAsyncioTestCase):
-    async def test_prefix_redirects_only_an_accessible_stored_command(self):
+    async def test_prefix_runs_only_an_eligible_stored_command(self):
         ctx, message = self.invocation_context()
-        message.content += " private argument"
+        ctx.interaction = None
         bot = SimpleNamespace(get_context=mock.AsyncMock(return_value=ctx),
                               message_eligible_as_command=mock.AsyncMock(return_value=True))
-        store = SimpleNamespace(get=mock.AsyncMock(side_effect=[None, command_with_weights(), command_with_weights()]),
+        stored = command_with_weights(100)
+        store = SimpleNamespace(get=mock.AsyncMock(side_effect=[None, stored, stored, stored]),
                                 record_usage=mock.AsyncMock())
         engine = runtime.CustomCommandRuntime(bot, store, mock.Mock(), logger=mock.Mock())
+        engine._parse_invocation = mock.AsyncMock(return_value=True)
         await engine.handle_message(message)
         ctx.send.assert_not_awaited()
-        await engine.handle_message(message)
-        ctx.send.assert_awaited_once_with("Use /cc")
-        ctx.send.reset_mock()
         bot.message_eligible_as_command.return_value = False
         await engine.handle_message(message)
+        ctx.send.assert_not_awaited()
+        bot.message_eligible_as_command.return_value = True
+        await engine.handle_message(message)
+        ctx.send.assert_awaited_once_with(content="response 0")
+        # A repeat inside the channel cooldown stays silent
+        await engine.handle_message(message)
+        ctx.send.assert_awaited_once()
+        store.record_usage.assert_awaited_once_with(100, 200, "weighted")
+
+    async def test_prefix_feedback_goes_to_chat_with_the_active_prefix(self):
+        ctx, message = self.invocation_context()
+        ctx.interaction = None
+        ctx.clean_prefix = "!"
+        stored = command_with_weights(100)
+        stored = catalog.CustomCommand(**{**stored.__dict__, "cooldowns": {"guild": 60}})
+        bot = SimpleNamespace(get_context=mock.AsyncMock(return_value=ctx), can_run=mock.AsyncMock(return_value=True),
+                              message_eligible_as_command=mock.AsyncMock(return_value=True))
+        store = SimpleNamespace(get=mock.AsyncMock(return_value=stored), record_usage=mock.AsyncMock())
+        engine = runtime.CustomCommandRuntime(bot, store, mock.Mock(), logger=mock.Mock())
+        parser = mock.Mock(signature="<member>")
+        parser.invoke = mock.AsyncMock(side_effect=[runtime.commands.UserInputError("missing"), None, None])
+        with (mock.patch.object(runtime.commands, "command", return_value=lambda callback: parser),
+              mock.patch.object(runtime.time, "monotonic", side_effect=[1000, 1000, 1000, 1010, 1010, 1010])):
+            await engine.handle_message(message)
+            ctx.send.assert_awaited_once_with(
+                "missing\nUsage: !weighted <member>", allowed_mentions=mock.sentinel.no_mentions,
+            )
+            await engine.handle_message(message)
+            ctx.send.assert_awaited_with(content="response 0")
+            await engine.handle_message(message)
+            ctx.send.assert_awaited_with("Try again in 50 seconds", allowed_mentions=mock.sentinel.no_mentions)
+        store.record_usage.assert_awaited_once()
+
+    async def test_prefix_argument_errors_are_clipped_and_do_not_flood_the_channel(self):
+        ctx, message = self.invocation_context()
+        ctx.interaction = None
+        ctx.clean_prefix = "!"
+        bot = SimpleNamespace(get_context=mock.AsyncMock(return_value=ctx), can_run=mock.AsyncMock(return_value=True),
+                              message_eligible_as_command=mock.AsyncMock(return_value=True))
+        store = SimpleNamespace(get=mock.AsyncMock(return_value=command_with_weights(100)), record_usage=mock.AsyncMock())
+        engine = runtime.CustomCommandRuntime(bot, store, mock.Mock(), logger=mock.Mock())
+        parser = mock.Mock(signature="<member>")
+        parser.invoke = mock.AsyncMock(side_effect=runtime.commands.UserInputError("x" * 2000))
+        now = 1000
+        with (mock.patch.object(runtime.commands, "command", return_value=lambda callback: parser),
+              mock.patch.object(runtime.time, "monotonic", side_effect=lambda: now)):
+            await asyncio.gather(*(engine.handle_message(message) for _ in range(5)))
+            ctx.send.assert_awaited_once()
+            content = ctx.send.await_args.args[0]
+            self.assertLess(len(content), 2000)
+            self.assertTrue(content.endswith("…\nUsage: !weighted <member>"))
+            now = 1005
+            await engine.handle_message(message)
+            self.assertEqual(ctx.send.await_count, 2)
+            # A corrected command runs without waiting for the feedback limit
+            parser.invoke.side_effect = None
+            await engine.handle_message(message)
+            ctx.send.assert_awaited_with(content="response 0")
+
+    async def test_long_prefix_response_uses_a_layout(self):
+        ctx, _ = self.invocation_context()
+        ctx.interaction = None
+        await runtime.CustomCommandRuntime._deliver_response(ctx, "long", "a" * 2001, None)
+        ctx.send.await_args.kwargs["view"].add_item.assert_called_once_with("a" * 2001)
+
+    async def test_prefix_permission_denial_stays_silent(self):
+        ctx, message = self.invocation_context()
+        ctx.interaction = None
+        bot = SimpleNamespace(get_context=mock.AsyncMock(return_value=ctx), can_run=mock.AsyncMock(return_value=False),
+                              message_eligible_as_command=mock.AsyncMock(return_value=True))
+        store = SimpleNamespace(get=mock.AsyncMock(return_value=command_with_weights(100)), record_usage=mock.AsyncMock())
+        engine = runtime.CustomCommandRuntime(bot, store, mock.Mock(), logger=mock.Mock())
+        with mock.patch.object(runtime.commands, "CheckFailure", type("CheckFailure", (Exception,), {}), create=True):
+            await engine.handle_message(message)
         ctx.send.assert_not_awaited()
         store.record_usage.assert_not_awaited()
 
@@ -338,7 +411,7 @@ class CustomCommandInvocationTests(unittest.IsolatedAsyncioTestCase):
         member = SimpleNamespace(id=42, mention="<@42>")
         for padding in ("", "x" * 2000):
             body = f"@everyone <@123> {padding}"
-            await runtime.CustomCommandRuntime._send_slash_response(ctx, "rtft", body, member)
+            await runtime.CustomCommandRuntime._deliver_response(ctx, "rtft", body, member)
             kwargs = ctx.channel.send.await_args.kwargs
             allowed = kwargs["allowed_mentions"]
             self.assertEqual(allowed.users, [member])
@@ -352,10 +425,10 @@ class CustomCommandInvocationTests(unittest.IsolatedAsyncioTestCase):
         edit = mock.AsyncMock()
         ctx.interaction = SimpleNamespace(client=SimpleNamespace(), type=2, edit_original_response=edit, followup=mock.AsyncMock(), is_expired=lambda: False)
         engine = runtime.CustomCommandRuntime
-        await engine._send_slash_response(ctx, "boom", "boom!", None)
+        await engine._deliver_response(ctx, "boom", "boom!", None)
         edit.assert_awaited_once_with(content="boom!")
         member = SimpleNamespace(id=42, mention="<@42>")
-        await engine._send_slash_response(ctx, "long", "a" * 2000, member)
+        await engine._deliver_response(ctx, "long", "a" * 2000, member)
         options = edit.await_args.kwargs
         self.assertEqual(options["allowed_mentions"].users, [member])
         options["view"].add_item.assert_called_once_with("<@42>\n" + "a" * 2000)
@@ -427,10 +500,12 @@ class CustomCommandInvocationTests(unittest.IsolatedAsyncioTestCase):
                 engine = runtime.CustomCommandRuntime(
                     bot, store, SimpleNamespace(report=mock.AsyncMock()), logger=mock.Mock(),
                 )
+                ctx.interaction = None
+                engine._parse_invocation = mock.AsyncMock(return_value=True)
                 await engine.handle_message(message)
                 if allowed:
-                    ctx.send.assert_awaited_once_with("Use /cc")
-                    store.record_usage.assert_not_awaited()
+                    ctx.send.assert_awaited_once_with(content="response 0")
+                    store.record_usage.assert_awaited_once()
                 else:
                     ctx.send.assert_not_awaited()
                     bot.message_eligible_as_command.assert_not_awaited()
@@ -466,6 +541,8 @@ class CustomCommandInvocationTests(unittest.IsolatedAsyncioTestCase):
                 engine = runtime.CustomCommandRuntime(
                     bot, store, SimpleNamespace(report=mock.AsyncMock()), logger=mock.Mock(),
                 )
+                ctx.interaction = None
+                engine._parse_invocation = mock.AsyncMock(return_value=True)
                 await engine.handle_message(message)
                 self.assertEqual(ctx.send.await_count, int(allowed))
 
