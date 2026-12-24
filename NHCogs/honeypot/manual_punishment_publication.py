@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 from dataclasses import dataclass
 from typing import Any
 
+import aiohttp
 import discord
 
 from NHCogs.command_overview import channel_is_private
@@ -14,6 +16,7 @@ from NHCogs.messages import message as discord_text
 
 DISCORD_MESSAGE_LIMIT = 2_000
 MAX_REASON_LENGTH = 500
+DISCORD_ERRORS = (discord.HTTPException, aiohttp.ClientError, OSError, asyncio.TimeoutError)
 
 
 @dataclass
@@ -275,7 +278,7 @@ async def create_private_audit(
             for attachment in source_message.attachments:
                 try:
                     files.append(await attachment.to_file(use_cached=True))
-                except (discord.HTTPException, OSError):
+                except DISCORD_ERRORS:
                     attachment_failures.append(
                         getattr(attachment, "filename", discord_text("honeypot_manual_punishment.publication.unknown_attachment"))
                     )
@@ -288,13 +291,13 @@ async def create_private_audit(
             )
             evidence_parts.append(part)
             published.append(part)
-    except (discord.HTTPException, OSError):
+    except DISCORD_ERRORS:
         for message in reversed(published):
             try:
                 await admission.delete_message(
                     Priority.ENFORCEMENT, message, reason=DeletionReason.OUTDATED,
                 )
-            except discord.HTTPException:
+            except DISCORD_ERRORS:
                 pass
         raise
     return PrivateAudit(

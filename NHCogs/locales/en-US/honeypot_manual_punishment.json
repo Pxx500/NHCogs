@@ -9,7 +9,7 @@
   "commands_and_controls.cancel": "Cancel",
   "commands_and_controls.completed": "Completed",
   "commands_and_controls.already_deleted": "Already deleted",
-  "commands_and_controls.another_action_covers_this_message": "Another moderation action already covers this message, so no punishment was applied",
+  "commands_and_controls.punishment_already_attempted": "A punishment was already attempted for this message, so nothing new was applied. Check the private audit for the result",
   "commands_and_controls.confirm": "Confirm",
   "commands_and_controls.deleted_channel": "deleted channel {notification_channel_id}",
   "commands_and_controls.deleted_channel_2": "deleted channel {channel_id}",

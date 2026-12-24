@@ -10,6 +10,8 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import mock
 
+import aiohttp
+
 from tests.harness import _isolated_honeypot_modules
 
 
@@ -803,6 +805,14 @@ class ManualPunishmentControllerTests(unittest.IsolatedAsyncioTestCase):
             await execute()
             source.delete.assert_awaited_once()
             cog._execute_action.assert_not_awaited()
+
+            for failure in (aiohttp.ServerDisconnectedError(), ConnectionResetError()):
+                source.delete.side_effect = failure
+                await execute()
+                cog._execute_action.assert_not_awaited()
+            source.delete.side_effect = asyncio.CancelledError()
+            with self.assertRaises(asyncio.CancelledError):
+                await execute()
 
             # The author deleted the message, so the punishment still applies, but only once
             reset()
