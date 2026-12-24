@@ -54,7 +54,9 @@ class SkippedPingReason(str, Enum):
     TICKET_CLAIMED = "ticket_claimed"
     TICKET_PINGS_DISABLED = "ticket_pings_disabled"
     ALREADY_PINGED = "already_pinged"
-    OPTED_OUT = "opted_out"
+    DECLINED = "declined"
+    UNASSIGNED = "unassigned"
+    OPENED_TICKET = "opened_ticket"
 
 
 class GitHubOutboxOperation(str, Enum):

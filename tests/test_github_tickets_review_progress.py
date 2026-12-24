@@ -614,10 +614,51 @@ class ReviewProgressSyncTests(unittest.IsolatedAsyncioTestCase):
         await self.request((801, "DevA"), (802, "DevB"))
         await self.poll(4)
         self.assertEqual(
-            self.unpinged, [(None, "Review requested from DevA (opted out of this ticket)")]
+            self.unpinged, [(None, "Review requested from DevA (previously unassigned from this ticket)")]
         )
         ticket = await self.store.get_ticket(self.ticket_id)
         self.assertEqual(ticket.github_direct_target_id, 102)
+
+
+    async def test_former_direct_target_and_ticket_opener_get_a_reason(self):
+        modes, actions = self.mods.models.RoutingMode, self.mods.models.NextAction
+        reasons = self.mods.models.SkippedPingReason
+        ticket = replace(
+            await self.store.get_ticket(self.ticket_id),
+            state=self.mods.models.TicketState.OPEN,
+            assignee_id=None,
+            routing_mode=modes.DIRECT_AUTOMATIC,
+            direct_target_id=102,
+            next_action=actions.DIRECT_PING,
+        )
+        reviewer = self.mods.github_app.GitHubUser(802, "DevB")
+        reason = self.sync._skipped_request_reason
+        self.assertIsNone(await reason(ticket, reviewer))
+        claimed = replace(
+            ticket, state=self.mods.models.TicketState.CLAIMED, assignee_id=101, next_action=None
+        )
+        self.assertIs(await reason(claimed, reviewer), reasons.TICKET_CLAIMED)
+        opened = replace(ticket, author_id=102, direct_target_id=None, next_action=None)
+        self.assertIs(await reason(opened, reviewer), reasons.OPENED_TICKET)
+
+    async def test_report_is_retried_when_the_saved_etag_already_matches(self):
+        await self.request((900, "Stranger"))
+        state = await self.store.get_pr_sync_state(1, 77, 99)
+        await self.store.save_pr_sync_state(replace(state, pr_etag=self.client.snapshot.etag))
+        self.add_event("labeled", 3, "l1")
+        self.fail_pings = True
+        await self.poll(3)
+        self.fail_pings = False
+        await self.poll(4)
+        await self.poll(5)
+        self.assertEqual(len(self.unpinged), 1)
+
+    async def test_reviews_of_bot_pull_requests_are_not_reported(self):
+        target = self.mods.github_sync._review_ping_target
+        ticket = await self.store.get_ticket(self.ticket_id)
+        self.assertIsNone(
+            target(replace(ticket, github_author_login="dependabot[bot]"), None, "approved")
+        )
 
 
 class SkippedRequestCreationTests(unittest.IsolatedAsyncioTestCase):

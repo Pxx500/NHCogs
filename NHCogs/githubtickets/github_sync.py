@@ -392,7 +392,10 @@ def _review_ping_target(
 ) -> int | SkippedPing | None:
     if author is None:
         login = ticket.github_author_login
-        return SkippedPing(login, SkippedPingReason.UNKNOWN_USER) if login else None
+        # A bot author can never link an account
+        if not login or login.endswith("[bot]"):
+            return None
+        return SkippedPing(login, SkippedPingReason.UNKNOWN_USER)
     enabled = (
         author.notify_pr_reviews
         if review_state in ("approved", "changes_requested")
@@ -1470,8 +1473,11 @@ class GitHubSyncService:
             sync_state=sync_state,
             snapshot=snapshot,
             pr_etag=(
-                (sync_state.pr_etag if sync_state is not None else None)
-                if retry_push or retry_requests
+                # The saved ETag can already match this PR, which would hide the retry
+                None
+                if retry_requests
+                else sync_state.pr_etag
+                if retry_push and sync_state is not None
                 else _settled_etag(snapshot, pr_etag)
             ),
             timeline_etag=timeline_etag,
@@ -1711,14 +1717,12 @@ class GitHubSyncService:
         )
         if profile is None:
             return SkippedPingReason.UNKNOWN_USER
-        if profile.user_id in (
-            ticket.author_id,
-            ticket.assignee_id,
-            ticket.current_target_id,
-            ticket.pending_target_id,
-            ticket.github_direct_target_id,
-            ticket.direct_target_id,
-        ):
+        expected_ids = [
+            ticket.assignee_id, ticket.current_target_id, ticket.pending_target_id
+        ]
+        if ticket.state is TicketState.OPEN and ticket.next_action is NextAction.DIRECT_PING:
+            expected_ids += [ticket.github_direct_target_id, ticket.direct_target_id]
+        if profile.user_id in expected_ids:
             return None
         if not self._is_eligible_member(ticket.guild_id, profile.user_id):
             return SkippedPingReason.NO_ACCESS
@@ -1729,12 +1733,16 @@ class GitHubSyncService:
     ) -> SkippedPingReason | None:
         if ticket.state is TicketState.CLAIMED:
             return SkippedPingReason.TICKET_CLAIMED
+        if user_id == ticket.author_id:
+            return SkippedPingReason.OPENED_TICKET
         if ticket.routing_mode not in (RoutingMode.AUTOMATIC, RoutingMode.DIRECT_AUTOMATIC):
             return SkippedPingReason.TICKET_PINGS_DISABLED
         reason = None
         for history in await self._store.candidate_history(ticket.ticket_id, (user_id,)):
-            if history.declined or history.unassigned:
-                reason = SkippedPingReason.OPTED_OUT
+            if history.declined:
+                reason = SkippedPingReason.DECLINED
+            elif history.unassigned:
+                reason = SkippedPingReason.UNASSIGNED
             elif history.was_pinged or history.timed_out:
                 reason = SkippedPingReason.ALREADY_PINGED
         return reason
