@@ -10,6 +10,7 @@ import sqlite3
 import tempfile
 import typing
 import zipfile
+import zlib
 from contextlib import ExitStack, closing
 from datetime import datetime, timezone
 from pathlib import Path
@@ -28,7 +29,12 @@ from NHCogs.storage import finish_thread
 from . import detection_runtime
 from .detection_cases import ActionIntent, DetectionSignal
 from .detection_runtime import DETECTION_IMAGE_READ_MAX_BYTES
-from .image_detector import ImageSample, image_hashes_from_bytes, match_image
+from .image_detector import (
+    ImageSample,
+    ImageSkippedError,
+    image_hashes_from_bytes,
+    match_image,
+)
 from .settings import (
     BOOL_OPTIONS,
     IMAGE_SCAN_DETECTOR_ACTION_OPTIONS,
@@ -264,11 +270,25 @@ async def _imagescan_add_attachment_sample(
     moderator_id: int | None,
 ) -> tuple[str, dict[str, typing.Any] | None]:
     try:
-        data = await attachment.read(use_cached=True)
-    except (discord.HTTPException, discord.Forbidden, discord.NotFound, TypeError) as exc:
+        data = await detection_runtime.read_attachment_bounded(
+            attachment, DETECTION_IMAGE_READ_MAX_BYTES
+        )
+    except (
+        discord.HTTPException,
+        discord.Forbidden,
+        discord.NotFound,
+        OSError,
+        RuntimeError,
+        TypeError,
+        detection_runtime.AttachmentTooLargeError,
+    ) as exc:
         log.debug("Failed to read imagescan sample attachment %s: %r", attachment.filename, exc)
         return "error", None
-    hashes = await asyncio.to_thread(image_hashes_from_bytes, data)
+    try:
+        hashes = await asyncio.to_thread(image_hashes_from_bytes, data)
+    except Exception:
+        log.debug("Failed to hash imagescan sample attachment %s", attachment.filename, exc_info=True)
+        return "error", None
     sample_id = f"{message.id}-{index}-{hashes['sha256'][:12]}"
     sample_dir = cog._imagescan_files_path / str(guild_id) / "samples" / str(message.id)
     filename = _imagescan_safe_filename(attachment.filename, index)
@@ -607,9 +627,13 @@ async def _scan_image_attachments(
             result = await asyncio.to_thread(match_image, hashes, samples, threshold)
             compare_ms = (perf_counter() - compare_started) * 1000
             error = None
+            skipped = False
         except Exception as exception:
             hashes = {}
             result = {}
+            skipped = isinstance(
+                exception, (ImageSkippedError, detection_runtime.AttachmentTooLargeError)
+            )
             error = f"{type(exception).__name__}: {exception}"[:512]
             download_ms = 0.0
             hash_ms = 0.0
@@ -621,6 +645,7 @@ async def _scan_image_attachments(
             "hashes": hashes,
             "result": result,
             "error": error,
+            "skipped": skipped,
             "data": data if error is None else None,
             "download_ms": download_ms,
             "hash_ms": hash_ms,
@@ -745,6 +770,7 @@ async def _scan_case_message_images(
         scan
         for scan in scans
         if scan["error"] is not None
+        and not scan["skipped"]
         and scan["position"] not in unavailable_capture_positions
     )
     for scan in scans:
@@ -1060,6 +1086,19 @@ async def imagescan_dump(cog, ctx: commands.Context) -> None:
             await finish_thread(shutil.rmtree, temp_root, True)
 
 
+def _read_zip_member(archive: zipfile.ZipFile, info: zipfile.ZipInfo) -> bytes | None:
+    """Return the file content, or None when it unpacks to more than the image size limit."""
+    # Other methods can unpack without a limit on the output
+    if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+        return None
+    if info.file_size > DETECTION_IMAGE_READ_MAX_BYTES:
+        return None
+    # The size in the header can be wrong, so the read is bounded as well
+    with archive.open(info) as member:
+        data = member.read(DETECTION_IMAGE_READ_MAX_BYTES + 1)
+    return data if len(data) <= DETECTION_IMAGE_READ_MAX_BYTES else None
+
+
 async def imagescan_import_tp_zip(cog, ctx: commands.Context) -> None:
     attachments = list(ctx.message.attachments)
     reference = getattr(ctx.message, "reference", None)
@@ -1120,8 +1159,11 @@ async def imagescan_import_tp_zip(cog, ctx: commands.Context) -> None:
                     skipped += 1
                     continue
                 try:
-                    data = await finish_thread(archive.read, info)
-                except (RuntimeError, OSError, zipfile.BadZipFile):
+                    data = await finish_thread(_read_zip_member, archive, info)
+                except (RuntimeError, OSError, zipfile.BadZipFile, zlib.error):
+                    errors += 1
+                    continue
+                if data is None:
                     errors += 1
                     continue
                 status, sample = await _imagescan_add_bytes_sample(

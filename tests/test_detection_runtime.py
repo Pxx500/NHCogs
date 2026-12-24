@@ -228,6 +228,15 @@ class CaptureAttachmentTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(detection_runtime.AttachmentTooLargeError):
             await read_attachment_bounded(attachment, 4)
 
+    async def test_production_reader_rejects_reported_size_without_downloading(self):
+        attachment = Attachment("proof.png", b"1")
+        attachment.size = 5
+
+        with self.assertRaises(detection_runtime.AttachmentTooLargeError):
+            await read_attachment_bounded(attachment, 4)
+
+        self.assertEqual(attachment.calls, [])
+
     async def test_slow_attachment_times_out_without_publishing_file(self):
         slow = GatedReadAttachment("slow.jpg")
         with TemporaryDirectory() as directory:

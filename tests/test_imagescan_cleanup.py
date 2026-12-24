@@ -1,9 +1,12 @@
+import io
 import shutil
 import tempfile
 import unittest
+import zipfile
 from importlib import util
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 MODULE_PATH = Path(__file__).resolve().parents[1] / "NHCogs" / "honeypot" / "honeypot.py"
 spec = util.spec_from_file_location("NHCogs.honeypot.honeypot", MODULE_PATH)
@@ -267,6 +270,34 @@ class ImageScanCleanupTests(unittest.TestCase):
 
 
 
+
+
+class ZipMemberLimitTests(unittest.TestCase):
+    def _read(self, data: bytes, compression: int, *, claimed_size: int | None = None):
+        handle = io.BytesIO()
+        with zipfile.ZipFile(handle, "w", compression) as archive:
+            archive.writestr("image.png", data)
+        with zipfile.ZipFile(io.BytesIO(handle.getvalue())) as archive:
+            info = archive.infolist()[0]
+            if claimed_size is not None:
+                info.file_size = claimed_size
+            with mock.patch.object(honeypot.imagescan, "DETECTION_IMAGE_READ_MAX_BYTES", 100):
+                return honeypot.imagescan._read_zip_member(archive, info)
+
+    def test_members_up_to_the_limit_are_read(self):
+        for compression in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+            with self.subTest(compression=compression):
+                self.assertEqual(self._read(b"a" * 100, compression), b"a" * 100)
+
+    def test_oversized_and_unbounded_members_are_rejected(self):
+        self.assertIsNone(self._read(b"a" * 101, zipfile.ZIP_DEFLATED))
+        for compression in (zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA):
+            with self.subTest(compression=compression):
+                self.assertIsNone(self._read(b"a", compression))
+
+    def test_false_header_size_cannot_unpack_past_the_limit(self):
+        with self.assertRaises(zipfile.BadZipFile):
+            self._read(b"a" * 1_000_000, zipfile.ZIP_DEFLATED, claimed_size=50)
 
 
 if __name__ == "__main__":

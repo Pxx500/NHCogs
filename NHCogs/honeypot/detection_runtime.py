@@ -93,6 +93,11 @@ async def read_attachment_bounded(attachment: object, max_bytes: int) -> bytes:
     read = getattr(attachment, "read", None)
     if not callable(read):
         raise RuntimeError(discord_text("honeypot_detection.evidence.attachment_download_unavailable"))
+    # Discord reports the size up front, so an oversized file never has to be loaded into memory
+    if getattr(attachment, "size", 0) > max_bytes:
+        raise AttachmentTooLargeError(
+            discord_text("honeypot_case_review.publication.attachment_exceeds_the_byte_evidence_limit", max_bytes=max_bytes)
+        )
     retry_delays = (1.0, 3.0)
     for attempt in range(3):
         try:

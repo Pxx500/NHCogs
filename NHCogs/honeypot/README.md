@@ -112,6 +112,8 @@ Groups: `[p]honeypot imagescan`, `[p]honeypot imagescan detector`
 | `[p]honeypot imagescan detector action [none\|review\|kick\|ban]` | Match action: none, review, kick, ban |
 | `[p]honeypot imagescan detector threshold [threshold]` | Maximum hash difference, 0–100 |
 
+Image scanning only reads JPEG, PNG, WebP, GIF and BMP content. It skips files over 25 MB, images over 20 megapixels and JPEGs with more than 100 scans. Other detectors still check the message. Skipped images also cannot be added as samples.
+
 ### Review and manual punishment
 
 Groups: `[p]honeypot review`, `[p]honeypot evidence`, `[p]honeypot punishment`, `[p]honeypot punishment role-nt`
@@ -290,7 +292,7 @@ Groups: `[p]honeypot debug`, `[p]honeypot debug imagescan`
 | Command | What it does |
 |---|---|
 | `[p]honeypot debug imagescan dump` | Export image-review events, sample files, and dates in a private moderator channel |
-| `[p]honeypot debug imagescan importtpzip` | Import TP images from ZIPs attached to the command |
+| `[p]honeypot debug imagescan importtpzip` | Import TP images from ZIPs attached to the command. Files over 25 MB unpacked, or stored with a method other than Store or Deflate, count as failed |
 | `[p]honeypot debug imagescan cleanup_events [confirm]` | Preview event-file cleanup. Supply literal `confirm` to delete, leaving samples intact |
 | `[p]honeypot debug resetstats` | Reset stored Honeypot counters |
 
