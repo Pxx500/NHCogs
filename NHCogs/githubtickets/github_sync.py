@@ -1721,7 +1721,11 @@ class GitHubSyncService:
             ticket.assignee_id, ticket.current_target_id, ticket.pending_target_id
         ]
         if ticket.state is TicketState.OPEN and ticket.next_action is NextAction.DIRECT_PING:
-            expected_ids += [ticket.github_direct_target_id, ticket.direct_target_id]
+            expected_ids.append(
+                ticket.github_direct_target_id
+                if ticket.github_direct_target_id is not None
+                else ticket.direct_target_id
+            )
         if profile.user_id in expected_ids:
             return None
         if not self._is_eligible_member(ticket.guild_id, profile.user_id):

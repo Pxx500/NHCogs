@@ -634,6 +634,8 @@ class ReviewProgressSyncTests(unittest.IsolatedAsyncioTestCase):
         reviewer = self.mods.github_app.GitHubUser(802, "DevB")
         reason = self.sync._skipped_request_reason
         self.assertIsNone(await reason(ticket, reviewer))
+        replaced = replace(ticket, routing_mode=modes.NONE, github_direct_target_id=103)
+        self.assertIs(await reason(replaced, reviewer), reasons.TICKET_PINGS_DISABLED)
         claimed = replace(
             ticket, state=self.mods.models.TicketState.CLAIMED, assignee_id=101, next_action=None
         )
