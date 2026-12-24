@@ -140,6 +140,16 @@ class ReviewProgress:
     since: datetime | None = None
     event_id: str | None = None
     commits_pushed_at: datetime | None = None
+    # A new claim has to read the whole timeline once to find the reviewer's earlier reviews
+    history_read: bool = False
+    rereview_ping_pending: bool = False
+
+    def looks_like(self, other: ReviewProgress) -> bool:
+        return (self.status, self.since, self.commits_pushed_at) == (
+            other.status,
+            other.since,
+            other.commits_pushed_at,
+        )
 
 
 @dataclass(frozen=True, slots=True)

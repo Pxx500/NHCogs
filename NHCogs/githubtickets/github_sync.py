@@ -1289,8 +1289,8 @@ class GitHubSyncService:
         if self._outbox_generation != outbox_gen_before:
             return False
 
-        timeline_etag = sync_state.timeline_etag if sync_state is not None else None
-        timeline_page = sync_state.timeline_page if sync_state is not None else 1
+        timeline_etag, timeline_page = self._timeline_cursor(ticket, sync_state)
+        read_from_start = timeline_page == 1
         tl_result = await self._client.list_issue_timeline(
             owner,
             repo,
@@ -1383,8 +1383,11 @@ class GitHubSyncService:
                 sync_state=sync_state,
             )
 
-        progress, rereview_pinged, retry_rereview = await self._advance_review_progress(
-            ticket, timeline_events=timeline_events
+        progress, rereview_pinged = await self._deliver_rereview_ping(
+            ticket,
+            await self._advance_review_progress(
+                ticket, timeline_events=timeline_events, read_from_start=read_from_start
+            ),
         )
         next_head_sha, retry_push = await self._notify_author_push(
             ticket,
@@ -1418,16 +1421,31 @@ class GitHubSyncService:
             timeline_etag=timeline_etag,
             timeline_page=timeline_page,
             timeline_events=timeline_events,
-            suppress_timeline_advance=pending_assignee_now
-            or retry_reviews
-            or retry_rereview,
+            suppress_timeline_advance=pending_assignee_now or retry_reviews,
             last_head_sha=next_head_sha,
             notified_review_ids=next_notified_review_ids,
             initial_reviews_checked=next_initial_reviews_checked,
         )
         if _sync_state_changed(sync_state, next_state):
             await self._store.save_pr_sync_state(next_state)
-        return not (retry_reviews or retry_push or retry_rereview)
+        return not (
+            retry_reviews
+            or retry_push
+            or progress.rereview_ping_pending
+            or (ticket.state is TicketState.CLAIMED and not progress.history_read)
+        )
+
+    @staticmethod
+    def _timeline_cursor(
+        ticket: Ticket, sync_state: PullRequestSyncState | None
+    ) -> tuple[str | None, int]:
+        needs_history = (
+            ticket.state is TicketState.CLAIMED
+            and not ticket.review_progress.history_read
+        )
+        if sync_state is None or needs_history:
+            return None, 1
+        return sync_state.timeline_etag, sync_state.timeline_page
 
     async def _reconcile_active_requested_routing(
         self,
@@ -1662,32 +1680,46 @@ class GitHubSyncService:
         ticket: Ticket,
         *,
         timeline_events: Sequence[TimelineEvent] | None,
-    ) -> tuple[ReviewProgress, bool, bool]:
-        """Return the new progress, whether it pinged the reviewer, and if it must retry."""
+        read_from_start: bool,
+    ) -> ReviewProgress:
         previous = ticket.review_progress
         if (
-            not timeline_events
+            timeline_events is None
             or ticket.state is not TicketState.CLAIMED
             or ticket.assignee_id is None
+            or not (previous.history_read or read_from_start)
         ):
-            return previous, False, False
+            return previous
         reviewer = await self._store.get_profile(ticket.guild_id, ticket.assignee_id)
-        if reviewer is None:
-            return previous, False, False
-        progress = advance_review_progress(
-            previous,
-            _ordered_timeline_events(timeline_events),
-            is_reviewer=lambda user: _is_profile_user(reviewer, user),
+        progress = previous
+        if reviewer is not None:
+            progress = advance_review_progress(
+                previous,
+                _ordered_timeline_events(timeline_events),
+                is_reviewer=lambda user: _is_profile_user(reviewer, user),
+            )
+        # Requests found while reading the history are old, so they only set the status
+        newly_requested = (
+            previous.history_read
+            and progress.status is ReviewStatus.REREVIEW_REQUESTED
+            and progress.event_id != previous.event_id
         )
-        if (
-            progress.status is not ReviewStatus.REREVIEW_REQUESTED
-            or progress.event_id == previous.event_id
-            or progress.since is None
-            # Requests older than the claim were visible when the reviewer took the ticket
-            or progress.since <= ticket.status_since
-            or not reviewer.notify_author_pushes
-        ):
-            return progress, False, False
+        return replace(
+            progress,
+            history_read=True,
+            rereview_ping_pending=progress.rereview_ping_pending or newly_requested,
+        )
+
+    async def _deliver_rereview_ping(
+        self, ticket: Ticket, progress: ReviewProgress
+    ) -> tuple[ReviewProgress, bool]:
+        """Send a pending ping and return the updated progress and whether it was sent."""
+        if not progress.rereview_ping_pending or ticket.assignee_id is None:
+            return progress, False
+        settled = replace(progress, rereview_ping_pending=False)
+        reviewer = await self._store.get_profile(ticket.guild_id, ticket.assignee_id)
+        if reviewer is None or not reviewer.notify_author_pushes:
+            return settled, False
         delivered = await self._deliver_activity_ping(
             ticket,
             target_user_id=ticket.assignee_id,
@@ -1696,7 +1728,7 @@ class GitHubSyncService:
             ),
             action="send PR re-review ping",
         )
-        return (progress, True, False) if delivered else (previous, False, True)
+        return (settled, True) if delivered else (progress, False)
 
     async def _save_review_progress(
         self,
@@ -1711,7 +1743,7 @@ class GitHubSyncService:
         # may predate it
         if (
             commits_pushed
-            and progress == ticket.review_progress
+            and progress.event_id == ticket.review_progress.event_id
             and progress.status in (ReviewStatus.CHANGES_REQUESTED, ReviewStatus.APPROVED)
         ):
             progress = replace(progress, commits_pushed_at=self._clock())

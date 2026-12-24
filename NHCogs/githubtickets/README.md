@@ -283,7 +283,7 @@ Every ticket shows its status and how long it has lasted. The status follows the
 | Status | Meaning | Color |
 |---|---|---|
 | Needs reviewer | Nobody has claimed the ticket | Yellow |
-| Waiting for review | The reviewer has not approved or requested changes, or that review was dismissed | Blue |
+| Waiting for review | The reviewer has not approved or requested changes, or their review was dismissed | Blue |
 | Changes requested | The reviewer requested changes and the author has to respond | Red |
 | Re-review requested | The reviewer has reviewed the PR and the author requested their review again on GitHub | Blue |
 | Approved | The reviewer approved the PR | Green |
@@ -319,7 +319,7 @@ The cog polls GitHub and respects rate-limit headers, using conditional requests
   - Title changes and requested review team changes update the Discord ticket message
   - Individual GitHub `requested_reviewers` on open tickets schedule direct reviewer pings in the ticket thread for linked eligible participants (respecting `No ping`, `Direct then wait`, active/pending pings, and previous pings or exclusions, and falling back to automatic team routing if matched review teams exist)
   - GitHub assignee additions/removals and active `Approve` or `Request changes` reviews claim or update the Discord ticket for linked eligible participants (keeping the first eligible reviewer if already claimed, and syncing review-based claims back to GitHub assignees). Existing active pre-creation reviews are checked once during initial timeline baselining as a fallback behind current GitHub assignees, skipping dismissed reviews, reviews superseded by a later GitHub unassign, truncated timelines, and Discord declines; already-baselined tickets from before upgrade are not backfilled
-  - PR activity pings post in the ticket thread for participants who have them enabled: PR approvals, change requests, and review comments ping the linked PR author (skipping bots and self-reviews, collapsing multiple new reviews from the same reviewer in one poll), and new commits or force-pushes on claimed PRs ping the assigned reviewer (skipping initial baseline and reviewer self-force-pushes). Requesting a review again from the assigned reviewer pings them once per request and replaces the push ping when both are found together. It uses the same preference as author pushes
+  - PR activity pings post in the ticket thread for participants who have them enabled: PR approvals, change requests, and review comments ping the linked PR author (skipping bots and self-reviews, collapsing multiple new reviews from the same reviewer in one poll), and new commits or force-pushes on claimed PRs ping the assigned reviewer (skipping initial baseline and reviewer self-force-pushes). Requesting a review again from the assigned reviewer pings them once, even when several requests are found together, and replaces the push ping when both are found together. It uses the same preference as author pushes
 - **Team reconciliation (every 24 hours)**: refreshes leaf sub-teams and team memberships under the configured parent team and backfills GitHub user IDs and renamed logins on stored profiles
 
 After bot downtime, the poller silently catches up with current GitHub state and reconciles active tickets, logging normally and alerting the maintainer only on real operational errors.
