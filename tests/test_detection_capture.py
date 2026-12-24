@@ -1088,6 +1088,54 @@ class DetectionCaptureTests(DetectionPipelineTestCase):
                 self.assertEqual(operational_failures[0].source, "image_scan_setup")
                 self.assertIn("model unavailable", operational_failures[0].summary)
 
+    async def test_skipped_image_is_noted_on_the_case_without_a_failure_alert(self):
+        with TemporaryDirectory() as directory:
+            with _isolated_honeypot_modules(Path(directory)) as honeypot:
+                for error, alerts in (
+                    (honeypot.imagescan.ImageSkippedError("over the limit"), 0),
+                    (RuntimeError("scanner broke"), 1),
+                ):
+                    with self.subTest(error=error):
+                        cog = honeypot.Honeypot(_Bot(), _operational_support())
+                        cog._case_store.update_attachment_scan = mock.Mock()
+                        cog._record_operational_failure = mock.AsyncMock()
+                        cog._imagescan_load_samples = mock.AsyncMock(return_value=[])
+                        cog._imagescan_model_state = mock.AsyncMock(
+                            return_value={"effective_threshold": 20}
+                        )
+                        message = self._message(honeypot, attachment_count=1)
+                        with mock.patch.object(
+                            honeypot.imagescan, "image_hashes_from_bytes", side_effect=error
+                        ):
+                            await honeypot.imagescan._scan_case_message_images(
+                                cog,
+                                message.guild.id,
+                                tuple(message.attachments),
+                                mock.Mock(imagescan_detector_threshold=20),
+                                case_id="case",
+                                sequence=1,
+                                capture_results=(),
+                            )
+                        self.assertIn(
+                            str(error), cog._case_store.update_attachment_scan.call_args.kwargs["error"]
+                        )
+                        self.assertEqual(cog._record_operational_failure.await_count, alerts)
+
+    async def test_image_outside_the_limits_cannot_be_added_as_a_sample(self):
+        with TemporaryDirectory() as directory:
+            with _isolated_honeypot_modules(Path(directory)) as honeypot:
+                cog = honeypot.Honeypot(_Bot(), _operational_support())
+                message = self._message(honeypot, attachment_count=1)
+                with mock.patch.object(
+                    honeypot.imagescan,
+                    "image_hashes_from_bytes",
+                    side_effect=honeypot.imagescan.ImageSkippedError("over the limit"),
+                ):
+                    result = await honeypot.imagescan._imagescan_add_attachment_sample(
+                        cog, message.guild.id, message, message.attachments[0], 1, "true_positive", 1
+                    )
+                self.assertEqual(result, ("error", None))
+
     async def test_forward_route_hashes_and_persists_every_image_attachment(self):
         with TemporaryDirectory() as directory:
             data_path = Path(directory)

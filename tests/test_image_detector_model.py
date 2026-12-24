@@ -3,6 +3,7 @@ import unittest
 from importlib import util
 from io import BytesIO
 from pathlib import Path
+from unittest import mock
 
 MODULE_PATH = Path(__file__).resolve().parents[1] / "NHCogs" / "honeypot" / "image_detector.py"
 spec = util.spec_from_file_location("honeypot_image_detector", MODULE_PATH)
@@ -35,6 +36,52 @@ class ImageDetectorModelTests(unittest.TestCase):
         self.assertEqual(len(red["dhash"]), 16)
         self.assertEqual(len(red["ahash"]), 16)
         self.assertNotEqual(red["sha256"], blue["sha256"])
+
+    def test_oversized_image_is_rejected_before_decoding(self) -> None:
+        from PIL import Image, ImageFile
+
+        limit = image_detector.MAX_IMAGE_PIXELS
+        for width, height, allowed in ((limit // 1000, 1000, True), (limit // 1000 + 1, 1000, False)):
+            handle = BytesIO()
+            Image.new("1", (width, height)).save(handle, format="PNG")
+            with self.subTest(width=width):
+                if allowed:
+                    self.assertEqual(len(image_hashes_from_bytes(handle.getvalue())["phash"]), 16)
+                    continue
+                with mock.patch.object(ImageFile.ImageFile, "load") as load:
+                    with self.assertRaises(image_detector.ImageSkippedError):
+                        image_hashes_from_bytes(handle.getvalue())
+                load.assert_not_called()
+
+    def test_supported_formats_are_hashed_and_disguised_formats_are_rejected(self) -> None:
+        from PIL import Image
+
+        image = Image.new("RGB", (32, 32), (10, 20, 30))
+        for image_format in ("JPEG", "PNG", "WEBP", "MPO", "GIF", "BMP"):
+            with self.subTest(image_format=image_format):
+                handle = BytesIO()
+                image.save(handle, format=image_format)
+                self.assertEqual(len(image_hashes_from_bytes(handle.getvalue())["phash"]), 16)
+        for image_format in ("TIFF", "ICO", "EPS", "PPM"):
+            with self.subTest(image_format=image_format):
+                handle = BytesIO()
+                image.save(handle, format=image_format)
+                with self.assertRaises(image_detector.ImageSkippedError):
+                    image_hashes_from_bytes(handle.getvalue())
+
+    def test_jpeg_with_excessive_scans_is_rejected_before_decoding(self) -> None:
+        from PIL import Image, ImageFile
+
+        handle = BytesIO()
+        Image.effect_noise((64, 64), 50).convert("RGB").save(handle, format="JPEG", progressive=True)
+        normal = handle.getvalue()
+        self.assertEqual(len(image_hashes_from_bytes(normal)["phash"]), 16)
+        last_scan = normal[normal.rindex(b"\xff\xda") : -2]
+        repeated = normal[:-2] + last_scan * image_detector.MAX_JPEG_SCANS + normal[-2:]
+        with mock.patch.object(ImageFile.ImageFile, "load") as load:
+            with self.assertRaises(image_detector.ImageSkippedError):
+                image_hashes_from_bytes(repeated)
+        load.assert_not_called()
 
     def test_score_sample_sums_all_hash_distances(self) -> None:
         sample = ImageSample("tp1", "true_positive", "aa", "00", "ff", "0f")

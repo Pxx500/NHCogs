@@ -7,9 +7,21 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
-from PIL import Image
+from PIL import Image, UnidentifiedImageError
 
 from NHCogs.messages import message as discord_text
+
+MAX_IMAGE_PIXELS = 20_000_000
+# Pillow detects the format from the content, not the filename. Formats such as TIFF, AVIF and ICO can decode to far
+# more pixels than their header reports, and EPS starts an external program.
+IMAGE_FORMATS = ("JPEG", "PNG", "WEBP", "GIF", "BMP")
+# Normal progressive JPEGs have about ten scans. Every scan costs a full decoding pass
+MAX_JPEG_SCANS = 100
+JPEG_SCAN_MARKER = b"\xff\xda"
+
+
+class ImageSkippedError(ValueError):
+    """The image is outside the limits of the scanner, which is not a failure."""
 
 
 @dataclass(frozen=True)
@@ -95,7 +107,27 @@ def _image_pixels(image: Image.Image) -> list[int]:
 
 
 def image_hashes_from_bytes(data: bytes) -> dict[str, str]:
-    with Image.open(io.BytesIO(data)) as image:
+    try:
+        image = Image.open(io.BytesIO(data), formats=IMAGE_FORMATS)
+    except UnidentifiedImageError as error:
+        raise ImageSkippedError(discord_text("honeypot_media.image_scan.image_unsupported")) from error
+    except Image.DecompressionBombError as error:
+        raise ImageSkippedError(str(error)) from error
+    with image:
+        width, height = image.size
+        if width * height > MAX_IMAGE_PIXELS:
+            raise ImageSkippedError(
+                discord_text(
+                    "honeypot_media.image_scan.image_too_large",
+                    width=width,
+                    height=height,
+                    limit=MAX_IMAGE_PIXELS // 1_000_000,
+                )
+            )
+        if data.startswith(b"\xff\xd8") and data.count(JPEG_SCAN_MARKER) > MAX_JPEG_SCANS:
+            raise ImageSkippedError(
+                discord_text("honeypot_media.image_scan.image_too_many_scans", limit=MAX_JPEG_SCANS)
+            )
         image.load()
         return {
             "sha256": hashlib.sha256(data).hexdigest(),
