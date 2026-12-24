@@ -28,6 +28,7 @@ from NHCogs.discord_admission import DeletionReason, Priority, for_bot
 from NHCogs.messages import message as discord_text
 
 from ..gateway_capabilities import GatewayCapabilityUnavailable, available
+from ..role_hierarchy import require_role_below_member
 from . import detection_runtime, imagescan, joinwatch_state, review_publication
 from .capture_capability import capture_needs_unavailable_content
 from .case_review import case_feedback_items
@@ -1898,6 +1899,7 @@ async def punishment_mute_role(cog, ctx: commands.Context, role: discord.Role | 
         r = ctx.guild.get_role(v) if v else None
         await send_private_reply(ctx, discord_text("honeypot_detection.moderation.mute_role_2", role=r.mention if r else discord_text("honeypot_detection.moderation.not_set")))
     else:
+        await require_role_below_member(cog.bot, ctx.guild, ctx.author, role)
         await cog.config.guild(ctx.guild).mute_role.set(role.id)
         await send_reply(ctx, discord_text("honeypot_detection.moderation.mute_role_set_to", role_mention=role.mention))
 

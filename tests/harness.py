@@ -612,6 +612,7 @@ def _isolated_honeypot_modules(data_path: Path):
         "NHCogs",
         "NHCogs.command_overview",
         "NHCogs.command_feedback",
+        "NHCogs.role_hierarchy",
         "NHCogs.slash_response",
         "NHCogs.account_snapshot",
         "NHCogs.storage",
@@ -937,6 +938,7 @@ def _isolated_honeypot_modules(data_path: Path):
             sys.modules.pop(name, None)
         sys.modules.pop("NHCogs.command_overview", None)
         sys.modules.pop("NHCogs.command_feedback", None)
+        sys.modules.pop("NHCogs.role_hierarchy", None)
         sys.modules.pop("NHCogs.slash_response", None)
         sys.modules.pop("NHCogs.account_snapshot", None)
         sys.modules.update(

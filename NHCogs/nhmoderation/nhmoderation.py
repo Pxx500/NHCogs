@@ -39,6 +39,7 @@ from ..gateway_capabilities import available
 from ..operational_errors import OperationalFailure
 from ..operational_support import stored_user_id
 from ..ranked_donut_chart import render_ranked_donut_chart
+from ..role_hierarchy import require_role_below_member
 from ..settings_store import GallerySettings, ReactionPresetSettings, resolve_settings_store
 from . import case_messages, mute_commands, profiles, reaction_review, removal_commands
 from . import cleanup as cleanup_operations
@@ -2627,6 +2628,8 @@ class NHModeration(commands.Cog):
         else:
             if role != "clear" and (ctx.guild.me is None or not role.is_assignable()):
                 raise commands.UserFeedbackCheckFailure(mute_commands.text("invalid_role"))
+            if role != "clear":
+                await require_role_below_member(self.bot, ctx.guild, ctx.author, role)
             role_id = None if role == "clear" else role.id
             async with self._mute_role_locks.setdefault(ctx.guild.id, asyncio.Lock()):
                 if role_id is not None and role_id == await config.get_raw(other_key, default=None):

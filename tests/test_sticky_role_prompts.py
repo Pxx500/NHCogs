@@ -137,6 +137,7 @@ class StickyRolePromptTests(unittest.IsolatedAsyncioTestCase):
         replacement = FakeRole(404)
         guild = types.SimpleNamespace(
             id=55,
+            owner_id=66,
             get_role=lambda role_id: replacement if role_id == replacement.id else None,
             me=types.SimpleNamespace(
                 guild_permissions=types.SimpleNamespace(manage_roles=True),
@@ -163,7 +164,7 @@ class StickyRolePromptTests(unittest.IsolatedAsyncioTestCase):
         )
         try:
             await bot.wait_until_listening()
-            author = types.SimpleNamespace(id=requester.id, bot=False)
+            author = types.SimpleNamespace(id=requester.id, bot=False, guild=guild)
             bot.dispatch_message(
                 types.SimpleNamespace(
                     channel=channel,

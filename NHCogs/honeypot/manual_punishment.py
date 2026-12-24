@@ -18,6 +18,7 @@ from NHCogs.command_reply import INTERACTIVE_VIEW_TIMEOUT_SECONDS, send_private_
 from NHCogs.discord_admission import DeletionReason, Priority, for_bot
 from NHCogs.messages import message as discord_text
 
+from ..role_hierarchy import require_role_below_member
 from . import joinwatch_state
 from . import manual_punishment_publication as publication
 from .channel_routing import channel_scope_id
@@ -997,6 +998,7 @@ async def role_nt_add(cog: Any, ctx: Any, role: Any, channels: list[Any]) -> Non
     role_error = _role_nt_role_error(cog, ctx.guild, role)
     if role_error is not None:
         raise commands.UserFeedbackCheckFailure(role_error)
+    await require_role_below_member(cog.bot, ctx.guild, ctx.author, role)
     setting, configured = await _configured_role_nt(cog, ctx.guild)
     channel_ids = {channel.id for channel in channels}
     if _role_nt_channel_limit_exceeded(configured, role.id, channel_ids):

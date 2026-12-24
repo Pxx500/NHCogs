@@ -295,6 +295,7 @@ class SanctionTests(IsolatedAsyncioTestCase):
         self.bot.get_cog = {"NHMisc": misc}.get
         self.cog._mute_role_locks = {}
         self.cog._require_private_channel = Mock()
+        self.guild.owner_id = self.actor.id
         config = NS(get_raw=AsyncMock(return_value=None), set_raw=AsyncMock())
         self.cog.config = NS(guild=lambda guild: config)
         self.ctx.command = NS(qualified_name="nhmod mute role", usage="<role>")

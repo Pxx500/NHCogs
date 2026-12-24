@@ -99,5 +99,6 @@
   "operational_support.usage.lag": "[on|off]",
   "operational_support.usage.channel": "[channel|clear]",
   "operational_support.usage.maintainer": "[member|clear]",
-  "operational_errors.report": "**{source} operational error**\nAction: {action}\nError: {exception_type}: {summary}\nOccurrences: {count}"
+  "operational_errors.report": "**{source} operational error**\nAction: {action}\nError: {exception_type}: {summary}\nOccurrences: {count}",
+  "role_hierarchy.role_too_high": "Choose a role below your highest role"
 }

@@ -98,7 +98,8 @@ class RoleNtSettingsFlowTests(unittest.IsolatedAsyncioTestCase):
                 ]
                 ctx = SimpleNamespace(
                     bot=SimpleNamespace(),
-                    guild=SimpleNamespace(id=1),
+                    guild=SimpleNamespace(id=1, owner_id=2),
+                    author=SimpleNamespace(id=2),
                     send=mock.AsyncMock(),
                 )
 
