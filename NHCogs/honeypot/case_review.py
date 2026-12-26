@@ -36,6 +36,7 @@ from .image_detector import (
     DETECTION_IMAGE_READ_MAX_BYTES,
     ImageSample,
     image_hashes_from_bytes,
+    read_sample_file,
     sample_classes_overlap,
 )
 
@@ -251,10 +252,7 @@ def validate_review_samples(
         if choice not in labels or (not mixed and item.key not in new):
             continue
         try:
-            with Path(item.evidence_path).open("rb") as handle:
-                data = handle.read(DETECTION_IMAGE_READ_MAX_BYTES + 1)
-            if len(data) > DETECTION_IMAGE_READ_MAX_BYTES:
-                raise ValueError("review image exceeds the scanner limit")
+            data = read_sample_file(Path(item.evidence_path), DETECTION_IMAGE_READ_MAX_BYTES)
             hashes = image_hashes_from_bytes(data)
         except (OSError, ValueError, SyntaxError) as error:
             raise ValueError(discord_text(

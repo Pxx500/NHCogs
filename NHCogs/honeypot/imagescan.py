@@ -36,6 +36,7 @@ from .image_detector import (
     ImageSkippedError,
     image_hashes_from_bytes,
     match_image,
+    read_sample_file,
 )
 from .imagescan_store import StagedSample
 from .settings import (
@@ -309,7 +310,7 @@ class SampleBatch:
         self._staged.append(staged)
 
     async def add_file(self, source_path: Path, decision: str) -> None:
-        data = await finish_thread(source_path.read_bytes)
+        data = await finish_thread(read_sample_file, source_path, DETECTION_IMAGE_READ_MAX_BYTES)
         await finish_thread(
             self._stage, data, source_path.name, decision, source_path.as_posix(), "import",
         )

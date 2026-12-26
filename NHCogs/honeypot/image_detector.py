@@ -5,6 +5,7 @@ import io
 import math
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from PIL import Image, UnidentifiedImageError
@@ -105,6 +106,15 @@ def _image_pixels(image: Image.Image) -> list[int]:
     if callable(get_flattened_data):
         return list(get_flattened_data())
     return list(image.getdata())
+
+
+def read_sample_file(path: Path, max_bytes: int) -> bytes:
+    """Apply the same byte limit at review and when evidence is later promoted."""
+    with path.open("rb") as handle:
+        data = handle.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ImageSkippedError("review image exceeds the scanner limit")
+    return data
 
 
 def image_hashes_from_bytes(data: bytes) -> dict[str, str]:

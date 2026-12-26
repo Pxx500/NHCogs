@@ -896,6 +896,28 @@ class DetectionDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await batch.publish(), {"conflict": 2})
             self.assertEqual(Path(sample["file_path"]).read_bytes(), data)
 
+    async def test_oversized_review_file_is_rejected_before_staging(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
+            cog = honeypot.Honeypot(_Bot(), _operational_support())
+            await cog._init_imagescan_store()
+            source = Path(directory) / "sample.png"
+            source.write_bytes(base64.b64decode(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwC"
+                "AAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+            ))
+            imagescan = honeypot.imagescan
+            with mock.patch.object(imagescan, "DETECTION_IMAGE_READ_MAX_BYTES", source.stat().st_size - 1):
+                async with imagescan.SampleBatch(cog, 10, 99) as batch:
+                    with self.assertRaises(imagescan.ImageSkippedError):
+                        await batch.add_file(source, "true_positive")
+                    self.assertEqual(await batch.publish(require_all=True), {})
+            self.assertTrue(source.is_file())
+            self.assertFalse(any(path.is_file() for path in cog._imagescan_files_path.rglob("*")))
+            with mock.patch.object(imagescan, "DETECTION_IMAGE_READ_MAX_BYTES", source.stat().st_size):
+                async with imagescan.SampleBatch(cog, 10, 99) as batch:
+                    await batch.add_file(source, "true_positive")
+                    self.assertEqual(await batch.publish(require_all=True), {"inserted": 1})
+
     async def test_reviewed_evidence_is_independent_across_guilds(self):
         with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
             cog = honeypot.Honeypot(_Bot(), _operational_support())
