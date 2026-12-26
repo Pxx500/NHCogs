@@ -13,6 +13,7 @@ import zipfile
 import zlib
 from collections import Counter
 from contextlib import ExitStack, closing
+from copy import copy
 from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
@@ -38,7 +39,7 @@ from .image_detector import (
     match_image,
     read_sample_file,
 )
-from .imagescan_store import StagedSample
+from .imagescan_store import SampleCleanupPending, StagedSample
 from .settings import (
     BOOL_OPTIONS,
     IMAGE_SCAN_DETECTOR_ACTION_OPTIONS,
@@ -276,19 +277,20 @@ class SampleBatch:
         if isinstance(origin, tuple):
             message_id, channel_id, index = origin
             folder = str(message_id)
-            sample_id = f"{message_id}-{index}-{digest[:12]}"
+            sample_id = f"{message_id}-{index}-{uuid4().hex}"
             prefix = f"{index:03d}-"
         else:
             message_id = channel_id = None
             index = 1
             folder = "uploads" if origin == "upload" else "imports"
-            # Review evidence can recur across guilds or after a sample was retired
-            sample_id = f"import-{uuid4().hex}" if origin == "import" else f"upload-{digest[:24]}"
+            # Identical images can recur across guilds or after a sample was retired
+            sample_id = f"{origin}-{uuid4().hex}"
             prefix = ""
         safe_name = _imagescan_safe_filename(filename, index)
         directory = self._directory / folder
         directory.mkdir(parents=True, exist_ok=True)
-        path = directory / f"{prefix}{digest[:12]}-{safe_name}"
+        # Keep long source filenames from exceeding local path limits.
+        path = directory / f"{prefix}{digest[:12]}-{safe_name[-64:]}"
         temporary = directory / f".sample-{uuid4().hex}.tmp"
         self._cleanup.callback(temporary.unlink, missing_ok=True)
         temporary.write_bytes(data)
@@ -438,9 +440,7 @@ def _build_imagescan_archives(
         for row in rows:
             handle.write(json.dumps(row, ensure_ascii=False) + "\n")
             for entry in row["files"]:
-                path = Path(entry["path"])
-                if path.parent == source_files_root:
-                    _copy_imagescan_file(path, source_files_root, files_root, sample=False)
+                _copy_imagescan_file(Path(entry["path"]), source_files_root, files_root, sample=False)
     if source_files_root.exists():
         # Event directories can include files without database rows. Samples require a snapshot row.
         for event in source_files_root.iterdir():
@@ -894,6 +894,9 @@ async def imagescan_remove(cog, ctx: commands.Context, identifier: str) -> None:
         async with cog._imagescan_db_lock:
             deleted_file = path is not None and await asyncio.to_thread(path.exists)
             removed = await finish_thread(cog._imagescan_store.delete, ctx.guild.id, str(sample["sample_id"]), path)
+    except SampleCleanupPending:
+        await send_reply(ctx, discord_text("honeypot_media.image_scan.sample_removed_cleanup_pending"))
+        return
     except OSError:
         await send_reply(ctx, discord_text("honeypot_media.image_scan.failed_to_delete_sample_file"))
         return
@@ -1057,16 +1060,28 @@ async def imagescan_dump(cog, ctx: commands.Context) -> None:
 
 
 def _read_zip_member(archive: zipfile.ZipFile, info: zipfile.ZipInfo) -> bytes | None:
-    """Return the file content, or None when it unpacks to more than the image size limit."""
-    # Other methods can unpack without a limit on the output
-    if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+    """Bound decompression to the bytes reserved by the importer, even on failure."""
+    if not 0 < info.file_size <= DETECTION_IMAGE_READ_MAX_BYTES:
         return None
-    if info.file_size > DETECTION_IMAGE_READ_MAX_BYTES:
+    if info.compress_type == zipfile.ZIP_STORED:
+        if info.compress_size != info.file_size:
+            raise zipfile.BadZipFile("Inconsistent stored image size")
+        return archive.read(info)
+    if info.compress_type != zipfile.ZIP_DEFLATED:
         return None
-    # The size in the header can be wrong, so the read is bounded as well
-    with archive.open(info) as member:
-        data = member.read(DETECTION_IMAGE_READ_MAX_BYTES + 1)
-    return data if len(data) <= DETECTION_IMAGE_READ_MAX_BYTES else None
+
+    # ZipExtFile can inflate more than it returns. Use its header and extent
+    # checks, then apply the output limit directly to the raw Deflate stream.
+    raw = copy(info)
+    raw.compress_type = zipfile.ZIP_STORED
+    raw.file_size = info.compress_size
+    raw.CRC = None  # The original checksum covers the decoded image
+    decoder = zlib.decompressobj(-zlib.MAX_WBITS)
+    output = decoder.decompress(archive.read(raw), info.file_size)
+    if (not decoder.eof or decoder.unused_data or len(output) != info.file_size
+            or zlib.crc32(output) != info.CRC):
+        raise zipfile.BadZipFile("Incomplete or corrupt image")
+    return output
 
 
 async def imagescan_import_tp_zip(cog, ctx: commands.Context) -> None:
@@ -1140,20 +1155,18 @@ async def imagescan_import_tp_zip(cog, ctx: commands.Context) -> None:
                     if info.file_size > remaining_bytes:
                         over_limit += 1
                         continue
-                    try:
-                        data = await finish_thread(_read_zip_member, archive, info)
-                    except (RuntimeError, OSError, zipfile.BadZipFile, zlib.error):
-                        # A corrupt member can fail its CRC after consuming the entire read
-                        remaining_bytes -= info.file_size
+                    if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
                         errors += 1
                         continue
+                    # A failed read can already have spent the full reservation.
+                    remaining_bytes -= info.file_size
+                    try:
+                        data = await finish_thread(_read_zip_member, archive, info)
+                    except (EOFError, RuntimeError, OSError, zipfile.BadZipFile, zlib.error):
+                        data = None
                     if data is None:
                         errors += 1
                         continue
-                    if len(data) > remaining_bytes:
-                        over_limit += 1
-                        continue
-                    remaining_bytes -= len(data)
                     if not await batch.add_upload(data, filename, f"{attachment.url}#{info.filename}"):
                         errors += 1
                     processed += 1

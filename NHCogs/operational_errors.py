@@ -4,7 +4,10 @@ import asyncio
 import hashlib
 import io
 import sqlite3
+import threading
 import traceback
+from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -15,7 +18,7 @@ import discord
 from NHCogs.approved_guilds import is_approved
 from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as discord_text
-from NHCogs.storage import SQLiteConnectionManager, SQLiteStore, apply_migrations
+from NHCogs.storage import SQLiteConnectionManager, SQLiteStore, apply_migrations, finish_thread
 
 MAX_SUMMARY_LENGTH = 1_000
 
@@ -91,6 +94,7 @@ class OperationalErrorReporter(SQLiteStore):
         self._database_path = Path(database_path)
         self._db = SQLiteConnectionManager(self._database_path)
         self._logger = logger
+        self._departures: dict[int, threading.Event] = defaultdict(threading.Event)
 
     async def initialize(self) -> None:
         await asyncio.to_thread(self._initialize_sync)
@@ -136,6 +140,7 @@ class OperationalErrorReporter(SQLiteStore):
     def _record_sync(
         self,
         *,
+        departed: threading.Event,
         guild_id: int,
         fingerprint: str,
         source: str,
@@ -146,10 +151,14 @@ class OperationalErrorReporter(SQLiteStore):
         channel_id: int | None,
         thread_id: int | None,
         message_id: int | None,
-    ) -> OperationalFailure:
+    ) -> OperationalFailure | None:
         timestamp = _timestamp(occurred_at)
         with self._db.transaction() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            # The delete clears writes that hold the lock first. Reject later
+            # workers from that membership even if the server has since rejoined
+            if departed.is_set():
+                return None
             row = connection.execute(
                 """SELECT failure_id FROM operational_failures
                    WHERE guild_id = ? AND fingerprint = ? AND recovered_at IS NULL""",
@@ -211,7 +220,10 @@ class OperationalErrorReporter(SQLiteStore):
         channel_id: int | None = None,
         thread_id: int | None = None,
         message_id: int | None = None,
-    ) -> OperationalFailure:
+    ) -> OperationalFailure | None:
+        departed = self._departures[guild_id]
+        if departed.is_set():
+            return None
         exception_type = type(error).__name__
         summary = (str(error).strip() or exception_type)[:MAX_SUMMARY_LENGTH]
         fingerprint = self._fingerprint(
@@ -222,6 +234,7 @@ class OperationalErrorReporter(SQLiteStore):
         )
         failure = await asyncio.to_thread(
             self._record_sync,
+            departed=departed,
             guild_id=guild_id,
             fingerprint=fingerprint,
             source=source,
@@ -233,6 +246,8 @@ class OperationalErrorReporter(SQLiteStore):
             thread_id=thread_id,
             message_id=message_id,
         )
+        if failure is None or departed.is_set():
+            return None
         trace = "".join(traceback.format_exception(type(error), error, error.__traceback__))
         try:
             await self._publish_alert(failure, trace)
@@ -285,6 +300,10 @@ class OperationalErrorReporter(SQLiteStore):
             return None
         return channel
 
+    def departure_check(self, guild_id: int) -> Callable[[], bool]:
+        """Capture a check that stays true after this membership ends, even on rejoin."""
+        return self._departures[guild_id].is_set
+
     async def send_alert(
         self,
         guild_id: int,
@@ -300,6 +319,7 @@ class OperationalErrorReporter(SQLiteStore):
         ``ping=False`` and are posted without a mention. A caller that already
         resolved the channel can pass it so a guild-cache miss does not drop it.
         """
+        departed = self._departures[guild_id]
         guild = self._bot.get_guild(guild_id) if is_approved(guild_id) else None
         if guild is None:
             self._logger.error(
@@ -331,6 +351,8 @@ class OperationalErrorReporter(SQLiteStore):
         async def publish():
             if channel is None and await guild_config.error_channel() != channel_id:
                 return None
+            if departed.is_set():
+                return None
             destination_id = channel.id if channel is not None else channel_id
             current = self._configured_error_channel(guild, destination_id) or channel
             if current is None:
@@ -361,6 +383,7 @@ class OperationalErrorReporter(SQLiteStore):
     async def mark_recovered(self, *, guild_id: int, fingerprint: str) -> bool:
         return await asyncio.to_thread(
             self._mark_recovered_sync,
+            departed=self._departures[guild_id],
             guild_id=guild_id,
             fingerprint=fingerprint,
             recovered_at=datetime.now(timezone.utc),
@@ -375,6 +398,7 @@ class OperationalErrorReporter(SQLiteStore):
     ) -> int:
         return await asyncio.to_thread(
             self._mark_action_recovered_sync,
+            departed=self._departures[guild_id],
             guild_id=guild_id,
             source=source,
             action=action,
@@ -387,7 +411,14 @@ class OperationalErrorReporter(SQLiteStore):
     async def delete_guild(
         self, guild_id: int, *, source: str | None = None
     ) -> None:
-        await asyncio.to_thread(self._delete_guild_sync, guild_id, source)
+        if source is None:
+            self._departures[guild_id].set()
+        await finish_thread(self._delete_guild_sync, guild_id, source)
+
+    def allow_guild(self, guild_id: int) -> None:
+        """New reports get a fresh event while older workers keep the set one."""
+        if self._departures[guild_id].is_set():
+            del self._departures[guild_id]
 
     def _delete_guild_sync(
         self, guild_id: int, source: str | None = None
@@ -416,11 +447,15 @@ class OperationalErrorReporter(SQLiteStore):
     def _mark_recovered_sync(
         self,
         *,
+        departed: threading.Event,
         guild_id: int,
         fingerprint: str,
         recovered_at: datetime,
     ) -> bool:
         with self._db.transaction() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if departed.is_set():
+                return False
             cursor = connection.execute(
                 """UPDATE operational_failures SET recovered_at = ?
                    WHERE guild_id = ? AND fingerprint = ? AND recovered_at IS NULL""",
@@ -431,12 +466,16 @@ class OperationalErrorReporter(SQLiteStore):
     def _mark_action_recovered_sync(
         self,
         *,
+        departed: threading.Event,
         guild_id: int,
         source: str,
         action: str,
         recovered_at: datetime,
     ) -> int:
         with self._db.transaction() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if departed.is_set():
+                return 0
             cursor = connection.execute(
                 """UPDATE operational_failures SET recovered_at = ?
                    WHERE guild_id = ? AND source = ? AND action = ?

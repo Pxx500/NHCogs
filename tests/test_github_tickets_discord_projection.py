@@ -194,6 +194,7 @@ class FakeChannel:
         self.fetch_calls = 0
         self.partial_calls = []
         self.error = None
+        self.guild = types.SimpleNamespace(me=object())
         self.history_messages = []
         self.history_after = []
         self.fetched_message = None
@@ -215,11 +216,19 @@ class FakeChannel:
             return self.fetched_message
         raise AssertionError("fetch_message must not be called")
 
+    def permissions_for(self, member):
+        return types.SimpleNamespace(view_channel=True, read_message_history=True)
+
     async def history(self, *, after, oldest_first, limit):
         self.history_after.append(after)
-        for message in self.history_messages[:limit]:
-            if message.created_at > after:
-                yield message
+        assert oldest_first
+        available = (
+            [message for message in self.history_messages if message.created_at > after]
+            if isinstance(after, datetime)
+            else [message for message in self.history_messages if message.id > after.id]
+        )
+        for message in available[:limit]:
+            yield message
 
 
 class FakeBot:
@@ -296,6 +305,57 @@ class DiscordTicketProjectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ping_at, ping.created_at)
         self.assertLess(channel.history_after[0], now)
         self.assertLess(thread.history_after[0], now)
+
+    async def test_ping_recovery_pages_by_message_id_and_propagates_incomplete_history(self):
+        now = datetime(2026, 8, 26, 10, 0, tzinfo=timezone.utc)
+        thread = FakeChannel(66)
+        bot = FakeBot({thread.id: thread})
+        adapter = adapter_module.DiscordTicketProjection(bot, lambda _ticket: object())
+        thread.history_messages = [
+            types.SimpleNamespace(id=i, created_at=now, author=bot.user, content="Other ping")
+            for i in range(1, 202)
+        ]
+        thread.history_messages[-1].content = presentation.automatic_review_notification("<@41>")
+        self.assertEqual(await adapter.find_ping(thread.id, 41, True, now), now)
+        self.assertEqual([cursor.id for cursor in thread.history_after[1:]], [100, 200])
+        self.assertIsNone(await adapter.find_ping(thread.id, 42, True, now))
+
+        original = thread.history
+
+        async def interrupted(**kwargs):
+            if not isinstance(kwargs["after"], datetime):
+                raise ConnectionError("history unavailable")
+            async for message in original(**kwargs):
+                yield message
+
+        thread.history = interrupted
+        with self.assertRaises(ConnectionError):
+            await adapter.find_ping(thread.id, 41, True, now)
+
+    async def test_fetched_thread_without_cached_membership_defers_recovery(self):
+        thread = FakeChannel(66)
+        thread.guild = None
+        bot = FakeBot({})
+        bot.fetched_channels[thread.id] = thread
+        adapter = adapter_module.DiscordTicketProjection(bot, lambda _ticket: object())
+        with self.assertRaises(adapter_module.ProjectionUnavailable):
+            await adapter.find_ping(thread.id, 41, True, datetime.now(timezone.utc))
+        self.assertEqual(thread.history_after, [])
+
+    async def test_ping_recovery_rechecks_history_permission_before_accepting_an_empty_page(self):
+        now = datetime(2026, 8, 26, 10, 0, tzinfo=timezone.utc)
+        thread = FakeChannel(66)
+        bot = FakeBot({thread.id: thread})
+        adapter = adapter_module.DiscordTicketProjection(bot, lambda _ticket: object())
+        thread.history_messages = [
+            types.SimpleNamespace(id=i, created_at=now, author=bot.user, content="Other ping")
+            for i in range(1, 101)
+        ]
+        thread.permissions_for = lambda me: types.SimpleNamespace(
+            view_channel=True, read_message_history=not thread.history_after,
+        )
+        with self.assertRaises(adapter_module.ProjectionUnavailable):
+            await adapter.find_ping(thread.id, 41, True, now)
 
     async def test_thread_recovery_fetches_saved_message_only_in_recovery_path(self):
         channel = FakeChannel()

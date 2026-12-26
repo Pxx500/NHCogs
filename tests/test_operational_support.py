@@ -167,6 +167,81 @@ class OperationalSupportTests(unittest.IsolatedAsyncioTestCase):
             failures = db.execute("SELECT guild_id, source FROM operational_failures").fetchall()
         self.assertEqual(failures, [(other.id, "NHMisc")])
 
+    @mock.patch.object(discord, "File")
+    async def test_guild_removal_invalidates_pending_and_late_error_writes(self, _file):
+        await self.support.cog_load()
+        other = FakeGuild(self.guild.id + 1)
+        guilds = {self.guild.id: self.guild, other.id: other}
+        self.bot.get_guild = guilds.get
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        release = asyncio.Event()
+        submit = loop.run_in_executor
+
+        def pause_worker(executor, callback, *args):
+            async def paused():
+                started.set()
+                await release.wait()
+                return await submit(executor, callback, *args)
+
+            return asyncio.create_task(paused())
+
+        details = {"source": "NHMisc", "action": "sync", "error": RuntimeError("failed")}
+        try:
+            with mock.patch.object(loop, "run_in_executor", pause_worker):
+                self.support.schedule_error(guild_id=self.guild.id, **details)
+                await asyncio.wait_for(started.wait(), timeout=2)
+            # A join notification can arrive after the first work was scheduled
+            await self.support.on_guild_join(self.guild)
+            guilds.pop(self.guild.id)
+            await self.support.on_guild_remove(self.guild)
+            await self.support.report_operational_error(guild_id=self.guild.id, **details)
+            await self.support.report_operational_error(guild_id=other.id, **details)
+            guilds[self.guild.id] = FakeGuild(self.guild.id)
+            await self.support.on_guild_join(guilds[self.guild.id])
+            await self.support.report_operational_error(guild_id=self.guild.id, **details)
+        finally:
+            release.set()
+        await self.support.cog_unload()
+        with closing(sqlite3.connect(self.path / "operational_errors.sqlite")) as db:
+            failures = db.execute("SELECT guild_id, occurrences FROM operational_failures").fetchall()
+        self.assertCountEqual(failures, [(self.guild.id, 1), (other.id, 1)])
+
+    async def test_old_recovery_cannot_resolve_a_new_failure_after_rejoin(self):
+        await self.support.cog_load()
+        reporter = self.support.operational_errors
+        details = {"guild_id": self.guild.id, "source": "NHModeration", "action": "sync"}
+        loop = asyncio.get_running_loop()
+        submit = loop.run_in_executor
+        waiting = []
+        release = asyncio.Event()
+
+        def pause_worker(executor, callback, *args):
+            async def paused():
+                await release.wait()
+                return await submit(executor, callback, *args)
+
+            waiting.append(callback)
+            return asyncio.create_task(paused())
+
+        with mock.patch.object(reporter, "_publish_alert"):
+            failure = await reporter.report(**details, error=RuntimeError("failed"))
+            with mock.patch.object(loop, "run_in_executor", pause_worker):
+                recovery = asyncio.gather(
+                    reporter.mark_recovered(guild_id=self.guild.id, fingerprint=failure.fingerprint),
+                    reporter.mark_action_recovered(**details),
+                )
+                await asyncio.sleep(0)
+            self.assertEqual(len(waiting), 2)
+            try:
+                await self.support.on_guild_remove(self.guild)
+                await self.support.on_guild_join(self.guild)
+                await reporter.report(**details, error=RuntimeError("failed"))
+            finally:
+                release.set()
+            self.assertEqual(await recovery, [False, 0])
+            self.assertEqual(await reporter.active_count(self.guild.id), 1)
+
     def test_uses_the_existing_nhmisc_persistence_identity(self):
         module = sys.modules[nhmisc.OperationalSupport.__module__]
         with (
@@ -247,6 +322,41 @@ class OperationalSupportTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIsNone(message)
         self.assertEqual(await self.support.operational_errors.active_count(self.guild.id), 1)
+
+    async def test_notice_failure_after_rejoin_does_not_create_an_error_for_the_new_membership(self):
+        await self.support.cog_load()
+        channel = FakeTextChannel()
+        channel.guild = self.guild
+        reporter = self.support.operational_errors
+
+        async def change_membership():
+            await self.support.on_guild_remove(self.guild)
+            await self.support.on_guild_join(self.guild)
+
+        async def interrupted_send(*args, **kwargs):
+            await change_membership()
+            raise ConnectionError("delivery interrupted")
+
+        channel.send = mock.AsyncMock(side_effect=interrupted_send)
+        gate = for_bot(self.bot)
+        run_message = gate.run_message
+
+        async def delayed_admission(*args, **kwargs):
+            await change_membership()
+            return await run_message(*args, **kwargs)
+
+        with mock.patch.object(gate, "run_message", delayed_admission):
+            self.assertIsNone(await self.support.send_error_notice(
+                self.guild.id, "Queued notice", ping=True, channel=channel,
+            ))
+        channel.send.assert_not_awaited()
+        self.assertEqual(await reporter.active_count(self.guild.id), 0)
+
+        self.assertIsNone(await self.support.send_error_notice(
+            self.guild.id, "In-flight notice", ping=True, channel=channel,
+        ))
+        channel.send.assert_awaited_once()
+        self.assertEqual(await reporter.active_count(self.guild.id), 0)
 
     async def test_undelivered_quiet_notice_is_not_persisted(self):
         await self.support.cog_load()

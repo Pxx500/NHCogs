@@ -361,11 +361,12 @@ class GitHubTicketsStoreCleanupTests(unittest.IsolatedAsyncioTestCase):
         affected = await self.store.redact_user(
             deleted_user_id,
             protection_until_by_guild={10: self.now + timedelta(seconds=10)},
-            updated_at=self.now,
+            updated_at=self.now + timedelta(minutes=2),
         )
 
         self.assertEqual(tuple(item.ticket_id for item in affected), (ticket.ticket_id,))
         preserved = await self.store.get_ticket(ticket.ticket_id)
+        self.assertEqual(preserved.updated_at, self.now)
         self.assertEqual(preserved.state, models.TicketState.CLAIMED)
         self.assertEqual(preserved.assignee_id, assignee_id)
         self.assertIsNone(preserved.direct_target_id)

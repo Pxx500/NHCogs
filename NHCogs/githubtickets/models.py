@@ -199,6 +199,7 @@ class Ticket:
     pending_ping_automatic: bool | None
     pending_response_deadline: datetime | None
     created_at: datetime
+    # While claimed, this records when the assignment began, independent of metadata edits
     updated_at: datetime
     transition_version: int
     team_ids: tuple[int, ...]

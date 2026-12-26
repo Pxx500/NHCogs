@@ -195,6 +195,53 @@ class ImageScanStoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(list(self.files_path.iterdir()), [])
         self.assertEqual(store.verify(10, 20)["samples"], ())
 
+    def test_restart_finishes_a_committed_removal_after_unlink_failure(self):
+        store = self.store()
+        store.initialize()
+        path = self.files_path / "10" / "samples" / "file.png"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"evidence")
+        store.insert(self.sample(file_path=str(path), file_size_bytes=8))
+        with mock.patch.object(Path, "unlink", side_effect=PermissionError), self.assertRaises(OSError):
+            store.delete(10, "sample-1", path)
+
+        self.assertEqual(store.rows(10), [])
+        self.assertTrue(any(p.is_file() for p in self.files_path.rglob("*")))
+        reopened = self.store()
+        reopened.initialize()
+        self.assertEqual(reopened.rows(10), [])
+        self.assertFalse(any(p.is_file() for p in self.files_path.rglob("*")))
+
+    def test_restart_leaves_unrelated_temporary_files_alone(self):
+        store = self.store()
+        store.initialize()
+        other = self.files_path / ".remove-other.tmp"
+        other.write_bytes(b"unrelated")
+        self.store().initialize()
+        self.assertEqual(other.read_bytes(), b"unrelated")
+
+    def test_restart_restores_file_if_process_stops_before_removal_commits(self):
+        store = self.store()
+        store.initialize()
+        path = self.files_path / "10" / "samples" / "file.png"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"evidence")
+        store.insert(self.sample(file_path=str(path), file_size_bytes=8))
+        rename = Path.rename
+
+        def interrupt_after_move(source, target):
+            rename(source, target)
+            raise InterruptedError
+
+        with mock.patch.object(Path, "rename", interrupt_after_move), self.assertRaises(InterruptedError):
+            store.delete(10, "sample-1", path)
+
+        self.assertFalse(path.exists())
+        reopened = self.store()
+        reopened.initialize()
+        self.assertEqual(reopened.rows(10)[0]["file_path"], str(path))
+        self.assertEqual(path.read_bytes(), b"evidence")
+
     def test_removal_cannot_leave_the_other_samples_overlapping(self):
         store = self.store()
         store.initialize()

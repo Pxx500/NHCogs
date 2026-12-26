@@ -23,6 +23,7 @@ from .presentation import (
 from .projection import ProjectionNotFound, ProjectionUnavailable
 
 RECOVERY_LOOKBACK = timedelta(seconds=5)
+HISTORY_PAGE_SIZE = 100
 
 
 def _reviewer_mention(ticket: Ticket) -> str | None:
@@ -106,11 +107,8 @@ class DiscordTicketProjection:
 
     async def find_ticket_message(self, ticket: Ticket) -> int | None:
         channel = await self._recovery_channel(ticket.channel_id)
-        history = getattr(channel, "history", None)
-        if not callable(history):
-            raise ProjectionUnavailable("Discord channel history is unavailable")
         prefix = f"githubtickets:{ticket.public_token}:"
-        for message in await self._recent_messages(history, ticket.channel_id, ticket.created_at):
+        async for message in self._recent_messages(channel, ticket.created_at):
             if self._is_bot_authored(message) and self._has_custom_id(message, prefix):
                 return int(message.id)
         return None
@@ -277,9 +275,6 @@ class DiscordTicketProjection:
         reserved_at,
     ):
         thread = await self._recovery_channel(thread_id)
-        history = getattr(thread, "history", None)
-        if not callable(history):
-            raise ProjectionUnavailable("Discord thread history is unavailable")
         # Recovery recognizes previous bot messages by the exact published text
         target_mention = f"<@{target_user_id}>"
         expected = (
@@ -287,18 +282,37 @@ class DiscordTicketProjection:
             if automatic
             else direct_review_notification(target_mention)
         )
-        for message in await self._recent_messages(history, thread_id, reserved_at):
+        async for message in self._recent_messages(thread, reserved_at):
             if self._is_bot_authored(message) and message.content == expected:
                 return message.created_at
         return None
 
-    async def _recent_messages(self, history, channel_id, since):
-        async def read_page():
-            return [message async for message in history(
-                after=since - RECOVERY_LOOKBACK, oldest_first=True, limit=100,
+    async def _recent_messages(self, channel, since):
+        if not callable(getattr(channel, "history", None)):
+            raise ProjectionUnavailable("Discord history is unavailable")
+
+        async def read_page(after):
+            # Discord can return an empty list when Read Message History is missing
+            me = getattr(getattr(channel, "guild", None), "me", None)
+            permissions_for = getattr(channel, "permissions_for", None)
+            permissions = permissions_for(me) if me is not None and callable(permissions_for) else None
+            if not permissions or not permissions.view_channel or not permissions.read_message_history:
+                raise ProjectionUnavailable("Discord history is unavailable")
+            return [message async for message in channel.history(
+                after=after, oldest_first=True, limit=HISTORY_PAGE_SIZE,
             )]
 
-        return await for_bot(self._bot).run_scoped(Priority.BACKGROUND, ("history", channel_id), read_page)
+        after = since - RECOVERY_LOOKBACK
+        while True:
+            page = await for_bot(self._bot).run_scoped(
+                Priority.BACKGROUND, ("history", channel.id), read_page, after,
+            )
+            for message in page:
+                yield message
+            if len(page) < HISTORY_PAGE_SIZE:
+                return
+            # A timestamp cursor would skip messages sent in the same millisecond
+            after = discord.Object(id=page[-1].id)
 
     async def delete_message(self, channel_id: int, message_id: int) -> None:
         self._sent_messages.pop(message_id, None)

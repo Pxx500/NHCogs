@@ -5,6 +5,13 @@ error configuration.
 
 `[p]` means your bot prefix.
 
+## Upgrading from before #282
+
+Restart the Red process once when upgrading from a version before #282. A live
+reload keeps the previous Discord scheduler on the bot. That scheduler lacks
+the reply counter required by the new version, so the extension can fail to
+load. Subsequent updates from #282 or later can use `[p]reload NHCogs`.
+
 ## Approved servers
 
 NHCogs works only in the servers listed in `APPROVED_GUILD_IDS` in

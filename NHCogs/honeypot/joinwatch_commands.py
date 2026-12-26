@@ -644,6 +644,7 @@ class WaveControlView(ModeratorConfirmationView):
     def __init__(self, cog, record):
         super().__init__(timeout=None)
         self.cog, self.wave_id = cog, record["id"]
+        self.wave_status = record["status"]
         self.owner_id = record["moderator_id"]
         labels = {
             "preview": [(discord_text("honeypot_joinwatch.commands.start_wave", new=record.get('new', 0)), "confirm"), (discord_text("honeypot_joinwatch.commands.cancel"), "cancel")],
@@ -778,7 +779,7 @@ async def history_import(cog, ctx):
 def _private_wave_channel(cog, guild, channel_id, *, restoring):
     channel = cog._get_text_channel_or_thread(guild, channel_id)
     if channel is None and restoring:
-        # Paused waves have no progress tick to retry a startup cache miss
+        # Restored waves have no progress tick to retry a startup cache miss
         raise LookupError("JoinWatch wave channel is unavailable")
     if channel is None or not cog._channel_is_private(guild, channel):
         return None
@@ -797,7 +798,7 @@ async def _edit_wave_message(cog, guild, wave_id, message, priority, *, restored
             return
         # Discord registers the edited view, so retain the restored view's guild check
         view = restored_view
-        if view is None or record["status"] != "paused" or view.owner_id != record["moderator_id"]:
+        if view is None or record["status"] != view.wave_status or view.owner_id != record["moderator_id"]:
             view = WaveControlView(cog, record)
             if restored_view is not None:
                 view.interaction_check = interaction_allowed
@@ -821,6 +822,18 @@ async def update_wave_message(cog, guild, record, *, restored_view=None):
         return
     message = channel.get_partial_message(record["message_id"])
     await _edit_wave_message(cog, guild, record["id"], message, Priority.BACKGROUND, restored_view=restored_view)
+
+
+def queue_wave_refresh(cog, guild_id, record, view=None):
+    """Paused and completed waves have no further ticks to retry their controls."""
+    if not record.get("message_id"):
+        return
+    if view is None:
+        view = WaveControlView(cog, record)
+        view.interaction_check = interaction_allowed
+    task = asyncio.create_task(restore_wave_message(cog, guild_id, record, view))
+    cog._joinwatch_wave_edits.add(task)
+    task.add_done_callback(cog._joinwatch_wave_edits.discard)
 
 
 async def restore_wave_message(cog, guild_id, record, view):

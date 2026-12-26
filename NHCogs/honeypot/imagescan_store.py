@@ -1,11 +1,13 @@
 """Synchronous persistence for image-scan samples and reporting data."""
 
 import logging
+import os
+import re
 import sqlite3
-import threading
 from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping
 from contextlib import closing
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -15,6 +17,7 @@ from NHCogs.storage import (
     Migrations,
     SQLiteConnectionManager,
     apply_migrations,
+    get_path_coordination,
 )
 
 from .image_detector import ImageSample, rebuild_model_state, sample_classes_overlap
@@ -154,6 +157,10 @@ StagedSample = tuple[Mapping[str, Any], Path | None]
 ProfileBatch = list[tuple[int, dict[str, int]]]
 
 
+class SampleCleanupPending(OSError):
+    """The detector change committed but the file removal needs a retry."""
+
+
 class ImageScanStore(BufferedSQLiteStore[ProfileBatch]):
     def __init__(
         self,
@@ -162,7 +169,8 @@ class ImageScanStore(BufferedSQLiteStore[ProfileBatch]):
         connection_factory: Callable[..., sqlite3.Connection] | None = None,
     ):
         self._models: dict[int, dict[str, Any]] = {}
-        self._sample_lock = threading.Lock()
+        self._coordination = get_path_coordination(database_path)
+        self._sample_lock = self._coordination.write_lock
         self.database_path = Path(database_path)
         self.files_path = Path(files_path)
         database = SQLiteConnectionManager(
@@ -174,8 +182,45 @@ class ImageScanStore(BufferedSQLiteStore[ProfileBatch]):
         self._models.clear()
         self.database_path.parent.mkdir(parents=True, exist_ok=True)
         self.files_path.mkdir(parents=True, exist_ok=True)
-        with self._db.connection() as connection:
+        with self._sample_lock, self._db.connection() as connection:
             apply_migrations(connection, MIGRATIONS, label="imagescan storage")
+            self._recover_removals(connection)
+
+    def _pending_removal(self, sample_id: str) -> Path:
+        # Keep names short even for deep sample paths and long attachment identifiers.
+        key = sha256(sample_id.encode()).hexdigest()[:32]
+        return self.files_path / f".remove-sample-{key}.tmp"
+
+    def _recover_removals(self, connection: sqlite3.Connection) -> None:
+        pending = {
+            path for path in self.files_path.glob(".remove-sample-*.tmp")
+            if re.fullmatch(r"\.remove-sample-[a-f0-9]{32}\.tmp", path.name) and path.is_file()
+        }
+        if not pending:
+            return
+
+        # A rolled-back delete still has a row. Never overwrite another file on recovery.
+        for row in connection.execute("SELECT sample_id, file_path FROM imagescan_samples"):
+            source = self._pending_removal(row["sample_id"])
+            if source not in pending:
+                continue
+            pending.remove(source)
+            try:
+                if not row["file_path"]:
+                    raise OSError("Original sample path is missing")
+                path = Path(row["file_path"])
+                if path.exists() or not path.resolve().is_relative_to(self.files_path.resolve()):
+                    raise OSError("Cannot restore sample to its original path")
+                source.rename(path)
+            except OSError:
+                self._logger.exception("Could not restore a sample after interrupted removal")
+
+        # The remaining deletes committed. A locked file stays pending for the next load.
+        for source in pending:
+            try:
+                source.unlink()
+            except OSError:
+                self._logger.exception("Could not finish a committed sample removal")
 
     @staticmethod
     def _sample_from_row(row: sqlite3.Row | Mapping[str, Any]) -> ImageSample:
@@ -360,14 +405,27 @@ class ImageScanStore(BufferedSQLiteStore[ProfileBatch]):
             candidates = self.load_active(guild_id)
             known = {item.sha256: item.decision for item in candidates}
             reserved_ids = self._existing_sample_ids(staged)
+            with self._db.connection() as connection:
+                retired_rows = connection.execute(
+                    "SELECT file_path FROM imagescan_samples "
+                    "WHERE guild_id = ? AND active = 0 AND file_path IS NOT NULL",
+                    (str(guild_id),),
+                ).fetchall()
+            retired = {Path(os.path.realpath(row[0])) for row in retired_rows}
             additions: list[StagedSample] = []
-            for sample, temporary in staged:
+            for original, temporary in staged:
+                sample = original
                 if int(sample["guild_id"]) != guild_id:
                     raise ValueError("sample belongs to another guild")
                 digest = sample["sha256"]
                 if digest in known:
                     counts["duplicate" if known[digest] == sample["decision"] else "conflict"] += 1
-                elif sample["sample_id"] in reserved_ids or (
+                    continue
+                if temporary is not None and retired and Path(os.path.realpath(sample["file_path"])) in retired:
+                    # Preserve the retired row and its file, even if the image has the same name.
+                    path = temporary.with_name(f"{uuid4().hex}{Path(sample['file_path']).suffix}")
+                    sample = dict(sample, file_path=str(path))
+                if sample["sample_id"] in reserved_ids or (
                     temporary is not None and Path(sample["file_path"]).exists()
                 ):
                     counts["conflict"] += 1
@@ -481,14 +539,21 @@ class ImageScanStore(BufferedSQLiteStore[ProfileBatch]):
                         (str(guild_id), sample_id),
                     )
                     if result.rowcount and file_path is not None and file_path.exists():
-                        pending = file_path.rename(file_path.with_name(f".remove-{uuid4().hex}.tmp"))
+                        # Move outside guild exports until the database commits.
+                        target = self._pending_removal(sample_id)
+                        if target.exists():
+                            raise FileExistsError(target)
+                        pending = file_path.rename(target)
             except BaseException:
                 if pending is not None:
                     pending.rename(file_path)
                 raise
             self._models.pop(guild_id, None)
             if pending is not None:
-                pending.unlink()
+                try:
+                    pending.unlink()
+                except OSError as error:
+                    raise SampleCleanupPending from error
             return True
 
     def export_rows(self, guild_id: int) -> list[dict[str, Any]]:
