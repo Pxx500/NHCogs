@@ -1818,6 +1818,58 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                 finally:
                     store.close()
 
+    async def test_discovery_retries_unconsumed_reviews_after_failed_or_stale_refresh(self):
+        now = datetime(2026, 12, 23, 2, 14, tzinfo=timezone.utc)
+        for refresh in (502, 304, 200):
+            with self.subTest(refresh=refresh), tempfile.TemporaryDirectory() as tmp:
+                with isolated_githubtickets_modules(Path(tmp)) as mods:
+                    gh = mods.github_app
+                    store, client, _, sync, _, _ = await self._make_env(mods, Path(tmp), now)
+                    try:
+                        a, b = gh.GitHubUser(801, "DevA"), gh.GitHubUser(802, "DevB")
+                        client.bump_pr(labels=("Discord Ticket",), assignees=(a,))
+                        client.timeline.append(
+                            gh.TimelineEvent("reviewed", b, now - timedelta(days=1), "r1", "approved")
+                        )
+                        if refresh == 200:
+                            client.timeline.extend(
+                                gh.TimelineEvent("committed", None, now, f"c{i}") for i in range(99)
+                            )
+                        client.timeline.append(gh.TimelineEvent("unassigned", a, now, "u1"))
+                        initial = gh.ConditionalResult(True, client.snapshot, client.snapshot.etag)
+                        if refresh == 502:
+                            result = gh.GitHubRequestError("refresh", 502, retryable=True)
+                        elif refresh == 304:
+                            result = gh.ConditionalResult(False, None, client.snapshot.etag)
+                        else:
+                            client.bump_pr(title="Updated title")
+                            result = gh.ConditionalResult(True, client.snapshot, client.snapshot.etag)
+                        with mock.patch.object(client, "get_pull_request", side_effect=[initial, result]):
+                            await sync.poll_labeled_pull_requests_once()
+                        ticket = await store.get_active_ticket_by_pr(1, 77, 99)
+                        self.assertIsNone(ticket.assignee_id)
+                        self.assertIsNone(ticket.next_action)
+                        state = await store.get_pr_sync_state(1, 77, 99)
+                        self.assertFalse(state.initial_reviews_checked)
+                        self.assertIsNone(state.timeline_etag)
+                        self.assertEqual(state.timeline_page, 1)
+                        self.assertIsNone(state.last_timeline_at)
+                        self.assertEqual(state.last_event_ids, ())
+                        self.assertFalse(await sync.poll_active_tickets_once())
+                        self.assertEqual(await store.get_pr_sync_state(1, 77, 99), state)
+
+                        client.bump_pr(assignees=())
+                        self.assertTrue(await sync.poll_active_tickets_once())
+                        self.assertEqual((await store.get_ticket(ticket.ticket_id)).assignee_id, 102)
+                        state = await store.get_pr_sync_state(1, 77, 99)
+                        self.assertTrue(state.initial_reviews_checked)
+                        self.assertEqual(state.timeline_page, 2 if refresh == 200 else 1)
+                        self.assertIn("u1", state.last_event_ids)
+                        await sync.drain_outbox_once()
+                        self.assertEqual(client.calls.count(("add_assignee", "DevB")), 1)
+                    finally:
+                        store.close()
+
     async def test_discovery_serializes_with_active_poll_per_pr(self):
         now = datetime(2026, 12, 23, 2, 14, tzinfo=timezone.utc)
         with tempfile.TemporaryDirectory() as tmp:

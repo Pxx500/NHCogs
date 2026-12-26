@@ -171,6 +171,34 @@ class ReviewProgressSyncTests(unittest.IsolatedAsyncioTestCase):
         await self.sync.drain_outbox_once()
         self.assertEqual(self.client.calls.count(("add_assignee", "DevB")), 1)
 
+    async def test_removal_ends_claim_before_another_approval_and_reassignment(self):
+        gh = self.mods.github_app
+        self.add_event("unassigned", 4, "u1")
+        self.client.timeline.append(
+            gh.TimelineEvent("reviewed", gh.GitHubUser(802, "DevB"), at(5), "r1", "approved")
+        )
+        self.add_event("assigned", 5, "a1")
+        self.client.bump_pr(title="Updated title", updated_at=at(6))
+        await self.poll(7)
+        self.assertEqual((await self.store.get_ticket(self.ticket_id)).assignee_id, 102)
+        await self.sync.drain_outbox_once()
+        await self.poll(8)
+        self.assertEqual((await self.store.get_ticket(self.ticket_id)).assignee_id, 102)
+        self.assertEqual(self.client.calls.count(("add_assignee", "DevB")), 1)
+
+    async def test_seen_removal_does_not_end_the_new_claim_in_the_same_second(self):
+        self.add_event("unassigned", 4, "u1")
+        self.add_event("assigned", 4, "a1")
+        await self.poll(4)
+        reclaimed = await self.store.get_ticket(self.ticket_id)
+        self.assertEqual(reclaimed.assignee_id, 101)
+        self.assertEqual(reclaimed.updated_at, at(4))
+
+        self.add_event("reviewed", 5, "r1", review_state="commented")
+        await self.poll(6)
+        current = await self.store.get_ticket(self.ticket_id)
+        self.assertEqual(current.transition_version, reclaimed.transition_version)
+
     async def test_unassignment_after_approval_in_one_poll_keeps_ticket_open(self):
         self.client.calls.clear()
         self.add_event("reviewed", 5, "r1", review_state="approved")
