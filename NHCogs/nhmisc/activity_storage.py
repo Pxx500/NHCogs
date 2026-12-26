@@ -562,11 +562,6 @@ class ActivityStore(BufferedSQLiteStore[_PendingActivityBatch]):
             self._prune_history_rows_older_than_sync, guild_id, cutoff_date_utc
         )
 
-    async def delete_history_for_date(self, guild_id: int, date_utc: date) -> tuple[int, int, int]:
-        return await self._run_sync(
-            self._delete_history_for_date_sync, guild_id, date_utc
-        )
-
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
         with self._db.transaction() as conn:
@@ -1822,26 +1817,6 @@ class ActivityStore(BufferedSQLiteStore[_PendingActivityBatch]):
                 WHERE guild_id = ? AND date_utc < ?
                 """,
                 (guild_id, cutoff_date_utc.isoformat()),
-            )
-        return (
-            int(summary_cursor.rowcount or 0),
-            int(top_cursor.rowcount or 0),
-            int(channel_cursor.rowcount or 0),
-        )
-
-    def _delete_history_for_date_sync(self, guild_id: int, date_utc: date) -> tuple[int, int, int]:
-        with self._connection() as conn:
-            summary_cursor = conn.execute(
-                "DELETE FROM activity_daily_summary WHERE guild_id = ? AND date_utc = ?",
-                (guild_id, date_utc.isoformat()),
-            )
-            top_cursor = conn.execute(
-                "DELETE FROM activity_daily_top_channels WHERE guild_id = ? AND date_utc = ?",
-                (guild_id, date_utc.isoformat()),
-            )
-            channel_cursor = conn.execute(
-                "DELETE FROM activity_daily_channel_summary WHERE guild_id = ? AND date_utc = ?",
-                (guild_id, date_utc.isoformat()),
             )
         return (
             int(summary_cursor.rowcount or 0),

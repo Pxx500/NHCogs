@@ -350,7 +350,7 @@ class CustomCommandCatalog(SQLiteStore):
 
     @staticmethod
     def _validated_responses(
-        responses: Sequence[ResponseDraft],
+        responses: Sequence[ResponseDraft], *, preserve_ids: bool = False,
     ) -> tuple[CustomResponse, ...]:
         if not responses:
             raise InvalidCommand(msg("custom_commands.catalog.no_responses"))
@@ -368,7 +368,7 @@ class CustomCommandCatalog(SQLiteStore):
                 signatures.append(argument_signature(response.content))
             except ArgumentSignatureError as error:
                 raise InvalidCommand(str(error)) from error
-            response_id = response.response_id or str(uuid4())
+            response_id = (response.response_id if preserve_ids else None) or str(uuid4())
             if response_id in response_ids:
                 raise InvalidCommand(msg("custom_commands.catalog.duplicate_response_id"))
             response_ids.add(response_id)
@@ -740,12 +740,28 @@ class CustomCommandCatalog(SQLiteStore):
             )
             return tuple(self._read_command(connection, guild_id, name) for name in names)
 
+    @staticmethod
+    def _check_current(connection: sqlite3.Connection, expected: CustomCommand) -> None:
+        # A replacement can have the same timestamp and revision, but gets fresh response IDs
+        row = connection.execute(
+            """SELECT c.created_at, c.revision, r.response_id
+               FROM custom_commands c JOIN custom_command_responses r
+                 ON r.guild_id = c.guild_id AND r.command_name = c.name AND r.display_order = 0
+               WHERE c.guild_id = ? AND c.name = ?""",
+            (expected.guild_id, expected.name),
+        ).fetchone()
+        if (
+            row is None
+            or row["revision"] != expected.revision
+            or _from_timestamp(row["created_at"]) != expected.created_at
+            or row["response_id"] != expected.responses[0].response_id
+        ):
+            raise StaleRevision(expected.name)
+
     async def edit(
         self,
         *,
-        guild_id: int,
-        name: str,
-        expected_revision: int,
+        expected: CustomCommand,
         editor_id: int,
         editor_name: str,
         responses: Sequence[ResponseDraft] | None = None,
@@ -753,18 +769,15 @@ class CustomCommandCatalog(SQLiteStore):
         access: AccessRules | None = None,
         edited_at: datetime | None = None,
     ) -> CustomCommand:
-        normalized = self.normalize_name(name)
         validated_responses = (
-            self._validated_responses(responses) if responses is not None else None
+            self._validated_responses(responses, preserve_ids=True) if responses is not None else None
         )
         validated_cooldowns = (
             self._validated_cooldowns(cooldowns) if cooldowns is not None else None
         )
         return await asyncio.to_thread(
             self._edit_sync,
-            guild_id=guild_id,
-            name=normalized,
-            expected_revision=expected_revision,
+            expected=expected,
             editor_id=editor_id,
             editor_name=editor_name,
             responses=validated_responses,
@@ -776,9 +789,7 @@ class CustomCommandCatalog(SQLiteStore):
     def _edit_sync(
         self,
         *,
-        guild_id: int,
-        name: str,
-        expected_revision: int,
+        expected: CustomCommand,
         editor_id: int,
         editor_name: str,
         responses: tuple[CustomResponse, ...] | None,
@@ -786,16 +797,10 @@ class CustomCommandCatalog(SQLiteStore):
         access: AccessRules | None,
         edited_at: datetime,
     ) -> CustomCommand:
+        guild_id, name = expected.guild_id, expected.name
         with self._db.transaction() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            current = connection.execute(
-                "SELECT revision FROM custom_commands WHERE guild_id = ? AND name = ?",
-                (guild_id, name),
-            ).fetchone()
-            if current is None:
-                raise CommandNotFound(name)
-            if current["revision"] != expected_revision:
-                raise StaleRevision(name)
+            self._check_current(connection, expected)
             connection.execute(
                 """UPDATE custom_commands SET edited_at = ?, revision = revision + 1
                    WHERE guild_id = ? AND name = ?""",
@@ -828,31 +833,16 @@ class CustomCommandCatalog(SQLiteStore):
             )
             return self._read_command(connection, guild_id, name)
 
-    async def delete(
-        self, *, guild_id: int, name: str, expected_revision: int
-    ) -> None:
-        normalized = self.normalize_name(name)
-        await asyncio.to_thread(
-            self._delete_sync,
-            guild_id,
-            normalized,
-            expected_revision,
-        )
+    async def delete(self, *, expected: CustomCommand) -> None:
+        await asyncio.to_thread(self._delete_sync, expected)
 
-    def _delete_sync(self, guild_id: int, name: str, expected_revision: int) -> None:
+    def _delete_sync(self, expected: CustomCommand) -> None:
         with self._db.transaction() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            row = connection.execute(
-                "SELECT revision FROM custom_commands WHERE guild_id = ? AND name = ?",
-                (guild_id, name),
-            ).fetchone()
-            if row is None:
-                raise CommandNotFound(name)
-            if row["revision"] != expected_revision:
-                raise StaleRevision(name)
+            self._check_current(connection, expected)
             connection.execute(
                 "DELETE FROM custom_commands WHERE guild_id = ? AND name = ?",
-                (guild_id, name),
+                (expected.guild_id, expected.name),
             )
 
     async def redact_user(self, user_id: int, *, redact_access: bool = True) -> int:
@@ -961,7 +951,8 @@ class CustomCommandCatalog(SQLiteStore):
                         response_id=response.response_id,
                     )
                     for response in command.responses
-                )
+                ),
+                preserve_ids=True,
             )
             cooldowns = self._validated_cooldowns(command.cooldowns)
             expected = CustomCommand(

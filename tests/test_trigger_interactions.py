@@ -385,7 +385,7 @@ class TriggerInteractionTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(
             all(
-                not r.enabled and not r.channels
+                not r.enabled and r.channels == (42,)
                 for r in self.cog.catalog(self.guild).rules.values()
             )
         )
@@ -393,6 +393,39 @@ class TriggerInteractionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Server whitelist: `42`", self.ctx.send.await_args.args[0])
         await self.invoke_setting("global-filter whitelist remove", "42")
         self.assertFalse(self.cog.catalog(self.guild).whitelist)
+
+    async def test_deleted_channel_allows_reply_edits_but_requires_rescoping_to_enable(self):
+        catalog = self.cog.catalog(self.guild)
+        catalog.save(Rule(name="atlas", phrase="map", response="Local", channels=(42,)))
+        global_rule = catalog.save(Rule(name="guide", phrase="map", response="Guide"))
+        self.guild.get_channel.return_value = None
+        self.cog.support.send_configured_log = AsyncMock()
+        await self.cog.on_guild_channel_delete(self.channel)
+
+        local = self.cog.catalog(self.guild).resolve("atlas")
+        updated = await self.cog.save(self.guild, replace(local, response="New local"))
+        await self.cog.save(self.guild, replace(global_rule, response="New guide"))
+        with self.assertRaisesRegex(ValueError, "Clear channels"):
+            await self.cog.save(self.guild, replace(updated, enabled=True))
+        self.assertEqual(self.cog.catalog(self.guild).resolve("atlas"), updated)
+
+        thread = Mock(spec=discord.Thread, guild=self.guild)
+        self.ctx.message.create_thread.return_value = thread
+        await self.invoke_setting("edit", "atlas")
+        editor = thread.send.await_args.kwargs["view"]
+        interaction = SimpleNamespace(response=SimpleNamespace(edit_message=AsyncMock()))
+        await editor.clear.callback(interaction)
+        await editor.state.callback(interaction)
+        with self.assertRaisesRegex(ValueError, "already exists"):
+            await self.cog.save(self.guild, editor.draft)
+        channel = Mock(spec=discord.TextChannel, id=43)
+        self.guild.get_channel.return_value = channel
+        editor.channels._values = [channel]
+        await editor.channels.callback(interaction)
+        await self.cog.save(self.guild, editor.draft)
+        catalog = self.cog.catalog(self.guild)
+        self.assertEqual(catalog.winner(43, "map").response, "New local")
+        self.assertEqual(catalog.winner(44, "map").response, "New guide")
 
     async def test_expired_delete_prompt_removes_buttons_and_keeps_rule(self):
         rule = self.cog.catalog(self.guild).save(Rule(name="map", phrase="map", response="here"))

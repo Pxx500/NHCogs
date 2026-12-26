@@ -137,6 +137,8 @@ OPERATION_RESULT_TRANSFERRED_ROLE_OWNERSHIP = "transferred_role_ownership"
 OPERATION_RESULT_ROLE_ALREADY_OWNED = "role_already_owned"
 OPERATION_RESULT_PREEXISTING_ROLE = "preexisting_role"
 OPERATION_RESULT_KICK_MISSING = "kick_missing"
+OPERATION_RESULT_KICK_WARNING_PROMPT = "kick_warning_prompt"
+OPERATION_RESULT_KICK_WARNING_REQUESTED = "kick_warning_requested"
 OPERATION_RESULT_KICK_OUTCOME_UNKNOWN = "kick_outcome_unknown"
 OPERATION_RESULT_KICK_AVOIDANCE_WARNING = "kick_avoidance_warning"
 OPERATION_RESULT_BAN_OUTCOME_UNKNOWN = "ban_outcome_unknown"
@@ -3006,6 +3008,8 @@ class DetectionCaseStore(SQLiteStore):
         moderator_id: int,
         now: datetime,
         resolution: str | None = None,
+        *,
+        reviewed_count: int | None = None,
     ) -> bool:
         """Persist stable-key image decisions and optionally resolve the case atomically."""
 
@@ -3029,6 +3033,17 @@ class DetectionCaseStore(SQLiteStore):
                 if row is None:
                     raise KeyError(key)
                 current_decisions[key] = row["learning_decision"]
+            if reviewed_count is not None and resolution is None and all(
+                current_decisions[key] == decision for key, decision in decisions.items()
+            ):
+                return False
+            # Decisions are immutable. If the count changed during validation,
+            # a concurrent review may have added a conflicting classification.
+            if reviewed_count is not None and reviewed_count != connection.execute(
+                "SELECT COUNT(*) FROM detection_attachments WHERE case_id = ? AND learning_decision IS NOT NULL",
+                (case_id,),
+            ).fetchone()[0]:
+                raise ValueError(discord_text("honeypot_case_review.summary.review_changed"))
             if case_row["status"] in (CaseStatus.RESOLVED.value, CaseStatus.EXPIRED.value):
                 exact_noop = all(
                     current_decisions[key] == decision for key, decision in decisions.items()
@@ -3163,17 +3178,56 @@ class DetectionCaseStore(SQLiteStore):
     ) -> bool:
         with self._transaction() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            result = connection.execute(
-                """UPDATE detection_messages SET delete_status = ?, error = ?
-                   WHERE case_id = ? AND sequence = ? AND delete_status = 'pending'""",
-                (status.value, error, case_id, message_sequence),
+            return self._update_message_delete_locked(
+                connection, case_id, message_sequence, status, error, needs_attention=needs_attention
             )
-            if result.rowcount == 1 and needs_attention:
-                connection.execute(
-                    "UPDATE detection_cases SET needs_attention = 1 WHERE case_id = ?",
-                    (case_id,),
-                )
-            return result.rowcount == 1
+
+    @staticmethod
+    def _update_message_delete_locked(
+        connection: sqlite3.Connection, case_id: str, message_sequence: int,
+        status: DeleteStatus, error: str | None, *, needs_attention: bool,
+    ) -> bool:
+        result = connection.execute(
+            """UPDATE detection_messages SET delete_status = ?, error = ?
+               WHERE case_id = ? AND sequence = ? AND delete_status = 'pending'""",
+            (status.value, error, case_id, message_sequence),
+        )
+        if result.rowcount == 1 and needs_attention:
+            connection.execute(
+                "UPDATE detection_cases SET needs_attention = 1 WHERE case_id = ?",
+                (case_id,),
+            )
+        return result.rowcount == 1
+
+    def record_source_delete_failure(
+        self, source: MessageRecord, status: DeleteStatus, error: str | None,
+        now: datetime, retry_at: datetime,
+    ) -> OperationRecord | None:
+        """Commit the first failed attempt and its scheduled retry together."""
+        if status not in {DeleteStatus.FORBIDDEN, DeleteStatus.TRANSIENT_FAILURE}:
+            raise ValueError("a source delete retry requires a failed attempt")
+        with self._transaction() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if not self._update_message_delete_locked(
+                connection, source.case_id, source.sequence, status, error, needs_attention=True
+            ):
+                return None
+            operation_id = str(uuid4())
+            timestamp = _to_timestamp(now)
+            connection.execute(
+                """INSERT INTO detection_operations
+                   (operation_id, case_id, message_sequence, operation_type, status, attempts,
+                    created_at, updated_at, retry_at, last_error, result, idempotency_key)
+                   VALUES (?, ?, ?, 'source_delete', 'failed', 1, ?, ?, ?, ?, ?, ?)""",
+                (
+                    operation_id, source.case_id, source.sequence, timestamp, timestamp,
+                    _to_timestamp(retry_at), (error or status.value)[:1000], status.value,
+                    f"source-delete:{source.case_id}:{source.channel_id}:{source.message_id}",
+                ),
+            )
+            return self._operation_from_row(connection.execute(
+                "SELECT * FROM detection_operations WHERE operation_id = ?", (operation_id,)
+            ).fetchone())
 
     def complete_message_delete_retry(
         self,
@@ -3924,7 +3978,8 @@ class DetectionCaseStore(SQLiteStore):
             return result.rowcount == 1
 
     def claim_moderator_action(
-        self, case_id: str, action: str, actor_id: int, now: datetime
+        self, case_id: str, action: str, actor_id: int, now: datetime,
+        *, warning_choice: tuple[str, bool] | None = None,
     ) -> OperationRecord | None:
         if action not in {"ban", "kick"}:
             raise ValueError("unsupported moderator action")
@@ -3942,6 +3997,19 @@ class DetectionCaseStore(SQLiteStore):
                 "SELECT * FROM detection_operations WHERE idempotency_key = ?",
                 (idempotency_key,),
             ).fetchone()
+            decision = None
+            if warning_choice is not None:
+                prompt_id, warn = warning_choice
+                if (
+                    action != "kick" or operation is None
+                    or case["status"] != CaseStatus.PENDING.value
+                    or operation["operation_id"] != prompt_id
+                    or operation["actor_id"] != actor_id
+                    or operation["status"] != OperationStatus.ABANDONED.value
+                    or operation["result"] != OPERATION_RESULT_KICK_WARNING_PROMPT
+                ):
+                    return None
+                decision = OPERATION_RESULT_KICK_WARNING_REQUESTED if warn else OPERATION_RESULT_KICK_MISSING
             if (
                 operation is not None
                 and case["status"] == CaseStatus.PENDING.value
@@ -3964,7 +4032,7 @@ class DetectionCaseStore(SQLiteStore):
                        (operation_id, case_id, message_sequence, operation_type, status,
                         attempts, created_at, updated_at, retry_at, last_error, result,
                         actor_id, idempotency_key, claim_token, claimed_at)
-                       VALUES (?, ?, NULL, ?, 'pending', 0, ?, ?, NULL, NULL, NULL,
+                       VALUES (?, ?, NULL, ?, 'pending', 0, ?, ?, NULL, NULL, ?,
                                ?, ?, NULL, NULL)""",
                     (
                         operation_id,
@@ -3972,6 +4040,7 @@ class DetectionCaseStore(SQLiteStore):
                         f"moderator_{action}",
                         now_value,
                         now_value,
+                        decision,
                         actor_id,
                         idempotency_key,
                     ),
@@ -4021,6 +4090,21 @@ class DetectionCaseStore(SQLiteStore):
             ).fetchone()
             if case is None:
                 return False
+            if result == OPERATION_RESULT_KICK_WARNING_PROMPT:
+                # Leave the case available if the private prompt expires or delivery fails
+                connection.execute(
+                    """UPDATE detection_operations SET status = 'abandoned', result = ?,
+                           updated_at = ?, claim_token = NULL, claimed_at = NULL,
+                           effect_started_at = NULL, retry_at = NULL, last_error = NULL
+                       WHERE operation_id = ?""",
+                    (result, now_value, operation_id),
+                )
+                connection.execute(
+                    """UPDATE detection_cases SET status = 'pending',
+                           resolving_since = NULL, resolving_token = NULL WHERE case_id = ?""",
+                    (case_id,),
+                )
+                return True
             completed = connection.execute(
                 """UPDATE detection_operations
                    SET status = 'succeeded', updated_at = ?, retry_at = NULL,
@@ -4624,6 +4708,18 @@ class DetectionCaseStore(SQLiteStore):
             )
             return result.rowcount == 1
 
+    def start_review_warning(self, operation_id: str, token: str, now: datetime) -> bool:
+        """Once the target has left, retries may only issue the warning."""
+        with self._transaction() as connection:
+            result = connection.execute(
+                """UPDATE detection_operations
+                   SET effect_started_at = COALESCE(effect_started_at, ?), result = ?
+                   WHERE operation_id = ? AND operation_type = 'moderator_kick'
+                     AND status = 'running' AND claim_token = ?""",
+                (_to_timestamp(now), OPERATION_RESULT_KICK_WARNING_REQUESTED, operation_id, token),
+            )
+            return result.rowcount == 1
+
     def start_role_apply_effect(
         self, operation_id: str, token: str, now: datetime
     ) -> bool:
@@ -4719,7 +4815,9 @@ class DetectionCaseStore(SQLiteStore):
             result = connection.execute(
                 """UPDATE detection_operations
                    SET status = ?, updated_at = ?, retry_at = ?, last_error = ?,
-                       result = ?, claim_token = NULL, claimed_at = NULL,
+                       result = CASE WHEN ? AND operation_type = 'moderator_kick'
+                                      AND result IN (?, ?) THEN result ELSE ? END,
+                       claim_token = NULL, claimed_at = NULL,
                        effect_started_at = CASE WHEN ? THEN NULL ELSE effect_started_at END
                    WHERE operation_id = ? AND status = 'running' AND claim_token = ?""",
                 (
@@ -4727,6 +4825,9 @@ class DetectionCaseStore(SQLiteStore):
                     _to_timestamp(now),
                     _to_timestamp(retry_at) if retry_at is not None else None,
                     error[:1000],
+                    retry_at is not None,
+                    OPERATION_RESULT_KICK_WARNING_REQUESTED,
+                    OPERATION_RESULT_KICK_MISSING,
                     result,
                     reopen_moderator_case,
                     operation_id,

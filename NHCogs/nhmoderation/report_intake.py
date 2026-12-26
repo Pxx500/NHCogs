@@ -5,8 +5,9 @@ from __future__ import annotations
 import asyncio
 import math
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
+import aiohttp
 import discord
 from redbot.core import commands
 
@@ -24,7 +25,13 @@ MAX_TEXT = 16000
 MAX_FILES = 10
 MAX_FILE_BYTES = 10 * 1024 * 1024
 GUILD_PAGE = 25
-DISCORD_REQUEST_ERRORS = (discord.HTTPException, OSError, asyncio.TimeoutError)
+DISCORD_REQUEST_ERRORS = (
+    discord.HTTPException,
+    discord.RateLimited,
+    aiohttp.ClientError,
+    OSError,
+    asyncio.TimeoutError,
+)
 
 
 @dataclass(frozen=True)
@@ -158,12 +165,12 @@ class AddMessageForm(MessageForm):
 
 
 class DraftControls(discord.ui.View):
-    def __init__(self, intake, session):
+    def __init__(self, intake, session, phase):
         super().__init__(timeout=None)
         self.intake = intake
         self.session = session
-        self.generation = session.generation
-        self._populate()
+        self.generation = session.generation + 1
+        self._populate(phase)
 
     def _button(self, key, *, primary=False):
         button = discord.ui.Button(
@@ -177,9 +184,9 @@ class DraftControls(discord.ui.View):
         button.callback = click
         self.add_item(button)
 
-    def _populate(self):
+    def _populate(self, phase):
         session = self.session
-        if session.phase == "guild":
+        if phase == "guild":
             start = session.page * GUILD_PAGE
             select = discord.ui.Select(
                 placeholder=report_text("choose_guild"),
@@ -200,16 +207,16 @@ class DraftControls(discord.ui.View):
                 self._button("earlier_servers")
             if start + GUILD_PAGE < len(session.guilds):
                 self._button("more_servers")
-        elif session.phase == "choose":
+        elif phase == "choose":
             self._button("use_message", primary=True)
             self._button("write_new")
-        elif session.phase == "topic":
+        elif phase == "topic":
             self._button("report_users", primary=True)
             self._button("report_other")
-        elif session.phase == "compose":
+        elif phase == "compose":
             self._button("preview", primary=True)
             self._button("start_over")
-        elif session.phase == "preview":
+        elif phase == "preview":
             self._button("submit", primary=True)
             if session.number is None:
                 self._button("edit")
@@ -316,31 +323,36 @@ class ReportIntake:
             files=sum(len(part.attachments) for part in session.parts),
         )
 
-    async def _show(self, session, phase, *, preview=""):
-        old_generation, old_phase = session.generation, session.phase
+    async def _show(self, session, phase, *, preview="", draft=None):
         old_prompt, old_view = session.prompt, session.view
-        session.generation += 1
-        session.phase = phase
+        draft = draft or session
         if phase == "guild":
             content = report_text("pick_guild")
         elif phase == "choose":
             content = report_text("choose_source", guild=self._guild_name(session))
         elif phase == "topic":
-            key = "topic_with_message" if session.parts else "topic"
+            key = "topic_with_message" if draft.parts else "topic"
             content = report_text(key, guild=self._guild_name(session))
         elif phase == "preview":
             content = report_text("preview_choose", preview=preview)
         else:
-            content = self._compose_prompt(session)
+            content = self._compose_prompt(draft)
         if old_prompt is None and phase == "topic":
             content = report_text("draft_intro", prompt=content)
-        view = DraftControls(self, session)
+        view = DraftControls(self, session, phase)
         try:
             session.prompt = await self._send(session.channel, content, view=view)
-        except DISCORD_REQUEST_ERRORS:
-            session.generation, session.phase = old_generation, old_phase
+        except BaseException:
             view.stop()
             raise
+        # Commit the reviewed content and its controls together, before retiring the old prompt
+        session.parts = draft.parts
+        session.form_part = draft.form_part
+        session.subject = draft.subject
+        session.accounts = draft.accounts
+        session.user_report = draft.user_report
+        session.generation = view.generation
+        session.phase = phase
         session.view = view
         if old_view is not None:
             old_view.stop()
@@ -595,18 +607,19 @@ class ReportIntake:
         session.parts = parts
         return True
 
-    async def _preview(self, session, interaction=None):
-        if not session.parts:
+    async def _preview(self, session, interaction=None, *, draft=None):
+        draft = draft or session
+        if not draft.parts:
             await tell(interaction, "empty")
             return
         lines = [report_text("preview_title", target=self._target(session))]
         if session.number is None:
-            lines.append(discord.utils.escape_markdown(session.title))
-        if session.accounts:
+            lines.append(discord.utils.escape_markdown(draft.title))
+        if draft.accounts:
             lines.append(
-                report_text("preview_accounts", accounts=", ".join(map(str, session.accounts)))
+                report_text("preview_accounts", accounts=", ".join(map(str, draft.accounts)))
             )
-        for part in session.parts:
+        for part in draft.parts:
             if part.content:
                 lines.append(part.content)
             lines.extend(discord.utils.escape_markdown(item.filename) for item in part.attachments)
@@ -614,7 +627,7 @@ class ReportIntake:
         while len(content) > PREVIEW_PAGE:
             await self._send(session.channel, content[:PREVIEW_PAGE])
             content = content[PREVIEW_PAGE:]
-        await self._show(session, "preview", preview=content)
+        await self._show(session, "preview", preview=content, draft=draft)
 
     async def _materials(self, session):
         size = 0
@@ -674,20 +687,18 @@ class ReportIntake:
                 session.guild_id = guild.id
                 await self._show(session, "choose")
         elif key in {"use_message", "write_new"}:
-            # Retrying after a failed prompt must honor only the latest choice
-            session.parts.clear()
-            if key == "use_message" and not self._append(session, session.source):
+            draft = replace(session, parts=[])
+            if key == "use_message" and not self._append(draft, session.source):
                 await tell(interaction, "draft_too_large", size=MAX_FILE_BYTES >> 20)
                 return
-            await self._show(session, "topic")
+            await self._show(session, "topic", draft=draft)
         elif key == "details":
             await self._details(interaction, session, value)
         elif key == "start_over":
-            session.parts.clear()
-            session.form_part = None
-            session.subject = ""
-            session.accounts = ()
-            await self._show(session, "compose" if session.number else "topic")
+            draft = replace(
+                session, parts=[], form_part=None, subject="", accounts=(), user_report=False
+            )
+            await self._show(session, "compose" if session.number else "topic", draft=draft)
         elif key == "append":
             await self._add_message(interaction, session, value)
         elif key == "preview":
@@ -699,16 +710,11 @@ class ReportIntake:
         if not part.content.strip() and not part.attachments:
             await tell(interaction, "empty_reply")
             return
-        previous = session.parts
-        if not self._append(session, part):
+        draft = replace(session)
+        if not self._append(draft, part):
             await tell(interaction, "draft_too_large", size=MAX_FILE_BYTES >> 20)
             return
-        try:
-            await self._preview(session)
-        except DISCORD_REQUEST_ERRORS:
-            # The previous preview still has a Submit button
-            session.parts = previous
-            raise
+        await self._preview(session, draft=draft)
 
     async def _details(self, interaction, session, value):
         try:
@@ -721,23 +727,26 @@ class ReportIntake:
             await tell(interaction, "too_many")
             return
         original = session.form_part
+        draft = replace(
+            session,
+            user_report=value.accounts is not None,
+            subject=value.subject.value.strip(),
+            accounts=accounts,
+        )
         uploads = tuple(value.files.values) or (original.attachments if original else ())
         part = DraftPart(value.body.value, uploads)
         if part.content.strip() or uploads:
-            if not self._append(session, part, replace=original):
+            if not self._append(draft, part, replace=original):
                 await tell(interaction, "draft_too_large", size=MAX_FILE_BYTES >> 20)
                 return
-            session.form_part = part
+            draft.form_part = part
         elif original:
-            session.parts = [item for item in session.parts if item is not original]
-            session.form_part = None
-        session.user_report = value.accounts is not None
-        session.subject = value.subject.value.strip()
-        session.accounts = accounts
-        if session.parts:
-            await self._preview(session)
+            draft.parts = [item for item in session.parts if item is not original]
+            draft.form_part = None
+        if draft.parts:
+            await self._preview(session, draft=draft)
         else:
-            await self._show(session, "compose")
+            await self._show(session, "compose", draft=draft)
 
     async def _submit(self, interaction, session):
         try:

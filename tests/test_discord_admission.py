@@ -255,6 +255,35 @@ class AdmissionTests(unittest.IsolatedAsyncioTestCase):
         release.set()
         self.assertTrue(await tasks[0])
 
+    async def test_foreground_bursts_leave_room_for_the_other_priority_across_reload(self):
+        for first, second in (
+            (delivery.Priority.ENFORCEMENT, delivery.Priority.REPLY),
+            (delivery.Priority.REPLY, delivery.Priority.ENFORCEMENT),
+        ):
+            bot = SimpleNamespace()
+            gate = delivery.for_bot(bot)
+            release = asyncio.Event()
+            entered = []
+
+            async def hold(priority, entered=entered, release=release):
+                entered.append(priority)
+                await release.wait()
+
+            tasks = [asyncio.create_task(gate.run(first, hold, first)) for _ in range(8)]
+            try:
+                await asyncio.sleep(0)
+                self.assertEqual(entered, [first] * (gate.capacity - 1))
+                delivery.close_for_bot(bot)
+                fresh = delivery.start_for_bot(bot)
+                tasks.append(asyncio.create_task(fresh.run(second, hold, second)))
+                await asyncio.sleep(0)
+                self.assertEqual(entered[-1], second)
+                self.assertEqual(fresh._active, fresh.capacity)
+            finally:
+                release.set()
+                await asyncio.gather(*tasks, return_exceptions=True)
+            self.assertEqual((fresh._active, fresh._replies), (0, 0))
+
     async def test_waiting_ban_and_reply_can_start_while_an_audit_send_is_blocked(self):
         gate = delivery.DiscordAdmission(capacity=3, background_capacity=1, background_interval=0)
         started = []

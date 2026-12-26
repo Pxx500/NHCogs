@@ -228,7 +228,6 @@ class RoleAnalyticsService:
             self._set_sync_stage(
                 guild_id, "checking_preconditions", started_at=started, manual=manual
             )
-            state_holder: dict[str, Any] = {"generation": None, "activated": False}
             try:
                 needs_member_request = await self._check_sync_preconditions(
                     guild, manual=manual, force_fresh=force_fresh, started=started
@@ -239,18 +238,14 @@ class RoleAnalyticsService:
                         started=started,
                         manual=manual,
                         needs_member_request=needs_member_request,
-                        state_holder=state_holder,
                     )
                 except Exception as error:
-                    await self._record_sync_failure(
-                        guild_id, state_holder["generation"], error, started=started
-                    )
+                    await self._record_sync_failure(guild_id, error, started=started)
                     raise
             finally:
                 self._sync_progress.pop(guild_id, None)
-                if not state_holder["activated"]:
-                    self._sync_generations.pop(guild_id, None)
-                    self._event_queues.pop(guild_id, None)
+                self._sync_generations.pop(guild_id, None)
+                self._event_queues.pop(guild_id, None)
 
     async def _execute_sync_stages(
         self,
@@ -259,7 +254,6 @@ class RoleAnalyticsService:
         started: float,
         manual: bool,
         needs_member_request: bool,
-        state_holder: dict[str, Any],
     ) -> SyncResult:
         guild_id = int(guild.id)
         self._log.info(
@@ -275,7 +269,6 @@ class RoleAnalyticsService:
             guild_id, "allocating_generation", started_at=started, manual=manual
         )
         generation = await self._store.next_generation(guild_id)
-        state_holder["generation"] = generation
         async with self._event_locks[guild_id]:
             self._sync_generations[guild_id] = generation
             self._event_queues[guild_id].clear()
@@ -296,7 +289,6 @@ class RoleAnalyticsService:
                 started=started,
                 manual=manual,
                 cache_token=cache_token,
-                state_holder=state_holder,
             )
         except Exception as error:
             if rest_notice is not None and not isinstance(
@@ -375,7 +367,6 @@ class RoleAnalyticsService:
         started: float,
         manual: bool,
         cache_token: tuple[int, int, int],
-        state_holder: dict[str, Any],
     ) -> tuple[tuple[MemberSnapshot, ...], int]:
         guild_id = int(guild.id)
         snapshot_started = self._set_sync_stage(
@@ -430,7 +421,6 @@ class RoleAnalyticsService:
             started=started,
             manual=manual,
         )
-        state_holder["activated"] = True
         self._log.info(
             "Role analytics generation %d activated for guild %s in %.2fs (replayed %d events)",
             generation,
@@ -785,7 +775,6 @@ class RoleAnalyticsService:
     async def _record_sync_failure(
         self,
         guild_id: int,
-        generation: int | None,
         error: Exception,
         *,
         started: float,
@@ -804,10 +793,10 @@ class RoleAnalyticsService:
                 error,
             )
         async with self._event_locks[guild_id]:
-            self._sync_generations.pop(guild_id, None)
-            self._event_queues[guild_id].clear()
-        if generation is not None:
-            await self._store.discard_generation(guild_id, generation)
+            staged_generation = self._sync_generations.pop(guild_id, None)
+            self._event_queues.pop(guild_id, None)
+        if staged_generation is not None:
+            await self._store.discard_generation(guild_id, staged_generation)
         if isinstance(
             error, (AnalyticsDisabledError, FullMemberRequestCooldownError)
         ):

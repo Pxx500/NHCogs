@@ -93,16 +93,22 @@ class SharedErrorConfigurationTests(unittest.IsolatedAsyncioTestCase):
             await module.OperationalSupport.error_maintainer_set.callback(support, ctx, "<@30>")
             self.assertEqual(await support.config.guild(ctx.guild).error_channel(), 20)
             self.assertEqual(await support.config.guild(ctx.guild).error_maintainer_id(), 30)
-            ctx.send.reset_mock()
-            ctx.command = module.OperationalSupport.error_channel
-            await module.OperationalSupport.error_channel.callback(support, ctx)
-            channel_embed = ctx.send.await_args_list[0].kwargs["embed"]
-            self.assertEqual(channel_embed.fields[0].value, "#maintainer-errors")
-            ctx.send.reset_mock()
-            ctx.command = module.OperationalSupport.error_maintainer
-            await module.OperationalSupport.error_maintainer.callback(support, ctx)
-            maintainer_embed = ctx.send.await_args_list[0].kwargs["embed"]
-            self.assertEqual(maintainer_embed.fields[0].value, "Maintainer")
+            ctx.clean_prefix = ">>"
+            for command, value, usage in (
+                (support.error_channel, "#maintainer-errors", "channel [channel|clear]"),
+                (support.error_maintainer, "Maintainer", "maintainer [member|clear]"),
+            ):
+                with self.subTest(command=command.name):
+                    ctx.send.reset_mock()
+                    ctx.command = command
+                    await command.callback(support, ctx)
+                    ctx.send.assert_awaited_once()
+                    reply = ctx.send.await_args.kwargs
+                    self.assertEqual(
+                        [field.value for field in reply["embed"].fields],
+                        [value, f"`>>nhcogs errors {usage}`"],
+                    )
+                    self.assertFalse(any(vars(reply["allowed_mentions"]).values()))
 
     async def test_errors_overview_lists_nullable_commands_and_clear_updates_settings(self):
         with shared_reporting() as module:

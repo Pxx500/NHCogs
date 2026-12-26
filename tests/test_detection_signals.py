@@ -3,6 +3,7 @@ and the counters a moderator can read back.
 """
 
 import asyncio
+import io
 import sqlite3
 import unittest
 from contextlib import asynccontextmanager, closing
@@ -11,6 +12,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import mock
+
+from PIL import Image
 
 from tests.harness import (
     _isolated_honeypot_modules,
@@ -313,6 +316,34 @@ class DetectionSignalOutcomeTests(unittest.IsolatedAsyncioTestCase):
                 author.ban.assert_not_awaited()
                 await self._finish(cog)
 
+    async def test_filename_patterns_count_distinct_attachments_in_the_channel(self):
+        with TemporaryDirectory() as directory:
+            with _isolated_honeypot_modules(Path(directory)) as honeypot:
+                cog, guild, author = await self._open_cog(honeypot)
+                await self._settings(
+                    cog, guild, honeypot_channels=[9], action="review", fallback_action="none",
+                    attachment_patterns=["same.png"],
+                    attachment_wildcards=["*.exe", "setup.*", "scam?.png"],
+                )
+                for i, (names, expected) in enumerate((
+                    (["same.png", "same.png"], False),
+                    (["Setup.EXE", "other.txt"], False),
+                    (["Setup.EXE", "scam2.PNG"], True),
+                    (["one.exe", "two.exe"], True),
+                )):
+                    member = SimpleNamespace(**author.__dict__)
+                    member.id += i
+                    message = self._message(
+                        guild, member, content="", channel_id=9, message_id=300 + i,
+                        attachments=[self._attachment(name, b"data") for name in names],
+                    )
+                    await cog.on_message(message)
+                    case = await self._snapshot(cog, guild.id, member.id)
+                    reasons = self._signals(case)[0].metadata.get("reasons") or ()
+                    matched = any(r.startswith("Matched attachment rules:") for r in reasons)
+                    self.assertEqual(matched, expected, names)
+                await self._finish(cog)
+
     async def test_empty_keyword_and_attachment_lists_do_not_restore_defaults(self):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
@@ -325,7 +356,7 @@ class DetectionSignalOutcomeTests(unittest.IsolatedAsyncioTestCase):
                     action="ban",
                     fallback_action="none",
                     scam_keywords=[],
-                    attachment_patterns=[],
+                    attachment_wildcards=[],
                 )
                 keyword_message = self._message(
                     guild, author, content="free nitro", channel_id=9, message_id=300
@@ -360,6 +391,7 @@ class DetectionSignalOutcomeTests(unittest.IsolatedAsyncioTestCase):
                 attachment_case = await self._snapshot(cog, guild.id, other.id)
                 attachment_signal = self._signals(attachment_case)[0]
                 reasons = attachment_signal.metadata.get("reasons") or ()
+                self.assertIn("Multiple generic attachment names: 2", reasons)
                 self.assertFalse(
                     any(str(reason).startswith("Matched attachment rules:") for reason in reasons)
                 )
@@ -600,6 +632,45 @@ class DetectionSignalOutcomeTests(unittest.IsolatedAsyncioTestCase):
                         release.set()
                         await processing
                 self.assertGreaterEqual(len(started), 4)
+                await self._finish(cog)
+
+    async def test_overlapping_review_keeps_evidence_and_next_exact_match(self):
+        with TemporaryDirectory() as directory:
+            with _isolated_honeypot_modules(Path(directory)) as honeypot:
+                cog, guild, author = await self._open_cog(honeypot)
+                await cog._init_imagescan_store()
+                self._insert_sample(cog, guild.id, sha256="known-bad")
+                await self._settings(cog, guild, imagescan_detector_enabled=True)
+                cog._case_review_rerender = mock.AsyncMock()
+
+                image = io.BytesIO()
+                Image.new("RGB", (8, 8), "blue").save(image, format="PNG")
+                similar = image.getvalue()
+
+                def hashes(data):
+                    digest = "similar" if data == similar else data.decode()
+                    return dict.fromkeys(("phash", "dhash", "ahash"), "f" * 16) | {"sha256": digest}
+
+                with mock.patch.object(honeypot.imagescan, "image_hashes_from_bytes", side_effect=hashes):
+                    await cog.on_message(self._message(
+                        guild, author, content="review", attachments=self._attachments(1, payloads=[similar])
+                    ))
+                    case = await self._snapshot(cog, guild.id, author.id)
+                    self.assertTrue(await cog.resolve_detection_case(case.case.case_id, "images:fp", moderator_id=99))
+                    self.assertEqual([s.sha256 for s in cog._imagescan_store.load_active(guild.id)], ["known-bad"])
+                    self.assertTrue(await asyncio.to_thread(Path(case.attachments[0].evidence_path).is_file))
+                    other = SimpleNamespace(**author.__dict__)
+                    other.id = 201
+                    next_message = self._message(
+                        guild, other, content="next", message_id=301, created_at=self._now + timedelta(seconds=1),
+                        attachments=self._attachments(1, payloads=[b"known-bad"]),
+                    )
+                    await cog.on_message(next_message)
+                    next_case = await self._snapshot(cog, guild.id, other.id)
+                    self.assertNotEqual(case.case.case_id, next_case.case.case_id)
+                    signal = self._signals(next_case)[0]
+                    self.assertEqual(signal.detector, "image")
+                    self.assertEqual(signal.metadata["matches"][0]["exact_decision"], "true_positive")
                 await self._finish(cog)
 
     async def test_unmatched_images_past_the_initial_limit_are_not_downloaded(self):

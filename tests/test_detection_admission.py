@@ -529,9 +529,8 @@ class DetectionAdmissionTests(DetectionPipelineTestCase):
                     )
                 )
                 restarted._publish_detection_case = mock.AsyncMock()
-                restarted._imagescan_load_samples = mock.AsyncMock(return_value=())
                 restarted._imagescan_model_state = mock.AsyncMock(
-                    return_value={"effective_threshold": 20}
+                    return_value={"effective_threshold": 20, "samples": ()}
                 )
                 with mock.patch.object(
                     honeypot.imagescan,

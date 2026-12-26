@@ -933,11 +933,8 @@ class DetectionActionTests(DetectionPipelineTestCase):
                 }
                 self._configure_public_boundary(cog, config)
                 cog._is_forward_purge_active.return_value = False
-                cog._imagescan_load_samples = mock.AsyncMock(
-                    return_value=[SimpleNamespace(decision="true_positive")]
-                )
                 cog._imagescan_model_state = mock.AsyncMock(
-                    return_value={"valid": True, "effective_threshold": 20}
+                    return_value={"valid": True, "effective_threshold": 20, "sample_count_tp": 1, "samples": (object(),)}
                 )
                 cog._missing_action_permission = mock.Mock(return_value=None)
                 cog._schedule_post_ban_sweep = mock.Mock()

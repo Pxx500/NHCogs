@@ -160,8 +160,11 @@ Red's normal command feedback. Unexpected failures are also reported through the
 [p]customcom delete <name>
 ```
 
-A zero or negative cooldown removes that scope. Delete shows the command name and
-response count before asking for confirmation. Both operations reject stale changes.
+Omit the seconds to see the current cooldowns and the command to change them.
+The default scope is `member`. A zero or negative cooldown removes that scope.
+Delete shows the command name and response count before asking for confirmation.
+Edits, cooldown changes and delete confirmations apply only to the command version
+you opened. If someone changes it or recreates it under the same name, start again.
 
 ## Responses and arguments
 

@@ -60,6 +60,81 @@ class _ScalarSetting:
         self.value = value
 
 
+class AttachmentPatternTests(unittest.IsolatedAsyncioTestCase):
+    async def test_pattern_commands_leave_inactive_regexes_untouched(self):
+        with TemporaryDirectory() as directory:
+            with _isolated_honeypot_modules(Path(directory)) as honeypot:
+                cog = honeypot.Honeypot(_Bot(), _operational_support())
+                ctx = moderator_context(guild=SimpleNamespace(id=100), send=mock.AsyncMock())
+                group = cog.config.guild(ctx.guild)
+                old = [r"^image$", "same.png"]
+                try:
+                    await group.set_raw("attachment_patterns", value=old)
+                    await cog._prune_unknown_guild_config()
+                    await cog.keyword_attachments_list(ctx)
+                    self.assertIn("No custom filename patterns", ctx.send.call_args.args[0])
+                    await cog.keyword_attachments_add(ctx, pattern="  Scam*.PNG  ")
+                    self.assertIn("`Scam*.PNG`", ctx.send.call_args.args[0])
+                    with self.assertRaisesRegex(honeypot.commands.UserFeedbackCheckFailure, "already exists"):
+                        await cog.keyword_attachments_add(ctx, pattern="scam*.png")
+                    await cog.keyword_attachments_list(ctx)
+                    self.assertIn("1. `Scam*.PNG`", ctx.send.call_args.args[0])
+                    self.assertFalse(ctx.send.call_args.kwargs["allowed_mentions"].everyone)
+                    await cog.config_keywords(ctx)
+                    self.assertIn("Attachment patterns: 1", ctx.send.call_args.args[0])
+                    await cog.keyword_attachments_remove(ctx, pattern="scam*.png")
+                    self.assertEqual(await group.attachment_wildcards(), [])
+                    await cog.keyword_attachments_add(ctx, pattern="*.exe")
+                    await cog.keyword_attachments_reset(ctx)
+                    self.assertEqual(await group.attachment_wildcards(), [])
+                    self.assertEqual(await group.get_raw("attachment_patterns"), old)
+                finally:
+                    cog._settings_store.close()
+
+    async def test_pattern_limits_and_permissions(self):
+        with TemporaryDirectory() as directory:
+            with _isolated_honeypot_modules(Path(directory)) as honeypot:
+                cog = honeypot.Honeypot(_Bot(), _operational_support())
+                ctx = moderator_context(guild=SimpleNamespace(id=100), send=mock.AsyncMock())
+                for command in honeypot.Honeypot.keyword_attachments.commands:
+                    self.assertFalse(await command.can_run(permission_context(manage_messages=False)))
+                    self.assertTrue(await command.can_run(permission_context(manage_messages=True)))
+                try:
+                    for pattern in (" ", "a\nb", "a" * 81):
+                        with self.assertRaisesRegex(honeypot.commands.UserFeedbackCheckFailure, "1 to 80"):
+                            await cog.keyword_attachments_add(ctx, pattern=pattern)
+                    for i in range(10):
+                        await cog.keyword_attachments_add(ctx, pattern=str(i) + "\U0001f600" * 79)
+                    with self.assertRaisesRegex(honeypot.commands.UserFeedbackCheckFailure, "up to 10"):
+                        await cog.keyword_attachments_add(ctx, pattern="one more")
+                    await cog.keyword_attachments_list(ctx)
+                    output = ctx.send.call_args.args[0]
+                    self.assertIn("10. `9", output)
+                    self.assertLessEqual(len(output.encode("utf-16-le")), 4000)
+                finally:
+                    cog._settings_store.close()
+
+    def test_only_stars_and_question_marks_are_special(self):
+        with TemporaryDirectory() as directory:
+            with _isolated_honeypot_modules(Path(directory)) as honeypot:
+                match = honeypot.detection._filename_matcher
+                for pattern, yes, no in (
+                    ("*.exe", "SETUP.EXE", "setup.exe.txt"),
+                    ("scam*.png", "SCAM.png", "prefixscam.png"),
+                    ("a?b", "a.b", "ab"),
+                    ("[ab].txt", "[ab].txt", "a.txt"),
+                    ("x+(1).png", "x+(1).png", "xx1.png"),
+                    ("*x*y**.zip", "xxY.zip", "xxY.zip.bak"),
+                ):
+                    with self.subTest(pattern=pattern):
+                        self.assertTrue(match(pattern).fullmatch(yes))
+                        self.assertFalse(match(pattern).fullmatch(no))
+                settings = honeypot.settings.GuildSettings.from_mapping({
+                    "attachment_wildcards": ["x" * 81, "", "a\nb"] + ["*.exe"] * 20,
+                })
+                self.assertEqual(settings.attachment_wildcards, ["*.exe"] * 7)
+
+
 class RoleNtSettingsFlowTests(unittest.IsolatedAsyncioTestCase):
     def test_role_nt_channel_commands_accept_forum_channels(self):
         with TemporaryDirectory() as directory:

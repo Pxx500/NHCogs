@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-from tests.harness import SQLiteLiveMap, _isolated_honeypot_modules
+from tests.harness import SQLiteLiveMap, _isolated_honeypot_modules, _OverviewEmbed
 
 
 class _Value:
@@ -158,6 +158,28 @@ def _fixture(groups, count=7):
     return cog, guild, cfg, lifecycle, ids, now, sent, configuration
 
 
+def _wave_message(cog):
+    channel = SimpleNamespace(id=50)
+    message = SimpleNamespace(channel=channel, id=60, edit=AsyncMock())
+    channel.get_partial_message = Mock(return_value=message)
+    cog._get_text_channel_or_thread = lambda guild, channel_id: channel if channel_id == channel.id else None
+    cog._channel_is_private = Mock(return_value=True)
+    cog._wave_render_state = {}
+    return message
+
+
+def _click(guild, message):
+    return SimpleNamespace(
+        guild=guild, channel=message.channel, message=message, user=SimpleNamespace(id=42),
+        permissions=SimpleNamespace(manage_messages=True), response=SimpleNamespace(defer=AsyncMock()),
+        edit_original_response=AsyncMock(), followup=SimpleNamespace(send=AsyncMock()),
+    )
+
+
+def _button_ids(view):
+    return [button.custom_id for button in view.children]
+
+
 def _real_lifecycle_fixture(honeypot, groups, directory, *, count=3):
     verification = importlib.import_module("NHCogs.honeypot.joinwatch_verification")
     cog, guild, cfg, _, ids, now, sent, configuration = _fixture(groups, count=count)
@@ -210,6 +232,249 @@ def _real_lifecycle_fixture(honeypot, groups, directory, *, count=3):
 
 
 class JoinwatchWaveTests(unittest.IsolatedAsyncioTestCase):
+    async def test_restore_updates_visible_controls_and_continues_after_an_edit_failure(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as hp:
+            groups = importlib.import_module("NHCogs.honeypot.joinwatch_groups")
+            waves = importlib.import_module("NHCogs.honeypot.joinwatch_waves")
+            cog, guild, _, lifecycle, _, now, _, _ = _fixture(groups)
+            owner = cog._joinwatch_waves = waves.JoinwatchWaves(cog)
+            message = _wave_message(cog)
+            cog.bot.guilds = [guild]
+            cog.bot.wait_until_red_ready = AsyncMock()
+            cog.bot.add_view = Mock()
+            cog._joinwatch_wave_edits = set()
+            cog._support = SimpleNamespace(schedule_error=Mock())
+            lifecycle.restore = AsyncMock()
+            criteria = groups.GroupCriteria(3, 15, 6)
+            first = await owner.preview(guild, criteria, 42, now=now)
+            wave_id = first["id"]
+            await owner.confirm(guild, wave_id, 42, True, now=now)
+            await owner.attach_message(guild, wave_id, message.channel.id, message.id)
+            other = await owner.preview(guild, criteria, 42, now=now)
+            await owner.attach_message(guild, other["id"], message.channel.id, 61)
+
+            approved = importlib.import_module("NHCogs.approved_guilds")
+            with (
+                patch.object(approved, "APPROVED_GUILD_IDS", {guild.id}),
+                patch.object(hp.discord, "Embed", _OverviewEmbed),
+                patch.object(hp.joinwatch_commands, "WAVE_RESTORE_RETRY_DELAYS", (0, 0)),
+            ):
+                message.edit.side_effect = [ConnectionError("edit failed"), None]
+                await hp.Honeypot._restore_joinwatch(cog)
+                self.assertEqual([call.kwargs["message_id"] for call in cog.bot.add_view.call_args_list], [60, 61])
+                self.assertEqual(len(cog._joinwatch_wave_edits), 1)
+                await asyncio.gather(*cog._joinwatch_wave_edits)
+                self.assertFalse(cog._joinwatch_wave_edits)
+                cog._support.schedule_error.assert_called_once()
+                self.assertEqual(message.edit.await_count, 2)
+                self.assertEqual((await owner.status(guild, wave_id))["status"], "paused")
+                message.edit.side_effect = None
+                message.channel.get_partial_message.assert_called_with(message.id)
+                edit = message.edit.await_args.kwargs
+                self.assertIn("State: paused", edit["embed"].description)
+                self.assertFalse(edit["allowed_mentions"].users)
+                ids = [f"honeypot:wave:{wave_id}:{action}" for action in ("resume", "rollback")]
+                self.assertEqual(_button_ids(edit["view"]), ids)
+                self.assertIs(edit["view"], cog.bot.add_view.call_args_list[-2].args[0])
+                self.assertFalse(await edit["view"].interaction_check(SimpleNamespace(guild_id=999)))
+                await edit["view"].children[0].callback(_click(guild, message))
+                self.assertEqual((await owner.status(guild, wave_id))["status"], "running")
+                self.assertEqual(_button_ids(message.edit.await_args.kwargs["view"])[0], f"honeypot:wave:{wave_id}:pause")
+
+    async def test_restore_retries_channel_cache_misses_before_and_at_admission(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as hp:
+            groups = importlib.import_module("NHCogs.honeypot.joinwatch_groups")
+            waves = importlib.import_module("NHCogs.honeypot.joinwatch_waves")
+            cog, guild, _, _, _, now, _, _ = _fixture(groups)
+            owner = cog._joinwatch_waves = waves.JoinwatchWaves(cog)
+            message = _wave_message(cog)
+            channel = message.channel
+            cog.bot.guilds = [guild]
+            cog._support = SimpleNamespace(schedule_error=Mock())
+            preview = await owner.preview(guild, groups.GroupCriteria(3, 15, 6), 42, now=now)
+            await owner.confirm(guild, preview["id"], 42, True, now=now)
+            await owner.attach_message(guild, preview["id"], channel.id, message.id)
+            (paused,) = await owner.restore(guild)
+            self.assertIsNone(await owner.tick(guild, now=now))
+            view = hp.joinwatch_commands.WaveControlView(cog, paused)
+            approved = importlib.import_module("NHCogs.approved_guilds")
+            with (
+                patch.object(approved, "APPROVED_GUILD_IDS", {guild.id}),
+                patch.object(hp.discord, "Embed", _OverviewEmbed),
+                patch.object(hp.joinwatch_commands, "WAVE_RESTORE_RETRY_DELAYS", (0, 0)),
+            ):
+                for stage, lookups in (
+                    ("before scheduling", [None, channel, channel]),
+                    ("at admission", [channel, None, channel, channel]),
+                ):
+                    with self.subTest(stage=stage):
+                        message.edit.reset_mock()
+                        cog._get_text_channel_or_thread = Mock(side_effect=lookups)
+                        await hp.joinwatch_commands.restore_wave_message(cog, guild.id, paused, view)
+                        message.edit.assert_awaited_once()
+                        self.assertIs(message.edit.await_args.kwargs["view"], view)
+                        self.assertEqual(cog._get_text_channel_or_thread.call_count, len(lookups))
+
+                message.edit.reset_mock()
+                cog._get_text_channel_or_thread = Mock(return_value=None)
+                cog._support.schedule_error.reset_mock()
+                await hp.joinwatch_commands.restore_wave_message(cog, guild.id, paused, view)
+                self.assertEqual(cog._get_text_channel_or_thread.call_count, 3)
+                self.assertEqual(cog._support.schedule_error.call_count, 2)
+                message.edit.assert_not_awaited()
+
+    async def test_restore_retries_recheck_wave_controls_and_private_message_at_admission(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as hp:
+            groups = importlib.import_module("NHCogs.honeypot.joinwatch_groups")
+            waves = importlib.import_module("NHCogs.honeypot.joinwatch_waves")
+            cog, guild, _, _, _, now, _, _ = _fixture(groups)
+            owner = cog._joinwatch_waves = waves.JoinwatchWaves(cog)
+            message = _wave_message(cog)
+            cog.bot.guilds = [guild]
+            cog._support = SimpleNamespace(schedule_error=Mock())
+            preview = await owner.preview(guild, groups.GroupCriteria(3, 15, 6), 42, now=now)
+            wave_id = preview["id"]
+            await owner.confirm(guild, wave_id, 42, True, now=now)
+            await owner.attach_message(guild, wave_id, message.channel.id, message.id)
+            paused = await owner.pause(guild, wave_id, 42, True)
+            view = hp.joinwatch_commands.WaveControlView(cog, paused)
+            approved = importlib.import_module("NHCogs.approved_guilds")
+
+            async def fail_then_resume(**kwargs):
+                if message.edit.await_count == 1:
+                    await owner.resume(guild, wave_id, 42, True)
+                    raise ConnectionError("edit failed")
+
+            with (
+                patch.object(approved, "APPROVED_GUILD_IDS", {guild.id}),
+                patch.object(hp.discord, "Embed", _OverviewEmbed),
+                patch.object(hp.joinwatch_commands, "WAVE_RESTORE_RETRY_DELAYS", (0, 0)),
+            ):
+                message.edit.side_effect = fail_then_resume
+                await hp.joinwatch_commands.restore_wave_message(cog, guild.id, paused, view)
+                self.assertEqual(message.edit.await_count, 2)
+                edit = message.edit.await_args.kwargs
+                self.assertIn("State: running", edit["embed"].description)
+                self.assertEqual(_button_ids(edit["view"])[0], f"honeypot:wave:{wave_id}:pause")
+                self.assertFalse(await edit["view"].interaction_check(SimpleNamespace(guild_id=999)))
+
+                await owner.pause(guild, wave_id, 42, True)
+                message.edit.reset_mock()
+                message.edit.side_effect = ConnectionError("edit failed")
+                await hp.joinwatch_commands.restore_wave_message(cog, guild.id, paused, view)
+                self.assertEqual(message.edit.await_count, 3)
+
+                message.edit.reset_mock()
+                cog._channel_is_private.reset_mock()
+                cog._channel_is_private.side_effect = [True, True, True, False]
+                await hp.joinwatch_commands.restore_wave_message(cog, guild.id, paused, view)
+                message.edit.assert_awaited_once()
+                self.assertEqual(cog._channel_is_private.call_count, 4)
+
+                message.edit.reset_mock()
+                cog._channel_is_private.side_effect = None
+                await owner.attach_message(guild, wave_id, message.channel.id, 61)
+                await hp.joinwatch_commands.restore_wave_message(cog, guild.id, paused, view)
+                message.edit.assert_not_awaited()
+
+    async def test_resume_invalidates_rollback_before_the_next_batch(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as hp:
+            groups = importlib.import_module("NHCogs.honeypot.joinwatch_groups")
+            waves = importlib.import_module("NHCogs.honeypot.joinwatch_waves")
+            cog, guild, _, lifecycle, ids, now, _, _ = _fixture(groups)
+            owner = cog._joinwatch_waves = waves.JoinwatchWaves(cog)
+            message = _wave_message(cog)
+            preview = await owner.preview(guild, groups.GroupCriteria(3, 15, 6), 42, now=now)
+            wave_id = preview["id"]
+            await owner.confirm(guild, wave_id, 42, True, now=now)
+            running = await owner.tick(guild, now=now)
+            click = _click(guild, message)
+            with patch.object(hp.discord, "Embed", _OverviewEmbed):
+                await hp.joinwatch_commands.WaveControlView(cog, running).children[1].callback(click)
+                prompt = click.edit_original_response.await_args.kwargs
+                self.assertIn("5 accounts", prompt["content"])
+                paused = message.edit.await_args.kwargs["view"]
+                self.assertEqual(_button_ids(paused)[0], f"honeypot:wave:{wave_id}:resume")
+                await paused.children[0].callback(click)
+                self.assertNotIn("rollback", await owner.status(guild, wave_id))
+                completed = await owner.tick(guild, now=now + timedelta(seconds=10))
+                self.assertEqual(completed["status"], "completed")
+                ephemeral = _click(guild, SimpleNamespace(channel=message.channel, edit=AsyncMock()))
+                await prompt["view"].children[0].callback(ephemeral)
+                response = ephemeral.edit_original_response.await_args.kwargs
+                self.assertIn("expired or changed", response["content"])
+                self.assertIsNone(response["view"])
+                self.assertEqual(set(lifecycle.entries), set(ids))
+                self.assertEqual(lifecycle.releases, [])
+                self.assertEqual((await owner.status(guild, wave_id))["status"], "completed")
+
+    async def test_rollback_cancel_and_confirmation_only_consume_the_current_prompt(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as hp:
+            groups = importlib.import_module("NHCogs.honeypot.joinwatch_groups")
+            waves = importlib.import_module("NHCogs.honeypot.joinwatch_waves")
+            cog, guild, _, lifecycle, _, now, _, _ = _fixture(groups)
+            owner = cog._joinwatch_waves = waves.JoinwatchWaves(cog)
+            message = _wave_message(cog)
+            preview = await owner.preview(guild, groups.GroupCriteria(3, 15, 6), 42, now=now)
+            wave_id = preview["id"]
+            await owner.confirm(guild, wave_id, 42, True, now=now)
+            running = await owner.tick(guild, now=now)
+            click = _click(guild, message)
+            ephemeral = _click(guild, SimpleNamespace(channel=message.channel, edit=AsyncMock()))
+
+            async def open_prompt(view):
+                await view.children[1].callback(click)
+                return click.edit_original_response.await_args.kwargs["view"]
+
+            with patch.object(hp.discord, "Embed", _OverviewEmbed):
+                first = await open_prompt(hp.joinwatch_commands.WaveControlView(cog, running))
+                second = await open_prompt(message.edit.await_args.kwargs["view"])
+                await first.children[1].callback(ephemeral)
+                self.assertIn("expired or changed", ephemeral.edit_original_response.await_args.kwargs["content"])
+                message.edit.reset_mock()
+                await second.children[1].callback(ephemeral)
+                self.assertEqual(ephemeral.edit_original_response.await_args.kwargs["content"], "Rollback cancelled")
+                message.edit.assert_awaited_once()
+                paused = message.edit.await_args.kwargs["view"]
+                self.assertEqual(_button_ids(paused)[0], f"honeypot:wave:{wave_id}:resume")
+                await second.children[0].callback(ephemeral)
+                self.assertIn("expired or changed", ephemeral.edit_original_response.await_args.kwargs["content"])
+                self.assertEqual(lifecycle.releases, [])
+                final = await open_prompt(paused)
+                await final.children[0].callback(ephemeral)
+                self.assertIsNone(ephemeral.edit_original_response.await_args.kwargs["view"])
+                ephemeral.message.edit.assert_not_awaited()
+                self.assertEqual(len(lifecycle.releases), 5)
+                self.assertEqual(_button_ids(message.edit.await_args.kwargs["view"]), [])
+                embed = message.edit.await_args.kwargs["embed"]
+                self.assertIn("State: rolled_back", embed.description)
+                self.assertIn("Invitations sent: 5", embed.fields[-1].value)
+                self.assertIn("Pending: 0", embed.fields[-1].value)
+                with self.assertRaises(ValueError):
+                    await owner.rollback_preview(guild, wave_id, 42, True)
+
+    async def test_failed_rollback_prompt_still_refreshes_the_private_progress_message(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as hp:
+            groups = importlib.import_module("NHCogs.honeypot.joinwatch_groups")
+            waves = importlib.import_module("NHCogs.honeypot.joinwatch_waves")
+            cog, guild, _, _, _, now, _, _ = _fixture(groups)
+            owner = cog._joinwatch_waves = waves.JoinwatchWaves(cog)
+            message = _wave_message(cog)
+            preview = await owner.preview(guild, groups.GroupCriteria(3, 15, 6), 42, now=now)
+            running = await owner.confirm(guild, preview["id"], 42, True, now=now)
+            click = _click(guild, message)
+            click.edit_original_response.side_effect = ConnectionError("interaction lost")
+            with patch.object(hp.discord, "Embed", _OverviewEmbed):
+                with self.assertRaises(ConnectionError):
+                    await hp.joinwatch_commands.WaveControlView(cog, running).children[1].callback(click)
+                self.assertIn("State: paused", message.edit.await_args.kwargs["embed"].description)
+                message.edit.reset_mock()
+                await owner.attach_message(guild, running["id"], message.channel.id, message.id)
+                stale = {**running, "channel_id": message.channel.id, "message_id": message.id}
+                cog._channel_is_private.side_effect = [True, False]
+                await hp.joinwatch_commands.update_wave_message(cog, guild, stale)
+                message.edit.assert_not_awaited()
+
     async def test_resume_reconciles_saved_failed_enrollment_without_replaying_the_role(self):
         with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
             groups = importlib.import_module("NHCogs.honeypot.joinwatch_groups")

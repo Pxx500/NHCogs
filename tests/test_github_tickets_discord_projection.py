@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import asyncio
 import importlib
 import sys
 import types
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE_NAME = "NHCogs"
@@ -488,6 +491,108 @@ class DiscordTicketProjectionTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(allowed_mentions.replied_user)
             self.assertEqual([user.id for user in allowed_mentions.users], [expected_id])
         self.assertEqual(bot.fetch_calls, 0)
+
+    async def test_cancelled_automatic_ping_settles_before_restart_checks_history(self):
+        coordinator = importlib.import_module(f"{GITHUBTICKETS_PACKAGE_NAME}.coordinator")
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = Path(directory.name) / "tickets.sqlite"
+        store = coordinator.GitHubTicketsStore(path)
+        self.addCleanup(store.close)
+        await store.initialize()
+        now = datetime(2026, 8, 26, 12, 0, tzinfo=timezone.utc)
+        channel = FakeChannel()
+        thread = FakeChannel(66)
+        bot = FakeBot({channel.id: channel, thread.id: thread})
+        current = await store.create_ticket(models.NewTicket(
+            guild_id=10, channel_id=channel.id, author_id=30, pr_title="Fix rendering",
+            pr_url="https://github.com/example/repository/pull/123", team_display="",
+            routing_mode=models.RoutingMode.AUTOMATIC, direct_target_id=None,
+            team_ids=(), created_at=now,
+        ))
+        await store.activate_ticket(
+            current.ticket_id, message_id=55, thread_id=thread.id, protection_until=None,
+            next_action=models.NextAction.AUTOMATIC_PING, next_action_at=now, updated_at=now,
+        )
+        candidate = coordinator.CandidateFacts(
+            user_id=41, is_cached_member=True, has_participant_role=True,
+            can_manage_messages=False, matches_profile=True, was_pinged=False,
+            timed_out=False, declined=False, unassigned=False,
+            presence_tier=models.PresenceTier.ONLINE, active_assignment_count=0, last_ping_at=None,
+        )
+
+        def start(database):
+            return coordinator.TicketCoordinator(
+                database, adapter_module.DiscordTicketProjection(bot, lambda _ticket: object()),
+                support=mock.AsyncMock(),
+                get_settings=mock.AsyncMock(return_value=coordinator.GuildSettings.from_mapping({})),
+                get_candidates=mock.AsyncMock(return_value=(candidate,)),
+                wake_deadlines=mock.Mock(), clock=lambda: now,
+            )
+
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def send(content, **kwargs):
+            started.set()
+            await release.wait()
+            thread.history_messages.append(types.SimpleNamespace(
+                author=bot.user, content=content, created_at=now,
+            ))
+
+        thread.send = send
+        due = asyncio.create_task(start(store).process_due(current.ticket_id))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=2)
+            for _ in range(2):
+                due.cancel()
+                await asyncio.sleep(0)
+                self.assertFalse(due.done())
+        finally:
+            release.set()
+        with self.assertRaises(asyncio.CancelledError):
+            await due
+        self.assertEqual(len(thread.history_messages), 1)
+
+        store.close()
+        reopened = coordinator.GitHubTicketsStore(path)
+        self.addCleanup(reopened.close)
+        await reopened.initialize()
+        self.assertTrue((await start(reopened).process_due(current.ticket_id)).success)
+        self.assertEqual(len(thread.history_after), 1)
+        self.assertEqual(len(thread.history_messages), 1)
+        ping, = await reopened.list_pings(current.ticket_id)
+        self.assertEqual((ping.target_user_id, ping.sent_at), (41, now))
+
+    async def test_cancelled_queued_automatic_ping_never_sends(self):
+        thread = FakeThread(66)
+        bot = FakeBot({thread.id: thread})
+        adapter = adapter_module.DiscordTicketProjection(bot, lambda _ticket: object())
+        gate = adapter_module.for_bot(bot)
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def hold_channel():
+            started.set()
+            await release.wait()
+
+        blocker = asyncio.create_task(gate.run_message(
+            adapter_module.Priority.REPLY, thread.id, hold_channel,
+        ))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=2)
+            queued = asyncio.create_task(adapter.ping_reviewer(thread.id, 41, True))
+            await asyncio.sleep(0)
+            queued.cancel()
+            await asyncio.sleep(0)
+            self.assertTrue(queued.cancelled())
+        finally:
+            release.set()
+            await blocker
+        await adapter.ping_reviewer(thread.id, 42, True)
+        self.assertEqual([content for content, _ in thread.send_calls], [
+            presentation.automatic_review_notification("<@42>"),
+        ])
 
     async def test_activity_message_mentions_only_its_target(self):
         thread = FakeThread(66)

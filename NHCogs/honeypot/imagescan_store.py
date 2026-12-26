@@ -2,6 +2,7 @@
 
 import logging
 import sqlite3
+import threading
 from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping
 from contextlib import closing
@@ -16,7 +17,7 @@ from NHCogs.storage import (
     apply_migrations,
 )
 
-from .image_detector import ImageSample, rebuild_model_state
+from .image_detector import ImageSample, rebuild_model_state, sample_classes_overlap
 
 IMAGE_SCAN_PROFILE_COLUMNS = (
     "messages_scanned",
@@ -149,6 +150,7 @@ def _create_schema(connection: sqlite3.Connection) -> None:
 MIGRATIONS: Migrations = (_create_schema,)
 
 
+StagedSample = tuple[Mapping[str, Any], Path | None]
 ProfileBatch = list[tuple[int, dict[str, int]]]
 
 
@@ -159,6 +161,8 @@ class ImageScanStore(BufferedSQLiteStore[ProfileBatch]):
         files_path: str | Path,
         connection_factory: Callable[..., sqlite3.Connection] | None = None,
     ):
+        self._models: dict[int, dict[str, Any]] = {}
+        self._sample_lock = threading.Lock()
         self.database_path = Path(database_path)
         self.files_path = Path(files_path)
         database = SQLiteConnectionManager(
@@ -167,13 +171,14 @@ class ImageScanStore(BufferedSQLiteStore[ProfileBatch]):
         super().__init__(database, list, 256, logging.getLogger("red.Honeypot"))
 
     def initialize(self) -> None:
+        self._models.clear()
         self.database_path.parent.mkdir(parents=True, exist_ok=True)
         self.files_path.mkdir(parents=True, exist_ok=True)
         with self._db.connection() as connection:
             apply_migrations(connection, MIGRATIONS, label="imagescan storage")
 
     @staticmethod
-    def _sample_from_row(row: sqlite3.Row) -> ImageSample:
+    def _sample_from_row(row: sqlite3.Row | Mapping[str, Any]) -> ImageSample:
         return ImageSample(
             sample_id=str(row["sample_id"]),
             decision=str(row["decision"]),
@@ -195,10 +200,20 @@ class ImageScanStore(BufferedSQLiteStore[ProfileBatch]):
             ).fetchall()
         return [self._sample_from_row(row) for row in rows]
 
-    def verify(self, guild_id: int, configured_threshold: int) -> dict[str, Any]:
-        samples = self.load_active(guild_id)
-        state = rebuild_model_state(samples, configured_threshold)
-        state["stored_size_bytes"] = self.stored_size(guild_id)
+    def verify(self, guild_id: int, configured_threshold: int, force: bool = False) -> dict[str, Any]:
+        """Return the samples and thresholds from the same committed revision."""
+        with self._sample_lock:
+            state = self._models.get(guild_id)
+            if force or state is None or state["configured_threshold"] != configured_threshold:
+                samples = tuple(self.load_active(guild_id))
+                state = rebuild_model_state(samples, configured_threshold)
+                state["samples"] = samples
+                state["stored_size_bytes"] = self.stored_size(guild_id)
+                self._save_model(guild_id, state)
+                self._models[guild_id] = state
+            return state.copy()
+
+    def _save_model(self, guild_id: int, state: dict[str, Any]) -> None:
         with self._db.transaction() as connection:
             connection.execute(
                 """
@@ -230,7 +245,6 @@ class ImageScanStore(BufferedSQLiteStore[ProfileBatch]):
                     int(state["stored_size_bytes"]),
                 ),
             )
-        return state
 
     def stored_size(self, guild_id: int) -> int:
         with self._db.connection() as connection:
@@ -292,114 +306,114 @@ class ImageScanStore(BufferedSQLiteStore[ProfileBatch]):
         )
 
     def insert(self, sample: Mapping[str, Any]) -> str:
-        with self._db.transaction() as connection:
-            existing = connection.execute(
-                """
-                SELECT decision
-                FROM imagescan_samples
-                WHERE guild_id = ? AND sha256 = ? AND active = 1
-                """,
-                (sample["guild_id"], sample["sha256"]),
-            ).fetchone()
-            if existing is not None:
-                return (
-                    "duplicate"
-                    if existing["decision"] == sample["decision"]
-                    else "conflict"
-                )
-            connection.execute(
-                """
-                INSERT INTO imagescan_samples (
-                    sample_id, guild_id, decision, sha256, phash, dhash, ahash,
-                    source_message_id, source_channel_id, source_jump_url,
-                    file_path, file_size_bytes, created_at, moderator_id, active
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
-                """,
-                (
-                    sample["sample_id"],
-                    sample["guild_id"],
-                    sample["decision"],
-                    sample["sha256"],
-                    sample["phash"],
-                    sample["dhash"],
-                    sample["ahash"],
-                    sample.get("source_message_id"),
-                    sample.get("source_channel_id"),
-                    sample.get("source_jump_url"),
-                    sample.get("file_path"),
-                    int(sample.get("file_size_bytes") or 0),
-                    int(sample["created_at"]),
-                    sample.get("moderator_id"),
-                ),
-            )
-        return "inserted"
+        counts = self.publish_samples(int(sample["guild_id"]), [(sample, None)])
+        return next(iter(counts))
 
-    def publish_file_sample(
-        self,
-        sample: Mapping[str, Any],
-        data: bytes,
-        path: Path,
-    ) -> str:
-        # Intentional exception: filesystem publication stays inside the explicit
-        # SQLite transaction so the canonical file and sample row commit together.
-        temp_path = path.with_name(f".sample-{uuid4().hex}.tmp")
-        published = False
+    @staticmethod
+    def _insert_row(connection: sqlite3.Connection, sample: Mapping[str, Any]) -> None:
+        connection.execute(
+            """
+            INSERT INTO imagescan_samples (
+                sample_id, guild_id, decision, sha256, phash, dhash, ahash,
+                source_message_id, source_channel_id, source_jump_url,
+                file_path, file_size_bytes, created_at, moderator_id, active
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+            """,
+            (
+                sample["sample_id"],
+                sample["guild_id"],
+                sample["decision"],
+                sample["sha256"],
+                sample["phash"],
+                sample["dhash"],
+                sample["ahash"],
+                sample.get("source_message_id"),
+                sample.get("source_channel_id"),
+                sample.get("source_jump_url"),
+                sample.get("file_path"),
+                int(sample.get("file_size_bytes") or 0),
+                int(sample["created_at"]),
+                sample.get("moderator_id"),
+            ),
+        )
+
+    def _existing_sample_ids(self, staged: list[StagedSample]) -> set[str]:
+        # IDs are globally unique, including rows that are no longer active
+        ids = list({sample["sample_id"] for sample, _ in staged})
+        existing = set()
+        with self._db.connection() as connection:
+            for start in range(0, len(ids), 500):
+                batch = ids[start:start + 500]
+                placeholders = ",".join("?" for _ in batch)
+                existing.update(row[0] for row in connection.execute(
+                    f"SELECT sample_id FROM imagescan_samples WHERE sample_id IN ({placeholders})", batch
+                ))
+        return existing
+
+    def publish_samples(
+        self, guild_id: int, staged: list[StagedSample], require_all: bool = False
+    ) -> Counter[str]:
+        """Validate a whole review or import before making any sample visible."""
+        counts: Counter[str] = Counter()
+        with self._sample_lock:
+            candidates = self.load_active(guild_id)
+            known = {item.sha256: item.decision for item in candidates}
+            reserved_ids = self._existing_sample_ids(staged)
+            additions: list[StagedSample] = []
+            for sample, temporary in staged:
+                if int(sample["guild_id"]) != guild_id:
+                    raise ValueError("sample belongs to another guild")
+                digest = sample["sha256"]
+                if digest in known:
+                    counts["duplicate" if known[digest] == sample["decision"] else "conflict"] += 1
+                elif sample["sample_id"] in reserved_ids or (
+                    temporary is not None and Path(sample["file_path"]).exists()
+                ):
+                    counts["conflict"] += 1
+                else:
+                    reserved_ids.add(sample["sample_id"])
+                    known[digest] = sample["decision"]
+                    candidates.append(self._sample_from_row(sample))
+                    additions.append((sample, temporary))
+            if not additions or (require_all and counts["conflict"]):
+                return counts
+            if sample_classes_overlap(candidates):
+                counts["overlap"] = len(additions)
+                return counts
+            self._commit_samples(guild_id, additions)
+            self._models.pop(guild_id, None)
+            counts["inserted"] = len(additions)
+            return counts
+
+    @staticmethod
+    def _discard_model_row(connection: sqlite3.Connection, guild_id: int) -> None:
+        # A dump between a mutation and the next scan must not export obsolete thresholds
+        connection.execute("DELETE FROM imagescan_model_state WHERE guild_id = ?", (str(guild_id),))
+
+    def _commit_samples(self, guild_id: int, additions: list[StagedSample]) -> None:
+        # Files are already staged. Only their publication belongs in the transaction.
+        published: list[Path] = []
         with self._db.connection() as connection:
             try:
                 connection.execute("BEGIN IMMEDIATE")
-                existing = connection.execute(
-                    """SELECT decision FROM imagescan_samples
-                       WHERE guild_id = ? AND sha256 = ? AND active = 1""",
-                    (sample["guild_id"], sample["sha256"]),
-                ).fetchone()
-                if existing is not None:
-                    connection.rollback()
-                    return (
-                        "duplicate"
-                        if existing["decision"] == sample["decision"]
-                        else "conflict"
-                    )
-                if path.exists():
-                    connection.rollback()
-                    return "conflict"
-                temp_path.write_bytes(data)
-                connection.execute(
-                    """INSERT INTO imagescan_samples (
-                           sample_id, guild_id, decision, sha256, phash, dhash, ahash,
-                           source_message_id, source_channel_id, source_jump_url,
-                           file_path, file_size_bytes, created_at, moderator_id, active
-                       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)""",
-                    (
-                        sample["sample_id"],
-                        sample["guild_id"],
-                        sample["decision"],
-                        sample["sha256"],
-                        sample["phash"],
-                        sample["dhash"],
-                        sample["ahash"],
-                        sample.get("source_message_id"),
-                        sample.get("source_channel_id"),
-                        sample.get("source_jump_url"),
-                        sample.get("file_path"),
-                        int(sample.get("file_size_bytes") or 0),
-                        int(sample["created_at"]),
-                        sample.get("moderator_id"),
-                    ),
-                )
-                temp_path.replace(path)
-                published = True
+                self._discard_model_row(connection, guild_id)
+                for sample, temporary in additions:
+                    self._insert_row(connection, sample)
+                    if temporary is not None:
+                        path = Path(sample["file_path"])
+                        if path.exists():
+                            raise FileExistsError(path)
+                        temporary.replace(path)
+                        published.append(path)
                 connection.commit()
-            except Exception:
+            except BaseException:
                 try:
                     connection.rollback()
                 finally:
-                    if published:
+                    for path in published:
                         path.unlink(missing_ok=True)
                 raise
-            finally:
-                temp_path.unlink(missing_ok=True)
-        return "inserted"
 
     def rows(
         self,
@@ -428,33 +442,54 @@ class ImageScanStore(BufferedSQLiteStore[ProfileBatch]):
         file_path: str | None,
         file_size: int,
     ) -> None:
-        with self._db.transaction() as connection:
-            connection.execute(
-                """
-                UPDATE imagescan_samples
-                SET file_path = ?, file_size_bytes = ?
-                WHERE guild_id = ? AND sample_id = ?
-                """,
-                (file_path, file_size, str(guild_id), sample_id),
-            )
+        with self._sample_lock:
+            with self._db.transaction() as connection:
+                self._discard_model_row(connection, guild_id)
+                connection.execute(
+                    """
+                    UPDATE imagescan_samples
+                    SET file_path = ?, file_size_bytes = ?
+                    WHERE guild_id = ? AND sample_id = ?
+                    """,
+                    (file_path, file_size, str(guild_id), sample_id),
+                )
+            self._models.pop(guild_id, None)
 
-    def delete(self, guild_id: int, sample_id: str) -> None:
-        with self._db.transaction() as connection:
-            connection.execute(
-                "DELETE FROM imagescan_samples WHERE guild_id = ? AND sample_id = ?",
-                (str(guild_id), sample_id),
-            )
+    def delete(self, guild_id: int, sample_id: str, file_path: Path | None = None) -> bool:
+        return self._remove_sample(guild_id, sample_id, delete=True, file_path=file_path)
 
-    def deactivate(self, guild_id: int, sample_id: str) -> None:
-        with self._db.transaction() as connection:
-            connection.execute(
-                """
-                UPDATE imagescan_samples
-                SET active = 0
-                WHERE guild_id = ? AND sample_id = ?
-                """,
-                (str(guild_id), sample_id),
-            )
+    def deactivate(self, guild_id: int, sample_id: str) -> bool:
+        return self._remove_sample(guild_id, sample_id, delete=False)
+
+    def _remove_sample(
+        self, guild_id: int, sample_id: str, *, delete: bool, file_path: Path | None = None
+    ) -> bool:
+        with self._sample_lock:
+            active = self.load_active(guild_id)
+            remaining = [s for s in active if s.sample_id != sample_id]
+            # An invalid set can need several removals before the detector works again
+            if sample_classes_overlap(remaining) and not sample_classes_overlap(active):
+                return False
+            operation = "DELETE FROM imagescan_samples" if delete else "UPDATE imagescan_samples SET active = 0"
+            # Keep the original contents recoverable until SQLite confirms the delete
+            pending = None
+            try:
+                with self._db.transaction() as connection:
+                    self._discard_model_row(connection, guild_id)
+                    result = connection.execute(
+                        f"{operation} WHERE guild_id = ? AND sample_id = ?",
+                        (str(guild_id), sample_id),
+                    )
+                    if result.rowcount and file_path is not None and file_path.exists():
+                        pending = file_path.rename(file_path.with_name(f".remove-{uuid4().hex}.tmp"))
+            except BaseException:
+                if pending is not None:
+                    pending.rename(file_path)
+                raise
+            self._models.pop(guild_id, None)
+            if pending is not None:
+                pending.unlink()
+            return True
 
     def export_rows(self, guild_id: int) -> list[dict[str, Any]]:
         with self._db.connection() as connection:

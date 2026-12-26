@@ -49,6 +49,10 @@ PREVIEW_LENGTH = 52
 COMMANDS_PER_PAGE = 15
 EMBED_PAGE_LENGTH = 3_800
 FUZZY_MATCH_THRESHOLD = 60
+COOLDOWN_READ_USAGE = msg("custom_commands.usage.cooldown_read")
+COOLDOWN_WRITE_USAGE = msg("custom_commands.usage.cooldown_write", name=COOLDOWN_READ_USAGE)
+COOLDOWN_READ_HELP = msg("custom_commands.help.cooldown_read")
+COOLDOWN_WRITE_HELP = msg("custom_commands.help.cooldown_write")
 COMMAND_NOT_FOUND_MESSAGE = msg("custom_commands.cog.not_found")
 DISCORD_SNOWFLAKE_MIN_DIGITS = 15
 UNKNOWN_INTERACTION_CODE = 10062
@@ -340,11 +344,7 @@ class DeleteConfirmationView(discord.ui.View):
     async def _confirm(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
         try:
-            await self._cog.catalog.delete(
-                guild_id=self._command.guild_id,
-                name=self._command.name,
-                expected_revision=self._command.revision,
-            )
+            await self._cog.catalog.delete(expected=self._command)
         except StaleRevision:
             await send_followup(
                 interaction,
@@ -623,6 +623,12 @@ class CustomCommands(commands.Cog):
         ctx: commands.Context,
         error: commands.CommandError,
     ) -> None:
+        if isinstance(error, commands.MissingRequiredArgument) and ctx.command is self.cc_cooldown:
+            await send_reply(
+                ctx, ctx.command.format_help_for_context(ctx),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
         await self.support.handle_command_error(ctx, error, source="CustomCommands")
 
     async def _log_moderation_action(self, guild, content: str) -> None:
@@ -1082,9 +1088,20 @@ class CustomCommands(commands.Cog):
             draft.responses = [ResponseDraft(text, response_id=response_id)]
         await self.workflows.open(ctx, draft)
 
-    @customcom.command(name="cooldown")
+    @customcom.command(
+        name="cooldown",
+        usage=COOLDOWN_WRITE_USAGE,
+        brief=COOLDOWN_WRITE_HELP,
+        extras={"read_usage": COOLDOWN_READ_USAGE, "read_help": COOLDOWN_READ_HELP},
+        help=msg(
+            "custom_commands.help.cc_cooldown",
+            read_usage=COOLDOWN_READ_USAGE,
+            read_help=COOLDOWN_READ_HELP,
+            write_usage=COOLDOWN_WRITE_USAGE,
+            write_help=COOLDOWN_WRITE_HELP,
+        ),
+    )
     @commands.has_permissions(manage_messages=True)
-    @message_doc("custom_commands.help.cc_cooldown")
     async def cc_cooldown(
         self,
         ctx: commands.Context,
@@ -1099,7 +1116,15 @@ class CustomCommands(commands.Cog):
             return
         if cooldown is None:
             await send_reply(
-                ctx, msg("custom_commands.cog.cooldowns", cooldown_label=self._cooldown_label(stored))
+                ctx,
+                msg(
+                    "custom_commands.cog.cooldowns",
+                    cooldown_label=self._cooldown_label(stored),
+                    prefix=ctx.clean_prefix,
+                    command=ctx.command.qualified_name,
+                    usage=msg("custom_commands.usage.cooldown_write", name=stored.name),
+                ),
+                allowed_mentions=discord.AllowedMentions.none(),
             )
             return
         normalized_scope = per.casefold()
@@ -1117,9 +1142,7 @@ class CustomCommands(commands.Cog):
             cooldowns[scope] = cooldown
         try:
             updated = await self.catalog.edit(
-                guild_id=ctx.guild.id,
-                name=stored.name,
-                expected_revision=stored.revision,
+                expected=stored,
                 editor_id=ctx.author.id,
                 editor_name=str(ctx.author),
                 cooldowns=cooldowns,

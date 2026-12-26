@@ -60,10 +60,10 @@ Groups: `[p]honeypot honeypot`, `[p]honeypot honeypot roles`, `[p]honeypot honey
 | `[p]honeypot honeypot keywords remove <keyword>` | Remove a scam phrase |
 | `[p]honeypot honeypot keywords list` | List scam phrases |
 | `[p]honeypot honeypot keywords reset` | Restore default phrases |
-| `[p]honeypot honeypot keywords attachments add <pattern>` | Add a filename-base regex |
-| `[p]honeypot honeypot keywords attachments remove <pattern>` | Remove a filename-base regex |
-| `[p]honeypot honeypot keywords attachments list` | List filename patterns |
-| `[p]honeypot honeypot keywords attachments reset` | Restore default patterns |
+| `[p]honeypot honeypot keywords attachments add <pattern>` | Add a case-insensitive pattern for the whole filename, including its extension |
+| `[p]honeypot honeypot keywords attachments remove <pattern>` | Remove a pattern by its text, ignoring case |
+| `[p]honeypot honeypot keywords attachments list` | List active filename patterns |
+| `[p]honeypot honeypot keywords attachments reset` | Clear all custom filename patterns |
 | `[p]honeypot spam toggle [true\|false]` | Detect repeats across channels |
 | `[p]honeypot spam action [review\|kick\|ban\|none]` | Spam action: review, kick, ban, none |
 | `[p]honeypot spam window [seconds]` | Matching window, 3–60 seconds |
@@ -72,6 +72,10 @@ Groups: `[p]honeypot honeypot`, `[p]honeypot honeypot roles`, `[p]honeypot honey
 | `[p]honeypot purge forward [seconds]` | Forward window, 0–300 seconds. Zero disables it |
 
 Detection combines account age, scam phrases, attachment counts and filenames, and enabled image matching. Spam detection requires matching messages with attachments or scam phrases. The main switch does not control JoinWatch, bait roles, or GIF interception.
+
+The bare `[p]honeypot honeypot keywords attachments` group shows active patterns in private channels and lists the commands. Add up to 10 patterns of 1 to 80 printable characters each. Surrounding whitespace is trimmed. Matching ignores case and covers the entire filename, including its extension. Only `*` (zero or more characters) and `?` (one character) are special. For example, `*.exe` matches `Setup.EXE`, and `scam?.png` matches `scam1.png` but misses `scam12.png`. At least two distinct attachments in a message must match, even if they match different patterns.
+
+The list starts empty. Previously stored regular expressions remain in `attachment_patterns` and are inactive. No command converts or deletes them. Add any desired replacements manually. The built-in check for two or more generic names such as `image.png`, `image (2).jpg` and `123.png` runs independently, including after `reset`.
 
 Firstpost detection and its commands have been retired. Existing firstpost configuration keys are pruned on load. Historical cases, pending case operations, and aggregate statistics remain intact. The old `firstpost_seen.sqlite` file and claim table are left untouched, but the detector no longer reads or writes them. An attachment-heavy first message no longer triggers firstpost, and enabled image scanning can evaluate it when no remaining detector has already selected an action.
 
@@ -114,7 +118,7 @@ Groups: `[p]honeypot imagescan`, `[p]honeypot imagescan detector`
 | `[p]honeypot imagescan detector action [none\|review\|kick\|ban]` | Match action: none, review, kick, ban |
 | `[p]honeypot imagescan detector threshold [threshold]` | Maximum hash difference, 0–100 |
 
-Image scanning only reads JPEG, PNG, WebP, GIF and BMP content. It skips files over 25 MB, images over 20 megapixels and JPEGs with more than 100 scans. Other detectors still check the message. Skipped images also cannot be added as samples.
+Image scanning only reads JPEG, PNG, WebP, GIF and BMP content. It skips files over 25 MB, images over 20 megapixels and JPEGs with more than 100 scans. Other detectors still check the message. Skipped or unreadable images cannot be added as samples. Select Ignore for the indicated image before retrying a bulk review. If a review, import, addition or removal would make true and false positives overlap, the detector keeps its previous samples. Within a case, conflicting image classifications are rejected before saving. Choose the same classification for similar images or select Ignore. If a review conflicts with the active detector, its evidence stays available for retry. If the detector already has overlapping samples, remove conflicts one at a time. Matching resumes once the classes are separate.
 
 ### Review and manual punishment
 
@@ -124,7 +128,7 @@ Groups: `[p]honeypot review`, `[p]honeypot evidence`, `[p]honeypot punishment`, 
 |---|---|
 | `[p]honeypot review toggle [true\|false]` | Route detections to review |
 | `[p]honeypot review channel [channel\|clear]` | Review destination |
-| `[p]honeypot review kick_fail_warn [false\|true\|manual]` | Missing kick-target warning: false, true, manual |
+| `[p]honeypot review kick_fail_warn [false\|true\|manual]` | When the reviewed kick target has left, `false` skips the warning, `true` records a zero-point warning and `manual` asks the moderator privately. Independent of `automated_kick_fail_warn` |
 | `[p]honeypot punishment mute_role [role\|clear]` | Temporary review containment role. It must be below your highest role |
 | `[p]honeypot evidence status` | Show manual evidence settings |
 | `[p]honeypot evidence channel [channel\|clear]` | Private evidence destination |
@@ -229,7 +233,7 @@ Every eligible matching group member can be admitted, including during bursts. M
 
 Criteria changes show the previous and proposed values, data completeness, current matches, already handled accounts, exclusions, and new eligible accounts. Confirm and Cancel belong to the moderator who opened the preview, with Manage Messages checked again at the click. Either action updates the original preview with its final state and removes the buttons without another private reply. Expired or stale previews cannot change settings. Confirming criteria changes future joins only, not historical members.
 
-`wave` is a leaf command. It saves a fixed candidate list, sends a private candidate attachment, and offers Start wave with the new-account count. Start rechecks eligibility and never grows the saved list. The private progress message shows Pause while running and Resume while paused, next to Rollback. After completion it shows Rollback and Mark finished. Successful controls update that message without an extra private status reply. Errors and rollback confirmation still get private replies. Mark finished permanently closes the controls without changing roles, timers, or CAPTCHA access. Pause stops new role assignments and invitations, not existing ban deadlines or participants' ability to pass. Restart pauses unfinished waves until explicit Resume. Rollback needs a second confirmation and settles only that wave's own reasons and timers, keeping independent moderation restrictions. Invitations name at most five newly restricted members with at least 10 seconds between batches and use the same Verify handler. Account processing and Discord requests can extend the interval. Uncertain sends are never silently repeated. When a role request fails, Resume checks the member directly with Discord. It skips an unapplied restriction and retires only that wave incident’s pending assignment. A conflicting role or incident keeps the wave paused and the reply identifies the member.
+`wave` is a leaf command. It saves a fixed candidate list, sends a private candidate attachment, and offers Start wave with the new-account count. Start rechecks eligibility and never grows the saved list. The private progress message shows Pause while running and Resume while paused, next to Rollback. After completion it shows Rollback and Mark finished. Successful controls update that message without an extra private status reply. Errors and rollback confirmation still get private replies. Mark finished permanently closes the controls without changing roles, timers, or CAPTCHA access. Pause stops new role assignments and invitations, not existing ban deadlines or participants' ability to pass. Restart pauses unfinished waves and refreshes the controls. Resume invalidates any pending rollback confirmation. Preview the rollback again to include new enrollments. Rollback needs a second confirmation and settles only that wave's own reasons and timers, keeping independent moderation restrictions. Invitations name at most five newly restricted members with at least 10 seconds between batches and use the same Verify handler. Account processing and Discord requests can extend the interval. Uncertain sends are never silently repeated. When a role request fails, Resume checks the member directly with Discord. It skips an unapplied restriction and retires only that wave incident’s pending assignment. A conflicting role or incident keeps the wave paused and the reply identifies the member.
 
 History imports accept version 1 JSON, at most 20 MiB per file and 200000 observations in total. Top-level fields are `version`, `guild_id`, `source`, `generated_at`, `range_start`, `range_end`, `complete`, and `observations`. Each observation contains `user_id` and `first_joined_at`. IDs are Discord IDs as decimal strings. Dates are UTC ISO timestamps. The source range must contain the observed first joins and end no later than generation. Imported rows preserve the earliest observed first join, including absent or banned participants. Import is idempotent and doesn't infer historical first joins from a member's current rejoin date. Keep these history files private.
 
@@ -294,7 +298,7 @@ Groups: `[p]honeypot debug`, `[p]honeypot debug imagescan`
 | Command | What it does |
 |---|---|
 | `[p]honeypot debug imagescan dump` | Export image-review events, sample files, and dates in a private moderator channel |
-| `[p]honeypot debug imagescan importtpzip` | Import TP images from ZIPs attached to the command. Files over 25 MB unpacked, or stored with a method other than Store or Deflate, count as failed |
+| `[p]honeypot debug imagescan importtpzip` | Import TP images from attached ZIPs or a reply. Across all ZIPs, the command checks the first 1,000 image entries and unpacks up to 250 MiB, counting duplicates. Images that exceed either batch limit are reported separately. Files over 25 MiB unpacked or stored with a method other than Store or Deflate count as failed |
 | `[p]honeypot debug imagescan cleanup_events [confirm]` | Preview event-file cleanup. Supply literal `confirm` to delete, leaving samples intact |
 | `[p]honeypot debug resetstats` | Reset stored Honeypot counters |
 
@@ -312,7 +316,8 @@ or messages deleted before recovery cannot be reconstructed.
 
 Image-review exports contain SQLite, JSONL, and files scoped to the requested server.
 They include a consistent database snapshot, including committed WAL data, without
-records or files from other servers. Creating an export does not remove reference samples.
+records or files from other servers. Only sample files referenced by the snapshot are
+included. Creating an export does not remove reference samples.
 
 JoinWatch keeps active incident and attempt metadata and verification outcomes in `joinwatch_live_state` in the case SQLite store, one row per account and kind (`verified`, `pending_role`, or `pending_assignment`). On cog load, any residual legacy JoinWatch maps still present in guild Config are imported one-way without overwriting existing SQLite rows, verified, and cleared from Config before unknown-key pruning runs. User-data deletion erases live SQLite rows and moderator references across guilds, including retained guilds outside the bot's current guild cache.
 

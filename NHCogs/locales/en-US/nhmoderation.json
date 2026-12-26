@@ -393,5 +393,7 @@
   "cases.action.voice_restored": "Voice Ban Restored",
   "cases.rejoin_reason": "Rejoined",
   "cases.new_until": "New deadline",
+  "cases.ban_deadline_permissions": "I need Ban Members and View Audit Log to set a ban deadline",
+  "cases.ban_expiry_audit": "I couldn't check whether a newer ban replaced this one. Restore View Audit Log so I can safely retry the unban",
   "cases.superseded": "A newer ban may be active, review the case before lifting it"
 }

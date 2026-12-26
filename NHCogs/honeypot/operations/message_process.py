@@ -318,54 +318,26 @@ async def _delete_source_message(
             delete_result = await detection_runtime.delete_message(
                 cog.bot, state.live_message, priority=Priority.ENFORCEMENT
             )
-        needs_attention = delete_result.status in {
-            DeleteStatus.FORBIDDEN,
-            DeleteStatus.TRANSIENT_FAILURE,
-        }
-        await asyncio.to_thread(
-            cog._case_store.update_message_delete,
-            operation.case_id,
-            source.sequence,
-            delete_result.status,
-            delete_result.error,
-            needs_attention,
-        )
-        if needs_attention:
+        if delete_result.status in {DeleteStatus.FORBIDDEN, DeleteStatus.TRANSIENT_FAILURE}:
             retry = await asyncio.to_thread(
-                cog._case_store.ensure_operation,
-                operation.case_id,
-                OperationType.SOURCE_DELETE,
-                (
-                    f"source-delete:{operation.case_id}:"
-                    f"{source.channel_id}:{source.message_id}"
-                ),
-                source.sequence,
+                cog._case_store.record_source_delete_failure,
+                source, delete_result.status, delete_result.error, context.now,
+                context.now + timedelta(seconds=DETECTION_FAST_RETRY_SECONDS),
             )
-            claimed_retry = await asyncio.to_thread(
-                cog._case_store.claim_operation,
-                retry.operation_id,
-                context.now,
-            )
-            if claimed_retry is not None:
-                failed_retry = await asyncio.to_thread(
-                    cog._case_store.fail_operation,
-                    claimed_retry.operation_id,
-                    claimed_retry.claim_token,
+            if retry is not None:
+                await cog._record_operational_failure(
+                    context.snapshot.case.guild_id,
+                    OperationType.SOURCE_DELETE,
                     delete_result.error or delete_result.status.value,
-                    context.now,
-                    context.now
-                    + timedelta(seconds=DETECTION_FAST_RETRY_SECONDS),
-                    result=delete_result.status.value,
+                    case_id=operation.case_id,
+                    operation_id=retry.operation_id,
+                    attempts=retry.attempts,
                 )
-                if failed_retry:
-                    await cog._record_operational_failure(
-                        context.snapshot.case.guild_id,
-                        OperationType.SOURCE_DELETE,
-                        delete_result.error or delete_result.status.value,
-                        case_id=operation.case_id,
-                        operation_id=claimed_retry.operation_id,
-                        attempts=claimed_retry.attempts,
-                    )
+        else:
+            await asyncio.to_thread(
+                cog._case_store.update_message_delete,
+                operation.case_id, source.sequence, delete_result.status, delete_result.error, False,
+            )
         if state.direct_message:
             if delete_result.status is DeleteStatus.DELETED:
                 await cog._increment_stat(state.guild, "purged_messages")

@@ -22,6 +22,7 @@ from uuid import UUID, uuid4
 import discord
 
 from NHCogs.account_snapshot import account_snapshot
+from NHCogs.command_reply import INTERACTIVE_VIEW_TIMEOUT_SECONDS
 from NHCogs.discord_admission import DeletionReason, Priority, for_bot
 from NHCogs.messages import message as discord_text
 from NHCogs.storage import finish_thread
@@ -30,6 +31,7 @@ from . import detection_runtime
 from .case_review import (
     CaseFeedbackItem,
     bulk_image_confirmation_label,
+    case_evidence_root,
     case_feedback_items,
     render_case,
     render_timeline,
@@ -39,6 +41,7 @@ from .detection_cases import (
     MODERATION_SUPERSEDING_RESULTS,
     MODERATION_SUPERSEDING_TYPES,
     OPERATION_RESULT_KICK_MISSING,
+    OPERATION_RESULT_KICK_WARNING_PROMPT,
     REVIEW_UPLOAD_LIMIT_ERROR,
     AttachmentKey,
     NewAttachment,
@@ -86,11 +89,6 @@ def _timeline_render_fingerprint(content: str, view: object) -> str:
         ]
     payload = json.dumps((content, controls), ensure_ascii=False, separators=(",", ":"))
     return hashlib.blake2b(payload.encode("utf-8"), digest_size=16).hexdigest()
-
-
-def case_evidence_root(evidence_root: Path, guild_id: int, case_id: str) -> Path:
-    """Return the canonical storage root for one guild-scoped detection case."""
-    return evidence_root / str(guild_id) / case_id
 
 
 def _delete_detection_case_evidence(cog, cases: tuple[tuple[int, str], ...]) -> None:
@@ -1931,11 +1929,40 @@ async def _case_review_message_bulk_interaction(
         return False
 
 
+async def _prompt_kick_warning(cog, interaction, operation, user_id: int) -> None:
+    view = discord.ui.View(timeout=INTERACTIVE_VIEW_TIMEOUT_SECONDS)
+    for warn, label, style in (
+        (True, discord_text("honeypot_case_review.controls.yes"), discord.ButtonStyle.danger),
+        (False, discord_text("honeypot_case_review.controls.no"), discord.ButtonStyle.secondary),
+    ):
+        button = discord.ui.Button(label=label, style=style)
+
+        async def choose(reply, selected=warn):
+            accepted = await _case_review_moderation_interaction(
+                cog, reply, operation.case_id, "kick",
+                warning_choice=(operation.operation_id, selected),
+            )
+            if accepted:
+                view.stop()
+                await _dismiss_case_review_prompt(cog, reply)
+
+        button.callback = choose
+        view.add_item(button)
+    await for_bot(cog.bot).run_interaction_reply(
+        interaction.followup.send,
+        discord_text("honeypot_case_review.publication.kick_warning_prompt", user_id=user_id),
+        view=view,
+        ephemeral=True,
+    )
+
+
 async def _case_review_moderation_interaction(
     cog,
     interaction: discord.Interaction,
     case_id: str,
     action: str,
+    *,
+    warning_choice: tuple[str, bool] | None = None,
 ) -> bool:
     if not _case_review_has_action_permission(interaction, action):
         await _case_review_error(
@@ -1962,6 +1989,7 @@ async def _case_review_moderation_interaction(
             action,
             interaction.user.id,
             datetime.now(timezone.utc),
+            warning_choice=warning_choice,
         )
         if operation is None:
             raise ValueError(discord_text("honeypot_case_review.publication.detection_case_is_already_resolving_or_resolved"))
@@ -1988,6 +2016,9 @@ async def _case_review_moderation_interaction(
             if snapshot.case.status.value in {"resolved", "expired"}:
                 return True
             raise ValueError(discord_text("honeypot_case_review.publication.moderator_action_result_is_unavailable"))
+        if persisted.result == OPERATION_RESULT_KICK_WARNING_PROMPT and persisted.actor_id == interaction.user.id:
+            await _prompt_kick_warning(cog, interaction, persisted, snapshot.case.user_id)
+            return False
         if persisted.status not in {
             OperationStatus.PENDING,
             OperationStatus.RUNNING,

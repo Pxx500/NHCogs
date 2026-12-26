@@ -189,7 +189,8 @@ class ModeratorDecisionHandlerTests(unittest.IsolatedAsyncioTestCase):
                 cog = honeypot.Honeypot(bot, _operational_support())
                 cog.config = _Config(
                     {
-                        "automated_kick_fail_warning": True,
+                        "review_kick_fail_warning": "true",
+                        "automated_kick_fail_warning": False,
                         "dry_run": False,
                     }
                 )

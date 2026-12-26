@@ -5,6 +5,7 @@ import sys
 import types
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest import mock
 
 from NHCogs import approved_guilds
@@ -167,6 +168,7 @@ def load_cog_module():  # noqa: PLR0915
         {},
     )
     commands.UserInputError = type("UserInputError", (Exception,), {})
+    commands.MissingRequiredArgument = type("MissingRequiredArgument", (commands.UserInputError,), {})
     commands.RESERVED_COMMAND_NAMES = set()
 
     core = types.ModuleType("redbot.core")
@@ -927,6 +929,28 @@ class CustomCommandsCopyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(embed.title, "Custom command: spoodie")
         self.assertNotIn("Command: spoodie", embed.description)
 
+    async def test_cooldown_write_rejects_recreation_after_read(self):
+        with TemporaryDirectory() as directory:
+            subject = object.__new__(cog.CustomCommands)
+            store = cog.CustomCommandCatalog(Path(directory) / "commands.sqlite")
+            await store.initialize()
+            values = {
+                "guild_id": 100, "name": "map", "author_id": 200, "author_name": "Moderator",
+                "responses": (cog.ResponseDraft("atlas"),),
+            }
+            original = await store.create(**values)
+            await store.delete(expected=original)
+            replacement = await store.create(**values, created_at=original.created_at)
+            subject.catalog = types.SimpleNamespace(
+                get=mock.AsyncMock(return_value=original), edit=store.edit,
+            )
+            ctx = types.SimpleNamespace(
+                guild=types.SimpleNamespace(id=100), author=types.SimpleNamespace(id=200),
+            )
+            with self.assertRaisesRegex(cog.commands.UserFeedbackCheckFailure, "changed"):
+                await cog.CustomCommands.cc_cooldown.callback(subject, ctx, "map", 30, per="guild")
+            self.assertEqual(await store.get(100, "map"), replacement)
+
     async def test_create_and_cooldown_validation_use_concise_copy(self):
         subject = object.__new__(cog.CustomCommands)
         subject.bot = types.SimpleNamespace(all_commands={"hello": object()})
@@ -1463,6 +1487,38 @@ class CustomCommandsRawTests(unittest.IsolatedAsyncioTestCase):
 
 
 class CustomCommandsDeleteViewTests(unittest.IsolatedAsyncioTestCase):
+    async def test_old_delete_button_cannot_remove_a_recreated_command(self):
+        with TemporaryDirectory() as directory:
+            subject = object.__new__(cog.CustomCommands)
+            subject.bot = types.SimpleNamespace()
+            subject.catalog = cog.CustomCommandCatalog(Path(directory) / "commands.sqlite")
+            subject._log_moderation_action = mock.AsyncMock()
+            await subject.catalog.initialize()
+            values = {
+                "guild_id": 100, "name": "map", "author_id": 200, "author_name": "Moderator",
+                "responses": (cog.ResponseDraft("atlas"),),
+            }
+            original = await subject.catalog.create(**values)
+            ctx = types.SimpleNamespace(
+                bot=subject.bot, guild=types.SimpleNamespace(id=100),
+                author=types.SimpleNamespace(id=200), send=mock.AsyncMock(),
+            )
+            await cog.CustomCommands.cc_delete.callback(subject, ctx, "map")
+            prompt = ctx.send.await_args.kwargs["view"]
+            await subject.catalog.delete(expected=original)
+            replacement = await subject.catalog.create(**values, created_at=original.created_at)
+            click = types.SimpleNamespace(
+                client=subject.bot, guild=ctx.guild, user=ctx.author,
+                response=types.SimpleNamespace(defer=mock.AsyncMock()),
+                followup=types.SimpleNamespace(send=mock.AsyncMock()),
+            )
+            await prompt.children[0].callback(click)
+            click.followup.send.assert_awaited_once_with(
+                "This command changed after the prompt opened, start again", ephemeral=True,
+            )
+            subject._log_moderation_action.assert_not_awaited()
+            self.assertEqual(await subject.catalog.get(100, "map"), replacement)
+
     async def test_confirmed_delete_replaces_prompt_with_compact_result(self):
         subject = object.__new__(cog.CustomCommands)
         subject.bot = types.SimpleNamespace()

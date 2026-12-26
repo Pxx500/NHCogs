@@ -6740,7 +6740,7 @@ class NHMisc(commands.Cog):
                 discord_text('nhmisc_activity.history_retention_must_be_1_0_or')
             )
 
-        cutoff = self._history_retention_cutoff(days)
+        cutoff = self._history_retention_cutoff(days, self._utc_today())
         summary_rows = top_rows = channel_rows = 0
         if cutoff is not None:
             (
@@ -8047,31 +8047,37 @@ class NHMisc(commands.Cog):
     async def _close_stale_activity_days_for_all_guilds(self, send_reports: bool) -> None:
         for guild in approved_guilds(self.bot):
             await self._activity_store.begin_emoji_tracking(guild.id, self._utc_today())
-            await self._close_stale_activity_days_for_guild(guild, send_reports=send_reports)
-            await self._activity_store.prune_emoji_history(guild.id, self._utc_today())
+            await self._close_stale_activity_days_for_guild(
+                guild, send_reports=send_reports, prune_when_idle=True
+            )
 
     async def _close_stale_activity_days_for_guild(
-        self, guild: discord.Guild, send_reports: bool
+        self, guild: discord.Guild, send_reports: bool, *, prune_when_idle: bool = False
     ) -> None:
         today = self._utc_today()
         summaries = await self._activity_store.close_stale_days(
             guild.id, today, guild.member_count or 0
         )
-        if not summaries:
+        if not summaries and not prune_when_idle:
             return
 
         config = await self.config.guild(guild).all()
-        channel = self._support.get_log_channel(guild, config["activity_channel"])
-        for summary in summaries:
-            if send_reports and channel is not None:
-                await self._send_activity_summary(channel, summary)
-            await self._apply_activity_history_retention(
-                guild.id, int(config["activity_history_retention_days"]), summary.date_utc
-            )
+        if summaries and send_reports:
+            channel = self._support.get_log_channel(guild, config["activity_channel"])
+            if channel is not None:
+                for summary in summaries:
+                    await self._send_activity_summary(channel, summary)
 
-        await self._apply_activity_detail_retention(
-            guild.id, int(config["activity_detail_retention_days"])
+        history_cutoff = self._history_retention_cutoff(
+            int(config["activity_history_retention_days"]), today
         )
+        if history_cutoff is not None:
+            await self._activity_store.prune_history_rows_older_than(guild.id, history_cutoff)
+        detail_days = int(config["activity_detail_retention_days"])
+        if detail_days >= 1:
+            await self._activity_store.prune_detail_rows_older_than(
+                guild.id, today - timedelta(days=detail_days - 1)
+            )
         await self._activity_store.prune_emoji_history(guild.id, today)
 
     async def _send_activity_summary(
@@ -8118,23 +8124,6 @@ class NHMisc(commands.Cog):
             "window_end": captured_at.isoformat(),
             "captured_at": captured_at.isoformat(),
         }
-
-    async def _apply_activity_detail_retention(self, guild_id: int, days: int) -> None:
-        if days < 1:
-            return
-        cutoff = self._utc_today() - timedelta(days=days - 1)
-        await self._activity_store.prune_detail_rows_older_than(guild_id, cutoff)
-
-    async def _apply_activity_history_retention(
-        self, guild_id: int, days: int, closed_date: date
-    ) -> None:
-        if days == -1:
-            return
-        if days == 0:
-            await self._activity_store.delete_history_for_date(guild_id, closed_date)
-            return
-        cutoff = self._utc_today() - timedelta(days=days)
-        await self._activity_store.prune_history_rows_older_than(guild_id, cutoff)
 
     async def _require_manage_guild(self, ctx: commands.Context) -> None:
         await self._check_manage_guild(ctx.author)
@@ -8582,12 +8571,13 @@ class NHMisc(commands.Cog):
     def _utc_today(self) -> date:
         return datetime.now(timezone.utc).date()
 
-    def _history_retention_cutoff(self, days: int) -> date | None:
+    @staticmethod
+    def _history_retention_cutoff(days: int, today: date) -> date | None:
         if days == -1:
             return None
         if days == 0:
-            return self._utc_today() + timedelta(days=1)
-        return self._utc_today() - timedelta(days=days)
+            return today + timedelta(days=1)
+        return today - timedelta(days=days)
 
     async def _cap_detail_days(self, guild: discord.Guild, days: int) -> int:
         config = await self.config.guild(guild).all()

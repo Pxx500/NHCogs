@@ -72,6 +72,12 @@ class SanctionRejected(commands.UserFeedbackCheckFailure):
     """The operation was refused before any sanction took effect."""
 
 
+def require_ban_deadline_permissions(guild):
+    permissions = guild.me.guild_permissions
+    if not permissions.ban_members or not permissions.view_audit_log:
+        raise SanctionRejected(text("ban_deadline_permissions"))
+
+
 def _joined_at(member):
     joined = getattr(member, "joined_at", None)
     return joined.timestamp() if joined else None
@@ -257,13 +263,18 @@ class Sanctions:
         if row is None or row["state"] == "failed":
             return None
         if row["state"] == "done" and row["target_id"] == target_id:
-            return row["case_number"]
+            return row["case_number"], row["action"]
         raise SanctionUnconfirmed(text("unconfirmed"))
 
-    async def execute(
+    async def execute(self, **request) -> int:
+        number, _ = await self.execute_with_action(**request)
+        return number
+
+    async def execute_with_action(
         self, *, guild, target, actor, action, request_id, reason=None, expires_at=None,
         days=0, points=None, group_key=None, authorized=None,
-    ):
+    ) -> tuple[int, str]:
+        """Return the case number and the action actually recorded, including on replay."""
         if not self.enabled(guild.id):
             raise commands.UserFeedbackCheckFailure(text("not_ready"))
         async with self.lock(guild.id, target.id):
@@ -278,9 +289,9 @@ class Sanctions:
             decision = Decision(guild.id, request_id, target.id, actor.id, action, time(), reason, expires_at, points,
                                 group_key=group_key)
             if action == "warning":
-                return await self.commit(guild, replace(decision, points=points or 0))
+                return await self.commit(guild, replace(decision, points=points or 0)), action
             if action == "kick":
-                return await self._enforce(guild, target, decision, days)
+                return await self._enforce(guild, target, decision, days), action
             return await self._apply_sanction(guild, target, decision, days)
 
     async def _apply_sanction(self, guild, target, decision, days):
@@ -302,15 +313,9 @@ class Sanctions:
             elif action != "unban":
                 raise commands.UserFeedbackCheckFailure(text("no_active"))
         elif current:
-            if (action == "ban" and current["expires_at"] is not None
-                    and not decision.request_id.startswith("report:")):
-                return await self.commit(guild, replace(
-                    decision, action="duration", case_number=current["case_number"],
-                    expected_revision=current["revision"], expires_at=None,
-                ))
-            if action == "ban" and decision.request_id.startswith("honeypot:"):
-                return await asyncio.to_thread(self.ledger.link_existing_ban, decision, current)
-            raise SanctionRejected(text("already_active"))
+            return await self._repeat_sanction(guild, decision, current)
+        if action in BAN_SCOPE and decision.expires_at is not None:
+            require_ban_deadline_permissions(guild)
         if scope in ROLE_KEYS:
             role_id = current["role_id"] if current else None
             if not role_id:
@@ -322,8 +327,21 @@ class Sanctions:
                 # A cached member can lag behind a preceding add_roles call
                 target = await for_bot(self.cog.bot).run(Priority.ENFORCEMENT, guild.fetch_member, target.id)
                 if target.get_role(role_id) is None:
-                    return await self.commit(guild, decision)
-        return await self._enforce(guild, target, decision, days)
+                    return await self.commit(guild, decision), action
+        return await self._enforce(guild, target, decision, days), action
+
+    async def _repeat_sanction(self, guild, decision, current):
+        action = decision.action
+        if (action == "ban" and current["expires_at"] is not None
+                and not decision.request_id.startswith("report:")):
+            decision = replace(
+                decision, action="duration", case_number=current["case_number"],
+                expected_revision=current["revision"], expires_at=None, group_key=None,
+            )
+            return await self.commit(guild, decision), decision.action
+        if action == "ban" and decision.request_id.startswith("honeypot:"):
+            return await asyncio.to_thread(self.ledger.link_existing_ban, decision, current), action
+        raise SanctionRejected(text("already_active"))
 
     @staticmethod
     def _enforcement_request(guild, target, decision, days):
@@ -446,6 +464,8 @@ class Sanctions:
                 if current["action"] not in (*BAN_SCOPE, "smute"):
                     raise commands.UserFeedbackCheckFailure(text("duration_scope"))
                 expires = revised_expiry(current, duration, time(), ctx.clean_prefix)
+                if current["action"] in BAN_SCOPE and expires is not None:
+                    require_ban_deadline_permissions(ctx.guild)
             elif current["action"] != "warning":
                 raise commands.UserFeedbackCheckFailure(text("not_warning"))
             decision = Decision(
@@ -568,12 +588,17 @@ class Sanctions:
     async def _verify_ban(self, guild, target, current):
         if not await self._is_banned(guild, target):
             return False
+        if not guild.me.guild_permissions.view_audit_log:
+            raise SanctionUnconfirmed(text("ban_expiry_audit"))
         # A re-ban can replace an old timer while the bot is disconnected
         start = datetime.fromtimestamp(current["started_at"], timezone.utc)
-        entries = guild.audit_logs(action=discord.AuditLogAction.unban, after=start, limit=None)
-        async for page in self.cog._history_pages(guild, "audit-log", entries):
-            if any(getattr(entry.target, "id", None) == target.id for entry in page):
-                raise SanctionUnconfirmed(text("superseded"))
+        try:
+            entries = guild.audit_logs(action=discord.AuditLogAction.unban, after=start, limit=None)
+            async for page in self.cog._history_pages(guild, "audit-log", entries):
+                if any(getattr(entry.target, "id", None) == target.id for entry in page):
+                    raise SanctionUnconfirmed(text("superseded"))
+        except discord.Forbidden as error:
+            raise SanctionUnconfirmed(text("ban_expiry_audit")) from error
         return True
 
     async def expire(self, guild, row):

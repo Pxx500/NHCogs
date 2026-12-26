@@ -149,6 +149,82 @@ class ReviewProgressSyncTests(unittest.IsolatedAsyncioTestCase):
             )
         )
 
+    async def test_conflicting_assignee_on_later_page_keeps_review_for_retry(self):
+        gh = self.mods.github_app
+        for index in range(101):
+            self.add_event("head_ref_force_pushed", 0, f"f{index}")
+        await self.poll(2)
+        before = await self.store.get_pr_sync_state(1, 77, 99)
+        self.assertEqual(before.timeline_page, 2)
+
+        self.client.bump_pr(updated_at=at(6))
+        self.add_event("unassigned", 4, "u1")
+        self.client.timeline.append(
+            gh.TimelineEvent("reviewed", gh.GitHubUser(802, "DevB"), at(5), "r1", "approved")
+        )
+        self.clock[0] = at(7)
+        self.assertFalse(await self.sync.poll_active_tickets_once())
+        self.assertEqual(await self.store.get_pr_sync_state(1, 77, 99), before)
+        self.client.bump_pr(assignees=(), updated_at=at(8))
+        await self.poll(9)
+        self.assertEqual((await self.store.get_ticket(self.ticket_id)).assignee_id, 102)
+        await self.sync.drain_outbox_once()
+        self.assertEqual(self.client.calls.count(("add_assignee", "DevB")), 1)
+
+    async def test_removal_ends_claim_before_another_approval_and_reassignment(self):
+        gh = self.mods.github_app
+        self.add_event("unassigned", 4, "u1")
+        self.client.timeline.append(
+            gh.TimelineEvent("reviewed", gh.GitHubUser(802, "DevB"), at(5), "r1", "approved")
+        )
+        self.add_event("assigned", 5, "a1")
+        self.client.bump_pr(title="Updated title", updated_at=at(6))
+        await self.poll(7)
+        self.assertEqual((await self.store.get_ticket(self.ticket_id)).assignee_id, 102)
+        await self.sync.drain_outbox_once()
+        await self.poll(8)
+        self.assertEqual((await self.store.get_ticket(self.ticket_id)).assignee_id, 102)
+        self.assertEqual(self.client.calls.count(("add_assignee", "DevB")), 1)
+
+    async def test_seen_removal_does_not_end_the_new_claim_in_the_same_second(self):
+        self.add_event("unassigned", 4, "u1")
+        self.add_event("assigned", 4, "a1")
+        await self.poll(4)
+        reclaimed = await self.store.get_ticket(self.ticket_id)
+        self.assertEqual(reclaimed.assignee_id, 101)
+        self.assertEqual(reclaimed.updated_at, at(4))
+
+        self.add_event("reviewed", 5, "r1", review_state="commented")
+        await self.poll(6)
+        current = await self.store.get_ticket(self.ticket_id)
+        self.assertEqual(current.transition_version, reclaimed.transition_version)
+
+    async def test_unassignment_after_approval_in_one_poll_keeps_ticket_open(self):
+        self.client.calls.clear()
+        self.add_event("reviewed", 5, "r1", review_state="approved")
+        self.add_event("unassigned", 6, "u1")
+        self.client.bump_pr(assignees=())
+        await self.poll(7)
+        await self.sync.drain_outbox_once()
+        await self.poll(8)
+        ticket = await self.store.get_ticket(self.ticket_id)
+        self.assertIs(ticket.state, self.mods.models.TicketState.OPEN)
+        self.assertIsNone(ticket.assignee_id)
+        self.assertNotIn(("add_assignee", "DevA"), self.client.calls)
+
+    async def test_review_after_unassignment_in_one_poll_claims_ticket_again(self):
+        self.client.calls.clear()
+        self.add_event("unassigned", 5, "u1")
+        self.add_event("reviewed", 6, "r1", review_state="changes_requested")
+        self.client.bump_pr(assignees=())
+        await self.poll(7)
+        await self.sync.drain_outbox_once()
+        await self.poll(8)
+        ticket = await self.store.get_ticket(self.ticket_id)
+        self.assertIs(ticket.state, self.mods.models.TicketState.CLAIMED)
+        self.assertEqual(ticket.assignee_id, 101)
+        self.assertEqual(self.client.calls.count(("add_assignee", "DevA")), 1)
+
     async def test_push_keeps_the_status_until_the_author_requests_another_review(self):
         status = self.mods.models.ReviewStatus
         self.add_event("reviewed", 5, "r1", review_state="changes_requested")
@@ -334,6 +410,31 @@ class ReviewProgressSyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs((await self.poll(11)).status, status.REREVIEW_REQUESTED)
         self.assertEqual(len(self.pings), 1)
 
+    async def test_failed_rereview_suppresses_push_until_retry_succeeds(self):
+        self.add_event("reviewed", 5, "r1", review_state="changes_requested")
+        await self.poll(5)
+        self.client.push("sha2", at(10))
+        self.add_event("review_requested", 10, "q1")
+        send = self.sync._send_activity_ping
+        attempts = []
+
+        async def fail_first(thread_id, target_id, content):
+            attempts.append(content)
+            if len(attempts) == 1:
+                raise RuntimeError("controlled re-review failure")
+            await send(thread_id, target_id, content)
+
+        self.sync._send_activity_ping = fail_first
+        with self.assertLogs(self.mods.github_sync.log, level="ERROR"):
+            self.assertTrue((await self.poll(10)).rereview_ping_pending)
+        self.assertEqual(self.pings, [])
+        self.assertEqual((await self.store.get_pr_sync_state(1, 77, 99)).last_head_sha, "sha2")
+        self.assertFalse((await self.poll(11)).rereview_ping_pending)
+        await self.poll(12)
+        self.assertEqual(len(attempts), 2)
+        self.assertIn("requested again", attempts[0])
+        self.assertEqual(self.pings, [(101, attempts[0])])
+
     async def test_requests_older_than_the_claim_do_not_ping(self):
         actor = self.mods.coordinator.TicketActor(101, True, False)
         self.add_event("reviewed", 5, "r1", review_state="changes_requested")
@@ -407,6 +508,27 @@ class ReviewProgressSyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(progress.history_read)
         self.assertEqual(progress.event_id, "r1")
         self.assertEqual((await self.store.get_ticket(self.ticket_id)).team_ids, (50,))
+
+    async def test_discovery_does_not_apply_a_timeline_to_a_replacement_ticket(self):
+        read_timeline = self.client.list_issue_timeline
+
+        async def replace_during_fetch(*args):
+            await self.coordinator.finish_from_github(self.ticket_id)
+            self.client.bump_pr(assignees=())
+            created = await self.coordinator.create_ticket_from_github(
+                1, self.client.snapshot, author_id=None, teams=()
+            )
+            self.assertTrue(created.success)
+            return await read_timeline(*args)
+
+        self.client.list_issue_timeline = replace_during_fetch
+        await self.sync._baseline_discovered_ticket(1, self.client.snapshot)
+        replacement = await self.store.get_active_ticket_by_pr(1, 77, 99)
+        self.assertNotEqual(replacement.ticket_id, self.ticket_id)
+        self.assertIs(replacement.state, self.mods.models.TicketState.OPEN)
+        state = await self.store.get_pr_sync_state(1, 77, 99)
+        self.assertEqual(state.pr_etag, self.client.snapshot.etag)
+        self.assertFalse(state.initial_reviews_checked)
 
     async def test_discovery_finds_the_review_of_an_existing_assignee(self):
         await self.coordinator.finish_from_github(self.ticket_id)
@@ -646,7 +768,9 @@ class ReviewProgressSyncTests(unittest.IsolatedAsyncioTestCase):
     async def test_report_is_retried_when_the_saved_etag_already_matches(self):
         await self.request((900, "Stranger"))
         state = await self.store.get_pr_sync_state(1, 77, 99)
-        await self.store.save_pr_sync_state(replace(state, pr_etag=self.client.snapshot.etag))
+        await self.store.save_pr_sync_state(
+            replace(state, pr_etag=self.client.snapshot.etag), ticket_id=self.ticket_id
+        )
         self.add_event("labeled", 3, "l1")
         self.fail_pings = True
         await self.poll(3)

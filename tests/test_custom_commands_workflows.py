@@ -6,6 +6,7 @@ import sys
 import types
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import mock
 
@@ -1043,6 +1044,45 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
         thread.delete.assert_awaited_once()
         self.assertTrue(session.finished)
 
+    async def test_old_editor_cannot_replace_a_recreated_command(self):
+        with TemporaryDirectory() as directory:
+            store = catalog.CustomCommandCatalog(Path(directory) / "commands.sqlite")
+            await store.initialize()
+            values = {
+                "guild_id": 100, "name": "hello", "author_id": 200, "author_name": "Moderator",
+                "responses": (catalog.ResponseDraft("hello"),),
+            }
+            original = await store.create(**values)
+            draft = workflows.WorkflowDraft.from_command(original)
+            draft.remove_response(0)
+            draft.add_response("edited")
+            manager = SimpleNamespace(
+                bot=SimpleNamespace(), catalog=store, support=editor_log_support(),
+                session_timeout_seconds=60, remove=mock.Mock(),
+            )
+            thread = SimpleNamespace(
+                id=10, guild=SimpleNamespace(id=100, filesize_limit=10_485_760),
+                delete=mock.AsyncMock(), edit=mock.AsyncMock(),
+            )
+            session = workflows.WorkflowSession(
+                manager, thread=thread, opener=SimpleNamespace(id=200), draft=draft,
+            )
+            self.addAsyncCleanup(session.finish, "Closed")
+            await store.delete(expected=original)
+            replacement = await store.create(**values, created_at=original.created_at)
+            click = SimpleNamespace(
+                client=manager.bot, response=SimpleNamespace(defer=mock.AsyncMock()),
+                followup=SimpleNamespace(send=mock.AsyncMock()),
+            )
+            save = next(item for item in session.view.children if getattr(item, "label", None) == "Save")
+            await save.callback(click)
+            click.followup.send.assert_awaited_once_with(
+                "This command changed after you opened this session, start a new edit session",
+                ephemeral=True,
+            )
+            thread.delete.assert_not_awaited()
+            self.assertEqual(await store.get(100, "hello"), replacement)
+
     async def test_edit_cannot_save_twice_or_cancel_while_the_write_is_pending(self):
         writing = asyncio.Event()
         release_write = asyncio.Event()
@@ -1067,7 +1107,8 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
             thread=thread,
             opener=SimpleNamespace(id=200),
             draft=workflows.WorkflowDraft(
-                "hello", responses=[catalog.ResponseDraft("new response")], expected_revision=2,
+                "hello", responses=[catalog.ResponseDraft("new response")],
+                expected=SimpleNamespace(revision=2),
             ),
         )
         controls = {item.label: item for item in session.view.children if hasattr(item, "label")}
@@ -1083,7 +1124,7 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
             await saving
 
         manager.catalog.edit.assert_awaited_once()
-        self.assertEqual(manager.catalog.edit.await_args.kwargs["expected_revision"], 2)
+        self.assertIs(manager.catalog.edit.await_args.kwargs["expected"], session.draft.expected)
         thread.delete.assert_awaited_once()
 
     async def test_post_commit_discord_failures_keep_a_closed_thread_and_one_catalog_write(self):
@@ -1254,7 +1295,10 @@ class WorkflowSessionTests(unittest.IsolatedAsyncioTestCase):
             send=mock.AsyncMock(),
         )
 
-        await manager.open(ctx, workflows.WorkflowDraft("hello", responses=[catalog.ResponseDraft("stored response")], expected_revision=2))
+        await manager.open(ctx, workflows.WorkflowDraft(
+            "hello", responses=[catalog.ResponseDraft("stored response")],
+            expected=SimpleNamespace(revision=2),
+        ))
         self.addAsyncCleanup(manager.close_all)
 
         ctx.message.create_thread.assert_awaited_once_with(

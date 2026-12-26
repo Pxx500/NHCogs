@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import mock
 
-from tests.detection_case_fixtures import capture_attachment, publish_primary
+from tests.detection_case_fixtures import capture_attachment, publish_primary, write_case_image
 from tests.harness import (
     CaseExpiryTestCase,
     _async_noop,
@@ -757,6 +757,31 @@ class CaseLifecycleTests(CaseExpiryTestCase):
                 self.assertFalse(evidence.exists())
                 self.assertEqual(completed.operations, ())
 
+    async def test_unreadable_sample_leaves_resolution_open_for_ignore(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
+            cog = honeypot.Honeypot(_Bot(), _operational_support())
+            cog.config = self._config({"mute_role": None})
+            cog._case_review_rerender = mock.AsyncMock()
+            cog._case_store.initialize()
+            attachment = honeypot.NewAttachment(0, "proof.png", 4, "image/png", None, None, "url")
+            appended = cog._case_store.append_message(
+                honeypot.NewMessage(10, 20, 30, 40, "evidence", datetime.now(timezone.utc), None, (attachment,)),
+                (),
+            )
+            case_id = appended.case.case_id
+            path = cog._detection_case_files_path / "10" / case_id / "proof.png"
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"oops")
+            self.assertTrue(capture_attachment(cog._case_store, case_id, 1, 0, path))
+            with self.assertRaisesRegex(ValueError, "Ignore"):
+                await cog.resolve_detection_case(case_id, "images:tp", moderator_id=99)
+            snapshot = cog._case_store.get_case(case_id)
+            self.assertEqual(snapshot.case.status.value, "pending")
+            self.assertIsNone(snapshot.attachments[0].learning_decision)
+            self.assertTrue(path.exists())
+            self.assertTrue(await cog.resolve_detection_case(case_id, "images:ignore", moderator_id=99))
+            self.assertFalse(path.exists())
+
     async def test_evidence_cleanup_treats_already_missing_sample_as_removed(self):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
@@ -798,9 +823,10 @@ class CaseLifecycleTests(CaseExpiryTestCase):
                     )
                 )
                 cog._case_review_rerender = mock.AsyncMock()
-                cog._imagescan_add_file_sample = mock.AsyncMock(
-                    return_value=("error", None)
-                )
+                write_case_image(cog._detection_case_files_path, 10, appended.case.case_id, "1/proof.png")
+                await cog._case_review_service.apply_bulk(appended.case.case_id, "tp", 99)
+                missing.unlink()
+                honeypot.imagescan.SampleBatch.add_file = mock.AsyncMock()
 
                 await cog.resolve_detection_case(
                     appended.case.case_id, "images:tp", moderator_id=99
@@ -811,7 +837,7 @@ class CaseLifecycleTests(CaseExpiryTestCase):
                 self.assertEqual(snapshot.messages, ())
                 self.assertEqual(snapshot.attachments, ())
                 self.assertEqual(snapshot.operations, ())
-                cog._imagescan_add_file_sample.assert_not_awaited()
+                honeypot.imagescan.SampleBatch.add_file.assert_not_awaited()
 
     async def test_evidence_cleanup_refuses_path_outside_case_root(self):
         with TemporaryDirectory() as directory:

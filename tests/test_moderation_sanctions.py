@@ -36,7 +36,7 @@ class SanctionTests(IsolatedAsyncioTestCase):
         await self.history.initialize()
         self.actor = NS(id=21, top_role=5)
         self.target = NS(id=42, top_role=3, roles=[], add_roles=AsyncMock(), remove_roles=AsyncMock())
-        self.me = NS(id=99, top_role=10)
+        self.me = NS(id=99, top_role=10, guild_permissions=NS(ban_members=True, view_audit_log=True))
         self.role = NS(id=52, is_assignable=lambda: True)
         self.guild = NS(
             id=10, unavailable=False, me=self.me, owner_id=20,
@@ -570,6 +570,53 @@ class SanctionTests(IsolatedAsyncioTestCase):
         self.guild.unban.assert_not_awaited()
         self.assertFalse(self.service.ledger.due())
 
+    async def test_expiry_reports_missing_audit_access_and_retries_without_lifting_early(self):
+        await self.execute("tempban", "first", expires_at=time() - 1)
+        row, = self.service.ledger.due()
+        self.me.guild_permissions.view_audit_log = False
+        self.bot.wait_until_red_ready = AsyncMock()
+        self.service._recover_guild = AsyncMock()
+        self.service._wake.wait = AsyncMock(side_effect=asyncio.CancelledError)
+        with self.assertRaises(asyncio.CancelledError):
+            await self.service.run()
+        self.cog._report_background_error.assert_awaited_once()
+        guild, action, error = self.cog._report_background_error.await_args.args
+        self.assertEqual((guild, action), (self.guild, "expire moderation case"))
+        self.assertIn("View Audit Log", str(error))
+        self.assertEqual(self.service.ledger.due(), [row])
+        self.guild.unban.assert_not_awaited()
+
+        self.me.guild_permissions.view_audit_log = True
+        denied = True
+
+        async def audits(**kwargs):
+            if denied:
+                raise self.module.discord.Forbidden()
+            yield NS(target=NS(id=43))
+
+        self.guild.audit_logs = audits
+        with patch.object(self.module.discord, "AuditLogAction", create=True, new=NS(unban=1)):
+            with self.assertRaisesRegex(self.service.Unconfirmed, "View Audit Log"):
+                await self.service.expire(self.guild, row)
+            self.guild.unban.assert_not_awaited()
+            self.assertEqual(self.service.ledger.due(), [row])
+            denied = False
+            await self.service.expire(self.guild, row)
+            await self.service.expire(self.guild, row)
+        self.guild.unban.assert_awaited_once()
+        self.assertFalse(self.service.ledger.due())
+
+    async def test_absent_ban_can_expire_without_audit_access(self):
+        await self.execute("tempban", "first", expires_at=time() - 1)
+        row, = self.service.ledger.due()
+        self.me.guild_permissions.view_audit_log = False
+        missing = self.module.discord.NotFound()
+        missing.code = 10026
+        self.guild.fetch_ban.side_effect = missing
+        await self.service.expire(self.guild, row)
+        self.guild.unban.assert_not_awaited()
+        self.assertFalse(self.service.ledger.due())
+
     async def test_unban_during_disconnect_blocks_automatic_unban(self):
         await self.execute("tempban", "first", expires_at=time() - 1)
         row, = self.service.ledger.due()
@@ -600,6 +647,7 @@ class SanctionTests(IsolatedAsyncioTestCase):
         day = 86400
         now = time()
         for index, action in enumerate(("ban", "smute")):
+            self.me.guild_permissions.view_audit_log = action == "ban"
             await self.service.observe(
                 self.guild, target_id=42, action=action, request_id=action, occurred_at=now - 8 * day,
             )

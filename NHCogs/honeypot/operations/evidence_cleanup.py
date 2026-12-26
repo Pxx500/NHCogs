@@ -6,34 +6,13 @@ import asyncio
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from ..case_review import is_persisted_image_attachment
+from ..case_review import contained_case_evidence_root, is_persisted_image_attachment
 from ..detection_cases import OperationType
+from ..imagescan import SampleBatch
 from .context import OperationContext, OperationOutcome
 
 if TYPE_CHECKING:
     from ..honeypot import Honeypot
-
-
-def _contained_case_evidence_root(cog: Honeypot, context: OperationContext) -> Path:
-    """Resolve the case evidence directory and prove nothing escapes it."""
-    from ..honeypot import case_evidence_root
-
-    snapshot = context.snapshot
-    case_root = case_evidence_root(
-        cog._detection_case_files_path,
-        snapshot.case.guild_id,
-        context.operation.case_id,
-    ).resolve()
-    evidence_root = cog._detection_case_files_path.resolve()
-    if not case_root.is_relative_to(evidence_root):
-        raise RuntimeError("detection case evidence path escapes storage root")
-    for attachment in snapshot.attachments:
-        if attachment.evidence_path is None:
-            continue
-        path = Path(attachment.evidence_path).resolve()
-        if not path.is_relative_to(case_root):
-            raise RuntimeError("detection case evidence path escapes case root")
-    return case_root
 
 
 def _promotable_evidence_samples(
@@ -62,17 +41,14 @@ async def _promote_reviewed_evidence_samples(
     """Copy moderator-classified image evidence into the learning sample set."""
     snapshot = context.snapshot
     promotable = await asyncio.to_thread(_promotable_evidence_samples, context)
-    for evidence_path, learning_decision in promotable:
-        result, _sample = await cog._imagescan_add_file_sample(
-            snapshot.case.guild_id,
-            evidence_path,
-            learning_decision,
-            snapshot.case.moderator_id,
-        )
-        if result not in {"inserted", "duplicate"}:
-            raise RuntimeError(
-                f"failed to copy detection evidence into learning samples: {result}"
-            )
+    if not promotable:
+        return
+    async with SampleBatch(cog, snapshot.case.guild_id, snapshot.case.moderator_id) as batch:
+        for evidence_path, learning_decision in promotable:
+            await batch.add_file(evidence_path, learning_decision)
+        counts = await batch.publish(require_all=True)
+    if counts["overlap"] or counts["conflict"]:
+        raise RuntimeError("reviewed image samples conflict with the active detector")
 
 
 def _remove_case_evidence_tree(case_root: Path) -> None:
@@ -108,7 +84,9 @@ async def evidence_cleanup_handler(
         and review_update.status.value != "succeeded"
     ):
         raise RuntimeError("terminal review projection is not complete")
-    case_root = await asyncio.to_thread(_contained_case_evidence_root, cog, context)
+    case_root = await asyncio.to_thread(
+        contained_case_evidence_root, cog._detection_case_files_path, snapshot, context.operation.case_id
+    )
     await _promote_reviewed_evidence_samples(cog, context)
     await asyncio.to_thread(_remove_case_evidence_tree, case_root)
     return OperationOutcome()

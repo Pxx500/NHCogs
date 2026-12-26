@@ -111,10 +111,10 @@ class GitHubTicketsStoreCleanupTests(unittest.IsolatedAsyncioTestCase):
         )
         await self.store.decline(removed.ticket_id, 999, self.now)
 
-        deleted = await self.store.delete_tickets_for_channel(10, 30)
+        deleted = await self.store.delete_tickets_for_channel(10, 30, self.now)
 
         self.assertEqual(tuple(ticket.ticket_id for ticket in deleted), (removed.ticket_id,))
-        self.assertEqual(await self.store.delete_tickets_for_channel(10, 30), ())
+        self.assertEqual(await self.store.delete_tickets_for_channel(10, 30, self.now), ())
         self.assertIsNone(await self.store.get_ticket(removed.ticket_id))
         self.assertIsNotNone(await self.store.get_ticket(kept_same_guild.ticket_id))
         self.assertIsNotNone(await self.store.get_ticket(kept_other_guild.ticket_id))

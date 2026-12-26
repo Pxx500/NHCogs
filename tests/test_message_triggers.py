@@ -27,10 +27,36 @@ class TriggerTests(unittest.TestCase):
         self.assertEqual(catalog.forget_channel(12), [saved])
         restored = model.Catalog.from_data(catalog.data())
         self.assertIsNone(restored.winner(13, "mapę złóż"))
-        self.assertEqual(restored.resolve("id:1").channels, ())
+        self.assertEqual(restored.resolve("id:1").channels, (12,))
         with self.assertRaises(ValueError):
             restored.save(saved)
         self.assertEqual(restored.forget_channel(12), [])
+
+    def test_orphaned_rule_keeps_its_scope_across_edits_and_reload(self):
+        model = rules()
+        catalog = model.Catalog()
+        global_rule = catalog.save(model.Rule(name="guide", phrase="map", response="Guide"))
+        for channel, enabled in ((7, True), (8, False)):
+            catalog.save(model.Rule(
+                name=f"local{channel}", phrase="MAP", response="Local",
+                channels=(channel,), enabled=enabled,
+            ))
+            catalog.forget_channel(channel)
+
+        restored = model.Catalog.from_data(catalog.data())
+        updated = restored.save(replace(global_rule, response="New guide"))
+        for channel in (7, 8):
+            local = restored.resolve(f"local{channel}")
+            self.assertFalse(local.enabled)
+            self.assertEqual(local.channels, (channel,))
+            restored.forget_channel(channel)
+            changed = restored.save(replace(local, response="New local"))
+            with self.assertRaisesRegex(ValueError, "already exists"):
+                restored.save(replace(changed, channels=(), enabled=True))
+        self.assertEqual(restored.winner(9, "map"), updated)
+        selected = restored.save(replace(restored.resolve("local8"), channels=(9,), enabled=True))
+        self.assertEqual(restored.winner(9, "map"), selected)
+        self.assertEqual(restored.winner(10, "map"), updated)
 
     def test_local_rule_beats_longer_global_only_inside_shared_filter(self):
         model = rules()

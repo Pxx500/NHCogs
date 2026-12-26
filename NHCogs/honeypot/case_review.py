@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 
 from NHCogs.messages import message as discord_text
 
@@ -14,7 +15,9 @@ from .detection_cases import (
     OPERATION_RESULT_BAN_OUTCOME_UNKNOWN,
     OPERATION_RESULT_CHANNEL_UNAVAILABLE,
     OPERATION_RESULT_KICK_AVOIDANCE_WARNING,
+    OPERATION_RESULT_KICK_MISSING,
     OPERATION_RESULT_KICK_OUTCOME_UNKNOWN,
+    OPERATION_RESULT_KICK_WARNING_PROMPT,
     OPERATION_RESULT_UNSUPPORTED_CHANNEL,
     REVIEW_UPLOAD_LIMIT_ERROR,
     AttachmentKey,
@@ -28,6 +31,13 @@ from .detection_cases import (
     OperationRecord,
     OperationStatus,
     OperationType,
+)
+from .image_detector import (
+    DETECTION_IMAGE_READ_MAX_BYTES,
+    ImageSample,
+    image_hashes_from_bytes,
+    read_sample_file,
+    sample_classes_overlap,
 )
 
 # Discord embed limits. An embed carries at most 25 fields and each field value
@@ -198,11 +208,86 @@ class CaseTimelineProjection:
     case_notes: tuple[str, ...]
 
 
+def case_evidence_root(evidence_root: Path, guild_id: int, case_id: str) -> Path:
+    """Return the canonical storage root for one guild-scoped detection case."""
+    return evidence_root / str(guild_id) / case_id
+
+
+def contained_case_evidence_root(
+    evidence_root: Path, snapshot: CaseSnapshot, case_id: str
+) -> Path:
+    """Check all captured paths before reading or deleting evidence."""
+    case_root = case_evidence_root(evidence_root, snapshot.case.guild_id, case_id).resolve()
+    evidence_root = evidence_root.resolve()
+    if not case_root.is_relative_to(evidence_root):
+        raise RuntimeError("detection case evidence path escapes storage root")
+    for attachment in snapshot.attachments:
+        if attachment.evidence_path is None:
+            continue
+        path = Path(attachment.evidence_path).resolve()
+        if not path.is_relative_to(case_root):
+            raise RuntimeError("detection case evidence path escapes case root")
+    return case_root
+
+
+def validate_review_samples(
+    root: Path, snapshot: CaseSnapshot, decisions: Mapping[AttachmentKey, str]
+) -> None:
+    """Check that the proposed labels can be promoted before they become immutable."""
+    labels = {"true_positive", "false_positive"}
+    new = {
+        item.key for item in snapshot.attachments
+        if item.learning_decision is None and decisions.get(item.key) in labels
+    }
+    if not new:
+        return
+    contained_case_evidence_root(root, snapshot, snapshot.case.case_id)
+    choices = [
+        (item, decisions.get(item.key, item.learning_decision))
+        for item in snapshot.attachments if item.evidence_path and is_persisted_image_attachment(item)
+    ]
+    mixed = labels.issubset({choice for _, choice in choices})
+    samples: dict[str, ImageSample] = {}
+    for item, choice in choices:
+        if choice not in labels or (not mixed and item.key not in new):
+            continue
+        try:
+            data = read_sample_file(Path(item.evidence_path), DETECTION_IMAGE_READ_MAX_BYTES)
+            hashes = image_hashes_from_bytes(data)
+        except (OSError, ValueError, SyntaxError) as error:
+            raise ValueError(discord_text(
+                "honeypot_case_review.summary.unusable_image",
+                message_sequence=item.message_sequence,
+                position=item.position + 1,
+            )) from error
+        digest = hashes["sha256"]
+        if digest in samples and samples[digest].decision != choice:
+            raise ValueError(discord_text("honeypot_case_review.summary.conflicting_images"))
+        samples[digest] = ImageSample(sample_id=digest, decision=choice, **hashes)
+    if sample_classes_overlap(tuple(samples.values())):
+        raise ValueError(discord_text("honeypot_case_review.summary.conflicting_images"))
+
+
 class CaseReviewService:
     """Async public boundary for idempotent persisted moderator decisions."""
 
-    def __init__(self, store: DetectionCaseStore) -> None:
+    def __init__(self, store: DetectionCaseStore, evidence_root: Path) -> None:
         self._store = store
+        self._evidence_root = evidence_root
+
+    async def _save(
+        self, snapshot: CaseSnapshot, decisions: Mapping[AttachmentKey, str], moderator_id: int
+    ) -> CaseSnapshot:
+        await asyncio.to_thread(validate_review_samples, self._evidence_root, snapshot, decisions)
+        await asyncio.to_thread(
+            self._store.apply_attachment_decisions,
+            snapshot.case.case_id,
+            decisions,
+            moderator_id,
+            datetime.now(timezone.utc),
+            reviewed_count=sum(item.learning_decision is not None for item in snapshot.attachments),
+        )
+        return await self._snapshot(snapshot.case.case_id)
 
     async def apply_bulk(
         self,
@@ -229,15 +314,7 @@ class CaseReviewService:
             ):
                 return snapshot
             raise ValueError(discord_text("honeypot_case_review.summary.case_has_no_unresolved_image_evidence"))
-        await asyncio.to_thread(
-            self._store.apply_attachment_decisions,
-            case_id,
-            decisions,
-            moderator_id,
-            datetime.now(timezone.utc),
-        )
-        return await self._snapshot(case_id)
-
+        return await self._save(snapshot, decisions, moderator_id)
 
     async def apply_message(
         self,
@@ -269,14 +346,7 @@ class CaseReviewService:
             ):
                 return snapshot
             raise ValueError(discord_text("honeypot_case_review.summary.message_has_no_unresolved_image_evidence"))
-        await asyncio.to_thread(
-            self._store.apply_attachment_decisions,
-            case_id,
-            decisions,
-            moderator_id,
-            datetime.now(timezone.utc),
-        )
-        return await self._snapshot(case_id)
+        return await self._save(snapshot, decisions, moderator_id)
 
     async def apply_individual(
         self, key: AttachmentKey, action: str, moderator_id: int
@@ -289,14 +359,7 @@ class CaseReviewService:
         if item is None:
             raise ValueError(discord_text("honeypot_case_review.summary.attachment_is_not_captured_image_evidence"))
         validate_image_review_action((item,), action)
-        await asyncio.to_thread(
-            self._store.apply_attachment_decisions,
-            key.case_id,
-            {key: self._decision(action)},
-            moderator_id,
-            datetime.now(timezone.utc),
-        )
-        return await self._snapshot(key.case_id)
+        return await self._save(snapshot, {key: self._decision(action)}, moderator_id)
 
     async def _snapshot(self, case_id: str) -> CaseSnapshot:
         snapshot = await asyncio.to_thread(self._store.get_case, case_id)
@@ -463,6 +526,7 @@ def render_timeline(snapshot: CaseSnapshot) -> CaseTimelineProjection:
                 OperationType.MODERATOR_KICK,
             }
             and operation.status.value in {"failed", "abandoned"}
+            and operation.result != OPERATION_RESULT_KICK_WARNING_PROMPT
         )
     )
     evidence_notes = tuple(
@@ -478,6 +542,7 @@ def _resolution_label(resolution: str) -> str:
     labels = {
         "ignore": discord_text("honeypot_case_review.summary.ignore"),
         "kick": discord_text("honeypot_case_review.summary.kick"),
+        OPERATION_RESULT_KICK_MISSING: discord_text("honeypot_case_review.summary.kick_missing"),
         "ban": discord_text("honeypot_case_review.summary.ban"),
         OPERATION_RESULT_KICK_AVOIDANCE_WARNING: discord_text("honeypot_case_review.summary.kick_avoidance_warning"),
         OPERATION_RESULT_KICK_OUTCOME_UNKNOWN: discord_text("honeypot_case_review.summary.kick_outcome_unknown"),
@@ -546,7 +611,9 @@ def _moderation_state(
         action = moderation.result
         if action is None and moderation_type.startswith("moderator_"):
             action = moderation_type.removeprefix("moderator_")
-        if moderation.result is not None and moderation.result.startswith("planned_"):
+        if moderation.result == OPERATION_RESULT_KICK_WARNING_PROMPT:
+            moderation_status = discord_text("honeypot_case_review.summary.kick_warning_prompt")
+        elif moderation.result is not None and moderation.result.startswith("planned_"):
             moderation_status = (
                 moderation.result.removeprefix("planned_").capitalize()
                 + discord_text("honeypot_case_review.summary.planned_dry_run")
@@ -653,10 +720,14 @@ def _case_resolution_lines(
                 item
                 for item in reversed(moderation_operations)
                 if item.status is OperationStatus.SUCCEEDED
-                and item.result == resolution
+                and (item.result == resolution or (
+                    resolution == "kick" and item.result == OPERATION_RESULT_KICK_MISSING
+                ))
             ),
             None,
         )
+        if operation is not None and operation.result == OPERATION_RESULT_KICK_MISSING:
+            action = OPERATION_RESULT_KICK_MISSING
         action_line = _resolution_label(action)
         if resolution.startswith("planned_"):
             action_line += discord_text("honeypot_case_review.summary.dry_run")
@@ -860,6 +931,7 @@ def render_case(snapshot: CaseSnapshot) -> CaseReviewProjection:
                 OperationType.MODERATOR_KICK,
             }
             and operation.status.value in {"failed", "abandoned"}
+            and operation.result != OPERATION_RESULT_KICK_WARNING_PROMPT
         )
     ) + tuple(
         discord_text("honeypot_case_review.summary.evidence_unavailable_for_message_attachment", message_sequence=attachment.message_sequence, position=attachment.position + 1, filename=attachment.filename)

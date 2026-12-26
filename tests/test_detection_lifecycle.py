@@ -292,6 +292,7 @@ class DetectionPipelineLifecycleTests(unittest.IsolatedAsyncioTestCase):
                     key: value
                     for key, value in EXPECTED_GUILD_DEFAULTS.items()
                     if key not in {
+                        "attachment_patterns",
                         "joinwatch_pending_roles",
                         "joinwatch_pending_role_assignments",
                         "joinwatch_verified_members",

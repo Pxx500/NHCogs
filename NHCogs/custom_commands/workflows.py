@@ -53,7 +53,7 @@ class WorkflowDraft:
     responses: list[ResponseDraft] = field(default_factory=list)
     cooldowns: dict[str, int] = field(default_factory=dict)
     access: AccessRules = field(default_factory=AccessRules)
-    expected_revision: int | None = None
+    expected: CustomCommand | None = None
     pending_replacement: int | None = None
     original: dict | None = None
 
@@ -79,7 +79,7 @@ class WorkflowDraft:
             ],
             cooldowns=dict(command.cooldowns),
             access=command.access,
-            expected_revision=command.revision,
+            expected=command,
         )
         draft.original = {**draft.edit_record(), "revision": command.revision}
         return draft
@@ -891,18 +891,17 @@ class WorkflowSession:
 
     async def _write_draft(self) -> CustomCommand:
         values = {
-            "guild_id": self.thread.guild.id,
-            "name": self.draft.name,
             "responses": tuple(self.draft.responses),
             "cooldowns": self.draft.cooldowns,
             "access": self.draft.access,
         }
-        if self.draft.expected_revision is None:
+        if self.draft.expected is None:
             return await self._manager.catalog.create(
-                **values, author_id=self.opener_id, author_name=self.opener_name,
+                **values, guild_id=self.thread.guild.id, name=self.draft.name,
+                author_id=self.opener_id, author_name=self.opener_name,
             )
         return await self._manager.catalog.edit(
-            **values, expected_revision=self.draft.expected_revision,
+            **values, expected=self.draft.expected,
             editor_id=self.opener_id, editor_name=self.opener_name,
         )
 

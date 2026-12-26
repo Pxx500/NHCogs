@@ -6,6 +6,7 @@ import sqlite3
 import sys
 import types
 import unittest
+from contextlib import closing
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -255,6 +256,32 @@ class TicketCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         current = await self.store.get_ticket(ticket.ticket_id)
         self.assertIsNotNone(current)
         self.assertIsNotNone(await self.store.nearest_deadline())
+
+    async def test_overdue_ping_waits_for_deferred_ticket_edit(self):
+        ticket = await self.create_active()
+        self.now = ticket.next_action_at
+        self.candidates = (self.candidate(),)
+        self.projection.calls.clear()
+        self.projection.errors["edit_ticket"] = RuntimeError("controlled edit failure")
+        await self.store.defer_projection_sync(ticket.ticket_id, ticket.transition_version, self.now)
+
+        self.assertEqual(await self.store.due_ticket_ids(self.now), (ticket.ticket_id,))
+        self.assertFalse((await self.coordinator.process_due(ticket.ticket_id)).success)
+        retry_at = self.now + timedelta(seconds=coordinator_module.PROJECTION_RETRY_SECONDS)
+        self.assertEqual(await self.store.nearest_deadline(), retry_at)
+        self.assertEqual(await self.store.due_ticket_ids(self.now), ())
+        # A callback already queued before the failure must respect the new deadline
+        await self.coordinator.process_due(ticket.ticket_id)
+        self.assertEqual([call[0] for call in self.projection.calls], ["edit_ticket"])
+
+        self.now = retry_at
+        self.projection.errors.clear()
+        self.assertEqual(await self.store.due_ticket_ids(self.now), (ticket.ticket_id,))
+        self.assertTrue((await self.coordinator.process_due(ticket.ticket_id)).success)
+        self.assertEqual(await self.store.nearest_deadline(), ticket.next_action_at)
+        self.assertEqual(await self.store.due_ticket_ids(self.now), (ticket.ticket_id,))
+        self.assertTrue((await self.coordinator.process_due(ticket.ticket_id)).success)
+        self.assertEqual(len(await self.store.list_pings(ticket.ticket_id)), 1)
 
     def request(self, routing_mode=None, direct_target_id=None):
         self._pr_seq += 1
@@ -728,6 +755,30 @@ class TicketCoordinatorTests(unittest.IsolatedAsyncioTestCase):
             expected_response_deadline,
         )
 
+    async def test_lost_ping_response_is_reconciled_without_resending(self):
+        ticket = await self.create_active()
+        self.candidates = (self.candidate(500),)
+        self.now = ticket.next_action_at
+        sent_at = self.now
+        self.projection.ping_error = asyncio.TimeoutError()
+        self.assertFalse((await self.coordinator.process_due(ticket.ticket_id)).success)
+        self.assertEqual(await self.store.list_pings(ticket.ticket_id), ())
+
+        self.projection.ping_error = None
+        self.projection.recovered_ping_at = sent_at
+        self.now = await self.store.nearest_deadline()
+        self.assertGreater(self.now, sent_at)
+        self.assertTrue((await self.coordinator.process_due(ticket.ticket_id)).success)
+        self.assertEqual(
+            [call for call in self.projection.calls if call[0] in ("ping_reviewer", "find_ping")],
+            [
+                ("ping_reviewer", ticket.thread_id, 500, True),
+                ("find_ping", ticket.thread_id, 500, True, sent_at),
+            ],
+        )
+        ping, = await self.store.list_pings(ticket.ticket_id)
+        self.assertEqual((ping.target_user_id, ping.sent_at), (500, sent_at))
+
     async def test_successful_ping_is_not_repeated_after_acknowledgement_failure(self):
         ticket = await self.create_active()
         self.candidates = (self.candidate(500),)
@@ -776,6 +827,83 @@ class TicketCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(ticket.ticket_id, self.coordinator._sent_ping_settlements)
         self.assertIn(ticket.ticket_id, self.coordinator._locally_reserved_pings)
         return await self.store.get_ticket(ticket.ticket_id)
+
+    async def test_channel_deletion_replaces_queued_github_work_with_label_removal(self):
+        ticket = await self.ping_with_failed_acknowledgement()
+        key = (ticket.guild_id, ticket.repository_id, ticket.pr_number)
+        self.assertEqual(key, (10, 77, 1))
+        self.assertIsNotNone(await self.store.get_pr_sync_state(*key))
+        operations = models.GitHubOutboxOperation
+        self.assertEqual(
+            {item.operation for item in await self.store.list_due_outbox(self.now)},
+            {operations.ADD_LABEL, operations.REQUEST_TEAMS},
+        )
+        self.coordinator._wake_outbox = mock.Mock()
+        await self.coordinator.handle_channel_deleted(ticket.guild_id, ticket.channel_id)
+        await self.coordinator.handle_channel_deleted(ticket.guild_id, ticket.channel_id)
+
+        self.coordinator._wake_outbox.assert_called_once_with()
+        self.assertNotIn(ticket.ticket_id, self.coordinator._sent_ping_settlements)
+        self.assertIsNone(await self.store.get_ticket(ticket.ticket_id))
+        self.assertIsNone(await self.store.get_pr_sync_state(*key))
+        removal, = await self.store.list_due_outbox(self.now)
+        self.assertEqual(removal.operation, operations.REMOVE_LABEL)
+        self.assertEqual((removal.guild_id, removal.repository_id, removal.pr_number), key)
+
+    async def test_cancelled_channel_cleanup_still_wakes_label_removal_after_commit(self):
+        ticket = await self.ping_with_failed_acknowledgement()
+        self.coordinator._wake_outbox = mock.Mock()
+        started = asyncio.Event()
+        release = asyncio.Event()
+        delete = self.store.delete_tickets_for_channel
+
+        async def delayed_delete(*args):
+            started.set()
+            await release.wait()
+            return await delete(*args)
+
+        with mock.patch.object(self.store, "delete_tickets_for_channel", side_effect=delayed_delete):
+            cleanup = asyncio.create_task(
+                self.coordinator.handle_channel_deleted(ticket.guild_id, ticket.channel_id)
+            )
+            await started.wait()
+            cleanup.cancel()
+            release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await cleanup
+        self.coordinator._wake_outbox.assert_called_once_with()
+        self.assertNotIn(ticket.ticket_id, self.coordinator._sent_ping_settlements)
+        self.assertIsNone(await self.store.get_ticket(ticket.ticket_id))
+
+    async def test_channel_deletion_rolls_back_github_cleanup_on_failure(self):
+        ticket = await self.create_active()
+        key = (ticket.guild_id, ticket.repository_id, ticket.pr_number)
+        before = await self.store.list_due_outbox(self.now)
+        state = await self.store.get_pr_sync_state(*key)
+        with closing(sqlite3.connect(self.path)) as connection:
+            connection.execute(
+                """CREATE TRIGGER reject_ticket_delete BEFORE DELETE ON tickets
+                   BEGIN SELECT RAISE(ABORT, 'controlled deletion failure'); END"""
+            )
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "controlled deletion failure"):
+            await self.coordinator.handle_channel_deleted(ticket.guild_id, ticket.channel_id)
+        self.assertEqual(await self.store.get_ticket(ticket.ticket_id), ticket)
+        self.assertEqual(await self.store.get_pr_sync_state(*key), state)
+        self.assertEqual(await self.store.list_due_outbox(self.now), before)
+
+    async def test_sync_write_cannot_overwrite_replacement_ticket_for_same_pr(self):
+        request = self.request()
+        self.assertTrue((await self.coordinator.create_ticket(request, self.actor())).success)
+        original, = await self.store.list_active_tickets()
+        key = (original.guild_id, original.repository_id, original.pr_number)
+        stale = await self.store.get_pr_sync_state(*key)
+        await self.coordinator.handle_thread_deleted(original.thread_id)
+        self.now += timedelta(minutes=1)
+        self.assertTrue((await self.coordinator.create_ticket(request, self.actor())).success)
+        current = await self.store.get_pr_sync_state(*key)
+        self.assertEqual(current.updated_at, self.now)
+        await self.store.save_pr_sync_state(stale, ticket_id=original.ticket_id)
+        self.assertEqual(await self.store.get_pr_sync_state(*key), current)
 
     async def test_closing_ticket_clears_cached_ping_even_if_discord_cleanup_fails(self):
         for cleanup_fails in (False, True):

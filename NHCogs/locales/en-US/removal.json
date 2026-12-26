@@ -34,6 +34,7 @@
   "massban_result.none_one": "User not banned",
   "massban_result.none_many": "Users not banned",
   "massban_result.partial": "Banned {succeeded} · Failed {failed}",
+  "massban_converted": "New bans {banned} · Made permanent {converted} · Failed {failed}",
   "massban_failure": "`{user_id}` · {error}",
   "setting.ban_days": "Default ban message cleanup",
   "setting.ban_replies": "Custom ban replies",

@@ -1,12 +1,15 @@
 import asyncio
+import sqlite3
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
 from NHCogs import approved_guilds
+from NHCogs.discord_admission import Priority, for_bot
 from tests.test_forum_autopin import (
     ALLOWED_MENTIONS_NONE,
     FakeConfigRoot,
@@ -20,6 +23,27 @@ from tests.test_forum_autopin import (
 
 
 class OperationalSupportTests(unittest.IsolatedAsyncioTestCase):
+    async def test_gateway_refresh_waits_for_global_limit_as_background_work(self):
+        waiting = asyncio.Event()
+
+        class GlobalLimit(asyncio.Event):
+            async def wait(self):
+                waiting.set()
+                return await super().wait()
+
+        resumed = GlobalLimit()
+        self.bot.http = SimpleNamespace(_global_over=resumed)
+        self.bot.application_info = mock.AsyncMock(return_value=SimpleNamespace(flags=None))
+        gate = for_bot(self.bot)
+        with mock.patch.object(gate, "run", wraps=gate.run) as run:
+            refresh = asyncio.create_task(self.support._refresh_gateway_grants())
+            await asyncio.wait_for(waiting.wait(), timeout=2)
+            self.bot.application_info.assert_not_called()
+            run.assert_awaited_once_with(Priority.BACKGROUND, self.bot.application_info)
+            resumed.set()
+            await asyncio.wait_for(refresh, timeout=2)
+        self.bot.application_info.assert_awaited_once_with()
+
     async def test_fresh_gateway_grants_pause_and_restore_dependent_work(self):
         self.bot.intents = SimpleNamespace(members=True, presences=True, message_content=True)
         flags = SimpleNamespace(
@@ -106,6 +130,42 @@ class OperationalSupportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await reopened.config.guild(self.guild).error_maintainer_id(), 73)
         self.assertEqual(await reopened.operational_errors.active_count(self.guild.id), 1)
         self.assertTrue((self.path / "operational_errors.sqlite").is_file())
+
+    async def test_guild_removal_clears_only_its_shared_reporting_data_after_reopen(self):
+        other = FakeGuild(self.guild.id + 1)
+        self.config.store_for(self.guild)["moderation_log_channel"] = 42
+        self.error_config.store_for(self.guild).update(error_channel=51, error_maintainer_id=73)
+        self.error_config.store_for(other).update(error_channel=52, error_maintainer_id=74)
+        await self.support.cog_load()
+        reporter = self.support.operational_errors
+        with mock.patch.object(reporter, "_publish_alert"):
+            for guild, source in (
+                (self.guild, "NHModeration"), (self.guild, "NHMisc"), (other, "NHMisc")
+            ):
+                await reporter.report(
+                    guild_id=guild.id, source=source, action="sync", error=RuntimeError("failed")
+                )
+        recovered = await reporter.mark_action_recovered(
+            guild_id=self.guild.id, source="NHModeration", action="sync"
+        )
+        self.assertEqual(recovered, 1)
+        self.assertEqual(await reporter.active_count(self.guild.id), 1)
+
+        await self.support.on_guild_remove(self.guild)
+        await self.support.cog_unload()
+        reopened = make_support(self.bot, self.config, self.path, error_config=self.error_config)
+        self.addAsyncCleanup(reopened.cog_unload)
+        await reopened.cog_load()
+
+        self.assertNotIn(self.guild.id, await reopened.config.all_guilds())
+        self.assertIsNone(await self.error_config.guild(self.guild).error_channel())
+        self.assertIsNone(await self.error_config.guild(self.guild).error_maintainer_id())
+        self.assertEqual(await reopened.config.guild(other).error_channel(), 52)
+        self.assertEqual(await reopened.config.guild(other).error_maintainer_id(), 74)
+        self.assertEqual(await reopened.log_config.guild(self.guild).moderation_log_channel(), 42)
+        with closing(sqlite3.connect(self.path / "operational_errors.sqlite")) as db:
+            failures = db.execute("SELECT guild_id, source FROM operational_failures").fetchall()
+        self.assertEqual(failures, [(other.id, "NHMisc")])
 
     def test_uses_the_existing_nhmisc_persistence_identity(self):
         module = sys.modules[nhmisc.OperationalSupport.__module__]

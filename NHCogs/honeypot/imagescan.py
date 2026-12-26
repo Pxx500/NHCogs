@@ -11,10 +11,13 @@ import tempfile
 import typing
 import zipfile
 import zlib
+from collections import Counter
 from contextlib import ExitStack, closing
 from datetime import datetime, timezone
+from hashlib import sha256
 from pathlib import Path
 from time import perf_counter
+from uuid import uuid4
 
 import discord
 from redbot.core import commands
@@ -28,13 +31,14 @@ from NHCogs.storage import finish_thread
 
 from . import detection_runtime
 from .detection_cases import ActionIntent, DetectionSignal
-from .detection_runtime import DETECTION_IMAGE_READ_MAX_BYTES
 from .image_detector import (
-    ImageSample,
+    DETECTION_IMAGE_READ_MAX_BYTES,
     ImageSkippedError,
     image_hashes_from_bytes,
     match_image,
+    read_sample_file,
 )
+from .imagescan_store import StagedSample
 from .settings import (
     BOOL_OPTIONS,
     IMAGE_SCAN_DETECTOR_ACTION_OPTIONS,
@@ -45,6 +49,8 @@ log = logging.getLogger("red.Honeypot")
 
 IMAGE_SCAN_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp", ".gif")
 IMAGE_SCAN_MAX_ATTACHMENTS = 4
+IMAGE_SCAN_ZIP_MAX_IMAGES = 1000
+IMAGE_SCAN_ZIP_MAX_BYTES = 250 * 1024 * 1024
 IMAGE_SCAN_EXPORT_MAX_ZIP_BYTES = 95 * 1024 * 1024
 IMAGE_ATTACHMENT_EXTENSIONS = {
     ".avif",
@@ -182,17 +188,15 @@ async def _init_imagescan_store(cog) -> None:
     await asyncio.to_thread(cog._imagescan_store.initialize)
 
 
-async def _imagescan_load_samples(cog, guild_id: int) -> list[ImageSample]:
+async def _imagescan_model_state(
+    cog, guild_id: int, configured_threshold: int, *, force: bool = False
+) -> dict[str, typing.Any]:
     async with cog._imagescan_db_lock:
-        return await asyncio.to_thread(cog._imagescan_store.load_active, guild_id)
-
-
-async def _imagescan_model_state(cog, guild_id: int, configured_threshold: int) -> dict[str, typing.Any]:
-    async with cog._imagescan_db_lock:
-        return await asyncio.to_thread(
+        return await finish_thread(
             cog._imagescan_store.verify,
             guild_id,
             configured_threshold,
+            force,
         )
 
 
@@ -205,19 +209,6 @@ async def _imagescan_profile(cog, guild_id: int) -> dict[str, int]:
 async def _imagescan_increment_profile(cog, guild_id: int, increments: dict[str, int]) -> None:
     async with cog._imagescan_db_lock:
         await cog._imagescan_store.record_profile(guild_id, increments)
-
-
-async def _imagescan_publish_sample(
-    cog, sample: dict[str, typing.Any], data: bytes, path: Path
-) -> tuple[str, dict[str, typing.Any] | None]:
-    try:
-        await asyncio.to_thread(path.parent.mkdir, parents=True, exist_ok=True)
-        async with cog._imagescan_db_lock:
-            status = await finish_thread(cog._imagescan_store.publish_file_sample, sample, data, path)
-    except (OSError, sqlite3.Error) as exc:
-        log.debug("Failed to publish imagescan sample %s: %r", path, exc)
-        return "error", None
-    return status, sample
 
 
 async def _imagescan_sample_rows(cog, guild_id: int, include_inactive: bool = False) -> list[dict[str, typing.Any]]:
@@ -237,7 +228,7 @@ async def _imagescan_update_sample_file(
     file_size: int,
 ) -> None:
     async with cog._imagescan_db_lock:
-        await asyncio.to_thread(
+        await finish_thread(
             cog._imagescan_store.update_file,
             guild_id,
             sample_id,
@@ -246,147 +237,123 @@ async def _imagescan_update_sample_file(
         )
 
 
-async def _imagescan_delete_sample(cog, guild_id: int, sample_id: str) -> None:
-    async with cog._imagescan_db_lock:
-        await asyncio.to_thread(cog._imagescan_store.delete, guild_id, sample_id)
+class SampleBatch:
+    """Stage files outside the database lock, then validate and publish them together."""
 
+    def __init__(self, cog, guild_id: int, moderator_id: int | None):
+        self._store = cog._imagescan_store
+        self._db_lock = cog._imagescan_db_lock
+        self._directory = cog._imagescan_files_path / str(guild_id) / "samples"
+        self.guild_id = guild_id
+        self.moderator_id = moderator_id
+        self._staged: list[StagedSample] = []
+        self._by_digest: dict[bytes, StagedSample] = {}
+        self._cleanup = ExitStack()
 
-async def _imagescan_deactivate_sample(cog, guild_id: int, sample_id: str) -> None:
-    async with cog._imagescan_db_lock:
-        await asyncio.to_thread(
-            cog._imagescan_store.deactivate,
-            guild_id,
-            sample_id,
+    async def __aenter__(self) -> SampleBatch:
+        return self
+
+    async def __aexit__(self, *exc_info) -> None:
+        await finish_thread(self._cleanup.close)
+
+    def _stage(
+        self,
+        data: bytes,
+        filename: str,
+        decision: str,
+        source: str,
+        origin: typing.Literal["upload", "import"] | tuple[int, int, int],
+    ) -> None:
+        # Reuse the file but let the store classify every decision against the active set
+        key = sha256(data).digest()
+        previous = self._by_digest.get(key)
+        if previous is not None:
+            original, temporary = previous
+            self._staged.append(({**original, "decision": decision}, temporary))
+            return
+        hashes = image_hashes_from_bytes(data)
+        digest = hashes["sha256"]
+        if isinstance(origin, tuple):
+            message_id, channel_id, index = origin
+            folder = str(message_id)
+            sample_id = f"{message_id}-{index}-{digest[:12]}"
+            prefix = f"{index:03d}-"
+        else:
+            message_id = channel_id = None
+            index = 1
+            folder = "uploads" if origin == "upload" else "imports"
+            # Review evidence can recur across guilds or after a sample was retired
+            sample_id = f"import-{uuid4().hex}" if origin == "import" else f"upload-{digest[:24]}"
+            prefix = ""
+        safe_name = _imagescan_safe_filename(filename, index)
+        directory = self._directory / folder
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / f"{prefix}{digest[:12]}-{safe_name}"
+        temporary = directory / f".sample-{uuid4().hex}.tmp"
+        self._cleanup.callback(temporary.unlink, missing_ok=True)
+        temporary.write_bytes(data)
+        sample = {
+            "sample_id": sample_id,
+            "guild_id": str(self.guild_id),
+            "decision": decision,
+            **hashes,
+            "source_message_id": str(message_id) if message_id is not None else None,
+            "source_channel_id": str(channel_id) if channel_id is not None else None,
+            "source_jump_url": source,
+            "file_path": str(path),
+            "file_size_bytes": len(data),
+            "created_at": int(datetime.now(timezone.utc).timestamp()),
+            "moderator_id": str(self.moderator_id) if self.moderator_id is not None else None,
+        }
+        staged = (sample, temporary)
+        self._by_digest[key] = staged
+        self._staged.append(staged)
+
+    async def add_file(self, source_path: Path, decision: str) -> None:
+        data = await finish_thread(read_sample_file, source_path, DETECTION_IMAGE_READ_MAX_BYTES)
+        await finish_thread(
+            self._stage, data, source_path.name, decision, source_path.as_posix(), "import",
         )
 
+    async def add_upload(self, data: bytes, filename: str, source: str) -> bool:
+        try:
+            await finish_thread(
+                self._stage, data, filename, "true_positive", source, "upload",
+            )
+        except Exception:
+            log.debug("Failed to prepare imagescan import item %s", filename, exc_info=True)
+            return False
+        return True
 
-async def _imagescan_add_attachment_sample(
-    cog,
-    guild_id: int,
-    message: discord.Message,
-    attachment: discord.Attachment,
-    index: int,
-    decision: str,
-    moderator_id: int | None,
-) -> tuple[str, dict[str, typing.Any] | None]:
-    try:
-        data = await detection_runtime.read_attachment_bounded(
-            attachment, DETECTION_IMAGE_READ_MAX_BYTES
-        )
-    except (
-        discord.HTTPException,
-        discord.Forbidden,
-        discord.NotFound,
-        OSError,
-        RuntimeError,
-        TypeError,
-        detection_runtime.AttachmentTooLargeError,
-    ) as exc:
-        log.debug("Failed to read imagescan sample attachment %s: %r", attachment.filename, exc)
-        return "error", None
-    try:
-        hashes = await asyncio.to_thread(image_hashes_from_bytes, data)
-    except Exception:
-        log.debug("Failed to hash imagescan sample attachment %s", attachment.filename, exc_info=True)
-        return "error", None
-    sample_id = f"{message.id}-{index}-{hashes['sha256'][:12]}"
-    sample_dir = cog._imagescan_files_path / str(guild_id) / "samples" / str(message.id)
-    filename = _imagescan_safe_filename(attachment.filename, index)
-    path = sample_dir / f"{index:03d}-{hashes['sha256'][:12]}-{filename}"
-    sample = {
-        "sample_id": sample_id,
-        "guild_id": str(guild_id),
-        "decision": decision,
-        "sha256": hashes["sha256"],
-        "phash": hashes["phash"],
-        "dhash": hashes["dhash"],
-        "ahash": hashes["ahash"],
-        "source_message_id": str(message.id),
-        "source_channel_id": str(message.channel.id),
-        "source_jump_url": message.jump_url,
-        "file_path": str(path),
-        "file_size_bytes": len(data),
-        "created_at": int(datetime.now(timezone.utc).timestamp()),
-        "moderator_id": str(moderator_id) if moderator_id is not None else None,
-    }
-    return await _imagescan_publish_sample(cog, sample, data, path)
+    async def add_attachment(
+        self, message: discord.Message, attachment: discord.Attachment, index: int
+    ) -> bool:
+        try:
+            data = await detection_runtime.read_attachment_bounded(
+                attachment, DETECTION_IMAGE_READ_MAX_BYTES
+            )
+            await finish_thread(
+                self._stage, data, attachment.filename, "true_positive", message.jump_url,
+                (message.id, message.channel.id, index),
+            )
+        except Exception:
+            log.debug("Failed to prepare imagescan attachment %s", attachment.filename, exc_info=True)
+            return False
+        return True
 
-
-async def _imagescan_add_file_sample(
-    cog,
-    guild_id: int,
-    source_path: Path,
-    decision: str,
-    moderator_id: int | None,
-) -> tuple[str, dict[str, typing.Any] | None]:
-    try:
-        data = await asyncio.to_thread(source_path.read_bytes)
-    except OSError as exc:
-        log.debug("Failed to read imagescan import file %s: %r", source_path, exc)
-        return "error", None
-    try:
-        hashes = await asyncio.to_thread(image_hashes_from_bytes, data)
-    except Exception:
-        log.debug("Failed to hash imagescan import file %s", source_path, exc_info=True)
-        return "error", None
-    sample_id = f"import-{hashes['sha256'][:24]}"
-    sample_dir = cog._imagescan_files_path / str(guild_id) / "samples" / "imports"
-    filename = _imagescan_safe_filename(source_path.name, 1)
-    path = sample_dir / f"{hashes['sha256'][:12]}-{filename}"
-    sample = {
-        "sample_id": sample_id,
-        "guild_id": str(guild_id),
-        "decision": decision,
-        "sha256": hashes["sha256"],
-        "phash": hashes["phash"],
-        "dhash": hashes["dhash"],
-        "ahash": hashes["ahash"],
-        "source_message_id": None,
-        "source_channel_id": None,
-        "source_jump_url": source_path.as_posix(),
-        "file_path": str(path),
-        "file_size_bytes": len(data),
-        "created_at": int(datetime.now(timezone.utc).timestamp()),
-        "moderator_id": str(moderator_id) if moderator_id is not None else None,
-    }
-    return await _imagescan_publish_sample(cog, sample, data, path)
-
-
-async def _imagescan_add_bytes_sample(
-    cog,
-    guild_id: int,
-    data: bytes,
-    filename: str,
-    source: str,
-    decision: str,
-    moderator_id: int | None,
-) -> tuple[str, dict[str, typing.Any] | None]:
-    try:
-        hashes = await asyncio.to_thread(image_hashes_from_bytes, data)
-    except Exception:
-        log.debug("Failed to hash imagescan import item %s", filename, exc_info=True)
-        return "error", None
-    sample_id = f"upload-{hashes['sha256'][:24]}"
-    sample_dir = cog._imagescan_files_path / str(guild_id) / "samples" / "uploads"
-    safe_filename = _imagescan_safe_filename(filename, 1)
-    path = sample_dir / f"{hashes['sha256'][:12]}-{safe_filename}"
-    sample = {
-        "sample_id": sample_id,
-        "guild_id": str(guild_id),
-        "decision": decision,
-        "sha256": hashes["sha256"],
-        "phash": hashes["phash"],
-        "dhash": hashes["dhash"],
-        "ahash": hashes["ahash"],
-        "source_message_id": None,
-        "source_channel_id": None,
-        "source_jump_url": source,
-        "file_path": str(path),
-        "file_size_bytes": len(data),
-        "created_at": int(datetime.now(timezone.utc).timestamp()),
-        "moderator_id": str(moderator_id) if moderator_id is not None else None,
-    }
-    return await _imagescan_publish_sample(cog, sample, data, path)
+    async def publish(self, *, require_all: bool = False) -> Counter[str]:
+        if not self._staged:
+            return Counter()
+        try:
+            async with self._db_lock:
+                return await finish_thread(
+                    self._store.publish_samples, self.guild_id, self._staged, require_all
+                )
+        except (OSError, sqlite3.Error):
+            if require_all:
+                raise
+            log.debug("Failed to publish imagescan samples", exc_info=True)
+            return Counter(error=len(self._staged))
 
 
 async def _imagescan_export_rows(cog, guild_id: int) -> list[dict[str, typing.Any]]:
@@ -427,6 +394,34 @@ async def _imagescan_create_dump_archives(cog, guild_id: int) -> tuple[Path, lis
         raise
 
 
+def _copy_imagescan_file(
+    source: Path, guild_root: Path, destination: Path, *, sample: bool
+) -> Path | None:
+    try:
+        source = source.resolve()
+        relative = source.relative_to(guild_root)
+    except (OSError, ValueError):
+        return None
+    if (
+        (not sample and relative.is_relative_to("samples"))
+        or source.match(".sample-*.tmp")
+        or source.match(".remove-*.tmp")
+    ):
+        return None
+    target = destination / relative
+    if target.is_file():
+        return target
+    if not source.is_file():
+        return None
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        shutil.copyfile(source, target)
+    except FileNotFoundError:
+        # A moderator can remove a file after the database snapshot
+        return None
+    return target
+
+
 def _build_imagescan_archives(
     root: Path,
     source_files_root: Path,
@@ -436,36 +431,33 @@ def _build_imagescan_archives(
 ) -> list[Path]:
     data_root = root / "data"
     zip_root = root / "zips"
-    files_root = data_root / "files"
+    files_root = data_root / "files" / str(guild_id)
+    source_files_root = source_files_root.resolve()
     zip_root.mkdir()
     with (data_root / "imagescan.jsonl").open("w", encoding="utf-8") as handle:
         for row in rows:
             handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+            for entry in row["files"]:
+                path = Path(entry["path"])
+                if path.parent == source_files_root:
+                    _copy_imagescan_file(path, source_files_root, files_root, sample=False)
     if source_files_root.exists():
-        for source in source_files_root.rglob("*"):
-            if not source.is_file() or not is_imagescan_sample_path_safe(source_files_root, source):
+        # Event directories can include files without database rows. Samples require a snapshot row.
+        for event in source_files_root.iterdir():
+            if event.name == "samples" or not event.is_dir():
                 continue
-            target = files_root / str(guild_id) / source.relative_to(source_files_root)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source, target)
+            for source in event.rglob("*"):
+                _copy_imagescan_file(source, source_files_root, files_root, sample=False)
     with (data_root / "samples.jsonl").open("w", encoding="utf-8") as handle:
         for sample in samples:
             created_at = int(sample["created_at"])
-            source_path = Path(sample["file_path"]) if sample.get("file_path") else None
             archive_path = None
-            if (
-                source_path is not None
-                and source_path.is_file()
-                and is_imagescan_sample_path_safe(source_files_root, source_path)
-            ):
-                try:
-                    relative_path = source_path.resolve().relative_to(
-                        source_files_root.resolve()
-                    )
-                except ValueError:
-                    relative_path = None
-                if relative_path is not None:
-                    archive_path = (Path("files") / str(guild_id) / relative_path).as_posix()
+            if sample.get("file_path"):
+                copied = _copy_imagescan_file(
+                    Path(sample["file_path"]), source_files_root, files_root, sample=True
+                )
+                if copied is not None:
+                    archive_path = copied.relative_to(data_root).as_posix()
             exported = dict(sample)
             exported["created_at_iso"] = datetime.fromtimestamp(
                 created_at, timezone.utc
@@ -500,20 +492,16 @@ async def _initial_image_signal(
             0, image_count - IMAGE_SCAN_MAX_ATTACHMENTS
         ),
     }
-    samples = await cog._imagescan_load_samples(message.guild.id)
-    if not any(sample.decision == "true_positive" for sample in samples):
-        await cog._imagescan_increment_profile(message.guild.id, profile)
-        return None
     state = await cog._imagescan_model_state(
         message.guild.id, guild_settings.imagescan_detector_threshold
     )
-    if not state["valid"]:
+    if not state["valid"] or not state["sample_count_tp"]:
         await cog._imagescan_increment_profile(message.guild.id, profile)
         return None
     matches: list[dict[str, object]] = []
     scans = await cog._scan_image_attachments(
         message,
-        samples,
+        state["samples"],
         int(state["effective_threshold"]),
         limit=IMAGE_SCAN_MAX_ATTACHMENTS,
         stop_after_match=True,
@@ -722,7 +710,6 @@ async def _scan_case_message_images(
     if not attachments:
         return
     try:
-        samples = await cog._imagescan_load_samples(guild_id)
         model = await cog._imagescan_model_state(
             guild_id,
             guild_settings.imagescan_detector_threshold,
@@ -755,7 +742,7 @@ async def _scan_case_message_images(
     reused_positions = frozenset(scan["position"] for scan in reused_scans)
     new_scans = await cog._scan_image_attachments(
         type("PersistedDetectionMessage", (), {"attachments": attachments})(),
-        samples,
+        model["samples"],
         model["effective_threshold"],
         capture_results=capture_results,
         skip_positions=reused_positions,
@@ -831,43 +818,19 @@ async def imagescan_add(cog, ctx: commands.Context) -> None:
     if not attachments:
         await send_reply(ctx, discord_text("honeypot_media.image_scan.no_images_found"))
         return
-    inserted = duplicates = conflicts = errors = 0
-    inserted_sample_ids: list[str] = []
-    for index, attachment in enumerate(attachments, 1):
-        status, sample = await _imagescan_add_attachment_sample(
-            cog,
-            ctx.guild.id,
-            target,
-            attachment,
-            index,
-            "true_positive",
-            ctx.author.id,
-        )
-        if status == "inserted":
-            inserted += 1
-            if sample is not None:
-                inserted_sample_ids.append(sample["sample_id"])
-        elif status == "duplicate":
-            duplicates += 1
-        elif status == "conflict":
-            conflicts += 1
-        else:
-            errors += 1
-    raw_config = await cog.config.guild(ctx.guild).all()
-    guild_settings = GuildSettings.from_mapping(raw_config)
-    state = await cog._imagescan_model_state(
-        ctx.guild.id,
-        guild_settings.imagescan_detector_threshold,
-    )
-    if not state["valid"]:
-        for sample_id in inserted_sample_ids:
-            await _imagescan_deactivate_sample(cog, ctx.guild.id, sample_id)
-        await cog._imagescan_model_state(
-            ctx.guild.id,
-            guild_settings.imagescan_detector_threshold,
-        )
+    errors = 0
+    async with SampleBatch(cog, ctx.guild.id, ctx.author.id) as batch:
+        for index, attachment in enumerate(attachments, 1):
+            if not await batch.add_attachment(target, attachment, index):
+                errors += 1
+        counts = await batch.publish()
+    if counts["overlap"]:
         await send_reply(ctx, discord_text("honeypot_media.image_scan.rejected_tp_fp_overlap_model_unchanged"))
         return
+    inserted = counts["inserted"]
+    duplicates = counts["duplicate"]
+    conflicts = counts["conflict"]
+    errors += counts["error"]
     parts = []
     if inserted:
         parts.append(discord_text("honeypot_media.image_scan.added", count=inserted))
@@ -923,32 +886,40 @@ async def imagescan_remove(cog, ctx: commands.Context, identifier: str) -> None:
         await send_reply(ctx, discord_text("honeypot_media.image_scan.no_unique_active_image_sample_matched", identifier=identifier))
         return
     file_path = sample.get("file_path")
-    deleted_file = False
-    if file_path:
-        path = Path(str(file_path))
-        if not await asyncio.to_thread(is_imagescan_sample_path_safe, cog._imagescan_files_path, path):
-            await send_reply(ctx, discord_text("honeypot_media.image_scan.refused_to_touch_a_file_outside_image"))
-            return
-        try:
-            deleted_file = await asyncio.to_thread(_delete_imagescan_sample_file, path)
-        except OSError:
-            await send_reply(ctx, discord_text("honeypot_media.image_scan.failed_to_delete_sample_file"))
-            return
-    await _imagescan_delete_sample(cog, ctx.guild.id, str(sample["sample_id"]))
+    path = Path(str(file_path)) if file_path else None
+    if path and not await asyncio.to_thread(is_imagescan_sample_path_safe, cog._imagescan_files_path, path):
+        await send_reply(ctx, discord_text("honeypot_media.image_scan.refused_to_touch_a_file_outside_image"))
+        return
+    try:
+        async with cog._imagescan_db_lock:
+            deleted_file = path is not None and await asyncio.to_thread(path.exists)
+            removed = await finish_thread(cog._imagescan_store.delete, ctx.guild.id, str(sample["sample_id"]), path)
+    except OSError:
+        await send_reply(ctx, discord_text("honeypot_media.image_scan.failed_to_delete_sample_file"))
+        return
+    if not removed:
+        await send_reply(ctx, discord_text("honeypot_media.image_scan.rejected_tp_fp_overlap_model_unchanged"))
+        return
     raw_config = await cog.config.guild(ctx.guild).all()
     guild_settings = GuildSettings.from_mapping(raw_config)
     state = await cog._imagescan_model_state(
         ctx.guild.id,
         guild_settings.imagescan_detector_threshold,
     )
-    await send_reply(ctx,
-        discord_text("honeypot_media.image_scan.sample_removed_file_deleted_effective_threshold",
-            sample_id=sample["sample_id"],
-            sha=str(sample["sha256"])[:12],
-            deleted=str(deleted_file).lower(),
-            threshold=state["effective_threshold"],
+    sample_id = sample["sample_id"]
+    sha = str(sample["sha256"])[:12]
+    deleted = str(deleted_file).lower()
+    if state["valid"]:
+        reply = discord_text(
+            "honeypot_media.image_scan.sample_removed_file_deleted_effective_threshold",
+            sample_id=sample_id, sha=sha, deleted=deleted, threshold=state["effective_threshold"],
         )
-    )
+    else:
+        reply = discord_text(
+            "honeypot_media.image_scan.sample_removed_still_overlapping",
+            sample_id=sample_id, sha=sha, deleted=deleted,
+        )
+    await send_reply(ctx, reply)
 
 
 async def imagescan_detector_toggle(cog, ctx: commands.Context, value: bool = None) -> None:
@@ -1012,9 +983,8 @@ async def imagescan_detector_threshold(cog, ctx: commands.Context, value: int = 
 async def imagescan_model_rebuild(cog, ctx: commands.Context) -> None:
     raw_config = await cog.config.guild(ctx.guild).all()
     guild_settings = GuildSettings.from_mapping(raw_config)
-    state = await cog._imagescan_model_state(
-        ctx.guild.id,
-        guild_settings.imagescan_detector_threshold,
+    state = await _imagescan_model_state(
+        cog, ctx.guild.id, guild_settings.imagescan_detector_threshold, force=True,
     )
     if not state["valid"]:
         await send_reply(ctx, discord_text("honeypot_media.image_scan.rejected_tp_fp_overlap_model_unchanged"))
@@ -1120,101 +1090,109 @@ async def imagescan_import_tp_zip(cog, ctx: commands.Context) -> None:
         await send_reply(ctx, discord_text("honeypot_media.image_scan.attach_a_zip_file_or_reply_to"))
         return
     progress = await send_reply(ctx, discord_text("honeypot_media.image_scan.importing_zip_file_s"))
-    inserted = duplicates = conflicts = errors = skipped = 0
+    errors = skipped = over_limit = 0
+    remaining_bytes = IMAGE_SCAN_ZIP_MAX_BYTES
+    remaining_images = IMAGE_SCAN_ZIP_MAX_IMAGES
     error_notes: list[str] = []
-    inserted_sample_ids: list[str] = []
     processed = 0
-    for attachment in zip_attachments:
-        attachment_name = attachment.filename or "attachment.zip"
-        try:
-            archive_data = await attachment.read()
-        except (discord.HTTPException, discord.Forbidden, discord.NotFound, TypeError) as primary_exc:
+    async with SampleBatch(cog, ctx.guild.id, ctx.author.id) as batch:
+        for attachment in zip_attachments:
+            attachment_name = attachment.filename or "attachment.zip"
             try:
-                archive_data = await attachment.read(use_cached=True)
-            except (discord.HTTPException, discord.Forbidden, discord.NotFound, TypeError) as cached_exc:
+                archive_data = await attachment.read()
+            except (discord.HTTPException, discord.Forbidden, discord.NotFound, TypeError) as primary_exc:
+                try:
+                    archive_data = await attachment.read(use_cached=True)
+                except (discord.HTTPException, discord.Forbidden, discord.NotFound, TypeError) as cached_exc:
+                    errors += 1
+                    error_notes.append(
+                        discord_text("honeypot_media.image_scan.download_failed",
+                            filename=attachment_name,
+                            error=type(cached_exc if cached_exc is not None else primary_exc).__name__,
+                        )
+                    )
+                    continue
+            try:
+                archive = await asyncio.to_thread(zipfile.ZipFile, io.BytesIO(archive_data))
+            except zipfile.BadZipFile:
                 errors += 1
                 error_notes.append(
-                    discord_text("honeypot_media.image_scan.download_failed",
-                        filename=attachment_name,
-                        error=type(cached_exc if cached_exc is not None else primary_exc).__name__,
-                    )
+                    discord_text("honeypot_media.image_scan.invalid_zip_file", filename=attachment_name)
                 )
                 continue
-        try:
-            archive = await asyncio.to_thread(zipfile.ZipFile, io.BytesIO(archive_data))
-        except zipfile.BadZipFile:
-            errors += 1
-            error_notes.append(
-                discord_text("honeypot_media.image_scan.invalid_zip_file", filename=attachment_name)
-            )
-            continue
-        with archive:
-            for index, info in enumerate(archive.infolist(), 1):
-                if index % 512 == 0:
-                    await asyncio.sleep(0)
-                if info.is_dir():
-                    continue
-                filename = Path(info.filename).name
-                if Path(filename).suffix.lower() not in IMAGE_ATTACHMENT_EXTENSIONS:
-                    skipped += 1
-                    continue
-                try:
-                    data = await finish_thread(_read_zip_member, archive, info)
-                except (RuntimeError, OSError, zipfile.BadZipFile, zlib.error):
-                    errors += 1
-                    continue
-                if data is None:
-                    errors += 1
-                    continue
-                status, sample = await _imagescan_add_bytes_sample(
-                    cog,
-                    ctx.guild.id,
-                    data,
-                    filename,
-                    f"{attachment.url}#{info.filename}",
-                    "true_positive",
-                    ctx.author.id,
-                )
-                if status == "inserted":
-                    inserted += 1
-                    if sample is not None:
-                        inserted_sample_ids.append(sample["sample_id"])
-                elif status == "duplicate":
-                    duplicates += 1
-                elif status == "conflict":
-                    conflicts += 1
-                else:
-                    errors += 1
-                processed += 1
-                if processed == 1 or processed % 25 == 0:
+            with archive:
+                for index, info in enumerate(archive.infolist(), 1):
+                    if index % 512 == 0:
+                        await asyncio.sleep(0)
+                    if info.is_dir():
+                        continue
+                    filename = Path(info.filename).name
+                    if Path(filename).suffix.lower() not in IMAGE_ATTACHMENT_EXTENSIONS:
+                        skipped += 1
+                        continue
+                    if not remaining_images:
+                        over_limit += 1
+                        continue
+                    remaining_images -= 1
+                    if info.file_size > DETECTION_IMAGE_READ_MAX_BYTES:
+                        errors += 1
+                        continue
+                    if info.file_size > remaining_bytes:
+                        over_limit += 1
+                        continue
                     try:
-                        await for_bot(ctx.bot).run(Priority.REPLY, progress.edit,
-                            content=discord_text("honeypot_media.image_scan.imported_image_s", count=processed)
-                        )
-                    except discord.HTTPException:
-                        pass
-                    await asyncio.sleep(0)
+                        data = await finish_thread(_read_zip_member, archive, info)
+                    except (RuntimeError, OSError, zipfile.BadZipFile, zlib.error):
+                        # A corrupt member can fail its CRC after consuming the entire read
+                        remaining_bytes -= info.file_size
+                        errors += 1
+                        continue
+                    if data is None:
+                        errors += 1
+                        continue
+                    if len(data) > remaining_bytes:
+                        over_limit += 1
+                        continue
+                    remaining_bytes -= len(data)
+                    if not await batch.add_upload(data, filename, f"{attachment.url}#{info.filename}"):
+                        errors += 1
+                    processed += 1
+                    if processed == 1 or processed % 25 == 0:
+                        try:
+                            await for_bot(ctx.bot).run(Priority.REPLY, progress.edit,
+                                content=discord_text("honeypot_media.image_scan.checked_images", count=processed)
+                            )
+                        except discord.HTTPException:
+                            pass
+                        await asyncio.sleep(0)
+        counts = await batch.publish()
+    if counts["overlap"]:
+        rejection = with_problem_counts(
+            discord_text("honeypot_media.image_scan.rejected_tp_fp_overlap_model_unchanged"),
+            {
+                "honeypot_media.image_scan.import_errors": errors,
+                "honeypot_media.image_scan.import_over_limit": over_limit,
+            },
+        )
+        await for_bot(ctx.bot).run(Priority.REPLY, progress.edit, content=rejection)
+        return
+    inserted = counts["inserted"]
+    duplicates = counts["duplicate"]
+    conflicts = counts["conflict"]
+    errors += counts["error"]
     raw_config = await cog.config.guild(ctx.guild).all()
     guild_settings = GuildSettings.from_mapping(raw_config)
     state = await cog._imagescan_model_state(
         ctx.guild.id,
         guild_settings.imagescan_detector_threshold,
     )
-    if not state["valid"]:
-        for sample_id in inserted_sample_ids:
-            await _imagescan_deactivate_sample(cog, ctx.guild.id, sample_id)
-        await cog._imagescan_model_state(
-            ctx.guild.id,
-            guild_settings.imagescan_detector_threshold,
-        )
-        await for_bot(ctx.bot).run(Priority.REPLY, progress.edit, content=discord_text("honeypot_media.image_scan.rejected_tp_fp_overlap_model_unchanged"))
-        return
     final_message = with_problem_counts(
         discord_text("honeypot_media.image_scan.import_finished", inserted=inserted, threshold=state["effective_threshold"]),
         {
             "honeypot_media.image_scan.import_duplicates": duplicates,
             "honeypot_media.image_scan.import_conflicts": conflicts,
             "honeypot_media.image_scan.import_errors": errors,
+            "honeypot_media.image_scan.import_over_limit": over_limit,
             "honeypot_media.image_scan.import_skipped": skipped,
         },
     )

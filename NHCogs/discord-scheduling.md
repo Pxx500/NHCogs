@@ -88,7 +88,7 @@ For protected posts, recheck the configured destination, audience and permission
 
 ## Rate limits and reloads
 
-The scheduler admits enforcement first and reserves capacity for replies. By default, P2 and P3 share two concurrent slots and start at least 50 ms apart. A ready P3 request gets a turn after four competing P2 starts. Requests sharing a message channel wait for the preceding send to finish. A known exhausted route can wait while other channels proceed.
+The scheduler admits eligible enforcement requests first. Of the six default slots, one stays available for enforcement and one for replies. Each class can use the other four slots while they are free. By default, P2 and P3 share two concurrent slots and start at least 50 ms apart. A ready P3 request gets a turn after four competing P2 starts. Requests sharing a message channel wait for the preceding send to finish. A known exhausted route can wait while other channels proceed.
 
 discord.py handles HTTP rate limits and retries. A global bot limit pauses new bot-token requests, including enforcement. Priority controls which eligible request starts next. An in-flight operation keeps its slot until it settles.
 

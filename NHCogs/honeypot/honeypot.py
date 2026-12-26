@@ -3,7 +3,6 @@ import logging
 import typing
 from collections import defaultdict, deque
 from datetime import datetime, timezone
-from pathlib import Path
 
 import discord
 from discord.ext import tasks
@@ -63,7 +62,6 @@ from .effects import (
     ModerationOrigin,
     punitive_effect_allowed,
 )
-from .image_detector import ImageSample
 from .imagescan_store import ImageScanStore
 from .joinwatch_groups import JoinwatchGroups
 from .joinwatch_verification import JoinwatchVerification
@@ -179,6 +177,7 @@ class Honeypot(commands.Cog):
         self._joinwatch_groups = JoinwatchGroups(self)
         self._joinwatch_waves = JoinwatchWaves(self)
         self._joinwatch_restore_task: asyncio.Task | None = None
+        self._joinwatch_wave_edits: set[asyncio.Task] = set()
         self._wave_render_state: dict[tuple[int, str], tuple[float, str]] = {}
         self._joinwatch_last_prune: dict[int, datetime] = {}
 
@@ -209,7 +208,7 @@ class Honeypot(commands.Cog):
         self._detection_case_db_path = cog_data_path(self) / "detection_cases.sqlite"
         self._detection_case_files_path = cog_data_path(self) / "detection_case_files"
         self._case_store = DetectionCaseStore(self._detection_case_db_path)
-        self._case_review_service = CaseReviewService(self._case_store)
+        self._case_review_service = CaseReviewService(self._case_store, self._detection_case_files_path)
         self._case_views: dict[str, object] = {}
         self._case_restore_task: asyncio.Task | None = None
         self._daily_stats_task: asyncio.Task | None = None
@@ -603,9 +602,6 @@ class Honeypot(commands.Cog):
     async def _init_imagescan_store(self) -> None:
         return await imagescan._init_imagescan_store(self)
 
-    async def _imagescan_load_samples(self, guild_id: int) -> list[ImageSample]:
-        return await imagescan._imagescan_load_samples(self, guild_id)
-
     async def _imagescan_model_state(self, guild_id: int, configured_threshold: int) -> dict[str, typing.Any]:
         return await imagescan._imagescan_model_state(self, guild_id, configured_threshold)
 
@@ -614,17 +610,6 @@ class Honeypot(commands.Cog):
 
     async def _imagescan_increment_profile(self, guild_id: int, increments: dict[str, int]) -> None:
         return await imagescan._imagescan_increment_profile(self, guild_id, increments)
-
-    async def _imagescan_add_file_sample(
-        self,
-        guild_id: int,
-        source_path: Path,
-        decision: str,
-        moderator_id: int | None,
-    ) -> tuple[str, dict[str, typing.Any] | None]:
-        return await imagescan._imagescan_add_file_sample(
-            self, guild_id, source_path, decision, moderator_id
-        )
 
     async def _is_joinwatch_active_role(
         self,
@@ -1080,6 +1065,7 @@ class Honeypot(commands.Cog):
             register(loop_task)
 
         for task_group in (
+            self._joinwatch_wave_edits,
             self._gif_detector_tasks,
             self._post_ban_sweep_tasks,
             self._case_review_tasks,
@@ -1516,11 +1502,16 @@ class Honeypot(commands.Cog):
         await self._joinwatch_verification.restore()
         for guild in approved_guilds(self.bot):
             for record in await self._joinwatch_waves.restore(guild):
-                if record.get("message_id"):
-                    add_persistent_view(
-                        self.bot, joinwatch_commands.WaveControlView(self, record),
-                        message_id=record["message_id"],
-                    )
+                if not record.get("message_id"):
+                    continue
+                view = joinwatch_commands.WaveControlView(self, record)
+                if view.children:
+                    add_persistent_view(self.bot, view, message_id=record["message_id"])
+                if record["status"] == "paused":
+                    # Role processing and other waves must not wait for Discord edits
+                    task = asyncio.create_task(joinwatch_commands.restore_wave_message(self, guild.id, record, view))
+                    self._joinwatch_wave_edits.add(task)
+                    task.add_done_callback(self._joinwatch_wave_edits.discard)
 
     @tasks.loop(seconds=15)
     async def joinwatch_raid_notice_loop(self) -> None:
@@ -2218,7 +2209,7 @@ class Honeypot(commands.Cog):
     @keywords.group(name="attachments", invoke_without_command=True)
     @message_doc("honeypot.help.keyword_attachments")
     async def keyword_attachments(self, ctx: commands.Context) -> None:
-        return await self._send_group_overview(ctx, detection.config_keywords)
+        return await self._send_group_overview(ctx, detection.keyword_attachments_list)
 
     @keyword_attachments.command(name="add")
     @message_doc("honeypot.help.keyword_attachments_add")

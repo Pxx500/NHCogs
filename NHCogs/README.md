@@ -13,14 +13,19 @@ commands, context menus, buttons on restored messages and events. Scheduled serv
 GitHub writes, technical error reports and new direct-message reports skip other servers
 too. This also applies to the bot owner.
 
-Direct messages stay available. Data stored for a server is still deleted when the bot
-leaves it.
+Direct messages stay available. Server cleanup runs when the bot leaves, even if the
+server is no longer on the approved list.
 
 To approve another server, add its ID to the list and reload NHCogs. Before removing a
-server from the list, make the bot leave it while NHCogs is loaded. This deletes its open
-cases, tickets and reports, which would otherwise continue. Commands from Red and
-other cogs are not affected. Use Red's `[p]serverlock` to stop the bot from joining new
-servers.
+server from the list, make the bot leave it while NHCogs is loaded. Removing the ID
+alone does not trigger cleanup. Commands from Red and other cogs are not affected.
+Use Red's `[p]serverlock` to stop the bot from joining new servers.
+
+Each loaded cog handles its own data. Shared reporting clears the server's error
+channel, maintainer and all open and recovered technical failures. NHModeration
+deletes local cases and reports, and GitHubTickets deletes local ticket records.
+Other data can remain, including NHMisc log settings and custom commands. Leaving
+the server does not delete issues on GitHub.
 
 ## Discord REST diagnostics
 
@@ -59,12 +64,13 @@ moderator channel. The shared error configuration starts unset.
 |---|---|
 | `[p]nhcogs` | Show the shared command overview |
 | `[p]nhcogs errors` | Show the shared error configuration |
-| `[p]nhcogs errors channel [channel|clear]` | Show, set, or clear the private error channel |
-| `[p]nhcogs errors maintainer [member|clear]` | Show, set, or clear the error maintainer |
-| `[p]nhcogs lag [on|off]` | Measure event-loop lag for up to 48 hours |
+| `[p]nhcogs errors channel [channel\|clear]` | Show, set, or clear the private error channel |
+| `[p]nhcogs errors maintainer [member\|clear]` | Show, set, or clear the error maintainer |
+| `[p]nhcogs lag [on\|off]` | Measure event-loop lag for up to 48 hours |
 
-Showing or changing either value requires a private invocation. A public channel does not
-reveal the current value. The configured error channel must be hidden
+Run either setting command without an argument in a private channel to see its current
+value and the syntax for changing it. Changes also require a private channel.
+The configured error channel must be hidden
 from `@everyone`, and the bot needs View Channel, Send Messages, and Attach Files there. The
 maintainer setting controls the only mention target for new technical failures.
 

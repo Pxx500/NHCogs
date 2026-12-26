@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import io
 import logging
 from datetime import datetime, timezone
@@ -14,8 +15,6 @@ from NHCogs.messages import message as msg
 from NHCogs.messages import message_doc
 
 from .log_buffer import MAX_DUMP_HOURS, ReadOnlyLogBuffer, build_log_dump
-
-CONSOLE_DUMP_USAGE = msg("consoledump.consoledump.usage")
 
 
 class ConsoleDump(commands.Cog):
@@ -39,7 +38,7 @@ class ConsoleDump(commands.Cog):
     async def cog_command_error(self, ctx, error) -> None:
         await self.support.handle_command_error(ctx, error, source="ConsoleDump")
 
-    @commands.command(name="consoledump")
+    @commands.command(name="consoledump", usage="<bot|honeypot> <hours 1-24> [debug|info|warning|error|critical]")
     @commands.guild_only()
     @message_doc("consoledump.help.console_dump")
     async def console_dump(
@@ -84,10 +83,14 @@ class ConsoleDump(commands.Cog):
             or not 1 <= parsed_hours <= MAX_DUMP_HOURS
             or (normalized_level is not None and normalized_level not in levels)
         ):
-            await send_reply(ctx, CONSOLE_DUMP_USAGE)
+            await send_reply(
+                ctx, msg("consoledump.consoledump.usage", prefix=ctx.clean_prefix),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
             return
 
-        dump = build_log_dump(
+        dump = await asyncio.to_thread(
+            build_log_dump,
             self._console_log_buffer.snapshot(),
             scope=normalized_scope,
             hours=parsed_hours,
@@ -95,6 +98,7 @@ class ConsoleDump(commands.Cog):
             upload_limit=int(ctx.guild.filesize_limit),
             now=datetime.now(timezone.utc),
         )
+
         async def upload():
             current = ctx.guild.get_channel(channel.id)
             if current is None:

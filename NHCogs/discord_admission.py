@@ -84,6 +84,7 @@ def start_for_bot(bot):
         # settle, even if a replacement cog starts handling new events first
         fresh._active = gate._active
         fresh._background = gate._background
+        fresh._replies = gate._replies
         fresh._busy = gate._busy.copy()
         fresh._background_tasks = gate._background_tasks
         fresh._next_start = gate._next_start
@@ -183,7 +184,7 @@ class DiscordAdmission:
         self.capacity = capacity
         self.background_capacity = background_capacity
         self.interval = background_interval
-        self._active = self._background = 0
+        self._active = self._background = self._replies = 0
         self._next_start = 0.0
         self._busy = set()
         self._background_tasks = set()
@@ -218,15 +219,19 @@ class DiscordAdmission:
             ready.clear()
 
     def _available(self, priority):
-        if priority == Priority.ENFORCEMENT:
-            return True
-        if self._active >= self.capacity - 1:
+        # Keep one slot for each foreground class that would otherwise be absent
+        enforcing = self._active - self._background - self._replies
+        reserve = int(priority != Priority.ENFORCEMENT and not enforcing)
+        reserve += int(priority != Priority.REPLY and not self._replies)
+        if self._active >= self.capacity - reserve:
             return False
-        return priority == Priority.REPLY or self._background < self.background_capacity
+        return priority < Priority.BACKGROUND or self._background < self.background_capacity
 
     def _reserve(self, priority, scope):
         self._active += 1
-        if priority >= Priority.BACKGROUND:
+        if priority == Priority.REPLY:
+            self._replies += 1
+        elif priority >= Priority.BACKGROUND:
             self._background += 1
             self._next_start = asyncio.get_running_loop().time() + self.interval
             if priority == Priority.AUDIT or not self._waiters[Priority.AUDIT]:
@@ -349,7 +354,9 @@ class DiscordAdmission:
             self._successor._release(priority, None if scope is _INTERACTION_REPLY else scope)
             return
         self._active -= 1
-        if priority >= Priority.BACKGROUND:
+        if priority == Priority.REPLY:
+            self._replies -= 1
+        elif priority >= Priority.BACKGROUND:
             self._background -= 1
         if scope is not None and scope is not _INTERACTION_REPLY:
             self._busy.remove(scope)

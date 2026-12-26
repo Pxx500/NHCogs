@@ -1286,11 +1286,11 @@ class GitHubTicketsStore(SQLiteStore):
                 updated_at=updated_at,
             )
 
-    async def get_projection_sync_ticket(self, ticket_id: int) -> Ticket | None:
+    async def get_ticket_for_deadline(
+        self, ticket_id: int
+    ) -> tuple[Ticket, datetime | None] | None:
         async with self._lock:
-            return await asyncio.to_thread(
-                self._get_projection_sync_ticket_sync, ticket_id
-            )
+            return await asyncio.to_thread(self._get_ticket_for_deadline_sync, ticket_id)
 
     async def acknowledge_projection_sync(
         self,
@@ -1514,10 +1514,11 @@ class GitHubTicketsStore(SQLiteStore):
         self,
         guild_id: int,
         channel_id: int,
+        now: datetime,
     ) -> tuple[Ticket, ...]:
         async with self._lock:
-            return await asyncio.to_thread(
-                self._delete_tickets_for_channel_sync, guild_id, channel_id
+            return await finish_thread(
+                self._delete_tickets_for_channel_sync, guild_id, channel_id, now
             )
 
     async def delete_guild_state(self, guild_id: int) -> bool:
@@ -1604,9 +1605,9 @@ class GitHubTicketsStore(SQLiteStore):
                 self._get_pr_sync_state_sync, guild_id, repository_id, pr_number
             )
 
-    async def save_pr_sync_state(self, state: PullRequestSyncState) -> None:
+    async def save_pr_sync_state(self, state: PullRequestSyncState, *, ticket_id: int) -> None:
         async with self._lock:
-            await asyncio.to_thread(self._save_pr_sync_state_sync, state)
+            await finish_thread(self._save_pr_sync_state_sync, state, ticket_id)
 
     async def delete_pr_sync_state(
         self,
@@ -3653,17 +3654,19 @@ class GitHubTicketsStore(SQLiteStore):
             ).fetchall()
         return frozenset(int(row["ticket_id"]) for row in rows)
 
-    def _get_projection_sync_ticket_sync(self, ticket_id: int) -> Ticket | None:
+    def _get_ticket_for_deadline_sync(
+        self, ticket_id: int
+    ) -> tuple[Ticket, datetime | None] | None:
         with self._db.connection() as connection:
             row = connection.execute(
-                """
-                SELECT * FROM tickets
-                WHERE ticket_id = ? AND state IN ('open', 'claimed')
-                    AND projection_sync_at IS NOT NULL
-                """,
+                "SELECT * FROM tickets WHERE ticket_id = ?",
                 (ticket_id,),
             ).fetchone()
-            return _decode_ticket(connection, row) if row is not None else None
+            if row is None:
+                return None
+            return _decode_ticket(connection, row), _deserialize_optional_datetime(
+                row["projection_sync_at"]
+            )
 
     def _acknowledge_projection_sync_sync(
         self,
@@ -4349,6 +4352,7 @@ class GitHubTicketsStore(SQLiteStore):
                     SELECT next_action_at AS deadline
                     FROM tickets
                     WHERE state = 'open' AND next_action_at IS NOT NULL
+                        AND projection_sync_at IS NULL
                     UNION ALL
                     SELECT projection_sync_at AS deadline
                     FROM tickets
@@ -4364,7 +4368,7 @@ class GitHubTicketsStore(SQLiteStore):
                 """
                 SELECT ticket_id FROM tickets
                 WHERE (
-                    state = 'open' AND next_action_at <= ?
+                    state = 'open' AND projection_sync_at IS NULL AND next_action_at <= ?
                 ) OR (
                     projection_sync_at <= ?
                 )
@@ -4381,6 +4385,7 @@ class GitHubTicketsStore(SQLiteStore):
         self,
         guild_id: int,
         channel_id: int,
+        now: datetime,
     ) -> tuple[Ticket, ...]:
         with self._db.connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -4394,6 +4399,10 @@ class GitHubTicketsStore(SQLiteStore):
                     (guild_id, channel_id),
                 ).fetchall()
                 tickets = tuple(_decode_ticket(connection, row) for row in rows)
+                for row in rows:
+                    self._queue_finish_cleanup_with_conn(
+                        connection, row, now, queue_remove_label=True
+                    )
                 connection.execute(
                     "DELETE FROM tickets WHERE guild_id = ? AND channel_id = ?",
                     (guild_id, channel_id),
@@ -4975,7 +4984,7 @@ class GitHubTicketsStore(SQLiteStore):
             requested_reviewers=requested_reviewers,
         )
 
-    def _save_pr_sync_state_sync(self, state: PullRequestSyncState) -> None:
+    def _save_pr_sync_state_sync(self, state: PullRequestSyncState, ticket_id: int) -> None:
         with self._db.connection() as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
             connection.execute(
@@ -4985,7 +4994,11 @@ class GitHubTicketsStore(SQLiteStore):
                     timeline_page, last_timeline_at, last_event_ids,
                     observed_assignee_ids, last_head_sha, notified_review_ids,
                     initial_reviews_checked, requested_reviewers, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                )
+                SELECT guild_id, repository_id, pr_number, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                FROM tickets
+                WHERE ticket_id = ? AND state IN ('open', 'claimed')
+                    AND guild_id = ? AND repository_id = ? AND pr_number = ?
                 ON CONFLICT (guild_id, repository_id, pr_number) DO UPDATE SET
                     pr_etag = excluded.pr_etag,
                     timeline_etag = excluded.timeline_etag,
@@ -5000,9 +5013,6 @@ class GitHubTicketsStore(SQLiteStore):
                     updated_at = excluded.updated_at
                 """,
                 (
-                    state.guild_id,
-                    state.repository_id,
-                    state.pr_number,
                     state.pr_etag,
                     state.timeline_etag,
                     max(1, state.timeline_page),
@@ -5021,6 +5031,10 @@ class GitHubTicketsStore(SQLiteStore):
                         separators=(",", ":"),
                     ),
                     _serialize_datetime(state.updated_at),
+                    ticket_id,
+                    state.guild_id,
+                    state.repository_id,
+                    state.pr_number,
                 ),
             )
 

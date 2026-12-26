@@ -66,6 +66,24 @@ class PresenceMember:
         return SimpleNamespace(value=self._status)
 
 
+class RoutingGuild:
+    id = 10
+    chunked = True
+    unavailable = False
+
+    def __init__(self, members):
+        self._members = {member.id: member for member in members}
+        self.member_count = len(self._members)
+        self.members = mock.MagicMock()
+        self.members.__len__.side_effect = self._members.__len__
+        self.members.__iter__.side_effect = AssertionError("routing must not scan the cache")
+        self.lookups = []
+
+    def get_member(self, user_id):
+        self.lookups.append(user_id)
+        return self._members.get(user_id)
+
+
 class FakeInteraction:
     def __init__(self, *, user_id=100, role_ids=(), manage_messages=False):
         self.guild_id = 10
@@ -761,7 +779,7 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
                     status="online",
                 ),
             ]
-            bot.guild_map[10] = SimpleNamespace(id=10, members=members)
+            bot.guild_map[10] = RoutingGuild(members)
             channel = CachedChannel()
             thread = CachedThread()
             bot.channels = {20: channel, 50: thread}
@@ -805,6 +823,7 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
                             gh.GitHubUser(1202, "dev202"),
                             gh.GitHubUser(1203, "dev203"),
                             gh.GitHubUser(1204, "dev204"),
+                            gh.GitHubUser(1205, "dev205"),
                         ],
                     ),
                     (mixins, []),
@@ -818,6 +837,7 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 (202, False),
                 (203, True),
                 (204, True),
+                (205, True),
             ):
                 await cog.store.save_profile(
                     guild_id=10,
@@ -829,9 +849,8 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 )
             participant = SimpleNamespace(id=99)
             no_permissions = SimpleNamespace(manage_messages=False)
-            bot.guild_map[10] = SimpleNamespace(
-                id=10,
-                members=[
+            bot.guild_map[10] = RoutingGuild(
+                [
                     SimpleNamespace(id=30, roles=[participant], guild_permissions=no_permissions),
                     SimpleNamespace(id=200, roles=[participant], guild_permissions=no_permissions),
                     SimpleNamespace(id=201, roles=[participant], guild_permissions=no_permissions),
@@ -848,10 +867,13 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 ids = await cog._automatic_candidate_ids(
                     10,
                     (rendering.team_id, mixins.team_id),
-                    frozenset({30, 200}),
+                    frozenset(),
+                    excluded_github_user_id=1030,
+                    excluded_github_login="DEV200",
                 )
 
                 self.assertEqual(ids, frozenset({204}))
+                self.assertEqual(set(bot.guild_map[10].lookups), {203, 204, 205})
                 self.assertEqual(bot.fetch_calls, 0)
             finally:
                 await cog.cog_unload()
@@ -902,7 +924,8 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
                     ],
                     now,
                 )
-                bot.guild_map[10] = SimpleNamespace(id=10, members=members)
+                guild = RoutingGuild(members)
+                bot.guild_map[10] = guild
                 for member in members:
                     if member.id == 202:
                         continue
@@ -940,12 +963,22 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
 
                 self.assertEqual({candidate.user_id for candidate in candidates}, {200, 209})
                 self.assertEqual(modules.routing.select_reviewer(candidates).user_id, 200)
+                self.assertEqual(set(guild.lookups), {200, 204, 205, 206, 207, 208, 209, 210})
                 cog.store.candidate_history.assert_awaited_once_with(
                     1, frozenset({200, 205, 206, 207, 208, 209, 210}),
                 )
                 for member in members:
                     self.assertEqual(member.status_reads, int(member.id in (200, 209)))
                 self.assertEqual(bot.fetch_calls, 0)
+
+                async def member_left(*_args):
+                    guild._members.pop(200)
+                    guild.member_count -= 1
+                    return histories
+
+                cog.store.candidate_history.side_effect = member_left
+                self.assertEqual([c.user_id for c in await cog._get_candidates(ticket)], [209])
+                self.assertEqual(members[1].status_reads, 1)
             finally:
                 cog.store.close()
 
@@ -954,7 +987,7 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
             bot = FakeBot(ready=False)
             bot.intents = SimpleNamespace(members=True, presences=True)
             member = PresenceMember(200, status="online")
-            guild = SimpleNamespace(id=10, members=[member], chunked=True, member_count=1)
+            guild = RoutingGuild([member])
             bot.guild_map[10] = guild
             cog = modules.githubtickets.GitHubTickets(bot, mock.Mock())
             await cog.store.initialize()
@@ -971,11 +1004,25 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(modules.githubtickets.GatewayCapabilityUnavailable):
                     await cog._get_candidates(ticket)
                 bot._nhcogs_gateway_grants = {"presences": True}
-                guild.member_count = 2
+                for field, value in (
+                    ("unavailable", True), ("chunked", False),
+                    ("member_count", None), ("member_count", 2),
+                ):
+                    with (
+                        self.subTest(field=field, value=value),
+                        mock.patch.object(guild, field, value),
+                    ):
+                        with self.assertRaises(modules.githubtickets.GatewayCapabilityUnavailable):
+                            await cog._get_candidates(ticket)
+                self.assertEqual(await cog._get_candidates(ticket), ())
+
+                async def lose_cache(*_args):
+                    guild.chunked = False
+                    return ()
+
+                cog.store.candidate_history = lose_cache
                 with self.assertRaises(modules.githubtickets.GatewayCapabilityUnavailable):
                     await cog._get_candidates(ticket)
-                guild.member_count = 1
-                self.assertEqual(await cog._get_candidates(ticket), ())
                 self.assertEqual(member.status_reads, 0)
                 self.assertEqual(bot.fetch_calls, 0)
             finally:
@@ -1088,7 +1135,7 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
             await guild_config.set_raw("ticket_channel_id", value=20)
             await cog.cog_load()
 
-            async def fail_cleanup(_guild_id, _channel_id):
+            async def fail_cleanup(_guild_id, _channel_id, _now):
                 raise RuntimeError("database unavailable")
 
             cog.store.delete_tickets_for_channel = fail_cleanup

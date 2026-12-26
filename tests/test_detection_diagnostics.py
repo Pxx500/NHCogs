@@ -4,6 +4,7 @@ imagescan sample bookkeeping they read.
 
 import asyncio
 import base64
+import io
 import json
 import shutil
 import sqlite3
@@ -163,6 +164,58 @@ class DetectionDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(live.execute("SELECT COUNT(*) FROM imagescan_samples").fetchone()[0], 2)
                     finally:
                         shutil.rmtree(temp_root, ignore_errors=True)
+
+    async def test_imagescan_dump_excludes_pending_and_unreferenced_samples(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
+            cog = honeypot.Honeypot(_Bot(), _operational_support())
+            await cog._init_imagescan_store()
+            guild = cog._imagescan_files_path / "10"
+            event = guild / "111" / "001.png"
+            event.parent.mkdir(parents=True)
+            event.write_bytes(b"event")
+            data = base64.b64decode(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwC"
+                "AAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+            )
+            async with honeypot.imagescan.SampleBatch(cog, 10, 99) as batch:
+                self.assertTrue(await batch.add_upload(data, "pending.png", "sample.zip"))
+                uploads = guild / "samples" / "uploads"
+                self.assertEqual(len(list(uploads.glob(".sample-*.tmp"))), 1)
+                (uploads / "uncommitted.png").write_bytes(b"uncommitted")
+                (uploads / ".remove-abc.tmp").write_bytes(b"deleted")
+                (event.parent / ".remove-def.tmp").write_bytes(b"deleted")
+                root, archives = await honeypot.imagescan._imagescan_create_dump_archives(cog, 10)
+                try:
+                    with zipfile.ZipFile(archives[0]) as archive:
+                        names = [name for name in archive.namelist() if name.startswith("files/")]
+                        self.assertEqual(names, ["files/10/111/001.png"])
+                        self.assertEqual(archive.read("samples.jsonl"), b"")
+                finally:
+                    shutil.rmtree(root)
+            self.assertFalse(list(uploads.glob(".sample-*.tmp")))
+
+    async def test_imagescan_dump_tolerates_removal_after_the_snapshot(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
+            cog = honeypot.Honeypot(_Bot(), _operational_support())
+            await cog._init_imagescan_store()
+            with cog._imagescan_store._db.transaction() as connection:
+                self._seed_imagescan_export_guild(cog, connection, 10, "sample")
+                connection.execute("DELETE FROM imagescan_files")
+            copy = shutil.copyfile
+
+            def remove_before_copy(source, destination):
+                source.unlink()
+                return copy(source, destination)
+
+            with mock.patch.object(shutil, "copyfile", side_effect=remove_before_copy) as copying:
+                root, archives = await honeypot.imagescan._imagescan_create_dump_archives(cog, 10)
+            try:
+                copying.assert_called_once()
+                with zipfile.ZipFile(archives[0]) as archive:
+                    self.assertNotIn("files/10/sample.png", archive.namelist())
+                    self.assertIsNone(json.loads(archive.read("samples.jsonl"))["file"])
+            finally:
+                shutil.rmtree(root)
 
     async def test_doctor_reports_every_missing_gif_detector_decoder(self):
         with TemporaryDirectory() as directory:
@@ -660,6 +713,169 @@ class DetectionDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
                     ).fetchall()
                 self.assertEqual(persistent_probes, [])
 
+    async def test_multiple_conflicts_can_be_repaired_one_sample_at_a_time(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
+            cog = honeypot.Honeypot(_Bot(), _operational_support())
+            await cog._init_imagescan_store()
+            ctx = moderator_context(guild=SimpleNamespace(id=10), send=mock.AsyncMock())
+            store = cog._imagescan_store
+            with store._db.transaction() as connection:
+                for index, value in enumerate(("0", "ff", "0", "ff")):
+                    store._insert_row(connection, {
+                        "sample_id": f"sample-{index}", "guild_id": "10",
+                        "decision": "true_positive" if index < 2 else "false_positive",
+                        "sha256": f"digest-{index}", "phash": value, "ahash": "0", "dhash": "0", "created_at": 1,
+                    })
+            self.assertFalse(store.verify(10, 20)["valid"])
+            await cog.imagescan_remove(ctx, "sample-2")
+            self.assertIn("Image matching remains paused", ctx.send.await_args.args[0])
+            self.assertFalse(store.verify(10, 20)["valid"])
+            await cog.imagescan_remove(ctx, "sample-3")
+            self.assertIn("Effective threshold", ctx.send.await_args.args[0])
+            repaired = store.verify(10, 20)
+            self.assertTrue(repaired["valid"])
+            self.assertEqual(repaired["sample_count_tp"], 2)
+
+    async def test_sample_commands_reject_overlapping_batches_and_refresh_after_removal(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
+            cog = honeypot.Honeypot(_Bot(), _operational_support())
+            await cog._init_imagescan_store()
+            ctx = moderator_context(guild=SimpleNamespace(id=10), send=mock.AsyncMock())
+            store = cog._imagescan_store
+            store.insert({
+                "sample_id": "negative", "guild_id": "10", "decision": "false_positive",
+                "sha256": "negative", "phash": "0", "ahash": "0", "dhash": "0", "created_at": 1,
+            })
+            before = await cog._imagescan_model_state(10, 20)
+            images = (b"distinct", b"overlap")
+            target = SimpleNamespace(
+                id=44, channel=ctx.channel, jump_url="https://discord.test/messages/44",
+                attachments=[
+                    SimpleNamespace(filename=f"{index}.png", content_type="image/png", read=mock.AsyncMock(return_value=data))
+                    for index, data in enumerate(images)
+                ],
+            )
+            ctx.message = SimpleNamespace(reference=SimpleNamespace(message_id=target.id, resolved=target))
+
+            def hashes(data):
+                return {"sha256": data.decode(), "phash": "f" if data == b"distinct" else "0", "ahash": "0", "dhash": "0"}
+
+            rejection = "Rejected: TP/FP overlap.\nModel unchanged"
+            with mock.patch.object(honeypot.imagescan, "image_hashes_from_bytes", side_effect=hashes):
+                await cog.imagescan_add(ctx)
+                self.assertEqual(ctx.send.await_args.args[0], rejection)
+                archive = io.BytesIO()
+                with zipfile.ZipFile(archive, "w") as zipped:
+                    for index, data in enumerate(images):
+                        zipped.writestr(f"{index}.png", data)
+                ctx.message.attachments = [
+                    SimpleNamespace(filename="test.zip", url="file.zip", read=mock.AsyncMock(return_value=archive.getvalue()))
+                ]
+                await cog.imagescan_import_tp_zip(ctx)
+                ctx.send.return_value.edit.assert_awaited_with(content=rejection)
+                self.assertEqual(await cog._imagescan_model_state(10, 20), before)
+                self.assertEqual(len(store.rows(10, include_inactive=True)), 1)
+                self.assertFalse(any(path.is_file() for path in cog._imagescan_files_path.rglob("*")))
+                target.attachments.pop()
+                await cog.imagescan_add(ctx)
+                self.assertEqual((await cog._imagescan_model_state(10, 20))["effective_threshold"], 3)
+                await cog.imagescan_detector_threshold(ctx, 2)
+                await cog.imagescan_model_rebuild(ctx)
+                self.assertEqual(ctx.send.await_args.args[0], "Model rebuilt. Effective threshold: 2")
+                await cog.imagescan_remove(ctx, "distinct")
+                self.assertEqual((await cog._imagescan_model_state(10, 2))["sample_count_tp"], 0)
+
+    async def test_zip_limits_span_attachments_and_duplicates_use_one_file(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
+            cog = honeypot.Honeypot(_Bot(), _operational_support())
+            await cog._init_imagescan_store()
+            ctx = moderator_context(guild=SimpleNamespace(id=10), send=mock.AsyncMock())
+            ctx.message = SimpleNamespace(attachments=[])
+            for entries in ((b"abc",), (b"abc", b"large", b"xy", b"z")):
+                archive = io.BytesIO()
+                with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zipped:
+                    for index, data in enumerate(entries):
+                        zipped.writestr(f"{index}.png", data)
+                ctx.message.attachments.append(SimpleNamespace(
+                    filename="test.zip", url="file.zip", read=mock.AsyncMock(return_value=archive.getvalue())
+                ))
+
+            def hashes(data):
+                return {"sha256": sha256(data).hexdigest(), "phash": "0", "ahash": "0", "dhash": "0"}
+
+            imagescan = honeypot.imagescan
+            with (
+                mock.patch.object(imagescan, "IMAGE_SCAN_ZIP_MAX_IMAGES", 4),
+                mock.patch.object(imagescan, "IMAGE_SCAN_ZIP_MAX_BYTES", 9),
+                mock.patch.object(imagescan, "image_hashes_from_bytes", side_effect=hashes),
+                mock.patch.object(imagescan, "_read_zip_member", wraps=imagescan._read_zip_member) as read,
+                mock.patch.object(Path, "write_bytes", autospec=True, side_effect=Path.write_bytes) as write,
+            ):
+                await cog.imagescan_import_tp_zip(ctx)
+            self.assertEqual(read.call_count, 3)
+            self.assertEqual([call.args[1] for call in write.call_args_list], [b"abc", b"xy"])
+            edits = ctx.send.return_value.edit.await_args_list
+            self.assertEqual(edits[0].kwargs["content"], "Checked 1 image(s)...")
+            self.assertIn("Added 2 · Already known 1 · Over ZIP limits 2", edits[-1].kwargs["content"])
+            rows = cog._imagescan_store.rows(10)
+            self.assertEqual({Path(row["file_path"]).read_bytes() for row in rows}, {b"abc", b"xy"})
+
+    async def test_duplicate_decisions_still_reject_a_whole_review(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
+            cog = honeypot.Honeypot(_Bot(), _operational_support())
+            await cog._init_imagescan_store()
+            source = Path(directory) / "sample.png"
+            data = base64.b64decode(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwC"
+                "AAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+            )
+            source.write_bytes(data)
+            async with honeypot.imagescan.SampleBatch(cog, 10, 99) as batch:
+                for decision in ("true_positive", "true_positive", "false_positive"):
+                    await batch.add_file(source, decision)
+                self.assertEqual(len(list(cog._imagescan_files_path.rglob("*.tmp"))), 1)
+                source.write_bytes(data + b"other")
+                await batch.add_file(source, "true_positive")
+                self.assertEqual(await batch.publish(require_all=True), {"duplicate": 1, "conflict": 1})
+            self.assertEqual(cog._imagescan_store.rows(10), [])
+            self.assertFalse(any(path.is_file() for path in cog._imagescan_files_path.rglob("*")))
+
+    async def test_cancelled_upload_waits_for_staging_and_discards_the_file(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
+            cog = honeypot.Honeypot(_Bot(), _operational_support())
+            await cog._init_imagescan_store()
+            loop = asyncio.get_running_loop()
+            started = loop.create_future()
+            release = Event()
+            write = Path.write_bytes
+
+            def blocked_write(path, data):
+                loop.call_soon_threadsafe(started.set_result, path)
+                self.assertTrue(release.wait(timeout=5))
+                return write(path, data)
+
+            async def upload():
+                async with honeypot.imagescan.SampleBatch(cog, 10, 99) as batch:
+                    await batch.add_upload(b"abc", "image.png", "sample.zip")
+                    await batch.publish()
+
+            with (
+                mock.patch.object(Path, "write_bytes", blocked_write),
+                mock.patch.object(honeypot.imagescan, "image_hashes_from_bytes", return_value={"sha256": "abc"}),
+            ):
+                task = asyncio.create_task(upload())
+                path = await asyncio.wait_for(started, timeout=5)
+                try:
+                    task.cancel()
+                    await asyncio.sleep(0)
+                    self.assertFalse(task.done())
+                finally:
+                    release.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+            self.assertFalse(path.exists())
+            self.assertEqual(cog._imagescan_store.rows(10), [])
+
     async def test_repeated_zip_upload_preserves_the_original_sample_file(self):
         with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
             cog = honeypot.Honeypot(_Bot(), _operational_support())
@@ -668,14 +884,55 @@ class DetectionDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
                 "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwC"
                 "AAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
             )
-            upload = honeypot.imagescan._imagescan_add_bytes_sample
-            args = (cog, 10, data, "same.png", "sample.zip#same.png")
-            status, sample = await upload(*args, "true_positive", 99)
-            self.assertEqual(status, "inserted")
-            for decision, expected in (("true_positive", "duplicate"), ("false_positive", "conflict")):
-                status, _ = await upload(*args, decision, 99)
-                self.assertEqual(status, expected)
+            for expected in ("inserted", "duplicate"):
+                async with honeypot.imagescan.SampleBatch(cog, 10, 99) as batch:
+                    self.assertTrue(await batch.add_upload(data, "same.png", "sample.zip#same.png"))
+                    self.assertEqual(await batch.publish(), {expected: 1})
+                sample = cog._imagescan_store.rows(10)[0]
                 self.assertEqual(Path(sample["file_path"]).read_bytes(), data)
+            async with honeypot.imagescan.SampleBatch(cog, 10, 99) as batch:
+                await batch.add_file(Path(sample["file_path"]), "false_positive")
+                await batch.add_file(Path(sample["file_path"]), "false_positive")
+                self.assertEqual(await batch.publish(), {"conflict": 2})
+            self.assertEqual(Path(sample["file_path"]).read_bytes(), data)
+
+    async def test_oversized_review_file_is_rejected_before_staging(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
+            cog = honeypot.Honeypot(_Bot(), _operational_support())
+            await cog._init_imagescan_store()
+            source = Path(directory) / "sample.png"
+            source.write_bytes(base64.b64decode(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwC"
+                "AAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+            ))
+            imagescan = honeypot.imagescan
+            with mock.patch.object(imagescan, "DETECTION_IMAGE_READ_MAX_BYTES", source.stat().st_size - 1):
+                async with imagescan.SampleBatch(cog, 10, 99) as batch:
+                    with self.assertRaises(imagescan.ImageSkippedError):
+                        await batch.add_file(source, "true_positive")
+                    self.assertEqual(await batch.publish(require_all=True), {})
+            self.assertTrue(source.is_file())
+            self.assertFalse(any(path.is_file() for path in cog._imagescan_files_path.rglob("*")))
+            with mock.patch.object(imagescan, "DETECTION_IMAGE_READ_MAX_BYTES", source.stat().st_size):
+                async with imagescan.SampleBatch(cog, 10, 99) as batch:
+                    await batch.add_file(source, "true_positive")
+                    self.assertEqual(await batch.publish(require_all=True), {"inserted": 1})
+
+    async def test_reviewed_evidence_is_independent_across_guilds(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
+            cog = honeypot.Honeypot(_Bot(), _operational_support())
+            await cog._init_imagescan_store()
+            source = Path(directory) / "sample.png"
+            source.write_bytes(base64.b64decode(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwC"
+                "AAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+            ))
+            for guild_id in (10, 11):
+                for outcome in ("inserted", "duplicate"):
+                    async with honeypot.imagescan.SampleBatch(cog, guild_id, 99) as batch:
+                        await batch.add_file(source, "true_positive")
+                        self.assertEqual(await batch.publish(require_all=True), {outcome: 1})
+                self.assertEqual(len(cog._imagescan_store.rows(guild_id)), 1)
 
     async def test_duplicate_file_sample_keeps_existing_record_and_canonical_file(self):
         with TemporaryDirectory(ignore_cleanup_errors=True) as directory:
@@ -691,21 +948,20 @@ class DetectionDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
                     )
                 )
 
-                first_status, first = await cog._imagescan_add_file_sample(
-                    10, source, "true_positive", 99
-                )
-                canonical = Path(first["file_path"])
+                async with honeypot.imagescan.SampleBatch(cog, 10, 99) as batch:
+                    await batch.add_file(source, "true_positive")
+                    self.assertEqual(await batch.publish(require_all=True), {"inserted": 1})
+                canonical = Path(cog._imagescan_store.rows(10)[0]["file_path"])
                 canonical_bytes = canonical.read_bytes()
-                second_status, _second = await cog._imagescan_add_file_sample(
-                    10, source, "true_positive", 99
-                )
+                async with honeypot.imagescan.SampleBatch(cog, 10, 99) as batch:
+                    await batch.add_file(source, "true_positive")
+                    self.assertEqual(await batch.publish(require_all=True), {"duplicate": 1})
                 with closing(sqlite3.connect(cog._imagescan_db_path)) as connection:
                     row_count = connection.execute(
                         """SELECT COUNT(*) FROM imagescan_samples
                            WHERE guild_id = '10' AND active = 1"""
                     ).fetchone()[0]
 
-                self.assertEqual((first_status, second_status), ("inserted", "duplicate"))
                 self.assertEqual(row_count, 1)
                 self.assertTrue(canonical.exists())
                 self.assertEqual(canonical.read_bytes(), canonical_bytes)
@@ -762,13 +1018,10 @@ class DetectionDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
                     return CommitFailingConnection(real_connect(*args, **kwargs))
 
                 cog._imagescan_store._db.connection_factory = commit_failing_connect
-                try:
-                    status, _sample = await cog._imagescan_add_file_sample(
-                        10, source, "true_positive", 99
-                    )
-                except sqlite3.OperationalError:
-                    status = "raised"
-
+                async with honeypot.imagescan.SampleBatch(cog, 10, 99) as batch:
+                    await batch.add_file(source, "true_positive")
+                    with self.assertRaisesRegex(sqlite3.OperationalError, "injected commit failure"):
+                        await batch.publish(require_all=True)
                 with closing(real_connect(cog._imagescan_db_path)) as connection:
                     row_count = connection.execute(
                         "SELECT COUNT(*) FROM imagescan_samples WHERE guild_id = '10'"
@@ -779,7 +1032,6 @@ class DetectionDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(canonical_was_published, [True])
                 self.assertEqual(row_count, 0)
                 self.assertEqual(canonical_files, [])
-                self.assertEqual(status, "error")
 
     async def test_file_sample_does_not_overwrite_untracked_canonical_file(self):
         with TemporaryDirectory(ignore_cleanup_errors=True) as directory:
@@ -798,15 +1050,15 @@ class DetectionDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
                 canonical = imports / f"{sha256(payload).hexdigest()[:12]}-source.png"
                 canonical.write_bytes(b"pre-existing canonical")
 
-                status, _sample = await cog._imagescan_add_file_sample(
-                    10, source, "true_positive", 99
-                )
+                async with honeypot.imagescan.SampleBatch(cog, 10, 99) as batch:
+                    await batch.add_file(source, "true_positive")
+                    await batch.add_file(source, "true_positive")
+                    self.assertEqual(await batch.publish(), {"conflict": 2})
 
                 with closing(sqlite3.connect(cog._imagescan_db_path)) as connection:
                     row_count = connection.execute(
                         "SELECT COUNT(*) FROM imagescan_samples WHERE guild_id = '10'"
                     ).fetchone()[0]
-                self.assertEqual(status, "conflict")
                 self.assertEqual(row_count, 0)
                 self.assertEqual(canonical.read_bytes(), b"pre-existing canonical")
 
@@ -913,7 +1165,7 @@ class DetectionDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
                 ctx = self._doctor_context()
 
                 with mock.patch.object(
-                    honeypot.Path,
+                    Path,
                     "read_bytes",
                     side_effect=OSError("injected probe read failure"),
                 ):
@@ -1169,12 +1421,11 @@ class DetectionDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
                 )
                 copied = []
 
-                async def copy_sample(guild_id, source_path, decision, moderator_id):
+                async def copy_sample(batch, source_path, decision):
                     self.assertTrue(source_path.exists())
-                    copied.append((source_path.read_bytes(), decision, moderator_id))
-                    return "inserted", {}
+                    copied.append((source_path.read_bytes(), decision, batch.moderator_id))
 
-                cog._imagescan_add_file_sample = copy_sample
+                honeypot.imagescan.SampleBatch.add_file = copy_sample
                 cog._case_review_rerender = mock.AsyncMock()
 
                 await cog.resolve_detection_case(
