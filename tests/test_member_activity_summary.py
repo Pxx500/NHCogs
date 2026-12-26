@@ -12,6 +12,42 @@ nhmisc = load_nhmisc_module()
 
 
 class MemberActivitySummaryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_daily_retention_expires_detail_and_history_during_empty_days(self):
+        with TemporaryDirectory() as directory:
+            store = nhmisc.ActivityStore(Path(directory) / "activity.sqlite3")
+            await store.initialize()
+            guild = types.SimpleNamespace(id=1, member_count=100)
+            cog = nhmisc.NHMisc.__new__(nhmisc.NHMisc)
+            cog.bot = object()
+            cog._activity_store = store
+            config = mock.AsyncMock(return_value={
+                "activity_channel": None,
+                "activity_history_retention_days": 2,
+                "activity_detail_retention_days": 2,
+            })
+            cog.config = types.SimpleNamespace(guild=lambda _: types.SimpleNamespace(all=config))
+            cog._support = types.SimpleNamespace(get_log_channel=lambda *_: None)
+            active = datetime(2026, 7, 24, 12, tzinfo=timezone.utc)
+            await store.record_message(guild.id, active.date(), 12, 42, 100, None, active)
+
+            with mock.patch.object(nhmisc, "approved_guilds", return_value=[guild]):
+                for elapsed in (1, 2, 3):
+                    today = active.date() + timedelta(days=elapsed)
+                    cog._utc_today = mock.Mock(return_value=today)
+                    await cog._close_stale_activity_days_for_all_guilds(send_reports=True)
+                    self.assertEqual(
+                        await store.count_detail_rows_older_than(guild.id, today),
+                        1 if elapsed == 1 else 0,
+                    )
+                    self.assertEqual(
+                        await store.count_history_rows_older_than(guild.id, today),
+                        (1, 1, 1) if elapsed <= 2 else (0, 0, 0),
+                    )
+
+            config.reset_mock()
+            await cog._close_stale_activity_days_for_guild(guild, send_reports=True)
+            config.assert_not_awaited()
+
     async def test_summary_uses_configured_utc_retention_without_a_report_channel(self):
         with TemporaryDirectory() as directory:
             cog = nhmisc.NHMisc.__new__(nhmisc.NHMisc)

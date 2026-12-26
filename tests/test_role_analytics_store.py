@@ -275,6 +275,14 @@ class RoleAnalyticsStoreTests(unittest.IsolatedAsyncioTestCase):
         )
         await self.store.activate_generation(123, generation, 1)
 
+    async def test_discard_cannot_remove_the_active_generation(self):
+        await self._activate_single_member_guild()
+        state = await self.store.get_state(123)
+
+        await self.store.discard_generation(123, state.active_generation)
+
+        self.assertEqual(await self.store.matching_user_ids(123, "1", ()), (1,))
+
     async def test_active_generation_stays_queryable_while_a_replacement_stages(self):
         await self._activate_single_member_guild()
 

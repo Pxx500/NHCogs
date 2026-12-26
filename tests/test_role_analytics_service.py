@@ -167,6 +167,29 @@ class RoleAnalyticsServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state.status, role_analytics_store.SyncStatus.RETRYING)
         self.assertEqual(await self.store.count_matching(guild.id, "1 = 1", ()), 2)
 
+    async def test_pruning_failure_keeps_newly_activated_members_queryable(self):
+        guild = FakeGuild([FakeMember(1, (123, 10))])
+        service = role_analytics_service.RoleAnalyticsService(FakeBot(), self.store)
+        initial = await service.sync_guild(guild, manual=True)
+        guild.members = [FakeMember(2, (123, 20)), FakeMember(3, (123, 20))]
+
+        with mock.patch.object(
+            self.store, "delete_inactive_generations", side_effect=RuntimeError("prune failed")
+        ), mock.patch.object(
+            self.store, "discard_generation", wraps=self.store.discard_generation
+        ) as discard:
+            with self.assertRaisesRegex(RuntimeError, "prune failed"):
+                await service.sync_guild(guild, manual=True)
+
+        state = await self.store.get_state(guild.id)
+        self.assertGreater(state.active_generation, initial.generation)
+        self.assertEqual(state.status, role_analytics_store.SyncStatus.FAILED)
+        predicate, parameters = role_expression.compile_role_expression(
+            role_expression.parse_role_expression("20")
+        )
+        self.assertEqual(await self.store.matching_user_ids(guild.id, predicate, parameters), (2, 3))
+        discard.assert_not_awaited()
+
     async def test_intent_loss_during_sync_preserves_old_generation_and_recovers(self):
         guild = FakeGuild([FakeMember(1, (123, 10))])
         bot = FakeBot()

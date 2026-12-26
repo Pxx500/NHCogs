@@ -543,8 +543,8 @@ show `0`.
 [p]nhmisc activity retention 31
 ```
 
-Sets how many days to keep detailed user/channel/thread rows. These rows power
-`usermodstats`, `selfchart`, and `chatchart`.
+Sets how many UTC days to keep detailed user/channel/thread rows, including today.
+These rows power `usermodstats`, `selfchart`, and `chatchart`.
 
 If lowering retention would delete existing rows, the bot first reports how many rows
 will be deleted and requires the same moderator to reply exactly:
@@ -561,7 +561,9 @@ Sets how long daily summary history is retained:
 
 - `-1`: keep daily summary history indefinitely;
 - `0`: send the daily summary, then delete that day's aggregate history;
-- any positive number: keep that many days of daily summary history.
+- any positive number: keep that many completed UTC days of daily summary history.
+
+Daily cleanup expires detail rows and summary history even on days with no activity.
 
 Reducing history retention also asks for `I understand` when it would permanently delete
 existing summary rows.
@@ -801,10 +803,13 @@ Pending retries are cancelled when the cog unloads, and their messages are marke
 `Retry cancelled` when Discord is reachable. After a reload, the normal startup sync
 checks roles again and schedules a new retry if needed.
 
-A reconciliation builds the replacement snapshot in a separate generation and swaps it in
-atomically, so `rolestats` and `roleusers` keep answering from the previous snapshot for
-the whole duration. If a reconciliation fails, the previous snapshot stays queryable and
-a retry is scheduled with exponential backoff.
+During role synchronization, `rolestats` uses the last available snapshot until the new
+one becomes active. If synchronization fails before activation, the previous snapshot
+remains available. If cleanup fails after activation, the new snapshot stays available.
+Background reconciliation retries cleanup failures with exponential backoff.
+
+`roleusers` refuses exports while synchronization is running and requires a verified
+member cache afterward.
 
 ```ini
 [p]rolestats 1348078496710135888 AND 1097204292198338692

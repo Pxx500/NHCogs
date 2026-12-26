@@ -682,8 +682,12 @@ class RoleAnalyticsStore(BufferedSQLiteStore[list[RoleChange]]):
                 """
                 DELETE FROM role_analytics_members
                 WHERE guild_id = ? AND generation = ?
+                  AND NOT EXISTS (
+                      SELECT 1 FROM role_analytics_state
+                      WHERE guild_id = ? AND active_generation = ?
+                  )
                 """,
-                (guild_id, generation),
+                (guild_id, generation, guild_id, generation),
             )
 
     def _delete_inactive_generations_sync(self, guild_id: int) -> None:
