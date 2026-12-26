@@ -139,7 +139,7 @@ class CustomCommandCatalogTests(unittest.IsolatedAsyncioTestCase):
 
             updated = catalog.AccessRules(role_ids=(300,), private_only=True, hide_preview=True)
             await store.edit(
-                guild_id=100, name="locked", expected_revision=created.revision,
+                expected=created,
                 editor_id=1, editor_name="Moderator", access=updated,
             )
             reopened = catalog.CustomCommandCatalog(path)
@@ -178,7 +178,7 @@ class CustomCommandCatalogTests(unittest.IsolatedAsyncioTestCase):
             ))
             with self.assertRaises(catalog.StaleRevision):
                 await store.edit(
-                    guild_id=100, name="personal", expected_revision=created.revision,
+                    expected=created,
                     editor_id=1, editor_name="Moderator", access=created.access,
                 )
 
@@ -207,7 +207,7 @@ class CustomCommandCatalogTests(unittest.IsolatedAsyncioTestCase):
                 access=catalog.AccessRules(user_ids=(200,), hide_preview=True),
             )
             edited = await store.edit(
-                guild_id=100, name="personal", expected_revision=created.revision,
+                expected=created,
                 editor_id=200, editor_name="Creator",
             )
 
@@ -238,14 +238,14 @@ class CustomCommandCatalogTests(unittest.IsolatedAsyncioTestCase):
                 responses=(catalog.ResponseDraft("first"),),
             )
             locked = await store.edit(
-                guild_id=100, name="limited", expected_revision=created.revision,
+                expected=created,
                 editor_id=1, editor_name="Moderator",
                 responses=(catalog.ResponseDraft("second"),),
                 access=catalog.AccessRules(role_ids=(300,), hide_preview=True),
             )
             with self.assertRaises(catalog.StaleRevision):
                 await store.edit(
-                    guild_id=100, name="limited", expected_revision=created.revision,
+                    expected=created,
                     editor_id=2, editor_name="Stale editor",
                     responses=(catalog.ResponseDraft("should not save"),),
                     access=catalog.AccessRules(),
@@ -333,9 +333,7 @@ class CustomCommandCatalogTests(unittest.IsolatedAsyncioTestCase):
             )
             response_id = created.responses[0].response_id
             edited = await store.edit(
-                guild_id=100,
-                name="hello",
-                expected_revision=1,
+                expected=created,
                 editor_id=300,
                 editor_name="Editor",
                 responses=(
@@ -349,9 +347,7 @@ class CustomCommandCatalogTests(unittest.IsolatedAsyncioTestCase):
 
             with self.assertRaises(catalog.StaleRevision):
                 await store.edit(
-                    guild_id=100,
-                    name="hello",
-                    expected_revision=1,
+                    expected=created,
                     editor_id=400,
                     editor_name="Stale editor",
                     responses=(catalog.ResponseDraft("must not commit"),),
@@ -363,6 +359,36 @@ class CustomCommandCatalogTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(edited.responses[0].weight, 250)
         self.assertEqual(edited.editors[0].user_id, 300)
         self.assertEqual(stored, edited)
+
+    async def test_recreated_command_rejects_stale_edits_and_deletes_even_at_the_same_time(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "commands.sqlite"
+            store = catalog.CustomCommandCatalog(path)
+            await store.initialize()
+            original = await store.create(
+                guild_id=100, name="hello", author_id=1, author_name="Moderator",
+                responses=(catalog.ResponseDraft("hello"),),
+            )
+            await store.delete(expected=original)
+            reopened = catalog.CustomCommandCatalog(path)
+            await reopened.initialize()
+            replacement = await reopened.create(
+                guild_id=100, name="HELLO", author_id=1, author_name="Moderator",
+                created_at=original.created_at,
+                responses=(catalog.ResponseDraft("hello", response_id=original.responses[0].response_id),),
+            )
+            self.assertEqual(original.revision, replacement.revision)
+            self.assertNotEqual(original.responses[0].response_id, replacement.responses[0].response_id)
+            with self.assertRaises(catalog.StaleRevision):
+                await store.edit(
+                    expected=original, editor_id=2, editor_name="Editor",
+                    responses=(catalog.ResponseDraft("overwrite"),), cooldowns={"member": 30},
+                )
+            with self.assertRaises(catalog.StaleRevision):
+                await store.delete(expected=original)
+            self.assertEqual(await reopened.get(100, "hello"), replacement)
+            await reopened.delete(expected=replacement)
+            self.assertIsNone(await store.get(100, "hello"))
 
     async def test_invalid_random_signature_never_creates_partial_command(self):
         with TemporaryDirectory() as directory:
@@ -449,9 +475,7 @@ class CustomCommandCatalogTests(unittest.IsolatedAsyncioTestCase):
                 responses=(catalog.ResponseDraft("hello"),),
             )
             await store.edit(
-                guild_id=100,
-                name="hello",
-                expected_revision=created.revision,
+                expected=created,
                 editor_id=200,
                 editor_name="Creator",
             )
@@ -477,16 +501,12 @@ class CustomCommandCatalogTests(unittest.IsolatedAsyncioTestCase):
                 responses=(catalog.ResponseDraft("hello"),),
             )
             command = await store.edit(
-                guild_id=100,
-                name="hello",
-                expected_revision=command.revision,
+                expected=command,
                 editor_id=200,
                 editor_name="First editor",
             )
             await store.edit(
-                guild_id=100,
-                name="hello",
-                expected_revision=command.revision,
+                expected=command,
                 editor_id=300,
                 editor_name="Second editor",
             )

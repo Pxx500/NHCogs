@@ -22,7 +22,7 @@
   "cog.rule_counts": "Triggers: {enabled} enabled, {rules_count} disabled",
   "cog.server_filter": "Server filter: {filter_summary}",
   "cog.current_settings": "Current settings",
-  "cog.selected_channel_unavailable": "One of the selected channels is unavailable. Reopen the editor",
+  "cog.selected_channel_unavailable": "A selected channel is unavailable. Use Clear channels and select new channels, or leave the list empty to allow server-wide replies",
   "cog.not_found": "Trigger not found",
   "cog.editor_title": "Trigger editor",
   "cog.create_help": "Create a message trigger",

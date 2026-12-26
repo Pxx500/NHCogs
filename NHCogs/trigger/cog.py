@@ -217,7 +217,14 @@ class MessageTriggers(commands.Cog):
 
     async def save(self, guild, draft):
         def apply(catalog):
-            if any(
+            current = catalog.rules.get(draft.id)
+            keeping_disabled_scope = (
+                current is not None
+                and not current.enabled
+                and not draft.enabled
+                and draft.channels == current.channels
+            )
+            if not keeping_disabled_scope and any(
                 not isinstance(guild.get_channel(item), discord.TextChannel)
                 for item in draft.channels
             ):

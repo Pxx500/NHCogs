@@ -164,9 +164,12 @@ class Catalog:
             if channel not in rule.channels:
                 continue
             channels = tuple(item for item in rule.channels if item != channel)
+            # An empty whitelist means server-wide. Keep the last ID until an explicit scope edit
+            if not channels and not rule.enabled:
+                continue
             self.rules[rule.id] = replace(
                 rule,
-                channels=channels,
+                channels=channels or rule.channels,
                 revision=rule.revision + 1,
                 enabled=rule.enabled and bool(channels),
             )

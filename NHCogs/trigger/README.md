@@ -27,4 +27,4 @@ For example, `[p]trigger cooldown 10 60` allows another trigger to reply after 1
 
 Use `[p]trigger global-filter whitelist add <channel or ID>` to allow a channel or `[p]trigger global-filter whitelist remove <channel or ID>` to remove it. The same actions work under `blacklist`. A deleted channel retained on the server whitelist can be removed by its saved ID. Only one server list can have entries at a time.
 
-Each trigger can also have its own channels. With an empty list, it applies throughout the server wherever the server filter and moderation allow replies. If Discord deletes the last channel on a trigger's own list, the trigger is disabled. A moderator can re-enable it in the editor.
+Each trigger can also have its own channels. With an empty list, it applies throughout the server wherever the server filter and moderation allow replies. If Discord deletes the last channel on a trigger's own list, the trigger stays restricted to that channel ID and is disabled. You can still edit its reply. To re-enable it, use **Clear channels** and select replacement channels, or leave the list empty to allow server-wide replies. Use **Change state** and save.
