@@ -33,7 +33,7 @@ from ..gateway_capabilities import GatewayCapabilityUnavailable, available
 from ..role_hierarchy import require_role_below_member
 from . import detection_runtime, imagescan, joinwatch_state, review_publication
 from .capture_capability import capture_needs_unavailable_content
-from .case_review import case_feedback_items
+from .case_review import case_feedback_items, validate_review_samples
 from .detection_cases import (
     HONEYPOT_CHANNEL_SIGNAL,
     HONEYPOT_IMAGE_SIGNAL,
@@ -410,6 +410,10 @@ async def resolve_detection_case(
             if snapshot is not None and decision is not None
             else None
         )
+        if decisions:
+            await asyncio.to_thread(
+                validate_review_samples, cog._detection_case_files_path, snapshot, decisions
+            )
         owned_role_ids = await asyncio.to_thread(
             cog._case_store.owned_role_ids, case_id
         )

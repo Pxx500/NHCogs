@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import mock
 
-from tests.detection_case_fixtures import capture_attachment, publish_primary
+from tests.detection_case_fixtures import capture_attachment, publish_primary, write_case_image
 from tests.harness import (
     CaseExpiryTestCase,
     _isolated_honeypot_modules,
@@ -192,7 +192,7 @@ class CaseModeratorDecisionTests(CaseExpiryTestCase):
                         appended.case.case_id,
                         appended.message.sequence,
                         0,
-                        Path(directory) / "proof.png",
+                        write_case_image(cog._detection_case_files_path, 10, appended.case.case_id, "proof.png"),
                     )
                 )
                 cog._execute_detection_case_operation = mock.AsyncMock()
@@ -529,7 +529,7 @@ class CaseModeratorDecisionTests(CaseExpiryTestCase):
                         appended.case.case_id,
                         appended.message.sequence,
                         0,
-                        Path(directory) / "proof.png",
+                        write_case_image(cog._detection_case_files_path, 10, appended.case.case_id, "proof.png"),
                     )
                 )
                 automatic_ban = cog._case_store.ensure_operation(

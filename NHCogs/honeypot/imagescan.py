@@ -31,8 +31,8 @@ from NHCogs.storage import finish_thread
 
 from . import detection_runtime
 from .detection_cases import ActionIntent, DetectionSignal
-from .detection_runtime import DETECTION_IMAGE_READ_MAX_BYTES
 from .image_detector import (
+    DETECTION_IMAGE_READ_MAX_BYTES,
     ImageSkippedError,
     image_hashes_from_bytes,
     match_image,

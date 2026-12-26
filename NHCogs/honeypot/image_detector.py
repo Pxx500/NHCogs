@@ -11,6 +11,7 @@ from PIL import Image, UnidentifiedImageError
 
 from NHCogs.messages import message as discord_text
 
+DETECTION_IMAGE_READ_MAX_BYTES = 25 * 1024 * 1024
 MAX_IMAGE_PIXELS = 20_000_000
 # Pillow detects the format from the content, not the filename. Formats such as TIFF, AVIF and ICO can decode to far
 # more pixels than their header reports, and EPS starts an external program.

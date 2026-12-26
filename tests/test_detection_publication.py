@@ -10,7 +10,12 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import mock
 
-from tests.detection_case_fixtures import capture_attachment, publish_evidence, publish_primary
+from tests.detection_case_fixtures import (
+    capture_attachment,
+    publish_evidence,
+    publish_primary,
+    write_case_image,
+)
 from tests.harness import (
     DetectionPipelineTestCase,
     _Bot,
@@ -350,8 +355,9 @@ class DetectionPublicationTests(DetectionPipelineTestCase):
                 )
                 case_id = appended.case.case_id
                 for attachment in range(11):
-                    evidence = data_path / f"evidence-{attachment}.png"
-                    evidence.write_bytes(b"image")
+                    evidence = write_case_image(
+                        original._detection_case_files_path, message.guild.id, case_id, f"evidence-{attachment}.png"
+                    )
                     await asyncio.to_thread(
                         capture_attachment,
                         original._case_store, case_id, 1, attachment, evidence,

@@ -6,10 +6,11 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest import mock
 
 from PIL import Image
 
-from tests.detection_case_fixtures import capture_attachment, publish_evidence
+from tests.detection_case_fixtures import capture_attachment, publish_evidence, write_case_image
 from tests.test_detection_cases import detection_cases_under_test as cases
 
 
@@ -995,7 +996,7 @@ class CaseReviewServiceTests(unittest.IsolatedAsyncioTestCase):
                 appended.case.case_id,
                 appended.message.sequence,
                 position,
-                Path(self.directory.name) / "1" / appended.case.case_id / f"{position}-same.png",
+                write_case_image(Path(self.directory.name), 1, appended.case.case_id, f"{position}-same.png"),
             )
             self.store.update_attachment_scan(
                 appended.case.case_id,
@@ -1070,7 +1071,7 @@ class CaseReviewServiceTests(unittest.IsolatedAsyncioTestCase):
             case_id,
             appended.message.sequence,
             0,
-            "case/2/0-second.png",
+            write_case_image(Path(self.directory.name), 1, case_id, "0-second.png"),
         )
         self.store.update_attachment_scan(
             case_id,
@@ -1091,6 +1092,30 @@ class CaseReviewServiceTests(unittest.IsolatedAsyncioTestCase):
             [None, None, "false_positive"],
         )
         self.assertEqual(snapshot.case.status, cases.CaseStatus.PENDING)
+
+    async def test_unsupported_image_cannot_lock_in_single_class_feedback(self):
+        case_id = self.create_case()
+        second = self.store.get_case(case_id).attachments[1]
+        path = Path(second.evidence_path)
+        Image.new("RGB", (8, 8)).save(path, format="TIFF")
+        for action in ("tp", "fp"):
+            with self.assertRaisesRegex(ValueError, "Ignore"):
+                await self.service.apply_bulk(case_id, action, 7)
+            self.assertTrue(all(
+                item.learning_decision is None for item in self.store.get_case(case_id).attachments
+            ))
+        await self.service.apply_individual(second.key, "ignore", 7)
+        updated = await self.service.apply_bulk(case_id, "tp", 7)
+        self.assertEqual([item.learning_decision for item in updated.attachments], ["true_positive", "ignored"])
+
+    async def test_oversized_image_can_still_be_ignored(self):
+        case_id = self.create_case()
+        key = self.store.get_case(case_id).attachments[0].key
+        with mock.patch.object(case_review, "DETECTION_IMAGE_READ_MAX_BYTES", 8):
+            with self.assertRaisesRegex(ValueError, "Image 1.1"):
+                await self.service.apply_individual(key, "tp", 7)
+            updated = await self.service.apply_individual(key, "ignore", 7)
+        self.assertEqual(updated.attachments[0].learning_decision, "ignored")
 
     async def test_contradictory_feedback_leaves_the_second_choice_open(self):
         case_id = self.create_case()
@@ -1130,6 +1155,10 @@ class CaseReviewServiceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_bulk_action_updates_only_unresolved_images(self):
         case_id = self.create_case()
+        second = self.store.get_case(case_id).attachments[1]
+        image = Image.new("RGB", (8, 8))
+        image.putpixel((1, 1), (255, 255, 255))
+        image.save(second.evidence_path)
         await self.service.apply_individual(
             cases.AttachmentKey(case_id, 1, 0), "fp", moderator_id=7
         )
@@ -1179,7 +1208,7 @@ class CaseReviewServiceTests(unittest.IsolatedAsyncioTestCase):
             case_id,
             late.message.sequence,
             0,
-            "case/2/0-late.png",
+            write_case_image(Path(self.directory.name), 1, case_id, "0-late.png"),
         )
 
         snapshot = await self.service.apply_bulk(

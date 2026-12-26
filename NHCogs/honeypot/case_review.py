@@ -32,7 +32,12 @@ from .detection_cases import (
     OperationStatus,
     OperationType,
 )
-from .image_detector import ImageSample, image_hashes_from_bytes, sample_classes_overlap
+from .image_detector import (
+    DETECTION_IMAGE_READ_MAX_BYTES,
+    ImageSample,
+    image_hashes_from_bytes,
+    sample_classes_overlap,
+)
 
 # Discord embed limits. An embed carries at most 25 fields and each field value
 # is capped at 1024 characters; both are platform constants, not tuning knobs.
@@ -224,27 +229,38 @@ def contained_case_evidence_root(
     return case_root
 
 
-def _validate_review_samples(root: Path, snapshot: CaseSnapshot, decisions: Mapping[AttachmentKey, str]) -> None:
-    """Reject contradictions within the case before its decisions become immutable."""
+def validate_review_samples(
+    root: Path, snapshot: CaseSnapshot, decisions: Mapping[AttachmentKey, str]
+) -> None:
+    """Check that the proposed labels can be promoted before they become immutable."""
+    labels = {"true_positive", "false_positive"}
+    new = {
+        item.key for item in snapshot.attachments
+        if item.learning_decision is None and decisions.get(item.key) in labels
+    }
+    if not new:
+        return
+    contained_case_evidence_root(root, snapshot, snapshot.case.case_id)
     choices = [
         (item, decisions.get(item.key, item.learning_decision))
         for item in snapshot.attachments if item.evidence_path and is_persisted_image_attachment(item)
     ]
-    if not {"true_positive", "false_positive"}.issubset({choice for _, choice in choices}):
-        return
-    contained_case_evidence_root(root, snapshot, snapshot.case.case_id)
+    mixed = labels.issubset({choice for _, choice in choices})
     samples: dict[str, ImageSample] = {}
     for item, choice in choices:
-        if choice not in {"true_positive", "false_positive"}:
-            continue
-        path = Path(item.evidence_path)
-        if not path.is_file():
+        if choice not in labels or (not mixed and item.key not in new):
             continue
         try:
-            hashes = image_hashes_from_bytes(path.read_bytes())
+            with Path(item.evidence_path).open("rb") as handle:
+                data = handle.read(DETECTION_IMAGE_READ_MAX_BYTES + 1)
+            if len(data) > DETECTION_IMAGE_READ_MAX_BYTES:
+                raise ValueError("review image exceeds the scanner limit")
+            hashes = image_hashes_from_bytes(data)
         except (OSError, ValueError, SyntaxError) as error:
             raise ValueError(discord_text(
-                "honeypot_case_review.summary.confirmed_image_evidence_is_no_longer_available"
+                "honeypot_case_review.summary.unusable_image",
+                message_sequence=item.message_sequence,
+                position=item.position + 1,
             )) from error
         digest = hashes["sha256"]
         if digest in samples and samples[digest].decision != choice:
@@ -264,7 +280,7 @@ class CaseReviewService:
     async def _save(
         self, snapshot: CaseSnapshot, decisions: Mapping[AttachmentKey, str], moderator_id: int
     ) -> CaseSnapshot:
-        await asyncio.to_thread(_validate_review_samples, self._evidence_root, snapshot, decisions)
+        await asyncio.to_thread(validate_review_samples, self._evidence_root, snapshot, decisions)
         await asyncio.to_thread(
             self._store.apply_attachment_decisions,
             snapshot.case.case_id,

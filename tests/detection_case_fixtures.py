@@ -1,7 +1,16 @@
 import json
 from datetime import datetime, timedelta, timezone
 
+from PIL import Image
+
 _TEST_EVIDENCE_LIMIT = 1 << 40
+
+
+def write_case_image(root, guild_id, case_id, filename):
+    path = root / str(guild_id) / case_id / filename
+    path.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (8, 8), "blue").save(path)
+    return path
 
 
 class DetectionCaseBuilder:

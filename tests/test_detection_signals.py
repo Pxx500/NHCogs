@@ -3,6 +3,7 @@ and the counters a moderator can read back.
 """
 
 import asyncio
+import io
 import sqlite3
 import unittest
 from contextlib import asynccontextmanager, closing
@@ -11,6 +12,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import mock
+
+from PIL import Image
 
 from tests.harness import (
     _isolated_honeypot_modules,
@@ -640,12 +643,17 @@ class DetectionSignalOutcomeTests(unittest.IsolatedAsyncioTestCase):
                 await self._settings(cog, guild, imagescan_detector_enabled=True)
                 cog._case_review_rerender = mock.AsyncMock()
 
+                image = io.BytesIO()
+                Image.new("RGB", (8, 8), "blue").save(image, format="PNG")
+                similar = image.getvalue()
+
                 def hashes(data):
-                    return dict.fromkeys(("phash", "dhash", "ahash"), "f" * 16) | {"sha256": data.decode()}
+                    digest = "similar" if data == similar else data.decode()
+                    return dict.fromkeys(("phash", "dhash", "ahash"), "f" * 16) | {"sha256": digest}
 
                 with mock.patch.object(honeypot.imagescan, "image_hashes_from_bytes", side_effect=hashes):
                     await cog.on_message(self._message(
-                        guild, author, content="review", attachments=self._attachments(1, payloads=[b"similar"])
+                        guild, author, content="review", attachments=self._attachments(1, payloads=[similar])
                     ))
                     case = await self._snapshot(cog, guild.id, author.id)
                     self.assertTrue(await cog.resolve_detection_case(case.case.case_id, "images:fp", moderator_id=99))

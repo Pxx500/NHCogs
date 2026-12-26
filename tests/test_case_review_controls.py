@@ -11,7 +11,7 @@ from threading import Event
 from types import SimpleNamespace
 from unittest import mock
 
-from tests.detection_case_fixtures import DetectionCaseBuilder, capture_attachment
+from tests.detection_case_fixtures import DetectionCaseBuilder, capture_attachment, write_case_image
 from tests.harness import (
     CaseExpiryTestCase,
     _Bot,
@@ -37,7 +37,10 @@ class CaseReviewControlTests(CaseExpiryTestCase):
                             appended = builder.add_message(
                                 attachments=(builder.attachment(0, "proof.png"),),
                             )
-                            builder.capture(appended.message.sequence, 0, Path(directory) / "proof.png")
+                            root = cog._detection_case_files_path
+                            builder.capture(appended.message.sequence, 0, write_case_image(
+                                root, 100, builder.case_id, "proof.png"
+                            ))
                             builder.scan(appended.message.sequence, 0, matched=matched)
                             items = honeypot.case_feedback_items(builder.store.get_case(builder.case_id))
                             honeypot.DetectionCaseView.add_item = lambda view, item: setattr(
@@ -88,7 +91,9 @@ class CaseReviewControlTests(CaseExpiryTestCase):
                                 later = builder.add_message(
                                     attachments=(builder.attachment(0, "later.png"),),
                                 )
-                                builder.capture(later.message.sequence, 0, Path(directory) / "later.png")
+                                builder.capture(later.message.sequence, 0, write_case_image(
+                                    root, 100, builder.case_id, "later.png"
+                                ))
                                 await confirmation.children[0].callback(SimpleNamespace(
                                     user=interaction.user,
                                     response=SimpleNamespace(defer=mock.AsyncMock(), is_done=lambda: False),
@@ -126,14 +131,15 @@ class CaseReviewControlTests(CaseExpiryTestCase):
                     ),
                     (),
                 )
-                for position, filename in enumerate(("proof.png", "invoice.pdf")):
+                proof = write_case_image(cog._detection_case_files_path, 10, appended.case.case_id, "proof.png")
+                for position, path in enumerate((proof, proof.with_name("invoice.pdf"))):
                     self.assertTrue(
                         capture_attachment(
                             cog._case_store,
                             appended.case.case_id,
                             appended.message.sequence,
                             position,
-                            Path(directory) / filename,
+                            path,
                         )
                     )
                 cog._execute_detection_case_operation = mock.AsyncMock()
@@ -346,7 +352,7 @@ class CaseReviewControlTests(CaseExpiryTestCase):
                         appended.case.case_id,
                         appended.message.sequence,
                         0,
-                        Path(directory) / "proof.png",
+                        write_case_image(cog._detection_case_files_path, 10, appended.case.case_id, "proof.png"),
                     )
                 )
                 moderation = cog._case_store.ensure_operation(

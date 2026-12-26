@@ -99,6 +99,7 @@
   "summary.confirm_add_all": "Confirm Add all",
   "summary.confirm_all_fp": "Confirm All FP",
   "summary.confirm_all_tp": "Confirm All TP",
+  "summary.unusable_image": "Image {message_sequence}.{position} can't be used as a sample. Select Ignore for this image, then review the others",
   "summary.conflicting_images": "This choice conflicts with another image in this case. Choose the same classification for similar images or select Ignore",
   "summary.review_changed": "The image decisions changed while you were reviewing them. Check the latest choices and try again",
   "summary.confirmed_image_evidence_is_no_longer_available": "confirmed image evidence is no longer available",
