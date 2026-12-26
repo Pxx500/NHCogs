@@ -1166,6 +1166,46 @@ class DetectionCaseStoreTests(unittest.TestCase):
             ["forward_purge"],
         )
 
+    def test_source_delete_failure_and_retry_commit_together(self):
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        retry_at = now + timedelta(seconds=10)
+        case_id = self.store.append_message(self.message(40, now), ()).case.case_id
+        source = self.store.get_case(case_id).messages[0]
+        with closing(sqlite3.connect(self.database_path)) as db:
+            db.execute("""
+                CREATE TRIGGER interrupt_retry BEFORE INSERT ON detection_operations
+                WHEN NEW.operation_type = 'source_delete'
+                BEGIN SELECT RAISE(ABORT, 'interrupted'); END
+            """)
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "interrupted"):
+                self.store.record_source_delete_failure(
+                    source, DeleteStatus.TRANSIENT_FAILURE, "timeout", now, retry_at
+                )
+            db.execute("DROP TRIGGER interrupt_retry")
+        self.store.close()
+        restarted = DetectionCaseStore(self.database_path)
+        restarted.initialize()
+        snapshot = restarted.get_case(case_id)
+        self.assertIs(snapshot.messages[0].delete_status, DeleteStatus.PENDING)
+        self.assertFalse(snapshot.case.needs_attention)
+        self.assertFalse(snapshot.operations)
+        retry = restarted.record_source_delete_failure(
+            source, DeleteStatus.TRANSIENT_FAILURE, "timeout", now, retry_at
+        )
+        self.assertIsNone(restarted.record_source_delete_failure(
+            source, DeleteStatus.FORBIDDEN, "denied", now, retry_at
+        ))
+        restarted.close()
+        self.store.initialize()
+        snapshot = self.store.get_case(case_id)
+        self.assertIs(snapshot.messages[0].delete_status, DeleteStatus.TRANSIENT_FAILURE)
+        self.assertTrue(snapshot.case.needs_attention)
+        self.assertEqual(snapshot.operations, (retry,))
+        self.assertEqual((retry.attempts, retry.last_error, retry.result), (1, "timeout", "transient_failure"))
+        self.assertEqual(self.store.claim_due_operations(now), ())
+        claimed, = self.store.claim_due_operations(retry_at)
+        self.assertEqual((claimed.operation_id, claimed.attempts), (retry.operation_id, 2))
+
     def test_failed_message_delete_can_be_completed_by_a_retry(self):
         created_at = datetime(2026, 7, 13, 12, tzinfo=timezone.utc)
         appended = self.store.append_message(self.message(40, created_at), ())

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
@@ -12,6 +13,8 @@ from NHCogs.messages import message as discord_text
 
 from ..detection_cases import (
     OPERATION_RESULT_KICK_MISSING,
+    OPERATION_RESULT_KICK_WARNING_PROMPT,
+    OPERATION_RESULT_KICK_WARNING_REQUESTED,
     PLANNED_PREFIX,
     ActionIntent,
 )
@@ -22,7 +25,7 @@ from ..effects import (
     ModerationOrigin,
     resolve_member,
 )
-from ..settings import GuildSettings
+from ..settings import GuildSettings, ReviewKickFailWarningMode
 from .context import OperationContext, OperationOutcome
 from .moderation import effect_outcome, recover_effect
 
@@ -74,25 +77,44 @@ async def _execute_moderator_action(
             None, discord_text("honeypot.sanction_moderator_absent"), EffectStatus.FAILED,
             retry_disposition=EffectRetryDisposition.TERMINAL,
         )
-    effect_started_at = datetime.now(timezone.utc)
+    if member is not None or action is ActionIntent.BAN:
+        started = await asyncio.to_thread(
+            cog._case_store.start_operation_effect,
+            operation.operation_id,
+            operation.claim_token,
+            datetime.now(timezone.utc),
+        )
+        if not started:
+            raise RuntimeError("moderator action operation lease was lost")
+        # A departure during a review kick must come back to this decision's warning policy
+        result = await cog._execute_action(
+            guild,
+            member if member is not None else discord.Object(id=context.snapshot.case.user_id),
+            replace(guild_settings, automated_kick_fail_warning=False),
+            request_id=request_id,
+            reason=discord_text("honeypot_case_review.moderator_decision.honeypot_review", title=action.value.title()),
+            origin=ModerationOrigin.MANUAL,
+            action=action.value,
+            moderator=moderator,
+            confirmed_absent=member is None,
+        )
+        if (
+            result.status is not EffectStatus.KICK_MISSING
+            or guild_settings.review_kick_fail_warning is not ReviewKickFailWarningMode.TRUE
+        ):
+            return result
     started = await asyncio.to_thread(
-        cog._case_store.start_operation_effect,
+        cog._case_store.start_review_warning,
         operation.operation_id,
         operation.claim_token,
-        effect_started_at,
+        datetime.now(timezone.utc),
     )
     if not started:
-        raise RuntimeError("moderator action operation lease was lost")
-    return await cog._execute_action(
-        guild,
-        member if member is not None else discord.Object(id=context.snapshot.case.user_id),
-        guild_settings,
-        request_id=request_id,
-        reason=discord_text("honeypot_case_review.moderator_decision.honeypot_review", title=action.value.title()),
-        origin=ModerationOrigin.MANUAL,
-        action=action.value,
-        moderator=moderator,
-        confirmed_absent=member is None,
+        raise RuntimeError("moderator warning operation lease was lost")
+    if not await cog._punitive_effect_allowed(guild):
+        return ModerationEffectResult(None, None, EffectStatus.PLANNED)
+    return await cog._create_kick_fail_warning(
+        guild, context.snapshot.case.user_id, request_id=request_id, moderator=moderator,
     )
 
 
@@ -109,9 +131,14 @@ async def _apply_moderator_decision(
     guild = cog.bot.get_guild(snapshot.case.guild_id)
     if guild is None:
         raise RuntimeError("detection case guild is unavailable")
-    member = await resolve_member(cog.bot, guild, snapshot.case.user_id)
-    if member is None and action is ActionIntent.KICK and not guild_settings.automated_kick_fail_warning:
-        return OperationOutcome(result=OPERATION_RESULT_KICK_MISSING)
+    warning_requested = context.operation.result == OPERATION_RESULT_KICK_WARNING_REQUESTED
+    member = None if warning_requested else await resolve_member(cog.bot, guild, snapshot.case.user_id)
+    mode = guild_settings.review_kick_fail_warning
+    if (
+        member is None and action is ActionIntent.KICK and not warning_requested
+        and mode is not ReviewKickFailWarningMode.TRUE
+    ):
+        return _missing_kick_outcome(mode)
     result = await _execute_moderator_action(
         cog,
         context,
@@ -121,9 +148,17 @@ async def _apply_moderator_decision(
         guild_settings=guild_settings,
         request_id=request_id,
     )
+    if result.status is EffectStatus.KICK_MISSING:
+        return _missing_kick_outcome(mode)
     if result.status in (EffectStatus.SUCCEEDED, EffectStatus.KICK_AVOIDANCE_WARNING, EffectStatus.UNCONFIRMED):
         await cog._wait_for_detection_admission(guild.id, snapshot.case.user_id)
     return await effect_outcome(cog, context, action, result, moderator_owned=True)
+
+
+def _missing_kick_outcome(mode: ReviewKickFailWarningMode) -> OperationOutcome:
+    if mode is ReviewKickFailWarningMode.MANUAL:
+        return OperationOutcome(result=OPERATION_RESULT_KICK_WARNING_PROMPT)
+    return OperationOutcome(result=OPERATION_RESULT_KICK_MISSING)
 
 
 async def moderator_decision_handler(
@@ -139,6 +174,8 @@ async def moderator_decision_handler(
     if recovered is not None:
         await cog._wait_for_detection_admission(snapshot.case.guild_id, snapshot.case.user_id)
         return recovered
+    if operation.result == OPERATION_RESULT_KICK_MISSING:
+        return OperationOutcome(result=OPERATION_RESULT_KICK_MISSING)
     raw_config = await cog.config.guild_from_id(snapshot.case.guild_id).all()
     guild_settings = GuildSettings.from_mapping(raw_config)
     if guild_settings.dry_run:

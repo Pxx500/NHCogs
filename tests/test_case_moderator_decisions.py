@@ -765,6 +765,119 @@ class CaseModeratorDecisionTests(CaseExpiryTestCase):
                 self.assertEqual(snapshot.case.moderator_id, 99)
                 await drain_background_work(cog)
 
+    @staticmethod
+    def _kick_interaction(actor_id=99, *, allowed=True):
+        return SimpleNamespace(
+            user=SimpleNamespace(id=actor_id, guild_permissions=SimpleNamespace(manage_messages=allowed)),
+            response=SimpleNamespace(defer=mock.AsyncMock(), is_done=lambda: True),
+            followup=SimpleNamespace(send=mock.AsyncMock()),
+            delete_original_response=mock.AsyncMock(),
+        )
+
+    def _kick_review(self, honeypot, mode, automated):
+        bot = SanctionBot()
+        interaction = self._kick_interaction()
+        guild = SimpleNamespace(
+            id=10, me=SimpleNamespace(id=1, guild_permissions=SimpleNamespace(kick_members=True)),
+            get_member={99: interaction.user}.get,
+            fetch_member=mock.AsyncMock(side_effect=unknown_member(honeypot.discord)),
+        )
+        bot.get_guild = lambda _: guild
+        cog = honeypot.Honeypot(bot, _operational_support())
+        cog.config = self._config({
+            "dry_run": False, "review_kick_fail_warning": mode, "automated_kick_fail_warning": automated,
+        })
+        cog._schedule_case_review_followup = mock.Mock()
+        case_id = self._append_case(honeypot, cog, datetime.now(timezone.utc)).case.case_id
+        return cog, guild, case_id, interaction
+
+    async def test_missing_review_kick_uses_review_setting_independently_of_automation(self):
+        for automated in (False, True):
+            for mode in ("false", "true", "manual"):
+                with self.subTest(mode=mode, automated=automated), TemporaryDirectory() as directory:
+                    with _isolated_honeypot_modules(Path(directory)) as honeypot:
+                        cog, guild, case_id, interaction = self._kick_review(honeypot, mode, automated)
+                        await cog._case_review_moderation_interaction(interaction, case_id, "kick")
+                        snapshot = cog._case_store.get_case(case_id)
+                        if mode == "manual":
+                            self.assertEqual(snapshot.case.status.value, "pending")
+                            cog.sanctions.execute.assert_not_awaited()
+                            interaction.followup.send.assert_awaited_once()
+                            prompt = interaction.followup.send.await_args
+                            self.assertTrue(prompt.kwargs["ephemeral"])
+                            self.assertIn("zero-point warning", prompt.args[0])
+                            view = prompt.kwargs["view"]
+                            self.assertEqual([b.label for b in view.children], ["Yes", "No"])
+                            review = honeypot.review_publication.render_case(snapshot)
+                            self.assertIn("kick", review.moderation_actions)
+                            self.assertNotIn("failed", str(review.pages).lower())
+                            # The answer must never kick a member who has since rejoined
+                            guild.get_member = lambda uid: SimpleNamespace(id=uid)
+                            reply = self._kick_interaction()
+                            await view.children[0 if automated else 1].callback(reply)
+                            reply.delete_original_response.assert_awaited_once()
+                            snapshot = cog._case_store.get_case(case_id)
+                        else:
+                            interaction.followup.send.assert_not_awaited()
+                        self.assertEqual(snapshot.case.status.value, "resolved")
+                        self.assertEqual(snapshot.case.moderator_id, 99)
+                        review = honeypot.review_publication.render_case(snapshot)
+                        if mode == "true" or (mode == "manual" and automated):
+                            cog.sanctions.execute.assert_awaited_once()
+                            warning = cog.sanctions.execute.await_args.kwargs
+                            self.assertEqual((warning["action"], warning["points"]), ("warning", 0))
+                            self.assertEqual((warning["actor"].id, warning["target"].id), (99, 20))
+                            self.assertEqual(snapshot.case.resolution, "kick_avoidance_warning")
+                            self.assertIn("Kick-avoidance warning recorded", str(review.pages))
+                        else:
+                            cog.sanctions.execute.assert_not_awaited()
+                            self.assertIn("Kick skipped", str(review.pages))
+
+    async def test_review_kick_race_prompts_and_rejects_unauthorized_or_stale_answers(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
+            cog, guild, case_id, interaction = self._kick_review(honeypot, "manual", True)
+            target = SimpleNamespace(id=20, kick=mock.AsyncMock(side_effect=unknown_member(honeypot.discord)))
+            guild.get_member = {20: target, 99: interaction.user}.get
+            await cog._case_review_moderation_interaction(interaction, case_id, "kick")
+            target.kick.assert_awaited_once()
+            yes = interaction.followup.send.await_args.kwargs["view"].children[0]
+            for reply in (self._kick_interaction(allowed=False), self._kick_interaction(100)):
+                await yes.callback(reply)
+                reply.followup.send.assert_awaited_once()
+                self.assertEqual(cog._case_store.get_case(case_id).case.status.value, "pending")
+            replacement = cog._case_store.claim_moderator_action(case_id, "ban", 100, datetime.now(timezone.utc))
+            self.assertIsNotNone(replacement)
+            stale = self._kick_interaction()
+            await yes.callback(stale)
+            stale.followup.send.assert_awaited_once()
+            cog.sanctions.execute.assert_awaited_once()
+            self.assertEqual(cog.sanctions.execute.await_args.kwargs["action"], "kick")
+
+    async def test_warning_retry_after_restart_never_kicks_a_rejoined_member(self):
+        for mode in ("manual", "true"):
+            with self.subTest(mode=mode), TemporaryDirectory() as directory:
+                with _isolated_honeypot_modules(Path(directory)) as honeypot:
+                    cog, guild, case_id, interaction = self._kick_review(honeypot, mode, False)
+                    failed = honeypot.ModerationEffectResult(
+                        None, "Temporary failure", honeypot.detection.EffectStatus.FAILED
+                    )
+                    with mock.patch.object(cog, "_create_kick_fail_warning", return_value=failed):
+                        await cog._case_review_moderation_interaction(interaction, case_id, "kick")
+                        if mode == "manual":
+                            yes = interaction.followup.send.await_args.kwargs["view"].children[0]
+                            await yes.callback(self._kick_interaction())
+                    cog._case_store.close()
+                    cog._case_store.initialize()
+                    target = SimpleNamespace(id=20, kick=mock.AsyncMock())
+                    guild.get_member = {20: target, 99: interaction.user}.get
+                    now = datetime.now(timezone.utc) + timedelta(minutes=1)
+                    retry, = cog._case_store.claim_due_operations(now)
+                    await cog._execute_detection_case_operation(retry, now)
+                    target.kick.assert_not_awaited()
+                    cog.sanctions.execute.assert_awaited_once()
+                    self.assertEqual(cog.sanctions.execute.await_args.kwargs["action"], "warning")
+                    self.assertEqual(cog._case_store.get_case(case_id).case.resolution, "kick_avoidance_warning")
+
     async def test_moderator_actor_survives_failed_action_retry_and_resolution(self):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:

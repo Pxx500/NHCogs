@@ -14,7 +14,9 @@ from .detection_cases import (
     OPERATION_RESULT_BAN_OUTCOME_UNKNOWN,
     OPERATION_RESULT_CHANNEL_UNAVAILABLE,
     OPERATION_RESULT_KICK_AVOIDANCE_WARNING,
+    OPERATION_RESULT_KICK_MISSING,
     OPERATION_RESULT_KICK_OUTCOME_UNKNOWN,
+    OPERATION_RESULT_KICK_WARNING_PROMPT,
     OPERATION_RESULT_UNSUPPORTED_CHANNEL,
     REVIEW_UPLOAD_LIMIT_ERROR,
     AttachmentKey,
@@ -463,6 +465,7 @@ def render_timeline(snapshot: CaseSnapshot) -> CaseTimelineProjection:
                 OperationType.MODERATOR_KICK,
             }
             and operation.status.value in {"failed", "abandoned"}
+            and operation.result != OPERATION_RESULT_KICK_WARNING_PROMPT
         )
     )
     evidence_notes = tuple(
@@ -478,6 +481,7 @@ def _resolution_label(resolution: str) -> str:
     labels = {
         "ignore": discord_text("honeypot_case_review.summary.ignore"),
         "kick": discord_text("honeypot_case_review.summary.kick"),
+        OPERATION_RESULT_KICK_MISSING: discord_text("honeypot_case_review.summary.kick_missing"),
         "ban": discord_text("honeypot_case_review.summary.ban"),
         OPERATION_RESULT_KICK_AVOIDANCE_WARNING: discord_text("honeypot_case_review.summary.kick_avoidance_warning"),
         OPERATION_RESULT_KICK_OUTCOME_UNKNOWN: discord_text("honeypot_case_review.summary.kick_outcome_unknown"),
@@ -546,7 +550,9 @@ def _moderation_state(
         action = moderation.result
         if action is None and moderation_type.startswith("moderator_"):
             action = moderation_type.removeprefix("moderator_")
-        if moderation.result is not None and moderation.result.startswith("planned_"):
+        if moderation.result == OPERATION_RESULT_KICK_WARNING_PROMPT:
+            moderation_status = discord_text("honeypot_case_review.summary.kick_warning_prompt")
+        elif moderation.result is not None and moderation.result.startswith("planned_"):
             moderation_status = (
                 moderation.result.removeprefix("planned_").capitalize()
                 + discord_text("honeypot_case_review.summary.planned_dry_run")
@@ -653,10 +659,14 @@ def _case_resolution_lines(
                 item
                 for item in reversed(moderation_operations)
                 if item.status is OperationStatus.SUCCEEDED
-                and item.result == resolution
+                and (item.result == resolution or (
+                    resolution == "kick" and item.result == OPERATION_RESULT_KICK_MISSING
+                ))
             ),
             None,
         )
+        if operation is not None and operation.result == OPERATION_RESULT_KICK_MISSING:
+            action = OPERATION_RESULT_KICK_MISSING
         action_line = _resolution_label(action)
         if resolution.startswith("planned_"):
             action_line += discord_text("honeypot_case_review.summary.dry_run")
@@ -860,6 +870,7 @@ def render_case(snapshot: CaseSnapshot) -> CaseReviewProjection:
                 OperationType.MODERATOR_KICK,
             }
             and operation.status.value in {"failed", "abandoned"}
+            and operation.result != OPERATION_RESULT_KICK_WARNING_PROMPT
         )
     ) + tuple(
         discord_text("honeypot_case_review.summary.evidence_unavailable_for_message_attachment", message_sequence=attachment.message_sequence, position=attachment.position + 1, filename=attachment.filename)
