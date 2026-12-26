@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
+from contextlib import suppress
 from datetime import timedelta
 from typing import Any
 
 import discord
 
 from ..discord_admission import DeletionReason, Priority, for_bot
+from ..storage import finish_worker
 from .models import Ticket
 from .presentation import (
     UNKNOWN_AUTHOR,
@@ -213,11 +216,28 @@ class DiscordTicketProjection:
             roles=False,
             replied_user=False,
         )
+        admitted = None
+
+        def start_ping(send):
+            nonlocal admitted
+            request = send(content, allowed_mentions=allowed_mentions)
+            if not automatic:
+                return request
+            # Keep the same task the scheduler shields, only once admitted
+            admitted = asyncio.create_task(request)
+            return admitted
+
         try:
             await for_bot(self._bot).run_message(
                 Priority.BACKGROUND if automatic else Priority.REPLY, thread_id,
-                thread.send, content, allowed_mentions=allowed_mentions,
+                start_ping, thread.send,
             )
+        except asyncio.CancelledError:
+            if admitted is not None:
+                # Recovery must see the final history even if the response was lost
+                with suppress(Exception):
+                    await finish_worker(admitted)
+            raise
         except discord.NotFound as error:
             raise ProjectionNotFound from error
 
