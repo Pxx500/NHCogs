@@ -11,7 +11,7 @@ python tools/discord-delivery-replay/replay.py quiet
 python tools/discord-delivery-replay/replay.py burst --burst-size 75 --observer
 ~~~
 
-Each invocation runs one scenario in a fresh process. The JSON result includes delays in milliseconds from modal submission, HTTP attempts by method, server-side audit identities and the number of accepted posts for which the bot received no confirmation. The timeline timestamps request arrival at the loopback server and when its response was ready. The completion marker follows the moderator follow-up. The optional observer instruments bot-token REST and checks its attempt count against the server. Interaction callbacks and follow-ups are counted separately from the observer. The two restart cases recreate the audit consumer in the same process, retaining the server's deduplication state.
+Each invocation runs one scenario in a fresh process. The JSON result includes delays in milliseconds from modal submission, HTTP attempts by method, server-side audit identities and the number of accepted posts for which the bot received no confirmation. The timeline timestamps request arrival at the loopback server and when its response was ready. The completion marker follows the moderator follow-up. NHModeration publishes the case independently after recording the ban. The replay waits for the publication receipt separately. The optional observer instruments bot-token REST and checks its attempt count against the server. Interaction callbacks and follow-ups are counted separately from the observer. The two restart cases recreate the audit consumer in the same process, retaining the server's deduplication state.
 
 | Scenario | What it exercises |
 | --- | --- |
@@ -19,7 +19,7 @@ Each invocation runs one scenario in a fresh process. The JSON result includes d
 | burst | Two waves of member role updates. Start the punishment while the first wave drains and the next wave enters |
 | route-limit | One 100 ms HTTP 429 on the audit channel |
 | global-limit | One 100 ms global HTTP 429 on a bot-token audit send |
-| slow-modlog | One 100 ms HTTP 429 when Red publishes the moderation case after the ban |
+| slow-modlog | One 100 ms HTTP 429 when NHModeration publishes the moderation case after the ban |
 | disk-full | SQLite reaches its real file size limit while a moderator submits a ban. Check one rejected edit, no partial audit post and a successful ban and confirmation |
 | channel-made-public | Make a private edit destination public after intake. The queued edit must disappear without a POST and the moderator workflow must still finish |
 | failed-evidence | The evidence destination returns 403. The replay requires zero source deletions and zero bans |
@@ -48,7 +48,9 @@ The runner alternates arm order between trials and starts a fresh process for ea
 
 Use `--compare-only` to recheck captured data. For a single case, run `python tools/discord-delivery-replay/foreground.py global-limit --observer` and add `--direct` for the other arm. These local runs use synthetic delays and do not estimate Discord production latency.
 
-To measure the complete moderator workflow, run `python tools/discord-delivery-replay/moderation_trials.py --busy --observer`. The real modal saves private evidence, deletes the source, bans the member, updates the Red moderation case and replies to the moderator. The JSON includes elapsed milliseconds from invoking the modal to each stage of every submission. Omit `--busy` to remove competing role changes; omit `--observer` to remove traffic instrumentation. To measure the original implementation, run the **same script by absolute path** with `--baseline` from the baseline checkout with `PYTHONPATH=.`. Keep the dependency versions, sample count and observer setting fixed and alternate checkout order.
+To measure the complete moderator workflow, run `python tools/discord-delivery-replay/moderation_trials.py --busy --observer`. Each submission uses a different synthetic member so it exercises a new ban. The real modal saves private evidence, deletes the source, records the ban in NHModeration and replies to the moderator. The JSON includes elapsed milliseconds from invoking the modal to each stage of every submission. Omit `--busy` to remove competing role changes; omit `--observer` to remove traffic instrumentation. To measure the original implementation, run the **same script by absolute path** with `--baseline` from the baseline checkout with `PYTHONPATH=.`. Keep the dependency versions, sample count and observer setting fixed and alternate checkout order.
+
+### Historical measurements before the NHModeration cutover
 
 On the synthetic two-wave workload, 150 role changes produced 150 audit posts and 150 audit lookups at the baseline. An integrated replay produced 53 posts and 53 lookups, with each member accounted for exactly once. Counting the modal, evidence and moderator reply gives 155 versus 58 total POST attempts. A lost audit response or channel-specific rate limit added one retry without creating another accepted post. The two observed role examples produced two posts; a join followed by three role grants produced one. Counts apply to these fixtures and routing settings.
 

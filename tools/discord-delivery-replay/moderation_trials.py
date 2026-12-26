@@ -4,23 +4,32 @@ import argparse
 import asyncio
 import json
 from collections import Counter
+from contextlib import nullcontext
 from pathlib import Path
 from statistics import median
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from fixtures import GUILD, SOURCE, TARGET, interaction, message
+import discord
+from fixtures import GUILD, SOURCE, interaction, member, message
 from redbot.__main__ import parse_cli_flags
 from redbot.core import data_manager
 from redbot.core.bot import Red
-from replay import MemberAction, PunishmentDetailsModal, PunishmentSelection, intake, prepare
+from replay import (
+    MemberAction,
+    PunishmentDetailsModal,
+    PunishmentSelection,
+    active_moderation,
+    intake,
+    prepare,
+)
 from wire import Wire
 
 from NHCogs.traffic.transport import TrafficObserver
 
 
 async def transactions(bot, wire, samples, busy, baseline):
-    guild, _, audit, honeypot, _, _ = await prepare(bot)
+    guild, _, audit, honeypot, _, _ = await prepare(bot, baseline=baseline)
     initial = 75 if busy else 0
     if baseline:
         worker = asyncio.create_task(audit.audit.deliver_roles())
@@ -32,19 +41,25 @@ async def transactions(bot, wire, samples, busy, baseline):
     next_wave = asyncio.create_task(intake(audit, guild, initial, initial))
     results = []
     try:
-        for i in range(samples):
-            source = bot._connection.create_message(
-                channel=guild.get_channel(SOURCE), data=message(GUILD + 2000 + i, SOURCE, TARGET, "Synthetic evidence")
-            )
-            modal = PunishmentDetailsModal(
-                honeypot._manual_punishment, source, PunishmentSelection(member_action=MemberAction.BAN)
-            )
-            modal.reason._value = "Synthetic reason"
-            start = wire.mark("submit")["ms"]
-            index = len(wire.events)
-            await modal.on_submit(interaction(bot._connection))
-            milestones = {e["name"]: e["ms"] - start for e in wire.events[index:] if "method" in e}
-            results.append({k: milestones[k] for k in ("defer", "evidence", "source-delete", "ban", "modlog", "followup")})
+        async with (nullcontext() if baseline else active_moderation(audit)) as posted:
+            for i in range(samples):
+                target = GUILD + 10000 + i
+                guild._add_member(discord.Member(data=member(target), state=bot._connection, guild=guild))
+                source = bot._connection.create_message(
+                    channel=guild.get_channel(SOURCE), data=message(GUILD + 2000 + i, SOURCE, target, "Synthetic evidence")
+                )
+                modal = PunishmentDetailsModal(
+                    honeypot._manual_punishment, source, PunishmentSelection(member_action=MemberAction.BAN)
+                )
+                modal.reason._value = "Synthetic reason"
+                start = wire.mark("submit")["ms"]
+                index = len(wire.events)
+                await modal.on_submit(interaction(bot._connection))
+                if posted is not None:
+                    await asyncio.wait_for(posted.wait(), 10)
+                    posted.clear()
+                milestones = {e["name"]: e["ms"] - start for e in wire.events[index:] if "method" in e}
+                results.append({k: milestones[k] for k in ("defer", "evidence", "source-delete", "ban", "modlog", "followup")})
         await next_wave
         while True:
             wire.audit_started.clear()

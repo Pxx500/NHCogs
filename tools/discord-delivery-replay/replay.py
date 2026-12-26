@@ -5,7 +5,7 @@ import asyncio
 import json
 import sqlite3
 from collections import Counter
-from contextlib import closing
+from contextlib import asynccontextmanager, closing
 from http import HTTPStatus
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -82,7 +82,46 @@ def pending_count(database):
         return conn.execute("SELECT COUNT(*) FROM audit_parts").fetchone()[0]
 
 
-async def prepare(bot, public=False):
+async def enable_cases(audit, guild):
+    # The benchmark baseline predates the ledger.
+    from NHCogs.nhmoderation.case_import import RedSnapshot  # noqa: PLC0415
+
+    snapshot = RedSnapshot(
+        guild_id=guild.id, bot_id=guild.me.id, digest="offline", imported_at=audit.history.utc_now(),
+        cases={}, log_settings={"mod_log": MODLOG, "latest_case_number": 0}, warnings={}, mutes={}, mod={},
+    )
+    await asyncio.to_thread(audit.history._store.import_red_cases, snapshot)
+    await audit.history.initialize()
+    audit.cases_active = guild.id in audit.history.imported_guilds
+    await audit.config.guild(guild).set_raw("transparency_channel_id", value=MODLOG)
+
+
+@asynccontextmanager
+async def active_moderation(audit):
+    # Expose only the active service. Loading the whole cog would start unrelated
+    # startup reconciliation and consume the queued audit fixtures too early.
+    get_cog = audit.bot.get_cog
+
+    def lookup(name):
+        return audit if name == "NHModeration" else get_cog(name)
+
+    posted = asyncio.Event()
+    receipt = audit.case_publications.receipt
+
+    async def record(*args):
+        await receipt(*args)
+        posted.set()
+
+    with patch.object(audit.bot, "get_cog", lookup), patch.object(audit.case_publications, "receipt", record):
+        worker = asyncio.create_task(audit.case_publications.run())
+        try:
+            yield posted
+        finally:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+
+
+async def prepare(bot, public=False, *, baseline=False):
     state = bot._connection
     state.user = discord.ClientUser(state=state, data=await bot.http.static_login("offline-only"))
     data = guild_payload()
@@ -91,14 +130,17 @@ async def prepare(bot, public=False):
     guild = discord.Guild(state=state, data=data)
     state._add_guild(guild)
     bot._red_ready.set()
-    await modlog._init(bot)
-    await modlog.set_modlog_channel(guild, guild.get_channel(MODLOG))
     support = OperationalSupport(bot)
     await support.settings_store.initialize()
     await support.operational_errors.initialize()
     audit = NHModeration(bot, support)
     honeypot = Honeypot(bot, support)
-    await audit.history.initialize()
+    if baseline:
+        await modlog._init(bot)
+        await modlog.set_modlog_channel(guild, guild.get_channel(MODLOG))
+        await audit.history.initialize()
+    else:
+        await enable_cases(audit, guild)
     # Match the production cog's connection lifetime on both measured revisions.
     # Opening and checkpointing a fresh SQLite connection per ban changes latency.
     honeypot._message_registry.open(flush_interval=1.0)
@@ -166,13 +208,19 @@ async def first_wave(audit, guild, wire, size):
         await intake(audit, guild, 0, size)
 
 
+async def reopen_moderation(bot, support):
+    audit = NHModeration(bot, support)
+    await audit.history.initialize()
+    audit.cases_active = GUILD in audit.history.imported_guilds
+    return audit
+
+
 async def start_consumer(audit, bot, support, wire, database):
     if wire.scenario == "restart-unsent":
         if wire.audit_count or wire.accepted or not await asyncio.to_thread(pending_count, database):
             raise AssertionError("Expected persisted intake before worker startup")
         await audit.audit.outbox.io(audit.audit.outbox.close)
-        audit = NHModeration(bot, support)
-        await audit.history.initialize()
+        audit = await reopen_moderation(bot, support)
     wire.initial_parts = await asyncio.to_thread(pending_count, database)
     await audit.audit.start_delivery()
     return audit
@@ -197,8 +245,7 @@ async def exercise(bot, wire, size):
             await role_sequences(audit, guild, first=2, stop=5, mark=wire.mark)
         if wire.scenario == "restart-inflight":
             await audit.audit.stop_delivery()
-            audit = NHModeration(bot, support)
-            await audit.history.initialize()
+            audit = await reopen_moderation(bot, support)
             await audit.audit.start_delivery()
             wire.release_response.set()
         if wire.scenario == "global-limit":
@@ -218,7 +265,10 @@ async def exercise(bot, wire, size):
                 await intake(audit, guild, size, size)
             wire.mark("second-wave-persisted")
 
-        await asyncio.gather(submit(), second_wave())
+        async with active_moderation(audit) as posted:
+            await asyncio.gather(submit(), second_wave())
+            if wire.scenario != "failed-evidence":
+                await asyncio.wait_for(posted.wait(), 10)
         while await asyncio.to_thread(pending_count, database):
             if audit.audit._publishing.done():
                 await audit.audit._publishing
@@ -299,8 +349,11 @@ def summarize(wire, size):
     names = [e["name"] for e in wire.events]
     required = ["submit", "defer", "evidence"]
     if wire.scenario != "failed-evidence":
-        required += ["source-delete", "ban", "modlog", "evidence-update", "public-result"]
-    elif "ban" in names or "source-delete" in names:
+        required += ["source-delete", "ban", "evidence-update", "public-result"]
+        published = [e for e in wire.events if e["name"] == "modlog" and e["status"] == HTTPStatus.OK]
+        if len(published) != 1 or names.index("modlog") < names.index("ban"):
+            raise AssertionError(f"Expected one successful case publication after the ban: {names}")
+    elif any(name in names for name in ("source-delete", "ban", "modlog")):
         raise AssertionError("Failed evidence capture permitted an irreversible effect")
     required += ["followup", "complete"]
     positions = [names.index(name) for name in required]
@@ -310,6 +363,8 @@ def summarize(wire, size):
         raise AssertionError(f"Unexpected moderation sequence: {names}")
     unconfirmed = check_audit(wire, size)
     starts = {name: next(e["ms"] for e in wire.events if e["name"] == name) for name in required}
+    if "modlog" in names:
+        starts["modlog"] = wire.events[names.index("modlog")]["ms"]
     return {
         "scenario": wire.scenario,
         "red": redbot.__version__,
