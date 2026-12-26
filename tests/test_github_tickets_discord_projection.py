@@ -332,6 +332,16 @@ class DiscordTicketProjectionTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ConnectionError):
             await adapter.find_ping(thread.id, 41, True, now)
 
+    async def test_fetched_thread_without_cached_membership_defers_recovery(self):
+        thread = FakeChannel(66)
+        thread.guild = None
+        bot = FakeBot({})
+        bot.fetched_channels[thread.id] = thread
+        adapter = adapter_module.DiscordTicketProjection(bot, lambda _ticket: object())
+        with self.assertRaises(adapter_module.ProjectionUnavailable):
+            await adapter.find_ping(thread.id, 41, True, datetime.now(timezone.utc))
+        self.assertEqual(thread.history_after, [])
+
     async def test_ping_recovery_rechecks_history_permission_before_accepting_an_empty_page(self):
         now = datetime(2026, 8, 26, 10, 0, tzinfo=timezone.utc)
         thread = FakeChannel(66)

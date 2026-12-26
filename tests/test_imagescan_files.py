@@ -53,6 +53,9 @@ class ImageScanFileTests(unittest.IsolatedAsyncioTestCase):
         name = "a" * 250 + ".png"
         first = await self.import_zip(10, name)
         self.store.deactivate(10, first["sample_id"])
+        path = Path(first["file_path"])
+        equivalent = path.parent / ".." / path.parent.name / path.name
+        self.store.update_file(10, first["sample_id"], str(equivalent), len(PNG))
         second = await self.import_zip(10, name)
         self.assertNotEqual(first["sample_id"], second["sample_id"])
         self.assertNotEqual(first["file_path"], second["file_path"])

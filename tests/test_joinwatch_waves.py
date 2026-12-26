@@ -281,6 +281,40 @@ class JoinwatchWaveTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await owner.status(guild, wave_id))["status"], "running")
                 self.assertEqual(_button_ids(message.edit.await_args.kwargs["view"])[0], f"honeypot:wave:{wave_id}:pause")
 
+    async def test_wave_error_refreshes_paused_controls_without_repeating_actions(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as hp:
+            groups = importlib.import_module("NHCogs.honeypot.joinwatch_groups")
+            waves = importlib.import_module("NHCogs.honeypot.joinwatch_waves")
+            approved = importlib.import_module("NHCogs.approved_guilds")
+            for failure in ("check_configuration", "prepare_enrollment"):
+                with self.subTest(failure=failure):
+                    cog, guild, _, lifecycle, _, now, sent, _ = _fixture(groups, count=3)
+                    owner = cog._joinwatch_waves = waves.JoinwatchWaves(cog)
+                    message = _wave_message(cog)
+                    cog.bot.guilds = [guild]
+                    cog._joinwatch_wave_edits = set()
+                    cog._joinwatch_last_prune = {guild.id: datetime.now(timezone.utc)}
+                    cog._support = SimpleNamespace(report_operational_error=AsyncMock())
+                    preview = await owner.preview(guild, groups.GroupCriteria(3, 15, 6), 42, now=now)
+                    wave_id = preview["id"]
+                    await owner.confirm(guild, wave_id, 42, True, now=now)
+                    await owner.attach_message(guild, wave_id, message.channel.id, message.id)
+                    with (
+                        patch.object(approved, "APPROVED_GUILD_IDS", {guild.id}),
+                        patch.object(hp.discord, "Embed", _OverviewEmbed),
+                        patch.object(lifecycle, failure, side_effect=ConnectionError("offline")) as action,
+                    ):
+                        await hp.Honeypot.joinwatch_wave_loop.function(cog)
+                        await asyncio.gather(*cog._joinwatch_wave_edits)
+                        await hp.Honeypot.joinwatch_wave_loop.function(cog)
+                    action.assert_awaited_once()
+                    cog._support.report_operational_error.assert_awaited_once()
+                    self.assertEqual(sent, [])
+                    message.edit.assert_awaited_once()
+                    edit = message.edit.await_args.kwargs
+                    self.assertIn("State: paused", edit["embed"].description)
+                    self.assertEqual(_button_ids(edit["view"])[0], f"honeypot:wave:{wave_id}:resume")
+
     async def test_completed_wave_refreshes_controls_after_failed_edit_and_restart(self):
         with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as hp:
             groups = importlib.import_module("NHCogs.honeypot.joinwatch_groups")

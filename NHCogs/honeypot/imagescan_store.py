@@ -1,6 +1,7 @@
 """Synchronous persistence for image-scan samples and reporting data."""
 
 import logging
+import os
 import re
 import sqlite3
 from collections import Counter, defaultdict
@@ -405,13 +406,12 @@ class ImageScanStore(BufferedSQLiteStore[ProfileBatch]):
             known = {item.sha256: item.decision for item in candidates}
             reserved_ids = self._existing_sample_ids(staged)
             with self._db.connection() as connection:
-                retired = {
-                    Path(row[0]) for row in connection.execute(
-                        "SELECT file_path FROM imagescan_samples "
-                        "WHERE guild_id = ? AND active = 0 AND file_path IS NOT NULL",
-                        (str(guild_id),),
-                    )
-                }
+                retired_rows = connection.execute(
+                    "SELECT file_path FROM imagescan_samples "
+                    "WHERE guild_id = ? AND active = 0 AND file_path IS NOT NULL",
+                    (str(guild_id),),
+                ).fetchall()
+            retired = {Path(os.path.realpath(row[0])) for row in retired_rows}
             additions: list[StagedSample] = []
             for original, temporary in staged:
                 sample = original
@@ -421,7 +421,7 @@ class ImageScanStore(BufferedSQLiteStore[ProfileBatch]):
                 if digest in known:
                     counts["duplicate" if known[digest] == sample["decision"] else "conflict"] += 1
                     continue
-                if temporary is not None and Path(sample["file_path"]) in retired:
+                if temporary is not None and retired and Path(os.path.realpath(sample["file_path"])) in retired:
                     # Preserve the retired row and its file, even if the image has the same name.
                     path = temporary.with_name(f"{uuid4().hex}{Path(sample['file_path']).suffix}")
                     sample = dict(sample, file_path=str(path))

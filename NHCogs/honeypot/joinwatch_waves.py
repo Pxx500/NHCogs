@@ -410,7 +410,13 @@ class JoinwatchWaves:
             ):
                 self._idle_guilds[guild_id] = before_gen
 
-    async def tick(self, guild, *, now=None):
+    async def tick(self, guild, *, now=None, on_error_pause=None):
+        async def pause_on_error(record, message):
+            record.update(status="paused", error=message)
+            await self._save(guild, record)
+            if on_error_pause is not None:
+                on_error_pause(record)
+
         coord = self._case_coord()
         if self._is_guild_idle(guild.id, coord):
             return None
@@ -434,8 +440,9 @@ class JoinwatchWaves:
                 try:
                     await self.cog._joinwatch_verification.check_configuration(guild)
                 except Exception:
-                    record.update(status="paused", error=discord_text("honeypot_joinwatch.waves.verification_configuration_is_unavailable"))
-                    await self._save(guild, record)
+                    await pause_on_error(
+                        record, discord_text("honeypot_joinwatch.waves.verification_configuration_is_unavailable")
+                    )
                     raise
                 queued = [] if any(entry["status"] == "enrolled" for entry in record["entries"].values()) else [uid for uid, entry in record["entries"].items() if entry["status"] in {"queued", "preparing"}][:WAVE_BATCH_SIZE]
             try:
@@ -446,8 +453,9 @@ class JoinwatchWaves:
             except Exception:
                 async with self._lock(guild):
                     failed = await self.status(guild, record["id"])
-                    failed.update(status="paused", error=discord_text("honeypot_joinwatch.waves.wave_execution_failed_check_moderator_diagnostics"))
-                    await self._save(guild, failed)
+                    await pause_on_error(
+                        failed, discord_text("honeypot_joinwatch.waves.wave_execution_failed_check_moderator_diagnostics")
+                    )
                 raise
             async with self._lock(guild):
                 record = await self.status(guild, record["id"])

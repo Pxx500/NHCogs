@@ -1094,10 +1094,12 @@ class GitHubSyncService:
                 timeline_etag=cursor.etag if cursor is not None else None,
                 last_timeline_at=(
                     max((event.occurred_at for event in timeline_events), default=now)
-                    if timeline is not None
+                    if cursor is not None
                     else None
                 ),
-                last_event_ids=tuple(event.event_id for event in timeline_events[-100:]),
+                last_event_ids=(
+                    tuple(event.event_id for event in timeline_events[-100:]) if cursor is not None else ()
+                ),
                 updated_at=now,
                 timeline_page=cursor.last_page if cursor is not None else 1,
                 observed_assignee_ids=tuple(

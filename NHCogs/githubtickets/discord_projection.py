@@ -293,8 +293,9 @@ class DiscordTicketProjection:
 
         async def read_page(after):
             # Discord can return an empty list when Read Message History is missing
-            me = channel.guild.me
-            permissions = channel.permissions_for(me) if me is not None else None
+            me = getattr(getattr(channel, "guild", None), "me", None)
+            permissions_for = getattr(channel, "permissions_for", None)
+            permissions = permissions_for(me) if me is not None and callable(permissions_for) else None
             if not permissions or not permissions.view_channel or not permissions.read_message_history:
                 raise ProjectionUnavailable("Discord history is unavailable")
             return [message async for message in channel.history(

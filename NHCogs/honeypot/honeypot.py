@@ -3,6 +3,7 @@ import logging
 import typing
 from collections import defaultdict, deque
 from datetime import datetime, timezone
+from functools import partial
 
 import discord
 from discord.ext import tasks
@@ -1545,10 +1546,11 @@ class Honeypot(commands.Cog):
     async def joinwatch_wave_loop(self) -> None:
         for guild in approved_guilds(self.bot):
             try:
-                record = await self._joinwatch_waves.tick(guild)
+                refresh = partial(joinwatch_commands.queue_wave_refresh, self, guild.id)
+                record = await self._joinwatch_waves.tick(guild, on_error_pause=refresh)
                 if record is not None:
                     if record["status"] in {"paused", "completed"}:
-                        joinwatch_commands.queue_wave_refresh(self, guild.id, record)
+                        refresh(record)
                     else:
                         await joinwatch_commands.update_wave_message(self, guild, record)
                 now = datetime.now(timezone.utc)
