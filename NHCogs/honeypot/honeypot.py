@@ -2218,7 +2218,7 @@ class Honeypot(commands.Cog):
     @keywords.group(name="attachments", invoke_without_command=True)
     @message_doc("honeypot.help.keyword_attachments")
     async def keyword_attachments(self, ctx: commands.Context) -> None:
-        return await self._send_group_overview(ctx, detection.config_keywords)
+        return await self._send_group_overview(ctx, detection.keyword_attachments_list)
 
     @keyword_attachments.command(name="add")
     @message_doc("honeypot.help.keyword_attachments_add")

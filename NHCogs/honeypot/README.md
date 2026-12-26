@@ -60,10 +60,10 @@ Groups: `[p]honeypot honeypot`, `[p]honeypot honeypot roles`, `[p]honeypot honey
 | `[p]honeypot honeypot keywords remove <keyword>` | Remove a scam phrase |
 | `[p]honeypot honeypot keywords list` | List scam phrases |
 | `[p]honeypot honeypot keywords reset` | Restore default phrases |
-| `[p]honeypot honeypot keywords attachments add <pattern>` | Add a filename-base regex |
-| `[p]honeypot honeypot keywords attachments remove <pattern>` | Remove a filename-base regex |
-| `[p]honeypot honeypot keywords attachments list` | List filename patterns |
-| `[p]honeypot honeypot keywords attachments reset` | Restore default patterns |
+| `[p]honeypot honeypot keywords attachments add <pattern>` | Add a case-insensitive pattern for the whole filename, including its extension |
+| `[p]honeypot honeypot keywords attachments remove <pattern>` | Remove a pattern by its text, ignoring case |
+| `[p]honeypot honeypot keywords attachments list` | List active filename patterns |
+| `[p]honeypot honeypot keywords attachments reset` | Clear all custom filename patterns |
 | `[p]honeypot spam toggle [true\|false]` | Detect repeats across channels |
 | `[p]honeypot spam action [review\|kick\|ban\|none]` | Spam action: review, kick, ban, none |
 | `[p]honeypot spam window [seconds]` | Matching window, 3–60 seconds |
@@ -72,6 +72,10 @@ Groups: `[p]honeypot honeypot`, `[p]honeypot honeypot roles`, `[p]honeypot honey
 | `[p]honeypot purge forward [seconds]` | Forward window, 0–300 seconds. Zero disables it |
 
 Detection combines account age, scam phrases, attachment counts and filenames, and enabled image matching. Spam detection requires matching messages with attachments or scam phrases. The main switch does not control JoinWatch, bait roles, or GIF interception.
+
+The bare `[p]honeypot honeypot keywords attachments` group shows active patterns in private channels and lists the commands. Add up to 10 patterns of 1 to 80 printable characters each. Surrounding whitespace is trimmed. Matching ignores case and covers the entire filename, including its extension. Only `*` (zero or more characters) and `?` (one character) are special. For example, `*.exe` matches `Setup.EXE`, and `scam?.png` matches `scam1.png` but misses `scam12.png`. At least two distinct attachments in a message must match, even if they match different patterns.
+
+The list starts empty. Previously stored regular expressions remain in `attachment_patterns` and are inactive. No command converts or deletes them. Add any desired replacements manually. The built-in check for two or more generic names such as `image.png`, `image (2).jpg` and `123.png` runs independently, including after `reset`.
 
 Firstpost detection and its commands have been retired. Existing firstpost configuration keys are pruned on load. Historical cases, pending case operations, and aggregate statistics remain intact. The old `firstpost_seen.sqlite` file and claim table are left untouched, but the detector no longer reads or writes them. An attachment-heavy first message no longer triggers firstpost, and enabled image scanning can evaluate it when no remaining detector has already selected an action.
 

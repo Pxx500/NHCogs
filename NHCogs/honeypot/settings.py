@@ -137,7 +137,16 @@ SCAM_KEYWORDS = [
     "crack",
     "generator",
 ]
-DEFAULT_ATTACHMENT_PATTERNS = [r"^image$", r"^image ?\(\d+\)$", r"^\d+$"]
+MAX_ATTACHMENT_WILDCARDS = 10
+MAX_ATTACHMENT_WILDCARD_LENGTH = 80
+
+
+def valid_attachment_wildcard(pattern: str) -> bool:
+    return (
+        0 < len(pattern) <= MAX_ATTACHMENT_WILDCARD_LENGTH
+        and bool(pattern.strip())
+        and pattern.isprintable()
+    )
 
 
 DEFAULTS: Mapping[str, object] = MappingProxyType(
@@ -168,7 +177,9 @@ DEFAULTS: Mapping[str, object] = MappingProxyType(
         "whitelist_mode": "bypass",
         "stats": DEFAULT_STATS.copy(),
         "scam_keywords": SCAM_KEYWORDS.copy(),
-        "attachment_patterns": DEFAULT_ATTACHMENT_PATTERNS.copy(),
+        # Keep stored regexes registered so startup pruning leaves them untouched
+        "attachment_patterns": [],
+        "attachment_wildcards": [],
         "gif_detector_enabled": False,
         "gif_detector_debug_enabled": False,
         "gif_detector_debug_channel": None,
@@ -398,7 +409,7 @@ class GuildSettings:
     whitelist_mode: WhitelistModeOption
     stats: dict[str, int]
     scam_keywords: list[str]
-    attachment_patterns: list[str]
+    attachment_wildcards: list[str]
     gif_detector_enabled: bool
     gif_detector_debug_enabled: bool
     gif_detector_debug_channel: int | None
@@ -482,7 +493,11 @@ class GuildSettings:
             ),
             stats=_int_dict(raw, "stats"),
             scam_keywords=_list(raw, "scam_keywords", str),
-            attachment_patterns=_list(raw, "attachment_patterns", str),
+            attachment_wildcards=[
+                pattern
+                for pattern in _list(raw, "attachment_wildcards", str)[:MAX_ATTACHMENT_WILDCARDS]
+                if valid_attachment_wildcard(pattern)
+            ],
             gif_detector_enabled=_bool(raw, "gif_detector_enabled"),
             gif_detector_debug_enabled=_bool(raw, "gif_detector_debug_enabled"),
             gif_detector_debug_channel=_optional_int(
@@ -570,7 +585,7 @@ DETECTION_SETTING_KEYS = frozenset(
         "review_channel",
         "whitelist_mode",
         "scam_keywords",
-        "attachment_patterns",
+        "attachment_wildcards",
     }
 )
 GIF_DETECTOR_SETTING_KEYS = frozenset(

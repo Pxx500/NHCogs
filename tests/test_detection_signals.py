@@ -313,6 +313,34 @@ class DetectionSignalOutcomeTests(unittest.IsolatedAsyncioTestCase):
                 author.ban.assert_not_awaited()
                 await self._finish(cog)
 
+    async def test_filename_patterns_count_distinct_attachments_in_the_channel(self):
+        with TemporaryDirectory() as directory:
+            with _isolated_honeypot_modules(Path(directory)) as honeypot:
+                cog, guild, author = await self._open_cog(honeypot)
+                await self._settings(
+                    cog, guild, honeypot_channels=[9], action="review", fallback_action="none",
+                    attachment_patterns=["same.png"],
+                    attachment_wildcards=["*.exe", "setup.*", "scam?.png"],
+                )
+                for i, (names, expected) in enumerate((
+                    (["same.png", "same.png"], False),
+                    (["Setup.EXE", "other.txt"], False),
+                    (["Setup.EXE", "scam2.PNG"], True),
+                    (["one.exe", "two.exe"], True),
+                )):
+                    member = SimpleNamespace(**author.__dict__)
+                    member.id += i
+                    message = self._message(
+                        guild, member, content="", channel_id=9, message_id=300 + i,
+                        attachments=[self._attachment(name, b"data") for name in names],
+                    )
+                    await cog.on_message(message)
+                    case = await self._snapshot(cog, guild.id, member.id)
+                    reasons = self._signals(case)[0].metadata.get("reasons") or ()
+                    matched = any(r.startswith("Matched attachment rules:") for r in reasons)
+                    self.assertEqual(matched, expected, names)
+                await self._finish(cog)
+
     async def test_empty_keyword_and_attachment_lists_do_not_restore_defaults(self):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
@@ -325,7 +353,7 @@ class DetectionSignalOutcomeTests(unittest.IsolatedAsyncioTestCase):
                     action="ban",
                     fallback_action="none",
                     scam_keywords=[],
-                    attachment_patterns=[],
+                    attachment_wildcards=[],
                 )
                 keyword_message = self._message(
                     guild, author, content="free nitro", channel_id=9, message_id=300
@@ -360,6 +388,7 @@ class DetectionSignalOutcomeTests(unittest.IsolatedAsyncioTestCase):
                 attachment_case = await self._snapshot(cog, guild.id, other.id)
                 attachment_signal = self._signals(attachment_case)[0]
                 reasons = attachment_signal.metadata.get("reasons") or ()
+                self.assertIn("Multiple generic attachment names: 2", reasons)
                 self.assertFalse(
                     any(str(reason).startswith("Matched attachment rules:") for reason in reasons)
                 )

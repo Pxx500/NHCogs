@@ -8,6 +8,7 @@ where another module or a test must reach the behaviour through `self`; see the
 from __future__ import annotations
 
 import asyncio
+import fnmatch
 import hashlib
 import logging
 import re
@@ -16,6 +17,7 @@ import typing
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from pathlib import Path
 from time import perf_counter
 
@@ -72,16 +74,18 @@ from .settings import (
     BAIT_ACTION_OPTIONS,
     BOOL_OPTIONS,
     CORE_ACTION_OPTIONS,
-    DEFAULT_ATTACHMENT_PATTERNS,
     DEFAULT_STATS,
     DETECTION_SETTING_KEYS,
     FALLBACK_ACTION_OPTIONS,
+    MAX_ATTACHMENT_WILDCARD_LENGTH,
+    MAX_ATTACHMENT_WILDCARDS,
     REVIEW_KICK_FAIL_WARNING_MODES,
     SCAM_KEYWORDS,
     WHITELIST_MODE_OPTIONS,
     GuildSettings,
     WhitelistModeOption,
     read_guild_settings,
+    valid_attachment_wildcard,
 )
 
 log = logging.getLogger("red.Honeypot")
@@ -1273,6 +1277,26 @@ async def _process_detected_message(
     return
 
 
+@lru_cache(maxsize=MAX_ATTACHMENT_WILDCARDS)
+def _filename_matcher(pattern: str) -> re.Pattern[str]:
+    # Only * and ? are special. fnmatch commits to each interior star match on Python 3.10+
+    return re.compile(fnmatch.translate(pattern.replace("[", "[[]")), re.IGNORECASE)
+
+
+def _matched_attachment_rules(patterns: list[str], filenames: list[str]) -> list[str]:
+    if len(filenames) < 2:
+        return []
+    matched_patterns = []
+    matched_indexes: set[int] = set()
+    for pattern in patterns:
+        matcher = _filename_matcher(pattern)
+        matches = {i for i, name in enumerate(filenames) if matcher.fullmatch(name)}
+        if matches:
+            matched_indexes.update(matches)
+            matched_patterns.append(pattern)
+    return matched_patterns if len(matched_indexes) >= 2 else []
+
+
 async def _suspicion_reasons(
     cog, message: discord.Message, guild_settings: GuildSettings
 ) -> list[str]:
@@ -1289,26 +1313,14 @@ async def _suspicion_reasons(
     image_attachment_count = sum(1 for attachment in message.attachments if imagescan.is_image_attachment(attachment))
     if image_attachment_count >= 4:
         reasons.append(discord_text("honeypot_detection.moderation.multiple_image_attachments", count=image_attachment_count))
-    attachment_patterns = guild_settings.attachment_patterns
-    filename_bases = [attachment.filename.rsplit(".", 1)[0].lower() for attachment in message.attachments]
-    generic_attachment_count = sum(1 for filename_base in filename_bases if GENERIC_ATTACHMENT_NAME_RE.fullmatch(filename_base))
+    filenames = [attachment.filename for attachment in message.attachments]
+    generic_attachment_count = sum(
+        1 for name in filenames if GENERIC_ATTACHMENT_NAME_RE.fullmatch(name.rsplit(".", 1)[0].lower())
+    )
     if generic_attachment_count >= 2:
         reasons.append(discord_text("honeypot_detection.moderation.multiple_generic_attachment_names", count=generic_attachment_count))
-    matched_patterns: list[str] = []
-    matched_attachment_indexes: set[int] = set()
-    for pattern in attachment_patterns:
-        try:
-            matches = [
-                index
-                for index, filename_base in enumerate(filename_bases)
-                if re.fullmatch(pattern, filename_base, flags=re.IGNORECASE)
-            ]
-        except re.error:
-            continue
-        if matches:
-            matched_attachment_indexes.update(matches)
-            matched_patterns.append(pattern)
-    if len(matched_attachment_indexes) >= 2 and matched_patterns:
+    matched_patterns = _matched_attachment_rules(guild_settings.attachment_wildcards, filenames)
+    if matched_patterns:
         reasons.append(discord_text("honeypot_detection.moderation.matched_attachment_rules", patterns=", ".join(matched_patterns[:3])))
     return reasons
 
@@ -2110,35 +2122,55 @@ async def keywords_reset(cog, ctx: commands.Context) -> None:
 
 
 async def keyword_attachments_add(cog, ctx: commands.Context, *, pattern: str) -> None:
-    try:
-        re.compile(pattern)
-    except re.error as exc:
-        raise commands.UserFeedbackCheckFailure(discord_text("honeypot_detection.moderation.invalid_regex", error=exc)) from exc
-    async with cog.config.guild(ctx.guild).attachment_patterns() as patterns:
-        if pattern in patterns:
+    pattern = pattern.strip()
+    if not valid_attachment_wildcard(pattern):
+        raise commands.UserFeedbackCheckFailure(discord_text(
+            "honeypot_detection.moderation.invalid_attachment_pattern",
+            limit=MAX_ATTACHMENT_WILDCARD_LENGTH,
+        ))
+    async with cog.config.guild(ctx.guild).attachment_wildcards() as patterns:
+        if pattern.lower() in (existing.lower() for existing in patterns):
             raise commands.UserFeedbackCheckFailure(discord_text("honeypot_detection.moderation.pattern_already_exists"))
+        if len(patterns) >= MAX_ATTACHMENT_WILDCARDS:
+            raise commands.UserFeedbackCheckFailure(discord_text(
+                "honeypot_detection.moderation.attachment_pattern_limit", limit=MAX_ATTACHMENT_WILDCARDS
+            ))
         patterns.append(pattern)
-    await send_reply(ctx, discord_text("honeypot_detection.moderation.attachment_pattern_added", pattern=pattern))
+    await send_reply(
+        ctx, discord_text("honeypot_detection.moderation.attachment_pattern_added", pattern=pattern),
+        allowed_mentions=discord.AllowedMentions.none(),
+    )
 
 
 async def keyword_attachments_remove(cog, ctx: commands.Context, *, pattern: str) -> None:
-    async with cog.config.guild(ctx.guild).attachment_patterns() as patterns:
-        if pattern not in patterns:
+    target = pattern.strip().lower()
+    async with cog.config.guild(ctx.guild).attachment_wildcards() as patterns:
+        for existing in patterns:
+            if existing.lower() == target:
+                patterns.remove(existing)
+                break
+        else:
             raise commands.UserFeedbackCheckFailure(discord_text("honeypot_detection.moderation.pattern_not_found"))
-        patterns.remove(pattern)
-    await send_reply(ctx, discord_text("honeypot_detection.moderation.attachment_pattern_removed", pattern=pattern))
+    await send_reply(
+        ctx, discord_text("honeypot_detection.moderation.attachment_pattern_removed", pattern=existing),
+        allowed_mentions=discord.AllowedMentions.none(),
+    )
 
 
 async def keyword_attachments_list(cog, ctx: commands.Context) -> None:
-    patterns = await cog.config.guild(ctx.guild).attachment_patterns()
+    patterns = await cog.config.guild(ctx.guild).attachment_wildcards()
     if not patterns:
         await send_reply(ctx, discord_text("honeypot_detection.moderation.no_attachment_patterns_configured"))
         return
-    await send_reply(ctx, discord_text("honeypot_detection.moderation.attachment_patterns", lines="\n".join(f"`{i}.` {pattern}" for i, pattern in enumerate(patterns, 1))))
+    lines = "\n".join(f"{i}. `{pattern}`" for i, pattern in enumerate(patterns, 1))
+    await send_reply(
+        ctx, discord_text("honeypot_detection.moderation.attachment_patterns", lines=lines),
+        allowed_mentions=discord.AllowedMentions.none(),
+    )
 
 
 async def keyword_attachments_reset(cog, ctx: commands.Context) -> None:
-    await cog.config.guild(ctx.guild).attachment_patterns.set(DEFAULT_ATTACHMENT_PATTERNS.copy())
+    await cog.config.guild(ctx.guild).attachment_wildcards.clear()
     await send_reply(ctx, discord_text("honeypot_detection.moderation.attachment_patterns_reset_to_defaults"))
 
 
@@ -2350,7 +2382,7 @@ async def config_keywords(cog, ctx: commands.Context) -> None:
             (discord_text("honeypot_detection.moderation.scam_keywords_2"), len(guild_settings.scam_keywords)),
             (
                 discord_text("honeypot_detection.moderation.attachment_patterns_2"),
-                len(guild_settings.attachment_patterns),
+                len(guild_settings.attachment_wildcards),
             ),
         ],
     )
