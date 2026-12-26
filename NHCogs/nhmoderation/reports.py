@@ -21,7 +21,7 @@ from NHCogs.approved_guilds import add_persistent_view
 from ..command_reply import INTERACTIVE_VIEW_TIMEOUT_SECONDS, channel_is_private
 from ..discord_admission import DeletionReason, Priority, for_bot
 from ..storage import finish_worker
-from .report_intake import MAX_ACCOUNTS, ReportIntake
+from .report_intake import DISCORD_REQUEST_ERRORS, MAX_ACCOUNTS, ReportIntake
 from .report_store import MIRROR_UNDELIVERABLE, ReportEligibility, ReportStore
 from .report_views import (
     NO_MENTIONS,
@@ -53,7 +53,6 @@ REQUIRED_DESTINATION_PERMISSIONS = (
     "manage_threads",
     "read_message_history",
 )
-DISCORD_REQUEST_ERRORS = (discord.HTTPException, OSError, asyncio.TimeoutError)
 
 
 class DestinationUnavailable(Exception):
@@ -322,7 +321,8 @@ class Reports:
             ):
                 return "closed", {}, False
             return await self._finish(self._reporter_reply(report, parts, fields))
-        return await self._submit_new(guild, session, parts, fields)
+        # A cancelled caller must not lose the result of a committed reservation
+        return await self._finish(self._submit_new(guild, session, parts, fields))
 
     async def _submit_new(self, guild, session, parts, fields):
         reporter_id = session.user_id
@@ -339,10 +339,14 @@ class Reports:
         if result.state != "reserved":
             key, values = self.intake.eligibility_message(result, guild.name)
             return key, values, False
-        report = await self.store.io(self.store.report, guild.id, result.number)
-        success = await self._finish(
-            self._publish_new(report, parts, session.title, session.accounts)
-        )
+        key = guild.id, result.number
+        try:
+            report = await self.store.io(self.store.report, *key)
+            success = await self._publish_new(report, parts, session.title, session.accounts)
+        except BaseException:
+            # Recovery rechecks the persisted state in case acceptance already committed
+            self._pending_cleanup.add(key)
+            raise
         if not success:
             return "intake_failed", {}, False
         return "intake_received", {**fields, "number": result.number}, True
@@ -1297,13 +1301,16 @@ class Reports:
         async with self._lock(report):
             return await self._abandon(report)
 
+    async def _recover_pending(self):
+        for key in sorted(self._pending_cleanup, reverse=True):
+            if await self._recover_abandonment(key):
+                self._pending_cleanup.discard(key)
+
     async def _recover(self):
         await self.bot.wait_until_ready()
         while self._running:
             try:
-                for key in sorted(self._pending_cleanup, reverse=True):
-                    if await self._recover_abandonment(key):
-                        self._pending_cleanup.discard(key)
+                await self._recover_pending()
                 for item in await self.store.io(self.store.pending_report_mirrors):
                     async with self._lock(item):
                         await self._mirror_report(item)

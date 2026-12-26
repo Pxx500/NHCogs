@@ -8,6 +8,8 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
+from aiohttp import ClientPayloadError
+
 from NHCogs import approved_guilds
 
 
@@ -788,6 +790,60 @@ class ReportsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.staff_posts[0].embeds[0].description, "first message")
         self.assertEqual(self.staff_posts[0].files, [b"first"])
 
+    async def test_failed_edit_and_restart_keep_the_complete_reviewed_submission(self):
+        start, form = await self.open_user_report_form()
+        form.accounts._value = "100000000000000001"
+        form.subject._value = "Reviewed subject"
+        form.body._value = "Reviewed details"
+        form.files._values = [self.attachment("reviewed.txt", b"reviewed")]
+        await form.on_submit(start)
+        preview = self.dm_posts[-1].view
+        await self.click(preview, "edit", start)
+        edit = start.response.send_modal.await_args.args[0]
+        edit.accounts._value = "100000000000000002"
+        edit.subject._value = "New subject"
+        edit.body._value = "x" * self.intake.PREVIEW_PAGE
+        upload = self.attachment("new.txt", b"new")
+        edit.files._values = [upload]
+        send = self.dm.send
+
+        async def fail_last_page(*args, **kwargs):
+            if "view" in kwargs:
+                raise OSError("Preview controls unavailable")
+            return await send(*args, **kwargs)
+
+        with patch.object(self.dm, "send", side_effect=fail_last_page):
+            await edit.on_submit(start)
+        self.assertIn("New subject", self.dm_posts[-1].content)
+        await self.click(preview, "edit", start)
+        restored = start.response.send_modal.await_args.args[0]
+        self.assertEqual(restored.accounts.default, form.accounts.value)
+        self.assertEqual(restored.subject.default, form.subject.value)
+        self.assertEqual(restored.body.default, form.body.value)
+        with patch.object(self.dm, "send", side_effect=OSError("New prompt unavailable")):
+            await self.click(preview, "start_over", start)
+        await self.click(preview, "submit", start)
+        (opening,) = self.staff_posts
+        self.assertEqual(opening.embeds[0].author.name, "Reviewed subject")
+        self.assertEqual(opening.embeds[0].description, "first message\nReviewed details")
+        self.assertEqual(opening.files, [b"first", b"reviewed"])
+        upload.read.assert_not_awaited()
+        rows, _ = self.store.summary(self.store.report(7, 1))
+        self.assertEqual(self.reports._accounts(rows), (100000000000000001,))
+
+    async def test_cancelled_preview_cannot_change_the_previous_submit_button(self):
+        start, form = await self.open_user_report_form()
+        await form.on_submit(start)
+        preview = self.dm_posts[-1].view
+        await self.click(preview, "add_more", start)
+        addition = start.response.send_modal.await_args.args[0]
+        addition.body._value = "never reviewed"
+        with patch.object(self.dm, "send", side_effect=asyncio.CancelledError):
+            with self.assertRaises(asyncio.CancelledError):
+                await addition.on_submit(start)
+        await self.click(preview, "submit", start)
+        self.assertEqual(self.staff_posts[0].embeds[0].description, "first message")
+
     async def test_submission_receipt_allows_reply_after_restart_before_staff_contact(self):
         start, form = await self.open_user_report_form()
         await form.on_submit(start)
@@ -1397,6 +1453,83 @@ class ReportsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.eligibility(7, 42, self.now).state, "ready")
         self.channel.send.side_effect = published
         self.assertEqual((await self.reports.submit(session, parts))[1]["number"], 1)
+
+    async def test_interrupted_summary_waits_for_receipt_before_retry_without_restart(self):
+        original_send = self.channel.send.side_effect
+        self.reports._time = lambda: self.now
+        visible = False
+
+        async def lost_receipt(**kwargs):
+            await original_send(**kwargs)
+            raise ClientPayloadError("Partial response")
+
+        async def history(**kwargs):
+            if visible:
+                yield SimpleNamespace(
+                    id=self.saved_summary.id, author=self.bot_member, embeds=[self.saved_summary.embed]
+                )
+
+        self.channel.history = history
+        self.channel.send.side_effect = lost_receipt
+        session = self.intake.Session(42, self.dm, None, (self.guild,), guild_id=7)
+        parts = (self.intake.ReportPart("private submission", ()),)
+        self.assertEqual(await self.reports.submit(session, parts), ("intake_failed", {}, False))
+        self.assertEqual(self.reports._pending_cleanup, {(7, 1)})
+        self.assertEqual((await self.reports.submit(session, parts))[0], "held")
+        self.channel.send.assert_awaited_once()
+        self.assertFalse(self.staff_posts)
+
+        visible = True
+        failed = self.saved_summary
+        await self.reports._recover_pending()
+        failed.delete.assert_awaited_once()
+        self.assertFalse(self.reports._pending_cleanup)
+        self.channel.send.side_effect = original_send
+        self.assertTrue((await self.reports.submit(session, parts))[2])
+        self.assertEqual((await self.reports.submit(session, parts))[0], "exists")
+        self.assertEqual(len(self.staff_posts), 1)
+        self.assertEqual(self.store.report(7, 1)["summary_id"], self.saved_summary.id)
+
+    async def test_interrupted_reservation_read_is_recovered_before_retry(self):
+        session = self.intake.Session(42, self.dm, None, (self.guild,), guild_id=7)
+        parts = (self.intake.ReportPart("private submission", ()),)
+        with patch.object(self.reports.store, "report", side_effect=RuntimeError("read failed")):
+            with self.assertRaisesRegex(RuntimeError, "read failed"):
+                await self.reports.submit(session, parts)
+        self.assertEqual(self.reports._pending_cleanup, {(7, 1)})
+        await self.reports._recover_pending()
+        self.assertTrue((await self.reports.submit(session, parts))[2])
+        self.channel.send.assert_awaited_once()
+        self.assertEqual(len(self.staff_posts), 1)
+
+    async def test_caller_cancellation_after_reservation_finishes_only_one_submission(self):
+        session = self.intake.Session(42, self.dm, None, (self.guild,), guild_id=7)
+        parts = (self.intake.ReportPart("private submission", ()),)
+        store = self.reports.store
+        run = store.io
+        reserved, release = asyncio.Event(), asyncio.Event()
+
+        async def pause_after_commit(operation, *args, **kwargs):
+            result = await run(operation, *args, **kwargs)
+            if operation == store.reserve:
+                reserved.set()
+                await release.wait()
+            return result
+
+        with patch.object(store, "io", side_effect=pause_after_commit):
+            submitting = asyncio.create_task(self.reports.submit(session, parts))
+            try:
+                await asyncio.wait_for(reserved.wait(), timeout=5)
+                submitting.cancel()
+            finally:
+                release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await submitting
+        await self.reports._recover_pending()
+        self.assertEqual((await self.reports.submit(session, parts))[0], "exists")
+        self.channel.send.assert_awaited_once()
+        self.assertEqual(len(self.staff_posts), 1)
+        self.saved_summary.delete.assert_not_awaited()
 
     async def test_report_menu_finds_existing_report_after_destination_clears_and_user_is_blocked(
         self,
