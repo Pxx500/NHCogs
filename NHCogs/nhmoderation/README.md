@@ -176,15 +176,19 @@ Expiry checks the current case revision. A member who leaves with a server mute 
 
 These commands require Manage Messages. The bot needs Kick Members or Ban Members for the corresponding action and must outrank the target when the target is a member. The invoking moderator must also outrank the target unless the moderator owns the guild or is a bot owner. Nobody can target themselves.
 
+The bot needs both Ban Members and View Audit Log to set or change a ban deadline with `[p]tempban` or `[p]duration`. Making a ban permanent and changing a mute deadline do not require audit access. Before lifting a ban automatically, the bot checks the audit log for an intervening unban. If it finds one, it leaves the possible replacement ban in place for review. If it loses audit access, it leaves the ban in place, reports the problem through the configured private error channel and retries after five minutes.
+
 | Command | What it does |
 | --- | --- |
 | `[p]kick <member> [reason]` | Kick a server member |
 | `[p]ban <user> [days] [reason]` | Ban a user, including a user who is outside the server |
-| `[p]massban <users...> [days] [reason]` | Ban consecutive space-separated user mentions or IDs. Process each user once and report how many bans succeeded or failed. Private channels also show failed IDs and feedback |
+| `[p]massban <users...> [days] [reason]` | Ban consecutive space-separated user mentions or IDs. Process each user once. When a temporary ban becomes permanent, report new bans, conversions and failures separately. Private channels also show failed IDs and feedback |
 | `[p]tempban <member> <duration> [days] [reason]` | Ban a server member for a positive duration with units, such as `7d` or `2d3h` |
 | `[p]unban <user_id> [reason]` | Lift a ban by numeric Discord user ID or mention |
 
 Use a mention or numeric Discord ID for `<member>` or `<user>`. Ban commands delete messages from the specified number of days, from 0 to 7, or use the guild default when omitted. Enter `0` to preserve messages. The first nonnumeric token after the targets and any required duration starts the reason. In `massban`, consecutive user mentions and Discord IDs are targets, so include the days before a reason that starts with an ID or mention.
+
+`[p]ban` and `[p]massban` make an active temporary ban permanent by cancelling its deadline on the original case. This does not repeat the Discord ban or delete more messages. Only new bans belong to the massban group case. If there are no new bans, no group case is created.
 
 The following settings require Manage Messages and a private channel.
 
@@ -273,7 +277,7 @@ Cleanup uses Honeypot's registry of messages observed in the last 14 days while 
 
 In a server, `[p]report` opens a private DM prompt for that server. The bot tries to delete the invoking message if it has **Manage Messages**. Write the report in DMs. Text and attachments on the server invocation are ignored.
 
-In a DM, choose **Report** in the DM Menu. If more than one server has reports configured, choose the server first. Select **Include message** to add the DM that opened the menu and its attachments, or **Start blank** to leave them out. Choose **Report users** to include up to 10 Discord user IDs, or **Something else** to report an issue. Add a subject, description and attachments. You can edit the form or add more messages before submitting. A draft can contain up to 20 messages, 16,000 characters, and 10 attachments totaling 10 MiB. Preview the complete draft and select **Submit** to share it with moderators. The menu and drafts expire after 10 minutes of inactivity. Only one report can be open per member per server. New reports are limited to one per minute, two per hour and four per day per member per server.
+In a DM, choose **Report** in the DM Menu. If more than one server has reports configured, choose the server first. Select **Include message** to add the DM that opened the menu and its attachments, or **Start blank** to leave them out. Choose **Report users** to include up to 10 Discord user IDs, or **Something else** to report an issue. Add a subject, description and attachments. You can edit the form or add more messages before submitting. A draft can contain up to 20 messages, 16,000 characters, and 10 attachments totaling 10 MiB. Preview the complete draft and select **Submit** to share it with moderators. If an updated preview fails to appear, the previous Submit button still sends what you reviewed. If delivery is interrupted, the bot checks for an existing submission before allowing another attempt. The menu and drafts expire after 10 minutes of inactivity. Only one report can be open per member per server. New reports are limited to one per minute, two per hour and four per day per member per server.
 
 The private reports channel shows the report number, status, reporter, linked accounts and moderation buttons. The bot opens a discussion thread for the subject, messages and attachments. Follow-ups appear there in order, combined into a single post per submission when they fit.
 

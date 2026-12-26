@@ -119,10 +119,10 @@ async def resolve_member(bot, guild, user_id: int, *, priority=Priority.ENFORCEM
         raise commands.UserFeedbackCheckFailure(message("removal.member_lookup_failed")) from error
 
 
-async def _execute(ctx, sanctions, action: str, user_id: int, *, reason: str | None,
-                   days: int = 0, expires_at: float | None = None, group_key: str | None = None) -> None:
+async def _execute(ctx, execute, action: str, user_id: int, *, reason: str | None,
+                   days: int = 0, expires_at: float | None = None, group_key: str | None = None):
     target = await resolve_target(ctx, user_id, action)
-    await sanctions.execute(
+    return await execute(
         guild=ctx.guild, target=target, actor=ctx.author, action=action, reason=reason,
         expires_at=expires_at, days=days, request_id=f"command:{ctx.message.id}:{user_id}", group_key=group_key,
     )
@@ -141,7 +141,7 @@ async def run_removal(cog, ctx, action: str, user: str, arguments: str, *, durat
     if action in {"ban", "tempban"}:
         default_days = await current_setting(cog, ctx.guild, "ban_days")
         days, reason = parse_ban_arguments(arguments, default_days)
-    await _execute(ctx, cog.sanctions, action, user_id, reason=reason, days=days, expires_at=expires_at)
+    await _execute(ctx, cog.sanctions.execute, action, user_id, reason=reason, days=days, expires_at=expires_at)
     await send_success(cog, ctx, action)
 
 
@@ -159,17 +159,25 @@ async def run_massban(cog, ctx, user: str, arguments: str) -> None:
     default_days = await current_setting(cog, ctx.guild, "ban_days")
     days, reason = parse_ban_arguments(arguments, default_days)
     failures = []
+    converted = 0
     group_key = f"massban:{ctx.message.id}"
     async with cog.sanctions.massban(ctx.guild, group_key):
         for user_id in targets:
             try:
-                await _execute(ctx, cog.sanctions, "ban", user_id, reason=reason, days=days, group_key=group_key)
+                _, action = await _execute(
+                    ctx, cog.sanctions.execute_with_action, "ban", user_id,
+                    reason=reason, days=days, group_key=group_key,
+                )
+                if action == "duration":
+                    converted += 1
             except commands.UserFeedbackCheckFailure as error:
                 failures.append((user_id, user_facing_command_message(error)))
-    await send_reply(
-        ctx, users_message("removal.massban_result", len(targets) - len(failures), len(targets)),
-        allowed_mentions=discord.AllowedMentions.none(),
-    )
+    banned = len(targets) - len(failures) - converted
+    if converted:
+        summary = message("removal.massban_converted", banned=banned, converted=converted, failed=len(failures))
+    else:
+        summary = users_message("removal.massban_result", banned, len(targets))
+    await send_reply(ctx, summary, allowed_mentions=discord.AllowedMentions.none())
     if group_overview_is_private(ctx):
         lines = (message("removal.massban_failure", user_id=user_id, error=error) for user_id, error in failures)
         for page in pack(lines):

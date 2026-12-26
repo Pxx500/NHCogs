@@ -329,8 +329,11 @@ class RemovalCommandTests(unittest.IsolatedAsyncioTestCase):
         members[ctx.author.id] = ctx.author
         ctx.guild.get_member = members.get
         ctx.guild.owner_id = 100
-        ctx.guild.me = SimpleNamespace(id=99, top_role=10)
+        ctx.guild.me = SimpleNamespace(
+            id=99, top_role=10, guild_permissions=SimpleNamespace(ban_members=True, view_audit_log=True),
+        )
         ctx.guild.ban = AsyncMock()
+        ctx.guild.fetch_ban = AsyncMock()
         ctx.guild.unban = AsyncMock()
         ctx.bot.get_user = lambda user_id: None
         ctx.bot.is_owner = AsyncMock(return_value=False)
@@ -388,6 +391,68 @@ class RemovalCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(str(FIRST), posts[2].fields[0].value)
         self.assertEqual(posts[2].fields[0].name, "Members (2)")
         self.assertEqual([e.url for e in posts[1:]], ["https://discord.com/channels/10/51/101"] * 2)
+
+    async def test_ban_deadlines_require_bot_permissions_but_cancelling_expiry_does_not(self):
+        ctx = await self.group_context()
+        permissions = ctx.guild.me.guild_permissions
+        denied = "I need Ban Members and View Audit Log to set a ban deadline"
+        permissions.view_audit_log = False
+        await self.invoke("tempban", ctx, f"{FIRST} 1d")
+        self.assertEqual(ctx.send.await_args.args, (denied,))
+        ctx.guild.ban.assert_not_awaited()
+        self.assertIsNone(self.cog.history.ledger.operation(10, f"command:100:{FIRST}"))
+        ctx.message.id += 1
+        await self.invoke("ban", ctx, str(FIRST))
+        ctx.guild.ban.assert_awaited_once()
+        for ban_members, audit in ((True, False), (False, True)):
+            permissions.ban_members, permissions.view_audit_log = ban_members, audit
+            ctx.message.id += 1
+            await self.invoke("duration", ctx, "9535 +1d")
+            self.assertEqual(ctx.send.await_args.args, (denied,))
+            self.assertIsNone((await self.cog.history.case_detail(10, 9535))["expires_at"])
+        permissions.ban_members = True
+        ctx.message.id += 1
+        await self.invoke("duration", ctx, "9535 +1d")
+        deadline = (await self.cog.history.case_detail(10, 9535))["expires_at"]
+        self.assertIsNotNone(deadline)
+        permissions.view_audit_log = False
+        ctx.message.id += 1
+        await self.invoke("duration", ctx, "9535 +2d")
+        self.assertEqual(ctx.send.await_args.args, (denied,))
+        self.assertEqual((await self.cog.history.case_detail(10, 9535))["expires_at"], deadline)
+        ctx.message.id += 1
+        await self.invoke("duration", ctx, "9535 permanent")
+        self.assertIsNone((await self.cog.history.case_detail(10, 9535))["expires_at"])
+
+    async def test_massban_counts_conversions_outside_the_group_and_replays_the_same_result(self):
+        ctx = await self.group_context()
+        await self.invoke("tempban", ctx, f"{FIRST} 1d")
+        ctx.guild.me.guild_permissions.view_audit_log = False
+        ctx.channel.permissions_for = lambda _: SimpleNamespace(view_channel=True, manage_messages=True)
+        ctx.message.id += 1
+        ctx.guild.ban.reset_mock()
+        ctx.guild.ban.side_effect = [None, self.unknown_member(), self.unknown_member()]
+        for _ in range(2):
+            ctx.send.reset_mock()
+            await self.invoke("massban", ctx, f"{FIRST} {SECOND} <@{FIRST}> {THIRD} Raid")
+            ctx.send.assert_awaited_once()
+            self.assertEqual(ctx.send.await_args.args, ("New bans 1 · Made permanent 1 · Failed 1",))
+            self.assertFalse(ctx.send.await_args.kwargs["allowed_mentions"].users)
+            original = await self.cog.history.case_detail(10, 9535)
+            self.assertIsNone(original["expires_at"])
+            self.assertEqual([e["event_type"] for e in original["events"]], ["tempban", "duration"])
+            group = await self.cog.history.case_detail(10, 9536)
+            self.assertEqual([m["target_id"] for m in group["members"]], [SECOND])
+        self.assertEqual([call.args[0].id for call in ctx.guild.ban.await_args_list], [SECOND, THIRD, THIRD])
+
+    async def test_massban_only_converts_existing_ban_without_creating_a_group(self):
+        ctx = await self.group_context()
+        await self.invoke("tempban", ctx, f"{FIRST} 1d")
+        ctx.message.id += 1
+        await self.invoke("massban", ctx, str(FIRST))
+        self.assertEqual(ctx.send.await_args.args, ("New bans 0 · Made permanent 1 · Failed 0",))
+        ctx.guild.ban.assert_awaited_once()
+        self.assertIsNone(await self.cog.history.case_detail(10, 9536))
 
     async def test_massban_groups_only_successful_bans_and_keeps_failures_private(self):
         ctx = await self.group_context()
