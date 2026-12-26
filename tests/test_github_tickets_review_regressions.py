@@ -326,6 +326,31 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
         )
         return store, client, coordinator, sync, support, clock_box
 
+    async def test_message_deleted_during_pr_fetch_leaves_no_sync_state(self):
+        now = datetime(2026, 12, 22, 3, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            with isolated_githubtickets_modules(Path(tmp)) as mods:
+                store, client, coordinator, sync, support, _ = await self._make_env(
+                    mods, Path(tmp), now
+                )
+                try:
+                    client.bump_pr(labels=("Discord Ticket",))
+                    await sync.poll_labeled_pull_requests_once()
+                    ticket = await store.get_active_ticket_by_pr(1, 77, 99)
+                    self.assertIsNotNone(await store.get_pr_sync_state(1, 77, 99))
+
+                    async def delete_during_fetch():
+                        await coordinator.handle_message_deleted(ticket.message_id)
+
+                    client.on_get_pr = delete_during_fetch
+                    client.bump_pr(head_sha="new-head")
+                    await sync.sync_active_ticket(ticket)
+                    self.assertEqual(support.operational_errors, [])
+                    self.assertIsNone(await store.get_ticket(ticket.ticket_id))
+                    self.assertIsNone(await store.get_pr_sync_state(1, 77, 99))
+                finally:
+                    store.close()
+
     async def test_h1_outbox_permanent_failure_guard_and_infinite_retry(self):
         now = datetime(2026, 12, 22, 3, 0, tzinfo=timezone.utc)
         with tempfile.TemporaryDirectory() as tmp:

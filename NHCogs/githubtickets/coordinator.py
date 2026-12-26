@@ -433,7 +433,8 @@ class TicketCoordinator:
                     for user in snapshot.requested_reviewers
                     if not user.is_bot
                 ),
-            )
+            ),
+            ticket_id=ticket.ticket_id,
         )
         if (queue_add_label or teams_to_request) and snapshot.repository_id > 0 and snapshot.pr_number > 0:
             self._wake_outbox()
@@ -902,6 +903,21 @@ class TicketCoordinator:
         self._wake_deadlines()
         return cleanup_id
 
+    async def handle_channel_deleted(self, guild_id: int, channel_id: int) -> None:
+        async def cleanup() -> None:
+            deleted = await self._store.delete_tickets_for_channel(
+                guild_id, channel_id, self._clock()
+            )
+            for ticket in deleted:
+                self._forget_ticket_ping_state(ticket.ticket_id)
+                self._locks.pop(ticket.ticket_id, None)
+            if deleted:
+                self._wake_outbox()
+                self._wake_deadlines()
+
+        async with self._lifecycle_lock:
+            await finish_worker(asyncio.create_task(cleanup()))
+
     async def handle_message_deleted(self, message_id: int) -> None:
         ticket = await self._store.get_ticket_by_message_id(message_id)
         if ticket is None:
@@ -1163,24 +1179,24 @@ class TicketCoordinator:
 
     async def process_due(self, ticket_id: int) -> TicketResult:
         async with self._ticket_lock(ticket_id):
-            ticket = await self._store.get_ticket(ticket_id)
-            if ticket is not None and ticket.state in (
-                TicketState.CREATING,
-                TicketState.FINISHING,
-            ):
+            scheduled = await self._store.get_ticket_for_deadline(ticket_id)
+            if scheduled is None:
+                return TicketResult(False, INACTIVE_TICKET)
+            ticket, projection_sync_at = scheduled
+            if ticket.state in (TicketState.CREATING, TicketState.FINISHING):
                 return await self._recover_projection_cleanup_locked(ticket_id)
-            projection_sync = await self._store.get_projection_sync_ticket(ticket_id)
-            if projection_sync is not None:
-                result = await self._edit_after_transition(projection_sync)
+            if projection_sync_at is not None:
+                if projection_sync_at > self._clock():
+                    return TicketResult(True)
+                result = await self._edit_after_transition(ticket)
                 if result.success:
                     self._wake_deadlines()
                 return result
-            return await self._process_due_routing(ticket_id)
+            return await self._process_due_routing(ticket)
 
-    async def _process_due_routing(self, ticket_id: int) -> TicketResult:
-        ticket = await self._store.get_ticket(ticket_id)
+    async def _process_due_routing(self, ticket: Ticket) -> TicketResult:
         now = self._clock()
-        if ticket is None or ticket.state is not TicketState.OPEN:
+        if ticket.state is not TicketState.OPEN:
             return TicketResult(False, INACTIVE_TICKET)
         if ticket.next_action is None or ticket.next_action_at is None:
             return TicketResult(True)
@@ -1390,7 +1406,11 @@ class TicketCoordinator:
                 ticket, thread_absent=True, queue_remove_label=True
             )
             return TicketResult(True)
-        except Exception as error:
+        except (asyncio.CancelledError, Exception) as error:
+            # Discord may have accepted the send before the response was lost
+            self._locally_reserved_pings.discard(ticket.ticket_id)
+            if isinstance(error, asyncio.CancelledError):
+                raise
             await self._report_failure(ticket, "ping reviewer", error)
             log.exception(
                 "GitHub Tickets reviewer ping failed for ticket %s", ticket.ticket_id

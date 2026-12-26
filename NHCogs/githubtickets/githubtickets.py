@@ -1171,6 +1171,19 @@ class GitHubTickets(commands.Cog):
     async def _process_due_deadline(self, ticket_id: int) -> None:
         await self.coordinator.process_due(ticket_id)
 
+    def _routing_guild(self, guild_id: int) -> discord.Guild:
+        require(self.bot, "members")
+        require(self.bot, "presences")
+        guild = self.bot.get_guild(guild_id)
+        if (
+            guild is None
+            or guild.unavailable
+            or not guild.chunked
+            or guild.member_count != len(guild.members)
+        ):
+            raise GatewayCapabilityUnavailable("members")
+        return guild
+
     async def _automatic_candidate_ids(
         self,
         guild_id: int,
@@ -1180,12 +1193,15 @@ class GitHubTickets(commands.Cog):
         excluded_github_user_id: int | None = None,
         excluded_github_login: str | None = None,
     ) -> frozenset[int]:
-        guild = self.bot.get_guild(guild_id)
-        if guild is None:
-            return frozenset()
         profiles = await self.store.list_matching_profiles(guild_id, team_ids)
+        guild = self._routing_guild(guild_id)
         eligible_profile_ids = set()
-        for profile in profiles:
+        for index, profile in enumerate(profiles):
+            if index and index % 50 == 0:
+                await asyncio.sleep(0)
+                guild = self._routing_guild(guild_id)
+            if profile.user_id in excluded_user_ids:
+                continue
             if (
                 excluded_github_user_id is not None
                 and profile.github_user_id == excluded_github_user_id
@@ -1198,27 +1214,12 @@ class GitHubTickets(commands.Cog):
                 == excluded_github_login.casefold()
             ):
                 continue
-            eligible_profile_ids.add(profile.user_id)
-        return frozenset(
-            user_id
-            for member in getattr(guild, "members", ())
-            if (user_id := int(member.id)) not in excluded_user_ids
-            and user_id in eligible_profile_ids
-            and self._actor_for_member(guild_id, member).can_participate
-        )
+            member = guild.get_member(profile.user_id)
+            if member is not None and self._actor_for_member(guild_id, member).can_participate:
+                eligible_profile_ids.add(profile.user_id)
+        return frozenset(eligible_profile_ids)
 
     async def _get_candidates(self, ticket: Ticket) -> tuple[CandidateFacts, ...]:
-        require(self.bot, "members")
-        require(self.bot, "presences")
-        guild = self.bot.get_guild(ticket.guild_id)
-        if guild is None:
-            raise GatewayCapabilityUnavailable("members")
-        if getattr(guild, "unavailable", False) or not getattr(guild, "chunked", True):
-            raise GatewayCapabilityUnavailable("members")
-        members = tuple(getattr(guild, "members", ()))
-        reported_count = getattr(guild, "member_count", len(members))
-        if reported_count is None or reported_count != len(members):
-            raise GatewayCapabilityUnavailable("members")
         excluded_user_ids = (
             frozenset({ticket.author_id}) if ticket.author_id is not None else frozenset()
         )
@@ -1233,21 +1234,22 @@ class GitHubTickets(commands.Cog):
             ticket.ticket_id,
             matching_profile_ids,
         )
-        history_by_id = {history.user_id: history for history in histories}
+        guild = self._routing_guild(ticket.guild_id)
         candidates: list[CandidateFacts] = []
-        for member in members:
-            user_id = int(member.id)
-            if user_id not in matching_profile_ids:
-                continue
-            history = history_by_id.get(user_id)
-            if history is None:
-                continue
+        for index, history in enumerate(histories):
+            if index and index % 50 == 0:
+                await asyncio.sleep(0)
+                guild = self._routing_guild(ticket.guild_id)
             if (
                 history.was_pinged
                 or history.timed_out
                 or history.declined
                 or history.unassigned
             ):
+                continue
+            user_id = history.user_id
+            member = guild.get_member(user_id)
+            if member is None:
                 continue
             actor = self._actor_for_member(ticket.guild_id, member)
             if not actor.can_participate:
@@ -1258,7 +1260,7 @@ class GitHubTickets(commands.Cog):
                     is_cached_member=True,
                     has_participant_role=actor.is_participant,
                     can_manage_messages=actor.can_manage_messages,
-                    matches_profile=user_id in matching_profile_ids,
+                    matches_profile=True,
                     was_pinged=history.was_pinged,
                     timed_out=history.timed_out,
                     declined=history.declined,
@@ -1681,7 +1683,7 @@ class GitHubTickets(commands.Cog):
         except Exception as error:
             config_error = error
         try:
-            await self.store.delete_tickets_for_channel(guild_id, int(channel.id))
+            await self.coordinator.handle_channel_deleted(guild_id, int(channel.id))
         except Exception as store_error:
             if config_error is not None:
                 raise store_error from config_error
