@@ -1,5 +1,5 @@
 {
-  "consoledump.usage": "Usage: `consoledump <bot|honeypot> <hours 1-24> [debug|info|warning|error|critical]`\nScope: `bot` includes all captured Python logs. `honeypot` includes Honeypot logs and related tracebacks.\nHours: a whole number from 1 to 24.\nLevel (optional): the minimum log level to include. Omit it to include all levels.\nExamples: `consoledump bot 2`, `consoledump honeypot 1`, `consoledump bot 6 error`",
+  "consoledump.usage": "Usage: `{prefix}consoledump <bot|honeypot> <hours 1-24> [debug|info|warning|error|critical]`\nScope: `bot` includes all captured Python logs. `honeypot` includes Honeypot logs and related tracebacks.\nHours: a whole number from 1 to 24.\nLevel (optional): the minimum log level to include. Omit it to include all levels.\nExamples: `{prefix}consoledump bot 2`, `{prefix}consoledump honeypot 1`, `{prefix}consoledump bot 6 error`",
   "consoledump.description": "Capture sanitized Python logs for private moderator exports.",
   "help.console_dump": "Export recent sanitized Python logs to a private text channel",
   "consoledump.private_channel_required": "Console dumps require a private text channel",

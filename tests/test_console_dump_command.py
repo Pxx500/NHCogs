@@ -5,6 +5,7 @@ attachment and the moderator-visible errors it reports.
 import asyncio
 import importlib
 import logging
+import threading
 import unittest
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -68,6 +69,7 @@ class ConsoleDumpCommandTests(unittest.IsolatedAsyncioTestCase):
         return SimpleNamespace(
             bot=SimpleNamespace(),
             author=author,
+            clean_prefix="!!",
             channel=channel,
             guild=guild,
             send=mock.AsyncMock(),
@@ -85,7 +87,8 @@ class ConsoleDumpCommandTests(unittest.IsolatedAsyncioTestCase):
                     await cog.console_dump(ctx, *args)
                     ctx.send.assert_awaited_once()
                     usage = ctx.send.await_args.args[0]
-                    self.assertIn("consoledump <bot|honeypot> <hours 1-24>", usage)
+                    self.assertIn("!!consoledump <bot|honeypot> <hours 1-24>", usage)
+                    self.assertIn("!!consoledump bot 2", usage)
                     self.assertIn("Level", usage)
 
     async def test_command_rejects_unauthorized_public_and_non_text_destinations(self):
@@ -186,7 +189,15 @@ class ConsoleDumpCommandTests(unittest.IsolatedAsyncioTestCase):
                     none=lambda: no_mentions
                 )
 
-                await cog.console_dump(ctx, "BOT", "2", "ERROR")
+                loop_thread = threading.get_ident()
+                build = console_dump.build_log_dump
+
+                def checked_build(*args, **kwargs):
+                    self.assertNotEqual(threading.get_ident(), loop_thread)
+                    return build(*args, **kwargs)
+
+                with mock.patch.object(console_dump, "build_log_dump", checked_build):
+                    await cog.console_dump(ctx, "BOT", "2", "ERROR")
 
                 ctx.send.assert_awaited_once()
                 sent = ctx.send.await_args.kwargs

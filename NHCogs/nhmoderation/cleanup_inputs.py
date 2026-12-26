@@ -31,9 +31,9 @@ def parse_raw_message_id(argument: str) -> int:
 def parse_after_arguments(ctx: commands.Context, arguments: str) -> tuple[int, bool]:
     parts = arguments.split()
     if not parts:
-        return resolve_boundary_id(ctx, None), False
+        return _reply_boundary(ctx), False
     if len(parts) == 1 and parts[0].casefold() in (TRUE_VALUES | FALSE_VALUES) - {"0", "1"}:
-        return resolve_boundary_id(ctx, None), _parse_bool(parts[0])
+        return _reply_boundary(ctx), _parse_bool(parts[0])
     if len(parts) > BOUNDARY_AND_COUNT_ARGUMENTS:
         raise commands.UserFeedbackCheckFailure(msg("cleanup.cog.after_usage", prefix=ctx.clean_prefix))
     boundary = _parse_boundary(parts[0])
@@ -53,17 +53,17 @@ def parse_before_arguments(
     arguments: str,
 ) -> tuple[int, int, bool]:
     parts = arguments.split()
-    has_reply = getattr(getattr(ctx.message, "reference", None), "message_id", None)
-    if has_reply and len(parts) == 1:
-        return resolve_boundary_id(ctx, None), _parse_count(parts[0]), False
+    reply_id = getattr(getattr(ctx.message, "reference", None), "message_id", None)
+    if reply_id and len(parts) == 1:
+        return int(reply_id), _parse_count(parts[0]), False
     if (
-        has_reply
+        reply_id
         and len(parts) == BOUNDARY_AND_COUNT_ARGUMENTS
         and not _is_message_id(parts[0])
         and parts[1].casefold() in TRUE_VALUES | FALSE_VALUES
     ):
         return (
-            resolve_boundary_id(ctx, None),
+            int(reply_id),
             _parse_count(parts[0]),
             _parse_bool(parts[1]),
         )
@@ -102,11 +102,9 @@ def _parse_bool(argument: str) -> bool:
     raise commands.UserFeedbackCheckFailure(msg("cleanup.cog.invalid_pinned"))
 
 
-def resolve_boundary_id(ctx: commands.Context, supplied: int | None) -> int:
-    if supplied is not None:
-        return supplied
+def _reply_boundary(ctx: commands.Context) -> int:
     reference = getattr(ctx.message, "reference", None)
     message_id = getattr(reference, "message_id", None)
     if message_id is None:
-        raise commands.UserFeedbackCheckFailure(msg("cleanup.cog.missing_boundary"))
+        raise commands.UserFeedbackCheckFailure(msg("cleanup.cog.after_usage", prefix=ctx.clean_prefix))
     return int(message_id)

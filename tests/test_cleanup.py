@@ -490,6 +490,14 @@ class CleanupCommandAdapterTests(unittest.IsolatedAsyncioTestCase):
                 await module.NHModeration.cleanup_before.callback(cog, ctx, arguments="25")
                 operation.assert_awaited_once_with(registry, ctx, 12345678901234567, 25, delete_pinned=False)
 
+    def test_after_without_a_boundary_shows_both_invocations(self):
+        with loaded_nhmoderation() as module:
+            ctx = SimpleNamespace(clean_prefix="!!", message=SimpleNamespace(reference=None))
+            with self.assertRaises(module.commands.UserFeedbackCheckFailure) as raised:
+                module.parse_after_arguments(ctx, "")
+            self.assertIn("!!cleanup after <message_id> [delete_pinned]", str(raised.exception))
+            self.assertIn("!!cleanup after [true|false]", str(raised.exception))
+
     def test_reply_boundaries_do_not_turn_numeric_tokens_into_pin_flags(self):
         with loaded_nhmoderation() as module:
             ctx = SimpleNamespace(

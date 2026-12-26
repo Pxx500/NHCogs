@@ -10,7 +10,6 @@
   "cog.invalid_count": "count must be a number",
   "cog.invalid_pinned": "delete_pinned must be true or false",
   "help.cleanup_between": "Delete retained messages between two retained messages in this channel",
-  "cog.missing_boundary": "Provide a retained message ID or reply to a retained message",
   "cog.unavailable": "The Honeypot message registry is unavailable",
   "converters.invalid_message_id": "{argument} does not look like a valid message ID",
   "lifecycle.name_taken": "Another cog owns the Cleanup name",
