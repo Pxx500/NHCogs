@@ -19,7 +19,7 @@ from tests.harness import (
 from tests.test_captcha_views import interaction
 from tests.test_daily_stats import _Embed
 from tests.test_joinwatch_verification import _question, _runtime
-from tests.test_joinwatch_waves import _fixture
+from tests.test_joinwatch_waves import _fixture, _wave_message
 from tests.test_settings_commands import _ScalarSetting
 
 
@@ -152,15 +152,15 @@ class CaptchaCommandTests(unittest.IsolatedAsyncioTestCase):
             cog, guild, _, lifecycle, _, now, _, _ = _fixture(groups, count=3)
             owner = waves.JoinwatchWaves(cog)
             cog._joinwatch_waves = owner
-            cog._channel_is_private = lambda *args: True
+            message = _wave_message(cog)
             record = await owner.preview(guild, groups.GroupCriteria(3, 15, 6), 42, now=now)
             record = await owner.confirm(guild, record["id"], 42, True, now=now)
             view = honeypot.joinwatch_commands.WaveControlView(cog, record)
             self.assertEqual([button.label for button in view.children], ["Pause", "Rollback"])
-            click = SimpleNamespace(user=SimpleNamespace(id=42), guild=guild, channel=object(),
+            click = SimpleNamespace(user=SimpleNamespace(id=42), guild=guild, channel=message.channel,
                                     permissions=SimpleNamespace(manage_messages=True),
                                     response=SimpleNamespace(defer=mock.AsyncMock()),
-                                    edit_original_response=mock.AsyncMock(), message=SimpleNamespace(edit=mock.AsyncMock()))
+                                    edit_original_response=mock.AsyncMock(), message=message)
             with mock.patch.object(honeypot.discord, "Embed", _OverviewEmbed):
                 with self.assertRaises(ValueError):
                     await owner.finish(guild, record["id"], 42, True)
@@ -380,17 +380,18 @@ class CaptchaCommandTests(unittest.IsolatedAsyncioTestCase):
                 for guild_allowed, channel_allowed in ((False, True), (True, False)):
                     with self.subTest(guild_allowed=guild_allowed, channel_allowed=channel_allowed):
                         record = {"id": "wave", "moderator_id": 20, "status": "running", "criteria": {"minimum_accounts": 5, "join_window_minutes": 15, "creation_distance_hours": 6}}
-                        owner = SimpleNamespace(pause=mock.AsyncMock(return_value=record))
-                        cog = SimpleNamespace(bot=SimpleNamespace(), _joinwatch_waves=owner, _channel_is_private=lambda *args: True)
+                        owner = SimpleNamespace(pause=mock.AsyncMock(return_value=record), status=mock.AsyncMock(return_value=record))
+                        cog = SimpleNamespace(bot=SimpleNamespace(), _joinwatch_waves=owner)
+                        message = _wave_message(cog)
                         view = honeypot.joinwatch_commands.WaveControlView(cog, record)
                         click = SimpleNamespace(
                             user=SimpleNamespace(id=20, guild_permissions=SimpleNamespace(manage_messages=guild_allowed)),
                             permissions=SimpleNamespace(manage_messages=channel_allowed),
-                            guild=SimpleNamespace(id=10), channel=object(),
+                            guild=SimpleNamespace(id=10), channel=message.channel,
                             response=SimpleNamespace(defer=mock.AsyncMock()),
                             followup=SimpleNamespace(send=mock.AsyncMock()),
                             edit_original_response=mock.AsyncMock(),
-                            message=SimpleNamespace(edit=mock.AsyncMock()),
+                            message=message,
                         )
                         with mock.patch.object(honeypot.discord, "Embed", _OverviewEmbed):
                             await view.children[0].callback(click)

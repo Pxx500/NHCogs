@@ -209,6 +209,7 @@ class JoinwatchWaves:
                     raise ValueError(discord_text("honeypot_joinwatch.waves.an_interrupted_effect_for_member_needs_moderator", uid=uid))
             record["status"] = "running"
             record.pop("error", None)
+            record.pop("rollback", None)
             await self._save(guild, record)
             return record
 
@@ -249,6 +250,8 @@ class JoinwatchWaves:
             for record in records.values():
                 if record["status"] in {"running", "rolling_back"}:
                     record["status"] = "paused"
+                # The ephemeral confirmation view does not survive a restart
+                record.pop("rollback", None)
                 for entry in record["entries"].values():
                     if entry["status"] in {"enrolling", "notifying", "releasing"}:
                         if entry["status"] == "notifying":
@@ -462,6 +465,8 @@ class JoinwatchWaves:
             self._authorize(record, moderator_id, can_manage_messages)
             if record["status"] == "finished":
                 raise ValueError(discord_text("honeypot_joinwatch.waves.this_wave_is_finished_and_can_no"))
+            if record["status"] not in {"running", "paused", "completed"}:
+                raise ValueError(discord_text("honeypot_joinwatch.waves.rollback_confirmation_expired_or_changed"))
             targets = []
             for uid, entry in record["entries"].items():
                 active = await self.cog._joinwatch_verification.inspect_id(guild, int(uid))
@@ -475,15 +480,30 @@ class JoinwatchWaves:
             await self._save(guild, record)
             return {"id": wave_id, "rollback_count": len(targets), "confirmation_token": token}
 
+    @staticmethod
+    def _take_rollback(record, confirmation_token, now):
+        if record["status"] == "finished":
+            raise ValueError(discord_text("honeypot_joinwatch.waves.this_wave_is_finished_and_can_no"))
+        rollback = record.get("rollback")
+        if (record["status"] not in {"paused", "completed"} or not rollback
+                or rollback["token"] != confirmation_token
+                or utc_timestamp(rollback["expires_at"]) <= (now or datetime.now(timezone.utc))):
+            raise ValueError(discord_text("honeypot_joinwatch.waves.rollback_confirmation_expired_or_changed"))
+        return record.pop("rollback")
+
+    async def cancel_rollback(self, guild, wave_id, moderator_id, can_manage_messages, confirmation_token, *, now=None):
+        async with self._lock(guild):
+            record = await self.status(guild, wave_id)
+            self._authorize(record, moderator_id, can_manage_messages)
+            self._take_rollback(record, confirmation_token, now)
+            await self._save(guild, record)
+            return record
+
     async def rollback(self, guild, wave_id, moderator_id, can_manage_messages, confirmation_token, *, now=None):
         async with self._lock(guild):
             record = await self.status(guild, wave_id)
             self._authorize(record, moderator_id, can_manage_messages)
-            if record["status"] == "finished":
-                raise ValueError(discord_text("honeypot_joinwatch.waves.this_wave_is_finished_and_can_no"))
-            rollback = record.get("rollback")
-            if not rollback or rollback["token"] != confirmation_token or utc_timestamp(rollback["expires_at"]) <= (now or datetime.now(timezone.utc)):
-                raise ValueError(discord_text("honeypot_joinwatch.waves.rollback_confirmation_expired_or_changed"))
+            rollback = self._take_rollback(record, confirmation_token, now)
             record["status"] = "rolling_back"
             await self._save(guild, record)
             await self.cog._joinwatch_verification.cancel_wave_preparation(guild, wave_id)
@@ -509,7 +529,6 @@ class JoinwatchWaves:
                 record["entries"][uid]["status"] = "released"
                 await self._save(guild, record)
             record.update(status="rolled_back", completed_at=(now or datetime.now(timezone.utc)).isoformat())
-            record.pop("rollback", None)
             await self._save(guild, record)
             return record
 

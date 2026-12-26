@@ -559,7 +559,16 @@ def wave_embed(record, *, criteria_change=False):
     if record.get("entries"):
         counts = Counter(entry["status"] for entry in record["entries"].values())
         applied = sum(counts[status] for status in ("enrolled", "notifying", "notified", "notification_unknown", "released"))
-        rows = [discord_text("honeypot_joinwatch.commands.prepared", applied=applied), discord_text("honeypot_joinwatch.commands.restrictions_applied", applied=applied), discord_text("honeypot_joinwatch.commands.invitations_sent", notified=counts['notified']), discord_text("honeypot_joinwatch.commands.pending", sum=sum(counts[status] for status in ('queued', 'preparing', 'enrolling', 'enrolled'))), discord_text("honeypot_joinwatch.commands.errors_or_uncertain", sum=sum(counts[status] for status in ('error', 'uncertain', 'notification_unknown'))), discord_text("honeypot_joinwatch.commands.skipped", skipped=counts['skipped'])]
+        notified = sum("notification_message_id" in entry for entry in record["entries"].values())
+        pending = sum(counts[status] for status in ("queued", "preparing", "enrolling", "enrolled"))
+        rows = [
+            discord_text("honeypot_joinwatch.commands.prepared", applied=applied),
+            discord_text("honeypot_joinwatch.commands.restrictions_applied", applied=applied),
+            discord_text("honeypot_joinwatch.commands.invitations_sent", notified=notified),
+            discord_text("honeypot_joinwatch.commands.pending", sum=0 if record["status"] == "rolled_back" else pending),
+            discord_text("honeypot_joinwatch.commands.errors_or_uncertain", sum=sum(counts[status] for status in ("error", "uncertain", "notification_unknown"))),
+            discord_text("honeypot_joinwatch.commands.skipped", skipped=counts["skipped"]),
+        ]
         if counts['notification_unknown']:
             rows.append(discord_text("honeypot_joinwatch.commands.some_invitations_may_or_may_not_have"))
         if record.get("error"):
@@ -619,6 +628,14 @@ class CriteriaConfirmationView(ModeratorConfirmationView):
             self.add_item(button)
 
 
+async def _reply_to_rollback(cog, interaction, wave_id, progress_message, content, *, view=None):
+    try:
+        await interaction.edit_original_response(content=content, view=view, allowed_mentions=discord.AllowedMentions.none())
+    finally:
+        # The wave has already changed even if the private interaction expired
+        await _edit_wave_message(cog, interaction.guild, wave_id, progress_message, Priority.REPLY)
+
+
 class WaveControlView(ModeratorConfirmationView):
     """Persistent, owner-bound controls resolving the saved wave each time."""
 
@@ -647,22 +664,26 @@ class WaveControlView(ModeratorConfirmationView):
             await for_bot(self.cog.bot).run_interaction_reply(interaction.followup.send, content=discord_text("honeypot_joinwatch.commands.only_the_moderator_who_opened_this_wave"), ephemeral=True)
             return
         owner = self.cog._joinwatch_waves
+        operation = owner.rollback_preview if action == "rollback" else getattr(owner, action)
         try:
-            if action == "rollback":
-                preview = await owner.rollback_preview(interaction.guild, self.wave_id, interaction.user.id, True)
-                await interaction.edit_original_response(content=discord_text("honeypot_joinwatch.commands.rollback_will_settle_this_wave_s_own", rollback_count=preview['rollback_count']), view=WaveRollbackView(self.cog, self.wave_id, self.owner_id, preview))
-                return
-            record = await getattr(owner, action)(interaction.guild, self.wave_id, interaction.user.id, True)
+            result = await operation(interaction.guild, self.wave_id, interaction.user.id, True)
         except ValueError as error:
             await for_bot(self.cog.bot).run_interaction_reply(interaction.followup.send, content=str(error), ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
             return
-        await for_bot(self.cog.bot).run(Priority.REPLY, interaction.message.edit, embed=wave_embed(record), view=WaveControlView(self.cog, record), allowed_mentions=discord.AllowedMentions.none())
+        if action == "rollback":
+            await _reply_to_rollback(
+                self.cog, interaction, self.wave_id, interaction.message,
+                discord_text("honeypot_joinwatch.commands.rollback_will_settle_this_wave_s_own", rollback_count=result["rollback_count"]),
+                view=WaveRollbackView(self.cog, self.wave_id, self.owner_id, result["confirmation_token"], interaction.message),
+            )
+        else:
+            await _edit_wave_message(self.cog, interaction.guild, self.wave_id, interaction.message, Priority.REPLY)
 
 
 class WaveRollbackView(ModeratorConfirmationView):
-    def __init__(self, cog, wave_id, owner_id, preview):
+    def __init__(self, cog, wave_id, owner_id, confirmation_token, progress_message):
         super().__init__(timeout=INTERACTIVE_VIEW_TIMEOUT_SECONDS)
-        self.cog, self.wave_id, self.owner_id, self.preview = cog, wave_id, owner_id, preview
+        self.cog, self.wave_id, self.owner_id = cog, wave_id, owner_id
         for label, style, confirm in (
             (discord_text("honeypot_joinwatch.commands.confirm_rollback_button"), discord.ButtonStyle.danger, True),
             (discord_text("honeypot_joinwatch.commands.cancel_rollback_button"), discord.ButtonStyle.secondary, False),
@@ -673,15 +694,19 @@ class WaveRollbackView(ModeratorConfirmationView):
                 await interaction.response.defer(ephemeral=True)
                 if not _can_manage(interaction, self.owner_id, self.cog):
                     return
-                if not confirmed:
-                    await interaction.edit_original_response(content=discord_text("honeypot_joinwatch.commands.rollback_cancelled"), view=None)
-                    return
+                owner = self.cog._joinwatch_waves
+                action = owner.rollback if confirmed else owner.cancel_rollback
                 try:
-                    record = await self.cog._joinwatch_waves.rollback(interaction.guild, self.wave_id, interaction.user.id, True, confirmation_token=self.preview["confirmation_token"])
+                    record = await action(
+                        interaction.guild, self.wave_id, interaction.user.id, True,
+                        confirmation_token=confirmation_token,
+                    )
                 except ValueError as error:
                     await interaction.edit_original_response(content=str(error), view=None, allowed_mentions=discord.AllowedMentions.none())
                     return
-                await interaction.edit_original_response(content=discord_text("honeypot_joinwatch.commands.wave_state", status=record['status']), view=None)
+                content = (discord_text("honeypot_joinwatch.commands.wave_state", status=record["status"])
+                           if confirmed else discord_text("honeypot_joinwatch.commands.rollback_cancelled"))
+                await _reply_to_rollback(self.cog, interaction, self.wave_id, progress_message, content)
 
             button.callback = callback
             self.add_item(button)
@@ -748,18 +773,34 @@ async def history_import(cog, ctx):
     await send_private_reply(ctx, discord_text("honeypot_joinwatch.commands.history_imported_observations_total_no_roles_were", imported=result['imported'], total=result['total']), allowed_mentions=discord.AllowedMentions.none())
 
 
-async def update_wave_message(cog, guild, record):
-    """Keep the saved private progress message current at most every ten seconds."""
+async def _edit_wave_message(cog, guild, wave_id, message, priority, *, restored_view=None):
+    async def publish(edit):
+        # A queued progress update may have been overtaken by a moderator action
+        record = await cog._joinwatch_waves.status(guild, wave_id)
+        channel = cog._get_text_channel_or_thread(guild, message.channel.id)
+        if channel is None or not cog._channel_is_private(guild, channel):
+            return
+        # Discord registers the edited view, so retain the restored view's guild check
+        view = restored_view
+        if view is None or record["status"] != "paused" or view.owner_id != record["moderator_id"]:
+            view = WaveControlView(cog, record)
+        await edit(embed=wave_embed(record), view=view, allowed_mentions=discord.AllowedMentions.none())
+        cog._wave_render_state[guild.id, wave_id] = time.monotonic(), record["status"]
+
+    await for_bot(cog.bot).run_scoped(priority, ("edit-message", message.channel.id), publish, message.edit)
+
+
+async def update_wave_message(cog, guild, record, *, restored_view=None):
+    """Throttle routine progress updates while letting state changes through."""
     if not record.get("message_id"):
         return
     key = guild.id, record["id"]
     observed = time.monotonic()
     last_time, last_status = cog._wave_render_state.get(key, (0.0, ""))
-    if observed - last_time < WAVE_PROGRESS_INTERVAL_SECONDS and record["status"] == last_status:
+    if restored_view is None and observed - last_time < WAVE_PROGRESS_INTERVAL_SECONDS and record["status"] == last_status:
         return
     channel = cog._get_text_channel_or_thread(guild, record.get("channel_id"))
     if channel is None or not cog._channel_is_private(guild, channel):
         return
-    message = await for_bot(cog.bot).run(Priority.REPLY, channel.fetch_message, record["message_id"])
-    await for_bot(cog.bot).run(Priority.REPLY, message.edit, embed=wave_embed(record), view=WaveControlView(cog, record), allowed_mentions=discord.AllowedMentions.none())
-    cog._wave_render_state[key] = observed, record["status"]
+    message = channel.get_partial_message(record["message_id"])
+    await _edit_wave_message(cog, guild, record["id"], message, Priority.BACKGROUND, restored_view=restored_view)
