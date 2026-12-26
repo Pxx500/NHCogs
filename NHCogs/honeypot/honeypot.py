@@ -177,6 +177,7 @@ class Honeypot(commands.Cog):
         self._joinwatch_groups = JoinwatchGroups(self)
         self._joinwatch_waves = JoinwatchWaves(self)
         self._joinwatch_restore_task: asyncio.Task | None = None
+        self._joinwatch_wave_edits: set[asyncio.Task] = set()
         self._wave_render_state: dict[tuple[int, str], tuple[float, str]] = {}
         self._joinwatch_last_prune: dict[int, datetime] = {}
 
@@ -1064,6 +1065,7 @@ class Honeypot(commands.Cog):
             register(loop_task)
 
         for task_group in (
+            self._joinwatch_wave_edits,
             self._gif_detector_tasks,
             self._post_ban_sweep_tasks,
             self._case_review_tasks,
@@ -1506,12 +1508,10 @@ class Honeypot(commands.Cog):
                 if view.children:
                     add_persistent_view(self.bot, view, message_id=record["message_id"])
                 if record["status"] == "paused":
-                    try:
-                        await joinwatch_commands.update_wave_message(self, guild, record, restored_view=view)
-                    except Exception as error:
-                        self._support.schedule_error(
-                            guild_id=guild.id, source="Honeypot", action="Restore JoinWatch wave controls", error=error,
-                        )
+                    # Role processing and other waves must not wait for Discord edits
+                    task = asyncio.create_task(joinwatch_commands.restore_wave_message(self, guild.id, record, view))
+                    self._joinwatch_wave_edits.add(task)
+                    task.add_done_callback(self._joinwatch_wave_edits.discard)
 
     @tasks.loop(seconds=15)
     async def joinwatch_raid_notice_loop(self) -> None:

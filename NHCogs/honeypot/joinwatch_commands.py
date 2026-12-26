@@ -14,6 +14,7 @@ import discord
 from redbot.core import commands
 from redbot.core.utils.chat_formatting import box, pagify
 
+from NHCogs.approved_guilds import approved_guilds, interaction_allowed
 from NHCogs.command_reply import INTERACTIVE_VIEW_TIMEOUT_SECONDS, send_private_reply, send_reply
 from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as discord_text
@@ -43,6 +44,7 @@ from .settings import (
 JOINWATCH_MAX_ACCOUNT_AGE_HOURS = 1_000_000
 JOINWATCH_MAX_TIMER_MINUTES = 10_080
 WAVE_PROGRESS_INTERVAL_SECONDS = 10
+WAVE_RESTORE_RETRY_DELAYS = (5, 30, 120)
 
 
 async def _reschedule_pending_roles(
@@ -777,6 +779,10 @@ async def _edit_wave_message(cog, guild, wave_id, message, priority, *, restored
     async def publish(edit):
         # A queued progress update may have been overtaken by a moderator action
         record = await cog._joinwatch_waves.status(guild, wave_id)
+        if restored_view is not None and (
+            record.get("channel_id") != message.channel.id or record.get("message_id") != message.id
+        ):
+            return
         channel = cog._get_text_channel_or_thread(guild, message.channel.id)
         if channel is None or not cog._channel_is_private(guild, channel):
             return
@@ -784,6 +790,8 @@ async def _edit_wave_message(cog, guild, wave_id, message, priority, *, restored
         view = restored_view
         if view is None or record["status"] != "paused" or view.owner_id != record["moderator_id"]:
             view = WaveControlView(cog, record)
+            if restored_view is not None:
+                view.interaction_check = interaction_allowed
         await edit(embed=wave_embed(record), view=view, allowed_mentions=discord.AllowedMentions.none())
         cog._wave_render_state[guild.id, wave_id] = time.monotonic(), record["status"]
 
@@ -804,3 +812,21 @@ async def update_wave_message(cog, guild, record, *, restored_view=None):
         return
     message = channel.get_partial_message(record["message_id"])
     await _edit_wave_message(cog, guild, record["id"], message, Priority.BACKGROUND, restored_view=restored_view)
+
+
+async def restore_wave_message(cog, guild_id, record, view):
+    """Retry the control edit without replaying wave recovery or member actions."""
+    for attempt, delay in enumerate((0, *WAVE_RESTORE_RETRY_DELAYS)):
+        if delay:
+            await asyncio.sleep(delay)
+        guild = next((g for g in approved_guilds(cog.bot) if g.id == guild_id), None)
+        if guild is None:
+            return
+        try:
+            await update_wave_message(cog, guild, record, restored_view=view)
+            return
+        except Exception as error:
+            if attempt in (0, len(WAVE_RESTORE_RETRY_DELAYS)):
+                cog._support.schedule_error(
+                    guild_id=guild_id, source="Honeypot", action="Restore JoinWatch wave controls", error=error,
+                )
