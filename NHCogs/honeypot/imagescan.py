@@ -866,18 +866,19 @@ async def imagescan_remove(cog, ctx: commands.Context, identifier: str) -> None:
         ctx.guild.id,
         guild_settings.imagescan_detector_threshold,
     )
-    details = {
-        "sample_id": sample["sample_id"],
-        "sha": str(sample["sha256"])[:12],
-        "deleted": str(deleted_file).lower(),
-    }
+    sample_id = sample["sample_id"]
+    sha = str(sample["sha256"])[:12]
+    deleted = str(deleted_file).lower()
     if state["valid"]:
         reply = discord_text(
             "honeypot_media.image_scan.sample_removed_file_deleted_effective_threshold",
-            **details, threshold=state["effective_threshold"],
+            sample_id=sample_id, sha=sha, deleted=deleted, threshold=state["effective_threshold"],
         )
     else:
-        reply = discord_text("honeypot_media.image_scan.sample_removed_still_overlapping", **details)
+        reply = discord_text(
+            "honeypot_media.image_scan.sample_removed_still_overlapping",
+            sample_id=sample_id, sha=sha, deleted=deleted,
+        )
     await send_reply(ctx, reply)
 
 
