@@ -440,9 +440,8 @@ class DetectionCaptureTests(DetectionPipelineTestCase):
                         "spam_enabled": False,
                     },
                 )
-                cog._imagescan_load_samples = mock.AsyncMock(return_value=[])
                 cog._imagescan_model_state = mock.AsyncMock(
-                    return_value={"effective_threshold": 20}
+                    return_value={"effective_threshold": 20, "samples": ()}
                 )
                 cog._publish_detection_case = mock.AsyncMock()
                 hashes_by_payload = {
@@ -1070,7 +1069,7 @@ class DetectionCaptureTests(DetectionPipelineTestCase):
                           "dry_run": False,
                           "review_channel": None, "spam_enabled": False}
                 )
-                cog._imagescan_load_samples = mock.AsyncMock(side_effect=RuntimeError("model unavailable"))
+                cog._imagescan_model_state = mock.AsyncMock(side_effect=RuntimeError("model unavailable"))
                 cog._publish_detection_case = mock.AsyncMock()
 
                 await cog.on_message(message)
@@ -1099,9 +1098,8 @@ class DetectionCaptureTests(DetectionPipelineTestCase):
                         cog = honeypot.Honeypot(_Bot(), _operational_support())
                         cog._case_store.update_attachment_scan = mock.Mock()
                         cog._record_operational_failure = mock.AsyncMock()
-                        cog._imagescan_load_samples = mock.AsyncMock(return_value=[])
                         cog._imagescan_model_state = mock.AsyncMock(
-                            return_value={"effective_threshold": 20}
+                            return_value={"effective_threshold": 20, "samples": ()}
                         )
                         message = self._message(honeypot, attachment_count=1)
                         with mock.patch.object(
@@ -1131,10 +1129,9 @@ class DetectionCaptureTests(DetectionPipelineTestCase):
                     "image_hashes_from_bytes",
                     side_effect=honeypot.imagescan.ImageSkippedError("over the limit"),
                 ):
-                    result = await honeypot.imagescan._imagescan_add_attachment_sample(
-                        cog, message.guild.id, message, message.attachments[0], 1, "true_positive", 1
-                    )
-                self.assertEqual(result, ("error", None))
+                    async with honeypot.imagescan.SampleBatch(cog, message.guild.id, 1) as batch:
+                        self.assertFalse(await batch.add_attachment(message, message.attachments[0], 1))
+                        self.assertEqual(await batch.publish(), {})
 
     async def test_forward_route_hashes_and_persists_every_image_attachment(self):
         with TemporaryDirectory() as directory:
@@ -1153,9 +1150,8 @@ class DetectionCaptureTests(DetectionPipelineTestCase):
                         "imagescan_detector_threshold": 20,
                     },
                 )
-                cog._imagescan_load_samples = mock.AsyncMock(return_value=[])
                 cog._imagescan_model_state = mock.AsyncMock(
-                    return_value={"effective_threshold": 20}
+                    return_value={"effective_threshold": 20, "samples": ()}
                 )
                 cog._publish_detection_case = mock.AsyncMock()
                 with (
@@ -1216,9 +1212,8 @@ class DetectionCaptureTests(DetectionPipelineTestCase):
                 message = self._message(honeypot, attachment_count=1)
                 message.attachments[0].read = mock.AsyncMock(return_value=b"broken image")
                 case_id = "case-image-processing-failure"
-                cog._imagescan_load_samples = mock.AsyncMock(return_value=())
                 cog._imagescan_model_state = mock.AsyncMock(
-                    return_value={"effective_threshold": 20}
+                    return_value={"effective_threshold": 20, "samples": ()}
                 )
                 cog._record_operational_failure = mock.AsyncMock()
                 cog._case_store.update_attachment_scan = mock.Mock()
@@ -1261,11 +1256,8 @@ class DetectionCaptureTests(DetectionPipelineTestCase):
                 }
                 self._configure_public_boundary(cog, config)
                 cog._is_forward_purge_active.return_value = False
-                cog._imagescan_load_samples = mock.AsyncMock(
-                    return_value=[SimpleNamespace(decision="true_positive")]
-                )
                 cog._imagescan_model_state = mock.AsyncMock(
-                    return_value={"valid": True, "effective_threshold": 20}
+                    return_value={"valid": True, "effective_threshold": 20, "sample_count_tp": 1, "samples": (object(),)}
                 )
                 cog._publish_detection_case = mock.AsyncMock()
 
@@ -1333,11 +1325,8 @@ class DetectionCaptureTests(DetectionPipelineTestCase):
                 }
                 self._configure_public_boundary(cog, config)
                 cog._is_forward_purge_active.return_value = False
-                cog._imagescan_load_samples = mock.AsyncMock(
-                    return_value=[SimpleNamespace(decision="true_positive")]
-                )
                 cog._imagescan_model_state = mock.AsyncMock(
-                    return_value={"valid": True, "effective_threshold": 20}
+                    return_value={"valid": True, "effective_threshold": 20, "sample_count_tp": 1, "samples": (object(),)}
                 )
                 cog._publish_detection_case = mock.AsyncMock()
 

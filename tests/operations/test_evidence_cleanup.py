@@ -224,11 +224,10 @@ class EvidenceCleanupHandlerTests(unittest.IsolatedAsyncioTestCase):
                 )
                 copied = []
 
-                async def copy_sample(guild_id, source_path, decision, moderator_id):
-                    copied.append((guild_id, source_path, decision, moderator_id))
-                    return "inserted", object()
+                async def copy_sample(batch, source_path, decision):
+                    copied.append((batch.guild_id, source_path, decision, batch.moderator_id))
 
-                cog._imagescan_add_file_sample = copy_sample
+                honeypot.imagescan.SampleBatch.add_file = copy_sample
 
                 with self.assertRaisesRegex(
                     RuntimeError,
@@ -242,7 +241,7 @@ class EvidenceCleanupHandlerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(inside.exists())
                 self.assertTrue(outside.exists())
 
-    async def test_copy_selects_only_existing_decided_images_and_accepts_duplicates(
+    async def test_copy_selects_only_existing_decided_images(
         self,
     ):
         with TemporaryDirectory() as directory:
@@ -312,12 +311,10 @@ class EvidenceCleanupHandlerTests(unittest.IsolatedAsyncioTestCase):
                 )
                 copied = []
 
-                async def copy_sample(guild_id, source_path, decision, moderator_id):
-                    copied.append((guild_id, source_path.name, decision, moderator_id))
-                    result = "inserted" if source_path.name == "tp.png" else "duplicate"
-                    return result, object()
+                async def copy_sample(batch, source_path, decision):
+                    copied.append((batch.guild_id, source_path.name, decision, batch.moderator_id))
 
-                cog._imagescan_add_file_sample = copy_sample
+                honeypot.imagescan.SampleBatch.add_file = copy_sample
 
                 outcome = await handler(
                     cog, self._context(honeypot, cog, cleanup, now)
@@ -333,7 +330,7 @@ class EvidenceCleanupHandlerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(outcome, honeypot.OperationOutcome())
                 self.assertFalse(case_root.exists())
 
-    async def test_unexpected_copy_result_retries_with_none_and_preserves_evidence(
+    async def test_conflict_retries_with_none_and_preserves_evidence(
         self,
     ):
         with TemporaryDirectory() as directory:
@@ -393,10 +390,15 @@ class EvidenceCleanupHandlerTests(unittest.IsolatedAsyncioTestCase):
                     cleanup.operation_id, now
                 )
 
-                async def reject_sample(guild_id, source_path, decision, moderator_id):
-                    return "rejected", None
+                async def reject_sample(batch, *, require_all):
+                    self.assertTrue(require_all)
+                    return {"overlap": 1}
 
-                cog._imagescan_add_file_sample = reject_sample
+                async def stage_sample(batch, source_path, decision):
+                    self.assertEqual(source_path, evidence)
+
+                honeypot.imagescan.SampleBatch.add_file = stage_sample
+                honeypot.imagescan.SampleBatch.publish = reject_sample
 
                 await cog._execute_detection_case_operation(claimed, now)
 
@@ -409,8 +411,7 @@ class EvidenceCleanupHandlerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNotNone(failed.retry_at)
                 self.assertEqual(
                     failed.last_error,
-                    "RuntimeError: failed to copy detection evidence into learning "
-                    "samples: rejected",
+                    "RuntimeError: reviewed image samples conflict with the active detector",
                 )
                 self.assertTrue(evidence.exists())
 
@@ -457,10 +458,10 @@ class EvidenceCleanupHandlerTests(unittest.IsolatedAsyncioTestCase):
                 )
                 copy_error = RuntimeError("imagescan database unavailable")
 
-                async def fail_copy(guild_id, source_path, decision, moderator_id):
+                async def fail_copy(batch, source_path, decision):
                     raise copy_error
 
-                cog._imagescan_add_file_sample = fail_copy
+                honeypot.imagescan.SampleBatch.add_file = fail_copy
 
                 with self.assertRaises(RuntimeError) as captured:
                     await handler(
@@ -583,10 +584,10 @@ class EvidenceCleanupHandlerTests(unittest.IsolatedAsyncioTestCase):
                     cleanup.operation_id, now
                 )
 
-                async def cancel_copy(guild_id, source_path, decision, moderator_id):
+                async def cancel_copy(batch, source_path, decision):
                     raise asyncio.CancelledError
 
-                cog._imagescan_add_file_sample = cancel_copy
+                honeypot.imagescan.SampleBatch.add_file = cancel_copy
 
                 with self.assertRaises(asyncio.CancelledError):
                     await cog._execute_detection_case_operation(claimed, now)
@@ -661,18 +662,17 @@ class EvidenceCleanupHandlerTests(unittest.IsolatedAsyncioTestCase):
                 sample_attempts = []
 
                 async def delete_case_on_sample_copy(
-                    guild_id, source_path, decision, moderator_id
+                    batch, source_path, decision
                 ):
                     sample_attempts.append(
-                        (guild_id, source_path.name, decision, moderator_id)
+                        (batch.guild_id, source_path.name, decision, batch.moderator_id)
                     )
                     await cog.red_delete_data_for_user(
                         requester="discord_deleted_user",
                         user_id=appended.case.user_id,
                     )
-                    return "inserted", object()
 
-                cog._imagescan_add_file_sample = delete_case_on_sample_copy
+                honeypot.imagescan.SampleBatch.add_file = delete_case_on_sample_copy
                 await cog._execute_detection_case_operation(claimed, now)
 
                 self.assertEqual(

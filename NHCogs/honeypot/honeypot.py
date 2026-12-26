@@ -3,7 +3,6 @@ import logging
 import typing
 from collections import defaultdict, deque
 from datetime import datetime, timezone
-from pathlib import Path
 
 import discord
 from discord.ext import tasks
@@ -63,7 +62,6 @@ from .effects import (
     ModerationOrigin,
     punitive_effect_allowed,
 )
-from .image_detector import ImageSample
 from .imagescan_store import ImageScanStore
 from .joinwatch_groups import JoinwatchGroups
 from .joinwatch_verification import JoinwatchVerification
@@ -603,9 +601,6 @@ class Honeypot(commands.Cog):
     async def _init_imagescan_store(self) -> None:
         return await imagescan._init_imagescan_store(self)
 
-    async def _imagescan_load_samples(self, guild_id: int) -> list[ImageSample]:
-        return await imagescan._imagescan_load_samples(self, guild_id)
-
     async def _imagescan_model_state(self, guild_id: int, configured_threshold: int) -> dict[str, typing.Any]:
         return await imagescan._imagescan_model_state(self, guild_id, configured_threshold)
 
@@ -614,17 +609,6 @@ class Honeypot(commands.Cog):
 
     async def _imagescan_increment_profile(self, guild_id: int, increments: dict[str, int]) -> None:
         return await imagescan._imagescan_increment_profile(self, guild_id, increments)
-
-    async def _imagescan_add_file_sample(
-        self,
-        guild_id: int,
-        source_path: Path,
-        decision: str,
-        moderator_id: int | None,
-    ) -> tuple[str, dict[str, typing.Any] | None]:
-        return await imagescan._imagescan_add_file_sample(
-            self, guild_id, source_path, decision, moderator_id
-        )
 
     async def _is_joinwatch_active_role(
         self,
@@ -1516,11 +1500,18 @@ class Honeypot(commands.Cog):
         await self._joinwatch_verification.restore()
         for guild in approved_guilds(self.bot):
             for record in await self._joinwatch_waves.restore(guild):
-                if record.get("message_id"):
-                    add_persistent_view(
-                        self.bot, joinwatch_commands.WaveControlView(self, record),
-                        message_id=record["message_id"],
-                    )
+                if not record.get("message_id"):
+                    continue
+                view = joinwatch_commands.WaveControlView(self, record)
+                if view.children:
+                    add_persistent_view(self.bot, view, message_id=record["message_id"])
+                if record["status"] == "paused":
+                    try:
+                        await joinwatch_commands.update_wave_message(self, guild, record, restored_view=view)
+                    except Exception as error:
+                        self._support.schedule_error(
+                            guild_id=guild.id, source="Honeypot", action="Restore JoinWatch wave controls", error=error,
+                        )
 
     @tasks.loop(seconds=15)
     async def joinwatch_raid_notice_loop(self) -> None:

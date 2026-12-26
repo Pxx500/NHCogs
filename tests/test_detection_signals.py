@@ -631,6 +631,40 @@ class DetectionSignalOutcomeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertGreaterEqual(len(started), 4)
                 await self._finish(cog)
 
+    async def test_overlapping_review_keeps_evidence_and_next_exact_match(self):
+        with TemporaryDirectory() as directory:
+            with _isolated_honeypot_modules(Path(directory)) as honeypot:
+                cog, guild, author = await self._open_cog(honeypot)
+                await cog._init_imagescan_store()
+                self._insert_sample(cog, guild.id, sha256="known-bad")
+                await self._settings(cog, guild, imagescan_detector_enabled=True)
+                cog._case_review_rerender = mock.AsyncMock()
+
+                def hashes(data):
+                    return dict.fromkeys(("phash", "dhash", "ahash"), "f" * 16) | {"sha256": data.decode()}
+
+                with mock.patch.object(honeypot.imagescan, "image_hashes_from_bytes", side_effect=hashes):
+                    await cog.on_message(self._message(
+                        guild, author, content="review", attachments=self._attachments(1, payloads=[b"similar"])
+                    ))
+                    case = await self._snapshot(cog, guild.id, author.id)
+                    self.assertTrue(await cog.resolve_detection_case(case.case.case_id, "images:fp", moderator_id=99))
+                    self.assertEqual([s.sha256 for s in cog._imagescan_store.load_active(guild.id)], ["known-bad"])
+                    self.assertTrue(await asyncio.to_thread(Path(case.attachments[0].evidence_path).is_file))
+                    other = SimpleNamespace(**author.__dict__)
+                    other.id = 201
+                    next_message = self._message(
+                        guild, other, content="next", message_id=301, created_at=self._now + timedelta(seconds=1),
+                        attachments=self._attachments(1, payloads=[b"known-bad"]),
+                    )
+                    await cog.on_message(next_message)
+                    next_case = await self._snapshot(cog, guild.id, other.id)
+                    self.assertNotEqual(case.case.case_id, next_case.case.case_id)
+                    signal = self._signals(next_case)[0]
+                    self.assertEqual(signal.detector, "image")
+                    self.assertEqual(signal.metadata["matches"][0]["exact_decision"], "true_positive")
+                await self._finish(cog)
+
     async def test_unmatched_images_past_the_initial_limit_are_not_downloaded(self):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:

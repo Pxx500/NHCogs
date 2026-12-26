@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import io
 import math
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -157,11 +157,9 @@ def _nearest_score(sample: ImageSample, candidates: Iterable[ImageSample]) -> in
     return min(scores) if scores else None
 
 
-def rebuild_model_state(samples: list[ImageSample], configured_threshold: int) -> dict[str, Any]:
-    active_samples = [sample for sample in samples if sample.decision in {"true_positive", "false_positive"}]
-    tp_samples = [sample for sample in active_samples if sample.decision == "true_positive"]
-    fp_samples = [sample for sample in active_samples if sample.decision == "false_positive"]
-
+def _class_scores(
+    tp_samples: list[ImageSample], fp_samples: list[ImageSample]
+) -> tuple[int, int | None]:
     tp_nearest_scores = [
         score
         for sample in tp_samples
@@ -175,6 +173,24 @@ def rebuild_model_state(samples: list[ImageSample], configured_threshold: int) -
         if (score := _nearest_score(sample, tp_samples)) is not None
     ]
     min_fp_to_tp_score = min(fp_to_tp_scores) if fp_to_tp_scores else None
+
+    return max_tp_nearest_score, min_fp_to_tp_score
+
+
+def sample_classes_overlap(samples: Sequence[ImageSample]) -> bool:
+    """The separation of the two classes is independent of the configured threshold."""
+    fp_samples = [sample for sample in samples if sample.decision == "false_positive"]
+    if not fp_samples:
+        return False
+    tp_samples = [sample for sample in samples if sample.decision == "true_positive"]
+    nearest_tp, nearest_fp = _class_scores(tp_samples, fp_samples)
+    return nearest_fp is not None and nearest_tp >= nearest_fp
+
+
+def rebuild_model_state(samples: Sequence[ImageSample], configured_threshold: int) -> dict[str, Any]:
+    tp_samples = [sample for sample in samples if sample.decision == "true_positive"]
+    fp_samples = [sample for sample in samples if sample.decision == "false_positive"]
+    max_tp_nearest_score, min_fp_to_tp_score = _class_scores(tp_samples, fp_samples)
 
     state: dict[str, Any] = {
         "valid": True,
@@ -219,7 +235,7 @@ def _best_sample(
 
 def match_image(
     hashes: dict[str, str],
-    samples: list[ImageSample],
+    samples: Sequence[ImageSample],
     effective_threshold: int,
 ) -> dict[str, Any]:
     for sample in samples:

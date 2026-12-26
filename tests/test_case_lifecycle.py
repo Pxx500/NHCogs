@@ -798,9 +798,7 @@ class CaseLifecycleTests(CaseExpiryTestCase):
                     )
                 )
                 cog._case_review_rerender = mock.AsyncMock()
-                cog._imagescan_add_file_sample = mock.AsyncMock(
-                    return_value=("error", None)
-                )
+                honeypot.imagescan.SampleBatch.add_file = mock.AsyncMock()
 
                 await cog.resolve_detection_case(
                     appended.case.case_id, "images:tp", moderator_id=99
@@ -811,7 +809,7 @@ class CaseLifecycleTests(CaseExpiryTestCase):
                 self.assertEqual(snapshot.messages, ())
                 self.assertEqual(snapshot.attachments, ())
                 self.assertEqual(snapshot.operations, ())
-                cog._imagescan_add_file_sample.assert_not_awaited()
+                honeypot.imagescan.SampleBatch.add_file.assert_not_awaited()
 
     async def test_evidence_cleanup_refuses_path_outside_case_root(self):
         with TemporaryDirectory() as directory:

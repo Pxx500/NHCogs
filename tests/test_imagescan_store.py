@@ -6,6 +6,7 @@ import unittest
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest import mock
 
 from tests.storage_loader import load_shared_storage
 
@@ -109,6 +110,82 @@ class ImageScanStoreTests(unittest.IsolatedAsyncioTestCase):
         store.delete(10, "sample-1")
         self.assertEqual(store.rows(10, include_inactive=True), [])
 
+    async def test_model_reuse_invalidation_and_restart(self):
+        store = self.store()
+        store.open(flush_interval=60)
+        self.addAsyncCleanup(store.close)
+        store.initialize()
+        store.insert(self.sample())
+        module = load_imagescan_store_module()
+        with mock.patch.object(module, "rebuild_model_state", wraps=module.rebuild_model_state) as rebuild:
+            first = store.verify(10, 20)
+            first["effective_threshold"] = 0
+            with store._db.connection() as connection:
+                written = connection.total_changes
+                for _ in range(10):
+                    self.assertEqual(store.verify(10, 20)["effective_threshold"], 20)
+                self.assertEqual(connection.total_changes, written)
+            self.assertEqual(rebuild.call_count, 1)
+            self.assertEqual(store.verify(10, 5)["effective_threshold"], 5)
+            self.assertEqual(rebuild.call_count, 2)
+            store.insert(dict(self.sample("other"), guild_id="11"))
+            self.assertEqual(store.verify(10, 5)["sample_count_tp"], 1)
+            self.assertEqual(rebuild.call_count, 2)
+            store.insert(self.sample("second", sha256="b" * 64))
+            self.assertEqual(len(store.verify(10, 5)["samples"]), 2)
+            self.assertEqual(len(first["samples"]), 1)
+            store.update_file(10, "second", "sample.png", 17)
+            self.assertEqual(store.verify(10, 5)["stored_size_bytes"], 17)
+            store.deactivate(10, "second")
+            self.assertEqual(store.verify(10, 5)["samples"], first["samples"])
+            store.delete(10, "sample-1")
+            self.assertEqual(store.verify(10, 5)["samples"], ())
+            await store.close()
+            self.store().insert(self.sample("after-close"))
+            store.open(flush_interval=60)
+            store.initialize()
+            self.assertEqual(store.verify(10, 5)["samples"][0].sample_id, "after-close")
+
+    async def test_failed_write_preserves_the_previous_snapshot_until_a_successful_retry(self):
+        store = self.store()
+        store.open(flush_interval=60)
+        self.addAsyncCleanup(store.close)
+        store.initialize()
+        store.insert(self.sample())
+        before = store.verify(10, 20)
+        with store._db.connection() as connection:
+            connection.execute("""
+                CREATE TEMP TRIGGER fail_sample BEFORE INSERT ON imagescan_samples
+                BEGIN SELECT RAISE(ABORT, 'sample write'); END
+            """)
+            second = self.sample("second", sha256="b" * 64)
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "sample write"):
+                store.insert(second)
+            self.assertIs(store.verify(10, 20)["samples"], before["samples"])
+            self.assertEqual(connection.execute("SELECT sample_count_tp FROM imagescan_model_state").fetchone()[0], 1)
+            connection.execute("DROP TRIGGER fail_sample")
+            store.insert(second)
+            self.assertIsNone(connection.execute("SELECT * FROM imagescan_model_state").fetchone())
+            self.assertEqual(store.verify(10, 20)["sample_count_tp"], 2)
+
+    def test_removal_cannot_leave_the_other_samples_overlapping(self):
+        store = self.store()
+        store.initialize()
+        # Two tight TP pairs. Removing one of the first pair isolates the other.
+        for index, value in enumerate(("0", "1", "ff", "fe", "700")):
+            decision = "false_positive" if index == 4 else "true_positive"
+            sample = self.sample(str(index), sha256=str(index), decision=decision)
+            store.insert(dict(sample, phash=value))
+        before = store.verify(10, 20)
+        self.assertTrue(before["valid"])
+        path = self.files_path / "zero.png"
+        path.write_bytes(b"evidence")
+        self.assertFalse(store.delete(10, "0", path))
+        self.assertEqual(path.read_bytes(), b"evidence")
+        self.assertFalse(store.deactivate(10, "0"))
+        self.assertEqual(store.verify(10, 20), before)
+        self.assertEqual(len(store.load_active(10)), 5)
+
     async def test_profile_batch_rolls_back_across_guilds_and_retries_once_on_close(self):
         store = self.store()
         store.open(flush_interval=60)
@@ -149,6 +226,12 @@ class ImageScanStoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state["sample_count_fp"], 0)
         self.assertEqual(state["stored_size_bytes"], 64)
 
+    def stage(self, sample, path, data=b"payload"):
+        temporary = self.files_path / f".sample-{sample['sample_id']}.tmp"
+        temporary.write_bytes(data)
+        self.addCleanup(temporary.unlink, missing_ok=True)
+        return dict(sample, file_path=str(path), file_size_bytes=len(data)), temporary
+
     def test_publish_file_sample_commits_file_and_row_then_detects_duplicate(self):
         store = self.store()
         store.initialize()
@@ -156,10 +239,12 @@ class ImageScanStoreTests(unittest.IsolatedAsyncioTestCase):
         path.parent.mkdir(parents=True)
         sample = self.sample(file_path=str(path), file_size_bytes=7)
 
-        inserted = store.publish_file_sample(sample, b"payload", path)
-        duplicate = store.publish_file_sample(self.sample("sample-2"), b"changed", path)
+        self.assertEqual(store.verify(10, 20)["samples"], ())
+        inserted = store.publish_samples(10, [self.stage(sample, path)])
+        duplicate = store.publish_samples(10, [self.stage(self.sample("sample-2"), path, b"changed")])
 
-        self.assertEqual((inserted, duplicate), ("inserted", "duplicate"))
+        self.assertEqual((inserted, duplicate), ({"inserted": 1}, {"duplicate": 1}))
+        self.assertEqual(store.verify(10, 20)["sample_count_tp"], 1)
         self.assertEqual(path.read_bytes(), b"payload")
         self.assertEqual(store.rows(10)[0]["sample_id"], "sample-1")
 
@@ -170,21 +255,44 @@ class ImageScanStoreTests(unittest.IsolatedAsyncioTestCase):
         path.parent.mkdir(parents=True)
         path.write_bytes(b"pre-existing")
 
-        status = store.publish_file_sample(self.sample(), b"payload", path)
+        status = store.publish_samples(10, [self.stage(self.sample(), path)])
 
-        self.assertEqual(status, "conflict")
+        self.assertEqual(status, {"conflict": 1})
         self.assertEqual(path.read_bytes(), b"pre-existing")
         self.assertEqual(store.rows(10), [])
 
-    def test_publish_file_sample_rolls_back_when_temp_write_fails(self):
+    def test_publish_batch_rejects_overlap_without_activating_a_valid_subset(self):
+        store = self.store()
+        store.initialize()
+        store.insert(self.sample())
+        before = store.verify(10, 20)
+        staged = [
+            self.stage(self.sample("second", sha256="b" * 64), self.files_path / "second.png"),
+            self.stage(
+                self.sample("third", sha256="c" * 64, decision="false_positive"),
+                self.files_path / "third.png",
+            ),
+        ]
+        self.assertEqual(store.publish_samples(10, staged), {"overlap": 2})
+        self.assertEqual(store.verify(10, 20), before)
+        self.assertEqual(len(store.rows(10, include_inactive=True)), 1)
+        self.assertEqual(list(self.files_path.glob("*.png")), [])
+
+    def test_publish_batch_rolls_back_if_the_second_file_cannot_be_published(self):
         store = self.store()
         store.initialize()
         path = self.files_path / "missing" / "sample.png"
 
+        first = self.files_path / "first.png"
+        staged = [
+            self.stage(self.sample(), first),
+            self.stage(self.sample("second", sha256="b" * 64), path),
+        ]
         with self.assertRaises(FileNotFoundError):
-            store.publish_file_sample(self.sample(), b"payload", path)
+            store.publish_samples(10, staged)
 
         self.assertEqual(store.rows(10), [])
+        self.assertFalse(first.exists())
         self.assertFalse(path.exists())
 
     def test_publish_file_sample_removes_row_file_and_temp_after_commit_failure(self):
@@ -218,7 +326,7 @@ class ImageScanStoreTests(unittest.IsolatedAsyncioTestCase):
         failing_store = self.store(connection_factory=commit_failing_connect)
 
         with self.assertRaisesRegex(sqlite3.OperationalError, "injected commit failure"):
-            failing_store.publish_file_sample(self.sample(), b"payload", path)
+            failing_store.publish_samples(10, [self.stage(self.sample(), path)])
 
         self.assertEqual(published_before_commit, [True])
         self.assertFalse(path.exists())
