@@ -242,12 +242,21 @@ class RelaySyncTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_constant_events_do_not_postpone_the_first_check(self):
         service = self._service(event_check_delays=(0.05, 10))
+        key = ("gtnewhorizons/repo", 9)
+        loop = asyncio.get_running_loop()
+        start = loop.time() - 1
+        with mock.patch.object(loop, "time") as clock:
+            for index in range(12):
+                clock.return_value = start + index / 100
+                service.notify_pull_request("GTNewHorizons/Repo", 9)
+                first, followup = service._event_checks[key]
+                self.assertEqual(first, start + 0.05)
+                self.assertEqual(followup, clock.return_value + 10)
+
         service.check_pull_request = mock.AsyncMock()
         service.start()
-        for _ in range(12):
-            service.notify_pull_request("GTNewHorizons/Repo", 9)
-            await asyncio.sleep(0.01)
-        self.assertGreaterEqual(service.check_pull_request.await_count, 1)
+        await _wait_until(lambda: service.check_pull_request.await_count >= 1)
+        self.assertEqual(service.check_pull_request.await_args.args, key)
 
     async def test_a_failed_check_does_not_stop_later_events(self):
         service = self._service(event_check_delays=(0.0,))
