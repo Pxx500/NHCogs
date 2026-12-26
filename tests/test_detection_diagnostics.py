@@ -661,6 +661,29 @@ class DetectionDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
                     ).fetchall()
                 self.assertEqual(persistent_probes, [])
 
+    async def test_multiple_conflicts_can_be_repaired_one_sample_at_a_time(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
+            cog = honeypot.Honeypot(_Bot(), _operational_support())
+            await cog._init_imagescan_store()
+            ctx = moderator_context(guild=SimpleNamespace(id=10), send=mock.AsyncMock())
+            store = cog._imagescan_store
+            with store._db.transaction() as connection:
+                for index, value in enumerate(("0", "ff", "0", "ff")):
+                    store._insert_row(connection, {
+                        "sample_id": f"sample-{index}", "guild_id": "10",
+                        "decision": "true_positive" if index < 2 else "false_positive",
+                        "sha256": f"digest-{index}", "phash": value, "ahash": "0", "dhash": "0", "created_at": 1,
+                    })
+            self.assertFalse(store.verify(10, 20)["valid"])
+            await cog.imagescan_remove(ctx, "sample-2")
+            self.assertIn("Image matching remains paused", ctx.send.await_args.args[0])
+            self.assertFalse(store.verify(10, 20)["valid"])
+            await cog.imagescan_remove(ctx, "sample-3")
+            self.assertIn("Effective threshold", ctx.send.await_args.args[0])
+            repaired = store.verify(10, 20)
+            self.assertTrue(repaired["valid"])
+            self.assertEqual(repaired["sample_count_tp"], 2)
+
     async def test_sample_commands_reject_overlapping_batches_and_refresh_after_removal(self):
         with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
             cog = honeypot.Honeypot(_Bot(), _operational_support())

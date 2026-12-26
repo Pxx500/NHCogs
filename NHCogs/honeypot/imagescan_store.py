@@ -8,6 +8,7 @@ from collections.abc import Callable, Mapping
 from contextlib import closing
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from NHCogs.storage import (
     BufferedSQLiteStore,
@@ -447,19 +448,30 @@ class ImageScanStore(BufferedSQLiteStore[ProfileBatch]):
         self, guild_id: int, sample_id: str, *, delete: bool, file_path: Path | None = None
     ) -> bool:
         with self._sample_lock:
-            remaining = [s for s in self.load_active(guild_id) if s.sample_id != sample_id]
-            if sample_classes_overlap(remaining):
+            active = self.load_active(guild_id)
+            remaining = [s for s in active if s.sample_id != sample_id]
+            # An invalid set can need several removals before the detector works again
+            if sample_classes_overlap(remaining) and not sample_classes_overlap(active):
                 return False
             operation = "DELETE FROM imagescan_samples" if delete else "UPDATE imagescan_samples SET active = 0"
-            with self._db.transaction() as connection:
-                self._discard_model_row(connection, guild_id)
-                connection.execute(
-                    f"{operation} WHERE guild_id = ? AND sample_id = ?",
-                    (str(guild_id), sample_id),
-                )
-                if file_path is not None:
-                    file_path.unlink(missing_ok=True)
+            # Keep the original contents recoverable until SQLite confirms the delete
+            pending = None
+            try:
+                with self._db.transaction() as connection:
+                    self._discard_model_row(connection, guild_id)
+                    result = connection.execute(
+                        f"{operation} WHERE guild_id = ? AND sample_id = ?",
+                        (str(guild_id), sample_id),
+                    )
+                    if result.rowcount and file_path is not None and file_path.exists():
+                        pending = file_path.rename(file_path.with_name(f".remove-{uuid4().hex}.tmp"))
+            except BaseException:
+                if pending is not None:
+                    pending.rename(file_path)
+                raise
             self._models.pop(guild_id, None)
+            if pending is not None:
+                pending.unlink()
             return True
 
     def export_rows(self, guild_id: int) -> list[dict[str, Any]]:

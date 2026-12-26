@@ -3,7 +3,7 @@ import sqlite3
 import sys
 import types
 import unittest
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
@@ -167,6 +167,33 @@ class ImageScanStoreTests(unittest.IsolatedAsyncioTestCase):
             store.insert(second)
             self.assertIsNone(connection.execute("SELECT * FROM imagescan_model_state").fetchone())
             self.assertEqual(store.verify(10, 20)["sample_count_tp"], 2)
+
+    def test_failed_removal_restores_the_original_file_and_cached_model(self):
+        store = self.store()
+        store.initialize()
+        path = self.files_path / "evidence.png"
+        path.write_bytes(b"evidence")
+        store.insert(self.sample(file_path=str(path), file_size_bytes=8))
+        before = store.verify(10, 20)
+        transaction = store._db.transaction
+
+        @contextmanager
+        def fail_commit():
+            with transaction() as connection:
+                yield connection
+                raise sqlite3.OperationalError("failed commit")
+
+        with mock.patch.object(store._db, "transaction", fail_commit), self.assertRaisesRegex(
+            sqlite3.OperationalError, "failed commit"
+        ):
+            store.delete(10, "sample-1", path)
+        self.assertEqual(list(self.files_path.iterdir()), [path])
+        self.assertEqual(path.read_bytes(), b"evidence")
+        self.assertEqual(len(store.rows(10)), 1)
+        self.assertIs(store.verify(10, 20)["samples"], before["samples"])
+        self.assertTrue(store.delete(10, "sample-1", path))
+        self.assertEqual(list(self.files_path.iterdir()), [])
+        self.assertEqual(store.verify(10, 20)["samples"], ())
 
     def test_removal_cannot_leave_the_other_samples_overlapping(self):
         store = self.store()

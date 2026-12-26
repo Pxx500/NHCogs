@@ -118,7 +118,7 @@ Groups: `[p]honeypot imagescan`, `[p]honeypot imagescan detector`
 | `[p]honeypot imagescan detector action [none\|review\|kick\|ban]` | Match action: none, review, kick, ban |
 | `[p]honeypot imagescan detector threshold [threshold]` | Maximum hash difference, 0–100 |
 
-Image scanning only reads JPEG, PNG, WebP, GIF and BMP content. It skips files over 25 MB, images over 20 megapixels and JPEGs with more than 100 scans. Other detectors still check the message. Skipped images also cannot be added as samples. If a review, import, addition or removal would make true and false positives overlap, the detector keeps its previous samples. Conflicting review evidence stays available for retry.
+Image scanning only reads JPEG, PNG, WebP, GIF and BMP content. It skips files over 25 MB, images over 20 megapixels and JPEGs with more than 100 scans. Other detectors still check the message. Skipped images also cannot be added as samples. If a review, import, addition or removal would make true and false positives overlap, the detector keeps its previous samples. Conflicting review evidence stays available for retry. If the detector already has overlapping samples, remove conflicts one at a time. Matching resumes once the classes are separate.
 
 ### Review and manual punishment
 
