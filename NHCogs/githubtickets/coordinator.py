@@ -653,6 +653,7 @@ class TicketCoordinator:
         pr_title: str,
         team_ids: Sequence[int],
         team_display: str,
+        defer_initial_schedule: bool = False,
     ) -> TicketResult:
         async with self._ticket_lock(ticket_id):
             ticket = await self._store.get_ticket(ticket_id)
@@ -662,7 +663,8 @@ class TicketCoordinator:
             settings = await self._get_settings(ticket.guild_id)
             schedule_at: datetime | None = None
             if (
-                ticket.state is TicketState.OPEN
+                not defer_initial_schedule
+                and ticket.state is TicketState.OPEN
                 and ticket.next_action is None
                 and ticket.routing_mode in (RoutingMode.AUTOMATIC, RoutingMode.DIRECT_AUTOMATIC)
                 and team_ids

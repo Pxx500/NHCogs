@@ -1801,7 +1801,15 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                     orig_list_timeline = client.list_issue_timeline
 
                     async def timeline_with_new_assignee(*args, **kwargs):
-                        client.bump_pr(assignees=(gh.GitHubUser(802, "DevB"),))
+                        client.timeline.append(
+                            gh.TimelineEvent("review_request_removed", None, now, "removed",
+                                             team=client.snapshot.requested_teams[0])
+                        )
+                        client.bump_pr(
+                            assignees=(gh.GitHubUser(802, "DevB"),),
+                            title="Revised title",
+                            requested_teams=(gh.GitHubTeam(51, "game-balance-leads", "Game Balance Leads", 1),),
+                        )
                         client.timeline.append(
                             gh.TimelineEvent("assigned", gh.GitHubUser(802, "DevB"), now + timedelta(seconds=1), "asg-b")
                         )
@@ -1815,8 +1823,40 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(ticket.assignee_id, 102)
                     await sync.drain_outbox_once()
                     self.assertNotIn(("add_assignee", "DevA"), client.calls)
+                    self.assertEqual((ticket.pr_title, ticket.team_ids), ("Revised title", (51,)))
                 finally:
                     store.close()
+
+    async def test_discovery_retries_review_from_first_page_without_repeating_successes(self):
+        now = datetime(2026, 12, 23, 2, 14, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp, isolated_githubtickets_modules(Path(tmp)) as mods:
+            gh = mods.github_app
+            store, client, _, sync, _, _ = await self._make_env(mods, Path(tmp), now)
+            try:
+                attempts = []
+
+                async def ping(thread_id, target_id, content):
+                    attempts.append(content)
+                    if len(attempts) == 1:
+                        raise RuntimeError("controlled send failure")
+
+                sync._send_activity_ping = ping
+                client.bump_pr(labels=("Discord Ticket",))
+                client.timeline.extend(
+                    gh.TimelineEvent("committed", None, now, f"push-{i}") for i in range(99)
+                )
+                client.timeline.extend((
+                    gh.TimelineEvent("reviewed", gh.GitHubUser(801, "DevA"), now, "r1", "commented"),
+                    gh.TimelineEvent("reviewed", gh.GitHubUser(802, "DevB"), now, "r2", "commented"),
+                ))
+                await sync.poll_labeled_pull_requests_once()
+                self.assertEqual(len(attempts), 2)
+                await sync.poll_active_tickets_once()
+                await sync.poll_active_tickets_once()
+                self.assertEqual(attempts[2:], [attempts[0]])
+                self.assertEqual((await store.get_pr_sync_state(1, 77, 99)).timeline_page, 2)
+            finally:
+                store.close()
 
     async def test_discovery_retries_unconsumed_reviews_after_failed_or_stale_refresh(self):
         now = datetime(2026, 12, 23, 2, 14, tzinfo=timezone.utc)

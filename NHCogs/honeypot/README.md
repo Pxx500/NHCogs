@@ -110,7 +110,7 @@ Groups: `[p]honeypot imagescan`, `[p]honeypot imagescan detector`
 | Command | What it does |
 |---|---|
 | `[p]honeypot imagescan add` | Learn images from the message you reply to |
-| `[p]honeypot imagescan remove <identifier>` | Remove a sample and its file |
+| `[p]honeypot imagescan remove <identifier>` | Remove a sample and its file. If the file remains locked after removal, Honeypot retries deletion on its next load |
 | `[p]honeypot imagescan dropfile <identifier>` | Remove its file, keep matching hashes |
 | `[p]honeypot imagescan rebuild` | Rebuild detector thresholds |
 | `[p]honeypot imagescan status` | Show samples, settings, and timing |
@@ -298,7 +298,7 @@ Groups: `[p]honeypot debug`, `[p]honeypot debug imagescan`
 | Command | What it does |
 |---|---|
 | `[p]honeypot debug imagescan dump` | Export image-review events, sample files, and dates in a private moderator channel |
-| `[p]honeypot debug imagescan importtpzip` | Import TP images from attached ZIPs or a reply. Across all ZIPs, the command checks the first 1,000 image entries and unpacks up to 250 MiB, counting duplicates. Images that exceed either batch limit are reported separately. Files over 25 MiB unpacked or stored with a method other than Store or Deflate count as failed |
+| `[p]honeypot debug imagescan importtpzip` | Import TP images from attached ZIPs or a reply. Across all ZIPs, the command checks the first 1,000 image entries and reserves up to 250 MiB of unpacked data, counting duplicates and failed reads. Images that exceed either batch limit are reported separately. Files over 25 MiB unpacked or stored with a method other than Store or Deflate count as failed |
 | `[p]honeypot debug imagescan cleanup_events [confirm]` | Preview event-file cleanup. Supply literal `confirm` to delete, leaving samples intact |
 | `[p]honeypot debug resetstats` | Reset stored Honeypot counters |
 

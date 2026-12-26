@@ -167,6 +167,46 @@ class OperationalSupportTests(unittest.IsolatedAsyncioTestCase):
             failures = db.execute("SELECT guild_id, source FROM operational_failures").fetchall()
         self.assertEqual(failures, [(other.id, "NHMisc")])
 
+    @mock.patch.object(discord, "File")
+    async def test_guild_removal_invalidates_pending_and_late_error_writes(self, _file):
+        await self.support.cog_load()
+        other = FakeGuild(self.guild.id + 1)
+        guilds = {self.guild.id: self.guild, other.id: other}
+        self.bot.get_guild = guilds.get
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        release = asyncio.Event()
+        submit = loop.run_in_executor
+
+        def pause_worker(executor, callback, *args):
+            async def paused():
+                started.set()
+                await release.wait()
+                return await submit(executor, callback, *args)
+
+            return asyncio.create_task(paused())
+
+        details = {"source": "NHMisc", "action": "sync", "error": RuntimeError("failed")}
+        try:
+            with mock.patch.object(loop, "run_in_executor", pause_worker):
+                self.support.schedule_error(guild_id=self.guild.id, **details)
+                await asyncio.wait_for(started.wait(), timeout=2)
+            # A join notification can arrive after the first work was scheduled
+            await self.support.on_guild_join(self.guild)
+            guilds.pop(self.guild.id)
+            await self.support.on_guild_remove(self.guild)
+            await self.support.report_operational_error(guild_id=self.guild.id, **details)
+            await self.support.report_operational_error(guild_id=other.id, **details)
+            guilds[self.guild.id] = FakeGuild(self.guild.id)
+            await self.support.on_guild_join(guilds[self.guild.id])
+            await self.support.report_operational_error(guild_id=self.guild.id, **details)
+        finally:
+            release.set()
+        await self.support.cog_unload()
+        with closing(sqlite3.connect(self.path / "operational_errors.sqlite")) as db:
+            failures = db.execute("SELECT guild_id, occurrences FROM operational_failures").fetchall()
+        self.assertCountEqual(failures, [(self.guild.id, 1), (other.id, 1)])
+
     def test_uses_the_existing_nhmisc_persistence_identity(self):
         module = sys.modules[nhmisc.OperationalSupport.__module__]
         with (

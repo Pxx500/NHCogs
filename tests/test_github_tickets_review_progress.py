@@ -186,6 +186,18 @@ class ReviewProgressSyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.store.get_ticket(self.ticket_id)).assignee_id, 102)
         self.assertEqual(self.client.calls.count(("add_assignee", "DevB")), 1)
 
+    async def test_delayed_removal_is_compared_to_claim_before_a_title_change(self):
+        gh = self.mods.github_app
+        self.client.bump_pr(title="Updated title", updated_at=at(6))
+        await self.poll(7)
+        self.add_event("unassigned", 4, "u1")
+        self.client.timeline.append(
+            gh.TimelineEvent("reviewed", gh.GitHubUser(802, "DevB"), at(5), "r1", "approved")
+        )
+        self.add_event("assigned", 5, "a1")
+        await self.poll(8)
+        self.assertEqual((await self.store.get_ticket(self.ticket_id)).assignee_id, 102)
+
     async def test_seen_removal_does_not_end_the_new_claim_in_the_same_second(self):
         self.add_event("unassigned", 4, "u1")
         self.add_event("assigned", 4, "a1")

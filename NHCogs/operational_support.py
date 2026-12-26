@@ -86,6 +86,7 @@ class OperationalSupport(commands.Cog):
             guild_defaults={"error_channel": None, "error_maintainer_id": None},
         )
         self._report_tasks: set[asyncio.Task] = set()
+        self._membership_changes = asyncio.Lock()
         self._gateway_task: asyncio.Task | None = None
         self._gateway_states: dict[str, bool] = {}
         self.operational_errors = OperationalErrorReporter(
@@ -439,12 +440,19 @@ class OperationalSupport(commands.Cog):
         )
 
     @commands.Cog.listener()
+    async def on_guild_join(self, guild: discord.Guild) -> None:
+        # A quick rejoin must not enable writes before the previous delete settles
+        async with self._membership_changes:
+            self.operational_errors.allow_guild(guild.id)
+
+    @commands.Cog.listener()
     async def on_guild_remove(self, guild: discord.Guild) -> None:
-        await self.config.guild(guild).clear()
-        await self.operational_errors.delete_guild(guild.id)
-        stored = self._legacy_error_config.guild(guild)
-        await stored.error_channel.clear()
-        await stored.error_maintainer_id.clear()
+        async with self._membership_changes:
+            await self.operational_errors.delete_guild(guild.id)
+            await self.config.guild(guild).clear()
+            stored = self._legacy_error_config.guild(guild)
+            await stored.error_channel.clear()
+            await stored.error_maintainer_id.clear()
 
     async def red_delete_data_for_user(self, *, requester, user_id: int) -> None:
         for guild_id, guild_data in (await self.config.all_guilds()).items():

@@ -373,6 +373,7 @@ class TicketCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         ticket = await self.create_active()
         await self.coordinator.claim(ticket.ticket_id, self.actor(200))
         claimed = await self.store.get_ticket(ticket.ticket_id)
+        self.now += timedelta(minutes=5)
         self.projection.from_previous_bot = mock.AsyncMock(return_value=True)
         self.projection.calls.clear()
         self.assertEqual(await self.coordinator.rebuild(claimed), "rebuilt")

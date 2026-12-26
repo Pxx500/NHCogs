@@ -295,6 +295,17 @@ class ZipMemberLimitTests(unittest.TestCase):
             with self.subTest(compression=compression):
                 self.assertIsNone(self._read(b"a", compression))
 
+    def test_valid_deflate_streams_use_only_the_reserved_output(self):
+        for size in (1, 50, 100):
+            with self.subTest(size=size):
+                data = bytes(range(size))
+                self.assertEqual(self._read(data, zipfile.ZIP_DEFLATED), data)
+
+    def test_short_output_is_rejected_even_when_its_checksum_matches(self):
+        for method in (zipfile.ZIP_DEFLATED, zipfile.ZIP_STORED):
+            with self.subTest(method=method), self.assertRaises(zipfile.BadZipFile):
+                self._read(b"abc", method, claimed_size=4)
+
     def test_false_header_size_cannot_unpack_past_the_limit(self):
         with self.assertRaises(zipfile.BadZipFile):
             self._read(b"a" * 1_000_000, zipfile.ZIP_DEFLATED, claimed_size=50)

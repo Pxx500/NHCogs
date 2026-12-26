@@ -3194,7 +3194,8 @@ class GitHubTicketsStore(SQLiteStore):
             connection.execute("BEGIN IMMEDIATE")
             changed = connection.execute(
                 """UPDATE tickets SET message_id = ?, thread_id = ?, public_token = ?,
-                       projection_sync_at = NULL, updated_at = ?,
+                       projection_sync_at = NULL,
+                       updated_at = CASE WHEN state = 'claimed' THEN updated_at ELSE ? END,
                        transition_version = transition_version + 1
                    WHERE ticket_id = ? AND transition_version = ?
                        AND state IN ('open', 'claimed')
@@ -3549,7 +3550,8 @@ class GitHubTicketsStore(SQLiteStore):
                         """
                         UPDATE tickets
                         SET pr_title = ?, team_display = ?,
-                            projection_sync_at = ?, updated_at = ?,
+                            projection_sync_at = ?,
+                            updated_at = CASE WHEN state = 'claimed' THEN updated_at ELSE ? END,
                             transition_version = transition_version + 1
                         WHERE ticket_id = ?
                         """,
@@ -4672,7 +4674,7 @@ class GitHubTicketsStore(SQLiteStore):
                             WHEN github_direct_target_id = ? THEN NULL
                             ELSE github_direct_target_id
                         END,
-                        updated_at = ?,
+                        updated_at = CASE WHEN state = 'claimed' THEN updated_at ELSE ? END,
                         transition_version = transition_version + 1
                     WHERE state IN ('open', 'claimed')
                         AND (direct_target_id = ? OR github_direct_target_id = ?)

@@ -785,6 +785,29 @@ class DetectionDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
                 await cog.imagescan_remove(ctx, "distinct")
                 self.assertEqual((await cog._imagescan_model_state(10, 2))["sample_count_tp"], 0)
 
+    async def test_failed_zip_read_spends_its_reservation_before_the_next_image(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
+            cog = honeypot.Honeypot(_Bot(), _operational_support())
+            await cog._init_imagescan_store()
+            ctx = moderator_context(guild=SimpleNamespace(id=10), send=mock.AsyncMock())
+            archive = io.BytesIO()
+            with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zipped:
+                zipped.writestr("first.png", b"abcd")
+                zipped.writestr("next.png", b"ef")
+            ctx.message = SimpleNamespace(attachments=[SimpleNamespace(
+                filename="test.zip", url="file.zip", read=mock.AsyncMock(return_value=archive.getvalue())
+            )])
+            with (
+                mock.patch.object(honeypot.imagescan, "IMAGE_SCAN_ZIP_MAX_BYTES", 5),
+                mock.patch.object(zipfile.ZipFile, "open", side_effect=EOFError) as read,
+            ):
+                await cog.imagescan_import_tp_zip(ctx)
+            read.assert_called_once()
+            result = ctx.send.return_value.edit.await_args.kwargs["content"]
+            self.assertIn("Failed 1", result)
+            self.assertIn("Over ZIP limits 1", result)
+            self.assertEqual(cog._imagescan_store.rows(10), [])
+
     async def test_zip_limits_span_attachments_and_duplicates_use_one_file(self):
         with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
             cog = honeypot.Honeypot(_Bot(), _operational_support())
