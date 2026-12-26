@@ -59,6 +59,17 @@ async def apply_moderator_ignore(
     await cog._case_review_rerender_if_open(case_id)
 
 
+async def _start_review_warning(cog, operation):
+    started = await asyncio.to_thread(
+        cog._case_store.start_review_warning,
+        operation.operation_id,
+        operation.claim_token,
+        datetime.now(timezone.utc),
+    )
+    if not started:
+        raise RuntimeError("moderator warning operation lease was lost")
+
+
 async def _execute_moderator_action(
     cog: Honeypot,
     context: OperationContext,
@@ -71,13 +82,17 @@ async def _execute_moderator_action(
 ) -> ModerationEffectResult:
     """Take the moderator's lease and carry the decision out on Discord."""
     operation = context.operation
+    warning_only = member is None and action is ActionIntent.KICK
+    if warning_only:
+        # A failed moderator lookup must not turn a warning back into a kick on retry
+        await _start_review_warning(cog, operation)
     moderator = await resolve_member(cog.bot, guild, operation.actor_id)
     if moderator is None:
         return ModerationEffectResult(
             None, discord_text("honeypot.sanction_moderator_absent"), EffectStatus.FAILED,
             retry_disposition=EffectRetryDisposition.TERMINAL,
         )
-    if member is not None or action is ActionIntent.BAN:
+    if not warning_only:
         started = await asyncio.to_thread(
             cog._case_store.start_operation_effect,
             operation.operation_id,
@@ -103,14 +118,7 @@ async def _execute_moderator_action(
             or guild_settings.review_kick_fail_warning is not ReviewKickFailWarningMode.TRUE
         ):
             return result
-    started = await asyncio.to_thread(
-        cog._case_store.start_review_warning,
-        operation.operation_id,
-        operation.claim_token,
-        datetime.now(timezone.utc),
-    )
-    if not started:
-        raise RuntimeError("moderator warning operation lease was lost")
+        await _start_review_warning(cog, operation)
     if not await cog._punitive_effect_allowed(guild):
         return ModerationEffectResult(None, None, EffectStatus.PLANNED)
     return await cog._create_kick_fail_warning(

@@ -853,6 +853,27 @@ class CaseModeratorDecisionTests(CaseExpiryTestCase):
             cog.sanctions.execute.assert_awaited_once()
             self.assertEqual(cog.sanctions.execute.await_args.kwargs["action"], "kick")
 
+    async def test_warning_survives_moderator_lookup_timeout_before_rejoin(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
+            cog, guild, case_id, interaction = self._kick_review(honeypot, "true", False)
+            guild.get_member = {}.get
+            guild.fetch_member.side_effect = [unknown_member(honeypot.discord), TimeoutError("moderator lookup")]
+            await cog._case_review_moderation_interaction(interaction, case_id, "kick")
+            self.assertEqual(guild.fetch_member.await_args_list, [mock.call(20), mock.call(99)])
+            cog.sanctions.execute.assert_not_awaited()
+
+            cog._case_store.close()
+            cog._case_store.initialize()
+            target = SimpleNamespace(id=20, kick=mock.AsyncMock())
+            guild.get_member = {20: target, 99: interaction.user}.get
+            now = datetime.now(timezone.utc) + timedelta(minutes=1)
+            retry, = cog._case_store.claim_due_operations(now)
+            await cog._execute_detection_case_operation(retry, now)
+            target.kick.assert_not_awaited()
+            cog.sanctions.execute.assert_awaited_once()
+            self.assertEqual(cog.sanctions.execute.await_args.kwargs["action"], "warning")
+            self.assertEqual(cog._case_store.get_case(case_id).case.resolution, "kick_avoidance_warning")
+
     async def test_warning_retry_after_restart_never_kicks_a_rejoined_member(self):
         for mode in ("manual", "true"):
             with self.subTest(mode=mode), TemporaryDirectory() as directory:
