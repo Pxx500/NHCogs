@@ -14,6 +14,7 @@ import zlib
 from collections import Counter
 from contextlib import ExitStack, closing
 from datetime import datetime, timezone
+from hashlib import sha256
 from pathlib import Path
 from time import perf_counter
 from uuid import uuid4
@@ -47,6 +48,8 @@ log = logging.getLogger("red.Honeypot")
 
 IMAGE_SCAN_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp", ".gif")
 IMAGE_SCAN_MAX_ATTACHMENTS = 4
+IMAGE_SCAN_ZIP_MAX_IMAGES = 1000
+IMAGE_SCAN_ZIP_MAX_BYTES = 250 * 1024 * 1024
 IMAGE_SCAN_EXPORT_MAX_ZIP_BYTES = 95 * 1024 * 1024
 IMAGE_ATTACHMENT_EXTENSIONS = {
     ".avif",
@@ -243,6 +246,7 @@ class SampleBatch:
         self.guild_id = guild_id
         self.moderator_id = moderator_id
         self._staged: list[StagedSample] = []
+        self._by_digest: dict[bytes, StagedSample] = {}
         self._cleanup = ExitStack()
 
     async def __aenter__(self) -> SampleBatch:
@@ -259,6 +263,13 @@ class SampleBatch:
         source: str,
         origin: typing.Literal["upload", "import"] | tuple[int, int, int],
     ) -> None:
+        # Reuse the file but let the store classify every decision against the active set
+        key = sha256(data).digest()
+        previous = self._by_digest.get(key)
+        if previous is not None:
+            original, temporary = previous
+            self._staged.append(({**original, "decision": decision}, temporary))
+            return
         hashes = image_hashes_from_bytes(data)
         digest = hashes["sha256"]
         if isinstance(origin, tuple):
@@ -270,7 +281,8 @@ class SampleBatch:
             message_id = channel_id = None
             index = 1
             folder = "uploads" if origin == "upload" else "imports"
-            sample_id = f"{origin}-{digest[:24]}"
+            # Review evidence can recur across guilds or after a sample was retired
+            sample_id = f"import-{uuid4().hex}" if origin == "import" else f"upload-{digest[:24]}"
             prefix = ""
         safe_name = _imagescan_safe_filename(filename, index)
         directory = self._directory / folder
@@ -292,7 +304,9 @@ class SampleBatch:
             "created_at": int(datetime.now(timezone.utc).timestamp()),
             "moderator_id": str(self.moderator_id) if self.moderator_id is not None else None,
         }
-        self._staged.append((sample, temporary))
+        staged = (sample, temporary)
+        self._by_digest[key] = staged
+        self._staged.append(staged)
 
     async def add_file(self, source_path: Path, decision: str) -> None:
         data = await finish_thread(source_path.read_bytes)
@@ -379,6 +393,34 @@ async def _imagescan_create_dump_archives(cog, guild_id: int) -> tuple[Path, lis
         raise
 
 
+def _copy_imagescan_file(
+    source: Path, guild_root: Path, destination: Path, *, sample: bool
+) -> Path | None:
+    try:
+        source = source.resolve()
+        relative = source.relative_to(guild_root)
+    except (OSError, ValueError):
+        return None
+    if (
+        (not sample and relative.is_relative_to("samples"))
+        or source.match(".sample-*.tmp")
+        or source.match(".remove-*.tmp")
+    ):
+        return None
+    target = destination / relative
+    if target.is_file():
+        return target
+    if not source.is_file():
+        return None
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        shutil.copyfile(source, target)
+    except FileNotFoundError:
+        # A moderator can remove a file after the database snapshot
+        return None
+    return target
+
+
 def _build_imagescan_archives(
     root: Path,
     source_files_root: Path,
@@ -388,36 +430,33 @@ def _build_imagescan_archives(
 ) -> list[Path]:
     data_root = root / "data"
     zip_root = root / "zips"
-    files_root = data_root / "files"
+    files_root = data_root / "files" / str(guild_id)
+    source_files_root = source_files_root.resolve()
     zip_root.mkdir()
     with (data_root / "imagescan.jsonl").open("w", encoding="utf-8") as handle:
         for row in rows:
             handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+            for entry in row["files"]:
+                path = Path(entry["path"])
+                if path.parent == source_files_root:
+                    _copy_imagescan_file(path, source_files_root, files_root, sample=False)
     if source_files_root.exists():
-        for source in source_files_root.rglob("*"):
-            if not source.is_file() or not is_imagescan_sample_path_safe(source_files_root, source):
+        # Event directories can include files without database rows. Samples require a snapshot row.
+        for event in source_files_root.iterdir():
+            if event.name == "samples" or not event.is_dir():
                 continue
-            target = files_root / str(guild_id) / source.relative_to(source_files_root)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source, target)
+            for source in event.rglob("*"):
+                _copy_imagescan_file(source, source_files_root, files_root, sample=False)
     with (data_root / "samples.jsonl").open("w", encoding="utf-8") as handle:
         for sample in samples:
             created_at = int(sample["created_at"])
-            source_path = Path(sample["file_path"]) if sample.get("file_path") else None
             archive_path = None
-            if (
-                source_path is not None
-                and source_path.is_file()
-                and is_imagescan_sample_path_safe(source_files_root, source_path)
-            ):
-                try:
-                    relative_path = source_path.resolve().relative_to(
-                        source_files_root.resolve()
-                    )
-                except ValueError:
-                    relative_path = None
-                if relative_path is not None:
-                    archive_path = (Path("files") / str(guild_id) / relative_path).as_posix()
+            if sample.get("file_path"):
+                copied = _copy_imagescan_file(
+                    Path(sample["file_path"]), source_files_root, files_root, sample=True
+                )
+                if copied is not None:
+                    archive_path = copied.relative_to(data_root).as_posix()
             exported = dict(sample)
             exported["created_at_iso"] = datetime.fromtimestamp(
                 created_at, timezone.utc
@@ -1050,7 +1089,9 @@ async def imagescan_import_tp_zip(cog, ctx: commands.Context) -> None:
         await send_reply(ctx, discord_text("honeypot_media.image_scan.attach_a_zip_file_or_reply_to"))
         return
     progress = await send_reply(ctx, discord_text("honeypot_media.image_scan.importing_zip_file_s"))
-    errors = skipped = 0
+    errors = skipped = over_limit = 0
+    remaining_bytes = IMAGE_SCAN_ZIP_MAX_BYTES
+    remaining_images = IMAGE_SCAN_ZIP_MAX_IMAGES
     error_notes: list[str] = []
     processed = 0
     async with SampleBatch(cog, ctx.guild.id, ctx.author.id) as batch:
@@ -1088,28 +1129,51 @@ async def imagescan_import_tp_zip(cog, ctx: commands.Context) -> None:
                     if Path(filename).suffix.lower() not in IMAGE_ATTACHMENT_EXTENSIONS:
                         skipped += 1
                         continue
+                    if not remaining_images:
+                        over_limit += 1
+                        continue
+                    remaining_images -= 1
+                    if info.file_size > DETECTION_IMAGE_READ_MAX_BYTES:
+                        errors += 1
+                        continue
+                    if info.file_size > remaining_bytes:
+                        over_limit += 1
+                        continue
                     try:
                         data = await finish_thread(_read_zip_member, archive, info)
                     except (RuntimeError, OSError, zipfile.BadZipFile, zlib.error):
+                        # A corrupt member can fail its CRC after consuming the entire read
+                        remaining_bytes -= info.file_size
                         errors += 1
                         continue
                     if data is None:
                         errors += 1
                         continue
+                    if len(data) > remaining_bytes:
+                        over_limit += 1
+                        continue
+                    remaining_bytes -= len(data)
                     if not await batch.add_upload(data, filename, f"{attachment.url}#{info.filename}"):
                         errors += 1
                     processed += 1
                     if processed == 1 or processed % 25 == 0:
                         try:
                             await for_bot(ctx.bot).run(Priority.REPLY, progress.edit,
-                                content=discord_text("honeypot_media.image_scan.imported_image_s", count=processed)
+                                content=discord_text("honeypot_media.image_scan.checked_images", count=processed)
                             )
                         except discord.HTTPException:
                             pass
                         await asyncio.sleep(0)
         counts = await batch.publish()
     if counts["overlap"]:
-        await for_bot(ctx.bot).run(Priority.REPLY, progress.edit, content=discord_text("honeypot_media.image_scan.rejected_tp_fp_overlap_model_unchanged"))
+        rejection = with_problem_counts(
+            discord_text("honeypot_media.image_scan.rejected_tp_fp_overlap_model_unchanged"),
+            {
+                "honeypot_media.image_scan.import_errors": errors,
+                "honeypot_media.image_scan.import_over_limit": over_limit,
+            },
+        )
+        await for_bot(ctx.bot).run(Priority.REPLY, progress.edit, content=rejection)
         return
     inserted = counts["inserted"]
     duplicates = counts["duplicate"]
@@ -1127,6 +1191,7 @@ async def imagescan_import_tp_zip(cog, ctx: commands.Context) -> None:
             "honeypot_media.image_scan.import_duplicates": duplicates,
             "honeypot_media.image_scan.import_conflicts": conflicts,
             "honeypot_media.image_scan.import_errors": errors,
+            "honeypot_media.image_scan.import_over_limit": over_limit,
             "honeypot_media.image_scan.import_skipped": skipped,
         },
     )

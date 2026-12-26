@@ -118,7 +118,7 @@ Groups: `[p]honeypot imagescan`, `[p]honeypot imagescan detector`
 | `[p]honeypot imagescan detector action [none\|review\|kick\|ban]` | Match action: none, review, kick, ban |
 | `[p]honeypot imagescan detector threshold [threshold]` | Maximum hash difference, 0–100 |
 
-Image scanning only reads JPEG, PNG, WebP, GIF and BMP content. It skips files over 25 MB, images over 20 megapixels and JPEGs with more than 100 scans. Other detectors still check the message. Skipped images also cannot be added as samples. If a review, import, addition or removal would make true and false positives overlap, the detector keeps its previous samples. Conflicting review evidence stays available for retry. If the detector already has overlapping samples, remove conflicts one at a time. Matching resumes once the classes are separate.
+Image scanning only reads JPEG, PNG, WebP, GIF and BMP content. It skips files over 25 MB, images over 20 megapixels and JPEGs with more than 100 scans. Other detectors still check the message. Skipped images also cannot be added as samples. If a review, import, addition or removal would make true and false positives overlap, the detector keeps its previous samples. Within a case, conflicting image classifications are rejected before saving. Choose the same classification for similar images or select Ignore. If a review conflicts with the active detector, its evidence stays available for retry. If the detector already has overlapping samples, remove conflicts one at a time. Matching resumes once the classes are separate.
 
 ### Review and manual punishment
 
@@ -298,7 +298,7 @@ Groups: `[p]honeypot debug`, `[p]honeypot debug imagescan`
 | Command | What it does |
 |---|---|
 | `[p]honeypot debug imagescan dump` | Export image-review events, sample files, and dates in a private moderator channel |
-| `[p]honeypot debug imagescan importtpzip` | Import TP images from ZIPs attached to the command. Files over 25 MB unpacked, or stored with a method other than Store or Deflate, count as failed |
+| `[p]honeypot debug imagescan importtpzip` | Import TP images from attached ZIPs or a reply. Across all ZIPs, the command checks the first 1,000 image entries and unpacks up to 250 MiB, counting duplicates. Images that exceed either batch limit are reported separately. Files over 25 MiB unpacked or stored with a method other than Store or Deflate count as failed |
 | `[p]honeypot debug imagescan cleanup_events [confirm]` | Preview event-file cleanup. Supply literal `confirm` to delete, leaving samples intact |
 | `[p]honeypot debug resetstats` | Reset stored Honeypot counters |
 
@@ -316,7 +316,8 @@ or messages deleted before recovery cannot be reconstructed.
 
 Image-review exports contain SQLite, JSONL, and files scoped to the requested server.
 They include a consistent database snapshot, including committed WAL data, without
-records or files from other servers. Creating an export does not remove reference samples.
+records or files from other servers. Only sample files referenced by the snapshot are
+included. Creating an export does not remove reference samples.
 
 JoinWatch keeps active incident and attempt metadata and verification outcomes in `joinwatch_live_state` in the case SQLite store, one row per account and kind (`verified`, `pending_role`, or `pending_assignment`). On cog load, any residual legacy JoinWatch maps still present in guild Config are imported one-way without overwriting existing SQLite rows, verified, and cleared from Config before unknown-key pruning runs. User-data deletion erases live SQLite rows and moderator references across guilds, including retained guilds outside the bot's current guild cache.
 
