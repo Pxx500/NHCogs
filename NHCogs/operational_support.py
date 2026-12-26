@@ -17,7 +17,7 @@ from NHCogs.messages import message_doc
 
 from . import loop_lag
 from .command_feedback import respond_to_command_error
-from .command_overview import channel_is_private, send_group_overview
+from .command_overview import channel_is_private, public_usage, send_group_overview
 from .gateway_capabilities import (
     GRANT_FLAGS,
     available,
@@ -126,7 +126,7 @@ class OperationalSupport(commands.Cog):
             await asyncio.gather(*tuple(self._report_tasks), return_exceptions=True)
 
     async def _refresh_gateway_grants(self) -> None:
-        application = await self.bot.application_info()
+        application = await for_bot(self.bot).run(Priority.BACKGROUND, self.bot.application_info)
         flags = getattr(application, "flags", None)
         if flags is None:
             return
@@ -309,6 +309,17 @@ class OperationalSupport(commands.Cog):
                 value=maintainer_value,
                 inline=False,
             )
+        if field is not None:
+            embed.add_field(
+                name=discord_text("shared.operational_support.change_setting"),
+                value=discord_text(
+                    "shared.operational_support.invocation",
+                    prefix=ctx.clean_prefix,
+                    command=ctx.command.qualified_name,
+                    usage=public_usage(ctx.command),
+                ),
+                inline=False,
+            )
         await send_private_reply(ctx, embed=embed, allowed_mentions=discord.AllowedMentions.none())
 
     @staticmethod
@@ -426,6 +437,14 @@ class OperationalSupport(commands.Cog):
             discord_text("shared.operational_support.maintainer_cleared"),
             allowed_mentions=discord.AllowedMentions.none(),
         )
+
+    @commands.Cog.listener()
+    async def on_guild_remove(self, guild: discord.Guild) -> None:
+        await self.config.guild(guild).clear()
+        await self.operational_errors.delete_guild(guild.id)
+        stored = self._legacy_error_config.guild(guild)
+        await stored.error_channel.clear()
+        await stored.error_maintainer_id.clear()
 
     async def red_delete_data_for_user(self, *, requester, user_id: int) -> None:
         for guild_id, guild_data in (await self.config.all_guilds()).items():

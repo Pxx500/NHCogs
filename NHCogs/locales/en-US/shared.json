@@ -67,6 +67,8 @@
   "operational_support.channel": "Channel",
   "operational_support.unset": "Not configured",
   "operational_support.maintainer": "Maintainer",
+  "operational_support.change_setting": "Set or clear",
+  "operational_support.invocation": "`{prefix}{command} {usage}`",
   "operational_support.private_only": "Run this command in a private moderator channel",
   "operational_support.clear_usage": "Provide a {noun} or use clear",
   "operational_support.private_channel_required": "The error channel must be hidden from `@everyone`",

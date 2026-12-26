@@ -17,7 +17,7 @@ REST_METHODS = {
     "create_text_channel", "create_voice_channel", "create_category", "create_webhook",
     "fetch_message", "fetch_member", "fetch_user", "fetch_channel", "fetch_guild",
     "fetch_roles", "fetch_ban", "fetch_invite", "fetch_webhook", "invites",
-    "vanity_invite", "webhooks",
+    "vanity_invite", "webhooks", "application_info",
 }
 
 # Each entry identifies a specific call and its multiplicity. A second send in
