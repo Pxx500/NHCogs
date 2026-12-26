@@ -775,6 +775,16 @@ async def history_import(cog, ctx):
     await send_private_reply(ctx, discord_text("honeypot_joinwatch.commands.history_imported_observations_total_no_roles_were", imported=result['imported'], total=result['total']), allowed_mentions=discord.AllowedMentions.none())
 
 
+def _private_wave_channel(cog, guild, channel_id, *, restoring):
+    channel = cog._get_text_channel_or_thread(guild, channel_id)
+    if channel is None and restoring:
+        # Paused waves have no progress tick to retry a startup cache miss
+        raise LookupError("JoinWatch wave channel is unavailable")
+    if channel is None or not cog._channel_is_private(guild, channel):
+        return None
+    return channel
+
+
 async def _edit_wave_message(cog, guild, wave_id, message, priority, *, restored_view=None):
     async def publish(edit):
         # A queued progress update may have been overtaken by a moderator action
@@ -783,8 +793,7 @@ async def _edit_wave_message(cog, guild, wave_id, message, priority, *, restored
             record.get("channel_id") != message.channel.id or record.get("message_id") != message.id
         ):
             return
-        channel = cog._get_text_channel_or_thread(guild, message.channel.id)
-        if channel is None or not cog._channel_is_private(guild, channel):
+        if _private_wave_channel(cog, guild, message.channel.id, restoring=restored_view is not None) is None:
             return
         # Discord registers the edited view, so retain the restored view's guild check
         view = restored_view
@@ -807,8 +816,8 @@ async def update_wave_message(cog, guild, record, *, restored_view=None):
     last_time, last_status = cog._wave_render_state.get(key, (0.0, ""))
     if restored_view is None and observed - last_time < WAVE_PROGRESS_INTERVAL_SECONDS and record["status"] == last_status:
         return
-    channel = cog._get_text_channel_or_thread(guild, record.get("channel_id"))
-    if channel is None or not cog._channel_is_private(guild, channel):
+    channel = _private_wave_channel(cog, guild, record.get("channel_id"), restoring=restored_view is not None)
+    if channel is None:
         return
     message = channel.get_partial_message(record["message_id"])
     await _edit_wave_message(cog, guild, record["id"], message, Priority.BACKGROUND, restored_view=restored_view)
