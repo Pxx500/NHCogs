@@ -13,6 +13,7 @@ from typing import Any
 from NHCogs.approved_guilds import is_approved
 
 from .github_app import (
+    ConditionalResult,
     GitHubAppClient,
     GitHubAssigneeUnavailable,
     GitHubRequestError,
@@ -121,46 +122,47 @@ def _ordered_timeline_events(
 def _timeline_indicates_snapshot_assignee_drift(
     snapshot: PullRequestSnapshot,
     timeline_events: Sequence[TimelineEvent],
+    *,
+    from_first_page: bool = True,
+    refreshed: bool = False,
 ) -> bool:
     """Return True when the fetched timeline shows newer or divergent assignee activity."""
-    timeline_assignees: set[int] = set()
+    snapshot_assignees = {assignee.user_id for assignee in snapshot.assignees}
+    # A later page only establishes the state of users mentioned on it. After
+    # refreshing, only an explicit contradiction warrants deferring the poll.
+    timeline_assignees = (
+        set() if from_first_page and not refreshed else snapshot_assignees.copy()
+    )
     for event in _ordered_timeline_events(timeline_events):
         if event.kind not in ("assigned", "unassigned") or event.actor is None:
             continue
-        if event.occurred_at >= snapshot.updated_at:
+        if not refreshed and event.occurred_at >= snapshot.updated_at:
             return True
         if event.kind == "assigned":
             timeline_assignees.add(event.actor.user_id)
         else:
             timeline_assignees.discard(event.actor.user_id)
-    snapshot_assignees = {assignee.user_id for assignee in snapshot.assignees}
     return timeline_assignees != snapshot_assignees
 
 
 def _superseded_review_indices(
     ordered_events: Sequence[TimelineEvent],
 ) -> set[int]:
-    """Skip reviews when the reviewer's last subsequent assignment event removed them."""
+    """A later removal invalidates an earlier review even if the reviewer returns."""
     superseded: set[int] = set()
-    latest_after_by_id: dict[int, str] = {}
-    latest_after_by_login: dict[str, str] = {}
+    removed_ids: set[int] = set()
+    removed_logins: set[str] = set()
     for pos in range(len(ordered_events) - 1, -1, -1):
         event = ordered_events[pos]
         if event.actor is None:
             continue
         uid = event.actor.user_id
         login = event.actor.login.casefold()
-        if event.kind in ("assigned", "unassigned"):
-            if uid not in latest_after_by_id:
-                latest_after_by_id[uid] = event.kind
-            if login not in latest_after_by_login:
-                latest_after_by_login[login] = event.kind
-        elif event.kind == "reviewed" and event.review_state in _CLAIMING_REVIEW_STATES:
-            later_kind = latest_after_by_id.get(uid)
-            if later_kind is None:
-                later_kind = latest_after_by_login.get(login)
-            if later_kind == "unassigned":
-                superseded.add(pos)
+        if event.kind == "unassigned":
+            removed_ids.add(uid)
+            removed_logins.add(login)
+        elif event.kind == "reviewed" and (uid in removed_ids or login in removed_logins):
+            superseded.add(pos)
     return superseded
 
 
@@ -180,29 +182,29 @@ def _chronological_claim_candidates(
     unassign) are included in tier 1 as a fallback when no eligible tier-0 candidate exists.
     """
     ordered_events = _ordered_timeline_events(timeline_events)
-    assigned_at_by_id: dict[int, datetime] = {}
-    for event in ordered_events:
+    assignment_positions: dict[int, int] = {}
+    for pos, event in enumerate(ordered_events):
         if event.actor is None:
             continue
         if event.kind == "assigned":
-            assigned_at_by_id[event.actor.user_id] = event.occurred_at
+            assignment_positions[event.actor.user_id] = pos
         elif event.kind == "unassigned":
-            assigned_at_by_id.pop(event.actor.user_id, None)
+            assignment_positions.pop(event.actor.user_id, None)
 
     superseded = _superseded_review_indices(ordered_events)
 
-    earliest = datetime.min.replace(tzinfo=timezone.utc)
-    entries: list[tuple[int, datetime, int, str, GitHubUser, bool, bool]] = []
+    entries: list[tuple[int, int, GitHubUser, bool, bool]] = []
     current_assignees = snapshot.assignees if snapshot is not None else ()
-    for index, assignee in enumerate(current_assignees):
+    for assignee in current_assignees:
         if _is_pr_author(
             assignee,
             github_author_id=ticket.github_author_id,
             github_author_login=ticket.github_author_login,
         ):
             continue
-        occurred_at = assigned_at_by_id.get(assignee.user_id, earliest)
-        entries.append((0, occurred_at, 0, f"{index:06d}", assignee, False, False))
+        # Assignments outside the fetched timeline retain snapshot order before it
+        pos = assignment_positions.get(assignee.user_id, -1)
+        entries.append((0, pos, assignee, False, False))
 
     for pos, event in enumerate(ordered_events):
         if (
@@ -228,22 +230,12 @@ def _chronological_claim_candidates(
             for assignee in current_assignees
         )
         tier = 1 if is_pre_creation else 0
-        entries.append(
-            (
-                tier,
-                event.occurred_at,
-                1,
-                event.event_id,
-                event.actor,
-                not already_assigned,
-                is_pre_creation,
-            )
-        )
+        entries.append((tier, pos, event.actor, not already_assigned, is_pre_creation))
 
-    entries.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+    entries.sort(key=lambda item: (item[0], item[1]))
     return tuple(
         (user, queue_assign, is_pre_creation)
-        for _, _, _, _, user, queue_assign, is_pre_creation in entries
+        for _, _, user, queue_assign, is_pre_creation in entries
     )
 
 
@@ -1296,6 +1288,47 @@ class GitHubSyncService:
                 return True
             return await self._sync_active_ticket_locked(fresh_ticket, repo_parts)
 
+    async def _active_pr_after_timeline(
+        self,
+        repo_parts: tuple[str, str],
+        pr_number: int,
+        pr: ConditionalResult[PullRequestSnapshot],
+        timeline: ConditionalResult[tuple[TimelineEvent, ...]],
+        *,
+        from_first_page: bool,
+        seen_event_ids: set[str],
+    ) -> ConditionalResult[PullRequestSnapshot] | None:
+        """Return a consistent PR result, or defer the poll without consuming reviews."""
+        if not timeline.modified or not timeline.value:
+            return pr
+        if pr.modified and (
+            pr.value is None
+            or timeline.truncated
+            or not _timeline_indicates_snapshot_assignee_drift(
+                pr.value,
+                timeline.value,
+                from_first_page=from_first_page,
+            )
+        ):
+            return pr
+
+        fresh = await self._client.get_pull_request(
+            *repo_parts, pr_number, etag=pr.etag if pr.modified else None
+        )
+        if fresh.modified:
+            pr = fresh
+        if pr.value is None:
+            return None
+        # A previous poll may already have acted on an old removal. Only new
+        # assignment events on a timeline reaching the present can block progress.
+        if not timeline.truncated and _timeline_indicates_snapshot_assignee_drift(
+            pr.value,
+            [event for event in timeline.value if event.event_id not in seen_event_ids],
+            refreshed=True,
+        ):
+            return None
+        return pr
+
     async def _sync_active_ticket_locked(
         self,
         ticket: Ticket,
@@ -1326,7 +1359,7 @@ class GitHubSyncService:
             (GitHubOutboxOperation.ADD_ASSIGNEE, GitHubOutboxOperation.REMOVE_ASSIGNEE),
         )
 
-        pr_result = await self._client.get_pull_request(
+        initial_pr = await self._client.get_pull_request(
             owner,
             repo,
             ticket.pr_number,
@@ -1350,6 +1383,18 @@ class GitHubSyncService:
         if self._outbox_generation != outbox_gen_before:
             return False
 
+        seen_event_ids = set(sync_state.last_event_ids) if sync_state is not None else set()
+        pr_result = await self._active_pr_after_timeline(
+            repo_parts,
+            ticket.pr_number,
+            initial_pr,
+            tl_result,
+            from_first_page=timeline_page == 1,
+            seen_event_ids=seen_event_ids,
+        )
+        if pr_result is None or self._outbox_generation != outbox_gen_before:
+            return False
+
         if tl_result.not_found:
             timeline_events: tuple[TimelineEvent, ...] | None = None
         else:
@@ -1357,21 +1402,11 @@ class GitHubSyncService:
             timeline_etag = tl_result.etag
             timeline_page = tl_result.last_page
 
-        snapshot_checked = pr_result.modified
         snapshot: PullRequestSnapshot | None = pr_result.value if pr_result.modified else None
         pr_etag = pr_result.etag
-        if not snapshot_checked and timeline_events:
-            fresh_pr = await self._client.get_pull_request(owner, repo, ticket.pr_number)
-            if self._outbox_generation != outbox_gen_before:
-                return False
-            snapshot_checked = True
-            snapshot = fresh_pr.value
-            pr_etag = fresh_pr.etag
-
-        seen_event_ids = set(sync_state.last_event_ids) if sync_state is not None else set()
         if snapshot is not None:
             snapshot = self._without_removed_assignees(ticket.guild_id, snapshot)
-        if snapshot_checked:
+        if pr_result.modified:
             updated_ticket = await self._apply_pr_snapshot_updates(
                 ticket,
                 snapshot,

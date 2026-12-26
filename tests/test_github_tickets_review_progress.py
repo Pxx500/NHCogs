@@ -149,6 +149,28 @@ class ReviewProgressSyncTests(unittest.IsolatedAsyncioTestCase):
             )
         )
 
+    async def test_conflicting_assignee_on_later_page_keeps_review_for_retry(self):
+        gh = self.mods.github_app
+        for index in range(101):
+            self.add_event("head_ref_force_pushed", 0, f"f{index}")
+        await self.poll(2)
+        before = await self.store.get_pr_sync_state(1, 77, 99)
+        self.assertEqual(before.timeline_page, 2)
+
+        self.client.bump_pr(updated_at=at(6))
+        self.add_event("unassigned", 4, "u1")
+        self.client.timeline.append(
+            gh.TimelineEvent("reviewed", gh.GitHubUser(802, "DevB"), at(5), "r1", "approved")
+        )
+        self.clock[0] = at(7)
+        self.assertFalse(await self.sync.poll_active_tickets_once())
+        self.assertEqual(await self.store.get_pr_sync_state(1, 77, 99), before)
+        self.client.bump_pr(assignees=(), updated_at=at(8))
+        await self.poll(9)
+        self.assertEqual((await self.store.get_ticket(self.ticket_id)).assignee_id, 102)
+        await self.sync.drain_outbox_once()
+        self.assertEqual(self.client.calls.count(("add_assignee", "DevB")), 1)
+
     async def test_unassignment_after_approval_in_one_poll_keeps_ticket_open(self):
         self.client.calls.clear()
         self.add_event("reviewed", 5, "r1", review_state="approved")

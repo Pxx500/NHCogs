@@ -1722,6 +1722,70 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                 finally:
                     store.close()
 
+    async def test_active_sync_refreshes_modified_pr_after_assignee_removal(self):
+        now = datetime(2026, 12, 23, 2, 14, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            with isolated_githubtickets_modules(Path(tmp)) as mods:
+                gh = mods.github_app
+                store, client, _, sync, _, clock = await self._make_env(mods, Path(tmp), now)
+                try:
+                    client.bump_pr(labels=("Discord Ticket",))
+                    await sync.poll_labeled_pull_requests_once()
+                    a, b = gh.GitHubUser(801, "DevA"), gh.GitHubUser(802, "DevB")
+                    client.bump_pr(assignees=(a,), updated_at=now + timedelta(seconds=1))
+                    original_timeline = client.list_issue_timeline
+
+                    async def remove_during_read(*args, **kwargs):
+                        client.list_issue_timeline = original_timeline
+                        client.bump_pr(assignees=(), updated_at=clock[0])
+                        client.timeline.extend((
+                            gh.TimelineEvent("assigned", a, now + timedelta(seconds=1), "a1"),
+                            gh.TimelineEvent("unassigned", a, now + timedelta(seconds=2), "u1"),
+                            gh.TimelineEvent("reviewed", b, now + timedelta(seconds=3), "r1", "approved"),
+                        ))
+                        return await original_timeline(*args, **kwargs)
+
+                    client.list_issue_timeline = remove_during_read
+                    clock[0] += timedelta(seconds=4)
+                    await sync.poll_active_tickets_once()
+                    ticket = await store.get_active_ticket_by_pr(1, 77, 99)
+                    self.assertEqual(ticket.assignee_id, 102)
+                    state = await store.get_pr_sync_state(1, 77, 99)
+                    self.assertEqual(state.pr_etag, client.snapshot.etag)
+                    self.assertEqual(state.observed_assignee_ids, ())
+                    self.assertIn("r1", state.last_event_ids)
+                finally:
+                    store.close()
+
+    async def test_reassignment_only_competes_from_its_own_timeline_position(self):
+        now = datetime(2026, 12, 23, 2, 14, tzinfo=timezone.utc)
+        for same_second in (False, True):
+            with self.subTest(same_second=same_second), tempfile.TemporaryDirectory() as tmp:
+                with isolated_githubtickets_modules(Path(tmp)) as mods:
+                    gh = mods.github_app
+                    store, client, _, sync, _, clock = await self._make_env(mods, Path(tmp), now)
+                    try:
+                        client.bump_pr(labels=("Discord Ticket",))
+                        await sync.poll_labeled_pull_requests_once()
+                        a, b = gh.GitHubUser(801, "DevA"), gh.GitHubUser(802, "DevB")
+                        review_time = now + timedelta(seconds=3)
+                        assigned_time = review_time if same_second else now + timedelta(seconds=4)
+                        client.timeline.extend((
+                            gh.TimelineEvent("reviewed", a, now + timedelta(seconds=1), "r1", "approved"),
+                            gh.TimelineEvent("unassigned", a, now + timedelta(seconds=2), "u1"),
+                            gh.TimelineEvent("reviewed", b, review_time, "r2", "approved"),
+                            gh.TimelineEvent("assigned", a, assigned_time, "a1"),
+                        ))
+                        clock[0] += timedelta(seconds=5)
+                        client.bump_pr(assignees=(a,), updated_at=clock[0])
+                        await sync.poll_active_tickets_once()
+                        ticket = await store.get_active_ticket_by_pr(1, 77, 99)
+                        self.assertEqual(ticket.assignee_id, 102)
+                        await sync.drain_outbox_once()
+                        self.assertEqual(client.calls.count(("add_assignee", "DevB")), 1)
+                    finally:
+                        store.close()
+
     async def test_discovery_refreshes_drifted_snapshot_for_newer_assignee(self):
         now = datetime(2026, 12, 23, 2, 14, tzinfo=timezone.utc)
         with tempfile.TemporaryDirectory() as tmp:
