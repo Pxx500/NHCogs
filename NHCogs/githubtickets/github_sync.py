@@ -1265,16 +1265,21 @@ class GitHubSyncService:
         """Return a consistent PR result, or defer the poll without consuming reviews."""
         if not timeline.modified or not timeline.value:
             return pr
-        if pr.modified and (
-            pr.value is None
-            or timeline.truncated
-            or not _timeline_indicates_snapshot_assignee_drift(
-                pr.value,
-                timeline.value,
-                from_first_page=from_first_page,
+        if pr.modified:
+            if pr.value is None or timeline.truncated:
+                return pr
+            # A request can change while the ticket is being posted, independently
+            # of the assignees. Refresh before marking those team events as seen.
+            team_changed = any(
+                event.kind in ("review_requested", "review_request_removed")
+                and event.team is not None
+                and event.event_id not in seen_event_ids
+                for event in timeline.value
             )
-        ):
-            return pr
+            if not team_changed and not _timeline_indicates_snapshot_assignee_drift(
+                pr.value, timeline.value, from_first_page=from_first_page,
+            ):
+                return pr
 
         fresh = await self._client.get_pull_request(
             *repo_parts, pr_number, etag=pr.etag if pr.modified else None

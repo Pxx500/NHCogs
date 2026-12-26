@@ -323,6 +323,41 @@ class OperationalSupportTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(message)
         self.assertEqual(await self.support.operational_errors.active_count(self.guild.id), 1)
 
+    async def test_notice_failure_after_rejoin_does_not_create_an_error_for_the_new_membership(self):
+        await self.support.cog_load()
+        channel = FakeTextChannel()
+        channel.guild = self.guild
+        reporter = self.support.operational_errors
+
+        async def change_membership():
+            await self.support.on_guild_remove(self.guild)
+            await self.support.on_guild_join(self.guild)
+
+        async def interrupted_send(*args, **kwargs):
+            await change_membership()
+            raise ConnectionError("delivery interrupted")
+
+        channel.send = mock.AsyncMock(side_effect=interrupted_send)
+        gate = for_bot(self.bot)
+        run_message = gate.run_message
+
+        async def delayed_admission(*args, **kwargs):
+            await change_membership()
+            return await run_message(*args, **kwargs)
+
+        with mock.patch.object(gate, "run_message", delayed_admission):
+            self.assertIsNone(await self.support.send_error_notice(
+                self.guild.id, "Queued notice", ping=True, channel=channel,
+            ))
+        channel.send.assert_not_awaited()
+        self.assertEqual(await reporter.active_count(self.guild.id), 0)
+
+        self.assertIsNone(await self.support.send_error_notice(
+            self.guild.id, "In-flight notice", ping=True, channel=channel,
+        ))
+        channel.send.assert_awaited_once()
+        self.assertEqual(await reporter.active_count(self.guild.id), 0)
+
     async def test_undelivered_quiet_notice_is_not_persisted(self):
         await self.support.cog_load()
 

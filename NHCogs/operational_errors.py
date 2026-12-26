@@ -7,6 +7,7 @@ import sqlite3
 import threading
 import traceback
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -298,6 +299,10 @@ class OperationalErrorReporter(SQLiteStore):
         if text_channel_type is not None and not isinstance(channel, text_channel_type):
             return None
         return channel
+
+    def departure_check(self, guild_id: int) -> Callable[[], bool]:
+        """Capture a check that stays true after this membership ends, even on rejoin."""
+        return self._departures[guild_id].is_set
 
     async def send_alert(
         self,

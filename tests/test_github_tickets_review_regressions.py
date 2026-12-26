@@ -1827,6 +1827,37 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                 finally:
                     store.close()
 
+    async def test_discovery_refreshes_team_changes_without_an_assignee_change(self):
+        now = datetime(2026, 12, 23, 2, 14, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp, isolated_githubtickets_modules(Path(tmp)) as mods:
+            gh = mods.github_app
+            store, client, _, sync, _, _ = await self._make_env(mods, Path(tmp), now)
+            try:
+                read_timeline = client.list_issue_timeline
+
+                async def change_teams(*args, **kwargs):
+                    client.list_issue_timeline = read_timeline
+                    old = client.snapshot.requested_teams[0]
+                    new = gh.GitHubTeam(51, "game-balance-leads", "Game Balance Leads", 1)
+                    client.timeline.extend((
+                        gh.TimelineEvent("review_request_removed", None, now, "removed", team=old),
+                        gh.TimelineEvent("review_requested", None, now, "requested", team=new),
+                    ))
+                    client.bump_pr(title="Revised title", requested_teams=(new,))
+                    return await read_timeline(*args, **kwargs)
+
+                client.list_issue_timeline = change_teams
+                client.bump_pr(labels=("Discord Ticket",))
+                await sync.poll_labeled_pull_requests_once()
+                initial = await store.get_active_ticket_by_pr(1, 77, 99)
+                await sync.poll_active_tickets_once()
+                await sync.poll_active_tickets_once()
+                settled = await store.get_ticket(initial.ticket_id)
+                self.assertEqual(settled.team_ids, (51,))
+                self.assertEqual((initial.pr_title, initial.team_ids), ("Revised title", (51,)))
+            finally:
+                store.close()
+
     async def test_discovery_retries_review_from_first_page_without_repeating_successes(self):
         now = datetime(2026, 12, 23, 2, 14, tzinfo=timezone.utc)
         with tempfile.TemporaryDirectory() as tmp, isolated_githubtickets_modules(Path(tmp)) as mods:

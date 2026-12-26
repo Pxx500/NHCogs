@@ -205,30 +205,28 @@ class OperationalSupport(commands.Cog):
         A failed must-ping notice is persisted as an operational error and is not
         re-raised. A quiet notice that cannot be delivered stays quiet.
         """
+        departed = self.operational_errors.departure_check(guild_id)
         try:
             message = await self.operational_errors.send_alert(
                 guild_id, content, ping=ping, channel=channel
             )
         except Exception as error:
             log.exception("Could not publish error-channel notice for guild %s", guild_id)
-            if ping:
-                await self.report_operational_error(
-                    guild_id=guild_id,
-                    source="NHMisc",
-                    action=failure_action,
-                    error=error,
-                    channel_id=getattr(channel, "id", None),
-                )
-            return None
-        if message is None and ping:
+            failure = error
+        else:
+            if message is not None:
+                return message
+            failure = RuntimeError("Could not publish the error-channel notice")
+
+        if ping and not departed():
             await self.report_operational_error(
                 guild_id=guild_id,
                 source="NHMisc",
                 action=failure_action,
-                error=RuntimeError("Could not publish the error-channel notice"),
+                error=failure,
                 channel_id=getattr(channel, "id", None),
             )
-        return message
+        return None
 
     async def handle_command_error(self, ctx, error, *, source: str) -> None:
         async def report(original: BaseException) -> None:
