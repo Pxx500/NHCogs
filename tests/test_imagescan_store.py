@@ -288,6 +288,22 @@ class ImageScanStoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(path.read_bytes(), b"pre-existing")
         self.assertEqual(store.rows(10), [])
 
+    def test_inactive_identifier_does_not_abort_unrelated_uploads(self):
+        store = self.store()
+        store.initialize()
+        first = self.sample("upload-a")
+        store.insert(first)
+        store.deactivate(10, "upload-a")
+        renamed, other = self.files_path / "renamed.png", self.files_path / "other.png"
+        staged = [
+            self.stage(first, renamed),
+            self.stage(self.sample("upload-b", sha256="b" * 64), other),
+        ]
+        self.assertEqual(store.publish_samples(10, staged), {"inserted": 1, "conflict": 1})
+        self.assertEqual([item.sample_id for item in store.load_active(10)], ["upload-b"])
+        self.assertFalse(renamed.exists())
+        self.assertEqual(other.read_bytes(), b"payload")
+
     def test_publish_batch_rejects_overlap_without_activating_a_valid_subset(self):
         store = self.store()
         store.initialize()

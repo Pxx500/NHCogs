@@ -338,6 +338,19 @@ class ImageScanStore(BufferedSQLiteStore[ProfileBatch]):
             ),
         )
 
+    def _existing_sample_ids(self, staged: list[StagedSample]) -> set[str]:
+        # IDs are globally unique, including rows that are no longer active
+        ids = list({sample["sample_id"] for sample, _ in staged})
+        existing = set()
+        with self._db.connection() as connection:
+            for start in range(0, len(ids), 500):
+                batch = ids[start:start + 500]
+                placeholders = ",".join("?" for _ in batch)
+                existing.update(row[0] for row in connection.execute(
+                    f"SELECT sample_id FROM imagescan_samples WHERE sample_id IN ({placeholders})", batch
+                ))
+        return existing
+
     def publish_samples(
         self, guild_id: int, staged: list[StagedSample], require_all: bool = False
     ) -> Counter[str]:
@@ -346,6 +359,7 @@ class ImageScanStore(BufferedSQLiteStore[ProfileBatch]):
         with self._sample_lock:
             candidates = self.load_active(guild_id)
             known = {item.sha256: item.decision for item in candidates}
+            reserved_ids = self._existing_sample_ids(staged)
             additions: list[StagedSample] = []
             for sample, temporary in staged:
                 if int(sample["guild_id"]) != guild_id:
@@ -353,9 +367,12 @@ class ImageScanStore(BufferedSQLiteStore[ProfileBatch]):
                 digest = sample["sha256"]
                 if digest in known:
                     counts["duplicate" if known[digest] == sample["decision"] else "conflict"] += 1
-                elif temporary is not None and Path(sample["file_path"]).exists():
+                elif sample["sample_id"] in reserved_ids or (
+                    temporary is not None and Path(sample["file_path"]).exists()
+                ):
                     counts["conflict"] += 1
                 else:
+                    reserved_ids.add(sample["sample_id"])
                     known[digest] = sample["decision"]
                     candidates.append(self._sample_from_row(sample))
                     additions.append((sample, temporary))
