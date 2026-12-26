@@ -31,6 +31,7 @@ from . import detection_runtime
 from .case_review import (
     CaseFeedbackItem,
     bulk_image_confirmation_label,
+    case_evidence_root,
     case_feedback_items,
     render_case,
     render_timeline,
@@ -88,11 +89,6 @@ def _timeline_render_fingerprint(content: str, view: object) -> str:
         ]
     payload = json.dumps((content, controls), ensure_ascii=False, separators=(",", ":"))
     return hashlib.blake2b(payload.encode("utf-8"), digest_size=16).hexdigest()
-
-
-def case_evidence_root(evidence_root: Path, guild_id: int, case_id: str) -> Path:
-    """Return the canonical storage root for one guild-scoped detection case."""
-    return evidence_root / str(guild_id) / case_id
 
 
 def _delete_detection_case_evidence(cog, cases: tuple[tuple[int, str], ...]) -> None:

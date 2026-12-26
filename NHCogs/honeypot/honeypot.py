@@ -208,7 +208,7 @@ class Honeypot(commands.Cog):
         self._detection_case_db_path = cog_data_path(self) / "detection_cases.sqlite"
         self._detection_case_files_path = cog_data_path(self) / "detection_case_files"
         self._case_store = DetectionCaseStore(self._detection_case_db_path)
-        self._case_review_service = CaseReviewService(self._case_store)
+        self._case_review_service = CaseReviewService(self._case_store, self._detection_case_files_path)
         self._case_views: dict[str, object] = {}
         self._case_restore_task: asyncio.Task | None = None
         self._daily_stats_task: asyncio.Task | None = None

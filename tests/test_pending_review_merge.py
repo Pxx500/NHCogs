@@ -1,3 +1,4 @@
+import asyncio
 import importlib.util
 import sys
 import unittest
@@ -5,6 +6,8 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
+
+from PIL import Image
 
 from tests.detection_case_fixtures import capture_attachment, publish_evidence
 from tests.test_detection_cases import detection_cases_under_test as cases
@@ -970,6 +973,7 @@ class CaseReviewServiceTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.directory.cleanup)
         self.store = cases.DetectionCaseStore(Path(self.directory.name) / "cases.sqlite3")
         self.store.initialize()
+        self.service = case_review.CaseReviewService(self.store, Path(self.directory.name))
         self.message_id = 99
 
     def create_case(self):
@@ -991,7 +995,7 @@ class CaseReviewServiceTests(unittest.IsolatedAsyncioTestCase):
                 appended.case.case_id,
                 appended.message.sequence,
                 position,
-                f"case/1/{position}-same.png",
+                Path(self.directory.name) / "1" / appended.case.case_id / f"{position}-same.png",
             )
             self.store.update_attachment_scan(
                 appended.case.case_id,
@@ -1028,7 +1032,7 @@ class CaseReviewServiceTests(unittest.IsolatedAsyncioTestCase):
             "Confirm Add all",
         )
 
-        updated = await case_review.CaseReviewService(self.store).apply_message(
+        updated = await self.service.apply_message(
             case_id,
             1,
             "tp",
@@ -1078,7 +1082,7 @@ class CaseReviewServiceTests(unittest.IsolatedAsyncioTestCase):
             error=None,
         )
 
-        snapshot = await case_review.CaseReviewService(self.store).apply_message(
+        snapshot = await self.service.apply_message(
             case_id, appended.message.sequence, "fp", moderator_id=7
         )
 
@@ -1088,14 +1092,49 @@ class CaseReviewServiceTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(snapshot.case.status, cases.CaseStatus.PENDING)
 
+    async def test_contradictory_feedback_leaves_the_second_choice_open(self):
+        case_id = self.create_case()
+        snapshot = self.store.get_case(case_id)
+        for index, item in enumerate(snapshot.attachments):
+            path = Path(item.evidence_path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            # Distinct files with identical perceptual hashes
+            Image.new("RGB", (8, 8), "blue").save(path, compress_level=index * 9)
+        first, second = (item.key for item in snapshot.attachments)
+        await self.service.apply_individual(first, "tp", 7)
+        for action in (
+            lambda: self.service.apply_individual(second, "fp", 8),
+            lambda: self.service.apply_message(case_id, 1, "fp", 8),
+            lambda: self.service.apply_bulk(case_id, "fp", 8),
+        ):
+            with self.assertRaisesRegex(ValueError, "conflicts"):
+                await action()
+        self.assertIsNone(self.store.get_case(case_id).attachments[1].learning_decision)
+        final = await self.service.apply_individual(second, "ignore", 8)
+        self.assertEqual([item.learning_decision for item in final.attachments], ["true_positive", "ignored"])
+
+    async def test_concurrent_choices_cannot_commit_an_unvalidated_combination(self):
+        case_id = self.create_case()
+        snapshot = self.store.get_case(case_id)
+        first, second = (item.key for item in snapshot.attachments)
+        outcomes = await asyncio.gather(
+            self.service._save(snapshot, {first: "true_positive"}, 7),
+            self.service._save(snapshot, {second: "false_positive"}, 8),
+            return_exceptions=True,
+        )
+        errors = [item for item in outcomes if isinstance(item, Exception)]
+        self.assertEqual(len(errors), 1)
+        self.assertIn("decisions changed", str(errors[0]))
+        current = self.store.get_case(case_id)
+        self.assertEqual(sum(item.learning_decision is not None for item in current.attachments), 1)
+
     async def test_bulk_action_updates_only_unresolved_images(self):
         case_id = self.create_case()
-        service = case_review.CaseReviewService(self.store)
-        await service.apply_individual(
+        await self.service.apply_individual(
             cases.AttachmentKey(case_id, 1, 0), "fp", moderator_id=7
         )
 
-        snapshot = await service.apply_bulk(case_id, "tp", moderator_id=7)
+        snapshot = await self.service.apply_bulk(case_id, "tp", moderator_id=7)
 
         self.assertEqual(
             [item.learning_decision for item in snapshot.attachments],
@@ -1143,7 +1182,7 @@ class CaseReviewServiceTests(unittest.IsolatedAsyncioTestCase):
             "case/2/0-late.png",
         )
 
-        snapshot = await case_review.CaseReviewService(self.store).apply_bulk(
+        snapshot = await self.service.apply_bulk(
             case_id,
             "fp",
             moderator_id=7,
@@ -1157,10 +1196,9 @@ class CaseReviewServiceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_individual_action_uses_stable_attachment_key(self):
         case_id = self.create_case()
-        service = case_review.CaseReviewService(self.store)
         key = cases.AttachmentKey(case_id, 1, 1)
 
-        snapshot = await service.apply_individual(key, "fp", moderator_id=7)
+        snapshot = await self.service.apply_individual(key, "fp", moderator_id=7)
 
         self.assertEqual(
             [item.learning_decision for item in snapshot.attachments],
@@ -1170,15 +1208,14 @@ class CaseReviewServiceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_identical_individual_retry_after_message_resolution_is_a_noop(self):
         case_id = self.create_case()
-        service = case_review.CaseReviewService(self.store)
         key = cases.AttachmentKey(case_id, 1, 0)
-        resolved = await service.apply_message(case_id, 1, "tp", moderator_id=7)
+        resolved = await self.service.apply_message(case_id, 1, "tp", moderator_id=7)
 
-        repeated = await service.apply_individual(key, "tp", moderator_id=7)
+        repeated = await self.service.apply_individual(key, "tp", moderator_id=7)
 
         self.assertEqual(repeated, resolved)
         with self.assertRaises(ValueError):
-            await service.apply_individual(key, "fp", moderator_id=7)
+            await self.service.apply_individual(key, "fp", moderator_id=7)
 
     def test_evidence_publication_identities_survive_store_restart(self):
         case_id = self.create_case()

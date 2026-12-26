@@ -3008,6 +3008,8 @@ class DetectionCaseStore(SQLiteStore):
         moderator_id: int,
         now: datetime,
         resolution: str | None = None,
+        *,
+        reviewed_count: int | None = None,
     ) -> bool:
         """Persist stable-key image decisions and optionally resolve the case atomically."""
 
@@ -3031,6 +3033,17 @@ class DetectionCaseStore(SQLiteStore):
                 if row is None:
                     raise KeyError(key)
                 current_decisions[key] = row["learning_decision"]
+            if reviewed_count is not None and resolution is None and all(
+                current_decisions[key] == decision for key, decision in decisions.items()
+            ):
+                return False
+            # Decisions are immutable. If the count changed during validation,
+            # a concurrent review may have added a conflicting classification.
+            if reviewed_count is not None and reviewed_count != connection.execute(
+                "SELECT COUNT(*) FROM detection_attachments WHERE case_id = ? AND learning_decision IS NOT NULL",
+                (case_id,),
+            ).fetchone()[0]:
+                raise ValueError(discord_text("honeypot_case_review.summary.review_changed"))
             if case_row["status"] in (CaseStatus.RESOLVED.value, CaseStatus.EXPIRED.value):
                 exact_noop = all(
                     current_decisions[key] == decision for key, decision in decisions.items()

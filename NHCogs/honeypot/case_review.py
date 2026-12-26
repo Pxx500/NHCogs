@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 
 from NHCogs.messages import message as discord_text
 
@@ -31,6 +32,7 @@ from .detection_cases import (
     OperationStatus,
     OperationType,
 )
+from .image_detector import ImageSample, image_hashes_from_bytes, sample_classes_overlap
 
 # Discord embed limits. An embed carries at most 25 fields and each field value
 # is capped at 1024 characters; both are platform constants, not tuning knobs.
@@ -200,11 +202,78 @@ class CaseTimelineProjection:
     case_notes: tuple[str, ...]
 
 
+def case_evidence_root(evidence_root: Path, guild_id: int, case_id: str) -> Path:
+    """Return the canonical storage root for one guild-scoped detection case."""
+    return evidence_root / str(guild_id) / case_id
+
+
+def contained_case_evidence_root(
+    evidence_root: Path, snapshot: CaseSnapshot, case_id: str
+) -> Path:
+    """Check all captured paths before reading or deleting evidence."""
+    case_root = case_evidence_root(evidence_root, snapshot.case.guild_id, case_id).resolve()
+    evidence_root = evidence_root.resolve()
+    if not case_root.is_relative_to(evidence_root):
+        raise RuntimeError("detection case evidence path escapes storage root")
+    for attachment in snapshot.attachments:
+        if attachment.evidence_path is None:
+            continue
+        path = Path(attachment.evidence_path).resolve()
+        if not path.is_relative_to(case_root):
+            raise RuntimeError("detection case evidence path escapes case root")
+    return case_root
+
+
+def _validate_review_samples(root: Path, snapshot: CaseSnapshot, decisions: Mapping[AttachmentKey, str]) -> None:
+    """Reject contradictions within the case before its decisions become immutable."""
+    choices = [
+        (item, decisions.get(item.key, item.learning_decision))
+        for item in snapshot.attachments if item.evidence_path and is_persisted_image_attachment(item)
+    ]
+    if not {"true_positive", "false_positive"}.issubset({choice for _, choice in choices}):
+        return
+    contained_case_evidence_root(root, snapshot, snapshot.case.case_id)
+    samples: dict[str, ImageSample] = {}
+    for item, choice in choices:
+        if choice not in {"true_positive", "false_positive"}:
+            continue
+        path = Path(item.evidence_path)
+        if not path.is_file():
+            continue
+        try:
+            hashes = image_hashes_from_bytes(path.read_bytes())
+        except (OSError, ValueError, SyntaxError) as error:
+            raise ValueError(discord_text(
+                "honeypot_case_review.summary.confirmed_image_evidence_is_no_longer_available"
+            )) from error
+        digest = hashes["sha256"]
+        if digest in samples and samples[digest].decision != choice:
+            raise ValueError(discord_text("honeypot_case_review.summary.conflicting_images"))
+        samples[digest] = ImageSample(sample_id=digest, decision=choice, **hashes)
+    if sample_classes_overlap(tuple(samples.values())):
+        raise ValueError(discord_text("honeypot_case_review.summary.conflicting_images"))
+
+
 class CaseReviewService:
     """Async public boundary for idempotent persisted moderator decisions."""
 
-    def __init__(self, store: DetectionCaseStore) -> None:
+    def __init__(self, store: DetectionCaseStore, evidence_root: Path) -> None:
         self._store = store
+        self._evidence_root = evidence_root
+
+    async def _save(
+        self, snapshot: CaseSnapshot, decisions: Mapping[AttachmentKey, str], moderator_id: int
+    ) -> CaseSnapshot:
+        await asyncio.to_thread(_validate_review_samples, self._evidence_root, snapshot, decisions)
+        await asyncio.to_thread(
+            self._store.apply_attachment_decisions,
+            snapshot.case.case_id,
+            decisions,
+            moderator_id,
+            datetime.now(timezone.utc),
+            reviewed_count=sum(item.learning_decision is not None for item in snapshot.attachments),
+        )
+        return await self._snapshot(snapshot.case.case_id)
 
     async def apply_bulk(
         self,
@@ -231,15 +300,7 @@ class CaseReviewService:
             ):
                 return snapshot
             raise ValueError(discord_text("honeypot_case_review.summary.case_has_no_unresolved_image_evidence"))
-        await asyncio.to_thread(
-            self._store.apply_attachment_decisions,
-            case_id,
-            decisions,
-            moderator_id,
-            datetime.now(timezone.utc),
-        )
-        return await self._snapshot(case_id)
-
+        return await self._save(snapshot, decisions, moderator_id)
 
     async def apply_message(
         self,
@@ -271,14 +332,7 @@ class CaseReviewService:
             ):
                 return snapshot
             raise ValueError(discord_text("honeypot_case_review.summary.message_has_no_unresolved_image_evidence"))
-        await asyncio.to_thread(
-            self._store.apply_attachment_decisions,
-            case_id,
-            decisions,
-            moderator_id,
-            datetime.now(timezone.utc),
-        )
-        return await self._snapshot(case_id)
+        return await self._save(snapshot, decisions, moderator_id)
 
     async def apply_individual(
         self, key: AttachmentKey, action: str, moderator_id: int
@@ -291,14 +345,7 @@ class CaseReviewService:
         if item is None:
             raise ValueError(discord_text("honeypot_case_review.summary.attachment_is_not_captured_image_evidence"))
         validate_image_review_action((item,), action)
-        await asyncio.to_thread(
-            self._store.apply_attachment_decisions,
-            key.case_id,
-            {key: self._decision(action)},
-            moderator_id,
-            datetime.now(timezone.utc),
-        )
-        return await self._snapshot(key.case_id)
+        return await self._save(snapshot, {key: self._decision(action)}, moderator_id)
 
     async def _snapshot(self, case_id: str) -> CaseSnapshot:
         snapshot = await asyncio.to_thread(self._store.get_case, case_id)
