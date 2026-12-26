@@ -124,7 +124,7 @@ class ReviewProgressSyncTests(unittest.IsolatedAsyncioTestCase):
         await self.sync.poll_labeled_pull_requests_once()
         ticket = await self.store.get_active_ticket_by_pr(1, 77, 99)
         self.ticket_id = ticket.ticket_id
-        self.clock[0] = at(1)
+        self.clock[0] = at(1).replace(microsecond=350000)
         await self.coordinator.claim(
             self.ticket_id, self.mods.coordinator.TicketActor(101, True, False)
         )
@@ -190,7 +190,7 @@ class ReviewProgressSyncTests(unittest.IsolatedAsyncioTestCase):
         gh = self.mods.github_app
         self.client.bump_pr(title="Updated title", updated_at=at(6))
         await self.poll(7)
-        self.add_event("unassigned", 4, "u1")
+        self.add_event("unassigned", 1, "u1")
         self.client.timeline.append(
             gh.TimelineEvent("reviewed", gh.GitHubUser(802, "DevB"), at(5), "r1", "approved")
         )

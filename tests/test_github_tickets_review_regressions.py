@@ -1792,7 +1792,7 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
             with isolated_githubtickets_modules(Path(tmp)) as mods:
                 gh = mods.github_app
                 store, client, _coordinator, sync, _support, _clock = await self._make_env(
-                    mods, Path(tmp), now
+                    mods, Path(tmp), now + timedelta(milliseconds=350)
                 )
                 try:
                     client.timeline.append(
@@ -1845,16 +1845,21 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                 client.timeline.extend(
                     gh.TimelineEvent("committed", None, now, f"push-{i}") for i in range(99)
                 )
-                client.timeline.extend((
-                    gh.TimelineEvent("reviewed", gh.GitHubUser(801, "DevA"), now, "r1", "commented"),
-                    gh.TimelineEvent("reviewed", gh.GitHubUser(802, "DevB"), now, "r2", "commented"),
-                ))
+                client.timeline.append(
+                    gh.TimelineEvent("reviewed", gh.GitHubUser(801, "DevA"), now, "r1", "commented")
+                )
+                client.timeline.extend(
+                    gh.TimelineEvent("reviewed", gh.GitHubUser(802, "DevB"), now, f"r2-{i}", "commented")
+                    for i in range(201)
+                )
                 await sync.poll_labeled_pull_requests_once()
                 self.assertEqual(len(attempts), 2)
                 await sync.poll_active_tickets_once()
                 await sync.poll_active_tickets_once()
                 self.assertEqual(attempts[2:], [attempts[0]])
-                self.assertEqual((await store.get_pr_sync_state(1, 77, 99)).timeline_page, 2)
+                state = await store.get_pr_sync_state(1, 77, 99)
+                self.assertEqual(state.timeline_page, 4)
+                self.assertLessEqual(len(state.notified_review_ids), 200)
             finally:
                 store.close()
 

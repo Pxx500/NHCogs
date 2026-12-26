@@ -378,6 +378,7 @@ class OperationalErrorReporter(SQLiteStore):
     async def mark_recovered(self, *, guild_id: int, fingerprint: str) -> bool:
         return await asyncio.to_thread(
             self._mark_recovered_sync,
+            departed=self._departures[guild_id],
             guild_id=guild_id,
             fingerprint=fingerprint,
             recovered_at=datetime.now(timezone.utc),
@@ -392,6 +393,7 @@ class OperationalErrorReporter(SQLiteStore):
     ) -> int:
         return await asyncio.to_thread(
             self._mark_action_recovered_sync,
+            departed=self._departures[guild_id],
             guild_id=guild_id,
             source=source,
             action=action,
@@ -440,11 +442,15 @@ class OperationalErrorReporter(SQLiteStore):
     def _mark_recovered_sync(
         self,
         *,
+        departed: threading.Event,
         guild_id: int,
         fingerprint: str,
         recovered_at: datetime,
     ) -> bool:
         with self._db.transaction() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if departed.is_set():
+                return False
             cursor = connection.execute(
                 """UPDATE operational_failures SET recovered_at = ?
                    WHERE guild_id = ? AND fingerprint = ? AND recovered_at IS NULL""",
@@ -455,12 +461,16 @@ class OperationalErrorReporter(SQLiteStore):
     def _mark_action_recovered_sync(
         self,
         *,
+        departed: threading.Event,
         guild_id: int,
         source: str,
         action: str,
         recovered_at: datetime,
     ) -> int:
         with self._db.transaction() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if departed.is_set():
+                return 0
             cursor = connection.execute(
                 """UPDATE operational_failures SET recovered_at = ?
                    WHERE guild_id = ? AND source = ? AND action = ?

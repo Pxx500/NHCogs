@@ -207,6 +207,41 @@ class OperationalSupportTests(unittest.IsolatedAsyncioTestCase):
             failures = db.execute("SELECT guild_id, occurrences FROM operational_failures").fetchall()
         self.assertCountEqual(failures, [(self.guild.id, 1), (other.id, 1)])
 
+    async def test_old_recovery_cannot_resolve_a_new_failure_after_rejoin(self):
+        await self.support.cog_load()
+        reporter = self.support.operational_errors
+        details = {"guild_id": self.guild.id, "source": "NHModeration", "action": "sync"}
+        loop = asyncio.get_running_loop()
+        submit = loop.run_in_executor
+        waiting = []
+        release = asyncio.Event()
+
+        def pause_worker(executor, callback, *args):
+            async def paused():
+                await release.wait()
+                return await submit(executor, callback, *args)
+
+            waiting.append(callback)
+            return asyncio.create_task(paused())
+
+        with mock.patch.object(reporter, "_publish_alert"):
+            failure = await reporter.report(**details, error=RuntimeError("failed"))
+            with mock.patch.object(loop, "run_in_executor", pause_worker):
+                recovery = asyncio.gather(
+                    reporter.mark_recovered(guild_id=self.guild.id, fingerprint=failure.fingerprint),
+                    reporter.mark_action_recovered(**details),
+                )
+                await asyncio.sleep(0)
+            self.assertEqual(len(waiting), 2)
+            try:
+                await self.support.on_guild_remove(self.guild)
+                await self.support.on_guild_join(self.guild)
+                await reporter.report(**details, error=RuntimeError("failed"))
+            finally:
+                release.set()
+            self.assertEqual(await recovery, [False, 0])
+            self.assertEqual(await reporter.active_count(self.guild.id), 1)
+
     def test_uses_the_existing_nhmisc_persistence_identity(self):
         module = sys.modules[nhmisc.OperationalSupport.__module__]
         with (

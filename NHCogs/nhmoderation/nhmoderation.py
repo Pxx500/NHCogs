@@ -353,7 +353,6 @@ class NHModeration(commands.Cog):
         self.history.imported_guilds.discard(guild.id)
         await self.reports.delete_guild(guild.id)
         self._mute_role_locks.pop(guild.id, None)
-        await self._operational_errors.delete_guild(guild.id, source="NHModeration")
         self.notices.forget_guild(guild.id)
         await self._update_gallery(guild.id, lambda _: GallerySettings())
         await self._clear_reaction_presets(guild.id)

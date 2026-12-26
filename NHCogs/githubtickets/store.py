@@ -5025,7 +5025,7 @@ class GitHubTicketsStore(SQLiteStore):
                     ),
                     state.last_head_sha,
                     json.dumps(
-                        list(state.notified_review_ids[-200:]), separators=(",", ":")
+                        list(state.notified_review_ids), separators=(",", ":")
                     ),
                     int(state.initial_reviews_checked),
                     json.dumps(

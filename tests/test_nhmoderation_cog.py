@@ -1649,7 +1649,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(subject._gateway_catchup_task)
             self.assertIsNone(subject._audit_invites_task)
 
-    async def test_shared_operational_errors_used_and_guild_scoped(self):
+    async def test_shared_reporting_owns_guild_error_cleanup(self):
         with loaded_nhmoderation() as module:
             support = _operational_support()
             subject = module.NHModeration(SimpleNamespace(wait_until_red_ready=asyncio.Event().wait), support)
@@ -1664,9 +1664,8 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
             await subject.cog_load()
             try:
                 await subject.on_guild_remove(SimpleNamespace(id=10))
-                support.operational_errors.delete_guild.assert_awaited_once_with(
-                    10, source="NHModeration"
-                )
+                subject.reports.delete_guild.assert_awaited_once_with(10)
+                support.operational_errors.delete_guild.assert_not_awaited()
             finally:
                 await subject.cog_unload()
 
