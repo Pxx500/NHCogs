@@ -208,7 +208,6 @@
   "send_ping_report.run_this_command_in_a_channel_hidden": "Run this command in a channel hidden from `@everyone`",
   "show_text_channel": "{label}: <#{channel_id}>",
   "show_text_channel.run_this_command_in_a_private_moderator": "Run this command in a private moderator channel",
-  "skipped_ping.already_pinged": "{login} (already pinged)",
   "skipped_ping.declined": "{login} (declined this ticket)",
   "skipped_ping.no_access": "{login} (no access to tickets)",
   "skipped_ping.opened_ticket": "{login} (opened this ticket)",

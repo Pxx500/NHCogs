@@ -25,6 +25,7 @@ from .github_app import (
 )
 from .models import (
     TICKET_LABEL,
+    CandidateHistory,
     GitHubOutboxItem,
     GitHubOutboxOperation,
     NextAction,
@@ -1079,7 +1080,7 @@ class GitHubSyncService:
             prev_notified_ids=pre_creation_review_ids,
         )
         await self._sync_conflicts(ticket, snapshot)
-        reported_reviewers, retry_requests = await self._report_skipped_requests(
+        reported_reviewers, retry_requests = await self._report_review_requests(
             ticket, snapshot, None
         )
         # A failed review can be on any page. Keep delivered IDs when replaying the timeline.
@@ -1436,7 +1437,7 @@ class GitHubSyncService:
                 sync_state=sync_state,
             )
 
-        reported_reviewers, retry_requests = await self._report_skipped_requests(
+        reported_reviewers, retry_requests = await self._report_review_requests(
             ticket, snapshot, sync_state
         )
         progress, retry_history = await self._advance_review_progress(
@@ -1656,15 +1657,15 @@ class GitHubSyncService:
             return False
         return True
 
-    async def _report_skipped_requests(
+    async def _report_review_requests(
         self,
         ticket: Ticket,
         snapshot: PullRequestSnapshot | None,
         sync_state: PullRequestSyncState | None,
     ) -> tuple[tuple[tuple[int, str], ...], bool]:
-        """Report new review requests that ping nobody.
+        """Post new review requests that ticket routing does not ping for.
 
-        Returns the reviewers to remember and whether some reports must be retried.
+        Returns the reviewers to remember and whether some messages must be retried.
         """
         known = sync_state.requested_reviewers if sync_state is not None else ()
         if snapshot is None:
@@ -1677,23 +1678,22 @@ class GitHubSyncService:
         for user_id, login in requested:
             if user_id in known_ids:
                 continue
-            reason = await self._skipped_request_reason(ticket, GitHubUser(user_id, login))
-            if reason is None:
+            message = await self._review_request_message(
+                ticket, GitHubUser(user_id, login), first_sync=first_sync
+            )
+            if message is None:
                 continue
-            skipped = SkippedPing(login, reason)
+            target, content = message
             if not await self._deliver_activity_ping(
-                ticket,
-                target=skipped,
-                content=pr_review_request_notification(skipped),
-                action="report review request",
+                ticket, target=target, content=content, action="report review request"
             ):
                 failed_ids.add(user_id)
         return tuple(user for user in requested if user[0] not in failed_ids), bool(failed_ids)
 
-    async def _skipped_request_reason(
-        self, ticket: Ticket, user: GitHubUser
-    ) -> SkippedPingReason | None:
-        """Return why a requested reviewer gets no ping, or None if no report is needed."""
+    async def _review_request_message(
+        self, ticket: Ticket, user: GitHubUser, *, first_sync: bool
+    ) -> tuple[int | SkippedPing, str] | None:
+        """Return the target and text for a new request, or None if no message is needed."""
         if _is_pr_author(
             user,
             github_author_id=ticket.github_author_id,
@@ -1703,41 +1703,55 @@ class GitHubSyncService:
         profile = await self._store.find_profile_by_github_user(
             ticket.guild_id, github_user_id=user.user_id, github_login=user.login
         )
+        reason: SkippedPingReason | None
         if profile is None:
-            return SkippedPingReason.UNKNOWN_USER
-        expected_ids = [
-            ticket.assignee_id, ticket.current_target_id, ticket.pending_target_id
-        ]
-        if ticket.state is TicketState.OPEN and ticket.next_action is NextAction.DIRECT_PING:
-            expected_ids.append(
-                ticket.github_direct_target_id
-                if ticket.github_direct_target_id is not None
-                else ticket.direct_target_id
-            )
-        if profile.user_id in expected_ids:
+            reason = SkippedPingReason.UNKNOWN_USER
+        elif self._is_handled_by_routing(ticket, profile.user_id):
             return None
-        if not self._is_eligible_member(ticket.guild_id, profile.user_id):
-            return SkippedPingReason.NO_ACCESS
-        return await self._skipped_member_reason(ticket, profile.user_id)
+        elif not self._is_eligible_member(ticket.guild_id, profile.user_id):
+            reason = SkippedPingReason.NO_ACCESS
+        elif ticket.state is TicketState.CLAIMED:
+            reason = SkippedPingReason.TICKET_CLAIMED
+        elif profile.user_id == ticket.author_id:
+            reason = SkippedPingReason.OPENED_TICKET
+        else:
+            (history,) = await self._store.candidate_history(
+                ticket.ticket_id, (profile.user_id,)
+            )
+            if history.was_pinged and not (history.declined or history.unassigned):
+                # Routing pings each person once per ticket, so a repeated request is pinged here
+                target = None if first_sync else _push_ping_target(profile)
+                if target is None:
+                    return None
+                return target, pr_rereview_activity_notification(target, url=ticket.pr_url)
+            reason = self._routing_skip_reason(ticket, history)
+        if reason is None:
+            return None
+        skipped = SkippedPing(user.login, reason)
+        return skipped, pr_review_request_notification(skipped)
 
-    async def _skipped_member_reason(
-        self, ticket: Ticket, user_id: int
+    @staticmethod
+    def _routing_skip_reason(
+        ticket: Ticket, history: CandidateHistory
     ) -> SkippedPingReason | None:
-        if ticket.state is TicketState.CLAIMED:
-            return SkippedPingReason.TICKET_CLAIMED
-        if user_id == ticket.author_id:
-            return SkippedPingReason.OPENED_TICKET
         if ticket.routing_mode not in (RoutingMode.AUTOMATIC, RoutingMode.DIRECT_AUTOMATIC):
             return SkippedPingReason.TICKET_PINGS_DISABLED
-        reason = None
-        for history in await self._store.candidate_history(ticket.ticket_id, (user_id,)):
-            if history.declined:
-                reason = SkippedPingReason.DECLINED
-            elif history.unassigned:
-                reason = SkippedPingReason.UNASSIGNED
-            elif history.was_pinged or history.timed_out:
-                reason = SkippedPingReason.ALREADY_PINGED
-        return reason
+        if history.declined:
+            return SkippedPingReason.DECLINED
+        if history.unassigned:
+            return SkippedPingReason.UNASSIGNED
+        return None
+
+    @staticmethod
+    def _is_handled_by_routing(ticket: Ticket, user_id: int) -> bool:
+        """Whether this reviewer holds the ticket or has a ping on the way."""
+        if user_id in (ticket.assignee_id, ticket.pending_target_id):
+            return True
+        if ticket.state is not TicketState.OPEN or ticket.next_action is not NextAction.DIRECT_PING:
+            return False
+        if ticket.github_direct_target_id is not None:
+            return user_id == ticket.github_direct_target_id
+        return user_id == ticket.direct_target_id
 
     async def _notify_pr_reviews(
         self,
