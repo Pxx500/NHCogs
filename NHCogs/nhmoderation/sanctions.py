@@ -33,6 +33,7 @@ ACTION_WINDOW = 30
 CLOCK_SKEW = 2
 UNKNOWN_BAN = 10026
 UNKNOWN_MEMBER = 10007
+NOT_IN_VOICE = 40032
 MAX_AUDIT_REASON = 512
 MAX_POINTS = (1 << 63) - 1
 
@@ -101,6 +102,10 @@ class SanctionUnconfirmed(commands.UserFeedbackCheckFailure):
     """Discord may have accepted the action."""
 
 
+class VoiceActionIncomplete(commands.UserFeedbackCheckFailure):
+    """The role and case are committed, but the live voice request failed."""
+
+
 class Sanctions:
     Unconfirmed = SanctionUnconfirmed
     Rejected = SanctionRejected
@@ -113,6 +118,8 @@ class Sanctions:
         self._wake = asyncio.Event()
         self._retry_after = {}
         self._voice_restore_after = {}
+        self._voice_releases = {}
+        self._release_retry_after = {}
         self._started_at = time()
 
     def enabled(self, guild_id):
@@ -159,7 +166,7 @@ class Sanctions:
             except Exception:
                 self._voice_restore_after[key] = time() + EXPIRY_INTERVAL
                 raise
-            await self._refresh_voice(member.guild, member)
+            await self._live_voice(member, "voicemute")
         self._voice_restore_after.pop(key, None)
 
     async def _retry_voice_restores(self):
@@ -267,6 +274,15 @@ class Sanctions:
         self._wake.set()
         if decision.action in (*BAN_SCOPE, "unban"):
             await self._refresh_bans(guild)
+        elif decision.action == "voiceunmute":
+            self._voice_releases[guild.id, decision.target_id] = number
+            await self._release_voice(guild, decision.target_id)
+        elif decision.action in ("voicemute", "voiceban"):
+            if decision.action == "voicemute":
+                self._forget_release((guild.id, decision.target_id))
+            member = guild.get_member(decision.target_id)
+            if reserved and member:
+                await self._live_voice(member, decision.action)
         return number
 
     async def _refresh_bans(self, guild):
@@ -428,27 +444,87 @@ class Sanctions:
             raise SanctionUnconfirmed(text("unconfirmed")) from error
         try:
             number = await self.commit(guild, decision, reserved=True)
+        except VoiceActionIncomplete:
+            raise
         except Exception as error:
             await self.cog._report_background_error(guild, "record accepted moderation action", error)
             raise SanctionUnconfirmed(text("unconfirmed")) from error
-        if decision.action in ("voicemute", "voiceunmute"):
-            await self._refresh_voice(guild, target)
         return number
 
-    async def _refresh_voice(self, guild, target):
-        # Discord can keep the previous Speak permission for a live voice connection
-        if not target.voice:
-            return
+    async def _live_voice(self, member, action):
+        async def change():
+            # Recheck after admission. The member could have left or switched channels.
+            voice = member.voice
+            if not voice or not isinstance(voice.channel, discord.VoiceChannel):
+                return False
+            if action == "voiceban":
+                await member.move_to(None, reason=mute_text("live.voiceban"))
+            elif voice.mute != (action == "voicemute"):
+                await member.edit(mute=action == "voicemute", reason=mute_text(f"live.{action}"))
+            return True
 
-        async def refresh():
-            voice = target.voice
-            if voice and isinstance(voice.channel, discord.VoiceChannel):
-                await target.move_to(voice.channel, reason=mute_text("refresh_voice"))
-
+        if not member.voice:
+            return False
         try:
-            await for_bot(self.cog.bot).run(Priority.ENFORCEMENT, refresh)
+            return await for_bot(self.cog.bot).run(Priority.ENFORCEMENT, change)
         except (discord.HTTPException, discord.RateLimited, aiohttp.ClientError, OSError, asyncio.TimeoutError) as error:
-            await self.cog._report_background_error(guild, "refresh voice permissions", error)
+            if getattr(error, "code", None) == NOT_IN_VOICE:
+                return False
+            await self.cog._report_background_error(member.guild, f"apply live {action}", error)
+            raise VoiceActionIncomplete(mute_text(f"partial.{action}")) from error
+
+    def forget_voice(self, *, guild_id=None, target_id=None):
+        for key in self._voice_releases.keys() | self._voice_restore_after.keys():
+            if key[0] == guild_id or key[1] == target_id:
+                self._forget_release(key)
+                self._voice_restore_after.pop(key, None)
+
+    def _forget_release(self, key):
+        self._voice_releases.pop(key, None)
+        self._release_retry_after.pop(key, None)
+
+    async def _release_voice(self, guild, target_id):
+        key = guild.id, target_id
+        member = guild.get_member(target_id)
+        self._release_retry_after.pop(key, None)
+        if not member:
+            return
+        try:
+            if await self._live_voice(member, "voiceunmute"):
+                number = self._voice_releases.get(key)
+                if number is not None:
+                    await asyncio.to_thread(self.ledger.finish_voice_release, *key, number)
+                    self._forget_release(key)
+        except VoiceActionIncomplete:
+            self._release_retry_after[key] = time() + RETRY_DELAY
+            raise
+
+    async def _retry_voice_releases(self):
+        for (guild_id, target_id), retry_at in tuple(self._release_retry_after.items()):
+            if retry_at <= time() and (guild := self.cog.bot.get_guild(guild_id)):
+                await self.resume_voice_release(guild, target_id)
+
+    async def resume_voice_release(self, guild, target_id):
+        key = guild.id, target_id
+        if key not in self._voice_releases or not self.enabled(guild.id) or guild.unavailable:
+            return
+        if await self.cog.bot.cog_disabled_in_guild(self.cog, guild):
+            return
+        async with self.lock(*key):
+            if key not in self._voice_releases:
+                return
+            try:
+                pending = await asyncio.to_thread(self.ledger.pending_voice_releases, *key)
+                if pending.get(target_id) != self._voice_releases[key]:
+                    self._forget_release(key)
+                    return
+                await self._release_voice(guild, target_id)
+            except VoiceActionIncomplete:
+                # The request failure was reported and the release remains pending.
+                return
+            except sqlite3.Error as error:
+                self._release_retry_after[key] = time() + RETRY_DELAY
+                await self.cog._report_background_error(guild, "release server mute", error)
 
     async def _commit_warnings(self, guild, decisions):
         if not self.enabled(guild.id):
@@ -596,6 +672,13 @@ class Sanctions:
     async def recover_returns(self, guild, action):
         if guild.unavailable or not self.enabled(guild.id) or await self.cog.bot.cog_disabled_in_guild(self.cog, guild):
             return
+        if action == "voicemute":
+            pending = await asyncio.to_thread(self.ledger.pending_voice_releases, guild.id)
+            for target_id, number in pending.items():
+                self._voice_releases.setdefault((guild.id, target_id), number)
+                member = guild.get_member(target_id)
+                if member and member.voice:
+                    await self.resume_voice_release(guild, target_id)
         for row in await asyncio.to_thread(self.ledger.active, guild.id, action):
             member = guild.get_member(row["target_id"])
             if not member or not (row["departed_at"] or row["restore_pending"]
@@ -634,10 +717,14 @@ class Sanctions:
                 try:
                     await self.expire(guild, row)
                     self._retry_after.pop(key, None)
+                except VoiceActionIncomplete:
+                    # Only the live operation remains. The deadline was already settled.
+                    self._retry_after.pop(key, None)
                 except Exception as error:
                     self._retry_after[key] = time() + RETRY_DELAY
                     await self.cog._report_background_error(guild, "expire moderation case", error)
             await self._retry_voice_restores()
+            await self._retry_voice_releases()
             try:
                 await asyncio.wait_for(self._wake.wait(), EXPIRY_INTERVAL)
             except asyncio.TimeoutError:

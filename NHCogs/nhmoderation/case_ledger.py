@@ -227,6 +227,13 @@ def _new_case(db, decision):
          decision.expires_at, decision.reason, decision.points,
          "completed" if decision.action == "kick" else "active", decision.role_id, decision.joined_at, decision.group_key),
     )
+    if decision.action == "voicemute":
+        # A previous release must never unmute a newer case on the next voice join.
+        db.execute(
+            """UPDATE moderation_cases SET restore_pending = 0 WHERE guild_id = ? AND target_id = ?
+               AND action = 'voicemute' AND status = 'lifted' AND restore_pending = 1""",
+            (guild, decision.target_id),
+        )
     db.execute("INSERT INTO moderation_case_numbers VALUES (?, ?, ?, 'original')", (guild, number, number))
     return number
 
@@ -243,7 +250,8 @@ def _change_case(db, decision):
     key = decision.guild_id, decision.case_number
     if decision.action in LIFTS and LIFTS[decision.action] == scope:
         db.execute(
-            """UPDATE moderation_cases SET status = 'lifted', ended_at = ?, revision = revision + 1
+            """UPDATE moderation_cases SET status = 'lifted', ended_at = ?, revision = revision + 1,
+                      restore_pending = (action = 'voicemute')
                WHERE guild_id = ? AND case_number = ?""", (decision.started_at, *key),
         )
     elif decision.action == "duration" and scope in ("ban", "smute", "voicemute", "timeout"):
@@ -636,6 +644,26 @@ class CaseLedger:
                        WHERE guild_id = ? AND source_kind = 'nhmoderation' AND source_key = ?""",
                     (actor_id, actor_id, reason, key[0], str(key[1])),
                 )
+
+    def pending_voice_releases(self, guild_id, target_id=None):
+        """A lifted voice mute may still need to restore speech when the member reconnects."""
+        query = """SELECT target_id, case_number FROM moderation_cases WHERE guild_id = ?
+                   AND action = 'voicemute' AND status = 'lifted' AND restore_pending = 1
+                   AND target_id IS NOT NULL"""
+        params = [guild_id]
+        if target_id is not None:
+            query += " AND target_id = ?"
+            params.append(target_id)
+        with self.database.connection() as db:
+            return dict(db.execute(query, params))
+
+    def finish_voice_release(self, guild_id, target_id, number):
+        with self.database.transaction() as db:
+            db.execute(
+                """UPDATE moderation_cases SET restore_pending = 0 WHERE guild_id = ?
+                   AND target_id = ? AND case_number = ? AND action = 'voicemute' AND status = 'lifted'""",
+                (guild_id, target_id, number),
+            )
 
     def member_presence(
         self, guild_id, target_id, joined, now, *, joined_at=None, role_ids=(), mute_role_id=None, channel_id=None,
