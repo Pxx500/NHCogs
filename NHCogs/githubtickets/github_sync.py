@@ -1799,9 +1799,10 @@ class GitHubSyncService:
             current = await self._store.get_ticket(ticket.ticket_id)
             if current is None or current.state not in (TicketState.OPEN, TicketState.CLAIMED):
                 break
+            user = GitHubUser(user_id, login)
             message = await self._review_request_message(
                 current,
-                GitHubUser(user_id, login),
+                user,
                 synced_ticket=ticket,
                 first_sync=first_sync,
             )
@@ -1814,7 +1815,7 @@ class GitHubSyncService:
                 failed_ids.add(user_id)
             elif isinstance(target, int):
                 await self._store.record_review_request_ping(
-                    ticket.ticket_id, target, self._clock()
+                    ticket.ticket_id, target, user, self._clock()
                 )
         return tuple(user for user in requested if user[0] not in failed_ids), bool(failed_ids)
 

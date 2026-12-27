@@ -1293,12 +1293,12 @@ class GitHubTicketsStore(SQLiteStore):
             )
 
     async def record_review_request_ping(
-        self, ticket_id: int, user_id: int, sent_at: datetime
+        self, ticket_id: int, user_id: int, github_user: GitHubUser, sent_at: datetime
     ) -> None:
         """Remember a ping sent outside routing, which has no response deadline."""
         async with self._lock:
             await asyncio.to_thread(
-                self._record_review_request_ping_sync, ticket_id, user_id, sent_at
+                self._record_review_request_ping_sync, ticket_id, user_id, github_user, sent_at
             )
 
     async def create_ticket(self, new_ticket: NewTicket) -> Ticket:
@@ -2790,6 +2790,20 @@ class GitHubTicketsStore(SQLiteStore):
                                 else None,
                             )
                         )
+
+        if github_user_id is not None or github_username:
+            # The PR cursor may have advanced while this account was unlinked.
+            connection.execute(
+                """
+                UPDATE ticket_reviewers SET review_history_read = 0
+                WHERE user_id = ? AND ticket_id IN (SELECT ticket_id FROM tickets WHERE guild_id = ?)
+                    AND NOT EXISTS (
+                        SELECT 1 FROM profiles WHERE guild_id = ? AND user_id = ?
+                            AND github_user_id IS ? AND github_username IS ? COLLATE NOCASE
+                    )
+                """,
+                (user_id, guild_id, guild_id, user_id, github_user_id, github_username),
+            )
 
         connection.execute(
             """
@@ -4315,13 +4329,12 @@ class GitHubTicketsStore(SQLiteStore):
                 (ticket_id, user_id, now),
             )
             if assigned:
-                # The assignee write and its review request can run in separate
-                # batches. A GitHub removal supersedes the queued request too.
+                # Both writes belong to this assignment, even after a profile change.
                 connection.execute(
                     """
                     DELETE FROM github_outbox
                     WHERE guild_id = ? AND repository_id = ? AND pr_number = ?
-                        AND actor_user_id = ? AND operation = 'request_reviewer'
+                        AND actor_user_id = ? AND operation IN ('add_assignee', 'request_reviewer')
                     """,
                     (row["guild_id"], row["repository_id"], row["pr_number"], user_id),
                 )
@@ -4570,10 +4583,17 @@ class GitHubTicketsStore(SQLiteStore):
         )
 
     def _record_review_request_ping_sync(
-        self, ticket_id: int, user_id: int, sent_at: datetime
+        self, ticket_id: int, user_id: int, github_user: GitHubUser, sent_at: datetime
     ) -> None:
         timestamp = _serialize_datetime(sent_at)
         with self._db.connection() as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT guild_id FROM tickets WHERE ticket_id = ? AND state IN ('open', 'claimed')",
+                (ticket_id,),
+            ).fetchone()
+            if row is None or self._reviewer_profile(connection, row["guild_id"], user_id, github_user) is None:
+                return
             connection.execute(
                 """
                 UPDATE tickets SET ping_count = ping_count + 1

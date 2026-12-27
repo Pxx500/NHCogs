@@ -191,6 +191,23 @@ class ReviewProgressSyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await self.store.get_profile(1, 102))
         self.assertNotIn(self.ticket_id, await self.store.user_reference_ticket_ids(102))
 
+    async def test_ping_delivery_erasure_cannot_restore_user_history(self):
+        await self.request((802, "DevB"))
+        before = await self.store.get_ticket(self.ticket_id)
+        send = self.sync._send_activity_ping
+
+        async def erase(thread_id, target, content):
+            await send(thread_id, target, content)
+            await self.coordinator.redact_user(target, updated_at=at(2))
+
+        self.sync._send_activity_ping = erase
+        await self.poll(3)
+        self.assertEqual([uid for uid, _ in self.pings], [102])
+        self.assertIsNone(await self.store.get_profile(1, 102))
+        self.assertNotIn(self.ticket_id, await self.store.user_reference_ticket_ids(102))
+        self.assertEqual(await self.store.list_pings(self.ticket_id), ())
+        self.assertEqual((await self.store.get_ticket(self.ticket_id)).ping_count, before.ping_count)
+
     async def test_erasure_between_resolution_and_assignment(self):
         self.client.bump_pr(assignees=(*self.client.snapshot.assignees,
                                        self.mods.github_app.GitHubUser(802, "DevB")))
@@ -219,6 +236,38 @@ class ReviewProgressSyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse((await self.coordinator.unassign(self.ticket_id, actor)).success)
         await self.sync.drain_outbox_once()
         self.assertNotIn(("remove_assignee", "Other"), self.client.calls)
+
+    async def test_cancel_pending_add_after_clear_or_change(self):
+        actor = self.mods.coordinator.TicketActor(102, True, False)
+        for action in ("clear", "change"):
+            with self.subTest(action=action):
+                self.client.calls.clear()
+                await self.set_push_pings(True, 102)
+                self.assertTrue((await self.coordinator.claim(self.ticket_id, actor)).success)
+                if action == "clear":
+                    await self.store.delete_profile(1, 102)
+                else:
+                    await self._relink()
+                self.assertTrue((await self.coordinator.unassign(self.ticket_id, actor)).success)
+                await self.sync.drain_outbox_once()
+                self.assertNotIn(("add_assignee", "DevB"), self.client.calls)
+                self.assertNotIn(("request_reviewer", "DevB"), self.client.calls)
+                self.assertNotIn(("remove_assignee", "Other"), self.client.calls)
+
+    async def test_reconnect_reads_reviews_missed_while_unlinked(self):
+        await self.join_second()
+        self._second_event("reviewed", 4, "approval", "approved")
+        await self.poll(4)
+        self.assertEqual((await self.store.get_ticket(self.ticket_id)).reviewer(102).progress.status.value,
+                         "approved")
+        await self.store.delete_profile(1, 102)
+        self._second_event("reviewed", 5, "changes", "changes_requested")
+        await self.poll(6)
+        await self.set_push_pings(True, 102)
+        await self.poll(7)
+        current = await self.store.get_ticket(self.ticket_id)
+        self.assertEqual(current.overall_reviewer.progress.status.value, "changes_requested")
+        self.assertEqual(current.reviewer(102).progress.since, at(5))
 
     async def test_relink_does_not_transfer_assignment_progress_or_cleanup(self):
         actor = await self.join_second()
