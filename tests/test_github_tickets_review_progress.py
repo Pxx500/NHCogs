@@ -1054,27 +1054,36 @@ class ReviewProgressSyncTests(unittest.IsolatedAsyncioTestCase):
             await self.poll(minute)
         self.assertEqual(edits, [])
 
-    @staticmethod
-    def _restore_single_reviewer_schema(connection):
-        connection.execute("ALTER TABLE tickets ADD COLUMN assignee_id INTEGER")
-        connection.execute("UPDATE tickets SET assignee_id = 101 WHERE state = 'claimed'")
-        connection.execute("CREATE INDEX idx_ticket_assignee ON tickets (guild_id, assignee_id)")
-        connection.execute("DROP TABLE ticket_reviewers")
-        connection.execute("DROP TABLE ticket_review_requests")
+    def _restore_single_reviewer_schema(self, version):
+        self.store.close()
+        with closing(sqlite3.connect(self.path / "tickets.sqlite")) as current, closing(
+            sqlite3.connect(":memory:")
+        ) as earlier:
+            earlier.row_factory = sqlite3.Row
+            earlier.execute("PRAGMA foreign_keys = ON")
+            self.mods.store.apply_migrations(
+                earlier, self.mods.store.MIGRATIONS[:version], label="test"
+            )
+            for table in ("profiles", "github_teams", "github_team_members", "github_pr_sync",
+                          "tickets", "ticket_teams"):
+                names = [row[1] for row in current.execute(f"PRAGMA table_info({table})")]
+                columns = [row[1] for row in earlier.execute(f"PRAGMA table_info({table})")
+                           if row[1] in names]
+                fields = ", ".join(columns)
+                earlier.executemany(
+                    f"INSERT INTO {table} ({fields}) VALUES ({', '.join('?' for _ in columns)})",
+                    current.execute(f"SELECT {fields} FROM {table}"),
+                )
+            earlier.execute("UPDATE tickets SET assignee_id = 101 WHERE state = 'claimed'")
+            earlier.commit()
+            earlier.backup(current)
 
     async def test_upgrade_finds_the_status_of_tickets_claimed_earlier(self):
         self.add_event("reviewed", 3, "r0", review_state="commented")
         self.add_event("review_requested", 4, "q1")
         self.add_event("reviewed", 5, "r1", review_state="approved")
         await self.poll(5)
-        self.store.close()
-        path = self.path / "tickets.sqlite"
-        with closing(sqlite3.connect(path)) as connection:
-            self._restore_single_reviewer_schema(connection)
-            for column in ("review_status_at", "has_conflicts", "conflict_merge_at"):
-                connection.execute(f"ALTER TABLE tickets DROP COLUMN {column}")
-            connection.execute("PRAGMA user_version = 7")
-            connection.commit()
+        self._restore_single_reviewer_schema(7)
         self.store.open()
         await self.store.initialize()
         self.assertEqual(await self.store.due_ticket_ids(at(6)), (self.ticket_id,))
@@ -1085,15 +1094,7 @@ class ReviewProgressSyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.pings, [])
 
     async def test_upgrade_rereads_pull_requests_that_already_conflict(self):
-        self.store.close()
-        with closing(sqlite3.connect(self.path / "tickets.sqlite")) as connection:
-            self._restore_single_reviewer_schema(connection)
-            connection.execute("ALTER TABLE tickets DROP COLUMN review_status_at")
-            self.mods.store._add_review_progress_v8(connection)
-            connection.execute("ALTER TABLE tickets DROP COLUMN has_conflicts")
-            connection.execute("ALTER TABLE tickets DROP COLUMN conflict_merge_at")
-            connection.execute("PRAGMA user_version = 8")
-            connection.commit()
+        self._restore_single_reviewer_schema(8)
         # The conflict alone does not change what the timeline request returns
         self.client.snapshot = replace(self.client.snapshot, mergeable=False)
         self.store.open()
