@@ -114,11 +114,11 @@ class TicketMinimizationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(ticket.github_author_login)
         self.assertEqual(ticket.routing_mode, models.RoutingMode.NONE)
         self.assertEqual(ticket.team_ids, ())
+        self.assertEqual((ticket.assigned, ticket.review_requests), ((), ()))
         self.assertEqual(ticket.ping_count, 0)
         for value in (
             ticket.direct_target_id,
             ticket.current_target_id,
-            ticket.assignee_id,
             ticket.pending_target_id,
             ticket.pending_ping_reserved_at,
             ticket.pending_response_deadline,

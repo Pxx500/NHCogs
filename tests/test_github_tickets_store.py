@@ -81,6 +81,100 @@ class GitHubTicketsStoreTests(unittest.IsolatedAsyncioTestCase):
         ):
             await self.store.initialize()
 
+    async def test_v9_reviewers_migration_preserves_progress_outbox_and_cursor(self):
+        stamp = self.now.isoformat()
+        later = (self.now + timedelta(minutes=5)).isoformat()
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.row_factory = sqlite3.Row
+            for migration in store_module.MIGRATIONS[:9]:
+                migration(db)
+            db.execute("PRAGMA user_version = 9")
+            for state in ("open", "claimed", "finishing"):
+                db.execute(
+                    """
+                    INSERT INTO tickets (public_token, guild_id, channel_id, pr_title, pr_url,
+                        team_display, routing_mode, state, created_at, updated_at, review_status_at)
+                    VALUES (?, 10, 20, '', '', '', 'none', ?, ?, ?, ?)
+                    """,
+                    (state, state, stamp, stamp, later),
+                )
+            db.execute(
+                """
+                UPDATE tickets SET assignee_id = 101, review_status = 'rereview_requested',
+                    review_history_read = 1, rereview_ping_pending = 1, review_event_id = 'e',
+                    commits_pushed_at = ?, conflict_merge_at = ? WHERE state = 'claimed'
+                """,
+                (later, stamp),
+            )
+            db.execute(
+                """
+                INSERT INTO github_pr_sync (guild_id, repository_id, pr_number, updated_at,
+                    pr_etag, requested_reviewers) VALUES (10, 1, 1, ?, 'old', '[[801,"dev"]]')
+                """,
+                (stamp,),
+            )
+            for status in ("pending", "failed"):
+                db.execute(
+                    """
+                    INSERT INTO github_outbox (guild_id, repository_id, pr_number, repository_full_name,
+                        operation, payload, status, attempts, next_attempt_at, created_at, updated_at)
+                    VALUES (10, 1, 1, 'a/b', 'add_assignee', '"dev"', ?, 3, ?, ?, ?)
+                    """,
+                    (status, stamp, stamp, stamp),
+                )
+        await self.store.initialize()
+        opened, claimed, finishing = [await self.store.get_ticket(i) for i in (1, 2, 3)]
+        self.assertEqual(opened.status_since.isoformat(), later)
+        self.assertFalse(opened.assigned or finishing.assigned)
+        self.assertEqual(claimed.conflict_merge_at, self.now)
+        reviewer, = claimed.assigned
+        self.assertEqual((reviewer.user_id, reviewer.assigned_at), (101, self.now))
+        self.assertEqual(
+            reviewer.progress,
+            models.ReviewProgress(
+                models.ReviewStatus.REREVIEW_REQUESTED, datetime.fromisoformat(later),
+                "e", datetime.fromisoformat(later), True, True,
+            ),
+        )
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 10)
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+            self.assertFalse({"review_status", "assignee_id"} & {
+                row[1] for row in db.execute("PRAGMA table_info(tickets)")
+            })
+            self.assertEqual(
+                db.execute("SELECT transition_version, projection_sync_at FROM tickets ORDER BY ticket_id").fetchall(),
+                [(1, stamp), (1, stamp), (0, None)],
+            )
+            self.assertEqual(
+                db.execute("SELECT outbox_id, status, attempts FROM github_outbox ORDER BY outbox_id").fetchall(),
+                [(1, "pending", 3), (2, "failed", 3)],
+            )
+            self.assertEqual(
+                db.execute("SELECT pr_etag, requested_reviewers FROM github_pr_sync").fetchone(),
+                (None, '[[801,"dev"]]'),
+            )
+
+    async def test_redact_reviewers_reopens_only_after_last_assignment(self):
+        await self.store.initialize()
+        ticket_id = (await self._create_open_ticket()).ticket_id
+        for uid in (301, 302):
+            await self.store.claim(ticket_id, uid, self.now, self.now)
+        await self.store.save_profile(
+            guild_id=10, user_id=303, github_user_id=803, github_username="dev",
+            automatic_pings=True, updated_at=self.now,
+        )
+        await self.store.sync_review_requests(ticket_id, {301: self.now, 303: self.now}, self.now)
+        for uid, state in ((301, "claimed"), (303, "claimed"), (302, "open")):
+            self.assertIn(ticket_id, await self.store.user_reference_ticket_ids(uid))
+            changed, = await self.store.redact_user(
+                uid, protection_until_by_guild={10: self.now}, updated_at=self.now
+            )
+            self.assertEqual(changed.state.value, state)
+            self.assertIsNone(changed.reviewer(uid))
+            self.assertIsNone(changed.request(uid))
+            self.assertNotIn(ticket_id, await self.store.user_reference_ticket_ids(uid))
+
     async def test_empty_profile_is_canonicalized_to_no_row(self):
         await self.store.initialize()
         saved = await self.store.save_profile(
@@ -335,7 +429,7 @@ class GitHubTicketsStoreTests(unittest.IsolatedAsyncioTestCase):
         )
         await self.store.claim(target.ticket_id, 104, self.now, self.now)
         await self.store.unassign(
-            target.ticket_id,
+            target.ticket_id, 104,
             protection_until=self.now,
             next_action=None,
             next_action_at=None,
@@ -445,7 +539,7 @@ class GitHubTicketsStoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tuple(p.user_id for p in results), (100, 200, 300, 400))
         self.assertEqual(await self.store.search_profiles_by_github_username(10, "   "), ())
 
-    async def test_concurrent_claims_have_exactly_one_winner(self):
+    async def test_concurrent_claims_keep_both_reviewers(self):
         await self.store.initialize()
         ticket = await self._create_open_ticket()
         other_store = store_module.GitHubTicketsStore(self.path)
@@ -457,10 +551,10 @@ class GitHubTicketsStoreTests(unittest.IsolatedAsyncioTestCase):
             other_store.claim(ticket.ticket_id, 102, self.now, self.now),
         )
 
-        self.assertEqual(sum((first, second)), 1)
+        self.assertTrue(first and second)
         reloaded = await self.store.get_ticket(ticket.ticket_id)
         self.assertEqual(reloaded.state, models.TicketState.CLAIMED)
-        self.assertIn(reloaded.assignee_id, (101, 102))
+        self.assertEqual([r.user_id for r in reloaded.assigned], [101, 102])
 
     async def test_pending_deadline_rebase_preserves_recovery_marker_and_checks_target(self):
         await self.store.initialize()
@@ -503,7 +597,7 @@ class GitHubTicketsStoreTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(await self.store.claim(first.ticket_id, 301, self.now, self.now))
         former_assignee = await self.store.unassign(
-            first.ticket_id,
+            first.ticket_id, 301,
             protection_until=self.now,
             next_action=None,
             next_action_at=None,
