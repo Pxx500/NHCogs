@@ -8,6 +8,7 @@ from pathlib import Path
 from NHCogs.settings_store import SettingsNamespace, SettingsStore
 
 from .case_import import RedSnapshot, snapshot_id
+from .models import ROLE_SANCTIONS
 from .removal_commands import DEFAULT_BAN_DAYS, MAX_BAN_DAYS
 
 CUTOVER_MARKER = "red_moderation_cutover_snapshot"
@@ -72,9 +73,9 @@ class SettingsCutover:
             if configured_channel is not None and configured_channel != verified_channel:
                 raise ValueError("The verified channel differs from the current NHModeration transparency channel")
             payload["transparency_channel_id"] = verified_channel
-        mute_role = payload.get("mute_role_id")
-        if mute_role is not None and mute_role == payload.get("voice_role_id"):
-            raise ValueError("The mute and voice mute roles must be different")
+        roles = [payload[spec.setting] for spec in ROLE_SANCTIONS.values() if payload.get(spec.setting)]
+        if len(roles) != len(set(roles)):
+            raise ValueError("Moderation roles must be different")
         return cls(namespace, snapshot.guild_id, snapshot.digest, payload)
 
     async def apply(self) -> bool:

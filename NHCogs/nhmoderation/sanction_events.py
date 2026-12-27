@@ -13,12 +13,12 @@ from uuid import uuid4
 import discord
 
 from .audit import AUDIT_RECENCY, audit_entry_matches, member_role_delta, role_entry_delta
+from .models import ROLE_SANCTIONS
 
 _MEMBER_LIMIT = 1024
 _EVENT_LIMIT = 32
 _LOCK_STRIPES = 64
 _WINDOW = AUDIT_RECENCY.total_seconds()
-_ROLE_GRANTS = {"smute", "voiceban"}
 
 
 def _active_timeout(deadline: datetime | None, received_at: float) -> float | None:
@@ -51,7 +51,7 @@ class _Observation:
             return False
         if self.role_delta is not None:
             audited = role_entry_delta(entry)
-            direction = "added" if self.action.name in _ROLE_GRANTS else "removed"
+            direction = "added" if self.action.name in ROLE_SANCTIONS else "removed"
             return self.action.role_id in audited[direction] and all(
                 roles.issubset(self.role_delta[change]) for change, roles in audited.items()
             )
@@ -155,23 +155,23 @@ class SanctionEvents:
 
     async def _roles(self, guild, target_id, received_at, delta) -> None:
         config = self.cog.config.guild(guild)
-        mute_role_id = await config.get_raw("mute_role_id", default=None)
-        voice_role_id = await config.get_raw("voice_role_id", default=None)
+        actions = []
         removed = delta["removed"]
-        mute_removed = await self._removed_role(guild.id, target_id, "smute", mute_role_id, removed)
-        voice_removed = await self._removed_role(guild.id, target_id, "voiceban", voice_role_id, removed)
-        actions = tuple(
-            _Action(name, role_id=role_id) for name, direction, role_id in (
-                ("smute", "added", mute_role_id), ("sunmute", "removed", mute_removed),
-                ("voiceban", "added", voice_role_id), ("voiceunban", "removed", voice_removed),
-            ) if role_id in delta[direction]
-        )
+        # A previous role can still be active after a configuration change
+        current = await self.sanctions.active_role_ids(guild.id, target_id) if removed else {}
+        for name, sanction in ROLE_SANCTIONS.items():
+            role_id = await config.get_raw(sanction.setting, default=None)
+            if role_id in delta["added"]:
+                actions.append(_Action(name, role_id=role_id))
+            previous = current.get(name, role_id)
+            if previous in removed:
+                actions.append(_Action(sanction.lift, role_id=previous))
         if not actions:
             return
         restoring = self._state(guild.id, target_id).restoring_roles
         for action in actions:
             deadline = restoring.pop(action.role_id, None)
-            restore = deadline is not None and received_at <= deadline and action.name in _ROLE_GRANTS
+            restore = deadline is not None and received_at <= deadline and action.name in ROLE_SANCTIONS
             await self._record(
                 guild, target_id,
                 _Observation(
@@ -179,12 +179,6 @@ class SanctionEvents:
                     role_delta=delta, sticky_restore=restore,
                 ),
             )
-
-    async def _removed_role(self, guild_id, target_id, action, configured_id, removed) -> int | None:
-        if not removed or configured_id in removed:
-            return configured_id
-        current = await self.sanctions.active_case(guild_id, target_id, action)
-        return current["role_id"] if current else None
 
     async def _timeout(self, guild, target_id, received_at, before, after) -> None:
         action = _Action("timeout" if after is not None else "untimeout", expires_at=after)

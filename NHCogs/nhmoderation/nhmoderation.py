@@ -42,7 +42,7 @@ from ..operational_support import stored_user_id
 from ..ranked_donut_chart import render_ranked_donut_chart
 from ..role_hierarchy import require_role_below_member
 from ..settings_store import GallerySettings, ReactionPresetSettings, resolve_settings_store
-from . import case_messages, mute_commands, profiles, reaction_review, removal_commands
+from . import case_messages, mute_commands, mute_roles, profiles, reaction_review, removal_commands
 from . import cleanup as cleanup_operations
 from .audit import (
     BOT_EVENTS,
@@ -58,8 +58,7 @@ from .cleanup_inputs import RawMessageId, parse_after_arguments, parse_before_ar
 from .command_inputs import parse_banchart_arguments
 from .history import CASE_FILTERS, NHModerationHistory
 from .history_export import write_archive
-from .models import BanChartQuery, ModerationObservation
-from .mute_roles import sync_mute_overwrites
+from .models import ROLE_SANCTIONS, BanChartQuery, ModerationObservation
 from .notices import MAX_NOTICE_LENGTH, ChannelNotices, NoticePreview, require_notice_permissions
 from .profile_store import ProfileStore
 from .reactions import (
@@ -86,7 +85,7 @@ SQLITE_INTEGER_BITS = 63
 MAX_MENTION_LENGTH = 24
 CASE_COMMANDS = {
     "case", "read", "delcase", "reason", "warn", "warnflags", "masswarn", "unwarn", "mywarnings", "duration",
-    "mute", "unmute", "voiceban", "voiceunban", "mutes", "userinfo", "names",
+    "mute", "unmute", "voicemute", "voiceunmute", "voiceban", "voiceunban", "mutes", "userinfo", "names",
     *removal_commands.REMOVAL_COMMANDS,
 }
 UNKNOWN_EMOJI_ERROR = 10014
@@ -175,8 +174,8 @@ class NHModeration(commands.Cog):
                 "message_filter_groups": None,
                 "transparency_channel_id": None,
                 "report_channel_id": None,
-                "mute_role_id": None,
-                "voice_role_id": None,
+                **{spec.setting: None for spec in ROLE_SANCTIONS.values()},
+                "shadowban_exceptions": [],
                 "mute_duration_seconds": mute_commands.DEFAULT_MUTE_DURATION_SECONDS,
                 **removal_commands.SETTING_DEFAULTS,
                 "audit_events": {},
@@ -364,6 +363,10 @@ class NHModeration(commands.Cog):
     @commands.Cog.listener()
     async def on_guild_channel_delete(self, channel: discord.abc.GuildChannel) -> None:
         await self.notices.clear(channel, deleted=True)
+        if channel.id in await self.config.guild(channel.guild).shadowban_exceptions():
+            async with self.config.guild(channel.guild).shadowban_exceptions() as ids:
+                if channel.id in ids:
+                    ids.remove(channel.id)
         await self._set_gallery_channel(channel.guild, channel.id, enabled=False)
         await self._update_reactions(channel.guild.id, lambda settings: replace(
             settings,
@@ -577,7 +580,10 @@ class NHModeration(commands.Cog):
 
     @commands.Cog.listener("on_member_join")
     async def on_case_member_join(self, member: discord.Member) -> None:
-        await self.sanctions.presence(member, joined=True)
+        try:
+            await self.sanctions.presence(member, joined=True)
+        except Exception as error:
+            await self._report_background_error(member.guild, "restore moderation roles", error)
 
     @commands.Cog.listener("on_member_remove")
     async def on_case_member_remove(self, member: discord.Member) -> None:
@@ -610,6 +616,35 @@ class NHModeration(commands.Cog):
     @commands.Cog.listener("on_guild_role_delete")
     async def on_audit_role_delete(self, role: discord.Role) -> None:
         await self.audit.role("delete", role)
+
+    @commands.Cog.listener("on_guild_channel_create")
+    async def protect_new_channel(self, channel: discord.abc.GuildChannel) -> None:
+        await self._maintain_roles(channel.guild, channel)
+
+    @commands.Cog.listener("on_cog_add")
+    async def on_joinwatch_loaded(self, cog) -> None:
+        if cog.qualified_name == "Honeypot" and self.bot.is_ready():
+            for guild in approved_guilds(self.bot):
+                await self.refresh_shadowban(guild)
+
+    @commands.Cog.listener("on_guild_available")
+    async def on_moderation_guild_available(self, guild: discord.Guild) -> None:
+        if self.bot.is_ready():
+            await self._maintain_roles(guild)
+
+    async def refresh_shadowban(self, guild) -> None:
+        """Apply changes to the JoinWatch role or the CAPTCHA destination."""
+        await self._maintain_roles(guild, shadow_only=True)
+
+    async def _maintain_roles(self, guild, channel=None, *, shadow_only=False) -> None:
+        try:
+            if channel is None:
+                async with self._mute_role_locks.setdefault(guild.id, asyncio.Lock()):
+                    await mute_roles.maintain(self, guild, shadow_only=shadow_only)
+            else:
+                await mute_roles.maintain(self, guild, channel)
+        except Exception as error:
+            await self._report_background_error(guild, "maintain moderation permissions", error)
 
     @commands.Cog.listener("on_guild_channel_create")
     async def on_audit_channel_create(self, channel: discord.abc.GuildChannel) -> None:
@@ -796,6 +831,7 @@ class NHModeration(commands.Cog):
                     "nhmod reactions alert ",
                 ))
                 or command.qualified_name in CASE_COMMANDS
+                or command.qualified_name.startswith("nhmod shadowban ")
                 or command.qualified_name == "nhmod mute makerole"
             )
             and isinstance(error, commands.MissingRequiredArgument)
@@ -948,6 +984,7 @@ class NHModeration(commands.Cog):
                 await self._claim_sticky_roles(guild)
             except Exception as error:
                 await self._report_background_error(guild, "transfer sticky roles", error)
+            await self._maintain_roles(guild)
             try:
                 state = await self.history.status(guild.id)
                 if state.migration_state != "complete":
@@ -962,6 +999,7 @@ class NHModeration(commands.Cog):
     async def _debounced_gateway_catchup(self) -> None:
         await asyncio.sleep(5)
         for guild in approved_guilds(self.bot):
+            await self._maintain_roles(guild)
             try:
                 state = await self.history.status(guild.id)
                 if state.migration_state != "complete":
@@ -2474,6 +2512,26 @@ class NHModeration(commands.Cog):
     ) -> None:
         await self._execute_role_sanctions(ctx, [first, *additional], "sunmute", reason=reason or None)
 
+    @commands.command(name="voicemute", usage="<member> <duration> [reason]")
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("nhmoderation_mutes.help.voicemute")
+    async def voicemute(
+        self, ctx: commands.Context, member: mute_commands.MuteTarget, duration: str, *, reason: str = "",
+    ) -> None:
+        try:
+            expires_at = (datetime.now(timezone.utc) + mute_commands.parse_duration(duration)).timestamp()
+        except (ValueError, OverflowError, OSError) as error:
+            raise commands.BadArgument(mute_commands.text("invalid_duration")) from error
+        await self._execute_voice_sanction(ctx, member, "voicemute", reason, expires_at=expires_at)
+
+    @commands.command(name="voiceunmute", usage="<member> [reason]")
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("nhmoderation_mutes.help.voiceunmute")
+    async def voiceunmute(self, ctx: commands.Context, member: mute_commands.MuteTarget, *, reason: str = "") -> None:
+        await self._execute_voice_sanction(ctx, member, "voiceunmute", reason)
+
     @commands.command(name="voiceban", usage="<member> [reason]")
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
@@ -2488,11 +2546,11 @@ class NHModeration(commands.Cog):
     async def voiceunban(self, ctx: commands.Context, member: mute_commands.MuteTarget, *, reason: str = "") -> None:
         await self._execute_voice_sanction(ctx, member, "voiceunban", reason)
 
-    async def _execute_voice_sanction(self, ctx, member, action, reason) -> None:
+    async def _execute_voice_sanction(self, ctx, member, action, reason, *, expires_at=None) -> None:
         try:
             await self.sanctions.execute(
                 guild=ctx.guild, target=member, actor=ctx.author, action=action, reason=reason or None,
-                request_id=f"command:{ctx.message.id}:{member.id}",
+                expires_at=expires_at, request_id=f"command:{ctx.message.id}:{member.id}",
             )
         except commands.UserFeedbackCheckFailure as error:
             if channel_is_private(ctx.guild, ctx.channel):
@@ -2548,6 +2606,7 @@ class NHModeration(commands.Cog):
         fields = [
             (mute_commands.text("role"), self._mute_role_name(ctx.guild, await config.get_raw("mute_role_id", default=None))),
             (mute_commands.text("voice_role"), self._mute_role_name(ctx.guild, await config.get_raw("voice_role_id", default=None))),
+            (mute_commands.text("voice_mute_role"), self._mute_role_name(ctx.guild, await config.get_raw("voice_mute_role_id", default=None))),
             (mute_commands.text("duration"), mute_commands.duration_label(await config.get_raw(
                 "mute_duration_seconds", default=mute_commands.DEFAULT_MUTE_DURATION_SECONDS,
             ))),
@@ -2563,7 +2622,7 @@ class NHModeration(commands.Cog):
     @message_doc("nhmoderation_mutes.help.role")
     async def nhmod_mute_role(self, ctx: commands.Context, role: discord.Role | None = None) -> None:
         self._require_private_channel(ctx)
-        await self._mute_role_setting(ctx, "mute_role_id", "voice_role_id", "role", role)
+        await self._mute_role_setting(ctx, "mute_role_id", "role", role)
 
     @nhmod_mute.command(
         name="voicerole", usage="<role|clear>",
@@ -2577,7 +2636,21 @@ class NHModeration(commands.Cog):
         self, ctx: commands.Context, role: Literal["clear"] | discord.Role | None = None,
     ) -> None:
         self._require_private_channel(ctx)
-        await self._mute_role_setting(ctx, "voice_role_id", "mute_role_id", "voice_role", role)
+        await self._mute_role_setting(ctx, "voice_role_id", "voice_role", role)
+
+    @nhmod_mute.command(
+        name="voicemuterole", usage="<role|clear>",
+        extras={"read_usage": "", "read_help": mute_commands.text("help.read_voice_mute_role")},
+        ignore_extra=False,
+    )
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("nhmoderation_mutes.help.voice_mute_role")
+    async def nhmod_mute_voicemuterole(
+        self, ctx: commands.Context, role: Literal["clear"] | discord.Role | None = None,
+    ) -> None:
+        self._require_private_channel(ctx)
+        await self._mute_role_setting(ctx, "voice_mute_role_id", "voice_mute_role", role)
 
     @nhmod_mute.group(name="voicereplies", invoke_without_command=True)
     @commands.guild_only()
@@ -2600,12 +2673,14 @@ class NHModeration(commands.Cog):
     async def nhmod_mute_voicereplies_remove(self, ctx: commands.Context, number: int) -> None:
         await removal_commands.remove_reply(self, ctx, "voiceban", number)
 
-    async def sticky_role_ids(self, guild: discord.Guild) -> set[int]:
-        """Roles managed through moderation settings and restored by NHMisc."""
+    async def sticky_role_ids(self, guild: discord.Guild, *, for_restore: bool = False) -> set[int]:
+        """Reserve all moderation roles. Only untimed restores use NHMisc snapshots."""
         config = self.config.guild(guild)
-        mute = await config.get_raw("mute_role_id", default=None)
-        voice = await config.get_raw("voice_role_id", default=None)
-        return {role_id for role_id in (mute, voice) if role_id is not None}
+        return {
+            role_id for action, spec in ROLE_SANCTIONS.items()
+            if not (for_restore and action == "voicemute")
+            if (role_id := await config.get_raw(spec.setting, default=None)) is not None
+        }
 
     async def _claim_sticky_roles(self, guild: discord.Guild) -> None:
         """Reconcile settings loaded from an offline import or an interrupted change."""
@@ -2620,7 +2695,7 @@ class NHModeration(commands.Cog):
             name = discord.utils.escape_markdown(role.name) if role else str(role_id)
             await self._support.send_error_notice(guild.id, mute_commands.text("sticky_moved", role=name))
 
-    async def _mute_role_setting(self, ctx, key, other_key, label, role) -> None:
+    async def _mute_role_setting(self, ctx, key, label, role) -> None:
         config = self.config.guild(ctx.guild)
         notice = None
         if role is None:
@@ -2632,15 +2707,21 @@ class NHModeration(commands.Cog):
                 await require_role_below_member(self.bot, ctx.guild, ctx.author, role)
             role_id = None if role == "clear" else role.id
             async with self._mute_role_locks.setdefault(ctx.guild.id, asyncio.Lock()):
-                if role_id is not None and role_id == await config.get_raw(other_key, default=None):
-                    raise commands.UserFeedbackCheckFailure(mute_commands.text("role_conflict"))
+                if role_id is not None:
+                    other_roles = {
+                        await config.get_raw(spec.setting, default=None)
+                        for spec in ROLE_SANCTIONS.values() if spec.setting != key
+                    }
+                    shadow, _ = await mute_roles.joinwatch_settings(self.bot, ctx.guild)
+                    if role_id in other_roles or role_id == shadow:
+                        raise commands.UserFeedbackCheckFailure(mute_commands.text("role_conflict"))
                 await config.set_raw(key, value=role_id)
                 value = self._mute_role_name(ctx.guild, role_id)
                 if role_id is not None:
                     misc = self.bot.get_cog("NHMisc")
-                    if misc is None:
+                    if misc is None and key != "voice_mute_role_id":
                         notice = mute_commands.text("sticky_unavailable")
-                    elif await misc.release_sticky_role(ctx.guild.id, role_id):
+                    elif misc is not None and await misc.release_sticky_role(ctx.guild.id, role_id):
                         notice = mute_commands.text("sticky_moved", role=value)
         await self._reply_mute_setting(ctx, label, value, changed=role is not None, notice=notice)
 
@@ -2702,62 +2783,180 @@ class NHModeration(commands.Cog):
         async with self._mute_role_locks.setdefault(guild.id, asyncio.Lock()):
             if await config.get_raw("mute_role_id", default=None) is not None:
                 raise commands.UserFeedbackCheckFailure(mute_commands.text("makerole_guard"))
-            if guild.me is None or not guild.me.guild_permissions.manage_roles:
-                raise commands.UserFeedbackCheckFailure(mute_commands.text("makerole_permission"))
-            try:
-                role = await for_bot(ctx.bot).run_scoped(
-                    Priority.REPLY, ("guild-roles", guild.id), guild.create_role,
-                    name=name, permissions=discord.Permissions.none(), reason=mute_commands.text("makerole_audit"),
-                )
-            except discord.HTTPException as error:
-                raise commands.UserFeedbackCheckFailure(mute_commands.text("makerole_failed")) from error
-            await config.set_raw("mute_role_id", value=role.id)
+            role = await self._create_moderation_role(ctx, "smute", name)
             summary = mute_commands.text("role_created", role=discord.utils.escape_markdown(role.name))
-            lines = await self._sync_mute_role(ctx, role)
+            lines = await self._sync_mute_role(ctx, role, "smute")
         await self._send_case_lines(ctx, [summary, *lines])
+
+    async def _create_moderation_role(self, ctx, action, name):
+        guild = ctx.guild
+        if guild.me is None or not guild.me.guild_permissions.manage_roles:
+            raise commands.UserFeedbackCheckFailure(mute_commands.text("makerole_permission"))
+        try:
+            role = await for_bot(ctx.bot).run_scoped(
+                Priority.REPLY, ("guild-roles", guild.id), guild.create_role,
+                name=name, permissions=discord.Permissions.none(), reason=mute_commands.text("makerole_audit"),
+            )
+        except discord.HTTPException as error:
+            raise commands.UserFeedbackCheckFailure(mute_commands.text("makerole_failed")) from error
+        await self.config.guild(guild).set_raw(ROLE_SANCTIONS[action].setting, value=role.id)
+        return role
+
+    @nhmod_mute.command(name="setup", ignore_extra=False)
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("nhmoderation_mutes.help.setup")
+    async def nhmod_mute_setup(self, ctx: commands.Context) -> None:
+        self._require_private_channel(ctx)
+        guild = ctx.guild
+        lines = []
+        async with self._mute_role_locks.setdefault(guild.id, asyncio.Lock()):
+            roles, _ = await mute_roles.configured_roles(self, guild)
+            for action in ROLE_SANCTIONS:
+                role_id = roles[action]
+                if role_id is None:
+                    role = await self._create_moderation_role(ctx, action, mute_commands.text(f"name.{action}"))
+                    lines.append(mute_commands.text("role_created", role=discord.utils.escape_markdown(role.name)))
+                else:
+                    role = guild.get_role(role_id)
+                    if not role or not role.is_assignable() or list(roles.values()).count(role_id) > 1:
+                        raise commands.UserFeedbackCheckFailure(mute_commands.text("invalid_role"))
+                lines.extend(await self._sync_mute_role(ctx, role, action))
+        await self._send_case_lines(ctx, lines)
 
     @nhmod_mute.command(name="sync", ignore_extra=False)
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
     @message_doc("nhmoderation_mutes.help.sync")
     async def nhmod_mute_sync(self, ctx: commands.Context) -> None:
-        await self._sync_configured_role(ctx, voice_ban=False)
+        await self._sync_configured_role(ctx, "smute")
 
     @nhmod_mute.command(name="voicesync", ignore_extra=False)
     @commands.guild_only()
     @commands.has_permissions(manage_messages=True)
     @message_doc("nhmoderation_mutes.help.voicesync")
     async def nhmod_mute_voicesync(self, ctx: commands.Context) -> None:
-        await self._sync_configured_role(ctx, voice_ban=True)
+        await self._sync_configured_role(ctx, "voiceban")
 
-    async def _sync_configured_role(self, ctx, *, voice_ban: bool) -> None:
+    @nhmod_mute.command(name="voicemutesync", ignore_extra=False)
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("nhmoderation_mutes.help.voicemutesync")
+    async def nhmod_mute_voicemutesync(self, ctx: commands.Context) -> None:
+        await self._sync_configured_role(ctx, "voicemute")
+
+    async def _sync_configured_role(self, ctx, action) -> None:
         self._require_private_channel(ctx)
         guild = ctx.guild
-        key = "voice_role_id" if voice_ban else "mute_role_id"
+        key = ROLE_SANCTIONS[action].setting
         async with self._mute_role_locks.setdefault(guild.id, asyncio.Lock()):
             role_id = await self.config.guild(guild).get_raw(key, default=None)
             role = guild.get_role(role_id) if role_id is not None else None
             if role is None:
-                error = "missing_voice_role" if voice_ban else "missing_role"
+                error = {"smute": "missing_role", "voiceban": "missing_voice_role",
+                         "voicemute": "missing_voice_mute_role"}[action]
                 raise commands.UserFeedbackCheckFailure(mute_commands.text(error, prefix=ctx.clean_prefix))
             if role.is_default() or role.managed:
                 raise commands.UserFeedbackCheckFailure(mute_commands.text("invalid_role"))
-            lines = await self._sync_mute_role(ctx, role, voice_ban=voice_ban)
+            lines = await self._sync_mute_role(ctx, role, action)
         await self._send_case_lines(ctx, lines)
 
     @staticmethod
-    async def _sync_mute_role(ctx, role, *, voice_ban: bool = False) -> list[str]:
-        updated, failed = await sync_mute_overwrites(
-            ctx.bot, ctx.guild, role, voice_ban=voice_ban,
-            reason=mute_commands.text("voicesync_audit" if voice_ban else "sync_audit"),
+    async def _sync_mute_role(ctx, role, action, *, exceptions=frozenset(), channel=None) -> list[str]:
+        key = mute_roles.SYNC_KEYS[action]
+        updated, failed = await mute_roles.sync_mute_overwrites(
+            ctx.bot, ctx.guild, role, action=action, channel=channel, exceptions=exceptions,
+            reason=mute_commands.text(f"{key}_audit"),
         )
         return [
             with_problem_counts(
-                count_message(f"nhmoderation_mutes.{'voicesync' if voice_ban else 'sync'}_result", updated),
+                count_message(f"nhmoderation_mutes.{key}_result", updated),
                 {"nhmoderation_mutes.sync_failures": len(failed)},
             ),
             *(mute_commands.text("sync_failed", channel=channel) for channel in failed),
         ]
+
+    @nhmod.group(name="shadowban", invoke_without_command=True)
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("nhmoderation_mutes.help.shadowban")
+    async def nhmod_shadowban(self, ctx: commands.Context) -> None:
+        self._require_private_channel(ctx)
+        role_id, captcha_id = await mute_roles.joinwatch_settings(self.bot, ctx.guild)
+        captcha = ctx.guild.get_channel(captcha_id) if captcha_id else None
+        exceptions = await self.config.guild(ctx.guild).shadowban_exceptions()
+        fields = [
+            (mute_commands.text("shadow_role"), self._mute_role_name(ctx.guild, role_id)),
+            (mute_commands.text("captcha"), f"#{captcha.name}" if captcha else case_text("unset")),
+            (mute_commands.text("exceptions"), str(len(exceptions))),
+        ]
+        await send_group_overview(ctx, extra_fields=fields, private_fields=True)
+
+    @nhmod_shadowban.group(name="exceptions", invoke_without_command=True)
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("nhmoderation_mutes.help.exceptions")
+    async def nhmod_shadowban_exceptions(self, ctx: commands.Context) -> None:
+        self._require_private_channel(ctx)
+        ids = await self.config.guild(ctx.guild).shadowban_exceptions()
+        names = [f"#{channel.name}" for cid in ids if (channel := ctx.guild.get_channel(cid))]
+        fields = [(mute_commands.text("exceptions"), name) for name in names or [case_text("unset")]]
+        await send_group_overview(ctx, extra_fields=fields, private_fields=True)
+
+    @nhmod_shadowban_exceptions.command(name="add", usage="<channel>", ignore_extra=False)
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("nhmoderation_mutes.help.exception_add")
+    async def nhmod_shadowban_exceptions_add(self, ctx: commands.Context, channel: discord.abc.GuildChannel) -> None:
+        await self._shadowban_exception(ctx, channel, add=True)
+
+    @nhmod_shadowban_exceptions.command(name="remove", usage="<channel>", ignore_extra=False)
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("nhmoderation_mutes.help.exception_remove")
+    async def nhmod_shadowban_exceptions_remove(self, ctx: commands.Context, channel: discord.abc.GuildChannel) -> None:
+        await self._shadowban_exception(ctx, channel, add=False)
+
+    async def _shadowban_exception(self, ctx, channel, *, add):
+        self._require_private_channel(ctx)
+        if (channel.guild.id != ctx.guild.id or isinstance(channel, discord.CategoryChannel)
+                or not channel.permissions_for(ctx.author).view_channel):
+            raise commands.BadArgument(mute_commands.text("invalid_exception"))
+        async with self._mute_role_locks.setdefault(ctx.guild.id, asyncio.Lock()):
+            role, captcha_id = await self._shadowban_role(ctx.guild)
+            if add and channel.id == captcha_id:
+                raise commands.BadArgument(mute_commands.text("captcha_automatic"))
+            async with self.config.guild(ctx.guild).shadowban_exceptions() as ids:
+                if add and channel.id not in ids:
+                    ids.append(channel.id)
+                elif not add and channel.id in ids:
+                    ids.remove(channel.id)
+            lines = await self._sync_mute_role(
+                ctx, role, "shadowban", channel=channel, exceptions={channel.id} if add else {captcha_id},
+            )
+        label = "exception_added" if add else "exception_removed"
+        await self._send_case_lines(ctx, [mute_commands.text(label, channel=channel.name), *lines])
+
+    async def _shadowban_role(self, guild):
+        role_id, captcha_id = await mute_roles.joinwatch_settings(self.bot, guild)
+        role = guild.get_role(role_id) if role_id else None
+        if not role or role.is_default() or role.managed:
+            raise commands.UserFeedbackCheckFailure(mute_commands.text("missing_shadow_role"))
+        if role.id in await self.sticky_role_ids(guild):
+            raise commands.UserFeedbackCheckFailure(mute_commands.text("role_conflict"))
+        return role, captcha_id
+
+    @nhmod_shadowban.command(name="sync", ignore_extra=False)
+    @commands.guild_only()
+    @commands.has_permissions(manage_messages=True)
+    @message_doc("nhmoderation_mutes.help.shadowsync")
+    async def nhmod_shadowban_sync(self, ctx: commands.Context) -> None:
+        self._require_private_channel(ctx)
+        async with self._mute_role_locks.setdefault(ctx.guild.id, asyncio.Lock()):
+            role, captcha_id = await self._shadowban_role(ctx.guild)
+            exceptions = await self.config.guild(ctx.guild).shadowban_exceptions()
+            lines = await self._sync_mute_role(ctx, role, "shadowban", exceptions={captcha_id, *exceptions})
+        await self._send_case_lines(ctx, lines)
 
     @commands.command(name="warn", usage="<user> [points] [reason]")
     @commands.guild_only()
@@ -2966,7 +3165,7 @@ class NHModeration(commands.Cog):
             key = {
                 "warning": "active_warning", "smute": "active_mute",
                 "ban": "active_ban", "tempban": "active_ban", "hackban": "active_ban",
-                "voiceban": "active_voiceban",
+                "voiceban": "active_voiceban", "voicemute": "active_voicemute",
             }.get(detail["action"], "active")
             raise commands.UserFeedbackCheckFailure(case_text(key, prefix=ctx.clean_prefix))
         if detail["status"] not in {"completed", "lifted", "inactive"}:

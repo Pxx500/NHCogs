@@ -1058,11 +1058,11 @@ class NHMisc(commands.Cog):
             log.info("Moved sticky role %s in guild %s from NHMisc to NHModeration", role_id, guild_id)
         return moved
 
-    async def _moderation_sticky_roles(self, guild: discord.Guild) -> set[int]:
+    async def _moderation_sticky_roles(self, guild: discord.Guild, *, for_restore: bool = False) -> set[int]:
         moderation = self.bot.get_cog("NHModeration")
         if moderation is None or await self.bot.cog_disabled_in_guild(moderation, guild):
             return set()
-        return await moderation.sticky_role_ids(guild)
+        return await moderation.sticky_role_ids(guild, for_restore=for_restore)
 
     async def _manual_sticky_roles(self, guild: discord.Guild) -> set[int]:
         configured = await self._sticky_roles.get_sticky_roles(guild.id)
@@ -7232,7 +7232,7 @@ class NHMisc(commands.Cog):
             return
 
         configured = await self._sticky_roles.get_sticky_roles(member.guild.id)
-        managed = await self._moderation_sticky_roles(member.guild)
+        managed = await self._moderation_sticky_roles(member.guild, for_restore=True)
         current_role_ids = {role.id for role in member.roles}
         pending = (saved_role_ids & (configured | managed)) - current_role_ids
         roles: list[discord.Role] = []

@@ -1557,7 +1557,9 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
             )
 
             subject.notices = module.ChannelNotices(subject.bot, None)
+            subject._maintain_roles = mock.AsyncMock()
             await module.NHModeration._startup_catchup(subject)
+            subject._maintain_roles.assert_awaited_once_with(guild)
 
             subject._operational_errors.mark_action_recovered.assert_awaited_once_with(
                 guild_id=10,
@@ -1580,10 +1582,12 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
                 mark_action_recovered=mock.AsyncMock(return_value=0)
             )
             subject._gateway_catchup_task = None
+            subject._maintain_roles = mock.AsyncMock()
 
             with mock.patch.object(module.asyncio, "sleep", new=mock.AsyncMock()):
                 await module.NHModeration.on_ready(subject)
                 await subject._gateway_catchup_task
+            subject._maintain_roles.assert_awaited_once_with(guild)
 
             subject._run_sync.assert_awaited_once_with(
                 guild,

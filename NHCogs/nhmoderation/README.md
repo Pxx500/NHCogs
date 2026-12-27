@@ -2,7 +2,7 @@
 
 NHModeration manages sanctions, case history, reports, member profiles, cleanup, audit logs, message rules and reactions. Its SQLite ledger stores case history independently of Discord posts. BanChart uses local evidence from the ledger, gateway and audit log.
 
-Activate each server before enabling enforcement. The test server can start with an empty ledger. For an existing server, first let pending Honeypot enforcement finish and resolve any uncertain actions. The new ledger can only reconcile requests recorded after activation. Freeze writes and import a fresh copy of Red data during the cutover. Honeypot uses this same service for enforcement and requires an active ledger. Configure both moderation roles and check the bot's permissions before switching over.
+Activate each server before enabling enforcement. The test server can start with an empty ledger. For an existing server, first let pending Honeypot enforcement finish and resolve any uncertain actions. The new ledger can only reconcile requests recorded after activation. Freeze writes and import a fresh copy of Red data during the cutover. Honeypot uses this same service for enforcement and requires an active ledger. Configure the moderation roles and check the bot's permissions before switching over.
 
 ## Audit logs
 
@@ -166,7 +166,7 @@ Mass bans record each successful ban as Discord confirms it. The bot publishes t
 | `[p]unwarn <case_id> [reason]` | Remove an active warning by its original case number, including when the user has left |
 | `[p]unwarn <case_id> <user\|all> [reason]` | Remove a group warning for a single mention or ID, or use `all` for all active members |
 | `[p]mywarnings` | Receive your active warnings and point total for this server by DM, independently of notification settings |
-| `[p]duration <case_id> <duration> [reason]` | In a private channel, change the deadline of an active server role mute or ban |
+| `[p]duration <case_id> <duration> [reason]` | In a private channel, change the deadline of an active server mute, voice mute or ban |
 
 Anyone can use `[p]mywarnings`. The other commands require Manage Messages. Enter `7d` for seven days from the original start, `+7d` or `-7d` to adjust the existing deadline, or `permanent` to cancel expiry. For an indefinite sanction, a positive adjustment starts from now. The command rejects deadlines in the past.
 
@@ -211,29 +211,37 @@ The following settings require Manage Messages and a private channel.
 
 These settings are stored per guild for the upcoming sanction notification feature. Members can already request their active warnings by DM with `[p]mywarnings`.
 
-### Server role mutes and voice bans
+### Server mutes, voice mutes and voice bans
 
-These commands require Manage Messages. They use the configured server mute and voice ban roles. For `[p]mute` and `[p]unmute`, the first member can be a name, mention or ID. Use mentions or numeric IDs for additional members so words in the reason cannot select another member.
+These commands require Manage Messages. The three sanctions use separate roles. A voice mute denies Speak and leaves Connect and chat unchanged. A voice ban denies both Connect and Speak. For `[p]mute` and `[p]unmute`, the first member can be a name, mention or ID. Use mentions or numeric IDs for additional members so words in the reason cannot select another member.
 
 | Invocation | What it does |
 | --- | --- |
 | `[p]mute <users...> [time_and_reason]` | Apply the server mute role to one or more members. The default is 1 day until changed. Use a duration before or after the reason or use `time=2h` (or `t=2h`) within it. Compound durations such as `1d 2h` work. `permanent` and bare numbers are reason text |
 | `[p]unmute <users...> [reason]` | Remove the server mute role from one or more members. Native Discord timeouts keep their existing deadline |
 | `[p]mutes` | In a private channel, show the count, case number, expiry, member and reason for active server role mutes, including absent members. Timed mutes come first by expiry, then indefinite mutes |
+| `[p]voicemute <member> <duration> [reason]` | Mute a microphone for a positive duration such as `30m`, even if the member is outside voice. A rejoin keeps the original deadline |
+| `[p]voiceunmute <member> [reason]` | Lift only the voice mute early |
 | `[p]voiceban <member> [reason]` | Apply the voice ban role, including to a member who is disconnected from voice. The role stays until it is removed |
 | `[p]voiceunban <member> [reason]` | Remove the voice ban role |
 
+For example, `[p]voicemute @Member 30m Loud music` creates a Voice Mute case. The configured transparency channel receives the duration, deadline and reason. Expiry or an early release adds a Voice Unmute post under the same case number. Use a reason suitable for that audience. NHModeration restores an active voice mute from the case on rejoin and checks overdue cases after restart. Grant Move Members to refresh a live connection in the same voice channel. A failed refresh is reported and the new permissions may take effect only after reconnecting.
+
 NHMisc Sticky Roles automatically saves and restores the server mute and voice ban roles selected here. Keep NHMisc loaded. If either role is already on the manual sticky list, setting it moves it to NHModeration and confirms the move in the command reply. Existing member snapshots survive the move. On startup, imported settings with the same overlap trigger a quiet notice in the private operational channel and an entry in the console.
 
-Use the mute settings in a private channel. The bot needs Manage Roles to create the role and edit channel permission overrides. Put the server mute and voice ban roles below the bot's highest role.
+Use the mute settings in a private channel. The bot needs Manage Roles to create the role and edit channel permission overrides. Put all three roles below the bot's highest role. Select any existing roles first, then run `[p]nhmod mute setup`. It creates a role for each unset setting and keeps the selected role IDs. It never adopts a role by name. If a selected role has been deleted, select its replacement before setup.
 
 | Invocation | What it does |
 | --- | --- |
-| `[p]nhmod mute` | Show the server mute role, voice ban role, default mute duration, and settings commands |
+| `[p]nhmod mute` | Show all three roles, default server mute duration and settings commands |
 | `[p]nhmod mute role` | Show the current server mute role |
 | `[p]nhmod mute role <role>` | Select the server mute role. It must be below your highest role, unless you own the server or the bot |
 | `[p]nhmod mute voicerole` | Show the current voice ban role |
 | `[p]nhmod mute voicerole <role\|clear>` | Select or clear the voice ban role, with the same limit |
+| `[p]nhmod mute voicemuterole` | Show the current voice mute role |
+| `[p]nhmod mute voicemuterole <role\|clear>` | Select or clear the voice mute role, with the same limit |
+| `[p]nhmod mute setup` | Create unconfigured roles (Muted, Voice Ban, Voice Mute) and synchronize all three |
+| `[p]nhmod mute voicemutesync` | Deny Speak for the voice mute role on ordinary voice channels |
 | `[p]nhmod mute voicereplies` | Show the numbered voice ban replies or the default `User banned from voice` |
 | `[p]nhmod mute voicereplies add <text>` | Add a voice ban reply of up to 1,024 characters |
 | `[p]nhmod mute voicereplies remove <number>` | Remove a reply by number. Removing the last reply restores the default |
@@ -247,7 +255,23 @@ Each successful `voiceban` sends one random voice ban reply in the command chann
 
 Mute overrides deny sending messages, sending in threads, creating public and private threads, using application commands, adding new reactions, and speaking. They preserve the role's other overrides.
 
-Run `[p]nhmod mute voicesync` again after creating voice channels. It skips channels where both permissions are already denied and preserves other overrides. It leaves categories, text channels and Stage channels unchanged. Editing a voice channel directly can break permission sync with its category. An explicit channel allow for another role or an individual member can override a role deny.
+NHModeration applies the configured overrides when a channel is created, at startup and after reconnecting. Use the sync commands to repair changes manually. The voice commands leave categories, text channels and Stage channels unchanged. Editing an individual channel can break category sync. Explicit channel allows for another role or an individual member can override a role deny.
+
+### Shadowban isolation
+
+NHModeration uses the JoinWatch role and CAPTCHA channel configured in Honeypot. Keep both cogs loaded and grant the bot Manage Roles in the affected channels. The bot denies View Channel for that role across the server except for CAPTCHA and individual exceptions. A channel exception clears a deny and preserves existing allows. It does not grant access to a private channel. Make sure the role can view the CAPTCHA panel and read its history. Threads follow their parent channel.
+
+These commands require Manage Messages in a private channel. The overview lists the configuration that controls access to the isolation area.
+
+| Invocation | What it does |
+| --- | --- |
+| `[p]nhmod shadowban` | Show the JoinWatch role, CAPTCHA channel, exception count and available commands |
+| `[p]nhmod shadowban exceptions` | List the manual channel exceptions and how to change them |
+| `[p]nhmod shadowban exceptions add <channel>` | Exempt a channel and clear its Shadowban deny |
+| `[p]nhmod shadowban exceptions remove <channel>` | Reinstate isolation on that channel. CAPTCHA stays exempt |
+| `[p]nhmod shadowban sync` | Recheck all channels and report failures and conflicting allows |
+
+Exceptions are stored by channel ID. Clones need their own exceptions. Changes to the JoinWatch role or CAPTCHA channel trigger a new check. The bot reports conflicting member or role allows for cached Shadowban holders without editing other roles. Remove conflicting allows manually. New channels can briefly be visible before Discord processes the override. Create sensitive channels under a protected category with synchronized permissions.
 
 ## Profiles
 

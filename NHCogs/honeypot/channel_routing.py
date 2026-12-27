@@ -229,6 +229,14 @@ def _require_clear_channel(value: str) -> None:
         )
 
 
+async def _set_destination(cog, guild, spec, accessor, channel_id):
+    await accessor.set(channel_id)
+    if spec.key == "captcha":
+        moderation = cog.bot.get_cog("NHModeration")
+        if moderation is not None:
+            await moderation.refresh_shadowban(guild)
+
+
 async def configure_single(
     cog: Any,
     ctx: commands.Context,
@@ -242,7 +250,7 @@ async def configure_single(
     accessor = getattr(config, spec.config_field)
     if isinstance(target, str):
         _require_clear_channel(target)
-        await accessor.set(None)
+        await _set_destination(cog, ctx.guild, spec, accessor, None)
         await send_reply(ctx,
             discord_text("honeypot.channels.channel_cleared", label=spec.label),
             allowed_mentions=discord.AllowedMentions.none(),
@@ -262,7 +270,7 @@ async def configure_single(
         )
         return
     _validate_target(cog, ctx, spec, target)
-    await accessor.set(target.id)
+    await _set_destination(cog, ctx.guild, spec, accessor, target.id)
     await send_reply(ctx,
         discord_text("honeypot.channels.channel_set_to",
             label=spec.label,

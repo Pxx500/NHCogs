@@ -8,11 +8,13 @@ from datetime import datetime, timezone
 from time import time
 
 from ..storage import SQLiteConnectionManager
-from .models import StoredObservation
+from .models import ROLE_SANCTIONS, StoredObservation
 from .projection import BAN_ACTIONS
 
-LIFTS = {"unwarned": "warning", "sunmute": "smute", "voiceunban": "voiceban", "unban": "ban",
-         "untimeout": "timeout"}
+LIFTS = {
+    "unwarned": "warning", "unban": "ban", "untimeout": "timeout",
+    **{role.lift: action for action, role in ROLE_SANCTIONS.items()},
+}
 BAN_SCOPE = ("ban", "tempban", "hackban")
 
 
@@ -244,7 +246,7 @@ def _change_case(db, decision):
             """UPDATE moderation_cases SET status = 'lifted', ended_at = ?, revision = revision + 1
                WHERE guild_id = ? AND case_number = ?""", (decision.started_at, *key),
         )
-    elif decision.action == "duration" and scope in ("ban", "smute", "timeout"):
+    elif decision.action == "duration" and scope in ("ban", "smute", "voicemute", "timeout"):
         db.execute(
             """UPDATE moderation_cases SET expires_at = ?, restore_pending = 0, revision = revision + 1,
                    joined_at = COALESCE(?, joined_at)
@@ -409,6 +411,14 @@ class CaseLedger:
                     rows.append(dict(row, target_id=row["subject"], started_at=row["issued"], last_known_username=None))
                 rows.sort(key=lambda row: (row["expires_at"] is None, row["expires_at"], row["case_number"]))
             return rows
+
+    def active_role_ids(self, guild_id, target_id):
+        with self.database.connection() as db:
+            return dict(db.execute(
+                """SELECT action, role_id FROM moderation_cases
+                   WHERE guild_id = ? AND target_id = ? AND status = 'active'
+                     AND deleted_at IS NULL AND role_id IS NOT NULL""", (guild_id, target_id),
+            ))
 
     def pending_operations(self, guild_id, target_id=None):
         with self.database.connection() as db:
@@ -633,9 +643,17 @@ class CaseLedger:
         with self.database.transaction() as db:
             member = guild_id, target_id
             active = """FROM moderation_cases WHERE guild_id = ? AND target_id = ? AND status = 'active'
-                        AND action IN ('smute', 'voiceban') AND deleted_at IS NULL"""
-            if not db.execute(f"SELECT 1 {active} LIMIT 1", member).fetchone():
-                return False
+                        AND action IN ('smute', 'voiceban', 'voicemute') AND deleted_at IS NULL"""
+            voice_mute = None
+            sticky = False
+            for row in db.execute(f"SELECT action, role_id, expires_at {active}", member):
+                if row["action"] != "voicemute":
+                    sticky = True
+                elif joined and (row["expires_at"] is None or row["expires_at"] > now):
+                    voice_mute = row["role_id"]
+            if not sticky:
+                return False, voice_mute
+            active += " AND action != 'voicemute'"
             # Recheck under the write lock in case the sanction changed during the initial lookup
             db.execute("BEGIN IMMEDIATE")
             rows = db.execute(
@@ -681,7 +699,7 @@ class CaseLedger:
                     "UPDATE moderation_cases SET restore_pending = 0, role_id = ? WHERE guild_id = ? AND case_number = ?",
                     (role_id, *key),
                 )
-            return queued
+            return queued, voice_mute
 
     def recover_posts(self):
         with self.database.transaction() as db:
@@ -725,6 +743,6 @@ class CaseLedger:
             return [dict(row) for row in db.execute(
                 """SELECT * FROM moderation_cases WHERE status = 'active' AND deleted_at IS NULL
                    AND expires_at <= ? AND departed_at IS NULL
-                   AND action IN ('smute', 'ban', 'tempban', 'hackban', 'timeout')
+                   AND action IN ('smute', 'voicemute', 'ban', 'tempban', 'hackban', 'timeout')
                    ORDER BY expires_at""", (time() if now is None else now,),
             )]

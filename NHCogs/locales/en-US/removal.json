@@ -25,6 +25,8 @@
   "member_lookup_failed": "I couldn't check whether that user is a server member. Try again in a moment",
   "success.kick": "Member kicked",
   "success.ban": "User banned",
+  "success.voicemute": "User muted in voice",
+  "success.voiceunmute": "User unmuted in voice",
   "success.voiceban": "User banned from voice",
   "success.voiceunban": "User unbanned from voice",
   "success.tempban": "Temporary ban applied",
