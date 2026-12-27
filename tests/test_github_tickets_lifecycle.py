@@ -247,7 +247,7 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
                     await finish_lookup.wait()
                 return SimpleNamespace(ticket_id=40, guild_id=10)
 
-            async def finish_action(ticket_id, actor):
+            async def finish_action(ticket_id, actor, *, selected_id=None):
                 started.set()
                 await finish_write.wait()
                 return modules.coordinator.TicketResult(True)
@@ -275,7 +275,7 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(unloading, 2)
             finish_callback.set()
             self.assertTrue((await active).success)
-            cog.coordinator.unassign.assert_awaited_once_with(40, actor)
+            cog.coordinator.unassign.assert_awaited_once_with(40, actor, selected_id=None)
 
     async def test_disabled_runtime_keeps_saved_settings_but_does_not_start_or_register(self):
         with isolated_githubtickets_modules(self.data_path) as modules:
@@ -1768,14 +1768,14 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(await cog.store.get_ticket(authored.ticket_id))
                 reopened = await cog.store.get_ticket(assigned.ticket_id)
                 self.assertEqual(reopened.state, modules.models.TicketState.OPEN)
-                self.assertIsNone(reopened.assignee_id)
+                self.assertFalse(reopened.assigned)
                 self.assertEqual(
                     reopened.next_action,
                     modules.models.NextAction.AUTOMATIC_PING,
                 )
                 unchanged = await cog.store.get_ticket(obsolete_direct.ticket_id)
                 self.assertEqual(unchanged.state, modules.models.TicketState.CLAIMED)
-                self.assertEqual(unchanged.assignee_id, 600)
+                self.assertEqual([r.user_id for r in unchanged.assigned], [600])
                 self.assertIsNone(unchanged.direct_target_id)
                 self.assertIsNone(await cog.store.get_profile(10, 500))
                 self.assertEqual(await cog.store.user_reference_guild_ids(500), ())

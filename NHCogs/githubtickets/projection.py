@@ -20,8 +20,6 @@ class TicketProjection(Protocol):
     async def send_ticket(
         self,
         ticket: Ticket,
-        *,
-        reviewer_github: str | None = None,
     ) -> int: ...
 
     async def find_ticket_message(self, ticket: Ticket) -> int | None: ...
@@ -33,8 +31,6 @@ class TicketProjection(Protocol):
     async def edit_ticket(
         self,
         ticket: Ticket,
-        *,
-        reviewer_github: str | None = None,
     ) -> None: ...
 
     async def ping_reviewer(

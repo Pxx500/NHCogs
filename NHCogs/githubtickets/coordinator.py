@@ -22,6 +22,7 @@ from .github_app import (
 )
 from .github_sync import match_active_review_teams
 from .models import (
+    AssignedReviewer,
     DuplicateTicketError,
     NewTicket,
     NextAction,
@@ -41,7 +42,6 @@ from .store import GitHubTicketsStore
 
 PERMISSION_DENIED = presentation.CANNOT_USE_ACTION
 INACTIVE_TICKET = presentation.TICKET_NOT_ACTIVE
-CLAIM_RACE_LOST = presentation.TICKET_ALREADY_CLAIMED
 MISSING_TICKET_CHANNEL = presentation.TICKET_CHANNEL_NOT_CONFIGURED
 MISSING_AUTOMATIC_TEAMS = presentation.AUTOMATIC_REQUIRES_TEAM
 MISSING_DIRECT_REVIEWER = presentation.DIRECT_REQUIRES_REVIEWER
@@ -83,6 +83,7 @@ class TicketResult:
     success: bool
     response: str | None = None
     finished_ticket: Ticket | None = None
+    unassign_choices: tuple[AssignedReviewer, ...] = ()
 
 
 SettingsGetter = Callable[[int], Awaitable[GuildSettings]]
@@ -362,10 +363,7 @@ class TicketCoordinator:
             return TicketResult(False, CREATE_FAILED)
 
         try:
-            message_id = await self._projection.send_ticket(
-                ticket,
-                reviewer_github=await self._reviewer_github(ticket),
-            )
+            message_id = await self._projection.send_ticket(ticket)
             if not await self._store.record_ticket_message(
                 ticket.ticket_id,
                 message_id,
@@ -447,11 +445,13 @@ class TicketCoordinator:
             ticket = await self._store.get_ticket(ticket_id)
             if ticket is None or ticket.state not in (TicketState.OPEN, TicketState.CLAIMED):
                 return TicketResult(False, INACTIVE_TICKET)
-            if ticket.state is TicketState.CLAIMED:
-                return TicketResult(False, CLAIM_RACE_LOST)
+            if ticket.reviewer(actor.user_id):
+                return TicketResult(True)
             if not (actor.can_participate or actor.user_id == ticket.direct_target_id):
                 return TicketResult(False, PERMISSION_DENIED)
-            return await self._claim_open(ticket, actor.user_id, queue_github_assign=True)
+            return await self._claim(
+                ticket, actor.user_id, queue_github_assign=True, request_review=True
+            )
 
     async def claim_from_github(
         self,
@@ -460,24 +460,30 @@ class TicketCoordinator:
         user_id: int,
         queue_github_assign: bool = False,
         respect_exclusions: bool = False,
+        requested: bool = False,
     ) -> TicketResult:
         async with self._ticket_lock(ticket_id):
             ticket = await self._store.get_ticket(ticket_id)
-            if ticket is None or ticket.state is not TicketState.OPEN:
+            if ticket is None or ticket.state not in (TicketState.OPEN, TicketState.CLAIMED):
                 return TicketResult(False, INACTIVE_TICKET)
-            return await self._claim_open(
+            if ticket.reviewer(user_id):
+                return TicketResult(True)
+            if queue_github_assign and ticket.assigned and not requested:
+                return TicketResult(False, INACTIVE_TICKET)
+            return await self._claim(
                 ticket,
                 user_id,
                 queue_github_assign=queue_github_assign,
                 respect_exclusions=respect_exclusions,
             )
 
-    async def _claim_open(
+    async def _claim(
         self,
         ticket: Ticket,
         user_id: int,
         *,
         queue_github_assign: bool,
+        request_review: bool = False,
         respect_exclusions: bool = False,
     ) -> TicketResult:
         settings = await self._get_settings(ticket.guild_id)
@@ -490,10 +496,8 @@ class TicketCoordinator:
             now,
             queue_github_assign=queue_github_assign,
             respect_exclusions=respect_exclusions,
+            request_review=request_review,
         ):
-            current = await self._store.get_ticket(ticket.ticket_id)
-            if current is not None and current.state is TicketState.CLAIMED:
-                return TicketResult(False, CLAIM_RACE_LOST)
             return TicketResult(False, INACTIVE_TICKET)
 
         claimed = await self._store.get_ticket(ticket.ticket_id)
@@ -545,7 +549,8 @@ class TicketCoordinator:
         )
         if not changed:
             return await self._repeated_decline_result(ticket.ticket_id, actor.user_id)
-        if not is_current_target:
+        self._wake_outbox()
+        if not is_current_target and not ticket.request(actor.user_id):
             return TicketResult(True)
         current = await self._store.get_ticket(ticket.ticket_id)
         if current is None:
@@ -568,34 +573,48 @@ class TicketCoordinator:
             return TicketResult(True)
         return TicketResult(False, ACTION_FAILED)
 
-    async def unassign(self, ticket_id: int, actor: TicketActor) -> TicketResult:
+    async def unassign(
+        self, ticket_id: int, actor: TicketActor, *, selected_id: int | None = None
+    ) -> TicketResult:
         async with self._ticket_lock(ticket_id):
             ticket = await self._store.get_ticket(ticket_id)
-            if ticket is None or ticket.state is not TicketState.CLAIMED:
+            if ticket is None or ticket.state not in (TicketState.OPEN, TicketState.CLAIMED):
                 return TicketResult(False, INACTIVE_TICKET)
-            if not (actor.can_manage_messages or actor.user_id == ticket.assignee_id):
+            listed = ticket.reviewer(actor.user_id) or ticket.request(actor.user_id)
+            if (selected_id is not None and listed) or (
+                not actor.can_manage_messages and (selected_id is not None or not listed)
+            ):
                 return TicketResult(False, PERMISSION_DENIED)
-            return await self._unassign_claimed(ticket, queue_github_unassign=True)
+            if selected_id is not None:
+                if not ticket.reviewer(selected_id):
+                    return TicketResult(False, INACTIVE_TICKET)
+                user_id = selected_id
+            elif listed:
+                user_id = actor.user_id
+            elif len(ticket.assigned) > 1:
+                return TicketResult(False, presentation.SELECT_REVIEWER, unassign_choices=ticket.assigned)
+            elif ticket.assigned:
+                user_id = ticket.assigned[0].user_id
+            else:
+                return TicketResult(False, INACTIVE_TICKET)
+            return await self._unassign(ticket, user_id, queue_github_unassign=True)
 
     async def unassign_from_github(
         self,
         ticket_id: int,
         *,
-        expected_assignee_id: int,
+        expected: AssignedReviewer,
     ) -> TicketResult:
         async with self._ticket_lock(ticket_id):
             ticket = await self._store.get_ticket(ticket_id)
-            if (
-                ticket is None
-                or ticket.state is not TicketState.CLAIMED
-                or ticket.assignee_id != expected_assignee_id
-            ):
+            if ticket is None or ticket.reviewer(expected.user_id) != expected:
                 return TicketResult(False, INACTIVE_TICKET)
-            return await self._unassign_claimed(ticket, queue_github_unassign=False)
+            return await self._unassign(ticket, expected.user_id, queue_github_unassign=False)
 
-    async def _unassign_claimed(
+    async def _unassign(
         self,
         ticket: Ticket,
+        user_id: int,
         *,
         queue_github_unassign: bool,
     ) -> TicketResult:
@@ -608,7 +627,7 @@ class TicketCoordinator:
             has_teams=bool(ticket.team_ids),
         )
         former_assignee = await self._store.unassign(
-            ticket.ticket_id,
+            ticket.ticket_id, user_id,
             protection_until=protection_until,
             next_action=next_action,
             next_action_at=next_action_at,
@@ -634,7 +653,8 @@ class TicketCoordinator:
                 return TicketResult(False, INACTIVE_TICKET)
             if not (
                 actor.can_manage_messages
-                or actor.user_id in (ticket.author_id, ticket.assignee_id)
+                or actor.user_id == ticket.author_id
+                or ticket.reviewer(actor.user_id) is not None
             ):
                 return TicketResult(False, PERMISSION_DENIED)
             return await self._finish_locked(ticket, queue_remove_label=True)
@@ -692,21 +712,29 @@ class TicketCoordinator:
                 self._wake_deadlines()
             return result
 
+    async def sync_review_requests(
+        self, ticket_id: int, requests: dict[int, datetime]
+    ) -> None:
+        async with self._ticket_lock(ticket_id):
+            updated = await self._store.sync_review_requests(ticket_id, requests, self._clock())
+            if updated is not None:
+                await self._edit_after_transition(updated)
+
     async def sync_review_progress(
         self,
         ticket_id: int,
         *,
-        assignee_id: int,
+        expected: AssignedReviewer,
         progress: ReviewProgress,
     ) -> TicketResult:
         async with self._ticket_lock(ticket_id):
             ticket = await self._store.get_ticket(ticket_id)
-            if ticket is None:
+            if ticket is None or ticket.reviewer(expected.user_id) != expected:
                 return TicketResult(False, INACTIVE_TICKET)
-            refresh_message = not progress.looks_like(ticket.review_progress)
+            refresh_message = not progress.looks_like(expected.progress)
             updated = await self._store.update_review_progress(
                 ticket_id,
-                assignee_id=assignee_id,
+                assignee_id=expected.user_id,
                 progress=progress,
                 updated_at=self._clock(),
                 refresh_message=refresh_message,
@@ -890,9 +918,7 @@ class TicketCoordinator:
         return "rebuilt" if result.success else "pending"
 
     async def _replace_post(self, ticket: Ticket, replacement: Ticket) -> int:
-        message_id = await self._projection.send_ticket(
-            replacement, reviewer_github=await self._reviewer_github(ticket)
-        )
+        message_id = await self._projection.send_ticket(replacement)
         thread_id = None
         try:
             thread_id = await self._projection.create_thread(replacement, message_id)
@@ -1115,10 +1141,7 @@ class TicketCoordinator:
             if message_id is None:
                 message_id = await self._projection.find_ticket_message(ticket)
                 if message_id is None:
-                    message_id = await self._projection.send_ticket(
-                        ticket,
-                        reviewer_github=await self._reviewer_github(ticket),
-                    )
+                    message_id = await self._projection.send_ticket(ticket)
                 if not await self._store.record_ticket_message(
                     ticket.ticket_id, message_id, now
                 ):
@@ -1541,9 +1564,7 @@ class TicketCoordinator:
 
     async def _edit_after_transition(self, ticket: Ticket) -> TicketResult:
         try:
-            await self._projection.edit_ticket(
-                ticket, reviewer_github=await self._reviewer_github(ticket)
-            )
+            await self._projection.edit_ticket(ticket)
         except ProjectionNotFound:
             await self._delete_remaining_projection(
                 ticket, message_absent=True, queue_remove_label=True
@@ -1560,13 +1581,6 @@ class TicketCoordinator:
             ticket.ticket_id, ticket.transition_version
         )
         return TicketResult(True)
-
-    async def _reviewer_github(self, ticket: Ticket) -> str | None:
-        reviewer_id = ticket.assignee_id
-        if reviewer_id is None:
-            return None
-        profile = await self._store.get_profile(ticket.guild_id, reviewer_id)
-        return profile.github_username if profile is not None else None
 
     @staticmethod
     def _release_schedule(

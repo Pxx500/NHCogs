@@ -11,6 +11,12 @@ def load_presentation_module():
 
 
 class GitHubTicketsPresentationTests(unittest.TestCase):
+    @staticmethod
+    def reviewer(presentation, login=None):
+        return presentation.AssignedReviewer(
+            40, datetime.fromtimestamp(100, timezone.utc), presentation.ReviewProgress(), login
+        )
+
     def test_ticket_embed_uses_every_variant_and_colors(self):
         presentation = load_presentation_module()
         base = {
@@ -26,8 +32,7 @@ class GitHubTicketsPresentationTests(unittest.TestCase):
         claimed = presentation.ticket_embed(
             **base,
             teams=("Rendering Review", "Performance Review"),
-            reviewer_mention="@Nova",
-            reviewer_github="nova-dev",
+            assigned=(self.reviewer(presentation, "nova-dev"),),
             status=status,
         )
         self.assertEqual(
@@ -36,17 +41,17 @@ class GitHubTicketsPresentationTests(unittest.TestCase):
                 author_name="GT5-Unofficial #5261 · Rendering Review, Performance Review",
                 title="Fix shader cache invalidation",
                 url=base["url"],
-                description="By @Mira · Reviewer: @Nova (`nova-dev`)\nStatus line",
+                description="By @Mira\n\n**Assigned**\n⏳ <@40> (`nova-dev`) **waiting for review** · <t:100:R>",
                 color=0x123456,
             ),
         )
 
         claimed_no_github = presentation.ticket_embed(
-            **base, teams=("Performance Review",), reviewer_mention="@Nova", status=status
+            **base, teams=("Performance Review",), assigned=(self.reviewer(presentation),), status=status
         )
         self.assertEqual(claimed_no_github.author_name, "GT5-Unofficial #5261 · Performance Review")
         self.assertEqual(
-            claimed_no_github.description, "By @Mira · Reviewer: @Nova\nStatus line"
+            claimed_no_github.description, "By @Mira\n\n**Assigned**\n⏳ <@40> **waiting for review** · <t:100:R>"
         )
 
         open_no_teams = presentation.ticket_embed(**base, status=status)
@@ -141,8 +146,7 @@ class GitHubTicketsPresentationTests(unittest.TestCase):
             title="Fix **bold** _em_ ~strike~ [link](https://evil.test)\nline two",
             url="https://github.com/GTNewHorizons/GT5-Unofficial/pull/5261",
             author_mention="@Mira",
-            reviewer_mention="@Nova",
-            reviewer_github="nova`dev\n@here",
+            assigned=(self.reviewer(presentation, "nova`dev\n@here"),),
             status=presentation.TicketStatus("Status", 0),
         )
         self.assertEqual(fallback.author_name, "GT5-Unofficial #5261")
@@ -152,19 +156,18 @@ class GitHubTicketsPresentationTests(unittest.TestCase):
         )
         self.assertEqual(
             fallback.description,
-            "By @Mira · Reviewer: @Nova (`novadev @\u200bhere`)\nStatus",
+            "By @Mira\n\n**Assigned**\n⏳ <@40> (`novadev @\u200bhere`) **waiting for review** · <t:100:R>",
         )
 
         empty_sanitized_github = presentation.ticket_embed(
             title="Test",
             url="not-a-url",
             author_mention="@Mira",
-            reviewer_mention="@Nova",
-            reviewer_github=" ` \n ` ",
+            assigned=(self.reviewer(presentation, " ` \n ` "),),
             status=presentation.TicketStatus("Status", 0),
         )
         self.assertIsNone(empty_sanitized_github.author_name)
-        self.assertEqual(empty_sanitized_github.description, "By @Mira · Reviewer: @Nova\nStatus")
+        self.assertEqual(empty_sanitized_github.description, "By @Mira\n\n**Assigned**\n⏳ <@40> **waiting for review** · <t:100:R>")
 
         teams_only = presentation.ticket_embed(
             title="Test",

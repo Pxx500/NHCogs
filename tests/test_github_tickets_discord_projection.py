@@ -120,7 +120,6 @@ def ticket(**changes):
         "state": models.TicketState.CREATING,
         "direct_target_id": None,
         "current_target_id": None,
-        "assignee_id": None,
         "ping_count": 0,
         "protection_until": None,
         "next_action": None,
@@ -461,12 +460,12 @@ class DiscordTicketProjectionTests(unittest.IsolatedAsyncioTestCase):
         current = ticket(
             message_id=55,
             state=models.TicketState.CLAIMED,
-            assignee_id=40,
+            assigned=(models.AssignedReviewer(40, ticket().created_at, models.ReviewProgress(), "nova-dev"),),
             repository_full_name="GTNewHorizons/GT5-Unofficial",
             pr_number=5261,
         )
 
-        await adapter.edit_ticket(current, reviewer_github="nova-dev")
+        await adapter.edit_ticket(current)
 
         self.assertEqual(channel.partial_calls, [55])
         self.assertEqual(len(channel.message.edit_calls), 1)
@@ -479,8 +478,7 @@ class DiscordTicketProjectionTests(unittest.IsolatedAsyncioTestCase):
             repository_full_name=current.repository_full_name,
             pr_number=current.pr_number,
             teams=("rendering, performance",),
-            reviewer_mention="<@40>",
-            reviewer_github="nova-dev",
+            assigned=current.assigned,
             status=adapter_module.ticket_status_of(current),
         )
         embed = edit_kwargs["embed"]
@@ -498,6 +496,35 @@ class DiscordTicketProjectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(channel.fetch_calls, 0)
         self.assertEqual(bot.fetch_calls, 0)
 
+    def test_grouped_reviewers_color_priority_and_description_limit(self):
+        now = ticket().created_at
+        status = models.ReviewStatus
+        request = models.RequestedReviewer(44, now, "ola-gh")
+        assigned = ()
+        for state, color in (
+            (None, 0xF0B232), (status.WAITING, 0x5865F2), (status.APPROVED, 0x23A55A),
+            (status.REREVIEW_REQUESTED, 0x5865F2), (status.CHANGES_REQUESTED, 0xF23F43),
+        ):
+            if state:
+                assigned += (models.AssignedReviewer(
+                    40 + len(assigned), now, models.ReviewProgress(state, now), "dev"
+                ),)
+            current = ticket(assigned=assigned, review_requests=(request,), has_conflicts=True)
+            embed = adapter_module.DiscordTicketProjection._ticket_embed(current)
+            self.assertEqual(embed.color.value, color)
+            self.assertIn("\n⚠️ **Has conflicts**\n", embed.description)
+            self.assertIn("**Review requested**\n📨 <@44> (`ola-gh`)", embed.description)
+            self.assertEqual("**Assigned**" in embed.description, bool(assigned))
+        large = ticket(
+            assigned=tuple(models.AssignedReviewer(i, now, models.ReviewProgress()) for i in range(150)),
+            review_requests=tuple(models.RequestedReviewer(i, now, "dev") for i in range(200, 400)),
+        )
+        description = adapter_module.DiscordTicketProjection._ticket_embed(large).description
+        self.assertLessEqual(len(description), 4096)
+        self.assertEqual(description.count(" more"), 2)
+        self.assertIn("<@0>", description)
+        self.assertIn("<@200>", description)
+
     async def test_open_ticket_edit_does_not_display_the_pinged_target_as_reviewer(self):
         channel = FakeChannel()
         bot = FakeBot({channel.id: channel})
@@ -511,7 +538,7 @@ class DiscordTicketProjectionTests(unittest.IsolatedAsyncioTestCase):
             current_target_id=41,
         )
 
-        await adapter.edit_ticket(current, reviewer_github="reviewer-gh")
+        await adapter.edit_ticket(current)
 
         edit_kwargs = channel.message.edit_calls[0]
         self.assertIsNone(edit_kwargs["content"])
@@ -668,6 +695,10 @@ class DiscordTicketProjectionTests(unittest.IsolatedAsyncioTestCase):
         for mentions in (pinged, unpinged):
             self.assertFalse(mentions.everyone or mentions.roles or mentions.replied_user)
         self.assertIs(unpinged.users, False)
+        await adapter.send_thread_activity_ping(66, (41, 42), "<@41> <@42> hello")
+        allowed = thread.send_calls[-1][1]["allowed_mentions"]
+        self.assertEqual([user.id for user in allowed.users], [41, 42])
+        self.assertFalse(allowed.everyone or allowed.roles or allowed.replied_user)
 
     async def test_deletes_use_saved_ids_partial_message_and_cached_thread(self):
         channel = FakeChannel()
