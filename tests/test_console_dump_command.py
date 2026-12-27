@@ -1,5 +1,5 @@
 """The `consoledump` command surface: argument handling, the log dump
-attachment and the moderator-visible errors it reports.
+attachment and the owner-visible errors it reports.
 """
 
 import asyncio
@@ -29,7 +29,7 @@ class ConsoleDumpCommandTests(unittest.IsolatedAsyncioTestCase):
         console_dump,
         *,
         public=False,
-        moderator=True,
+        owner=True,
         text_channel=True,
         bot_can_upload=True,
     ):
@@ -39,7 +39,7 @@ class ConsoleDumpCommandTests(unittest.IsolatedAsyncioTestCase):
 
             def permissions_for(self, target):
                 if target is author:
-                    return SimpleNamespace(manage_messages=moderator)
+                    return SimpleNamespace(manage_messages=False, view_channel=True)
                 if target is default_role:
                     return SimpleNamespace(view_channel=public)
                 if target is bot_member:
@@ -67,7 +67,7 @@ class ConsoleDumpCommandTests(unittest.IsolatedAsyncioTestCase):
             filesize_limit=50 * 1024 * 1024,
         )
         return SimpleNamespace(
-            bot=SimpleNamespace(),
+            bot=SimpleNamespace(is_owner=mock.AsyncMock(return_value=owner)),
             author=author,
             clean_prefix="!!",
             channel=channel,
@@ -91,9 +91,27 @@ class ConsoleDumpCommandTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("!!consoledump bot 2", usage)
                     self.assertIn("Level", usage)
 
+    async def test_console_dump_requires_bot_ownership_even_for_moderators(self):
+        with TemporaryDirectory() as directory, _isolated_console_dump_modules(Path(directory)) as module:
+            ctx = self._context(module, owner=False)
+            ctx.author.guild_permissions = SimpleNamespace(manage_messages=True)
+            self.assertFalse(await module.ConsoleDump.console_dump.can_run(ctx))
+            ctx.bot.is_owner.return_value = True
+            ctx.author.guild_permissions.manage_messages = False
+            self.assertTrue(await module.ConsoleDump.console_dump.can_run(ctx))
+
+    async def test_console_dump_rechecks_ownership_before_upload(self):
+        with TemporaryDirectory() as directory, _isolated_console_dump_modules(Path(directory)) as module:
+            ctx = self._context(module)
+            cog = module.ConsoleDump(ctx.bot, _operational_support())
+            self.assertTrue(await module.ConsoleDump.console_dump.can_run(ctx))
+            ctx.bot.is_owner.return_value = False
+            await cog.console_dump(ctx, "bot", "1")
+            ctx.send.assert_awaited_once()
+            self.assertNotIn("file", ctx.send.await_args.kwargs)
+
     async def test_command_rejects_unauthorized_public_and_non_text_destinations(self):
         cases = (
-            ({"moderator": False}, "You need Manage Messages"),
             ({"public": True}, "visible to `@everyone`"),
             ({"text_channel": False}, "private text channel"),
         )

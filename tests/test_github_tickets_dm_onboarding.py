@@ -122,6 +122,7 @@ class GitHubTicketsDMOnboardingTests(unittest.IsolatedAsyncioTestCase):
             handle_command_error=AsyncMock(),
         )
         cog = modules.githubtickets.GitHubTickets(bot, support)
+        cog.store.runtime_guild_id = min(guild_map, default=None)
         cog.store.open()
         await cog.store.initialize()
         self.addAsyncCleanup(cog.cog_unload)
@@ -276,7 +277,7 @@ class GitHubTicketsDMOnboardingTests(unittest.IsolatedAsyncioTestCase):
             await menu.on_message(self._make_dm_message(dev, dm_channel))
             self.assertEqual(len(dm_posts), 3)
 
-    async def test_dm_menu_multi_guild_picker_and_live_eligibility_check(self):
+    async def test_dm_menu_only_offers_selected_guild_and_rechecks_eligibility(self):
         with _isolated_dm_and_tickets(self.data_path) as (modules, _dm_menu_mod, _discord):
             dev_a = self._make_member(10, "Dev", role_ids=(100,))
             dev_b = self._make_member(10, "Dev", role_ids=(200,))
@@ -297,38 +298,13 @@ class GitHubTicketsDMOnboardingTests(unittest.IsolatedAsyncioTestCase):
 
             dm_channel = SimpleNamespace(id=90, send=AsyncMock(side_effect=dm_send))
             eligible = cog.eligible_dm_guilds(10)
-            self.assertEqual([g.name for g in eligible], ["Alpha Guild", "Beta Guild"])
+            self.assertEqual([g.name for g in eligible], ["Alpha Guild"])
 
             await cog.open_dm_profile_menu(dm_channel, 10, eligible)
             self.assertEqual(len(dm_posts), 1)
-            picker = dm_posts[-1].view
-            self.assertIsInstance(picker, modules.dashboard.DMGuildSelectView)
-            select = picker.guild_select
-            self.assertEqual(
-                [opt.label for opt in select.options], ["Alpha Guild", "Beta Guild"]
-            )
-
-            # Revoke role in Beta Guild before selection -> rejected
-            dev_b.roles = []
-            click_b = self._make_interaction(
-                dev_b, guild_id=None, channel_id=90, message=dm_posts[-1]
-            )
-            select.values = ["2"]
-            await select.callback(click_b)
-            click_b.response.send_message.assert_awaited_once()
-            self.assertEqual(
-                click_b.response.send_message.await_args.args[0],
-                modules.presentation.CANNOT_USE_ACTION,
-            )
-
-            # Select Alpha Guild -> edits message into dashboard
-            click_a = self._make_interaction(
-                dev_a, guild_id=None, channel_id=90, message=dm_posts[-1]
-            )
-            select.values = ["1"]
-            await select.callback(click_a)
-            click_a.response.edit_message.assert_awaited_once()
-            dashboard = click_a.response.edit_message.await_args.kwargs["view"]
+            dashboard = dm_posts[-1].view
+            self.assertIn("Alpha Guild", dm_posts[-1].content)
+            self.assertNotIn("Beta Guild", dm_posts[-1].content)
             self.assertIsInstance(dashboard, modules.dashboard.GitHubTicketsDashboard)
 
             # Live guild role check revokes dashboard actions if role is lost after opening
@@ -1037,7 +1013,7 @@ class GitHubTicketsDMOnboardingTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(dashboard._link_button.label, "Link GitHub")
             self.assertTrue(dashboard._clear_button.disabled)
 
-    async def test_dm_guild_select_attaches_message_for_refresh(self):
+    async def test_dm_menu_discards_stale_guild_choices_and_attaches_message_for_refresh(self):
         with _isolated_dm_and_tickets(self.data_path) as (modules, _dm_menu_mod, discord):
             dev = self._make_member(10, "Dev", role_ids=(100,))
             guild = self._make_guild(1, "Alpha Guild", (dev,))
@@ -1050,15 +1026,7 @@ class GitHubTicketsDMOnboardingTests(unittest.IsolatedAsyncioTestCase):
             picker_msg = SimpleNamespace(id=600, channel=dm_channel, edit=AsyncMock())
             dm_channel.send = AsyncMock(return_value=picker_msg)
             await cog.open_dm_profile_menu(dm_channel, 10, (guild, guild_b))
-            picker = dm_channel.send.await_args.kwargs["view"]
-            picker.guild_select.values = ["1"]
-            select_click = self._make_interaction(
-                dev, guild_id=None, channel_id=90, message=picker_msg
-            )
-            await picker.guild_select.callback(select_click)
-            selected_dashboard = select_click.response.edit_message.await_args.kwargs[
-                "view"
-            ]
+            selected_dashboard = dm_channel.send.await_args.kwargs["view"]
             self.assertIs(selected_dashboard._dm_message, picker_msg)
 
             open_ping = self._make_interaction(dev, channel_id=90, message=picker_msg)

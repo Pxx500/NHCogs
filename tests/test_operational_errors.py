@@ -75,13 +75,10 @@ class _Setting:
 
 class _Config:
     def __init__(self, *, channel_id, maintainer_id):
-        self._guild = SimpleNamespace(
-            error_channel=_Setting(channel_id),
-            error_maintainer_id=_Setting(maintainer_id),
+        self.error_destination = _Setting(
+            {"guild_id": 100, "channel_id": channel_id} if channel_id is not None else None
         )
-
-    def guild_from_id(self, _guild_id):
-        return self._guild
+        self.error_maintainer_id = _Setting(maintainer_id)
 
 
 class _Channel:
@@ -96,6 +93,8 @@ class _Channel:
 
 class _Guild:
     def __init__(self, channel, maintainer):
+        self.id = 100
+        channel.guild = self
         self.default_role = object()
         self._channel = channel
         self._maintainer = maintainer

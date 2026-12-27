@@ -177,6 +177,7 @@ class TicketMinimizationTests(unittest.IsolatedAsyncioTestCase):
             )
         )
         reopened = store_module.GitHubTicketsStore(self.path)
+        reopened.runtime_guild_id = 10
         self.addCleanup(reopened.close)
         await reopened.initialize()
         self.assertEqual(await reopened.get_profile(10, 100), profile)

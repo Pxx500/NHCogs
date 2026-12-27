@@ -235,6 +235,7 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
     async def _make_env(self, mods, data_path: Path, now: datetime, *, guilds=(1,), projection=None):
         gh = mods.github_app
         store = mods.store.GitHubTicketsStore(data_path / "tickets.sqlite")
+        store.runtime_guild_id = 1
         store.open()
         await store.initialize()
         team_ae2 = gh.GitHubTeam(50, "ae2-review", "AE2 Review", 1)
@@ -319,7 +320,7 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
             client,
             coordinator,
             support=support,
-            get_guild_ids=lambda: guilds,
+            get_guild_ids=lambda: (store.runtime_guild_id,),
             get_settings=get_settings,
             is_eligible_member=lambda _gid, uid: uid in {101, 102, 103, 104},
             clock=lambda: clock_box[0],
@@ -640,8 +641,12 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                         )
                     )
 
-                    # M4: Two guilds share one PR and both receive title updates.
+                    # M4: A PR shared by two servers updates only on the active server.
                     client.bump_pr(labels=("Discord Ticket",))
+                    store.runtime_guild_id = 2
+                    await sync.poll_labeled_pull_requests_once()
+                    self.assertIsNone(await store.get_active_ticket_by_pr(1, 77, 99))
+                    store.runtime_guild_id = 1
                     await sync.poll_labeled_pull_requests_once()
                     t1 = await store.get_active_ticket_by_pr(1, 77, 99)
                     t2 = await store.get_active_ticket_by_pr(2, 77, 99)
@@ -649,7 +654,11 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                     client.bump_pr(title="Shared PR updated")
                     await sync.poll_active_tickets_once()
                     self.assertEqual((await store.get_ticket(t1.ticket_id)).pr_title, "Shared PR updated")
+                    self.assertEqual((await store.get_ticket(t2.ticket_id)).pr_title, t2.pr_title)
+                    store.runtime_guild_id = 2
+                    await sync.poll_active_tickets_once()
                     self.assertEqual((await store.get_ticket(t2.ticket_id)).pr_title, "Shared PR updated")
+                    store.runtime_guild_id = 1
 
                     # M2: GitHub dropping requested_teams after a comment review preserves ticket teams!
                     client.bump_pr(requested_teams=())
@@ -689,6 +698,9 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                     )
                     await sync.poll_active_tickets_once()
                     self.assertIsNone(await store.get_active_ticket_by_pr(1, 77, 99))
+                    self.assertIsNotNone(await store.get_active_ticket_by_pr(2, 77, 99))
+                    store.runtime_guild_id = 2
+                    await sync.poll_active_tickets_once()
                     self.assertIsNone(await store.get_active_ticket_by_pr(2, 77, 99))
                 finally:
                     store.close()
@@ -764,6 +776,7 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                         )
 
                 cog = mods.githubtickets.GitHubTickets(BotWithTokens(), FakeSupport())
+                cog.store.runtime_guild_id = 1
                 cog.store.open()
                 await cog.store.initialize()
                 try:

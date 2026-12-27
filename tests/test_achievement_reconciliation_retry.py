@@ -89,6 +89,7 @@ class AchievementReconciliationRetryTests(unittest.IsolatedAsyncioTestCase):
             self.channel.pings.append(ping)
             return message
 
+        support.private_error_channel = mock.AsyncMock(return_value=self.channel)
         support.send_error_notice = send_error_notice
         support.report_operational_error = nhmisc.OperationalSupport.report_operational_error.__get__(
             support, nhmisc.OperationalSupport
@@ -146,6 +147,17 @@ class AchievementReconciliationRetryTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(pending, 1)
         self.assertIsNone(state.task)
         self.member.add_roles.assert_awaited_once()
+
+    async def test_retry_leaves_old_notice_untouched_when_owner_changes_channel(self):
+        await self.cog.on_resumed()
+        await asyncio.wait_for(self.sleeping.wait(), 1)
+        old_content = self.channel.messages[0].content
+        pending = self.cog._achievement_reconciliations[self.guild.id].task
+        self.cog._support.private_error_channel.return_value = SimpleNamespace(id=123)
+        self.release.set()
+        await asyncio.wait_for(pending, 1)
+        self.assertEqual(self.channel.messages[0].content, old_content)
+        self.assertFalse(self.channel.edited.is_set())
 
     async def test_failed_retry_pings_a_new_message_without_scheduling_another(self):
         self.guild.fetch_member.side_effect = nhmisc.discord.HTTPException()

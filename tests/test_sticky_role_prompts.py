@@ -264,6 +264,8 @@ class StickyRolePromptTests(unittest.IsolatedAsyncioTestCase):
             return types.SimpleNamespace(id=1)
 
         cog._send_error_notice = send_error_notice
+        bot.get_guild = {guild.id: guild}.get
+        cog._support = types.SimpleNamespace(private_error_channel=mock.AsyncMock(return_value=channel))
         task = asyncio.create_task(
             cog._prompt_sticky_role_db_action(
                 guild=guild,
@@ -295,7 +297,52 @@ class StickyRolePromptTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.gather(task, return_exceptions=True)
 
         sticky_roles.remove_sticky_role.assert_awaited_once_with(guild.id, 101)
-        self.assertTrue(any("removed" in content for content, _kwargs in channel.sent))
+        self.assertIn("removed", notices[1][1])
+        self.assertFalse(notices[1][2])
+        self.assertIs(notices[1][3], channel)
+
+    async def test_forwarded_prompt_checks_authority_and_replacement_in_the_source_guild(self):
+        class Member:
+            pass
+
+        nhmisc.discord.Member = Member
+        bot = FakeBot()
+        bot.is_admin = mock.AsyncMock(return_value=False)
+        channel = FakeChannel(44)
+        guild = types.SimpleNamespace(id=55)
+        foreign = Member()
+        foreign.id, foreign.bot = 66, False
+        foreign.guild = types.SimpleNamespace(id=77)
+        foreign.guild_permissions = types.SimpleNamespace(manage_guild=True)
+        local = types.SimpleNamespace(
+            id=66, guild=guild, guild_permissions=types.SimpleNamespace(manage_guild=False),
+        )
+        guild.get_member = {66: local}.get
+        bot.get_guild = {guild.id: guild}.get
+        cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = bot
+        cog._support = types.SimpleNamespace(private_error_channel=mock.AsyncMock(return_value=channel))
+        cog._send_error_notice = mock.AsyncMock(return_value=object())
+        cog._sticky_roles = types.SimpleNamespace(remove_sticky_role=mock.AsyncMock(return_value=(True, 2)))
+        cog._sticky_role_db_change = mock.AsyncMock()
+        task = asyncio.create_task(cog._prompt_sticky_role_db_action(
+            guild=guild, channel=channel, role_id=101, role_name="Gone",
+            config_exists=True, saved_rows=2, reason="Deleted", requester=None, ping=True,
+        ))
+        try:
+            await bot.wait_until_listening()
+            bot.dispatch_message(types.SimpleNamespace(channel=channel, author=foreign, content="remove 101"))
+            await asyncio.sleep(0)
+            cog._sticky_roles.remove_sticky_role.assert_not_awaited()
+            bot.is_admin.assert_awaited_once_with(local)
+            local.guild_permissions.manage_guild = True
+            await bot.wait_until_listening()
+            bot.dispatch_message(types.SimpleNamespace(channel=channel, author=foreign, content="change 101 202"))
+            await asyncio.wait_for(task, 1)
+            cog._sticky_role_db_change.assert_awaited_once_with(local, 101, "202")
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     async def test_deleted_role_prompt_does_not_listen_when_the_ping_is_not_delivered(self):
         bot = FakeBot()

@@ -140,6 +140,7 @@ class TicketCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.directory.cleanup)
         self.path = Path(self.directory.name) / "githubtickets.sqlite"
         self.store = store_module.GitHubTicketsStore(self.path)
+        self.store.runtime_guild_id = 10
         self.addCleanup(self.store.close)
         await self.store.initialize()
         self.now = datetime(2026, 8, 26, 10, 0, tzinfo=timezone.utc)
@@ -574,6 +575,7 @@ class TicketCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(retry_at, self.now)
 
         reopened = store_module.GitHubTicketsStore(self.path)
+        reopened.runtime_guild_id = 10
         await reopened.initialize()
         self.assertIn(ticket.ticket_id, await reopened.due_ticket_ids(retry_at))
         self.now = retry_at
@@ -615,6 +617,7 @@ class TicketCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(retry_at, self.now)
 
         reopened = store_module.GitHubTicketsStore(self.path)
+        reopened.runtime_guild_id = 10
         await reopened.initialize()
         self.assertIn(ticket.ticket_id, await reopened.due_ticket_ids(retry_at))
         self.now = retry_at
@@ -1449,6 +1452,7 @@ class TicketCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         retry_at = await self.store.nearest_deadline()
         self.assertGreater(retry_at, self.now)
         reopened = store_module.GitHubTicketsStore(self.path)
+        reopened.runtime_guild_id = 10
         await reopened.initialize()
         self.assertIn(ticket.ticket_id, await reopened.due_ticket_ids(retry_at))
 

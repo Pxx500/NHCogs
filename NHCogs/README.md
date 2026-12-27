@@ -28,8 +28,9 @@ server from the list, make the bot leave it while NHCogs is loaded. Removing the
 alone does not trigger cleanup. Commands from Red and other cogs are not affected.
 Use Red's `[p]serverlock` to stop the bot from joining new servers.
 
-Each loaded cog handles its own data. Shared reporting clears the server's error
-channel, maintainer and all open and recovered technical failures. NHModeration
+Each loaded cog handles its own data. Shared reporting deletes the server's open and
+recovered technical failures. Leaving the server that hosts the global error channel
+clears that destination. The global maintainer remains configured. NHModeration
 deletes local cases and reports, and GitHubTickets deletes local ticket records.
 Other data can remain, including NHMisc log settings and custom commands. Leaving
 the server does not delete issues on GitHub.
@@ -63,9 +64,9 @@ directly from the corresponding `info.json` files.
 
 ## Shared commands
 
-All commands below are moderator-only and require Manage Messages. Overview commands can
-show safe syntax in a public channel, but current values are shown only in a private
-moderator channel. The shared error configuration starts unset.
+Only a Red bot owner can use the commands below. Run them in a private channel.
+Public overviews show syntax without current values. The error destination,
+maintainer and GitHubTickets server start unset, including after an upgrade.
 
 | Command | Description |
 |---|---|
@@ -73,9 +74,10 @@ moderator channel. The shared error configuration starts unset.
 | `[p]nhcogs errors` | Show the shared error configuration |
 | `[p]nhcogs errors channel [channel\|clear]` | Show, set, or clear the private error channel |
 | `[p]nhcogs errors maintainer [member\|clear]` | Show, set, or clear the error maintainer |
+| `[p]nhcogs githubtickets [here\|clear]` | Show, select or clear the one server for GitHubTickets |
 | `[p]nhcogs lag [on\|off]` | Measure event-loop lag for up to 48 hours |
 
-Run either setting command without an argument in a private channel to see its current
+Run a setting command without an argument in a private channel to see its current
 value and the syntax for changing it. Changes also require a private channel.
 The configured error channel must be hidden
 from `@everyone`, and the bot needs View Channel, Send Messages, and Attach Files there. The
@@ -84,14 +86,26 @@ maintainer setting controls the only mention target for new technical failures.
 Technical failures are stored with their retry and recovery state. Expected command,
 permission, validation, and normal operational outcomes are not reported as errors.
 
-The shared commands replace the former per-cog error commands. Old error-channel and
-maintainer settings are not used as a fallback. Configure the shared destination and
-maintainer with the commands above.
+Set the error channel and maintainer again after upgrading. Previous per-server
+settings are ignored. Everyone who can read the chosen channel can see technical
+reports from all approved servers. Restrict its membership accordingly.
+
+Only a bot owner can run [ConsoleDump](consoledump/README.md). The attachment is
+visible to readers of the private text channel where the command was invoked.
+
+## Choosing the GitHubTickets server
+
+Run `[p]nhcogs githubtickets here` on the intended approved server, then
+`[p]reload NHCogs`. Until reload, the previous selection remains active.
+Use `[p]nhcogs githubtickets clear` and reload to disable GitHubTickets.
+Switching or clearing the selection preserves tickets, profiles, settings and pending
+work. The usual moderator and participant permissions apply on the selected server.
+This selection does not change the NHCogs approved server list.
 
 ## Loop lag
 
 `[p]nhcogs lag` is a temporary check for event-loop blocking. It stays off until a
-moderator runs it in a private channel. `on` measures for 48 hours and then stops.
+bot owner runs it in a private channel. `on` measures for 48 hours and then stops.
 `off` stops it sooner. A restart during that window keeps measuring.
 
 The check times each event-loop callback and task step. It does not enable asyncio

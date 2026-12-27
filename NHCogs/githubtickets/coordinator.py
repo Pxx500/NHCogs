@@ -1086,7 +1086,9 @@ class TicketCoordinator:
                         queue_remove_label=True,
                     ),
                 )
-                if cleanup is not None:
+                # Red erasure covers all local records. Only the selected guild can
+                # dispatch Discord cleanup now. Others resume when selected again.
+                if cleanup is not None and cleanup.guild_id == self._store.runtime_guild_id:
                     self._wake_outbox()
                     await self._recover_projection_cleanup_locked(cleanup.ticket_id)
             protection_until_by_guild = {}

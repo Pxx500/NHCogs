@@ -863,19 +863,6 @@ class NHMisc(commands.Cog):
     ) -> None:
         await self._support.handle_command_error(ctx, error, source="NHMisc")
 
-    async def _report_operational_error_for_guilds(
-        self,
-        action: str,
-        error: BaseException,
-    ) -> None:
-        for guild in approved_guilds(self.bot):
-            await self.report_operational_error(
-                guild_id=guild.id,
-                source="NHMisc",
-                action=action,
-                error=error,
-            )
-
     def _ensure_bot_proxy(self):
         if self._bot_proxy is None:
             from .bot_proxy_avatar import AvatarLoader
@@ -1289,10 +1276,8 @@ class NHMisc(commands.Cog):
                 if not ping:
                     state.message = message
                 return
-            if state.message.channel.permissions_for(guild.default_role).view_channel:
-                raise commands.UserFeedbackCheckFailure(discord_text('nhmisc_achievements.the_error_channel_is_now_public'))
-            state.message = await for_bot(self.bot).run(Priority.REPLY, state.message.edit,
-                content=content, allowed_mentions=discord.AllowedMentions.none(),
+            state.message = await self._edit_reconciliation_notice(
+                state.message, content, Priority.REPLY
             )
         except Exception as error:
             await self._support.report_operational_error(
@@ -1300,14 +1285,21 @@ class NHMisc(commands.Cog):
                 action="update achievement reconciliation log", error=error,
             )
 
+    async def _edit_reconciliation_notice(self, message, content, priority):
+        async def publish(edit):
+            current = await self._support.private_error_channel()
+            if current is None or current.id != message.channel.id:
+                return None
+            return await edit(content=content, allowed_mentions=discord.AllowedMentions.none())
+
+        return await for_bot(self.bot).run_scoped(
+            priority, ("edit-message", message.channel.id), publish, message.edit
+        )
+
     async def _quietly_finalize_reconciliation_message(self, message, guild, content) -> None:
         """Leave the earlier retry notice in its final state without a ping."""
         try:
-            if message.channel.permissions_for(guild.default_role).view_channel:
-                return
-            await for_bot(self.bot).run(Priority.BACKGROUND, message.edit,
-                content=content, allowed_mentions=discord.AllowedMentions.none(),
-            )
+            await self._edit_reconciliation_notice(message, content, Priority.BACKGROUND)
         except Exception:
             log.exception(
                 "Could not update the earlier achievement reconciliation notice for guild %s",
@@ -1462,7 +1454,7 @@ class NHMisc(commands.Cog):
             for guild in approved_guilds(self.bot):
                 if await self._achievement_store.is_bootstrapped(guild.id):
                     await self._reconcile_achievement_roles_for_guild(guild)
-                elif await self._support.config.guild(guild).error_channel() is not None:
+                elif await self._rolesync_channel_id(guild) is not None:
                     await self._send_error_notice(
                         guild,
                         discord_text('nhmisc.achievement_initialization_is_required_the_achievement_database'),
@@ -1470,9 +1462,8 @@ class NHMisc(commands.Cog):
                     )
         except Exception as error:
             log.exception("Failed to reconcile role analytics on startup")
-            await self._report_operational_error_for_guilds(
-                discord_text('nhmisc.startup_role_reconciliation'),
-                error,
+            await self._support.report_global_error(
+                source="NHMisc", action=discord_text('nhmisc.startup_role_reconciliation'), error=error,
             )
 
     async def _role_analytics_daily_loop(self) -> None:
@@ -1488,9 +1479,8 @@ class NHMisc(commands.Cog):
                         await self._reconcile_achievement_roles_for_guild(guild)
             except Exception as error:
                 log.exception("Failed to run daily role analytics reconciliation")
-                await self._report_operational_error_for_guilds(
-                    discord_text('nhmisc.daily_role_reconciliation'),
-                    error,
+                await self._support.report_global_error(
+                    source="NHMisc", action=discord_text('nhmisc.daily_role_reconciliation'), error=error,
                 )
 
     @commands.Cog.listener()
@@ -1514,9 +1504,8 @@ class NHMisc(commands.Cog):
                             await self._reconcile_achievement_roles_for_guild(guild)
                 except Exception as error:
                     log.exception("Failed to reconcile achievement roles after resume")
-                    await self._report_operational_error_for_guilds(
-                        discord_text('nhmisc.resume_role_reconciliation'),
-                        error,
+                    await self._support.report_global_error(
+                        source="NHMisc", action=discord_text('nhmisc.resume_role_reconciliation'), error=error,
                     )
                 if not getattr(self, "_resume_reconcile_pending", False):
                     return
@@ -4246,6 +4235,12 @@ class NHMisc(commands.Cog):
             )
         )
 
+    async def _send_rolesync_reply(self, ctx, *args, **kwargs):
+        async def check_owner(_member):
+            await self._require_rolesync_error_channel(ctx)
+
+        await send_private_reply(ctx, *args, check_member=check_owner, **kwargs)
+
     async def _upload_achievement_sync_backup(
         self,
         ctx: commands.Context,
@@ -4295,7 +4290,7 @@ class NHMisc(commands.Cog):
             for name, data in artifacts
         ]
         try:
-            await send_private_reply(
+            await self._send_rolesync_reply(
                 ctx,
                 discord_text(
                     'nhmisc_role_analytics.achievement_synchronization_backup_database_sha_256_discord',
@@ -4411,7 +4406,7 @@ class NHMisc(commands.Cog):
 
     @rolesync.command(name="discord")
     @commands.guild_only()
-    @commands.has_permissions(manage_messages=True)
+    @commands.is_owner()
     @message_doc('nhmisc_achievements.help.rolesync_discord')
     async def rolesync_discord(self, ctx: commands.Context) -> None:
         guild_id = ctx.guild.id
@@ -4437,7 +4432,7 @@ class NHMisc(commands.Cog):
             )
             await self._upload_achievement_sync_backup(ctx, snapshot)
             try:
-                await send_private_reply(ctx, summary, allowed_mentions=discord.AllowedMentions.none())
+                await self._send_rolesync_reply(ctx, summary, allowed_mentions=discord.AllowedMentions.none())
             except discord.HTTPException as error:
                 raise commands.UserFeedbackCheckFailure(
                     discord_text('nhmisc_achievements.could_not_publish_the_synchronization_plan')
@@ -4451,6 +4446,7 @@ class NHMisc(commands.Cog):
             if not confirmed:
                 return
 
+            await self._require_rolesync_error_channel(ctx)
             fresh_snapshot = await self._achievement_discord_snapshot(ctx.guild)
             if fresh_snapshot != snapshot:
                 await self._support.send_log_message(
@@ -4472,6 +4468,7 @@ class NHMisc(commands.Cog):
                 )
                 return
 
+            await self._require_rolesync_error_channel(ctx)
             completion = await self._apply_achievement_discord_snapshot(
                 guild_id,
                 snapshot,
@@ -4483,7 +4480,7 @@ class NHMisc(commands.Cog):
                     discord_text('nhmisc_achievements.achievement_initialization_was_already_completed'),
                 )
                 return
-            await send_private_reply(ctx, completion, allowed_mentions=discord.AllowedMentions.none())
+            await self._send_rolesync_reply(ctx, completion, allowed_mentions=discord.AllowedMentions.none())
         finally:
             self._achievement_syncing_guilds.discard(guild_id)
 
@@ -4499,10 +4496,18 @@ class NHMisc(commands.Cog):
             return f"#{name}"
         return discord_text('nhmisc_achievements.the_configured_error_channel', channel_id=channel_id)
 
+    async def _rolesync_channel_id(self, guild: discord.Guild) -> int | None:
+        destination = await self._support.config.error_destination()
+        if destination is None or destination["guild_id"] != guild.id:
+            return None
+        return destination["channel_id"]
+
     async def _require_rolesync_error_channel(self, ctx: commands.Context) -> discord.TextChannel:
-        """Accept rolesync discord only in the shared operational error channel."""
-        channel_id = await self._support.config.guild(ctx.guild).error_channel()
-        channel = ctx.channel
+        """Recheck bot ownership and the live destination before each sensitive step."""
+        if not await ctx.bot.is_owner(ctx.author):
+            raise commands.UserFeedbackCheckFailure(discord_text("shared.command_feedback.denied"))
+        channel_id = await self._rolesync_channel_id(ctx.guild)
+        channel = ctx.guild.get_channel(ctx.channel.id)
         if channel_id is None:
             raise commands.UserFeedbackCheckFailure(
                 discord_text('nhmisc_role_analytics.configure_the_shared_error_channel_before_running')
@@ -7339,7 +7344,7 @@ class NHMisc(commands.Cog):
         if role.id in await self._moderation_sticky_roles(role.guild):
             return
 
-        channel = await self._private_error_channel(role.guild)
+        channel = await self._support.private_error_channel()
         if channel is None:
             log.warning(
                 "Sticky role %s was deleted in guild %s but the error channel is unavailable",
@@ -7884,15 +7889,6 @@ class NHMisc(commands.Cog):
             failure_action="report role analytics chunk failure",
         )
 
-    async def _private_error_channel(
-        self, guild: discord.Guild
-    ) -> discord.TextChannel | None:
-        channel_id = await self._support.config.guild(guild).error_channel()
-        channel = self._support.get_log_channel(guild, channel_id)
-        if channel is None or self._channel_allows_everyone(channel, guild):
-            return None
-        return channel
-
     async def _send_moderation_log(
         self,
         guild: discord.Guild,
@@ -8029,9 +8025,8 @@ class NHMisc(commands.Cog):
                 await self._close_stale_activity_days_for_all_guilds(send_reports=True)
             except Exception as error:
                 log.exception("Failed to close stale activity days")
-                await self._report_operational_error_for_guilds(
-                    discord_text('nhmisc.close_stale_activity_days'),
-                    error,
+                await self._support.report_global_error(
+                    source="NHMisc", action=discord_text('nhmisc.close_stale_activity_days'), error=error,
                 )
             try:
                 now = datetime.now(timezone.utc)
@@ -8355,11 +8350,19 @@ class NHMisc(commands.Cog):
         else:
             await for_bot(self.bot).send_message(Priority.REPLY, channel, prompt, allowed_mentions=discord.AllowedMentions.none())
 
+        async def reply(content):
+            if ping:
+                await self._send_error_notice(guild, content, channel=channel)
+            else:
+                await for_bot(self.bot).send_message(
+                    Priority.REPLY, channel, content, allowed_mentions=discord.AllowedMentions.none()
+                )
+
         deadline = time.monotonic() + 300
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                await for_bot(self.bot).send_message(Priority.REPLY, channel, discord_text('nhmisc.sticky_role_db_decision_timed_out_no'))
+                await reply(discord_text('nhmisc.sticky_role_db_decision_timed_out_no'))
                 return
 
             def check(message: discord.Message) -> bool:
@@ -8373,21 +8376,22 @@ class NHMisc(commands.Cog):
             try:
                 message = await self.bot.wait_for("message", check=check, timeout=remaining)
             except asyncio.TimeoutError:
-                await for_bot(self.bot).send_message(Priority.REPLY, channel, discord_text('nhmisc.sticky_role_db_decision_timed_out_no'))
+                await reply(discord_text('nhmisc.sticky_role_db_decision_timed_out_no'))
                 return
 
-            if not await self._can_answer_sticky_db_prompt(message, guild, requester):
+            moderator = await self._sticky_prompt_moderator(message, guild, requester)
+            if moderator is None:
                 continue
 
             command, _, argument = _parse_sticky_db_decision(message.content)
             if role_id in await self._moderation_sticky_roles(guild):
-                await for_bot(self.bot).send_message(Priority.REPLY, channel, discord_text('nhmisc.sticky_role_managed'))
+                await reply(discord_text('nhmisc.sticky_role_managed'))
                 break
             if command == "remove" and not argument:
                 config_removed, rows_removed = await self._sticky_roles.remove_sticky_role(
                     guild.id, role_id
                 )
-                await for_bot(self.bot).send_message(Priority.REPLY, channel,
+                await reply(
                     discord_text(
                         'nhmisc.sticky_role_db_entry_removed_config_row',
                         config_removed=discord_text("nhmisc.sticky_role_yes") if config_removed else discord_text("nhmisc.sticky_role_no"),
@@ -8399,7 +8403,7 @@ class NHMisc(commands.Cog):
                 config_removed = await self._sticky_roles.unconfigure_sticky_role(
                     guild.id, role_id
                 )
-                await for_bot(self.bot).send_message(Priority.REPLY, channel,
+                await reply(
                     discord_text(
                         'nhmisc.sticky_role_config_removed_saved_user_role',
                         config_removed=discord_text("nhmisc.sticky_role_yes") if config_removed else discord_text("nhmisc.sticky_role_no"),
@@ -8408,12 +8412,10 @@ class NHMisc(commands.Cog):
                 )
                 return
             if command == "change" and argument:
-                await self._handle_sticky_role_db_change(
-                    channel, message.author, role_id, argument
-                )
+                await reply(await self._sticky_role_db_change(moderator, role_id, argument))
                 return
 
-            await for_bot(self.bot).send_message(Priority.REPLY, channel,
+            await reply(
                 discord_text(
                     'nhmisc.invalid_response_use_remove_keep_or_change',
                     role_id=role_id,
@@ -8422,72 +8424,57 @@ class NHMisc(commands.Cog):
                 )
             )
 
-    async def _can_answer_sticky_db_prompt(
-        self,
-        message: discord.Message,
-        guild: discord.Guild,
-        requester: discord.Member | discord.User | None,
-    ) -> bool:
+    async def _sticky_prompt_moderator(self, message, guild, requester) -> discord.Member | None:
         if requester is not None:
-            return message.author.id == requester.id
+            return message.author if message.author.id == requester.id else None
 
-        member = message.author
-        if not isinstance(member, discord.Member):
-            member = guild.get_member(message.author.id)
-        permissions = getattr(member, "guild_permissions", None)
-        if permissions and permissions.manage_guild:
-            return True
-        return await self.bot.is_admin(message.author)
+        # A global channel can belong to a different guild than the deleted role.
+        current = await self._support.private_error_channel()
+        if current is None or current.id != message.channel.id or self.bot.get_guild(guild.id) is not guild:
+            return None
+        member = guild.get_member(message.author.id)
+        if member is None:
+            return None
+        try:
+            await self._check_manage_guild(member)
+        except commands.UserFeedbackCheckFailure:
+            return None
+        return member
 
-    async def _handle_sticky_role_db_change(
+    async def _sticky_role_db_change(
         self,
-        channel: discord.abc.Messageable,
         moderator: discord.Member,
         old_role_id: int,
         role_argument: str,
-    ) -> None:
+    ) -> str:
         guild = moderator.guild
         try:
             new_role_id = self._parse_role_id(role_argument)
-        except commands.UserFeedbackCheckFailure as exc:
-            await for_bot(self.bot).send_message(Priority.REPLY, channel, discord_text('nhmisc.no_changes_were_made', exc=exc))
-            return
 
-        if new_role_id == old_role_id:
-            await for_bot(self.bot).send_message(Priority.REPLY, channel, discord_text('nhmisc.replacement_role_has_the_same_id_no'))
-            return
+            if new_role_id == old_role_id:
+                return discord_text('nhmisc.replacement_role_has_the_same_id_no')
 
-        if new_role_id in await self._moderation_sticky_roles(guild):
-            await for_bot(self.bot).send_message(Priority.REPLY, channel, discord_text('nhmisc.sticky_role_managed'))
-            return
-        new_role = guild.get_role(new_role_id)
-        if new_role is None:
-            await for_bot(self.bot).send_message(Priority.REPLY, channel, discord_text('nhmisc.replacement_role_does_not_exist_on_this'))
-            return
-        if not self._can_restore_role(guild, new_role):
-            await for_bot(self.bot).send_message(Priority.REPLY, channel,
-                discord_text('nhmisc.i_cannot_restore_the_replacement_role_check')
-            )
-            return
-        try:
+            if new_role_id in await self._moderation_sticky_roles(guild):
+                return discord_text('nhmisc.sticky_role_managed')
+            new_role = guild.get_role(new_role_id)
+            if new_role is None:
+                return discord_text('nhmisc.replacement_role_does_not_exist_on_this')
+            if not self._can_restore_role(guild, new_role):
+                return discord_text('nhmisc.i_cannot_restore_the_replacement_role_check')
             await require_role_below_member(self.bot, guild, moderator, new_role)
         except commands.UserFeedbackCheckFailure as exc:
-            await for_bot(self.bot).send_message(Priority.REPLY, channel, discord_text('nhmisc.no_changes_were_made', exc=exc))
-            return
+            return discord_text('nhmisc.no_changes_were_made', exc=exc)
 
         config_moved, old_rows_removed, new_rows_inserted = await self._sticky_roles.replace_sticky_role(
             guild.id, old_role_id, new_role_id
         )
-        await for_bot(self.bot).send_message(Priority.REPLY, channel,
-            discord_text(
-                'nhmisc.sticky_role_db_entry_changed_replacement_role',
-                new_role_mention=new_role.mention,
-                new_role_id=new_role.id,
-                config_moved=discord_text("nhmisc.sticky_role_yes") if config_moved else discord_text("nhmisc.sticky_role_no"),
-                old_rows_removed=old_rows_removed,
-                new_rows_inserted=new_rows_inserted,
-            ),
-            allowed_mentions=discord.AllowedMentions.none(),
+        return discord_text(
+            'nhmisc.sticky_role_db_entry_changed_replacement_role',
+            new_role_mention=new_role.mention,
+            new_role_id=new_role.id,
+            config_moved=discord_text("nhmisc.sticky_role_yes") if config_moved else discord_text("nhmisc.sticky_role_no"),
+            old_rows_removed=old_rows_removed,
+            new_rows_inserted=new_rows_inserted,
         )
 
     async def _send_sticky_debug_log(self, guild: discord.Guild, content: str) -> None:
