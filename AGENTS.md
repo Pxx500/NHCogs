@@ -54,6 +54,7 @@ Write all project-authored content in English, including code identifiers, comme
 - Omit the final period in bot messages, embed fields, moderation reasons and short notices in exports. Keep question marks for questions.
 - Write conversationally. Join closely related thoughts when they read naturally as one sentence.
 - Review the text as it appears in Discord, including button labels, inserted values, errors and empty states.
+- Omit default, expected and empty values that tell the reader nothing, such as `0 failed` after a successful action. Keep them in configuration overviews and when the reader asked for them.
 
 ## Discord event loop responsiveness
 
