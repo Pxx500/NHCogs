@@ -376,6 +376,108 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 finally:
                     await cog.cog_unload()
 
+    async def test_scheduled_guild_removal_clears_dormant_data_before_unload(self):
+        with isolated_githubtickets_modules(self.data_path) as modules:
+            bot = FakeBot()
+            support = mock.Mock()
+            support.config.githubtickets_guild_id = mock.AsyncMock(side_effect=[None, 10])
+            cog = modules.githubtickets.GitHubTickets(bot, support)
+            await cog.cog_load()
+            now = datetime.now(timezone.utc)
+            await cog.config.guild_from_id(10).set_raw("ticket_channel_id", value=20)
+            await cog.store.save_profile(
+                guild_id=10, user_id=100, github_user_id=500, github_username="dev",
+                automatic_pings=True, updated_at=now,
+            )
+            await cog.store.enqueue_outbox(
+                guild_id=10, repository_id=7, pr_number=1, repository_full_name="org/repo",
+                operation=modules.models.GitHubOutboxOperation.ADD_LABEL, payload={}, now=now,
+            )
+            scheduled = asyncio.create_task(cog.on_guild_remove(SimpleNamespace(id=10)))
+            await cog.cog_unload()
+            self.assertTrue(scheduled.done())
+            await scheduled
+
+            replacement = modules.githubtickets.GitHubTickets(bot, support)
+            await replacement.cog_load()
+            try:
+                self.assertIsNone(await replacement.store.get_profile(10, 100))
+                self.assertIsNone(await replacement.config.guild_from_id(10).ticket_channel_id())
+                self.assertEqual(await replacement.store.list_due_outbox(now), ())
+            finally:
+                await replacement.cog_unload()
+
+    async def test_deferred_profile_changes_do_not_write_after_reload(self):
+        for action in ("clear", "pings", "clear_during_cancel"):
+            with self.subTest(action=action), TemporaryDirectory() as directory:
+                with isolated_githubtickets_modules(Path(directory)) as modules:
+                    await self._check_deferred_profile_change(modules, action)
+
+    async def _check_deferred_profile_change(self, modules, action):
+        bot = FakeBot()
+        support = mock.Mock()
+        support.config.githubtickets_guild_id = mock.AsyncMock(side_effect=[10, None])
+        cog = modules.githubtickets.GitHubTickets(bot, support)
+        await cog.config.guild_from_id(10).set_raw("participant_role_ids", value=[99])
+        await cog.cog_load()
+        profile = await cog.store.save_profile(
+            guild_id=10, user_id=100, github_user_id=500, github_username="dev",
+            automatic_pings=True, updated_at=datetime.now(timezone.utc),
+        )
+        replacement = modules.githubtickets.GitHubTickets(bot, support)
+        dashboard = cog._build_dashboard(10)
+        opening = FakeInteraction(role_ids=(99,))
+        submit = FakeInteraction(role_ids=(99,))
+        submit.client = bot
+        submit.followup = SimpleNamespace(send=mock.AsyncMock())
+        submit.delete_original_response = mock.AsyncMock()
+
+        async def disable(*args, **kwargs):
+            await cog.cog_unload()
+            await replacement.cog_load()
+
+        if action == "clear_during_cancel":
+            dashboard._on_profile_cleared = disable
+        else:
+            submit.response.defer = mock.AsyncMock(side_effect=disable)
+            submit.response.is_done = lambda: True
+        try:
+            if action == "pings":
+                await dashboard.children[1].callback(opening)
+                modal = opening.response.modals[0]
+                modal.ping_preferences.values = []
+                await modal.on_submit(submit)
+            else:
+                await dashboard.children[4].callback(opening)
+                confirmation = opening.response.messages[0][1]["view"]
+                self.assertTrue(await confirmation.interaction_check(submit))
+                await confirmation.children[0].callback(submit)
+            self.assertEqual(await replacement.store.get_profile(10, 100), profile)
+            submit.followup.send.assert_awaited_once()
+            self.assertTrue(submit.followup.send.await_args.kwargs["ephemeral"])
+        finally:
+            await replacement.cog_unload()
+            if not cog._stopping:
+                await cog.cog_unload()
+
+    async def test_unload_drains_profile_write_waiting_for_store_lock(self):
+        with isolated_githubtickets_modules(self.data_path) as modules:
+            bot = FakeBot()
+            support = mock.Mock()
+            support.config.githubtickets_guild_id = mock.AsyncMock(return_value=10)
+            cog = modules.githubtickets.GitHubTickets(bot, support)
+            await cog.cog_load()
+            async with cog.store._lock:
+                saving = asyncio.create_task(cog.store.update_profile_ping_preferences(
+                    guild_id=10, user_id=100, automatic_pings=True, notify_pr_reviews=False,
+                    notify_pr_review_comments=False, notify_author_pushes=False,
+                    updated_at=datetime.now(timezone.utc),
+                ))
+                unloading = asyncio.create_task(cog.cog_unload())
+                finished, _ = await asyncio.wait({unloading}, timeout=0.1)
+            await asyncio.wait_for(asyncio.gather(saving, unloading), 3)
+            self.assertFalse(finished)
+
     async def test_inactive_guild_privacy_cleanup_scrubs_locally_without_contacting_discord(self):
         with isolated_githubtickets_modules(self.data_path) as modules:
             bot = FakeBot(ready=False)

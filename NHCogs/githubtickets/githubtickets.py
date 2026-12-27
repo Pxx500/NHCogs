@@ -27,7 +27,6 @@ from NHCogs.messages import message_doc, with_problem_counts
 
 from .. import command_overview
 from ..settings_store import resolve_settings_store
-from ..storage import close_sqlite_async
 from . import presentation, settings
 from .coordinator import TicketActor, TicketCoordinator, TicketResult
 from .credentials import (
@@ -165,6 +164,7 @@ class GitHubTickets(commands.Cog):
         self._rebuild_lock = asyncio.Lock()
         self._ticket_operations: set[asyncio.Future[None]] = set()
         self._stopping = False
+        self._listeners_closed = False
         self._restoring_ticket_id: int | None = None
         self._new_ticket_command = discord.app_commands.Command(
             name=presentation.NEW_TICKET_COMMAND,
@@ -225,6 +225,7 @@ class GitHubTickets(commands.Cog):
         TicketControls.retire_registered(self.bot)
         self._restored_view_message_ids.clear()
         self._stopping = False
+        self._listeners_closed = False
         self.store.open()
         await self.store.initialize()
         await self._settings_store.initialize()
@@ -248,11 +249,15 @@ class GitHubTickets(commands.Cog):
         try:
             await self._stop_workers()
         finally:
-            await close_sqlite_async(self.store.close)
+            await self.store.aclose()
 
     async def _stop_workers(self) -> None:
         self._stopping = True
         self._unregister_application_commands()
+        # discord.py removed the listeners before unloading. Let callbacks already
+        # scheduled by dispatch enter the operation registry before draining it.
+        await asyncio.sleep(0)
+        self._listeners_closed = True
         if self._ticket_operations:
             await asyncio.wait(self._ticket_operations)
         startup_task = self._startup_task
@@ -1108,9 +1113,10 @@ class GitHubTickets(commands.Cog):
         return view
 
     @contextmanager
-    def _ticket_operation(self) -> Iterator[bool]:
+    def _ticket_operation(self, *, listener: bool = False) -> Iterator[bool]:
         """Keep resources open until an admitted operation ends, excluding caller follow-ups."""
-        if self._stopping:
+        closed = self._listeners_closed if listener else self._stopping
+        if closed:
             yield False
             return
         done = asyncio.get_running_loop().create_future()
@@ -1321,7 +1327,7 @@ class GitHubTickets(commands.Cog):
     async def on_raw_bulk_message_delete(self, payload) -> None:
         if payload.guild_id is None:
             return
-        with self._ticket_operation() as admitted:
+        with self._ticket_operation(listener=True) as admitted:
             if not admitted:
                 return
             for message_id in payload.message_ids:
@@ -1649,6 +1655,11 @@ class GitHubTickets(commands.Cog):
 
     @commands.Cog.listener()
     async def on_member_remove(self, member: discord.Member) -> None:
+        with self._ticket_operation(listener=True) as admitted:
+            if admitted:
+                await self._delete_member_profile(member)
+
+    async def _delete_member_profile(self, member: discord.Member) -> None:
         # Membership cleanup applies to dormant profiles as well.
         guild_id = int(member.guild.id)
         member_id = int(member.id)
@@ -1668,7 +1679,7 @@ class GitHubTickets(commands.Cog):
             log.exception("GitHub Tickets member profile deletion failed")
 
     async def _run_listener(self, operation, label: str, guild_id: int | None) -> None:
-        with self._ticket_operation() as admitted:
+        with self._ticket_operation(listener=True) as admitted:
             if admitted:
                 await self._retry_listener_operation(operation, label, guild_id)
 

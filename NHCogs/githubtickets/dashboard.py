@@ -8,7 +8,11 @@ from typing import Any, Protocol
 
 import discord
 
-from NHCogs.command_reply import INTERACTIVE_VIEW_TIMEOUT_SECONDS, send_followup
+from NHCogs.command_reply import (
+    INTERACTIVE_VIEW_TIMEOUT_SECONDS,
+    send_followup,
+    send_interaction_reply,
+)
 from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as catalog_text
 
@@ -79,7 +83,8 @@ async def _check_participant(
 ) -> bool:
     if actor_factory(interaction).can_participate:
         return True
-    await interaction.response.send_message(
+    await send_interaction_reply(
+        interaction,
         presentation.CANNOT_USE_ACTION,
         ephemeral=True,
         allowed_mentions=discord.AllowedMentions.none(),
@@ -946,11 +951,12 @@ class EditProfileModal(_DashboardModal):
         if not await _check_participant(interaction, self._actor_factory):
             return
         await interaction.response.defer()
-        actor = self._actor_factory(interaction)
+        if not await _check_participant(interaction, self._actor_factory):
+            return
         selected_pings = set(self.ping_preferences.values)
         await self._store.update_profile_ping_preferences(
             guild_id=self._guild_id,
-            user_id=actor.user_id,
+            user_id=interaction.user.id,
             automatic_pings="automatic_pings" in selected_pings,
             notify_pr_reviews="notify_pr_reviews" in selected_pings,
             notify_pr_review_comments="notify_pr_review_comments" in selected_pings,
@@ -1409,12 +1415,15 @@ class ClearProfileConfirmation(_DashboardView):
 
     async def _clear(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
-        actor = self._actor_factory(interaction)
+        if not await _check_participant(interaction, self._actor_factory):
+            return
         if self._on_profile_cleared is not None:
-            await self._on_profile_cleared(self._guild_id, actor.user_id)
+            await self._on_profile_cleared(self._guild_id, interaction.user.id)
+            if not await _check_participant(interaction, self._actor_factory):
+                return
         await self._store.save_profile(
             guild_id=self._guild_id,
-            user_id=actor.user_id,
+            user_id=interaction.user.id,
             github_user_id=None,
             github_username=None,
             automatic_pings=False,

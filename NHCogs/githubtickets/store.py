@@ -15,6 +15,7 @@ from NHCogs.storage import (
     SQLiteConnectionManager,
     SQLiteStore,
     apply_migrations,
+    close_sqlite_async,
     finish_thread,
     get_path_coordination,
 )
@@ -760,6 +761,11 @@ class GitHubTicketsStore(SQLiteStore):
         self._team_guild_gen: dict[int, int] = {}
         self._profiles_cache: dict[tuple[int, int], Profile] = {}
         self._profile_entry_gen: dict[tuple[int, int], int] = {}
+
+    async def aclose(self) -> None:
+        """Finish writes already waiting on the store before closing SQLite."""
+        async with self._lock:
+            await close_sqlite_async(self.close)
 
     async def initialize(self) -> None:
         async with self._lock:
