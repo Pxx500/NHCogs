@@ -8,7 +8,9 @@ GitHub Tickets publishes pull request review tickets in Discord and keeps them s
 
 GitHub Tickets is loaded as part of the combined `NHCogs` extension.
 
-The bot owner selects one approved server with `[p]nhcogs githubtickets here` in a private channel in that server, then reloads NHCogs. Run `[p]nhcogs githubtickets` to see the configured server or `[p]nhcogs githubtickets clear` and reload to disable the integration. The selection starts empty, including on upgrade. Changing the selection takes effect on reload and leaves each server's settings, profiles, tickets and queued work in place. Selecting a server again resumes its pending work, including overdue deadlines. Member departures, server removal and user data deletion still clear their local data. The GitHub App credentials belong to the bot.
+The bot owner selects one approved server with `[p]nhcogs githubtickets here` in a private channel in that server, then reloads NHCogs. Run `[p]nhcogs githubtickets` to see the configured server or `[p]nhcogs githubtickets clear` and reload to disable the integration. The selection starts empty, including on upgrade. Changing the selection takes effect on reload and leaves each server's settings, profiles, tickets and queued work in place. Selecting a server again resumes its pending work, including overdue deadlines. Member departures, server removal and user data deletion still clear their local data.
+
+Deleting a ticket message, thread or channel on an inactive server cancels its pending ticket updates locally. Any remaining Discord and GitHub cleanup waits until that server is selected again. Updating the shared GitHub App credentials requeues failed writes, and only the active server can send them.
 
 ```ini
 [p]load downloader

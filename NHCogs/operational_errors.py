@@ -213,6 +213,7 @@ class OperationalErrorReporter(SQLiteStore):
         channel_id: int | None = None,
         thread_id: int | None = None,
         message_id: int | None = None,
+        publish: bool = True,
     ) -> OperationalFailure | None:
         departed = self._departures[guild_id]
         if departed.is_set():
@@ -241,6 +242,8 @@ class OperationalErrorReporter(SQLiteStore):
         )
         if failure is None or departed.is_set():
             return None
+        if not publish:
+            return failure
         trace = "".join(traceback.format_exception(type(error), error, error.__traceback__))
         try:
             await self._publish_alert(failure, trace)

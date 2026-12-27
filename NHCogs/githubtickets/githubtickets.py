@@ -1284,29 +1284,35 @@ class GitHubTickets(commands.Cog):
 
     @commands.Cog.listener()
     async def on_raw_message_delete(self, payload) -> None:
+        if payload.guild_id is None:
+            return
         await self._run_listener(
-            lambda: self.coordinator.handle_message_deleted(int(payload.message_id)),
+            lambda: self.coordinator.handle_message_deleted(payload.guild_id, int(payload.message_id)),
             "raw message deletion",
-            guild_id=getattr(payload, "guild_id", None),
+            guild_id=payload.guild_id,
         )
 
     @commands.Cog.listener()
     async def on_raw_bulk_message_delete(self, payload) -> None:
+        if payload.guild_id is None:
+            return
         for message_id in payload.message_ids:
             await self._run_listener(
                 lambda message_id=message_id: self.coordinator.handle_message_deleted(
-                    int(message_id)
+                    payload.guild_id, int(message_id)
                 ),
                 "bulk message deletion",
-                guild_id=getattr(payload, "guild_id", None),
+                guild_id=payload.guild_id,
             )
 
     @commands.Cog.listener()
     async def on_raw_thread_delete(self, payload) -> None:
+        if payload.guild_id is None:
+            return
         await self._run_listener(
-            lambda: self.coordinator.handle_thread_deleted(int(payload.thread_id)),
+            lambda: self.coordinator.handle_thread_deleted(payload.guild_id, int(payload.thread_id)),
             "thread deletion",
-            guild_id=getattr(payload, "guild_id", None),
+            guild_id=payload.guild_id,
         )
 
     @commands.Cog.listener()
@@ -1317,7 +1323,7 @@ class GitHubTickets(commands.Cog):
             return
         if service_name == RELAY_TOKEN_SERVICE and self._serves(self.store.runtime_guild_id):
             await self._run_listener(
-                self._reload_github_relay, "reload GitHub relay settings", guild_id=None, require_selection=False
+                self._reload_github_relay, "reload GitHub relay settings", guild_id=None
             )
             return
         if service_name != "githubtickets":
@@ -1326,7 +1332,6 @@ class GitHubTickets(commands.Cog):
             self._reload_github_runtime,
             "reload GitHub App credentials",
             guild_id=None,
-            require_selection=False,
         )
 
     def _bump_onboarding_generation(self, guild_id: int) -> int:
@@ -1634,10 +1639,8 @@ class GitHubTickets(commands.Cog):
             )
             log.exception("GitHub Tickets member profile deletion failed")
 
-    async def _run_listener(
-        self, operation, label: str, guild_id: int | None, *, require_selection: bool = True
-    ) -> None:
-        if require_selection and not self._serves(guild_id):
+    async def _run_listener(self, operation, label: str, guild_id: int | None) -> None:
+        if self._stopping:
             return
         for attempt in range(2):
             try:
@@ -1699,6 +1702,8 @@ class GitHubTickets(commands.Cog):
 
     @commands.Cog.listener()
     async def on_guild_role_delete(self, role: discord.Role) -> None:
+        if not self._serves(role.guild.id):
+            return
         await self._run_listener(
             lambda: self._handle_guild_role_delete(role),
             "guild role deletion",
@@ -1725,7 +1730,6 @@ class GitHubTickets(commands.Cog):
             lambda: self._handle_guild_remove(guild),
             "guild removal",
             guild_id=guild.id,
-            require_selection=False,
         )
 
     async def _handle_guild_remove(self, guild) -> None:

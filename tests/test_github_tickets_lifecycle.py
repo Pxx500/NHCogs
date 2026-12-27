@@ -293,6 +293,67 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await cog.cog_unload()
 
+    async def test_deleted_tickets_cancel_stale_writes_and_defer_cleanup_until_reselected(self):
+        for selected in (None, 11):
+            with self.subTest(selected=selected), TemporaryDirectory() as directory:
+                with isolated_githubtickets_modules(Path(directory)) as modules:
+                    await self._check_dormant_deletions(modules, selected)
+
+    async def _check_dormant_deletions(self, modules, selected):
+        bot = FakeBot(ready=False)
+        bot.channels = {20: CachedChannel(), 50: CachedThread(), 51: CachedThread(51)}
+        support = mock.Mock()
+        support.config.githubtickets_guild_id = mock.AsyncMock(side_effect=[10, selected, 10])
+        cog = modules.githubtickets.GitHubTickets(bot, support)
+        await cog.cog_load()
+        try:
+            now = datetime.now(timezone.utc)
+            for index in range(4):
+                ticket = await cog.store.create_ticket(modules.models.NewTicket(
+                    guild_id=10, channel_id=21 if index == 3 else 20, author_id=30,
+                    pr_title="Title", pr_url=f"https://example.test/{index + 1}", team_display="",
+                    routing_mode=modules.models.RoutingMode.NONE, direct_target_id=None,
+                    team_ids=(), created_at=now, repository_id=7, pr_number=index + 1,
+                    repository_full_name="org/repo", queue_add_label=True, teams_to_request=("team",),
+                ))
+                await cog.store.activate_ticket(
+                    ticket.ticket_id, message_id=40 + index, thread_id=50 + index,
+                    protection_until=now, next_action=None, next_action_at=None, updated_at=now,
+                )
+            self.assertEqual(len(await cog.store.list_due_outbox(now)), 8)
+        finally:
+            await cog.cog_unload()
+
+        cog = modules.githubtickets.GitHubTickets(bot, support)
+        await cog.cog_load()
+        try:
+            await cog.on_raw_message_delete(SimpleNamespace(guild_id=11, message_id=40))
+            self.assertIsNotNone(await cog.store.get_ticket_by_message_id(40))
+            await cog.on_raw_message_delete(SimpleNamespace(guild_id=10, message_id=40))
+            await cog.on_raw_bulk_message_delete(SimpleNamespace(guild_id=10, message_ids={41}))
+            await cog.on_raw_thread_delete(SimpleNamespace(guild_id=10, thread_id=52))
+            await cog.on_guild_channel_delete(SimpleNamespace(guild=SimpleNamespace(id=10), id=21))
+            self.assertIsNone(await cog.store.nearest_outbox_time())
+            self.assertEqual(bot.channels[20].message.delete_calls, 0)
+            self.assertEqual(bot.channels[50].delete_calls + bot.channels[51].delete_calls, 0)
+        finally:
+            await cog.cog_unload()
+
+        cog = modules.githubtickets.GitHubTickets(bot, support)
+        await cog.cog_load()
+        try:
+            await cog._restore_runtime_once()
+            self.assertEqual(cog._restored_view_message_ids, set())
+            self.assertEqual(await cog.store.list_active_tickets(), ())
+            self.assertEqual(await cog.store.list_projection_cleanup_tickets(), ())
+            self.assertEqual(bot.channels[20].message.delete_calls, 1)
+            self.assertEqual(bot.channels[50].delete_calls + bot.channels[51].delete_calls, 2)
+            due = await cog.store.list_due_outbox(datetime.now(timezone.utc))
+            self.assertCountEqual([item.pr_number for item in due], [1, 2, 3, 4])
+            self.assertTrue(all(item.operation is modules.models.GitHubOutboxOperation.REMOVE_LABEL for item in due))
+        finally:
+            await cog.cog_unload()
+
     async def test_selection_bounds_commands_restoration_and_queued_github_work(self):
         with isolated_githubtickets_modules(self.data_path) as modules:
             now = datetime.now(timezone.utc)
@@ -319,8 +380,8 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
                         channel=SimpleNamespace(permissions_for=lambda _: SimpleNamespace(manage_messages=True)),
                     )
                     self.assertEqual(await cog.cog_check(ctx), allowed)
-                with mock.patch.object(cog.coordinator, "handle_message_deleted") as delete:
-                    await cog.on_raw_message_delete(SimpleNamespace(guild_id=11, message_id=100))
+                with mock.patch.object(cog, "_handle_guild_role_delete") as delete:
+                    await cog.on_guild_role_delete(SimpleNamespace(guild=SimpleNamespace(id=11), id=100))
                     delete.assert_not_called()
             finally:
                 await cog.cog_unload()

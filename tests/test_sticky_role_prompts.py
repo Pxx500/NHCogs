@@ -301,6 +301,23 @@ class StickyRolePromptTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(notices[1][2])
         self.assertIs(notices[1][3], channel)
 
+    async def test_local_prompt_accepts_message_member_missing_from_the_cache(self):
+        bot = FakeBot()
+        guild = types.SimpleNamespace(id=55, get_member=lambda _: None)
+        bot.get_guild = {guild.id: guild}.get
+        channel = FakeChannel(44)
+        cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = bot
+        cog._support = types.SimpleNamespace(private_error_channel=mock.AsyncMock(return_value=channel))
+        with mock.patch.object(nhmisc.discord, "Member", types.SimpleNamespace, create=True):
+            author = types.SimpleNamespace(
+                id=66, guild=guild, guild_permissions=types.SimpleNamespace(manage_guild=True)
+            )
+            message = types.SimpleNamespace(channel=channel, author=author)
+            self.assertIs(await cog._sticky_prompt_moderator(message, guild, None), author)
+            author.guild = types.SimpleNamespace(id=77)
+            self.assertIsNone(await cog._sticky_prompt_moderator(message, guild, None))
+
     async def test_forwarded_prompt_checks_authority_and_replacement_in_the_source_guild(self):
         class Member:
             pass

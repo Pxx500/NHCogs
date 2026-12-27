@@ -920,9 +920,9 @@ class TicketCoordinator:
         async with self._lifecycle_lock:
             await finish_worker(asyncio.create_task(cleanup()))
 
-    async def handle_message_deleted(self, message_id: int) -> None:
+    async def handle_message_deleted(self, guild_id: int, message_id: int) -> None:
         ticket = await self._store.get_ticket_by_message_id(message_id)
-        if ticket is None:
+        if ticket is None or ticket.guild_id != guild_id:
             return
         async with self._ticket_lock(ticket.ticket_id):
             current = await self._store.get_ticket(ticket.ticket_id)
@@ -930,9 +930,9 @@ class TicketCoordinator:
                 return
             await self._finish_deleted_projection(current, message_absent=True)
 
-    async def handle_thread_deleted(self, thread_id: int) -> None:
+    async def handle_thread_deleted(self, guild_id: int, thread_id: int) -> None:
         ticket = await self._store.get_ticket_by_thread_id(thread_id)
-        if ticket is None:
+        if ticket is None or ticket.guild_id != guild_id:
             return
         async with self._ticket_lock(ticket.ticket_id):
             current = await self._store.get_ticket(ticket.ticket_id)
@@ -961,6 +961,11 @@ class TicketCoordinator:
                 thread_absent=thread_absent,
                 queue_remove_label=True,
             ):
+                return
+            # Save the deletion now. Startup will clean up the remaining Discord
+            # object when this server is selected again.
+            if current.guild_id != self._store.runtime_guild_id:
+                self._locks.pop(current.ticket_id, None)
                 return
             refreshed = await self._store.get_ticket(current.ticket_id)
             if refreshed is None:

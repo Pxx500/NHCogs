@@ -863,6 +863,16 @@ class NHMisc(commands.Cog):
     ) -> None:
         await self._support.handle_command_error(ctx, error, source="NHMisc")
 
+    async def _report_operational_error_for_guilds(self, action: str, error: BaseException) -> None:
+        """Keep each server's failure history and publish only one shared alert."""
+        publish = True
+        for guild in approved_guilds(self.bot):
+            failure = await self._support.report_operational_error(
+                guild_id=guild.id, source="NHMisc", action=action, error=error, publish=publish,
+            )
+            if failure is not None:
+                publish = False
+
     def _ensure_bot_proxy(self):
         if self._bot_proxy is None:
             from .bot_proxy_avatar import AvatarLoader
@@ -1462,8 +1472,8 @@ class NHMisc(commands.Cog):
                     )
         except Exception as error:
             log.exception("Failed to reconcile role analytics on startup")
-            await self._support.report_global_error(
-                source="NHMisc", action=discord_text('nhmisc.startup_role_reconciliation'), error=error,
+            await self._report_operational_error_for_guilds(
+                action=discord_text('nhmisc.startup_role_reconciliation'), error=error,
             )
 
     async def _role_analytics_daily_loop(self) -> None:
@@ -1479,8 +1489,8 @@ class NHMisc(commands.Cog):
                         await self._reconcile_achievement_roles_for_guild(guild)
             except Exception as error:
                 log.exception("Failed to run daily role analytics reconciliation")
-                await self._support.report_global_error(
-                    source="NHMisc", action=discord_text('nhmisc.daily_role_reconciliation'), error=error,
+                await self._report_operational_error_for_guilds(
+                    action=discord_text('nhmisc.daily_role_reconciliation'), error=error,
                 )
 
     @commands.Cog.listener()
@@ -1504,8 +1514,8 @@ class NHMisc(commands.Cog):
                             await self._reconcile_achievement_roles_for_guild(guild)
                 except Exception as error:
                     log.exception("Failed to reconcile achievement roles after resume")
-                    await self._support.report_global_error(
-                        source="NHMisc", action=discord_text('nhmisc.resume_role_reconciliation'), error=error,
+                    await self._report_operational_error_for_guilds(
+                        action=discord_text('nhmisc.resume_role_reconciliation'), error=error,
                     )
                 if not getattr(self, "_resume_reconcile_pending", False):
                     return
@@ -8025,8 +8035,8 @@ class NHMisc(commands.Cog):
                 await self._close_stale_activity_days_for_all_guilds(send_reports=True)
             except Exception as error:
                 log.exception("Failed to close stale activity days")
-                await self._support.report_global_error(
-                    source="NHMisc", action=discord_text('nhmisc.close_stale_activity_days'), error=error,
+                await self._report_operational_error_for_guilds(
+                    action=discord_text('nhmisc.close_stale_activity_days'), error=error,
                 )
             try:
                 now = datetime.now(timezone.utc)
@@ -8432,7 +8442,9 @@ class NHMisc(commands.Cog):
         current = await self._support.private_error_channel()
         if current is None or current.id != message.channel.id or self.bot.get_guild(guild.id) is not guild:
             return None
-        member = guild.get_member(message.author.id)
+        member = message.author
+        if getattr(member, "guild", None) is not guild or not isinstance(member, discord.Member):
+            member = guild.get_member(member.id)
         if member is None:
             return None
         try:

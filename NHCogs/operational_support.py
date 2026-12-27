@@ -527,9 +527,11 @@ class OperationalSupport(commands.Cog):
         channel_id: int | None = None,
         thread_id: int | None = None,
         message_id: int | None = None,
+        publish: bool = True,
     ) -> OperationalFailure | None:
         try:
             return await self.operational_errors.report(
+                publish=publish,
                 guild_id=guild_id,
                 source=source,
                 action=action,

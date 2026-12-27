@@ -311,6 +311,34 @@ class OperationalSupportTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(UserFeedbackCheckFailure):
             await self.support.require_private_error_channel(self.guild)
 
+    @mock.patch.object(discord, "File", mock.Mock())
+    async def test_nhmisc_records_each_guild_before_configuration_and_sends_one_alert(self):
+        other = FakeGuild(self.guild.id + 1)
+        self.bot.guilds = [self.guild, other]
+        self.bot.get_guild = {guild.id: guild for guild in self.bot.guilds}.get
+        self.bot.wait_until_ready = mock.AsyncMock()
+        await self.support.cog_load()
+        cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = self.bot
+        cog._support = self.support
+        cog._role_analytics = SimpleNamespace(
+            reconcile_enabled_guilds=mock.AsyncMock(side_effect=RuntimeError("failed"))
+        )
+        reporter = self.support.operational_errors
+        await cog._role_analytics_startup_reconcile()
+        for guild in self.bot.guilds:
+            self.assertEqual(await reporter.active_count(guild.id), 1)
+        channel = FakeTextChannel()
+        channel.guild = other
+        channel.send = mock.AsyncMock()
+        other.channels[channel.id] = channel
+        await self.support.config.error_destination.set({"guild_id": other.id, "channel_id": channel.id})
+        await cog._role_analytics_startup_reconcile()
+        channel.send.assert_awaited_once()
+        with closing(sqlite3.connect(self.path / "operational_errors.sqlite")) as db:
+            rows = db.execute("SELECT guild_id, occurrences FROM operational_failures").fetchall()
+        self.assertCountEqual(rows, [(self.guild.id, 2), (other.id, 2)])
+
     async def test_global_errors_reach_only_approved_servers(self):
         self.support.config = SimpleNamespace(
             error_destination=mock.AsyncMock(side_effect=[None, {"guild_id": 2}, {"guild_id": 1}])

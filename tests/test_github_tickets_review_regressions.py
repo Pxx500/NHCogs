@@ -341,7 +341,7 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIsNotNone(await store.get_pr_sync_state(1, 77, 99))
 
                     async def delete_during_fetch():
-                        await coordinator.handle_message_deleted(ticket.message_id)
+                        await coordinator.handle_message_deleted(ticket.guild_id, ticket.message_id)
 
                     client.on_get_pr = delete_during_fetch
                     client.bump_pr(head_sha="new-head")
