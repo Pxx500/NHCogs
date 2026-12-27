@@ -45,6 +45,7 @@ JOINWATCH_MAX_ACCOUNT_AGE_HOURS = 1_000_000
 JOINWATCH_MAX_TIMER_MINUTES = 10_080
 WAVE_PROGRESS_INTERVAL_SECONDS = 10
 WAVE_RESTORE_RETRY_DELAYS = (5, 30, 120)
+UNKNOWN_MESSAGE_CODE = 10008
 
 
 async def _reschedule_pending_roles(
@@ -790,7 +791,7 @@ async def _edit_wave_message(cog, guild, wave_id, message, priority, *, restored
     async def publish(edit):
         # A queued progress update may have been overtaken by a moderator action
         record = await cog._joinwatch_waves.status(guild, wave_id)
-        if restored_view is not None and (
+        if priority == Priority.BACKGROUND and (
             record.get("channel_id") != message.channel.id or record.get("message_id") != message.id
         ):
             return
@@ -805,7 +806,14 @@ async def _edit_wave_message(cog, guild, wave_id, message, priority, *, restored
         await edit(embed=wave_embed(record), view=view, allowed_mentions=discord.AllowedMentions.none())
         cog._wave_render_state[guild.id, wave_id] = time.monotonic(), record["status"]
 
-    await for_bot(cog.bot).run_scoped(priority, ("edit-message", message.channel.id), publish, message.edit)
+    try:
+        await for_bot(cog.bot).run_scoped(priority, ("edit-message", message.channel.id), publish, message.edit)
+    except discord.NotFound as error:
+        if error.code != UNKNOWN_MESSAGE_CODE:
+            raise
+        await cog._joinwatch_waves.detach_message(guild, wave_id, message.channel.id, message.id)
+        if restored_view is not None:
+            restored_view.stop()
 
 
 async def update_wave_message(cog, guild, record, *, restored_view=None):

@@ -358,6 +358,83 @@ class JoinwatchWaveTests(unittest.IsolatedAsyncioTestCase):
                         ])
                         self.assertFalse(await edit["view"].interaction_check(SimpleNamespace(guild_id=999)))
 
+    async def test_missing_wave_panel_is_forgotten_across_restarts_without_losing_the_wave(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as hp:
+            groups = importlib.import_module("NHCogs.honeypot.joinwatch_groups")
+            waves = importlib.import_module("NHCogs.honeypot.joinwatch_waves")
+            cog, guild, _, lifecycle, _, now, _, _, _ = _real_lifecycle_fixture(hp, groups, directory)
+            owner = cog._joinwatch_waves = waves.JoinwatchWaves(cog)
+            message = _wave_message(cog)
+            cog.bot.wait_until_red_ready = AsyncMock()
+            cog.bot.add_view = Mock()
+            cog._joinwatch_wave_edits = set()
+            cog._support = SimpleNamespace(schedule_error=Mock())
+            lifecycle.restore = AsyncMock()
+            preview = await owner.preview(guild, groups.GroupCriteria(3, 15, 6), 42, now=now)
+            wave_id = preview["id"]
+            await owner.confirm(guild, wave_id, 42, True, now=now)
+            guild.get_member = Mock(return_value=None)  # Candidates left before the wave ran
+            completed = await owner.tick(guild, now=now)
+            self.assertEqual(completed["status"], "completed")
+            await owner.attach_message(guild, wave_id, message.channel.id, message.id)
+            missing = hp.discord.NotFound()
+            missing.code = 10008
+            message.edit.side_effect = missing
+            approved = importlib.import_module("NHCogs.approved_guilds")
+            with (
+                patch.object(approved, "APPROVED_GUILD_IDS", {guild.id}),
+                patch.object(hp.discord, "Embed", _OverviewEmbed),
+                patch.object(hp.joinwatch_commands, "WAVE_RESTORE_RETRY_DELAYS", (0,)),
+            ):
+                await hp.Honeypot._restore_joinwatch(cog)
+                await asyncio.gather(*cog._joinwatch_wave_edits)
+                cog._case_store.close()
+                cog._case_store = hp.DetectionCaseStore(Path(directory) / "wave.sqlite")
+                cog._case_store.initialize()
+                cog._joinwatch_waves = waves.JoinwatchWaves(cog)
+                await hp.Honeypot._restore_joinwatch(cog)
+                await asyncio.gather(*cog._joinwatch_wave_edits)
+                saved = await cog._joinwatch_waves.status(guild, wave_id)
+                cog._case_store.close()
+            message.edit.assert_awaited_once()
+            cog._support.schedule_error.assert_not_called()
+            cog.bot.add_view.assert_called_once()
+            self.assertTrue(cog.bot.add_view.call_args.args[0].is_finished())
+            self.assertEqual(saved, completed)
+
+    async def test_missing_wave_panel_does_not_detach_a_replacement_or_hide_other_errors(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as hp:
+            groups = importlib.import_module("NHCogs.honeypot.joinwatch_groups")
+            waves = importlib.import_module("NHCogs.honeypot.joinwatch_waves")
+            cog, guild, _, _, _, now, _, _, _ = _real_lifecycle_fixture(hp, groups, directory)
+            owner = cog._joinwatch_waves = waves.JoinwatchWaves(cog)
+            message = _wave_message(cog)
+            preview = await owner.preview(guild, groups.GroupCriteria(3, 15, 6), 42, now=now)
+            wave_id = preview["id"]
+            await owner.confirm(guild, wave_id, 42, True, now=now)
+            await owner.attach_message(guild, wave_id, message.channel.id, message.id)
+            running = await owner.status(guild, wave_id)
+            unknown_channel = hp.discord.NotFound()
+            unknown_channel.code = 10003
+
+            async def replace_during_edit(**kwargs):
+                await owner.attach_message(guild, wave_id, message.channel.id, 61)
+                missing = hp.discord.NotFound()
+                missing.code = 10008
+                raise missing
+
+            with patch.object(hp.discord, "Embed", _OverviewEmbed):
+                message.edit.side_effect = unknown_channel
+                with self.assertRaises(hp.discord.NotFound):
+                    await hp.joinwatch_commands.update_wave_message(cog, guild, running)
+                self.assertEqual(await owner.status(guild, wave_id), running)
+                message.edit.side_effect = replace_during_edit
+                await hp.joinwatch_commands.update_wave_message(cog, guild, running)
+                self.assertEqual(await owner.status(guild, wave_id), {**running, "message_id": 61})
+                await hp.joinwatch_commands.update_wave_message(cog, guild, running)
+                self.assertEqual(message.edit.await_count, 2)
+            cog._case_store.close()
+
     async def test_restore_retries_channel_cache_misses_before_and_at_admission(self):
         with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as hp:
             groups = importlib.import_module("NHCogs.honeypot.joinwatch_groups")
