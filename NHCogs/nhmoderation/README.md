@@ -257,7 +257,7 @@ Each successful `voiceban` sends one random voice ban reply in the command chann
 
 Mute overrides deny sending messages, sending in threads, creating public and private threads, using application commands, adding new reactions, and speaking. They preserve the role's other overrides.
 
-NHModeration applies the configured overrides when a channel is created, at startup and after reconnecting. Use the sync commands to repair changes manually. The voice commands leave categories, text channels and Stage channels unchanged. Editing an individual channel can break category sync. Explicit channel allows for another role or an individual member can override a role deny.
+NHModeration applies the configured overrides when a channel is created, at startup and after reconnecting. Use the sync commands to repair changes manually. Voice role overrides apply only to ordinary voice channels. The bot also clears server mute if the member moved to a Stage channel, without changing their speaker status. Editing an individual channel can break category sync. Explicit channel allows for another role or an individual member can override a role deny.
 
 ### Shadowban isolation
 

@@ -831,6 +831,17 @@ class SanctionTests(IsolatedAsyncioTestCase):
         self.target.edit.assert_awaited_once()
         self.assertFalse(self.target.edit.await_args.kwargs["mute"])
 
+    async def test_unmute_clears_server_mute_after_moving_to_stage_without_changing_speaker_status(self):
+        self.connect_voice()
+        await self.execute("voicemute", "mute", expires_at=time() + 60)
+        self.target.voice = NS(channel=object(), mute=True, suppress=True)
+        self.target.roles.append(self.role)
+        self.target.edit.reset_mock()
+        await self.execute("voiceunmute", "lift")
+        self.target.edit.assert_awaited_once()
+        self.assertEqual(self.target.edit.await_args.kwargs, {"mute": False, "reason": "Release server mute"})
+        self.assertEqual(self.service.ledger.pending_voice_releases(10), {})
+
     async def test_disconnected_release_survives_restart_and_runs_only_once(self):
         await self.execute("voicemute", "mute", expires_at=time() + 60)
         self.target.roles.append(self.role)

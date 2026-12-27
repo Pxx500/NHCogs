@@ -455,7 +455,10 @@ class Sanctions:
         async def change():
             # Recheck after admission. The member could have left or switched channels.
             voice = member.voice
-            if not voice or not isinstance(voice.channel, discord.VoiceChannel):
+            if not voice or voice.channel is None:
+                return False
+            # Server mute follows members onto Stage. Leave speaker suppression alone.
+            if action != "voiceunmute" and not isinstance(voice.channel, discord.VoiceChannel):
                 return False
             if action == "voiceban":
                 await member.move_to(None, reason=mute_text("live.voiceban"))
