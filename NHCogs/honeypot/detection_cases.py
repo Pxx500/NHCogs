@@ -1725,6 +1725,20 @@ class DetectionCaseStore(SQLiteStore):
                 (guild_id, _from_timestamp(row["occurred_at"]).date().isoformat()),
             )
 
+    def detach_joinwatch_wave_message(
+        self, guild_id: int, wave_id: str, channel_id: int, message_id: int
+    ) -> None:
+        """Forget only the panel Discord rejected, even if a replacement was attached mid-edit."""
+        with self._wave_transaction(guild_id) as connection:
+            connection.execute(
+                """UPDATE joinwatch_waves
+                   SET record = json_remove(record, '$.channel_id', '$.message_id')
+                   WHERE guild_id = ? AND wave_id = ?
+                     AND json_extract(record, '$.channel_id') = ?
+                     AND json_extract(record, '$.message_id') = ?""",
+                (guild_id, wave_id, channel_id, message_id),
+            )
+
     def delete_joinwatch_wave(self, guild_id: int, wave_id: str) -> None:
         with self._wave_transaction(guild_id) as connection:
             connection.execute(

@@ -242,6 +242,12 @@ class JoinwatchWaves:
             record.update(channel_id=channel_id, message_id=message_id)
             await self._save(guild, record)
 
+    async def detach_message(self, guild, wave_id, channel_id, message_id):
+        async with self._lock(guild):
+            await finish_thread(
+                self.cog._case_store.detach_joinwatch_wave_message, guild.id, wave_id, channel_id, message_id
+            )
+
     async def restore(self, guild):
         coord = self._case_coord()
         async with self._lock(guild):
