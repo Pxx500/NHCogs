@@ -45,6 +45,7 @@ from .models import (
     TicketState,
 )
 from .presentation import (
+    bounded_activity_notification,
     direct_review_notification,
     pr_conflicts_resolved_notification,
     pr_push_activity_notification,
@@ -384,6 +385,14 @@ def _is_self_review(
         and author_profile.github_user_id is not None
         and event.actor.user_id == author_profile.github_user_id
     )
+
+
+def _request_times(events: Sequence[TimelineEvent]) -> dict[int, datetime]:
+    return {
+        event.actor.user_id: event.occurred_at
+        for event in _ordered_timeline_events(events)
+        if event.kind == "review_requested" and event.actor and not event.requested_by_bot
+    }
 
 
 def _effective_requests(
@@ -1528,7 +1537,7 @@ class GitHubSyncService:
         if not pending_assignee_now and (
             users or ticket.review_requests or (sync_state and sync_state.requested_reviewers)
         ):
-            await self._sync_review_requests(ticket, users, timeline_events or ())
+            await self._sync_review_requests(ticket, users, timeline_events or (), sync_state=sync_state)
         reported_reviewers, retry_requests = await self._report_review_requests(
             ticket, snapshot, sync_state
         )
@@ -1734,14 +1743,18 @@ class GitHubSyncService:
         return True
 
     async def _sync_review_requests(
-        self, ticket: Ticket, users: Sequence[GitHubUser], events: Sequence[TimelineEvent]
+        self, ticket: Ticket, users: Sequence[GitHubUser], events: Sequence[TimelineEvent],
+        *, sync_state: PullRequestSyncState | None = None,
     ) -> None:
         requests: list[RequestedReviewer] = []
-        times = {
-            event.actor.user_id: event.occurred_at
-            for event in _ordered_timeline_events(events)
-            if event.kind == "review_requested" and event.actor and not event.requested_by_bot
-        }
+        times = {r.github_user_id: r.requested_at for r in ticket.review_requests}
+        times.update(_request_times(events))
+        # Upgrades retain the notification cursor, which can point past an old
+        # request. Share one read without replaying the other timeline events.
+        known = (
+            {uid for uid, _ in sync_state.requested_reviewers}
+            if sync_state is not None and sync_state.pr_etag is None else set()
+        )
         for user in users:
             if user.is_bot or _is_pr_author(
                 user, github_author_id=ticket.github_author_id,
@@ -1751,11 +1764,11 @@ class GitHubSyncService:
             uid = await self._resolve_eligible_member(ticket.guild_id, user)
             if uid is None or uid == ticket.author_id or ticket.reviewer(uid):
                 continue
-            existing = ticket.request(uid)
-            requested_at = times.get(
-                user.user_id, existing.requested_at if existing and existing.github_user_id == user.user_id
-                else self._clock()
-            )
+            if user.user_id not in times and user.user_id in known:
+                history = await self._reread_timeline(ticket)
+                times.update(_request_times(history or ()))
+                known.clear()
+            requested_at = times.get(user.user_id) or self._clock()
             requests.append(RequestedReviewer(uid, requested_at, user.login, user.user_id))
         # A cleared profile hides the request from the post. Compare against
         # persisted rows in the transaction so it also leaves the database.
@@ -2225,10 +2238,13 @@ class GitHubSyncService:
                 skipped.append(target)
         if not targets and not skipped:
             return True
+        visible, content = bounded_activity_notification(
+            tuple(targets) if targets else tuple(skipped), notification
+        )
         return await self._deliver_activity_ping(
             ticket,
-            target=targets[0] if len(targets) == 1 else tuple(targets),
-            content=notification(tuple(targets) if targets else tuple(skipped)),
+            target=visible[0] if len(visible) == 1 else visible,
+            content=content,
             action="send PR push ping",
         )
 

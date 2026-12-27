@@ -1,4 +1,5 @@
 {
+  "activity.more": "{message}\n*and {count} more reviewers*",
   "activity.pr_approved": "{target_mention} {reviewer} approved [this pull request](<{url}>)",
   "activity.pr_changes_requested": "{target_mention} {reviewer} requested changes on [this pull request](<{url}>)",
   "activity.pr_commits_pushed": "{target_mention} New commits were pushed to [this pull request](<{url}>)",

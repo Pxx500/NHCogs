@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from bisect import bisect_right
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -472,7 +473,29 @@ def _safe_login(login: str) -> str:
     return _escape_link_title(login).replace("@", "@\u200b")
 
 
-ActivityTarget = int | SkippedPing | tuple[int, ...] | tuple[SkippedPing, ...]
+ActivityGroup = tuple[int, ...] | tuple[SkippedPing, ...]
+ActivityTarget = int | SkippedPing | ActivityGroup
+
+
+def bounded_activity_notification(
+    recipients: ActivityGroup, render: Callable[[ActivityGroup], str]
+) -> tuple[tuple[int, ...], str]:
+    """Fit whole recipients and the omission count in one Discord message."""
+    # Discord accepts at most 100 IDs in allowed_mentions.users.
+    limit = min(100, len(recipients)) if isinstance(recipients[0], int) else len(recipients)
+    content = render(recipients[:limit])
+    if limit < len(recipients) or len(content) > DISCORD_MESSAGE_LIMIT:
+        def shortened(count: int) -> str:
+            return catalog_text(
+                "githubtickets.activity.more", message=render(recipients[:count]),
+                count=len(recipients) - count,
+            )
+
+        limit = bisect_right(
+            range(1, limit + 1), DISCORD_MESSAGE_LIMIT, key=lambda count: len(shortened(count))
+        )
+        content = shortened(limit)
+    return tuple(uid for uid in recipients[:limit] if isinstance(uid, int)), content
 
 
 def _activity_notification(event: str, target: ActivityTarget, **values: object) -> str:

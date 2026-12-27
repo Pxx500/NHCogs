@@ -445,15 +445,20 @@ class ReviewProgressSyncTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_poll_after_migration_resolves_known_request_without_pinging(self):
+        self._second_event("review_requested", 2, "old")
+        for i in range(110):
+            self.add_event("head_ref_force_pushed", 2, f"push-{i}")
         await self.request((802, "DevB"))
         state = await self.store.get_pr_sync_state(1, 77, 99)
         await self.store.save_pr_sync_state(
-            replace(state, pr_etag=None, requested_reviewers=((802, "DevB"),), last_head_sha=None),
+            replace(state, pr_etag=None, requested_reviewers=((802, "DevB"),), last_head_sha=None,
+                    timeline_page=2, timeline_etag='"tl-p2-n11"'),
             ticket_id=self.ticket_id,
         )
         await self.poll(3)
-        self.assertIsNotNone((await self.store.get_ticket(self.ticket_id)).request(102))
+        self.assertEqual((await self.store.get_ticket(self.ticket_id)).request(102).requested_at, at(2))
         self.assertEqual(self.pings, [])
+        self.assertEqual(self.unpinged, [])
 
     async def test_unassign_during_review_lookup_supersedes_outbox_request(self):
         actor = self.mods.coordinator.TicketActor(102, True, False)
@@ -536,6 +541,42 @@ class ReviewProgressSyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ticket.assigned, (first,))
         self.assertIsNone(ticket.next_action)
         self.assertEqual((await self.store.list_exclusions(self.ticket_id))[0].user_id, 102)
+
+    async def test_large_push_lists_fit_one_message_and_allow_only_visible_mentions(self):
+        for index in range(115):
+            uid = 10**18 + index
+            await self.store.save_profile(
+                guild_id=1, user_id=uid, github_user_id=900 + index,
+                github_username=f"Reviewer-{index}", automatic_pings=True, updated_at=at(2),
+            )
+            await self.store.claim(self.ticket_id, uid, at(2), at(2))
+        self.client.push("sha2", at(3))
+        await self.poll(3)
+        await self.poll(4)
+        (targets, content), = self.pings
+        self.assertLessEqual(len(content), 2000)
+        self.assertLessEqual(len(targets), 100)
+        self.assertIn(f"and {116 - len(targets)} more", content)
+        self.assertEqual(" ".join(f"<@{uid}>" for uid in targets), content.split(" New commits")[0])
+
+    async def test_large_conflict_reason_list_fits_one_message(self):
+        for index in range(110):
+            uid = 10**18 + index
+            await self.store.save_profile(
+                guild_id=1, user_id=uid, github_user_id=900 + index,
+                github_username=f"Reviewer-{index}", automatic_pings=True,
+                notify_author_pushes=False, updated_at=at(2),
+            )
+            await self.store.claim(self.ticket_id, uid, at(2), at(2))
+        await self.set_push_pings(False)
+        ticket = await self.store.get_ticket(self.ticket_id)
+        await self.sync._deliver_conflict_ping(
+            ticket, ticket.assigned, at(3), self.client.snapshot, "sha2"
+        )
+        (targets, content), = self.unpinged
+        self.assertIsNone(targets)
+        self.assertLessEqual(len(content), 2000)
+        self.assertIn(f"and {111 - content.count('pings disabled')} more", content)
 
     async def test_grouped_push_mentions_only_enabled_reviewers_and_skips_force_pusher(self):
         await self.join_second()
