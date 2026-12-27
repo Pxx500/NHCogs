@@ -31,7 +31,7 @@ async def _saved_runtime(honeypot, *, expires_at=NOW - timedelta(days=7), downti
     member, cog = runtime.member, runtime.cog
     cog.bot.uptime = NOW.replace(tzinfo=None)
     if downtime is not None:
-        await cog.config.set_raw("joinwatch_activity", value={"last_online": (NOW - downtime).isoformat()})
+        await cog._support.config.set_raw("bot_activity", value={"last_online": (NOW - downtime).isoformat()})
     member.roles.append(runtime.role)
     member.guild.me = SimpleNamespace(id=999)
     member.guild.ban = mock.AsyncMock()
@@ -72,6 +72,7 @@ def _running(honeypot, runtime):
     _Clock.current = NOW
     with ExitStack() as stack:
         stack.enter_context(mock.patch.object(runtime.module, "datetime", _Clock))
+        stack.enter_context(mock.patch.object(runtime.module.bot_activity, "datetime", _Clock))
         stack.enter_context(mock.patch.object(honeypot.joinwatch, "datetime", _Clock))
         stack.enter_context(mock.patch.object(publication, "publish_joinwatch_incident", new=mock.AsyncMock()))
         stack.enter_context(mock.patch.object(honeypot.discord.utils, "format_dt", side_effect=lambda value, **_kw: value.isoformat(), create=True))
@@ -100,27 +101,28 @@ class JoinwatchStartupGraceTests(unittest.IsolatedAsyncioTestCase):
                         channels[88].fetch_message.assert_awaited_once()
                         await runtime.owner.close()
 
-    async def test_periodic_activity_and_clean_stop_measure_from_last_online(self):
+    async def test_short_red_restart_does_not_forfeit_grace_while_panel_is_missing(self):
         with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
-            runtime, channels = await _saved_runtime(honeypot, downtime=None, expires_at=NOW + timedelta(days=2))
-            cog = runtime.cog
-            settings = honeypot.resolve_settings_store(SimpleNamespace(), Path(directory)).namespace("Honeypot")
-            cog.config.get_raw = settings.get_raw
-            cog.config.set_raw = settings.set_raw
+            runtime, channels = await _saved_runtime(honeypot)
+            cog, guild = runtime.cog, runtime.member.guild
+            panel = channels[88].fetch_message.return_value
+            channels[88].fetch_message.return_value = SimpleNamespace(components=[])
             with _running(honeypot, runtime):
                 await runtime.owner.restore()
-                _Clock.current += timedelta(hours=13)
-                await honeypot.Honeypot.joinwatch_auto_role_loop.function(cog)
-                activity = await cog.config.get_raw("joinwatch_activity")
-                self.assertEqual(activity["last_online"], _Clock.current.isoformat())
-                _Clock.current += timedelta(seconds=30)
+                self.assertTrue(runtime.owner.timers_blocked(guild))
+                await runtime.module.bot_activity.record(cog.bot, cog._support.config)
                 await runtime.owner.close()
-                _Clock.current += timedelta(hours=12)
+                _Clock.current += timedelta(minutes=2)
                 cog.bot.uptime = _Clock.current.replace(tzinfo=None)
+                channels[88].fetch_message.return_value = panel
                 restarted = runtime.module.JoinwatchVerification(cog)
                 cog._joinwatch_verification = restarted
                 await restarted.restore()
-                channels[89].send.assert_not_awaited()
+                await honeypot.joinwatch.joinwatch_auto_role_loop(cog)
+                guild.ban.assert_not_awaited()
+                saved = await honeypot.joinwatch_state.read_row(cog, guild, runtime.member.id, "pending_role")
+                self.assertEqual(saved["expires_at"], (_Clock.current + timedelta(days=1)).isoformat())
+                channels[89].send.assert_awaited_once()
                 await restarted.close()
 
     async def test_short_restart_keeps_overdue_enforcement_blocked_only_until_panel_returns(self):
@@ -160,6 +162,7 @@ class JoinwatchStartupGraceTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(datetime.fromisoformat(entry["expires_at"]), expected)
                 channels[89].send.assert_awaited_once()
 
+                await runtime.module.bot_activity.record(cog.bot, cog._support.config)
                 _Clock.current += timedelta(minutes=10)
                 cog.bot.uptime = _Clock.current.replace(tzinfo=None)
                 await reloaded.restore()

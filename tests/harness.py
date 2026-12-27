@@ -59,8 +59,10 @@ def moderator_context(*, guild, channel=None, author=None, **options):
 
 def _operational_support():
     """External reporting dependency for isolated cog behavior tests."""
+    config = _Config()
+    config.get_raw = mock.AsyncMock(return_value={})
     return SimpleNamespace(
-        config=_Config(),
+        config=config,
         operational_errors=SimpleNamespace(
             initialize=mock.AsyncMock(),
             report=mock.AsyncMock(),

@@ -131,7 +131,8 @@ def _runtime(honeypot):
         global_settings[key] = value
 
     cog = SimpleNamespace(
-        config=SimpleNamespace(guild=lambda _guild: config, get_raw=get_global, set_raw=set_global),
+        config=SimpleNamespace(guild=lambda _guild: config),
+        _support=SimpleNamespace(config=SimpleNamespace(get_raw=get_global, set_raw=set_global)),
         bot=SimpleNamespace(guilds=[guild], get_cog=lambda _name: None, uptime=now.replace(tzinfo=None)),
         sanctions=FakeSanctions(),
         _is_protected_member=mock.AsyncMock(return_value=False),

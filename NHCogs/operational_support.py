@@ -15,7 +15,7 @@ from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as discord_text
 from NHCogs.messages import message_doc
 
-from . import loop_lag
+from . import bot_activity, loop_lag
 from .command_feedback import respond_to_command_error
 from .command_overview import channel_is_private, public_usage, send_group_overview
 from .gateway_capabilities import (
@@ -92,6 +92,7 @@ class OperationalSupport(commands.Cog):
         )
         self._report_tasks: set[asyncio.Task] = set()
         self._membership_changes = asyncio.Lock()
+        self._activity_task: asyncio.Task | None = None
         self._gateway_task: asyncio.Task | None = None
         self._gateway_states: dict[str, bool] = {}
         self.operational_errors = OperationalErrorReporter(
@@ -109,6 +110,8 @@ class OperationalSupport(commands.Cog):
         await self.log_config.migrate_from_red_config(self._legacy_log_config)
         await self.operational_errors.initialize()
         await loop_lag.resume(self.bot, self.config)
+        if callable(getattr(self.bot, "wait_until_red_ready", None)):
+            self._activity_task = asyncio.create_task(bot_activity.track(self.bot, self.config))
         if callable(getattr(self.bot, "application_info", None)):
             self._gateway_task = asyncio.create_task(self._watch_gateway_grants())
 
@@ -124,6 +127,12 @@ class OperationalSupport(commands.Cog):
 
     async def _stop_reporting(self) -> None:
         loop_lag.pause()
+        if self._activity_task is not None:
+            self._activity_task.cancel()
+            await asyncio.gather(self._activity_task, return_exceptions=True)
+            self._activity_task = None
+            if self.bot.uptime is not None:
+                await bot_activity.record(self.bot, self.config)
         if self._gateway_task is not None:
             self._gateway_task.cancel()
             await asyncio.gather(self._gateway_task, return_exceptions=True)

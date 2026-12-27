@@ -4,6 +4,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import closing
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -71,6 +72,35 @@ class OperationalSupportTests(unittest.IsolatedAsyncioTestCase):
         self.bot.application_info.return_value = SimpleNamespace(flags=flags)
         await self.support._refresh_gateway_grants()
         self.assertTrue(module.available(self.bot, "members"))
+
+    async def test_activity_survives_honeypot_absence_and_tracks_clean_shutdown(self):
+        module = sys.modules[self.support.__class__.__module__].bot_activity
+        start = datetime(2026, 10, 19, 12, tzinfo=timezone.utc)
+        self.bot.uptime = start.replace(tzinfo=None)
+        self.bot.wait_until_red_ready = mock.AsyncMock()
+        sampled = asyncio.Event()
+        save = self.support.config.set_raw
+
+        async def sample(key, *, value):
+            await save(key, value=value)
+            sampled.set()
+
+        with mock.patch.object(module, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = start + timedelta(hours=13)
+            with mock.patch.object(self.support.config, "set_raw", side_effect=sample):
+                await self.support.cog_load()
+                await asyncio.wait_for(sampled.wait(), timeout=2)
+            activity = await self.support.config.get_raw("bot_activity")
+            self.assertEqual(activity["last_online"], clock.now.return_value.isoformat())
+            clock.now.return_value += timedelta(seconds=30)
+            task = self.support._activity_task
+            await self.support.cog_unload()
+            self.assertTrue(task.cancelled())
+            self.bot.uptime = (clock.now.return_value + timedelta(hours=12)).replace(tzinfo=None)
+            self.assertIsNone(await module.last_recovery(self.bot, self.support.config))
+            self.bot.uptime += timedelta(seconds=1)
+            recovered = self.bot.uptime.replace(tzinfo=timezone.utc)
+            self.assertEqual(await module.last_recovery(self.bot, self.support.config), recovered)
 
     async def test_gateway_monitor_is_cancelled_when_support_unloads(self):
         ready = asyncio.Event()

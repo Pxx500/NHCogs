@@ -14,6 +14,7 @@ from types import SimpleNamespace
 import aiohttp
 import discord
 
+from NHCogs import bot_activity
 from NHCogs.account_snapshot import account_snapshot
 from NHCogs.approved_guilds import approved_guilds
 from NHCogs.discord_admission import Priority, for_bot
@@ -36,7 +37,6 @@ UNKNOWN_MEMBER = 10007
 MAX_ATTEMPTS = 2
 PREPARED_ENROLLMENT_CAPACITY = 32
 STARTUP_GRACE = timedelta(hours=24)
-STARTUP_DOWNTIME_THRESHOLD = timedelta(hours=12)
 log = logging.getLogger("red.Honeypot")
 
 
@@ -57,6 +57,7 @@ class VerificationResult:
 @dataclass
 class _StartupTimers:
     started: datetime
+    recovered: datetime | None
     restored: bool = False
     error: str | None = None
 
@@ -72,8 +73,6 @@ class JoinwatchVerification:
         self._deleted_challenges: set[tuple] = set()
         self._cancelled_waves: set[tuple[int, str]] = set()
         self._startup_grace_pending: dict[int, _StartupTimers] = {}
-        self._started: datetime | None = None
-        self._protect_deadlines = False
 
     async def capture_enrollment(self, member, entry):
         """Capture available context before restriction without fetching Discord data."""
@@ -1158,35 +1157,11 @@ class JoinwatchVerification:
         if issues:
             raise ValueError("\n".join(issues))
 
-    async def record_activity(self):
-        if self._started is None:
-            return
-        try:
-            await self.cog.config.set_raw("joinwatch_activity", value={
-                "started": self._started.isoformat(),
-                "last_online": datetime.now(timezone.utc).isoformat(),
-                "protect": self._protect_deadlines,
-            })
-        except Exception:
-            log.exception("Could not save JoinWatch activity")
-
     async def restore(self):
-        # Red records its first ready event in UTC and keeps it across cog reloads
         started = self.cog.bot.uptime.replace(tzinfo=timezone.utc)
-        activity = await self.cog.config.get_raw("joinwatch_activity", default={})
-        if activity.get("started") == started.isoformat():
-            # A reload can happen while a guild is still waiting for its Verify panel
-            self._protect_deadlines = activity["protect"]
-        else:
-            last_online = activity.get("last_online")
-            self._protect_deadlines = (
-                last_online is not None
-                and started - datetime.fromisoformat(last_online) > STARTUP_DOWNTIME_THRESHOLD
-            )
-        self._started = started
-        await self.record_activity()
+        recovered = await bot_activity.last_recovery(self.cog.bot, self.cog._support.config)
         guilds = approved_guilds(self.cog.bot)
-        self._startup_grace_pending = {guild.id: _StartupTimers(started) for guild in guilds}
+        self._startup_grace_pending = {guild.id: _StartupTimers(started, recovered) for guild in guilds}
         for guild in guilds:
             await self.prepare_timers(guild)
 
@@ -1221,7 +1196,7 @@ class JoinwatchVerification:
             or entry.get("verification_state") == "release_pending"
         )
 
-    async def _startup_incidents(self, guild, started):
+    async def _startup_incidents(self, guild, startup):
         open_cases = await joinwatch_state.open_maps(self.cog, guild)
         incidents = {}
         captcha_roles = set()
@@ -1230,16 +1205,20 @@ class JoinwatchVerification:
                 if not self._unfinished(entry):
                     continue
                 enrolled_at = (entry.get("history") or {}).get("enrolled_at")
-                if enrolled_at and datetime.fromisoformat(enrolled_at) >= started:
+                enrolled = datetime.fromisoformat(enrolled_at) if enrolled_at else None
+                if enrolled and enrolled >= startup.started:
                     continue
                 missing_role = entry.get("captcha_enabled") and guild.get_role(entry["role_id"]) is None
                 if entry.get("captcha_enabled") and not missing_role:
                     captcha_roles.add(entry["role_id"])
-                if not self._protect_deadlines and not missing_role:
-                    continue
-                grace_until = entry.get("startup_grace_until")
-                if grace_until and datetime.fromisoformat(grace_until) >= started + STARTUP_GRACE:
-                    continue
+                if not missing_role:
+                    # An interrupted recovery still owes grace only to pre-outage cases
+                    recovered = startup.recovered
+                    if recovered is None or (enrolled and enrolled >= recovered):
+                        continue
+                    grace_until = entry.get("startup_grace_until")
+                    if grace_until and datetime.fromisoformat(grace_until) >= recovered + STARTUP_GRACE:
+                        continue
                 incidents.setdefault(int(user_key), set()).add(entry["incident_id"])
         return incidents, captcha_roles
 
@@ -1254,12 +1233,12 @@ class JoinwatchVerification:
             if not startup.restored:
                 await self._restore_guild(guild)
                 startup.restored = True
-            incidents, captcha_roles = await self._startup_incidents(guild, startup.started)
+            incidents, captcha_roles = await self._startup_incidents(guild, startup)
             if captcha_roles:
                 issues = await self.configuration_issues(guild, restored_roles=captcha_roles)
                 if issues:
                     raise ValueError(", ".join(issues))
-            grace_until = datetime.now(timezone.utc) + STARTUP_GRACE if self._protect_deadlines else None
+            grace_until = datetime.now(timezone.utc) + STARTUP_GRACE if startup.recovered else None
             protected = await self._protect_startup_deadlines(guild, incidents, grace_until)
         except Exception as error:
             reason = str(error)
@@ -1550,4 +1529,3 @@ class JoinwatchVerification:
         self._fill_tasks.clear()
         await self.preparation.close()
         self._cancelled_waves.clear()
-        await self.record_activity()
