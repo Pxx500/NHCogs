@@ -397,6 +397,7 @@ class GitHubAppAndSyncTests(unittest.IsolatedAsyncioTestCase):
                     conn.close()
 
                 store = mods.store.GitHubTicketsStore(db_path)
+                store.runtime_guild_id = 1
                 store.open()
                 try:
                     await store.initialize()
@@ -446,6 +447,7 @@ class GitHubAppAndSyncTests(unittest.IsolatedAsyncioTestCase):
 
             with isolated_githubtickets_modules(data_path) as mods:
                 store = mods.store.GitHubTicketsStore(db_path)
+                store.runtime_guild_id = 1
                 store.open()
                 try:
                     await store.initialize()
@@ -522,6 +524,7 @@ class GitHubAppAndSyncTests(unittest.IsolatedAsyncioTestCase):
     async def _build_sync_harness(mods, data_path: Path, now: datetime):
         gh = mods.github_app
         store = mods.store.GitHubTicketsStore(data_path / "tickets.sqlite")
+        store.runtime_guild_id = 1
         store.open()
         await store.initialize()
         team_ae2 = gh.GitHubTeam(50, "ae2-review", "AE2 Review", 1)
@@ -1082,6 +1085,7 @@ class GitHubAppAndSyncTests(unittest.IsolatedAsyncioTestCase):
 
                 bot = OwnerBot()
                 cog = mods.githubtickets.GitHubTickets(bot, FakeSupport())
+                cog.store.runtime_guild_id = 42
                 try:
                     owner = SimpleNamespace(
                         id=1, guild_permissions=SimpleNamespace(manage_messages=True)

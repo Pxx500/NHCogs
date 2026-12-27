@@ -140,6 +140,7 @@ class TicketCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.directory.cleanup)
         self.path = Path(self.directory.name) / "githubtickets.sqlite"
         self.store = store_module.GitHubTicketsStore(self.path)
+        self.store.runtime_guild_id = 10
         self.addCleanup(self.store.close)
         await self.store.initialize()
         self.now = datetime(2026, 8, 26, 10, 0, tzinfo=timezone.utc)
@@ -387,8 +388,8 @@ class TicketCoordinatorTests(unittest.IsolatedAsyncioTestCase):
             ("send_ticket", ticket.ticket_id, None), ("create_thread", ticket.ticket_id, 301),
             ("delete_thread", 400), ("delete_message", 20, 300),
         ])
-        await self.coordinator.handle_message_deleted(300)
-        await self.coordinator.handle_thread_deleted(400)
+        await self.coordinator.handle_message_deleted(10, 300)
+        await self.coordinator.handle_thread_deleted(10, 400)
         self.assertEqual(await self.coordinator.rebuild(claimed), "skipped")
         self.assertEqual(await self.store.list_active_tickets(), (current,))
 
@@ -574,6 +575,7 @@ class TicketCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(retry_at, self.now)
 
         reopened = store_module.GitHubTicketsStore(self.path)
+        reopened.runtime_guild_id = 10
         await reopened.initialize()
         self.assertIn(ticket.ticket_id, await reopened.due_ticket_ids(retry_at))
         self.now = retry_at
@@ -615,6 +617,7 @@ class TicketCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(retry_at, self.now)
 
         reopened = store_module.GitHubTicketsStore(self.path)
+        reopened.runtime_guild_id = 10
         await reopened.initialize()
         self.assertIn(ticket.ticket_id, await reopened.due_ticket_ids(retry_at))
         self.now = retry_at
@@ -898,7 +901,7 @@ class TicketCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         original, = await self.store.list_active_tickets()
         key = (original.guild_id, original.repository_id, original.pr_number)
         stale = await self.store.get_pr_sync_state(*key)
-        await self.coordinator.handle_thread_deleted(original.thread_id)
+        await self.coordinator.handle_thread_deleted(original.guild_id, original.thread_id)
         self.now += timedelta(minutes=1)
         self.assertTrue((await self.coordinator.create_ticket(request, self.actor())).success)
         current = await self.store.get_pr_sync_state(*key)
@@ -944,10 +947,10 @@ class TicketCoordinatorTests(unittest.IsolatedAsyncioTestCase):
                 self.projection.errors["delete_message"] = RuntimeError("controlled cleanup")
                 if path == "message":
                     with self.assertRaisesRegex(RuntimeError, "controlled cleanup"):
-                        await self.coordinator.handle_message_deleted(ticket.message_id)
+                        await self.coordinator.handle_message_deleted(ticket.guild_id, ticket.message_id)
                 elif path == "thread":
                     with self.assertRaisesRegex(RuntimeError, "controlled cleanup"):
-                        await self.coordinator.handle_thread_deleted(ticket.thread_id)
+                        await self.coordinator.handle_thread_deleted(ticket.guild_id, ticket.thread_id)
                 elif path == "recovery":
                     await self.store.begin_finishing(ticket.ticket_id, self.now)
                     self.assertFalse((await self.coordinator.recover_projection_cleanup(
@@ -1188,7 +1191,7 @@ class TicketCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         first = await self.create_active(routing_mode=models.RoutingMode.NONE)
         self.projection.calls.clear()
 
-        await self.coordinator.handle_message_deleted(first.message_id)
+        await self.coordinator.handle_message_deleted(first.guild_id, first.message_id)
 
         self.assertIsNone(await self.store.get_ticket(first.ticket_id))
         self.assertEqual(self.projection.calls, [("delete_thread", first.thread_id)])
@@ -1197,8 +1200,8 @@ class TicketCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.projection.calls.clear()
         self.projection.not_found_operations.add("delete_message")
 
-        await self.coordinator.handle_thread_deleted(second.thread_id)
-        await self.coordinator.handle_thread_deleted(9999)
+        await self.coordinator.handle_thread_deleted(second.guild_id, second.thread_id)
+        await self.coordinator.handle_thread_deleted(10, 9999)
 
         self.assertIsNone(await self.store.get_ticket(second.ticket_id))
         self.assertEqual(
@@ -1429,7 +1432,7 @@ class TicketCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         wake_before = self.wake_count
 
         with self.assertRaisesRegex(RuntimeError, "controlled cleanup"):
-            await self.coordinator.handle_message_deleted(ticket.message_id)
+            await self.coordinator.handle_message_deleted(ticket.guild_id, ticket.message_id)
 
         retry_at = await self.store.nearest_deadline()
         self.assertGreaterEqual(
@@ -1449,6 +1452,7 @@ class TicketCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         retry_at = await self.store.nearest_deadline()
         self.assertGreater(retry_at, self.now)
         reopened = store_module.GitHubTicketsStore(self.path)
+        reopened.runtime_guild_id = 10
         await reopened.initialize()
         self.assertIn(ticket.ticket_id, await reopened.due_ticket_ids(retry_at))
 

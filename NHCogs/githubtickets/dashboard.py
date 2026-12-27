@@ -8,7 +8,11 @@ from typing import Any, Protocol
 
 import discord
 
-from NHCogs.command_reply import INTERACTIVE_VIEW_TIMEOUT_SECONDS, send_followup
+from NHCogs.command_reply import (
+    INTERACTIVE_VIEW_TIMEOUT_SECONDS,
+    send_followup,
+    send_interaction_reply,
+)
 from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as catalog_text
 
@@ -79,7 +83,8 @@ async def _check_participant(
 ) -> bool:
     if actor_factory(interaction).can_participate:
         return True
-    await interaction.response.send_message(
+    await send_interaction_reply(
+        interaction,
         presentation.CANNOT_USE_ACTION,
         ephemeral=True,
         allowed_mentions=discord.AllowedMentions.none(),
@@ -946,11 +951,12 @@ class EditProfileModal(_DashboardModal):
         if not await _check_participant(interaction, self._actor_factory):
             return
         await interaction.response.defer()
-        actor = self._actor_factory(interaction)
+        if not await _check_participant(interaction, self._actor_factory):
+            return
         selected_pings = set(self.ping_preferences.values)
         await self._store.update_profile_ping_preferences(
             guild_id=self._guild_id,
-            user_id=actor.user_id,
+            user_id=interaction.user.id,
             automatic_pings="automatic_pings" in selected_pings,
             notify_pr_reviews="notify_pr_reviews" in selected_pings,
             notify_pr_review_comments="notify_pr_review_comments" in selected_pings,
@@ -1409,12 +1415,15 @@ class ClearProfileConfirmation(_DashboardView):
 
     async def _clear(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
-        actor = self._actor_factory(interaction)
+        if not await _check_participant(interaction, self._actor_factory):
+            return
         if self._on_profile_cleared is not None:
-            await self._on_profile_cleared(self._guild_id, actor.user_id)
+            await self._on_profile_cleared(self._guild_id, interaction.user.id)
+            if not await _check_participant(interaction, self._actor_factory):
+                return
         await self._store.save_profile(
             guild_id=self._guild_id,
-            user_id=actor.user_id,
+            user_id=interaction.user.id,
             github_user_id=None,
             github_username=None,
             automatic_pings=False,
@@ -1990,122 +1999,6 @@ class GitHubTicketsDashboard(_DashboardView):
             ephemeral=True,
             allowed_mentions=discord.AllowedMentions.none(),
         )
-
-
-class DMGuildSelectView(_DashboardView):
-    PAGE_SIZE = 25
-
-    def __init__(
-        self,
-        support,
-        *,
-        user_id: int,
-        guilds: Sequence[discord.Guild],
-        is_eligible: Callable[[int, int], bool],
-        build_dashboard: Callable[[int], GitHubTicketsDashboard],
-    ) -> None:
-        super().__init__()
-        self._support = support
-        self._user_id = user_id
-        self._guilds = tuple(guilds)
-        self._is_eligible = is_eligible
-        self._build_dashboard = build_dashboard
-        self._page = 0
-
-        self.guild_select = discord.ui.Select(
-            placeholder=catalog_text("githubtickets.dm.choose_server_placeholder"),
-            options=self._page_options(),
-        )
-        self.guild_select.callback = self._select_guild
-        self.add_item(self.guild_select)
-
-        self.previous: discord.ui.Button | None = None
-        self.next: discord.ui.Button | None = None
-        if len(self._guilds) > self.PAGE_SIZE:
-            self.previous = discord.ui.Button(
-                label=presentation.PREVIOUS,
-                style=discord.ButtonStyle.secondary,
-                disabled=True,
-            )
-            self.next = discord.ui.Button(
-                label=presentation.NEXT,
-                style=discord.ButtonStyle.secondary,
-                disabled=self._page_count <= 1,
-            )
-            self.previous.callback = self._previous_page
-            self.next.callback = self._next_page
-            self.add_item(self.previous)
-            self.add_item(self.next)
-
-    @property
-    def _page_count(self) -> int:
-        return max(1, (len(self._guilds) + self.PAGE_SIZE - 1) // self.PAGE_SIZE)
-
-    def _page_options(self) -> list[discord.SelectOption]:
-        start = self._page * self.PAGE_SIZE
-        return [
-            discord.SelectOption(label=guild.name[:100], value=str(guild.id))
-            for guild in self._guilds[start : start + self.PAGE_SIZE]
-        ]
-
-    def prompt_text(self) -> str:
-        if len(self._guilds) > self.PAGE_SIZE:
-            return catalog_text(
-                "githubtickets.dm.choose_server_page",
-                page=self._page + 1,
-                page_count=self._page_count,
-            )
-        return catalog_text("githubtickets.dm.choose_server")
-
-    async def _render_page(self, interaction: discord.Interaction) -> None:
-        self.guild_select.options = self._page_options()
-        if self.previous is not None:
-            self.previous.disabled = self._page == 0
-        if self.next is not None:
-            self.next.disabled = self._page >= self._page_count - 1
-        await interaction.response.edit_message(
-            content=self.prompt_text(),
-            view=self,
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
-
-    async def _previous_page(self, interaction: discord.Interaction) -> None:
-        self._page = max(0, self._page - 1)
-        await self._render_page(interaction)
-
-    async def _next_page(self, interaction: discord.Interaction) -> None:
-        self._page = min(self._page_count - 1, self._page + 1)
-        await self._render_page(interaction)
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id != self._user_id:
-            await interaction.response.send_message(
-                presentation.CANNOT_USE_ACTION,
-                ephemeral=True,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            return False
-        return True
-
-    async def _select_guild(self, interaction: discord.Interaction) -> None:
-        guild_id = int(self.guild_select.values[0])
-        self._guild_id = guild_id
-        if not self._is_eligible(guild_id, self._user_id):
-            await interaction.response.send_message(
-                presentation.CANNOT_USE_ACTION,
-                ephemeral=True,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            return
-        dashboard = self._build_dashboard(guild_id)
-        content = await dashboard.render_content(self._user_id)
-        await interaction.response.edit_message(
-            content=content,
-            view=dashboard,
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
-        dashboard.attach_dm_message(interaction.message)
-        self.stop()
 
 
 _CREDENTIAL_FIELD_ERRORS = {

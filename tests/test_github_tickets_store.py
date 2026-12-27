@@ -47,6 +47,7 @@ class GitHubTicketsStoreTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.directory.cleanup)
         self.path = Path(self.directory.name) / "githubtickets.sqlite"
         self.store = store_module.GitHubTicketsStore(self.path)
+        self.store.runtime_guild_id = 10
         self.addCleanup(self.store.close)
         self.now = datetime(2026, 8, 26, 10, 0, tzinfo=timezone.utc)
 
@@ -596,6 +597,7 @@ class GitHubTicketsStoreTests(unittest.IsolatedAsyncioTestCase):
         ticket = await self._create_open_ticket(next_action_at=deadline)
 
         reopened = store_module.GitHubTicketsStore(self.path)
+        reopened.runtime_guild_id = 10
         self.addCleanup(reopened.close)
         await reopened.initialize()
 

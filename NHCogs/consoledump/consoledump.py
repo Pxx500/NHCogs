@@ -40,6 +40,7 @@ class ConsoleDump(commands.Cog):
 
     @commands.command(name="consoledump", usage="<bot|honeypot> <hours 1-24> [debug|info|warning|error|critical]")
     @commands.guild_only()
+    @commands.is_owner()
     @message_doc("consoledump.help.console_dump")
     async def console_dump(
         self,
@@ -51,9 +52,6 @@ class ConsoleDump(commands.Cog):
         channel = ctx.channel
         if not isinstance(channel, discord.TextChannel):
             await send_reply(ctx, msg("consoledump.consoledump.private_channel_required"))
-            return
-        if not channel.permissions_for(ctx.author).manage_messages:
-            await send_reply(ctx, msg("consoledump.consoledump.missing_permission"))
             return
         if channel.permissions_for(ctx.guild.default_role).view_channel:
             await send_reply(ctx, msg("consoledump.consoledump.public_channel"))
@@ -106,7 +104,11 @@ class ConsoleDump(commands.Cog):
             if current.permissions_for(ctx.guild.default_role).view_channel:
                 return await ctx.send(msg("consoledump.consoledump.public_channel"))
             caller = ctx.guild.get_member(ctx.author.id)
-            if caller is None or not current.permissions_for(caller).manage_messages:
+            if (
+                caller is None
+                or not await ctx.bot.is_owner(caller)
+                or not current.permissions_for(caller).view_channel
+            ):
                 return await ctx.send(msg("consoledump.consoledump.missing_permission"))
             missing = self._missing_channel_permissions(ctx.guild, current)
             if missing is not None:

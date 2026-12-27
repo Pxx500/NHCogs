@@ -16,6 +16,7 @@ class GitHubTicketsStoreCleanupTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.directory.cleanup)
         self.path = Path(self.directory.name) / "githubtickets.sqlite"
         self.store = store_module.GitHubTicketsStore(self.path)
+        self.store.runtime_guild_id = 10
         self.store.open()
         self.addCleanup(self.store.close)
         await self.store.initialize()
@@ -70,6 +71,21 @@ class GitHubTicketsStoreCleanupTests(unittest.IsolatedAsyncioTestCase):
         )
         if acknowledge:
             await self.store.acknowledge_ping(ticket.ticket_id, self.now)
+
+    async def test_dormant_tickets_do_not_wake_deadlines_or_restore_views(self):
+        ticket = await self.create_open_ticket(guild_id=20, channel_id=21, author_id=22)
+        await self.target_ticket(ticket, 23, acknowledge=True)
+        for selected in (None, 10):
+            with self.subTest(selected=selected):
+                self.store.runtime_guild_id = selected
+                self.assertEqual(await self.store.list_active_tickets(), ())
+                self.assertIsNone(await self.store.nearest_deadline())
+                self.assertEqual(await self.store.due_ticket_ids(self.now + timedelta(hours=2)), ())
+                self.assertIsNone(await self.store.get_ticket_by_public_token(ticket.public_token))
+        self.store.runtime_guild_id = 20
+        self.assertEqual((await self.store.list_active_tickets())[0].ticket_id, ticket.ticket_id)
+        self.assertIsNotNone(await self.store.nearest_deadline())
+        self.assertEqual(await self.store.due_ticket_ids(self.now + timedelta(hours=2)), (ticket.ticket_id,))
 
     async def test_channel_and_guild_cleanup_are_isolated_idempotent_and_cascading(self):
         team_10 = github_app_module.GitHubTeam(10, "rendering-review", "Rendering Review", 1)

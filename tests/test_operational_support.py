@@ -114,6 +114,9 @@ class OperationalSupportTests(unittest.IsolatedAsyncioTestCase):
         settings.update(moderation_log_channel=42)
         self.error_config.store_for(self.guild)["error_maintainer_id"] = 73
         await self.support.cog_load()
+        self.assertIsNone(await self.support.config.error_maintainer_id())
+        await self.support.config.error_maintainer_id.set(97)
+        await self.support.config.githubtickets_guild_id.set(self.guild.id)
         await self.support.report_operational_error(
             guild_id=self.guild.id,
             source="CustomCommands",
@@ -127,6 +130,8 @@ class OperationalSupportTests(unittest.IsolatedAsyncioTestCase):
         await reopened.cog_load()
 
         self.assertEqual(await reopened.log_config.guild(self.guild).moderation_log_channel(), 42)
+        self.assertEqual(await reopened.config.error_maintainer_id(), 97)
+        self.assertEqual(await reopened.config.githubtickets_guild_id(), self.guild.id)
         self.assertEqual(await reopened.config.guild(self.guild).error_maintainer_id(), 73)
         self.assertEqual(await reopened.operational_errors.active_count(self.guild.id), 1)
         self.assertTrue((self.path / "operational_errors.sqlite").is_file())
@@ -137,6 +142,9 @@ class OperationalSupportTests(unittest.IsolatedAsyncioTestCase):
         self.error_config.store_for(self.guild).update(error_channel=51, error_maintainer_id=73)
         self.error_config.store_for(other).update(error_channel=52, error_maintainer_id=74)
         await self.support.cog_load()
+        await self.support.config.error_maintainer_id.set(97)
+        destination = {"guild_id": other.id, "channel_id": 888}
+        await self.support.config.error_destination.set(destination)
         reporter = self.support.operational_errors
         with mock.patch.object(reporter, "_publish_alert"):
             for guild, source in (
@@ -157,6 +165,8 @@ class OperationalSupportTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(reopened.cog_unload)
         await reopened.cog_load()
 
+        self.assertEqual(await reopened.config.error_maintainer_id(), 97)
+        self.assertEqual(await reopened.config.error_destination(), destination)
         self.assertNotIn(self.guild.id, await reopened.config.all_guilds())
         self.assertIsNone(await self.error_config.guild(self.guild).error_channel())
         self.assertIsNone(await self.error_config.guild(self.guild).error_maintainer_id())
@@ -285,7 +295,7 @@ class OperationalSupportTests(unittest.IsolatedAsyncioTestCase):
             view_channel=role is not self.guild.default_role, send_messages=True
         )
         self.guild.channels[channel.id] = channel
-        await self.support.config.guild(self.guild).error_channel.set(channel.id)
+        await self.support.config.error_destination.set({"guild_id": self.guild.id, "channel_id": channel.id})
         self.assertIs(await self.support.require_private_error_channel(self.guild), channel)
 
         for public, can_send in ((True, True), (False, False)):
@@ -301,15 +311,46 @@ class OperationalSupportTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(UserFeedbackCheckFailure):
             await self.support.require_private_error_channel(self.guild)
 
+    @mock.patch.object(discord, "File", mock.Mock())
+    async def test_nhmisc_records_each_guild_before_configuration_and_sends_one_alert(self):
+        other = FakeGuild(self.guild.id + 1)
+        self.bot.guilds = [self.guild, other]
+        self.bot.get_guild = {guild.id: guild for guild in self.bot.guilds}.get
+        self.bot.wait_until_ready = mock.AsyncMock()
+        await self.support.cog_load()
+        cog = object.__new__(nhmisc.NHMisc)
+        cog.bot = self.bot
+        cog._support = self.support
+        cog._role_analytics = SimpleNamespace(
+            reconcile_enabled_guilds=mock.AsyncMock(side_effect=RuntimeError("failed"))
+        )
+        reporter = self.support.operational_errors
+        await cog._role_analytics_startup_reconcile()
+        for guild in self.bot.guilds:
+            self.assertEqual(await reporter.active_count(guild.id), 1)
+        channel = FakeTextChannel()
+        channel.guild = other
+        channel.send = mock.AsyncMock()
+        other.channels[channel.id] = channel
+        await self.support.config.error_destination.set({"guild_id": other.id, "channel_id": channel.id})
+        await cog._role_analytics_startup_reconcile()
+        channel.send.assert_awaited_once()
+        self.assertNotIn("Server:", channel.send.await_args.args[0])
+        with closing(sqlite3.connect(self.path / "operational_errors.sqlite")) as db:
+            rows = db.execute("SELECT guild_id, occurrences FROM operational_failures").fetchall()
+        self.assertCountEqual(rows, [(self.guild.id, 2), (other.id, 2)])
+
     async def test_global_errors_reach_only_approved_servers(self):
         self.support.config = SimpleNamespace(
-            all_guilds=mock.AsyncMock(return_value={1: {"error_channel": 5}, 2: {"error_channel": 6}})
+            error_destination=mock.AsyncMock(side_effect=[None, {"guild_id": 2}, {"guild_id": 1}])
         )
         self.support.report_operational_error = mock.AsyncMock()
         with mock.patch.object(approved_guilds, "APPROVED_GUILD_IDS", frozenset({1})):
-            await self.support.report_global_error(source="A", action="b", error=RuntimeError("c"))
+            for _ in range(3):
+                await self.support.report_global_error(source="A", action="b", error=RuntimeError("c"))
         (call,) = self.support.report_operational_error.await_args_list
         self.assertEqual(call.kwargs["guild_id"], 1)
+        self.assertTrue(call.kwargs["bot_wide"])
 
     async def test_undelivered_ping_notice_is_persisted_without_raising(self):
         await self.support.cog_load()
@@ -327,6 +368,7 @@ class OperationalSupportTests(unittest.IsolatedAsyncioTestCase):
         await self.support.cog_load()
         channel = FakeTextChannel()
         channel.guild = self.guild
+        await self.support.config.error_destination.set({"guild_id": self.guild.id, "channel_id": channel.id})
         reporter = self.support.operational_errors
 
         async def change_membership():
@@ -352,6 +394,8 @@ class OperationalSupportTests(unittest.IsolatedAsyncioTestCase):
         channel.send.assert_not_awaited()
         self.assertEqual(await reporter.active_count(self.guild.id), 0)
 
+        self.assertIsNone(await self.support.config.error_destination())
+        await self.support.config.error_destination.set({"guild_id": self.guild.id, "channel_id": channel.id})
         self.assertIsNone(await self.support.send_error_notice(
             self.guild.id, "In-flight notice", ping=True, channel=channel,
         ))
@@ -376,7 +420,7 @@ class OperationalSupportTests(unittest.IsolatedAsyncioTestCase):
         channel.guild = self.guild
         channel.send = mock.AsyncMock(side_effect=discord.HTTPException("send failed"))
         self.guild.channels[channel.id] = channel
-        await self.support.config.guild(self.guild).error_channel.set(channel.id)
+        await self.support.config.error_destination.set({"guild_id": self.guild.id, "channel_id": channel.id})
 
         message = await self.support.send_error_notice(
             self.guild.id,
@@ -394,7 +438,7 @@ class OperationalSupportTests(unittest.IsolatedAsyncioTestCase):
         channel.guild = self.guild
         channel.send = mock.AsyncMock(side_effect=discord.HTTPException("send failed"))
         self.guild.channels[channel.id] = channel
-        await self.support.config.guild(self.guild).error_channel.set(channel.id)
+        await self.support.config.error_destination.set({"guild_id": self.guild.id, "channel_id": channel.id})
 
         message = await self.support.send_error_notice(
             self.guild.id,
@@ -405,9 +449,41 @@ class OperationalSupportTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(message)
         self.assertEqual(await self.support.operational_errors.active_count(self.guild.id), 0)
 
+    async def test_caller_cannot_override_missing_or_changed_destination(self):
+        channel = FakeTextChannel(channel_id=777)
+        channel.guild = self.guild
+        channel.send = mock.AsyncMock()
+        await self.support.send_error_notice(self.guild.id, "Unset", channel=channel)
+        await self.support.config.error_destination.set({"guild_id": self.guild.id, "channel_id": 778})
+        await self.support.send_error_notice(self.guild.id, "Wrong destination", channel=channel)
+        await self.support.config.error_destination.set({"guild_id": self.guild.id, "channel_id": 777})
+        gate = for_bot(self.bot)
+        run_message = gate.run_message
+
+        async def change_destination(*args, **kwargs):
+            await self.support.config.error_destination.clear()
+            return await run_message(*args, **kwargs)
+
+        with mock.patch.object(gate, "run_message", change_destination):
+            await self.support.send_error_notice(self.guild.id, "Changed", channel=channel)
+        channel.send.assert_not_awaited()
+
+    async def test_alert_drops_an_unapproved_destination_even_for_an_approved_source(self):
+        channel = FakeTextChannel()
+        other = FakeGuild(self.guild.id + 1)
+        channel.guild = other
+        other.channels[channel.id] = channel
+        channel.send = mock.AsyncMock()
+        self.bot.get_guild = {self.guild.id: self.guild, other.id: other}.get
+        await self.support.config.error_destination.set({"guild_id": other.id, "channel_id": channel.id})
+        with mock.patch.object(approved_guilds, "APPROVED_GUILD_IDS", frozenset({self.guild.id})):
+            await self.support.send_error_notice(self.guild.id, "Do not deliver")
+        channel.send.assert_not_awaited()
+
     async def test_ping_notice_uses_the_channel_the_caller_already_resolved(self):
         await self.support.cog_load()
         channel = FakeTextChannel(channel_id=777)
+        await self.support.config.error_destination.set({"guild_id": self.guild.id, "channel_id": channel.id})
         channel.guild = self.guild
         delivered = SimpleNamespace(id=9)
         channel.send = mock.AsyncMock(return_value=delivered)
@@ -623,6 +699,7 @@ class OperationalSupportTests(unittest.IsolatedAsyncioTestCase):
         self.support.report_operational_error.assert_not_awaited()
 
     async def test_maintainer_deletion_does_not_require_nhmisc_or_clear_other_settings(self):
+        await self.support.config.error_maintainer_id.set(73)
         await self.support.config.guild(self.guild).error_maintainer_id.set(73)
         await self.support.config.guild(self.guild).error_channel.set(42)
         other_guild = SimpleNamespace(id=self.guild.id + 1)
@@ -630,6 +707,7 @@ class OperationalSupportTests(unittest.IsolatedAsyncioTestCase):
 
         await self.support.red_delete_data_for_user(requester="user", user_id=73)
 
+        self.assertIsNone(await self.support.config.error_maintainer_id())
         self.assertIsNone(await self.support.config.guild(self.guild).error_maintainer_id())
         self.assertEqual(await self.support.config.guild(self.guild).error_channel(), 42)
         self.assertEqual(await self.support.config.guild(other_guild).error_maintainer_id(), 99)

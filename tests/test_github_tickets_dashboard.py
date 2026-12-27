@@ -1015,54 +1015,6 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
             wrong_confirm_user.response.messages[0][0], presentation.CANNOT_USE_ACTION
         )
 
-    async def test_dm_guild_select_view_paginates_over_25_guilds(self):
-        guilds = [
-            types.SimpleNamespace(id=idx, name=f"Guild {idx:02d}")
-            for idx in range(1, 31)
-        ]
-        picker = dashboard_module.DMGuildSelectView(
-            support=mock.Mock(report_operational_error=mock.AsyncMock()),
-            user_id=10,
-            guilds=guilds,
-            is_eligible=lambda _gid, _uid: True,
-            build_dashboard=mock.Mock(),
-        )
-        self.assertEqual(len(picker.guild_select.options), 25)
-        self.assertEqual(picker.guild_select.options[0].label, "Guild 01")
-        self.assertEqual(picker.guild_select.options[-1].label, "Guild 25")
-        self.assertIsNotNone(picker.previous)
-        self.assertIsNotNone(picker.next)
-        self.assertTrue(picker.previous.disabled)
-        self.assertFalse(picker.next.disabled)
-        self.assertIn("Page 1 of 2", picker.prompt_text())
-
-        next_click = FakeInteraction(user_id=10)
-        await picker.next.callback(next_click)
-        self.assertEqual(len(picker.guild_select.options), 5)
-        self.assertEqual(picker.guild_select.options[0].label, "Guild 26")
-        self.assertEqual(picker.guild_select.options[-1].label, "Guild 30")
-        self.assertFalse(picker.previous.disabled)
-        self.assertTrue(picker.next.disabled)
-        self.assertIn("Page 2 of 2", next_click.response.edits[0]["content"])
-
-        prev_click = FakeInteraction(user_id=10)
-        await picker.previous.callback(prev_click)
-        self.assertEqual(len(picker.guild_select.options), 25)
-        self.assertTrue(picker.previous.disabled)
-        self.assertFalse(picker.next.disabled)
-        self.assertIn("Page 1 of 2", prev_click.response.edits[0]["content"])
-
-        small_picker = dashboard_module.DMGuildSelectView(
-            support=mock.Mock(report_operational_error=mock.AsyncMock()),
-            user_id=10,
-            guilds=guilds[:2],
-            is_eligible=lambda _gid, _uid: True,
-            build_dashboard=mock.Mock(),
-        )
-        self.assertIsNone(small_picker.previous)
-        self.assertIsNone(small_picker.next)
-        self.assertNotIn("Page ", small_picker.prompt_text())
-
     async def test_clear_profile_uses_one_button_confirmation_and_clears_silently(self):
         view, store, _actor = self.make_dashboard()
         open_interaction = FakeInteraction()

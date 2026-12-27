@@ -16,11 +16,20 @@ from typing import Any
 import discord
 
 from NHCogs.approved_guilds import is_approved
+from NHCogs.command_reply import channel_is_private
 from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.messages import message as discord_text
 from NHCogs.storage import SQLiteConnectionManager, SQLiteStore, apply_migrations, finish_thread
 
 MAX_SUMMARY_LENGTH = 1_000
+
+
+def server_notice(guild: discord.Guild, content: str) -> str:
+    """Identify the source even when two servers share a name and a destination."""
+    return discord_text(
+        "shared.operational_errors.server_notice",
+        name=guild.name.replace("`", "'"), id=guild.id, content=content,
+    )
 
 
 def _create_operational_failures(connection: sqlite3.Connection) -> None:
@@ -50,14 +59,6 @@ def _create_operational_failures(connection: sqlite3.Connection) -> None:
 
 
 _OPERATIONAL_ERRORS_MIGRATIONS = (_create_operational_failures,)
-
-
-def _channel_is_public(channel, guild) -> bool:
-    permissions_for = getattr(channel, "permissions_for", None)
-    default_role = getattr(guild, "default_role", None)
-    if permissions_for is None or default_role is None:
-        return False
-    return bool(permissions_for(default_role).view_channel)
 
 
 @dataclass(frozen=True)
@@ -220,6 +221,8 @@ class OperationalErrorReporter(SQLiteStore):
         channel_id: int | None = None,
         thread_id: int | None = None,
         message_id: int | None = None,
+        publish: bool = True,
+        bot_wide: bool = False,
     ) -> OperationalFailure | None:
         departed = self._departures[guild_id]
         if departed.is_set():
@@ -248,9 +251,11 @@ class OperationalErrorReporter(SQLiteStore):
         )
         if failure is None or departed.is_set():
             return None
+        if not publish:
+            return failure
         trace = "".join(traceback.format_exception(type(error), error, error.__traceback__))
         try:
-            await self._publish_alert(failure, trace)
+            await self._publish_alert(failure, trace, bot_wide=bot_wide)
         except Exception:
             self._logger.exception(
                 "Failed to publish NH operational error alert for guild %s",
@@ -258,7 +263,7 @@ class OperationalErrorReporter(SQLiteStore):
             )
         return failure
 
-    async def _publish_alert(self, failure: OperationalFailure, trace: str) -> None:
+    async def _publish_alert(self, failure: OperationalFailure, trace: str, *, bot_wide: bool) -> None:
         content = discord_text(
             "shared.operational_errors.report",
             source=failure.source,
@@ -278,27 +283,40 @@ class OperationalErrorReporter(SQLiteStore):
         await self.send_alert(
             failure.guild_id,
             content,
+            bot_wide=bot_wide,
             file=discord.File(
                 io.BytesIO(payload.encode("utf-8")),
                 filename=f"nh-error-{failure.fingerprint[:12]}.txt",
             ),
         )
 
-    def _configured_error_channel(self, guild, channel_id: int | None):
-        """Resolve the error channel from the guild cache, then the bot cache."""
-        if channel_id is None:
+    def resolve_destination(self, destination, *, channel=None) -> discord.TextChannel | None:
+        """Resolve only the configured private channel, including for pre-resolved notices."""
+        if not destination or not is_approved(destination["guild_id"]):
             return None
-        channel = guild.get_channel(channel_id)
-        if channel is None:
+        guild = self._bot.get_guild(destination["guild_id"])
+        if guild is None or self._departures[guild.id].is_set():
+            return None
+        channel_id = destination["channel_id"]
+        if channel is not None and (channel.id != channel_id or channel.guild.id != guild.id):
+            return None
+        current = guild.get_channel(channel_id)
+        if current is None:
             getter = getattr(self._bot, "get_channel", None)
             if getter is not None:
-                channel = getter(channel_id)
-        if channel is None:
-            return None
+                current = getter(channel_id)
+        if current is None:
+            current = channel
         text_channel_type = getattr(discord, "TextChannel", None)
-        if text_channel_type is not None and not isinstance(channel, text_channel_type):
+        if (
+            current is None
+            or (text_channel_type is not None and not isinstance(current, text_channel_type))
+            or current.guild.id != guild.id
+            or current.id != channel_id
+            or not channel_is_private(guild, current)
+        ):
             return None
-        return channel
+        return current
 
     def departure_check(self, guild_id: int) -> Callable[[], bool]:
         """Capture a check that stays true after this membership ends, even on rejoin."""
@@ -311,62 +329,41 @@ class OperationalErrorReporter(SQLiteStore):
         *,
         file: discord.File | None = None,
         ping: bool = True,
+        bot_wide: bool = False,
         channel=None,
     ) -> discord.Message | None:
-        """Publish to the shared private error channel.
-
-        Operational failures ping the configured maintainer. Other notices pass
-        ``ping=False`` and are posted without a mention. A caller that already
-        resolved the channel can pass it so a guild-cache miss does not drop it.
-        """
+        """Recheck the source membership and global destination at Discord admission."""
         departed = self._departures[guild_id]
-        guild = self._bot.get_guild(guild_id) if is_approved(guild_id) else None
-        if guild is None:
-            self._logger.error(
-                "Cannot publish NH operational error because guild %s is unavailable", guild_id
-            )
+        source = self._bot.get_guild(guild_id)
+        if not is_approved(guild_id) or source is None:
             return None
-        guild_config = self._config.guild_from_id(guild_id)
-        channel_id = await guild_config.error_channel()
-        maintainer_id = await guild_config.error_maintainer_id()
-        if channel is None and channel_id is None:
-            self._logger.error(
-                "Cannot publish NH operational error because its channel is not configured"
-            )
+        destination = await self._config.error_destination()
+        if not destination:
+            self._logger.error("Cannot publish NH operational error because its channel is not configured")
             return None
-        if ping and maintainer_id is not None:
-            maintainer = guild.get_member(maintainer_id)
-            mention = maintainer.mention if maintainer is not None else f"<@{maintainer_id}>"
-            target = maintainer if maintainer is not None else discord.Object(id=maintainer_id)
-            content = f"{mention}\n{content}"
-            allowed_mentions = discord.AllowedMentions(
-                everyone=False,
-                users=[target],
-                roles=False,
-                replied_user=False,
-            )
-        else:
-            allowed_mentions = discord.AllowedMentions.none()
+        target_departed = self._departures[destination["guild_id"]]
 
         async def publish():
-            if channel is None and await guild_config.error_channel() != channel_id:
+            maintainer_id = await self._config.error_maintainer_id() if ping else None
+            if await self._config.error_destination() != destination:
                 return None
-            if departed.is_set():
+            if departed.is_set() or target_departed.is_set() or self._bot.get_guild(guild_id) is not source:
                 return None
-            destination_id = channel.id if channel is not None else channel_id
-            current = self._configured_error_channel(guild, destination_id) or channel
+            current = self.resolve_destination(destination, channel=channel)
             if current is None:
-                self._logger.error("Cannot publish NH operational error because its channel is unavailable")
+                self._logger.error("Cannot publish NH operational error to an unavailable or public channel")
                 return None
-            if _channel_is_public(current, guild):
-                self._logger.error(
-                    "Cannot publish NH operational error because channel %s is public", current.id
+            body = content if bot_wide else server_notice(source, content)
+            allowed_mentions = discord.AllowedMentions.none()
+            if maintainer_id is not None:
+                target = current.guild.get_member(maintainer_id) or discord.Object(id=maintainer_id)
+                body = f"<@{maintainer_id}>\n{body}"
+                allowed_mentions = discord.AllowedMentions(
+                    everyone=False, users=[target], roles=False, replied_user=False
                 )
-                return None
-            return await current.send(content, file=file, allowed_mentions=allowed_mentions)
+            return await current.send(body, file=file, allowed_mentions=allowed_mentions)
 
-        destination_id = channel.id if channel is not None else channel_id
-        return await for_bot(self._bot).run_message(Priority.REPLY, destination_id, publish)
+        return await for_bot(self._bot).run_message(Priority.REPLY, destination["channel_id"], publish)
 
     @staticmethod
     def _format_context(failure: OperationalFailure) -> str | None:

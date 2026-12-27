@@ -52,7 +52,7 @@ class AchievementReconciliationRetryTests(unittest.IsolatedAsyncioTestCase):
             id=10, roles=[], top_role=SimpleNamespace(position=1), add_roles=mock.AsyncMock(),
         )
         self.guild = SimpleNamespace(
-            id=1, default_role=SimpleNamespace(id=1),
+            id=1, name="Workshop", default_role=SimpleNamespace(id=1),
             me=SimpleNamespace(top_role=SimpleNamespace(position=100),
                                guild_permissions=SimpleNamespace(manage_roles=True)),
             get_role=lambda _: role, get_channel=lambda _: self.channel,
@@ -61,7 +61,7 @@ class AchievementReconciliationRetryTests(unittest.IsolatedAsyncioTestCase):
         self.channel.guild = self.guild
         self.cog = object.__new__(nhmisc.NHMisc)
         self.cog.bot = SimpleNamespace(
-            guilds=[self.guild], intents=SimpleNamespace(members=True),
+            guilds=[self.guild], get_guild={1: self.guild}.get, intents=SimpleNamespace(members=True),
             application_flags=SimpleNamespace(
                 gateway_guild_members=True, gateway_guild_members_limited=False,
             ),
@@ -89,6 +89,7 @@ class AchievementReconciliationRetryTests(unittest.IsolatedAsyncioTestCase):
             self.channel.pings.append(ping)
             return message
 
+        support.private_error_channel = mock.AsyncMock(return_value=self.channel)
         support.send_error_notice = send_error_notice
         support.report_operational_error = nhmisc.OperationalSupport.report_operational_error.__get__(
             support, nhmisc.OperationalSupport
@@ -122,6 +123,7 @@ class AchievementReconciliationRetryTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(self.channel.edited.wait(), 1)
         self.assertEqual(len(self.channel.messages), 1)
         self.assertEqual(self.channel.pings, [False])
+        self.assertIn("Server: `Workshop` (`1`)", self.channel.messages[0].content)
         self.assertIn("Members corrected: 1", self.channel.messages[0].content)
         self.assertTrue(self.channel.messages[0].content.endswith("Retry completed"))
         self.member.add_roles.assert_awaited_once()
@@ -146,6 +148,64 @@ class AchievementReconciliationRetryTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(pending, 1)
         self.assertIsNone(state.task)
         self.member.add_roles.assert_awaited_once()
+
+    async def test_leaving_source_cancels_pending_retry_in_shared_channel(self):
+        self.channel.guild = SimpleNamespace(id=2)
+        self.cog._role_analytics.invalidate_verified_member_cache = mock.Mock()
+        await self.cog.on_resumed()
+        await asyncio.wait_for(self.sleeping.wait(), 1)
+        pending = self.cog._achievement_reconciliations[self.guild.id].task
+        self.cog.bot.get_guild = {2: self.channel.guild}.get
+        await self.cog.on_role_analytics_guild_remove(self.guild)
+        self.release.set()
+        await asyncio.gather(pending, return_exceptions=True)
+        self.assertNotIn(self.guild.id, self.cog._achievement_reconciliations)
+        self.assertEqual(self.guild.fetch_member.await_count, 1)
+        self.assertFalse(self.channel.edited.is_set())
+
+    async def test_retry_rechecks_original_membership_after_channel_lookup(self):
+        self.channel.guild = SimpleNamespace(id=2)
+        await self.cog.on_resumed()
+        await asyncio.wait_for(self.sleeping.wait(), 1)
+        pending = self.cog._achievement_reconciliations[self.guild.id].task
+
+        async def rejoin():
+            self.cog.bot.get_guild = {1: SimpleNamespace(id=1), 2: self.channel.guild}.get
+            return self.channel
+
+        self.cog._support.private_error_channel.side_effect = rejoin
+        self.release.set()
+        await asyncio.wait_for(pending, 1)
+        self.cog._support.private_error_channel.assert_awaited_once()
+        self.assertFalse(self.channel.edited.is_set())
+
+    async def test_departure_during_failed_retry_prevents_background_edit_after_rejoin(self):
+        self.channel.guild = SimpleNamespace(id=2)
+        self.cog._role_analytics.invalidate_verified_member_cache = mock.Mock()
+        self.guild.fetch_member.side_effect = nhmisc.discord.HTTPException()
+        await self.cog.on_resumed()
+        await asyncio.wait_for(self.sleeping.wait(), 1)
+
+        async def change_membership():
+            await self.cog.on_role_analytics_guild_remove(self.guild)
+            return self.channel
+
+        self.cog._support.private_error_channel.side_effect = change_membership
+        await self.cog._reconcile_achievement_roles_for_guild(self.guild, retry=True)
+        self.cog._support.private_error_channel.assert_awaited_once()
+        self.assertEqual(self.channel.pings, [False, True])
+        self.assertFalse(self.channel.edited.is_set())
+
+    async def test_retry_leaves_old_notice_untouched_when_owner_changes_channel(self):
+        await self.cog.on_resumed()
+        await asyncio.wait_for(self.sleeping.wait(), 1)
+        old_content = self.channel.messages[0].content
+        pending = self.cog._achievement_reconciliations[self.guild.id].task
+        self.cog._support.private_error_channel.return_value = SimpleNamespace(id=123)
+        self.release.set()
+        await asyncio.wait_for(pending, 1)
+        self.assertEqual(self.channel.messages[0].content, old_content)
+        self.assertFalse(self.channel.edited.is_set())
 
     async def test_failed_retry_pings_a_new_message_without_scheduling_another(self):
         self.guild.fetch_member.side_effect = nhmisc.discord.HTTPException()
@@ -449,9 +509,11 @@ class AchievementReconciliationRetryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_unload_cancels_retry_and_removes_countdown(self):
         self.prepare_unload()
+        self.channel.guild = SimpleNamespace(id=2)
         await self.cog.on_resumed()
         await asyncio.wait_for(self.sleeping.wait(), 1)
         await self.cog.cog_unload()
+        self.assertEqual(self.channel.messages[0].content.count("Server: `Workshop` (`1`)"), 1)
         self.assertTrue(self.channel.messages[0].content.endswith("Retry cancelled"))
         self.release.set()
         await asyncio.sleep(0)

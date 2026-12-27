@@ -15,6 +15,7 @@ from NHCogs.storage import (
     SQLiteConnectionManager,
     SQLiteStore,
     apply_migrations,
+    close_sqlite_async,
     finish_thread,
     get_path_coordination,
 )
@@ -746,6 +747,9 @@ class GitHubTicketsStore(SQLiteStore):
         *,
         connection_factory: ConnectionFactory = sqlite3.connect,
     ) -> None:
+        # Bind runtime scans before starting workers. Administrative data deletion
+        # and explicit guild lookups still cover all stored servers.
+        self.runtime_guild_id: int | None = None
         self._path = Path(path)
         self._db = SQLiteConnectionManager(self._path, connection_factory=connection_factory)
         self._lock = asyncio.Lock()
@@ -757,6 +761,11 @@ class GitHubTicketsStore(SQLiteStore):
         self._team_guild_gen: dict[int, int] = {}
         self._profiles_cache: dict[tuple[int, int], Profile] = {}
         self._profile_entry_gen: dict[tuple[int, int], int] = {}
+
+    async def aclose(self) -> None:
+        """Finish writes already waiting on the store before closing SQLite."""
+        async with self._lock:
+            await close_sqlite_async(self.close)
 
     async def initialize(self) -> None:
         async with self._lock:
@@ -3279,8 +3288,8 @@ class GitHubTicketsStore(SQLiteStore):
     def _get_ticket_by_public_token_sync(self, public_token: str) -> Ticket | None:
         with self._db.connection() as connection:
             row = connection.execute(
-                "SELECT * FROM tickets WHERE public_token = ?",
-                (public_token,),
+                "SELECT * FROM tickets WHERE public_token = ? AND guild_id = ?",
+                (public_token, self.runtime_guild_id),
             ).fetchone()
             return _decode_ticket(connection, row) if row is not None else None
 
@@ -3721,8 +3730,10 @@ class GitHubTicketsStore(SQLiteStore):
                 """
                 SELECT * FROM tickets
                 WHERE state IN ('open', 'claimed')
+                  AND guild_id = :guild
                 ORDER BY ticket_id
-                """
+                """,
+                {"guild": self.runtime_guild_id},
             ).fetchall()
             return tuple(_decode_ticket(connection, row) for row in rows)
 
@@ -3732,8 +3743,10 @@ class GitHubTicketsStore(SQLiteStore):
                 """
                 SELECT * FROM tickets
                 WHERE state IN ('creating', 'finishing')
+                  AND guild_id = :guild
                 ORDER BY ticket_id
-                """
+                """,
+                {"guild": self.runtime_guild_id},
             ).fetchall()
             return tuple(_decode_ticket(connection, row) for row in rows)
 
@@ -4354,13 +4367,14 @@ class GitHubTicketsStore(SQLiteStore):
                     SELECT next_action_at AS deadline
                     FROM tickets
                     WHERE state = 'open' AND next_action_at IS NOT NULL
-                        AND projection_sync_at IS NULL
+                        AND projection_sync_at IS NULL AND guild_id = :guild
                     UNION ALL
                     SELECT projection_sync_at AS deadline
                     FROM tickets
-                    WHERE projection_sync_at IS NOT NULL
+                    WHERE projection_sync_at IS NOT NULL AND guild_id = :guild
                 )
-                """
+                """,
+                {"guild": self.runtime_guild_id},
             ).fetchone()
         return _deserialize_optional_datetime(row["deadline"])
 
@@ -4369,17 +4383,16 @@ class GitHubTicketsStore(SQLiteStore):
             rows = connection.execute(
                 """
                 SELECT ticket_id FROM tickets
-                WHERE (
-                    state = 'open' AND projection_sync_at IS NULL AND next_action_at <= ?
-                ) OR (
-                    projection_sync_at <= ?
+                WHERE guild_id = :guild AND (
+                    (state = 'open' AND projection_sync_at IS NULL AND next_action_at <= :now)
+                    OR projection_sync_at <= :now
                 )
                 ORDER BY CASE
                     WHEN projection_sync_at IS NOT NULL THEN projection_sync_at
                     ELSE next_action_at
                 END, ticket_id
                 """,
-                (_serialize_datetime(now), _serialize_datetime(now)),
+                {"guild": self.runtime_guild_id, "now": _serialize_datetime(now)},
             ).fetchall()
         return tuple(int(row["ticket_id"]) for row in rows)
 
@@ -5166,11 +5179,12 @@ class GitHubTicketsStore(SQLiteStore):
             rows = connection.execute(
                 """
                 SELECT * FROM github_outbox
-                WHERE status = 'pending' AND next_attempt_at <= ?
+                WHERE status = 'pending' AND next_attempt_at <= :now
+                  AND guild_id = :guild
                 ORDER BY next_attempt_at, outbox_id
-                LIMIT ?
+                LIMIT :limit
                 """,
-                (_serialize_datetime(now), limit),
+                {"now": _serialize_datetime(now), "limit": limit, "guild": self.runtime_guild_id},
             ).fetchall()
         return tuple(_decode_outbox_item(row) for row in rows)
 
@@ -5180,8 +5194,9 @@ class GitHubTicketsStore(SQLiteStore):
                 """
                 SELECT MIN(next_attempt_at) AS next_attempt_at
                 FROM github_outbox
-                WHERE status = 'pending'
-                """
+                WHERE status = 'pending' AND guild_id = :guild
+                """,
+                {"guild": self.runtime_guild_id},
             ).fetchone()
         return _deserialize_optional_datetime(row["next_attempt_at"])
 
@@ -5356,7 +5371,9 @@ class GitHubTicketsStore(SQLiteStore):
         with self._db.connection() as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
             cursor = connection.execute(
-                "DELETE FROM github_org_invite_requests WHERE status = 'pending'"
+                """DELETE FROM github_org_invite_requests WHERE status = 'pending'
+                   AND guild_id = :guild""",
+                {"guild": self.runtime_guild_id},
             )
             return cursor.rowcount
 

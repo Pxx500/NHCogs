@@ -135,9 +135,8 @@ class RoleCommandTests(unittest.IsolatedAsyncioTestCase):
         bot, ctx = moderator_setup()
         cog = self.nhmisc_cog(bot)
         cog._can_restore_role = mock.Mock(return_value=True)
-        channel = SimpleNamespace(id=44, send=mock.AsyncMock())
-        await cog._handle_sticky_role_db_change(channel, ctx.author, 60, str(HIGH_ROLE.id))
-        channel.send.assert_awaited_once_with(f"{TOO_HIGH}\nNo changes were made")
+        result = await cog._sticky_role_db_change(ctx.author, 60, str(HIGH_ROLE.id))
+        self.assertEqual(result, f"{TOO_HIGH}\nNo changes were made")
         cog._sticky_roles.replace_sticky_role.assert_not_awaited()
 
     async def test_moderation_mute_roles_are_not_saved(self):

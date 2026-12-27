@@ -82,7 +82,12 @@ class OperationalSupport(commands.Cog):
         self._legacy_error_config.register_global(loop_lag_until=None)
         self.config = self.settings_store.namespace(
             "OperationalSupport",
-            global_defaults={"loop_lag_until": None},
+            global_defaults={
+                "loop_lag_until": None,
+                "error_destination": None,
+                "error_maintainer_id": None,
+                "githubtickets_guild_id": None,
+            },
             guild_defaults={"error_channel": None, "error_maintainer_id": None},
         )
         self._report_tasks: set[asyncio.Task] = set()
@@ -156,17 +161,16 @@ class OperationalSupport(commands.Cog):
             await asyncio.sleep(GATEWAY_GRANT_REFRESH_SECONDS)
 
     async def report_global_error(self, *, source: str, action: str, error: BaseException) -> None:
-        """Report a suite-wide failure to its configured guild destinations."""
+        """Report a process-wide failure once at the owner-selected destination."""
         try:
-            configured_guilds = await self.config.all_guilds()
+            destination = await self.config.error_destination()
         except Exception:
-            log.exception("Could not read technical error destinations")
+            log.exception("Could not read the technical error destination")
             return
-        for guild_id, settings in configured_guilds.items():
-            if is_approved(int(guild_id)) and settings.get("error_channel") is not None:
-                await self.report_operational_error(
-                    guild_id=int(guild_id), source=source, action=action, error=error
-                )
+        if destination and is_approved(destination["guild_id"]):
+            await self.report_operational_error(
+                guild_id=destination["guild_id"], source=source, action=action, error=error, bot_wide=True
+            )
 
     def schedule_error(
         self, *, source: str, action: str, error: BaseException, guild_id: int | None = None
@@ -247,32 +251,67 @@ class OperationalSupport(commands.Cog):
 
     @commands.group(name="nhcogs", invoke_without_command=True)
     @commands.guild_only()
-    @commands.has_permissions(manage_messages=True)
+    @commands.is_owner()
     @message_doc("shared.operational_support.help.nhcogs")
     async def nhcogs(self, ctx: commands.Context) -> None:
         await send_group_overview(ctx, title=discord_text("shared.operational_support.title"))
 
+    async def _owner_reply(self, ctx, *args, **kwargs):
+        async def check_owner(member):
+            if not await ctx.bot.is_owner(member):
+                raise commands.UserFeedbackCheckFailure(discord_text("shared.command_feedback.denied"))
+
+        await send_private_reply(ctx, *args, check_member=check_owner, **kwargs)
+
+    @nhcogs.command(name="githubtickets", usage=discord_text("shared.operational_support.usage.githubtickets"))
+    @commands.is_owner()
+    @message_doc("shared.operational_support.help.githubtickets")
+    async def githubtickets_server(self, ctx: commands.Context, selection: str | None = None) -> None:
+        self._require_private_configuration(ctx)
+        if selection is not None:
+            word = selection.casefold()
+            if word == "here":
+                await self.config.githubtickets_guild_id.set(ctx.guild.id)
+            elif word == "clear":
+                await self.config.githubtickets_guild_id.clear()
+            else:
+                raise commands.UserFeedbackCheckFailure(
+                    discord_text("shared.operational_support.githubtickets_usage", prefix=ctx.clean_prefix)
+                )
+        guild_id = await self.config.githubtickets_guild_id()
+        guild = ctx.bot.get_guild(guild_id) if guild_id is not None else None
+        name = discord_text("shared.operational_support.unset")
+        if guild_id is not None:
+            name = guild.name if guild else discord_text("shared.operational_support.unavailable")
+        await self._owner_reply(
+            ctx,
+            discord_text("shared.operational_support.githubtickets_selection", server=name, prefix=ctx.clean_prefix),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
     @nhcogs.command(name="lag", usage=discord_text("shared.operational_support.usage.lag"))
+    @commands.is_owner()
     @message_doc("shared.operational_support.help.lag")
     async def lag(self, ctx: commands.Context, state: str | None = None) -> None:
         self._require_private_configuration(ctx)
         if state is None:
-            await send_private_reply(ctx, loop_lag.summary_text())
+            await self._owner_reply(ctx, loop_lag.summary_text())
             return
         word = state.strip().lower()
         if word == "on":
             deadline = await loop_lag.enable(self.bot, self.config)
-            await send_private_reply(ctx,
-                discord_text("shared.loop_lag.enabled", deadline=loop_lag.format_deadline(deadline))
+            await self._owner_reply(
+                ctx, discord_text("shared.loop_lag.enabled", deadline=loop_lag.format_deadline(deadline))
             )
             return
         if word == "off":
             await loop_lag.disable(self.config)
-            await send_private_reply(ctx, loop_lag.summary_text())
+            await self._owner_reply(ctx, loop_lag.summary_text())
             return
         raise commands.UserFeedbackCheckFailure(discord_text("shared.operational_support.lag_usage"))
 
     @nhcogs.group(name="errors", invoke_without_command=True)
+    @commands.is_owner()
     @message_doc("shared.operational_support.help.errors")
     async def errors(self, ctx: commands.Context) -> None:
         await send_group_overview(
@@ -282,20 +321,26 @@ class OperationalSupport(commands.Cog):
         )
 
     async def _show_error_configuration(self, ctx: commands.Context, *, field: str | None = None) -> None:
-        settings = self.config.guild(ctx.guild)
+        destination = await self.config.error_destination()
         embed = discord.Embed(title=discord_text("shared.operational_support.reporting"))
         if field in (None, "channel"):
-            channel_id = await settings.error_channel()
-            channel = ctx.guild.get_channel(channel_id) if channel_id is not None else None
+            channel = self.operational_errors.resolve_destination(destination)
+            if channel is None:
+                channel_value = (
+                    discord_text("shared.operational_support.unavailable")
+                    if destination else discord_text("shared.operational_support.unset")
+                )
+            else:
+                channel_value = discord_text(
+                    "shared.operational_support.destination", server=channel.guild.name, channel=channel.name
+                )
             embed.add_field(
                 name=discord_text("shared.operational_support.channel"),
-                value=f"#{channel.name}"
-                if channel
-                else discord_text("shared.operational_support.unset"),
+                value=channel_value,
                 inline=False,
             )
         if field in (None, "maintainer"):
-            maintainer_id = await settings.error_maintainer_id()
+            maintainer_id = await self.config.error_maintainer_id()
             member = ctx.guild.get_member(maintainer_id) if maintainer_id is not None else None
             if member is not None:
                 maintainer_value = member.display_name
@@ -319,7 +364,7 @@ class OperationalSupport(commands.Cog):
                 ),
                 inline=False,
             )
-        await send_private_reply(ctx, embed=embed, allowed_mentions=discord.AllowedMentions.none())
+        await self._owner_reply(ctx, embed=embed, allowed_mentions=discord.AllowedMentions.none())
 
     @staticmethod
     def _require_private_configuration(ctx: commands.Context) -> None:
@@ -333,6 +378,7 @@ class OperationalSupport(commands.Cog):
         invoke_without_command=True,
         usage=discord_text("shared.operational_support.usage.channel"),
     )
+    @commands.is_owner()
     @message_doc("shared.operational_support.help.error_channel")
     async def error_channel(
         self,
@@ -349,6 +395,7 @@ class OperationalSupport(commands.Cog):
         await self._set_error_channel(ctx, channel)
 
     @error_channel.command(name="set", hidden=True)
+    @commands.is_owner()
     @message_doc("shared.operational_support.help.error_channel_set")
     async def error_channel_set(
         self, ctx: commands.Context, channel: discord.TextChannel
@@ -360,6 +407,7 @@ class OperationalSupport(commands.Cog):
         invoke_without_command=True,
         usage=discord_text("shared.operational_support.usage.maintainer"),
     )
+    @commands.is_owner()
     @message_doc("shared.operational_support.help.error_maintainer")
     async def error_maintainer(
         self,
@@ -372,6 +420,7 @@ class OperationalSupport(commands.Cog):
         await self._store_or_clear_maintainer(ctx, member)
 
     @error_maintainer.command(name="set", hidden=True)
+    @commands.is_owner()
     @message_doc("shared.operational_support.help.error_maintainer_set")
     async def error_maintainer_set(self, ctx: commands.Context, member: str) -> None:
         await self._store_or_clear_maintainer(ctx, member)
@@ -394,14 +443,17 @@ class OperationalSupport(commands.Cog):
 
     async def _set_error_channel(self, ctx: commands.Context, channel: discord.TextChannel) -> None:
         self._require_private_configuration(ctx)
-        if not channel_is_private(ctx.guild, channel):
+        if channel.guild.id != ctx.guild.id or not channel_is_private(ctx.guild, channel):
             raise commands.UserFeedbackCheckFailure(
                 discord_text("shared.operational_support.private_channel_required")
             )
         missing = self.missing_log_permissions(ctx.guild, channel, require_attach_files=True)
         if missing is not None:
             raise commands.UserFeedbackCheckFailure(missing)
-        await self.config.guild(ctx.guild).error_channel.set(channel.id)
+        async with self._membership_changes:
+            if self.bot.get_guild(ctx.guild.id) is not ctx.guild:
+                raise commands.UserFeedbackCheckFailure(discord_text("shared.command_feedback.denied"))
+            await self.config.error_destination.set({"guild_id": ctx.guild.id, "channel_id": channel.id})
         await send_reply(ctx,
             discord_text("shared.operational_support.channel_updated"),
             allowed_mentions=discord.AllowedMentions.none(),
@@ -409,7 +461,7 @@ class OperationalSupport(commands.Cog):
 
     async def _clear_error_channel(self, ctx: commands.Context) -> None:
         self._require_private_configuration(ctx)
-        await self.config.guild(ctx.guild).error_channel.clear()
+        await self.config.error_destination.clear()
         await send_reply(ctx,
             discord_text("shared.operational_support.channel_cleared"),
             allowed_mentions=discord.AllowedMentions.none(),
@@ -423,7 +475,7 @@ class OperationalSupport(commands.Cog):
 
     async def _set_error_maintainer(self, ctx: commands.Context, user_id: int) -> None:
         self._require_private_configuration(ctx)
-        await self.config.guild(ctx.guild).error_maintainer_id.set(user_id)
+        await self.config.error_maintainer_id.set(user_id)
         await send_reply(ctx,
             discord_text("shared.operational_support.maintainer_updated"),
             allowed_mentions=discord.AllowedMentions.none(),
@@ -431,7 +483,7 @@ class OperationalSupport(commands.Cog):
 
     async def _clear_error_maintainer(self, ctx: commands.Context) -> None:
         self._require_private_configuration(ctx)
-        await self.config.guild(ctx.guild).error_maintainer_id.clear()
+        await self.config.error_maintainer_id.clear()
         await send_reply(ctx,
             discord_text("shared.operational_support.maintainer_cleared"),
             allowed_mentions=discord.AllowedMentions.none(),
@@ -447,12 +499,17 @@ class OperationalSupport(commands.Cog):
     async def on_guild_remove(self, guild: discord.Guild) -> None:
         async with self._membership_changes:
             await self.operational_errors.delete_guild(guild.id)
+            destination = await self.config.error_destination()
+            if destination and destination["guild_id"] == guild.id:
+                await self.config.error_destination.clear()
             await self.config.guild(guild).clear()
             stored = self._legacy_error_config.guild(guild)
             await stored.error_channel.clear()
             await stored.error_maintainer_id.clear()
 
     async def red_delete_data_for_user(self, *, requester, user_id: int) -> None:
+        if await self.config.error_maintainer_id() == user_id:
+            await self.config.error_maintainer_id.clear()
         for guild_id, guild_data in (await self.config.all_guilds()).items():
             if guild_data.get("error_maintainer_id") == user_id:
                 await self.config.guild_from_id(guild_id).error_maintainer_id.clear()
@@ -470,9 +527,13 @@ class OperationalSupport(commands.Cog):
         channel_id: int | None = None,
         thread_id: int | None = None,
         message_id: int | None = None,
+        publish: bool = True,
+        bot_wide: bool = False,
     ) -> OperationalFailure | None:
         try:
             return await self.operational_errors.report(
+                publish=publish,
+                bot_wide=bot_wide,
                 guild_id=guild_id,
                 source=source,
                 action=action,
@@ -544,14 +605,15 @@ class OperationalSupport(commands.Cog):
             )
         return channel
 
-    async def require_private_error_channel(
-        self,
-        guild: discord.Guild,
-    ) -> discord.TextChannel:
-        """Return the configured private operational error channel."""
+    async def private_error_channel(self) -> discord.TextChannel | None:
+        return self.operational_errors.resolve_destination(await self.config.error_destination())
+
+    async def require_private_error_channel(self, guild: discord.Guild) -> discord.TextChannel:
+        """Require a private error channel local to a guild-bound operation."""
+        destination = await self.config.error_destination()
         return self._require_private_channel(
             guild,
-            await self.config.guild(guild).error_channel(),
+            destination["channel_id"] if destination and destination["guild_id"] == guild.id else None,
             discord_text("shared.operational_support.error_channel_label"),
         )
 

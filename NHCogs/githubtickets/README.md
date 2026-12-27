@@ -8,11 +8,21 @@ GitHub Tickets publishes pull request review tickets in Discord and keeps them s
 
 GitHub Tickets is loaded as part of the combined `NHCogs` extension.
 
+When upgrading from a version without server selection, restart Red once after updating to clear any interactions still running under the previous version. On subsequent reloads, GitHubTickets finishes ongoing ticket changes, queued profile writes and deletion events before closing storage. It then retires previously registered buttons and restores controls only for the selected server.
+
+If a reload interrupts a profile confirmation or ping settings form before the write starts, reopen the dashboard to submit the change.
+
+The bot owner selects one approved server with `[p]nhcogs githubtickets here` in a private channel in that server, then reloads NHCogs. Run `[p]nhcogs githubtickets` to see the configured server or `[p]nhcogs githubtickets clear` and reload to disable the integration. The selection starts empty, including on upgrade. Changing the selection takes effect on reload and leaves each server's settings, profiles, tickets and queued work in place. Selecting a server again resumes its pending work, including overdue deadlines. Member departures, server removal and user data deletion still clear their local data.
+
+Deleting a role also clears its participant and invite notification settings while the server is inactive. Deleting a ticket message, thread or channel on an inactive server cancels its pending ticket updates locally. Any remaining Discord and GitHub cleanup waits until that server is selected again. Updating the shared GitHub App credentials requeues failed writes, and only the active server can send them.
+
 ```ini
 [p]load downloader
 [p]repo add NHCogs https://github.com/Pxx500/NHCogs
 [p]cog install NHCogs NHCogs
 [p]load NHCogs
+[p]nhcogs githubtickets here
+[p]reload NHCogs
 [p]slash sync
 ```
 
@@ -126,7 +136,7 @@ Opens an ephemeral dashboard (or a direct message dashboard when opened from the
 - **Find by GitHub username** to find Discord members by GitHub username using flexible matching (handles `@` prefixes, GitHub profile URLs, prefix/substring matches, and close typos)
 - **Clear Profile** to remove their profile after confirmation (saving an empty profile removes its stored row)
 
-Participants who message the bot in DMs receive a **Developer Profile** button in the shared DM menu (alongside **Report** when reports are active). Active report drafts still take precedence over the menu. Participants eligible on more than one server see a server picker before the dashboard opens. Every DM dashboard action re-checks live server membership and participant eligibility.
+Participants who message the bot in DMs receive a **Developer Profile** button in the shared DM menu (alongside **Report** when reports are active). Active report drafts still take precedence over the menu. The dashboard uses only the selected server. Every DM dashboard action re-checks live server membership and participant eligibility.
 
 ### View another developer profile
 

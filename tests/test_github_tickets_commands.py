@@ -172,6 +172,7 @@ class GitHubTicketsCommandTests(unittest.IsolatedAsyncioTestCase):
         with isolated_githubtickets_modules(self.data_path) as modules:
             ctx = FakeContext(private=False)
             cog = modules.githubtickets.GitHubTickets(ctx.bot, mock.Mock())
+            cog.store.runtime_guild_id = 42
             self.assertTrue(await cog.cog_check(ctx))
             self.assertFalse(await cog.cog_check(FakeContext(private=False, manage_messages=False)))
             channel = SimpleNamespace(
@@ -209,6 +210,7 @@ class GitHubTicketsCommandTests(unittest.IsolatedAsyncioTestCase):
     async def test_cog_check_guards_every_prefix_command_in_guilds(self):
         with isolated_githubtickets_modules(self.data_path) as modules:
             cog = modules.githubtickets.GitHubTickets(SimpleNamespace(), mock.Mock(report_operational_error=mock.AsyncMock(), report_global_error=mock.AsyncMock(), handle_command_error=mock.AsyncMock()))
+            cog.store.runtime_guild_id = 42
             commands = modules.githubtickets.GitHubTickets.__cog_commands__
 
             for command in commands:

@@ -195,16 +195,18 @@ class FakeGuild:
 
 
 def make_context(guild):
-    return moderator_context(
+    ctx = moderator_context(
         guild=guild,
         channel=guild.channel,
         author=types.SimpleNamespace(id=999),
         send=mock.AsyncMock(),
     )
+    ctx.bot.is_owner = mock.AsyncMock(return_value=True)
+    return ctx
 
 
 async def bind_error_channel(cog, ctx):
-    await cog._support.config.guild(ctx.guild).error_channel.set(ctx.channel.id)
+    await cog._support.config.error_destination.set({"guild_id": ctx.guild.id, "channel_id": ctx.channel.id})
 
 
 class RoleAnalyticsCommandTests(unittest.IsolatedAsyncioTestCase):
@@ -317,7 +319,6 @@ class RoleAnalyticsCommandTests(unittest.IsolatedAsyncioTestCase):
         allowed = permission_context(manage_messages=True)
         for command_name in (
             "rolesync",
-            "rolesync_discord",
             "rolestats",
             "roleusers",
             "achievement",
@@ -344,6 +345,15 @@ class RoleAnalyticsCommandTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(nhmisc.NHMisc.rolestats.callback.cooldown, (1, 5, "user"))
         self.assertEqual(nhmisc.NHMisc.roleusers.callback.cooldown, (1, 10, "guild"))
+
+    async def test_rolesync_discord_restricts_the_import_to_bot_owners(self):
+        ctx = permission_context(manage_messages=True)
+        ctx.bot = types.SimpleNamespace(is_owner=mock.AsyncMock(return_value=False))
+        self.assertTrue(await nhmisc.NHMisc.rolesync.can_run(ctx))
+        self.assertFalse(await nhmisc.NHMisc.rolesync_discord.can_run(ctx))
+        ctx.bot.is_owner.return_value = True
+        self.assertTrue(await nhmisc.NHMisc.rolesync_discord.can_run(ctx))
+        self.assertTrue(nhmisc.NHMisc.rolesync_discord.callback.guild_only)
 
     async def test_rolestats_allows_public_channel_and_never_pings_roles(self):
         cog = self.make_cog()
@@ -675,6 +685,11 @@ class RoleAnalyticsCommandTests(unittest.IsolatedAsyncioTestCase):
         guild.members = [FakeMember(10, (100,), name="alice", display_name="Alice")]
         guild.member_count = 1
         ctx = make_context(guild)
+        await bind_error_channel(cog, ctx)
+        live = ctx.bot.get_guild(guild.id)
+        live.get_channel_or_thread(ctx.channel.id).permissions_for = lambda _: types.SimpleNamespace(
+            view_channel=False, manage_messages=False
+        )
         database_bytes = b"SQLite format 3\x00backup"
         cog._achievement_store.backup_database.return_value = database_bytes
         snapshot = types.SimpleNamespace(
@@ -701,6 +716,29 @@ class RoleAnalyticsCommandTests(unittest.IsolatedAsyncioTestCase):
             hashlib.sha256(jsonl_file.data).hexdigest(),
             send_call.args[0],
         )
+
+    async def test_rolesync_does_not_upload_a_backup_to_a_replaced_error_channel(self):
+        cog = self.make_cog()
+        guild = FakeGuild()
+        ctx = make_context(guild)
+        await bind_error_channel(cog, ctx)
+        cog._achievement_store.backup_database.return_value = b"backup"
+        snapshot = types.SimpleNamespace(
+            snapshot_at="2026-08-04T12:00:00+00:00", role_holders={},
+            cached_member_count=0, reported_member_count=0,
+        )
+        gate = nhmisc.for_bot(ctx.bot)
+        run_message = gate.run_message
+
+        async def change_destination(*args, **kwargs):
+            await cog._support.config.error_destination.set({"guild_id": guild.id, "channel_id": 999})
+            return await run_message(*args, **kwargs)
+
+        with mock.patch.object(gate, "run_message", change_destination), self.assertRaises(
+            UserFeedbackCheckFailure
+        ):
+            await nhmisc.NHMisc._upload_achievement_sync_backup(cog, ctx, snapshot)
+        ctx.send.assert_not_awaited()
 
     async def test_rolesync_discord_requires_existing_analytics_snapshot(self):
         cog = self.make_cog()
@@ -789,6 +827,28 @@ class RoleAnalyticsCommandTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertNotIn(guild.id, cog._achievement_syncing_guilds)
 
+    async def test_rolesync_discord_rechecks_owner_before_applying_the_confirmed_plan(self):
+        cog = self.make_cog()
+        guild = FakeGuild()
+        ctx = make_context(guild)
+        await bind_error_channel(cog, ctx)
+        snapshot = nhmisc.build_discord_role_snapshot(
+            snapshot_at="2026-08-04T12:00:00+00:00",
+            users_by_gate_role=((10,), (), (), (), (), ()),
+            boolean_users={"solo_gater": (11,)},
+        )
+        cog._achievement_store.is_bootstrapped.return_value = False
+        cog._achievement_discord_snapshot = mock.AsyncMock(return_value=snapshot)
+
+        async def revoke_owner(*args, **kwargs):
+            ctx.bot.is_owner.return_value = False
+
+        cog.bot.wait_for.side_effect = revoke_owner
+        with self.assertRaisesRegex(UserFeedbackCheckFailure, "permission"):
+            await cog.rolesync_discord(ctx)
+        cog._achievement_store.bootstrap_guild.assert_not_awaited()
+        cog._achievement_store.apply_discord_snapshot.assert_not_awaited()
+
     async def test_rolesync_discord_stops_before_plan_when_backup_upload_fails(self):
         cog = self.make_cog()
         guild = FakeGuild()
@@ -826,7 +886,11 @@ class RoleAnalyticsCommandTests(unittest.IsolatedAsyncioTestCase):
         error_channel.id = 999
         error_channel.mention = "#mod-logs"
         guild.channels[999] = error_channel
-        await cog._support.config.guild(guild).error_channel.set(999)
+        await cog._support.config.error_destination.set({"guild_id": guild.id + 1, "channel_id": 999})
+        with self.assertRaisesRegex(UserFeedbackCheckFailure, "Configure the shared error channel"):
+            await nhmisc.NHMisc.rolesync_discord.callback(cog, ctx)
+
+        await cog._support.config.error_destination.set({"guild_id": guild.id, "channel_id": 999})
         with self.assertRaisesRegex(UserFeedbackCheckFailure, "Run this command in #mod-logs"):
             await nhmisc.NHMisc.rolesync_discord.callback(cog, ctx)
 

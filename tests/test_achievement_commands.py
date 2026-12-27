@@ -379,7 +379,7 @@ class AchievementWorkflowTests(unittest.IsolatedAsyncioTestCase):
             guilds=(SimpleNamespace(id=2), guild),
         )
         cog._support = make_support(cog.bot, SimpleNamespace(), module=nhmisc)
-        await cog._support.config.guild(guild).error_channel.set(42)
+        await cog._support.config.error_destination.set({"guild_id": guild.id, "channel_id": 42})
         cog._role_analytics = SimpleNamespace(
             reconcile_enabled_guilds=mock.AsyncMock()
         )

@@ -67,7 +67,8 @@ Shows, sets, or clears the text channel used for voice join, leave, and move log
 
 Sets the alert channel used by higher-priority alerts, such as voice-channel jumping.
 
-Maintenance notices use the shared operational error channel from `[p]nhcogs errors`.
+Maintenance notices from all approved servers go to the one private operational error
+channel selected by the bot owner with `[p]nhcogs errors channel <channel>`.
 Important ones ping the configured error maintainer. Routine records post there without
 a mention. There is no separate maintenance channel.
 
@@ -451,7 +452,8 @@ Enables or disables sticky-role debug logs. When enabled, the bot writes sticky-
 snapshot lines to the process log on member leave and member join. Those lines are not
 posted to Discord. Deleting a sticky role that still has saved users pings the error
 channel and takes the `remove`, `keep`, or `change` reply there, even when debug logging
-is disabled.
+is disabled. The responder must have Manage Server or bot admin permissions on the
+server where the role was deleted. Replacement roles are checked on that server too.
 
 ## Activity Analytics
 
@@ -765,21 +767,23 @@ initial synchronization, member and role events keep the database current. The b
 reconciles enabled guilds after startup, after a resumed gateway session, and once every
 24 hours. A manual `rolesync` forces an immediate reconciliation.
 
-On startup, servers with an operational error channel receive a reminder if achievements still need initialization.
-After installing the achievement system, configure the shared operational error channel
-and run this command in that channel:
+On startup, the operational error channel receives a reminder if its own server still
+needs achievement initialization. The bot owner configures the error channel
+on the server to initialize and runs the following command there.
 
 ```ini
 [p]rolesync discord
 ```
 
-The command is refused anywhere else. If the error channel is not configured yet, the
-refusal says to configure it first. If it is configured, the refusal names that channel.
-In the error channel it prepares an import plan
-from the role-analytics snapshot, uploads a backup, and waits for the invoking moderator
-to type `confirm` before anything changes. This initializes achievement data from current
-Discord roles. Later uses deliberately replace achievement progress with Discord's current
-role state. Holding a bound role preserves all existing awards or adds one if missing.
+The command is refused anywhere else. The refusal names the channel only on its own
+server. The bot prepares an import plan from the role-analytics snapshot, uploads a
+backup and waits for the invoking bot owner to type `confirm` before anything changes.
+Everyone with access to the channel can read the full achievement database backup for
+all servers and the local role snapshot.
+
+The first import initializes achievement data from current Discord roles. Later uses
+deliberately replace achievement progress with Discord's current role state. Holding a
+bound role preserves all existing awards or adds one if missing.
 For a missing bound role, this confirmed import revokes all copies of that achievement.
 In every normal sync, the achievement database has priority and Discord roles
 are restored from it. Role restoration waits for a ready Role Analytics snapshot and
@@ -791,7 +795,8 @@ with each skipped user id, whether the miss was Gate or Solo Gater, and the exce
 then `Retrying` with a Discord relative timestamp. One retry runs an hour later. Success
 edits that same message to `Retry completed` without a ping. If people are still skipped,
 the retry posts a new message that pings the error maintainer and updates the earlier
-message to that same final text without a ping. A crash still uses the
+message to that same final text without a ping. If the owner changes the destination or
+the channel becomes public, the bot stops editing the earlier message. A crash still uses the
 normal operational error ping and does not ping again for the summary. A failed retry
 waits for the next regular or manual synchronization. Repeated syncs share one pending
 retry per guild. A successful manual sync completes the pending report early and cancels
@@ -871,9 +876,9 @@ publication additionally requires the bot to have Manage Webhooks in the destina
 parent channel.
 
 `rolesync`, `rolestats`, and `roleusers` require Manage Messages in the invocation
-channel. `rolesync discord` runs only in the operational error channel, which must stay
-hidden from everyone and allow the bot to attach files. Only `roleusers` additionally
-requires a non-public channel and the bot channel permissions described above.
+channel. `roleusers` also requires a non-public channel and the bot channel permissions
+described above. Only bot owners can run `rolesync discord`. It requires the configured
+operational error channel, hidden from `@everyone`, and the bot must be able to attach files.
 
 `[p]selfchart` is available to regular guild users because it only returns the caller's
 own activity.

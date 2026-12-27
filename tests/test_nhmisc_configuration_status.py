@@ -465,14 +465,13 @@ class ConfigurationStatusTests(unittest.IsolatedAsyncioTestCase):
             send=mock.AsyncMock(),
         )
         self.channels[321] = channel
-        self.cog._support.config = FakeConfig({"error_channel": 321})
         self.cog._sticky_roles = types.SimpleNamespace(
             get_role_state=mock.AsyncMock(return_value=(True, 2))
         )
         self.cog._achievement_store = types.SimpleNamespace(
             list_definitions=mock.AsyncMock(return_value=())
         )
-        self.cog._support.get_log_channel = mock.Mock(return_value=channel)
+        self.cog._support.private_error_channel = mock.AsyncMock(return_value=channel)
         self.cog._prompt_sticky_role_db_action = mock.AsyncMock()
         role = types.SimpleNamespace(
             id=456,
@@ -482,24 +481,20 @@ class ConfigurationStatusTests(unittest.IsolatedAsyncioTestCase):
 
         await self.cog.on_guild_role_delete(role)
 
-        self.cog._support.get_log_channel.assert_called_once_with(self.guild, 321)
+        self.cog._support.private_error_channel.assert_awaited_once_with()
         self.cog._prompt_sticky_role_db_action.assert_awaited_once()
         prompt = self.cog._prompt_sticky_role_db_action.await_args.kwargs
         self.assertIs(prompt["channel"], channel)
         self.assertTrue(prompt["ping"])
 
-    async def test_deleted_sticky_role_prompt_stops_if_error_channel_is_public(self):
-        channel = types.SimpleNamespace(
-            permissions_for=lambda _target: types.SimpleNamespace(view_channel=True),
-        )
-        self.cog._support.config = FakeConfig({"error_channel": 321})
+    async def test_deleted_sticky_role_prompt_stops_without_a_private_error_channel(self):
         self.cog._sticky_roles = types.SimpleNamespace(
             get_role_state=mock.AsyncMock(return_value=(True, 2))
         )
         self.cog._achievement_store = types.SimpleNamespace(
             list_definitions=mock.AsyncMock(return_value=())
         )
-        self.cog._support.get_log_channel = mock.Mock(return_value=channel)
+        self.cog._support.private_error_channel = mock.AsyncMock(return_value=None)
         self.cog._prompt_sticky_role_db_action = mock.AsyncMock()
         self.cog.report_operational_error = mock.AsyncMock()
         role = types.SimpleNamespace(id=456, name="Sticky", guild=self.guild)

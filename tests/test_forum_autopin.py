@@ -242,6 +242,7 @@ class AlertRecorder:
 class FakeGuild:
     def __init__(self, guild_id=123):
         self.id = guild_id
+        self.name = f"Server {guild_id}"
         self.me = object()
         self.default_role = object()
         self.channels = {}

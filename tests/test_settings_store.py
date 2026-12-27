@@ -457,6 +457,8 @@ class Stage3ACogMigrationTests(unittest.IsolatedAsyncioTestCase):
 
         support = make_support(bot, FakeConfigRoot(), self.path, error_config=legacy_error)
         await support.cog_load()
+        self.assertIsNone(await support.config.error_destination())
+        self.assertIsNone(await support.config.error_maintainer_id())
         self.assertEqual(await support.config.guild(guild).error_channel(), 500)
         self.assertEqual(await support.config.guild(guild).error_maintainer_id(), 700)
         self.assertEqual(await support.config.loop_lag_until(), future_until)

@@ -102,6 +102,7 @@ def _load_nhmisc():
     commands.UserFeedbackCheckFailure = _UserFeedbackCheckFailure
     commands.command = _decorator
     commands.group = _decorator
+    commands.is_owner = lambda: _permission_decorator("is_owner", True)
     commands.guild_only = lambda: (lambda function: function)
     commands.admin_or_permissions = lambda **kwargs: (lambda function: function)
     commands.mod_or_permissions = lambda **kwargs: _permission_decorator(

@@ -3,7 +3,8 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Literal
@@ -13,7 +14,7 @@ from redbot.core import Config, commands
 from redbot.core.bot import Red
 from redbot.core.data_manager import cog_data_path
 
-from NHCogs.approved_guilds import add_persistent_view, approved_guilds, interaction_allowed
+from NHCogs.approved_guilds import add_persistent_view, approved_guilds, is_approved
 from NHCogs.command_reply import send_interaction_reply, send_private_reply, send_reply
 from NHCogs.discord_admission import Priority, for_bot
 from NHCogs.gateway_capabilities import (
@@ -26,7 +27,6 @@ from NHCogs.messages import message_doc, with_problem_counts
 
 from .. import command_overview
 from ..settings_store import resolve_settings_store
-from ..storage import close_sqlite_async
 from . import presentation, settings
 from .coordinator import TicketActor, TicketCoordinator, TicketResult
 from .credentials import (
@@ -38,7 +38,6 @@ from .credentials import (
 from .dashboard import (
     ActorFactory,
     DeviceFlowManager,
-    DMGuildSelectView,
     GitHubAppSetupView,
     GitHubTicketsDashboard,
     OnboardingBackfillView,
@@ -163,7 +162,9 @@ class GitHubTickets(commands.Cog):
         self._onboarding_inflight: set[tuple[int, int]] = set()
         self._onboarding_sent: set[tuple[int, int]] = set()
         self._rebuild_lock = asyncio.Lock()
+        self._ticket_operations: set[asyncio.Future[None]] = set()
         self._stopping = False
+        self._listeners_closed = False
         self._restoring_ticket_id: int | None = None
         self._new_ticket_command = discord.app_commands.Command(
             name=presentation.NEW_TICKET_COMMAND,
@@ -185,7 +186,7 @@ class GitHubTickets(commands.Cog):
             callback=self._safe_open_developer_profile,
         )
         for command in self._application_commands():
-            command.add_check(interaction_allowed)
+            command.add_check(self._interaction_allowed)
         self._application_commands_registered = False
         self._replaced_application_commands: dict[
             tuple[str, discord.AppCommandType],
@@ -203,18 +204,38 @@ class GitHubTickets(commands.Cog):
     ) -> None:
         await self.support.handle_command_error(ctx, error, source="GitHubTickets")
 
+    def _serves(self, guild_id: int | None) -> bool:
+        return (
+            not self._stopping
+            and guild_id is not None
+            and guild_id == self.store.runtime_guild_id
+            and is_approved(guild_id)
+        )
+
+    async def _interaction_allowed(self, interaction: discord.Interaction) -> bool:
+        return self._serves(self._interaction_guild_id(interaction))
+
     async def cog_check(self, ctx: commands.Context) -> bool:
-        if ctx.guild is None:
+        if ctx.guild is None or not self._serves(ctx.guild.id):
             return False
         permissions = ctx.channel.permissions_for(ctx.author)
         return bool(permissions.manage_messages)
 
     async def cog_load(self) -> None:
+        TicketControls.retire_registered(self.bot)
+        self._restored_view_message_ids.clear()
         self._stopping = False
+        self._listeners_closed = False
         self.store.open()
         await self.store.initialize()
         await self._settings_store.initialize()
         await self.config.migrate_from_red_config(self._legacy_config)
+        # Keep cleanup available while disabled. A reload switches all workers,
+        # command checks and restored controls to the same selection together.
+        selected = await self.support.config.githubtickets_guild_id()
+        self.store.runtime_guild_id = selected if is_approved(selected) else None
+        if self.store.runtime_guild_id is None:
+            return
         await self._refresh_participant_roles()
         self._register_application_commands()
         if self._startup_task is None or self._startup_task.done():
@@ -228,11 +249,17 @@ class GitHubTickets(commands.Cog):
         try:
             await self._stop_workers()
         finally:
-            await close_sqlite_async(self.store.close)
+            await self.store.aclose()
 
     async def _stop_workers(self) -> None:
         self._stopping = True
         self._unregister_application_commands()
+        # discord.py removed the listeners before unloading. Let callbacks already
+        # scheduled by dispatch enter the operation registry before draining it.
+        await asyncio.sleep(0)
+        self._listeners_closed = True
+        if self._ticket_operations:
+            await asyncio.wait(self._ticket_operations)
         startup_task = self._startup_task
         self._startup_task = None
         if startup_task is not None:
@@ -277,6 +304,8 @@ class GitHubTickets(commands.Cog):
         self, *, start_loops: bool = True
     ) -> GitHubSyncService | None:
         async with self._github_lock:
+            if not self._serves(self.store.runtime_guild_id):
+                return None
             if self._github_sync is not None:
                 if start_loops and not self._stopping:
                     self._github_sync.start()
@@ -317,7 +346,12 @@ class GitHubTickets(commands.Cog):
                 return
             if credentials is None:
                 return
-            await self.store.requeue_failed_outbox(datetime.now(timezone.utc))
+            await self._resume_after_credential_change(credentials)
+
+    async def _resume_after_credential_change(self, credentials: GitHubAppCredentials) -> None:
+        # The app is shared. Only the selected server can drain its queued writes.
+        await self.store.requeue_failed_outbox(datetime.now(timezone.utc))
+        if self._serves(self.store.runtime_guild_id):
             self._attach_github_runtime(credentials, start_loops=True)
             await self._start_github_relay_locked()
 
@@ -396,9 +430,7 @@ class GitHubTickets(commands.Cog):
         async with self._github_lock:
             await save_github_app_credentials(self.bot, self._data_path, credentials)
             await self._close_github_runtime_locked()
-            await self.store.requeue_failed_outbox(datetime.now(timezone.utc))
-            self._attach_github_runtime(credentials, start_loops=True)
-            await self._start_github_relay_locked()
+            await self._resume_after_credential_change(credentials)
 
     async def _clear_github_app(self) -> None:
         async with self._github_lock:
@@ -406,13 +438,15 @@ class GitHubTickets(commands.Cog):
             await clear_github_app_credentials(self.bot, self._data_path)
 
     async def _is_bot_owner(self, user: discord.abc.User) -> bool:
+        if self._stopping:
+            return False
         check = getattr(self.bot, "is_owner", None)
         if not callable(check):
             return False
         return bool(await check(user))
 
     def _guild_ids(self) -> tuple[int, ...]:
-        return tuple(int(guild.id) for guild in approved_guilds(self.bot))
+        return tuple(guild.id for guild in approved_guilds(self.bot) if self._serves(guild.id))
 
     def _is_eligible_member(self, guild_id: int, user_id: int) -> bool:
         member = self._cached_member(guild_id, user_id)
@@ -774,25 +808,25 @@ class GitHubTickets(commands.Cog):
     async def _create_ticket_from_modal(
         self, request, actor: TicketActor
     ) -> TicketResult:
-        await self._ensure_github_runtime(start_loops=True)
-        return await self.coordinator.create_ticket(request, actor)
+        with self._ticket_operation() as admitted:
+            if not admitted or not self._serves(request.guild_id):
+                return TicketResult(False, presentation.CANNOT_USE_ACTION)
+            await self._ensure_github_runtime(start_loops=True)
+            if not self._serves(request.guild_id):
+                return TicketResult(False, presentation.CANNOT_USE_ACTION)
+            return await self.coordinator.create_ticket(request, actor)
 
     def eligible_dm_guilds(self, user_id: int) -> tuple[discord.Guild, ...]:
-        guilds: list[discord.Guild] = []
-        for guild in approved_guilds(self.bot):
-            member = guild.get_member(user_id)
-            if member is None:
-                continue
-            if self._actor_for_member(int(guild.id), member).can_participate:
-                guilds.append(guild)
-        guilds.sort(key=lambda guild: (guild.name.casefold(), int(guild.id)))
-        return tuple(guilds)
+        return tuple(
+            guild for guild in approved_guilds(self.bot)
+            if self._serves(guild.id) and self._is_eligible_member(guild.id, user_id)
+        )
 
     def _actor_factory_for_guild(self, guild_id: int) -> ActorFactory:
         def factory(interaction: discord.Interaction) -> TicketActor:
             user_id = int(interaction.user.id)
             member = self._cached_member(guild_id, user_id)
-            if member is None:
+            if not self._serves(guild_id) or member is None:
                 return TicketActor(user_id, False, False)
             return self._actor_for_member(guild_id, member)
 
@@ -848,38 +882,16 @@ class GitHubTickets(commands.Cog):
         user_id: int,
         guilds: Sequence[discord.Guild],
     ) -> None:
-        if len(guilds) == 1:
-            guild = guilds[0]
-            guild_id = int(guild.id)
-            dashboard = self._build_dashboard(
-                guild_id,
-                actor_factory=self._actor_factory_for_guild(guild_id),
-                user_id=user_id,
-                guild_name=guild.name,
-            )
-            await dashboard.send_dm(channel, user_id, priority=Priority.REPLY)
-            return
-        if len(guilds) > 1:
-            guild_names = {int(guild.id): guild.name for guild in guilds}
-            picker = DMGuildSelectView(
-                self.support,
-                user_id=user_id,
-                guilds=guilds,
-                is_eligible=self._is_eligible_member,
-                build_dashboard=lambda guild_id: self._build_dashboard(
-                    guild_id,
-                    actor_factory=self._actor_factory_for_guild(guild_id),
+        for guild in guilds:
+            if self._serves(guild.id) and self._is_eligible_member(guild.id, user_id):
+                dashboard = self._build_dashboard(
+                    guild.id,
+                    actor_factory=self._actor_factory_for_guild(guild.id),
                     user_id=user_id,
-                    guild_name=guild_names.get(guild_id),
-                ),
-            )
-            await for_bot(self.bot).send_message(
-                Priority.REPLY,
-                channel,
-                picker.prompt_text(),
-                view=picker,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
+                    guild_name=guild.name,
+                )
+                await dashboard.send_dm(channel, user_id, priority=Priority.REPLY)
+                return
 
     @discord.app_commands.guild_only()
     async def _open_profile_dashboard(
@@ -1059,7 +1071,9 @@ class GitHubTickets(commands.Cog):
 
     def _actor_from_interaction(self, interaction: discord.Interaction) -> TicketActor:
         guild_id = self._interaction_guild_id(interaction)
-        return self._actor_for_member(guild_id or 0, interaction.user)
+        if guild_id is None or not self._serves(guild_id):
+            return TicketActor(interaction.user.id, False, False)
+        return self._actor_for_member(guild_id, interaction.user)
 
     def _actor_for_member(
         self,
@@ -1083,7 +1097,7 @@ class GitHubTickets(commands.Cog):
         return guild.get_member(user_id) if guild is not None else None
 
     def _ticket_view(self, ticket: Ticket) -> TicketControls:
-        return TicketControls(
+        view = TicketControls(
             ticket.ticket_id,
             ticket.public_token,
             support=self.support,
@@ -1095,11 +1109,32 @@ class GitHubTickets(commands.Cog):
             unassign=self._unassign_ticket,
         )
 
+        view.interaction_check = self._interaction_allowed
+        return view
+
+    @contextmanager
+    def _ticket_operation(self, *, listener: bool = False) -> Iterator[bool]:
+        """Keep resources open until an admitted operation ends, excluding caller follow-ups."""
+        closed = self._listeners_closed if listener else self._stopping
+        if closed:
+            yield False
+            return
+        done = asyncio.get_running_loop().create_future()
+        self._ticket_operations.add(done)
+        try:
+            yield True
+        finally:
+            self._ticket_operations.discard(done)
+            done.set_result(None)
+
     async def _ticket_action(self, action, public_token: str, actor: TicketActor):
-        ticket = await self.store.get_ticket_by_public_token(public_token)
-        if ticket is None:
-            return TicketResult(False, presentation.TICKET_NOT_ACTIVE)
-        return await action(ticket.ticket_id, actor)
+        with self._ticket_operation() as admitted:
+            if not admitted:
+                return TicketResult(False, presentation.TICKET_NOT_ACTIVE)
+            ticket = await self.store.get_ticket_by_public_token(public_token)
+            if ticket is None or not self._serves(ticket.guild_id):
+                return TicketResult(False, presentation.TICKET_NOT_ACTIVE)
+            return await action(ticket.ticket_id, actor)
 
     async def _claim_ticket(self, public_token: str, actor: TicketActor):
         return await self._ticket_action(self.coordinator.claim, public_token, actor)
@@ -1111,23 +1146,17 @@ class GitHubTickets(commands.Cog):
         return await self._ticket_action(self.coordinator.unassign, public_token, actor)
 
     async def _finish_ticket(self, public_token: str, actor: TicketActor):
-        ticket = await self.store.get_ticket_by_public_token(public_token)
-        if ticket is None:
-            return TicketResult(False, presentation.TICKET_NOT_ACTIVE)
-        return await self.coordinator.mark_finished(ticket.ticket_id, actor)
+        return await self._ticket_action(self.coordinator.mark_finished, public_token, actor)
 
     async def _get_guild_settings(self, guild_id: int) -> settings.GuildSettings:
         raw = await self.config.guild_from_id(guild_id).all()
         return settings.GuildSettings.from_mapping(raw)
 
     async def _refresh_participant_roles(self) -> None:
-        guilds = await self.config.all_guilds()
-        self._participant_roles = {
-            int(guild_id): frozenset(
-                settings.GuildSettings.from_mapping(raw).participant_role_ids
-            )
-            for guild_id, raw in guilds.items()
-        }
+        guild_id = self.store.runtime_guild_id
+        if guild_id is not None:
+            current = await self._get_guild_settings(guild_id)
+            self._participant_roles = {guild_id: frozenset(current.participant_role_ids)}
 
     def _wake_deadlines(self) -> None:
         self.scheduler.wake()
@@ -1286,36 +1315,47 @@ class GitHubTickets(commands.Cog):
 
     @commands.Cog.listener()
     async def on_raw_message_delete(self, payload) -> None:
+        if payload.guild_id is None:
+            return
         await self._run_listener(
-            lambda: self.coordinator.handle_message_deleted(int(payload.message_id)),
+            lambda: self.coordinator.handle_message_deleted(payload.guild_id, int(payload.message_id)),
             "raw message deletion",
-            guild_id=getattr(payload, "guild_id", None),
+            guild_id=payload.guild_id,
         )
 
     @commands.Cog.listener()
     async def on_raw_bulk_message_delete(self, payload) -> None:
-        for message_id in payload.message_ids:
-            await self._run_listener(
-                lambda message_id=message_id: self.coordinator.handle_message_deleted(
-                    int(message_id)
-                ),
-                "bulk message deletion",
-                guild_id=getattr(payload, "guild_id", None),
-            )
+        if payload.guild_id is None:
+            return
+        with self._ticket_operation(listener=True) as admitted:
+            if not admitted:
+                return
+            for message_id in payload.message_ids:
+                await self._retry_listener_operation(
+                    lambda message_id=message_id: self.coordinator.handle_message_deleted(
+                        payload.guild_id, int(message_id)
+                    ),
+                    "bulk message deletion",
+                    guild_id=payload.guild_id,
+                )
 
     @commands.Cog.listener()
     async def on_raw_thread_delete(self, payload) -> None:
+        if payload.guild_id is None:
+            return
         await self._run_listener(
-            lambda: self.coordinator.handle_thread_deleted(int(payload.thread_id)),
+            lambda: self.coordinator.handle_thread_deleted(payload.guild_id, int(payload.thread_id)),
             "thread deletion",
-            guild_id=getattr(payload, "guild_id", None),
+            guild_id=payload.guild_id,
         )
 
     @commands.Cog.listener()
     async def on_red_api_tokens_update(
         self, service_name: str, _entry: Mapping[str, str]
     ) -> None:
-        if service_name == RELAY_TOKEN_SERVICE:
+        if self._stopping:
+            return
+        if service_name == RELAY_TOKEN_SERVICE and self._serves(self.store.runtime_guild_id):
             await self._run_listener(
                 self._reload_github_relay, "reload GitHub relay settings", guild_id=None
             )
@@ -1393,7 +1433,7 @@ class GitHubTickets(commands.Cog):
         after: discord.Member,
     ) -> None:
         guild = getattr(after, "guild", None)
-        if self._stopping or after.bot or guild is None:
+        if after.bot or guild is None or not self._serves(guild.id):
             return
         guild_id = int(guild.id)
         member_id = int(after.id)
@@ -1615,6 +1655,12 @@ class GitHubTickets(commands.Cog):
 
     @commands.Cog.listener()
     async def on_member_remove(self, member: discord.Member) -> None:
+        with self._ticket_operation(listener=True) as admitted:
+            if admitted:
+                await self._delete_member_profile(member)
+
+    async def _delete_member_profile(self, member: discord.Member) -> None:
+        # Membership cleanup applies to dormant profiles as well.
         guild_id = int(member.guild.id)
         member_id = int(member.id)
         self._onboarding_sent.discard((guild_id, member_id))
@@ -1633,6 +1679,11 @@ class GitHubTickets(commands.Cog):
             log.exception("GitHub Tickets member profile deletion failed")
 
     async def _run_listener(self, operation, label: str, guild_id: int | None) -> None:
+        with self._ticket_operation(listener=True) as admitted:
+            if admitted:
+                await self._retry_listener_operation(operation, label, guild_id)
+
+    async def _retry_listener_operation(self, operation, label: str, guild_id: int | None) -> None:
         for attempt in range(2):
             try:
                 await operation()
@@ -1706,7 +1757,8 @@ class GitHubTickets(commands.Cog):
         if role.id in role_ids:
             role_ids.remove(role.id)
             await guild_config.set_raw("participant_role_ids", value=role_ids)
-            self._participant_roles[guild_id] = frozenset(role_ids)
+            if self._serves(guild_id):
+                self._participant_roles[guild_id] = frozenset(role_ids)
         ping_id = await guild_config.get_raw("invite_ping_target_id", default=None)
         ping_type = await guild_config.get_raw("invite_ping_target_type", default=None)
         if ping_id == role.id and ping_type == "role":
@@ -1742,7 +1794,7 @@ class GitHubTickets(commands.Cog):
         now = datetime.now(timezone.utc)
         affected = await self.coordinator.redact_user(user_id, updated_at=now)
         for ticket in affected:
-            if ticket.state is TicketState.CLAIMED:
+            if not self._serves(ticket.guild_id) or ticket.state is TicketState.CLAIMED:
                 continue
             await self.coordinator.sync_projection(ticket.ticket_id)
         if any(ticket.next_action_at is not None for ticket in affected):
