@@ -2087,7 +2087,7 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                 gh = mods.github_app
                 same_ts = now - timedelta(days=2)
                 dummy_ticket = SimpleNamespace(
-                    created_at=now,
+                    assigned=(), review_requests=(), created_at=now,
                     github_author_id=803,
                     github_author_login="AuthorDev",
                 )
@@ -2107,7 +2107,7 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                     dummy_ticket, snapshot=None, timeline_events=rev_first,
                     seen_event_ids=set(), include_pre_creation_reviews=True,
                 )
-                self.assertEqual([c[0].login for c in cand1], ["DevA"])
+                self.assertEqual([c.user.login for c in cand1], ["DevA"])
                 self.assertEqual(cand2, ())
 
     async def test_requested_reviewers_schedule_direct_ping_on_discovery_and_active_sync(self):

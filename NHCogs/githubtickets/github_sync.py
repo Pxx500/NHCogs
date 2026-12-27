@@ -5,7 +5,7 @@ import json
 import logging
 import weakref
 from collections.abc import Awaitable, Callable, Iterable, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum, auto
 from functools import partial
@@ -172,6 +172,14 @@ def _superseded_review_indices(
     return superseded
 
 
+@dataclass(frozen=True, slots=True)
+class _ClaimCandidate:
+    user: GitHubUser
+    queue_assign: bool = False
+    historical: bool = False
+    requested: bool = False
+
+
 def _chronological_claim_candidates(
     ticket: Ticket,
     *,
@@ -179,70 +187,90 @@ def _chronological_claim_candidates(
     timeline_events: Sequence[TimelineEvent],
     seen_event_ids: set[str],
     include_pre_creation_reviews: bool = False,
-) -> tuple[tuple[GitHubUser, bool, bool], ...]:
-    """Merge current assignees and qualifying reviews in claim priority order.
+    prior_requests: tuple[tuple[int, str], ...] = (),
+    observed_assignees: frozenset[int] = frozenset(),
+) -> tuple[_ClaimCandidate | AssignedReviewer, ...]:
+    """Interleave claims and removals, testing requests at the instant of review.
 
-    Current assignees and post-creation reviews share tier 0 (ordered chronologically).
-    When ``include_pre_creation_reviews`` is enabled on initial timeline baselining,
-    active pre-creation reviews (not dismissed and not superseded by a later explicit
-    unassign) are included in tier 1 as a fallback when no eligible tier-0 candidate exists.
+    An AssignedReviewer is the exact assignment to remove. Unknown assignment
+    times precede the page. Historical reviews remain the last resort.
     """
-    ordered_events = _ordered_timeline_events(timeline_events)
+    events = _ordered_timeline_events(timeline_events)
+    superseded = _superseded_review_indices(events)
+    assignees = snapshot.assignees if snapshot is not None else ()
+    requested = {uid for uid, _ in prior_requests}
+    requested.update(r.github_user_id for r in ticket.review_requests)
+    requested.difference_update(r.github_user_id for r in ticket.assigned if r.github_user_id is not None)
+    entries: list[tuple[int, _ClaimCandidate | AssignedReviewer]] = []
     assignment_positions: dict[int, int] = {}
-    for pos, event in enumerate(ordered_events):
-        if event.actor is None:
+    removals: dict[int, int] = {}
+    for pos, event in enumerate(events):
+        user = event.actor
+        if user is None:
             continue
         if event.kind == "assigned":
-            assignment_positions[event.actor.user_id] = pos
-        elif event.kind == "unassigned":
-            assignment_positions.pop(event.actor.user_id, None)
+            assignment_positions[user.user_id] = pos
+        if event.event_id in seen_event_ids:
+            continue
+        if event.kind == "unassigned":
+            requested.discard(user.user_id)
+            for reviewer in ticket.assigned:
+                if (
+                    _is_profile_user(reviewer, user)
+                    and event.occurred_at >= reviewer.assigned_at.replace(microsecond=0)
+                ):
+                    removals.setdefault(reviewer.user_id, pos)
+        elif event.kind == "review_requested" and not event.requested_by_bot:
+            requested.add(user.user_id)
+        elif event.kind == "review_request_removed":
+            requested.discard(user.user_id)
+        elif event.kind == "reviewed":
+            # A comment consumes the request too, even though it cannot claim.
+            was_requested = user.user_id in requested
+            requested.discard(user.user_id)
+            historical = event.occurred_at < ticket.created_at
+            if (
+                pos in superseded or user.is_bot
+                or event.review_state not in _CLAIMING_REVIEW_STATES
+                or (historical and not include_pre_creation_reviews)
+                or _is_pr_author(user, github_author_id=ticket.github_author_id,
+                                 github_author_login=ticket.github_author_login)
+            ):
+                continue
+            already_assigned = any(a.user_id == user.user_id for a in assignees)
+            entries.append((
+                len(events) + pos if historical else pos,
+                _ClaimCandidate(user, not already_assigned, historical, was_requested and not historical),
+            ))
 
-    superseded = _superseded_review_indices(ordered_events)
+    entries.extend(_snapshot_assignments(
+        ticket, snapshot, observed_assignees, assignment_positions, removals
+    ))
+    return tuple(entry for _, entry in sorted(entries, key=lambda item: item[0]))
 
-    entries: list[tuple[int, int, GitHubUser, bool, bool]] = []
-    current_assignees = snapshot.assignees if snapshot is not None else ()
-    for assignee in current_assignees:
-        if assignee.is_bot or _is_pr_author(
-            assignee,
-            github_author_id=ticket.github_author_id,
-            github_author_login=ticket.github_author_login,
+
+def _snapshot_assignments(
+    ticket: Ticket,
+    snapshot: PullRequestSnapshot | None,
+    observed_assignees: frozenset[int],
+    assignment_positions: dict[int, int],
+    removals: dict[int, int],
+) -> Iterable[tuple[int, _ClaimCandidate | AssignedReviewer]]:
+    assignees = snapshot.assignees if snapshot is not None else ()
+    if snapshot is not None:
+        for reviewer in ticket.assigned:
+            pos = removals.get(reviewer.user_id)
+            if pos is not None or (
+                reviewer.github_user_id in observed_assignees
+                and not any(_is_profile_user(reviewer, user) for user in assignees)
+            ):
+                yield pos if pos is not None else -2, reviewer
+    for user in assignees:
+        if user.is_bot or _is_pr_author(
+            user, github_author_id=ticket.github_author_id, github_author_login=ticket.github_author_login
         ):
             continue
-        # Assignments outside the fetched timeline retain snapshot order before it
-        pos = assignment_positions.get(assignee.user_id, -1)
-        entries.append((0, pos, assignee, False, False))
-
-    for pos, event in enumerate(ordered_events):
-        if (
-            event.kind != "reviewed"
-            or event.actor is None
-            or event.actor.is_bot
-            or event.event_id in seen_event_ids
-            or pos in superseded
-            or event.review_state not in _CLAIMING_REVIEW_STATES
-            or _is_pr_author(
-                event.actor,
-                github_author_id=ticket.github_author_id,
-                github_author_login=ticket.github_author_login,
-            )
-        ):
-            continue
-        is_pre_creation = event.occurred_at < ticket.created_at
-        if is_pre_creation and not include_pre_creation_reviews:
-            continue
-        already_assigned = any(
-            assignee.user_id == event.actor.user_id
-            or assignee.login.casefold() == event.actor.login.casefold()
-            for assignee in current_assignees
-        )
-        tier = 1 if is_pre_creation else 0
-        entries.append((tier, pos, event.actor, not already_assigned, is_pre_creation))
-
-    entries.sort(key=lambda item: (item[0], item[1]))
-    return tuple(
-        (user, queue_assign, is_pre_creation)
-        for _, _, user, queue_assign, is_pre_creation in entries
-    )
+        yield assignment_positions.get(user.user_id, -1), _ClaimCandidate(user)
 
 
 def _is_profile_user(profile: Profile | AssignedReviewer, user: GitHubUser) -> bool:
@@ -1456,6 +1484,18 @@ class GitHubSyncService:
             ticket.pr_number,
             (GitHubOutboxOperation.ADD_ASSIGNEE, GitHubOutboxOperation.REMOVE_ASSIGNEE),
         )
+        # Delivery may have yielded long enough for an entire Discord action
+        # and its outbox writes. Preserve successful notifications for replay.
+        if self._outbox_generation != outbox_gen_before:
+            previous = sync_state or PullRequestSyncState(
+                guild_id=ticket.guild_id, repository_id=ticket.repository_id, pr_number=ticket.pr_number,
+                pr_etag=None, timeline_etag=None, last_timeline_at=None, last_event_ids=(),
+                updated_at=self._clock(),
+            )
+            await self._save_sync_state(
+                ticket, sync_state, replace(previous, notified_review_ids=next_notified_review_ids, pr_etag=None)
+            )
+            return False
         include_pre_creation_reviews, next_initial_reviews_checked = (
             self._resolve_initial_review_check(
                 ticket=ticket,
@@ -1466,7 +1506,7 @@ class GitHubSyncService:
             )
         )
         if not pending_assignee_now and (snapshot is not None or timeline_events is not None):
-            await self._reconcile_assignments_and_reviews(
+            await self._claim_candidates(
                 ticket,
                 snapshot=snapshot,
                 timeline_events=timeline_events or (),
@@ -1517,8 +1557,7 @@ class GitHubSyncService:
             initial_reviews_checked=next_initial_reviews_checked,
             requested_reviewers=reported_reviewers,
         )
-        if _sync_state_changed(sync_state, next_state):
-            await self._store.save_pr_sync_state(next_state, ticket_id=ticket.ticket_id)
+        await self._save_sync_state(ticket, sync_state, next_state)
         return not (
             retry_reviews
             or retry_requests
@@ -1532,6 +1571,12 @@ class GitHubSyncService:
                 and sync_state.pr_etag is not None
             )
         )
+
+    async def _save_sync_state(
+        self, ticket: Ticket, previous: PullRequestSyncState | None, current: PullRequestSyncState
+    ) -> None:
+        if _sync_state_changed(previous, current):
+            await self._store.save_pr_sync_state(current, ticket_id=ticket.ticket_id)
 
     async def _reconcile_active_requested_routing(
         self,
@@ -1958,8 +2003,10 @@ class GitHubSyncService:
                 is_reviewer=partial(_is_profile_user, reviewer),
             )
             newly_requested = (
-                previous.history_read
-                and progress.status is ReviewStatus.REREVIEW_REQUESTED
+                progress.status is ReviewStatus.REREVIEW_REQUESTED
+                and (previous.history_read or (
+                    progress.since is not None and progress.since > reviewer.assigned_at
+                ))
                 and progress.event_id != previous.event_id
             )
             updated[reviewer.user_id] = replace(
@@ -2265,44 +2312,6 @@ class GitHubSyncService:
             return refreshed
         return ticket
 
-    async def _reconcile_assignments_and_reviews(
-        self,
-        ticket: Ticket,
-        *,
-        snapshot: PullRequestSnapshot | None,
-        timeline_events: Sequence[TimelineEvent],
-        seen_event_ids: set[str],
-        observed_assignees: frozenset[int],
-        prior_requests: tuple[tuple[int, str], ...],
-        include_pre_creation_reviews: bool = False,
-    ) -> None:
-        retained = {r.user_id for r in ticket.assigned}
-        if snapshot is not None:
-            for reviewer in ticket.assigned:
-                was_observed = reviewer.github_user_id in observed_assignees
-                still_assigned = any(_is_profile_user(reviewer, user) for user in snapshot.assignees)
-                explicitly_unassigned = any(
-                    event.kind == "unassigned"
-                    and event.event_id not in seen_event_ids
-                    and event.occurred_at >= reviewer.assigned_at.replace(microsecond=0)
-                    and event.actor is not None
-                    and _is_profile_user(reviewer, event.actor)
-                    for event in timeline_events
-                )
-                if explicitly_unassigned or (was_observed and not still_assigned):
-                    removed = await self._coordinator.unassign_from_github(ticket.ticket_id, expected=reviewer)
-                    if removed.success:
-                        retained.discard(reviewer.user_id)
-        await self._claim_candidates(
-            ticket,
-            snapshot=snapshot,
-            timeline_events=timeline_events,
-            seen_event_ids=seen_event_ids,
-            include_pre_creation_reviews=include_pre_creation_reviews,
-            prior_requests=prior_requests,
-            retained=retained,
-        )
-
     async def _claim_candidates(
         self,
         ticket: Ticket,
@@ -2312,7 +2321,7 @@ class GitHubSyncService:
         seen_event_ids: set[str],
         include_pre_creation_reviews: bool = False,
         prior_requests: tuple[tuple[int, str], ...] = (),
-        retained: set[int] | None = None,
+        observed_assignees: frozenset[int] = frozenset(),
     ) -> bool:
         candidates = _chronological_claim_candidates(
             ticket,
@@ -2320,28 +2329,28 @@ class GitHubSyncService:
             timeline_events=timeline_events,
             seen_event_ids=seen_event_ids,
             include_pre_creation_reviews=include_pre_creation_reviews,
+            observed_assignees=observed_assignees,
+            prior_requests=prior_requests,
         )
-        requested_ids = {uid for uid, _ in prior_requests}
-        # Never reinstate somebody removed on Discord while processing this snapshot
-        claimed = retained if retained is not None else {r.user_id for r in ticket.assigned}
-        for user, queue_github_assign, is_pre_creation_review in candidates:
-            member_id = await self._resolve_eligible_member(ticket.guild_id, user)
+        claimed = {r.user_id for r in ticket.assigned}
+        for change in candidates:
+            if isinstance(change, AssignedReviewer):
+                removed = await self._coordinator.unassign_from_github(ticket.ticket_id, expected=change)
+                if removed.success:
+                    claimed.discard(change.user_id)
+                continue
+            if change.queue_assign and claimed and not change.requested:
+                continue
+            member_id = await self._resolve_eligible_member(ticket.guild_id, change.user)
             if member_id is None or member_id == ticket.author_id or member_id in claimed:
                 continue
-            # A submitted review removes the request from the new PR snapshot
-            requested = (
-                queue_github_assign
-                and not is_pre_creation_review
-                and not ticket.reviewer(member_id)
-                and (ticket.request(member_id) is not None or user.user_id in requested_ids)
-            )
             result = await self._coordinator.claim_from_github(
                 ticket.ticket_id,
                 user_id=member_id,
-                github_user=user,
-                queue_github_assign=queue_github_assign,
-                respect_exclusions=is_pre_creation_review,
-                requested=requested,
+                github_user=change.user,
+                queue_github_assign=change.queue_assign,
+                respect_exclusions=change.historical,
+                requested=change.requested,
             )
             if result.success:
                 claimed.add(member_id)

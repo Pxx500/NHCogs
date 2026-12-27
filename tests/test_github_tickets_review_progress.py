@@ -236,6 +236,97 @@ class ReviewProgressSyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(("remove_assignee", "Other"), self.client.calls)
         self.assertNotIn(("remove_review_request", "Other"), self.client.calls)
 
+    def _second_event(self, kind, minute, event_id, state=None, *, bot=False):
+        gh = self.mods.github_app
+        self.client.timeline.append(gh.TimelineEvent(
+            kind, gh.GitHubUser(802, "DevB"), at(minute), event_id, state, requested_by_bot=bot
+        ))
+
+    async def test_request_and_approval_in_one_poll_adds_reviewer(self):
+        self._second_event("review_requested", 2, "request")
+        self._second_event("reviewed", 2, "review", "approved")
+        await self.poll(3)
+        reviewer = (await self.store.get_ticket(self.ticket_id)).reviewer(102)
+        self.assertIsNotNone(reviewer)
+        self.assertEqual(reviewer.progress.status.value, "approved")
+
+    async def test_withdrawal_or_comment_before_approval_consumes_request(self):
+        for index, event in enumerate(("review_request_removed", "reviewed")):
+            with self.subTest(event=event):
+                await self.request((802, "DevB"))
+                await self.poll(3 + 2 * index)
+                await self.request()
+                self._second_event(event, 4 + 2 * index, f"before-{index}", "commented")
+                self._second_event("reviewed", 4 + 2 * index, f"after-{index}", "approved")
+                await self.poll(4 + 2 * index)
+                self.assertIsNone((await self.store.get_ticket(self.ticket_id)).reviewer(102))
+
+    async def test_approval_before_last_removal_does_not_claim_reopened_ticket(self):
+        self._second_event("reviewed", 3, "review", "approved")
+        self.add_event("unassigned", 3, "remove")
+        self.client.bump_pr(assignees=())
+        await self.poll(4)
+        self.assertFalse((await self.store.get_ticket(self.ticket_id)).assigned)
+        self._second_event("reviewed", 5, "later", "approved")
+        await self.poll(6)
+        self.assertIsNotNone((await self.store.get_ticket(self.ticket_id)).reviewer(102))
+
+    async def test_new_rerequest_before_first_progress_poll_pings_once(self):
+        actor = self.mods.coordinator.TicketActor(102, True, False)
+        await self.coordinator.claim(self.ticket_id, actor)
+        await self.sync.drain_outbox_once()
+        self._second_event("reviewed", 2, "review", "approved")
+        self._second_event("review_requested", 3, "again")
+        await self.poll(4)
+        await self.poll(5)
+        self.assertEqual([uid for uid, _ in self.pings], [102])
+
+    async def test_bot_rerequest_before_first_progress_poll_is_silent(self):
+        actor = self.mods.coordinator.TicketActor(102, True, False)
+        await self.coordinator.claim(self.ticket_id, actor)
+        await self.sync.drain_outbox_once()
+        self._second_event("reviewed", 2, "review", "approved")
+        self._second_event("review_requested", 3, "bot", bot=True)
+        await self.poll(4)
+        self.assertEqual(self.pings, [])
+        self.assertEqual((await self.store.get_ticket(self.ticket_id)).reviewer(102).progress.status.value,
+                         "approved")
+
+    async def test_github_removal_cancels_pending_review_request(self):
+        actor = self.mods.coordinator.TicketActor(102, True, False)
+        await self.coordinator.claim(self.ticket_id, actor)
+        add, request = await self.store.list_due_outbox(at(3))
+        await self.sync._process_outbox_item(add)
+        await self.client.remove_assignee("", "", 99, "DevB")
+        self._second_event("unassigned", 2, "remove")
+        await self.poll(3)
+        self.assertIsNone((await self.store.get_ticket(self.ticket_id)).reviewer(102))
+        await self.sync._process_outbox_item(request)
+        await self.poll(4)
+        self.assertNotIn(("request_reviewer", "DevB"), self.client.calls)
+        self.assertFalse(self.unpinged)
+
+    async def test_unassign_during_author_notification_invalidates_snapshot_without_repeating_ping(self):
+        await self.request((802, "DevB"))
+        await self.poll(3)
+        await self.client.add_assignee("", "", 99, "DevB")
+        actor = self.mods.coordinator.TicketActor(102, True, False)
+        send = self.sync._send_activity_ping
+
+        async def unassign(*args):
+            await send(*args)
+            await self.coordinator.unassign(self.ticket_id, actor)
+            await self.sync.drain_outbox_once()
+
+        self.sync._send_activity_ping = unassign
+        self.add_event("reviewed", 4, "notify", review_state="commented")
+        await self.poll(4)
+        self.assertIsNone((await self.store.get_ticket(self.ticket_id)).reviewer(102))
+        self.sync._send_activity_ping = send
+        await self.poll(5)
+        self.assertEqual(len(self.unpinged), 1)
+        self.assertIsNone((await self.store.get_ticket(self.ticket_id)).reviewer(102))
+
     async def test_requested_user_accepts_without_duplicate_request_and_unassigns(self):
         await self.request((802, "DevB"))
         self.client.timeline.append(self.mods.github_app.TimelineEvent(

@@ -4302,6 +4302,16 @@ class GitHubTicketsStore(SQLiteStore):
                 (ticket_id, user_id, now),
             )
             if assigned:
+                # The assignee write and its review request can run in separate
+                # batches. A GitHub removal supersedes the queued request too.
+                connection.execute(
+                    """
+                    DELETE FROM github_outbox
+                    WHERE guild_id = ? AND repository_id = ? AND pr_number = ?
+                        AND actor_user_id = ? AND operation = 'request_reviewer'
+                    """,
+                    (row["guild_id"], row["repository_id"], row["pr_number"], user_id),
+                )
                 connection.execute(
                     """
                     UPDATE tickets
