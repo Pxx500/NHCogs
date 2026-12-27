@@ -798,6 +798,62 @@ class ReviewProgressSyncTests(unittest.IsolatedAsyncioTestCase):
             "Review requested again from DevB (pings disabled)", self.unpinged[0][1]
         )
 
+    async def test_unassigning_after_the_deadline_prevents_repeated_request_pings(self):
+        actor = self.mods.coordinator.TicketActor(102, True, False)
+        await self.coordinator.unassign(
+            self.ticket_id, self.mods.coordinator.TicketActor(101, True, False)
+        )
+        await self.sync.drain_outbox_once()
+        await self.poll(3)
+        await self.request((802, "DevB"))
+        await self.poll(4)
+        self.clock[0] = at(5)
+        await self.coordinator.process_due(self.ticket_id)
+        self.clock[0] = at(6000)
+        await self.coordinator.process_due(self.ticket_id)
+        await self.request()
+        await self.poll(6001)
+
+        self.assertTrue((await self.coordinator.claim(self.ticket_id, actor)).success)
+        await self.sync.drain_outbox_once()
+        await self.poll(6002)
+        self.assertTrue((await self.coordinator.unassign(self.ticket_id, actor)).success)
+        await self.sync.drain_outbox_once()
+        await self.poll(6003)
+        (history,) = await self.store.candidate_history(self.ticket_id, (102,))
+        self.assertEqual((history.unassigned, history.timed_out), (True, False))
+        await self.request((802, "DevB"))
+        await self.poll(6004)
+        self.assertEqual(self.pings, [])
+        self.assertEqual(
+            self.unpinged,
+            [(None, "Review requested from DevB (previously unassigned from this ticket)")],
+        )
+
+    async def test_decline_after_the_deadline_prevents_repeated_request_pings(self):
+        await self.coordinator.unassign(
+            self.ticket_id, self.mods.coordinator.TicketActor(101, True, False)
+        )
+        await self.sync.drain_outbox_once()
+        await self.poll(3)
+        await self.request((802, "DevB"))
+        await self.poll(4)
+        for minute in (5, 6000):
+            self.clock[0] = at(minute)
+            await self.coordinator.process_due(self.ticket_id)
+        declined = await self.coordinator.decline(
+            self.ticket_id, self.mods.coordinator.TicketActor(102, True, False)
+        )
+        self.assertTrue(declined.success)
+        await self.request()
+        await self.poll(6001)
+        await self.request((802, "DevB"))
+        await self.poll(6002)
+        self.assertEqual(self.pings, [])
+        self.assertEqual(
+            self.unpinged, [(None, "Review requested from DevB (declined this ticket)")]
+        )
+
     async def test_former_direct_target_and_ticket_opener_get_a_reason(self):
         modes, actions = self.mods.models.RoutingMode, self.mods.models.NextAction
         reasons = self.mods.models.SkippedPingReason

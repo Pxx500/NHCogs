@@ -250,7 +250,7 @@
   "ui.are_you_sure": "Are you sure?",
   "ui.assign": "Assign",
   "ui.author_pushes": "Author pushes on claimed PRs",
-  "ui.author_pushes_description": "Ping when a PR you claimed gets new commits or its author requests another review",
+  "ui.author_pushes_description": "Ping when a PR you claimed gets new commits or your review is requested again",
   "ui.automatic": "Automatic",
   "ui.automatic_requires_team": "Select a review team or request one on GitHub for automatic pings",
   "ui.automatic_review_pings": "Automatic review assignments",
