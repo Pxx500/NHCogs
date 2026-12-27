@@ -671,7 +671,7 @@ def _isolated_honeypot_modules(data_path: Path):
 
     discord.AllowedMentions = _AllowedMentions
     discord.AppCommandType = SimpleNamespace(message="message", user="user")
-    discord.ButtonStyle = SimpleNamespace(danger=1, secondary=2, success=3, primary=4)
+    discord.ButtonStyle = SimpleNamespace(danger=1, secondary=2, success=3, primary=4, link=5)
     discord.TextStyle = SimpleNamespace(short=1, paragraph=2)
     discord.Permissions = SimpleNamespace
     discord.utils = SimpleNamespace(

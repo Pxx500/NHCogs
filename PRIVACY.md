@@ -1,8 +1,10 @@
 # NHBot privacy policy
 
-Last updated: 11 December 2026
+Last updated: 27 December 2026
 
 NHBot supports moderation and community features in the NewHorizons Discord server. This policy covers its NHCogs features, depending on which are enabled.
+
+To find this policy again, send NHBot a direct message and choose **Privacy Policy** in the DM Menu. You can also use `!privacy` in the server or in a direct message.
 
 **Privacy contact:** [gregtech.newhorizons@gmail.com](mailto:gregtech.newhorizons@gmail.com)
 

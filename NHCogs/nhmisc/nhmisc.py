@@ -78,7 +78,7 @@ from .activity_storage import (
     UserStats,
 )
 from .bot_proxy_store import BotProxyStore
-from .dm_menu import DMMenu
+from .dm_menu import PRIVACY_COMMAND, PRIVACY_POLICY_URL, DMMenu
 from .forum_autopin import ForumAutopinService, ForumChannelConverter, is_forum_channel
 from .gate_increment_store import (
     AchievementDefinitionConflict,
@@ -4971,6 +4971,15 @@ class NHMisc(commands.Cog):
                 'nhmisc_bot_proxy.delete_closed_bot_proxy_sessions_2',
                 enabled=discord_text("nhmisc_bot_proxy.option_enabled") if enabled else discord_text("nhmisc_bot_proxy.option_disabled"),
             ),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    @commands.command(name=PRIVACY_COMMAND)
+    @message_doc("nhmisc.help.privacy")
+    async def privacy(self, ctx: commands.Context) -> None:
+        await send_reply(
+            ctx,
+            discord_text("nhmisc.privacy_policy", url=PRIVACY_POLICY_URL),
             allowed_mentions=discord.AllowedMentions.none(),
         )
 

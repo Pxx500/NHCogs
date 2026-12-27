@@ -207,6 +207,35 @@ class GitHubTicketsDMOnboardingTests(unittest.IsolatedAsyncioTestCase):
             f"Button {label!r} not found in {[getattr(c, 'label', None) for c in view.children]}"
         )
 
+    async def test_dm_menu_without_other_cogs_links_policy_without_retaining_a_dm(self):
+        with _isolated_dm_and_tickets(self.data_path) as (_, dm_menu_mod, discord):
+            bot = SimpleNamespace(
+                get_cog=lambda _name: None,
+                get_context=AsyncMock(return_value=SimpleNamespace(valid=False)),
+            )
+            menu = dm_menu_mod.DMMenu(bot)
+            self.addAsyncCleanup(menu.stop)
+            channel = SimpleNamespace(id=90, send=AsyncMock())
+            dm = self._make_dm_message(self._make_member(20, "Outsider"), channel)
+            await menu.on_message(dm)
+            channel.send.assert_awaited_once()
+            sent = channel.send.await_args.kwargs
+            self.assertEqual(sent["embed"].title, "DM Menu")
+            self.assertIsNone(sent["embed"].description)
+            (policy,) = sent["view"].children
+            self.assertEqual(policy.label, "Privacy Policy")
+            self.assertEqual(policy.style, discord.ButtonStyle.link)
+            self.assertEqual(policy.url, "https://github.com/Pxx500/NHCogs/blob/master/PRIVACY.md")
+            self.assertIsNone(policy.callback)
+            self.assertFalse(menu.entries)
+
+            dm.reference = SimpleNamespace(message_id=100)
+            await menu.on_message(dm)
+            dm.reference = None
+            bot.get_context.return_value = SimpleNamespace(valid=True, command=SimpleNamespace(qualified_name="help"))
+            await menu.on_message(dm)
+            channel.send.assert_awaited_once()
+
     async def test_dm_menu_button_visibility_and_report_precedence(self):
         with _isolated_dm_and_tickets(self.data_path) as (modules, dm_menu_mod, discord):
             dev = self._make_member(10, "Dev", role_ids=(100,))
@@ -241,15 +270,12 @@ class GitHubTicketsDMOnboardingTests(unittest.IsolatedAsyncioTestCase):
             menu = dm_menu_mod.DMMenu(bot)
             self.addAsyncCleanup(menu.stop)
 
-            # Non-participant with reports inactive gets no DM menu
-            await menu.on_message(self._make_dm_message(outsider, dm_channel))
-            self.assertFalse(dm_posts)
-
-            # Eligible participant gets Developer Profile only when reports inactive
+            # Eligible participants also get Developer Profile
             await menu.on_message(self._make_dm_message(dev, dm_channel))
             self.assertEqual(len(dm_posts), 1)
             labels = [c.label for c in dm_posts[-1].view.children]
-            self.assertEqual(labels, ["Developer Profile"])
+            self.assertEqual(labels, ["Developer Profile", "Privacy Policy"])
+            self.assertNotIn("drafts", dm_posts[-1].embed.description)
 
             # Clicking Developer Profile opens single-guild dashboard directly
             menu_msg = dm_posts[-1]
@@ -270,12 +296,26 @@ class GitHubTicketsDMOnboardingTests(unittest.IsolatedAsyncioTestCase):
             await menu.on_message(self._make_dm_message(dev, dm_channel))
             self.assertEqual(len(dm_posts), 3)
             labels = [c.label for c in dm_posts[-1].view.children]
-            self.assertEqual(labels, ["Report", "Developer Profile"])
+            self.assertEqual(labels, ["Report", "Developer Profile", "Privacy Policy"])
 
             # Active report intake takes precedence over menu
             reports.intake.receive = AsyncMock(return_value=True)
-            await menu.on_message(self._make_dm_message(dev, dm_channel))
+            draft = self._make_dm_message(outsider, dm_channel)
+            await menu.on_message(draft)
+            reports.intake.receive.assert_awaited_once_with(draft)
             self.assertEqual(len(dm_posts), 3)
+
+            reports.intake.receive.return_value = False
+            original = self._make_dm_message(outsider, dm_channel, "first message")
+            await menu.on_message(original)
+            await menu.on_message(self._make_dm_message(outsider, dm_channel, "second message"))
+            self.assertEqual(len(dm_posts), 4)
+            report_menu = dm_posts[-1]
+            self.assertEqual([c.label for c in report_menu.view.children], ["Report", "Privacy Policy"])
+            original.content = "edited message"
+            click = self._make_interaction(outsider, guild_id=None, channel_id=90, message=report_menu)
+            await self._button(discord, report_menu.view, "Report").callback(click)
+            reports.intake.start_menu.assert_awaited_once_with(original, "first message", ())
 
     async def test_dm_menu_only_offers_selected_guild_and_rechecks_eligibility(self):
         with _isolated_dm_and_tickets(self.data_path) as (modules, _dm_menu_mod, _discord):
@@ -919,7 +959,6 @@ class GitHubTicketsDMOnboardingTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_dm_dashboard_refreshes_in_place_and_preserves_intro(self):
         with _isolated_dm_and_tickets(self.data_path) as (modules, _dm_menu_mod, discord):
-            discord.ButtonStyle.link = "link"
             now = datetime(2026, 8, 26, 12, 0, tzinfo=timezone.utc)
             dev = self._make_member(10, "Dev", role_ids=(100,))
             guild = self._make_guild(1, "Alpha Guild", (dev,))

@@ -7,7 +7,14 @@ is typed as `!nhmisc log`.
 
 ## Direct messages
 
-Send the bot a direct message to open the DM Menu. Choose **Report** to start a private server report with NHModeration. You can use the message that opened the menu or write a new draft. Drafts are shared with moderators only after you preview them and select **Submit**. The menu and report drafts expire after 10 minutes of inactivity.
+Anyone can use `[p]privacy` in a server or a DM to get a link to [NHBot's privacy policy](../../PRIVACY.md).
+You can also send NHBot a direct message and select **Privacy Policy** in the DM Menu.
+The link is available even when **Report** and **Developer Profile** are unavailable.
+
+When reporting is available, choose **Report** to start a private server report with NHModeration.
+You can use the message that opened the menu or write a new draft. Drafts are shared with
+moderators only after you preview them and select **Submit**. Interactive menus and report
+drafts expire after 10 minutes of inactivity. Using `[p]privacy` leaves your draft unchanged.
 
 ## Installation
 

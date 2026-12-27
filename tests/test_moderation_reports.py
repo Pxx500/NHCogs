@@ -1403,12 +1403,16 @@ class ReportsTests(unittest.IsolatedAsyncioTestCase):
                 else:
                     self.assertIn("Closed by", closed.fields[-1].value)
 
-    async def test_menu_stays_off_before_cutover_and_write_new_discards_original(self):
+    async def test_menu_only_links_policy_before_cutover_and_write_new_discards_original(self):
         menu = self.menu.DMMenu(self.bot)
         self.addAsyncCleanup(menu.stop)
         self.reports._running = False
         await menu.on_message(self.dm_message("before cutover"))
-        self.assertFalse(self.dm_posts)
+        (policy,) = self.dm_posts[-1].view.children
+        self.assertEqual(policy.label, "Privacy Policy")
+        self.assertEqual(policy.style, self.discord.ButtonStyle.link)
+        self.assertEqual(policy.url, "https://github.com/Pxx500/NHCogs/blob/master/PRIVACY.md")
+        self.assertFalse(menu.entries)
         self.reports._running = True
         await menu.on_message(
             self.dm_message("original report", (self.attachment("skip.png", b"x"),))
