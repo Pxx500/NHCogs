@@ -162,7 +162,12 @@ async def joinwatch_autorole_role(
         if role_permission_error is not None:
             raise commands.UserFeedbackCheckFailure(role_permission_error)
         await require_role_below_member(cog.bot, ctx.guild, ctx.author, role)
+        moderation = cog.bot.get_cog("NHModeration")
+        if moderation is not None and role.id in await moderation.sticky_role_ids(ctx.guild):
+            raise commands.UserFeedbackCheckFailure(discord_text("nhmoderation_mutes.role_conflict"))
         await cog.config.guild(ctx.guild).joinwatch_auto_role_id.set(role.id)
+        if moderation is not None:
+            await moderation.refresh_shadowban(ctx.guild)
         await send_reply(ctx, discord_text("honeypot_joinwatch.commands.joinwatch_auto_role_set_to_2", role_mention=role.mention))
 
 

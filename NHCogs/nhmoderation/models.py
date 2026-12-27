@@ -5,6 +5,19 @@ from datetime import datetime
 
 
 @dataclass(frozen=True)
+class RoleSanction:
+    setting: str
+    lift: str
+
+
+ROLE_SANCTIONS = {
+    "smute": RoleSanction("mute_role_id", "sunmute"),
+    "voiceban": RoleSanction("voice_role_id", "voiceunban"),
+    "voicemute": RoleSanction("voice_mute_role_id", "voiceunmute"),
+}
+
+
+@dataclass(frozen=True)
 class ModerationObservation:
     guild_id: int
     source_kind: str

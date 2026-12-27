@@ -216,6 +216,51 @@ class RemovalCommandTests(unittest.IsolatedAsyncioTestCase):
         await self.invoke("ban", ctx, str(FIRST))
         self.assertEqual(ctx.send.await_args.args, ("User banned",))
 
+    async def test_shadowban_overview_prompts_for_sync_once_per_joinwatch_role(self):
+        ctx = self.context(private=True)
+        self.cog.bot = ctx.bot
+        self.cog._mute_role_locks = {}
+        hp = SimpleNamespace(joinwatch_auto_role_id=AsyncMock(return_value=4), captcha_channel=AsyncMock(return_value=400))
+        ctx.bot.get_cog = {"Honeypot": SimpleNamespace(config=SimpleNamespace(guild=lambda _: hp))}.get
+        ctx.guild.get_role = lambda rid: SimpleNamespace(id=rid, name="JoinWatch", is_default=lambda: False, managed=False)
+        ctx.guild.get_channel = {400: SimpleNamespace(name="captcha")}.get
+        ctx.guild.categories = ctx.guild.channels = []
+        config = self.cog.config.guild(ctx.guild)
+        await config.set_raw("shadowban_exceptions", value=[])
+        await config.set_raw("shadowban_view_allows", value={})
+        await config.set_raw("shadowban_sync_role_id", value=None)
+
+        async def overview():
+            await self.invoke("nhmod_shadowban", ctx)
+            return str(ctx.send.await_args.kwargs["embed"].to_dict())
+
+        self.assertIn("Review exceptions first, then run `?nhmod shadowban sync`", await overview())
+        await self.invoke("nhmod_shadowban_sync", ctx)
+        self.assertEqual(await config.shadowban_sync_role_id(), 4)
+        self.assertNotIn("Review exceptions first", await overview())
+        hp.joinwatch_auto_role_id.return_value = 5
+        self.assertIn("Review exceptions first", await overview())
+
+    async def test_voice_mute_requires_a_positive_duration_and_preserves_reason(self):
+        ctx = self.context()
+        for arguments in (str(FIRST), f"{FIRST} 0m", f"{FIRST} nonsense"):
+            await self.invoke("voicemute", ctx, arguments)
+            self.cog.sanctions.execute.assert_not_awaited()
+            if arguments == str(FIRST):
+                self.assertIn("?voicemute <member> <duration> [reason]", ctx.send.await_args.args[0])
+        start = datetime.now(timezone.utc).timestamp()
+        await self.invoke("voicemute", ctx, f"<@{FIRST}> 30m loud audio")
+        request = self.last_sanction()
+        self.assertEqual(request["action"], "voicemute")
+        self.assertEqual(request["target"].id, FIRST)
+        self.assertEqual(request["reason"], "loud audio")
+        self.assertAlmostEqual(request["expires_at"], start + 1800, delta=2)
+        self.assertEqual(ctx.send.await_args.args, ("User muted in voice",))
+        self.assertFalse(ctx.send.await_args.kwargs["allowed_mentions"].everyone)
+        await self.invoke("voiceunmute", ctx, f"{FIRST} fixed")
+        self.assertEqual(self.last_sanction()["action"], "voiceunmute")
+        self.assertEqual(ctx.send.await_args.args, ("User unmuted in voice",))
+
     async def test_voiceban_has_its_own_replies_and_voiceunban_always_has_one_fixed_reply(self):
         staff = self.context(private=True)
         await self.invoke("nhmod_ban_replies_add", staff, "Server ban")
@@ -271,10 +316,10 @@ class RemovalCommandTests(unittest.IsolatedAsyncioTestCase):
             await self.invoke("nhmod_mute_voicereplies_" + action, staff)
             self.assertIn(f"?nhmod mute voicereplies {action} {usage}", staff.send.await_args.args[0])
         self.cog.sanctions.execute.side_effect = self.module.commands.UserFeedbackCheckFailure("Private failure")
-        for command in ("voiceban", "voiceunban"):
+        for command in ("voiceban", "voiceunban", "voiceunmute", "voicemute"):
             for ctx in (staff, public):
                 ctx.send.reset_mock()
-                await self.invoke(command, ctx, str(FIRST))
+                await self.invoke(command, ctx, f"{FIRST} 5m" if command == "voicemute" else str(FIRST))
                 self.assertEqual(ctx.send.await_count, 1)
                 self.assertNotIn("Success", ctx.send.await_args.args[0])
                 self.assertNotIn("User unbanned", ctx.send.await_args.args[0])
@@ -286,6 +331,8 @@ class RemovalCommandTests(unittest.IsolatedAsyncioTestCase):
             ("masswarn", "", "<users...> [points] [reason]"),
             ("case", "", "<case_id> [user]"),
             ("unwarn", "", "<case_id> <user|all> [reason]"),
+            ("voicemute", "", "<member> <duration> [reason]"),
+            ("voiceunmute", "", "<member> [reason]"),
             ("warnflags", "", "<message_link> [reason]"),
             ("ban", "", "<user> [days] [reason]"),
             ("ban", f"{FIRST} -1", "<user> [days] [reason]"),
@@ -626,6 +673,9 @@ class RemovalCommandTests(unittest.IsolatedAsyncioTestCase):
         for attribute in (
             "kick", "ban", "tempban", "massban", "masswarn", "unwarn", "case", "unban", "nhmod_ban", "nhmod_ban_days",
             "nhmod_ban_replies", "nhmod_ban_replies_add", "nhmod_ban_replies_remove",
+            "voicemute", "voiceunmute", "nhmod_mute_voicemuterole", "nhmod_mute_voicemutesync",
+            "nhmod_mute_setup", "nhmod_shadowban", "nhmod_shadowban_sync", "nhmod_shadowban_exceptions",
+            "nhmod_shadowban_exceptions_add", "nhmod_shadowban_exceptions_remove",
             "voiceban", "voiceunban", "nhmod_mute_voicereplies", "nhmod_mute_voicereplies_add", "nhmod_mute_voicereplies_remove",
             "nhmod_invite", "nhmod_dm", "nhmod_dm_enabled", "nhmod_dm_showmoderator",
         ):

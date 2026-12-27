@@ -1,5 +1,6 @@
 import importlib
 import unittest
+from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest import mock
 
@@ -192,3 +193,197 @@ class MuteRoleTests(unittest.IsolatedAsyncioTestCase):
                 ],
             )
             self.assertEqual(list(mute_commands.mute_lines(ctx, [])), ["Active server role mutes (0)"])
+
+
+class Overwrite(SimpleNamespace):
+    def __getattr__(self, _name):
+        return None
+
+    def update(self, **changes):
+        self.__dict__.update(changes)
+
+    def is_empty(self):
+        return not any(value is not None for value in vars(self).values())
+
+
+class Channel:
+    def __init__(self, guild, channel_id):
+        self.guild = guild
+        self.id = channel_id
+        self.name = f"room-{channel_id}"
+        self.category_id = None
+        self.permissions_synced = False
+        self.values = {}
+        self.overwrites = {}
+        self.set_permissions = mock.AsyncMock(side_effect=self.write)
+        self.permissions_for = mock.Mock(return_value=SimpleNamespace(view_channel=True, manage_roles=True))
+
+    def overwrites_for(self, role):
+        return Overwrite(**self.values.get(role.id, {}))
+
+    async def write(self, role, *, overwrite, reason):
+        self.values[role.id] = vars(overwrite) if overwrite else {}
+
+
+class Voice(Channel):
+    pass
+
+
+class ManagedRoleTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.module = stack.enter_context(loaded_nhmoderation())
+        stack.enter_context(mock.patch.object(self.module.discord, "Member", type("Member", (), {}), create=True))
+        stack.enter_context(mock.patch.object(self.module.discord, "Role", type("Role", (), {}), create=True))
+        stack.enter_context(mock.patch.object(self.module.discord, "VoiceChannel", Voice, create=True))
+        stack.enter_context(mock.patch.object(self.module.discord, "CategoryChannel", type("Category", (), {}), create=True))
+        self.roles = {
+            i: SimpleNamespace(id=i, name=f"role-{i}", managed=False, is_default=lambda: False, is_assignable=lambda: True)
+            for i in range(1, 5)
+        }
+        self.guild = SimpleNamespace(
+            id=10, unavailable=False, me=SimpleNamespace(guild_permissions=SimpleNamespace(manage_roles=True)),
+            default_role=object(), get_role=self.roles.get, categories=[], channels=[], voice_channels=[],
+        )
+        self.guild.get_channel = lambda cid: next((c for c in self.guild.channels if c.id == cid), None)
+        self.ctx = moderator_context(
+            guild=self.guild, clean_prefix="?", send=mock.AsyncMock(),
+            channel=SimpleNamespace(permissions_for=lambda _: SimpleNamespace(view_channel=False)),
+        )
+        hp = SimpleNamespace(joinwatch_auto_role_id=mock.AsyncMock(return_value=4), captcha_channel=mock.AsyncMock(return_value=400))
+        self.ctx.bot.get_cog = {"Honeypot": SimpleNamespace(config=SimpleNamespace(guild=lambda _: hp))}.get
+        self.ctx.bot.cog_disabled_in_guild = mock.AsyncMock(return_value=False)
+        self.cog = self.module.NHModeration(self.ctx.bot, _operational_support())
+        self.cog._report_background_error = mock.AsyncMock()
+        self.config = self.cog.config.guild(self.guild)
+        for key, role_id in (("mute_role_id", 1), ("voice_role_id", 2), ("voice_mute_role_id", 3)):
+            await self.config.set_raw(key, value=role_id)
+
+    async def test_voice_creation_applies_each_policy_once_and_preserves_unrelated_flags(self):
+        voice = Voice(self.guild, 111)
+        voice.values = {3: {"send_messages": True, "connect": True}, 4: {"view_channel": True}}
+        await self.cog.protect_new_channel(voice)
+        await self.cog.protect_new_channel(voice)
+        self.cog._report_background_error.assert_not_awaited()
+        self.assertEqual(voice.set_permissions.await_count, 4)
+        self.assertEqual(voice.set_permissions.await_args_list[0].args[0].id, 4)
+        self.assertFalse(voice.values[1]["send_messages"])
+        self.assertFalse(voice.values[1]["use_application_commands"])
+        self.assertEqual(voice.values[2], {"speak": False, "connect": False})
+        self.assertEqual(voice.values[3], {"send_messages": True, "connect": True, "speak": False})
+        self.assertEqual(voice.values[4], {"view_channel": False})
+        self.assertFalse(self.guild.channels)
+
+    async def test_shadow_exception_is_by_id_and_keeps_captcha_available(self):
+        first = Channel(self.guild, 401)
+        clone = Channel(self.guild, 402)
+        captcha = Channel(self.guild, 400)
+        captcha.values[4] = {"view_channel": True, "read_message_history": True}
+        self.guild.channels = [first, clone, captcha]
+        await self.cog.nhmod_shadowban_sync(self.ctx)
+        self.assertEqual(first.values[4], {"view_channel": False})
+        captcha.set_permissions.assert_not_awaited()
+        await self.cog.nhmod_shadowban_exceptions_add(self.ctx, first)
+        self.assertEqual(await self.config.shadowban_exceptions(), [401])
+        self.assertEqual(first.values[4], {})
+        clone.values[4] = {"view_channel": True}
+        await self.cog.protect_new_channel(clone)
+        self.assertEqual(clone.values[4], {"view_channel": False})
+        self.assertEqual(set(clone.values), {1, 4})
+        await self.cog.refresh_shadowban(self.guild)
+        self.assertEqual(first.values[4], {})
+        await self.cog.nhmod_shadowban_exceptions_remove(self.ctx, first)
+        self.assertEqual(first.values[4], {"view_channel": False})
+        self.assertEqual(await self.config.shadowban_exceptions(), [])
+        self.assertEqual(captcha.values[4], {"view_channel": True, "read_message_history": True})
+
+    async def test_existing_channels_wait_for_sync_and_exception_restores_only_the_saved_allow(self):
+        rules = Channel(self.guild, 401)
+        rules.values[4] = {"view_channel": True, "send_messages": False}
+        self.guild.channels = [rules]
+        await self.cog._maintain_roles(self.guild)
+        await self.cog.refresh_shadowban(self.guild)
+        self.assertTrue(rules.values[4]["view_channel"])
+        await self.cog.nhmod_shadowban_sync(self.ctx)
+        self.assertFalse(rules.values[4]["view_channel"])
+        rules.set_permissions.side_effect = OSError("offline")
+        await self.cog.nhmod_shadowban_exceptions_add(self.ctx, rules)
+        self.assertFalse(rules.values[4]["view_channel"])
+        rules.set_permissions.side_effect = rules.write
+        await self.cog.refresh_shadowban(self.guild)
+        self.assertEqual(rules.values[4], {"view_channel": True, "send_messages": False})
+        self.assertEqual(await self.config.shadowban_view_allows(), {})
+
+    async def test_captcha_moves_restore_the_previous_allow_even_for_a_synced_child(self):
+        category, first, second = [Channel(self.guild, i) for i in (99, 400, 401)]
+        self.guild.categories = [category]
+        self.guild.channels = [category, first, second]
+        second.category_id, second.permissions_synced = category.id, True
+        for channel in self.guild.channels:
+            channel.values[4] = {"view_channel": True}
+        await self.cog.nhmod_shadowban_sync(self.ctx)
+        second.set_permissions.assert_not_awaited()
+        second.values[4] = category.values[4].copy()
+        self.assertFalse(second.values[4]["view_channel"])
+        hp = self.ctx.bot.get_cog("Honeypot").config.guild(self.guild)
+        hp.captcha_channel.return_value = second.id
+        await self.cog.refresh_shadowban(self.guild)
+        self.assertTrue(second.values[4]["view_channel"])
+        self.assertFalse(first.values[4]["view_channel"])
+        hp.captcha_channel.return_value = first.id
+        await self.cog.refresh_shadowban(self.guild)
+        self.assertTrue(first.values[4]["view_channel"])
+        self.cog._report_background_error.assert_not_awaited()
+
+    async def test_synced_captcha_exempts_only_itself_and_failures_are_reported(self):
+        category, captcha, sibling, locked = [Channel(self.guild, i) for i in (99, 400, 401, 402)]
+        self.guild.categories = [category]
+        self.guild.channels = [category, captcha, sibling, locked]
+        captcha.category_id = sibling.category_id = category.id
+        captcha.permissions_synced = sibling.permissions_synced = True
+        locked.permissions_for.return_value.manage_roles = False
+        await self.config.shadowban_sync_role_id.set(4)
+        await self.cog.refresh_shadowban(self.guild)
+        category.set_permissions.assert_not_awaited()
+        captcha.set_permissions.assert_not_awaited()
+        self.assertEqual(sibling.values[4], {"view_channel": False})
+        locked.set_permissions.assert_not_awaited()
+        self.cog._report_background_error.assert_awaited_once()
+        self.assertIn("room-402", str(self.cog._report_background_error.await_args.args[-1]))
+
+    async def test_an_explicit_allow_is_reported_without_rewriting_another_role(self):
+        channel = Channel(self.guild, 111)
+        other = mock.Mock(spec=self.module.discord.Role, id=90)
+        channel.overwrites = {other: Overwrite(view_channel=True)}
+        self.guild.members = [SimpleNamespace(get_role=self.roles.get, roles=[other, self.roles[4]])]
+        await self.cog.protect_new_channel(channel)
+        self.assertEqual(channel.values[4], {"view_channel": False})
+        self.assertNotIn(90, channel.values)
+        self.cog._report_background_error.assert_awaited_once()
+        self.assertIn("another permission grants access", str(self.cog._report_background_error.await_args.args[-1]))
+
+    async def test_setup_creates_only_missing_roles_and_reuses_the_configured_ids(self):
+        await self.config.set_raw("voice_mute_role_id", value=None)
+        self.guild.create_role = mock.AsyncMock(return_value=self.roles[3])
+        voice = Voice(self.guild, 112)
+        self.guild.channels = self.guild.voice_channels = [voice]
+        with mock.patch.object(self.module.discord, "Permissions", create=True):
+            await self.cog.nhmod_mute_setup(self.ctx)
+            await self.cog.nhmod_mute_setup(self.ctx)
+        self.guild.create_role.assert_awaited_once()
+        self.assertEqual(self.guild.create_role.await_args.kwargs["name"], "Voice Mute")
+        self.assertEqual(await self.config.voice_mute_role_id(), 3)
+        self.assertEqual(voice.values[3], {"speak": False})
+        self.assertEqual(voice.set_permissions.await_count, 3)
+
+    async def test_role_conflicts_and_public_settings_are_rejected(self):
+        self.guild.owner_id = self.ctx.author.id
+        for role_id in (1, 2, 4):
+            with self.assertRaisesRegex(self.module.commands.UserFeedbackCheckFailure, "different roles"):
+                await self.cog.nhmod_mute_voicemuterole(self.ctx, self.roles[role_id])
+        self.assertEqual(await self.config.voice_mute_role_id(), 3)
+        self.ctx.channel.permissions_for = lambda _: SimpleNamespace(view_channel=True)
+        for command in (self.cog.nhmod_mute_setup, self.cog.nhmod_shadowban_sync, self.cog.nhmod_shadowban_exceptions):
+            with self.assertRaisesRegex(self.module.commands.UserFeedbackCheckFailure, "channel hidden"):
+                await command(self.ctx)

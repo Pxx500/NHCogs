@@ -24,7 +24,7 @@ CASE_FILTERS = {
     "warn": {"warning"},
     "kick": {"kick"},
     "ban": BAN_ACTIONS | {"softban"},
-    "mute": {"smute", "cmute", "vmute", "voiceban", "timeout"},
+    "mute": {"smute", "cmute", "vmute", "voicemute", "voiceban", "timeout"},
 }
 
 

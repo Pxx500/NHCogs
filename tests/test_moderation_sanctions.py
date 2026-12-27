@@ -35,7 +35,7 @@ class SanctionTests(IsolatedAsyncioTestCase):
         self.addCleanup(self.history.database.close)
         await self.history.initialize()
         self.actor = NS(id=21, top_role=5)
-        self.target = NS(id=42, top_role=3, roles=[], add_roles=AsyncMock(), remove_roles=AsyncMock())
+        self.target = NS(id=42, top_role=3, voice=None, roles=[], add_roles=AsyncMock(), remove_roles=AsyncMock())
         self.me = NS(id=99, top_role=10, guild_permissions=NS(ban_members=True, view_audit_log=True))
         self.role = NS(id=52, is_assignable=lambda: True)
         self.guild = NS(
@@ -715,6 +715,117 @@ class SanctionTests(IsolatedAsyncioTestCase):
         self.assertFalse(await reopened.delete_case(await reopened.case_detail(10, number), 21, "test"))
         self.assertTrue(reopened.ledger.post_result(10, 51, "nhc-lost", 123))
         self.assertFalse(await reopened.pending_publications())
+
+    async def test_missed_return_and_failed_voice_restore_retry_without_extending_the_mute(self):
+        deadline = time() + 1800
+        number = await self.execute("voicemute", "voice", expires_at=deadline)
+        self.target.add_roles.reset_mock()
+        await self.service.recover_returns(self.guild, "voicemute")
+        self.target.add_roles.assert_not_awaited()
+        self.target.joined_at = datetime.now(timezone.utc) + timedelta(seconds=1)
+        self.target.add_roles.side_effect = [OSError("offline"), None]
+        await self.service.recover_returns(self.guild, "voicemute")
+        self.cog._report_background_error.assert_awaited_once()
+        await self.service._retry_voice_restores()
+        self.target.add_roles.assert_awaited_once()
+        with patch(self.service.__module__ + ".time", return_value=time() + 60):
+            await self.service._retry_voice_restores()
+            await self.service._retry_voice_restores()
+        self.target.roles.append(self.role)
+        await self.service.recover_returns(self.guild, "voicemute")
+        self.assertEqual(self.target.add_roles.await_count, 2)
+        self.assertEqual((await self.history.case_detail(10, number))["expires_at"], deadline)
+
+    async def test_failed_restore_does_not_reapply_a_lifted_or_expired_voice_mute(self):
+        for lift in (True, False):
+            with self.subTest(lift=lift):
+                deadline = time() + 1800
+                await self.execute("voicemute", f"voice-{lift}", expires_at=deadline)
+                self.target.add_roles.side_effect = OSError("offline")
+                with self.assertRaises(OSError):
+                    await self.service.presence(self.target, joined=True)
+                self.target.add_roles.reset_mock(side_effect=True)
+                if lift:
+                    await self.execute("voiceunmute", "lift")
+                with patch(self.service.__module__ + ".time", return_value=time() + 60 if lift else deadline + 1):
+                    await self.service._retry_voice_restores()
+                self.target.add_roles.assert_not_awaited()
+
+    async def test_voice_mute_keeps_deadline_on_return_and_posts_expiry_after_restart(self):
+        self.target.voice = None
+        deadline = time() + 1800
+        number = await self.execute("voicemute", "voice", expires_at=deadline, reason="Noise")
+        self.target.add_roles.assert_awaited_once_with(self.role, reason="Noise")
+        await self.service.presence(self.target, joined=False)
+        self.target.joined_at = datetime.now(timezone.utc) + timedelta(seconds=1)
+        await self.service.presence(self.target, joined=True)
+        self.assertEqual(self.target.add_roles.await_count, 2)
+        self.assertEqual((await self.history.case_detail(10, number))["expires_at"], deadline)
+        self.target.roles.append(self.role)
+        self.history.database.close()
+        self.history.database.open()
+        service = self.module.Sanctions(self.cog)
+        self.assertEqual(service.ledger.due(), [])
+        row, = service.ledger.due(deadline + 1)
+        with patch("NHCogs.nhmoderation.sanctions.time", return_value=deadline + 1):
+            await service.expire(self.guild, row)
+            await service.expire(self.guild, row)
+        self.target.remove_roles.assert_awaited_once()
+        self.assertEqual(self.target.remove_roles.await_args.args, (self.role,))
+        self.guild.unban.assert_not_awaited()
+        case = await self.history.case_detail(10, number)
+        self.assertEqual(case["status"], "lifted")
+        self.assertEqual(len(await self.history.member_cases(10, 42, "mute")), 1)
+        self.assertEqual([e["event_type"] for e in case["events"]], ["voicemute", "voiceunmute"])
+        self.assertEqual([(p["channel_id"], p["kind"]) for p in case["publications"]],
+                         [(51, "original"), (51, "voiceunmute")])
+        for post, title in zip(case["publications"], ("Voice Mute", "Voice Unmute"), strict=True):
+            with patch.object(self.module.discord, "Embed", create=True) as embed:
+                self.module.case_messages.transparency_payload(self.bot, self.guild, case, post)
+                self.assertIn(f"Case #{number} | {title}", embed.call_args.kwargs["title"])
+                if post["kind"] == "original":
+                    fields = {c.kwargs["name"]: c.kwargs["value"] for c in embed.return_value.add_field.call_args_list}
+                    self.assertEqual(fields["Duration"], "30m")
+
+    async def test_voice_refresh_uses_current_channel_and_failure_keeps_the_timer(self):
+        channel = NS()
+        self.target.voice = NS(channel=channel)
+        self.target.move_to = AsyncMock(side_effect=OSError("lost"))
+        with patch.object(self.module.discord, "VoiceChannel", NS, create=True):
+            number = await self.execute("voicemute", "noisy", expires_at=time() + 1800)
+        self.assertEqual(self.target.move_to.await_args.args, (channel,))
+        self.cog._report_background_error.assert_awaited_once()
+        self.assertEqual(self.service.ledger.due(time() + 1900)[0]["case_number"], number)
+
+    async def test_expired_voice_mute_is_never_reapplied_to_an_absent_member(self):
+        number = await self.execute("voicemute", "voice", expires_at=time() - 10)
+        await self.service.presence(self.target, joined=False)
+        row, = self.service.ledger.due()
+        error = self.module.discord.NotFound()
+        error.code = 10007
+        self.guild.fetch_member.side_effect = error
+        await self.service.expire(self.guild, row)
+        await self.service.presence(self.target, joined=True)
+        self.target.add_roles.assert_awaited_once()
+        self.assertEqual((await self.history.case_detail(10, number))["status"], "lifted")
+
+    async def test_voice_unmute_leaves_voice_ban_and_server_mute_alone(self):
+        roles = {key: NS(id=index, is_assignable=lambda: True) for index, key in enumerate(
+            ("mute_role_id", "voice_role_id", "voice_mute_role_id"), 52,
+        )}
+        self.guild.get_role = {role.id: role for role in roles.values()}.get
+        roles_by_key = {key: role.id for key, role in roles.items()}
+        self.cog.config.guild = lambda _: NS(get_raw=AsyncMock(side_effect=lambda key, **kw: roles_by_key[key]))
+        for action in ("smute", "voiceban", "voicemute"):
+            number = await self.execute(action, action, expires_at=time() + 120 if action == "voicemute" else None)
+            self.target.roles.append(self.target.add_roles.await_args.args[0])
+        self.assertEqual(await self.service.active_role_ids(10, 42), {"smute": 52, "voiceban": 53, "voicemute": 54})
+        self.assertEqual(await self.cog.sticky_role_ids(self.guild, for_restore=True), {52, 53})
+        self.assertEqual(await self.cog.sticky_role_ids(self.guild), {52, 53, 54})
+        roles_by_key["voice_mute_role_id"] = 56
+        self.assertEqual(await self.execute("voiceunmute", "lift"), number)
+        self.target.remove_roles.assert_awaited_once_with(roles["voice_mute_role_id"], reason=None)
+        self.assertEqual(await self.service.active_role_ids(10, 42), {"smute": 52, "voiceban": 53})
 
     async def test_voice_role_changes_without_voice_connection_use_one_case(self):
         self.target.voice = None

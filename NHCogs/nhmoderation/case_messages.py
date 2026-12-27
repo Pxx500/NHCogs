@@ -17,6 +17,7 @@ EMBEDS_PER_MESSAGE = 10
 FIELD_COUNT = 25
 ICONS = {
     "rejoined": "🔇", "voice_restored": "🔇", "sunmute": "🔊", "voiceunban": "🔊",
+    "voicemute": "🔇", "voiceunmute": "🔊",
     "unban": "🕊️",
     "ban": "🔨", "hackban": "🔨", "tempban": "🔨", "softban": "🔨",
     "smute": "🔇", "cmute": "🔇", "vmute": "🔇", "voiceban": "🔇",

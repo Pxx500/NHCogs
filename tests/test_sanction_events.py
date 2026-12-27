@@ -34,7 +34,7 @@ class _Fixture:
     def __init__(self, module):
         self.module = module
         self.guild = SimpleNamespace(id=GUILD_ID, me=SimpleNamespace(id=BOT_ID))
-        config = {"mute_role_id": MUTE_ROLE, "voice_role_id": VOICE_ROLE}
+        config = {"mute_role_id": MUTE_ROLE, "voice_role_id": VOICE_ROLE, "voice_mute_role_id": 43}
         self.cog = SimpleNamespace(
             bot=SimpleNamespace(cog_disabled_in_guild=mock.AsyncMock(return_value=False)),
             config=SimpleNamespace(guild=lambda guild: SimpleNamespace(
@@ -45,7 +45,7 @@ class _Fixture:
         self.sanctions = SimpleNamespace(
             cog=self.cog,
             observe=mock.AsyncMock(),
-            active_case=mock.AsyncMock(return_value=None),
+            active_role_ids=mock.AsyncMock(return_value={}),
             confirm_bot_event=mock.AsyncMock(),
             enabled=mock.Mock(return_value=True),
         )
@@ -117,6 +117,15 @@ class SanctionEventTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(correction["reason"], "reason-25")
             self.assertEqual(correction["occurred_at"], exact.created_at.timestamp())
 
+    async def test_voice_mute_manual_grant_and_removal_have_separate_attribution(self):
+        with _event_fixture() as fixture:
+            await fixture.events.observe_entry(fixture.role_entry(1, 21, added=[43]))
+            await fixture.events.member_update(fixture.member(), fixture.member([43]))
+            await fixture.events.observe_entry(fixture.role_entry(2, 22, removed=[43]))
+            await fixture.events.member_update(fixture.member([43]), fixture.member())
+            self.assertEqual([(r["action"], r["actor_id"]) for r in fixture.observed()],
+                             [("voicemute", 21), ("voiceunmute", 22)])
+
     async def test_two_exact_candidates_leave_actor_unknown(self):
         with _event_fixture() as fixture:
             await fixture.events.observe_entry(fixture.role_entry(1, 21, added=[VOICE_ROLE]))
@@ -146,7 +155,7 @@ class SanctionEventTests(unittest.IsolatedAsyncioTestCase):
                     pass
                 await events.member_update(member, muted)
             fixture.sanctions.observe.assert_not_called()
-            fixture.sanctions.active_case.assert_not_called()
+            fixture.sanctions.active_role_ids.assert_not_called()
             own_entry = fixture.role_entry(1, BOT_ID, added=[VOICE_ROLE, MUTE_ROLE])
             await events.observe_entry(own_entry)
             fixture.sanctions.observe.assert_not_called()
@@ -182,9 +191,7 @@ class SanctionEventTests(unittest.IsolatedAsyncioTestCase):
     async def test_old_role_removal_closes_the_case_for_that_role(self):
         with _event_fixture() as fixture:
             old_role = 88
-            fixture.sanctions.active_case.side_effect = lambda _guild, _target, action: (
-                {"role_id": old_role} if action == "smute" else None
-            )
+            fixture.sanctions.active_role_ids.return_value = {"smute": old_role}
             await fixture.events.member_update(fixture.member([87]), fixture.member())
             fixture.sanctions.observe.assert_not_awaited()
             await fixture.events.observe_entry(fixture.role_entry(1, 21, removed=[old_role]))

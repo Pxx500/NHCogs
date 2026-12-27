@@ -373,17 +373,18 @@ class ConfigurationStatusTests(unittest.IsolatedAsyncioTestCase):
                 await command.callback(self.cog, self.ctx, "30")
 
     async def test_restoring_overlapping_moderation_roles_only_grants_each_missing_role_once(self):
-        roles = {i: types.SimpleNamespace(id=i, mention=f"<@&{i}>") for i in (10, 20, 30, 40)}
+        roles = {i: types.SimpleNamespace(id=i, mention=f"<@&{i}>") for i in (10, 20, 30, 40, 50)}
         self.guild.get_role = roles.get
         events = mock.MagicMock()
         moderation = types.SimpleNamespace(
-            sticky_role_ids=mock.AsyncMock(return_value={20, 30}),
+            # Role 50 is a timed voice mute that still appears in the manual list.
+            sticky_role_ids=mock.AsyncMock(side_effect=lambda guild, for_restore: {20, 30} if for_restore else {20, 30, 50}),
             sanctions=types.SimpleNamespace(events=events, presence=mock.AsyncMock()),
         )
         self.cog.bot.get_cog = {"NHModeration": moderation}.get
         self.cog.bot.cog_disabled_in_guild = mock.AsyncMock(return_value=False)
         self.cog._sticky_roles = types.SimpleNamespace(
-            get_sticky_roles=mock.AsyncMock(return_value={10, 20, 40}),
+            get_sticky_roles=mock.AsyncMock(return_value={10, 20, 40, 50}),
             get_member_roles=mock.AsyncMock(return_value=set(roles)),
             replace_member_roles=mock.AsyncMock(),
         )
