@@ -3842,9 +3842,12 @@ class GitHubTicketsStore(SQLiteStore):
                     return False
                 inserted = connection.execute(
                     """
-                    INSERT OR IGNORE INTO ticket_exclusions (
+                    INSERT INTO ticket_exclusions (
                         ticket_id, user_id, reason, created_at
                     ) VALUES (?, ?, 'declined', ?)
+                    ON CONFLICT (ticket_id, user_id) DO UPDATE
+                    SET reason = excluded.reason, created_at = excluded.created_at
+                    WHERE ticket_exclusions.reason = 'timed_out'
                     """,
                     (ticket_id, user_id, _serialize_datetime(updated_at)),
                 ).rowcount
@@ -3930,9 +3933,12 @@ class GitHubTicketsStore(SQLiteStore):
                 assignee_id = int(row["assignee_id"])
                 connection.execute(
                     """
-                    INSERT OR IGNORE INTO ticket_exclusions (
+                    INSERT INTO ticket_exclusions (
                         ticket_id, user_id, reason, created_at
                     ) VALUES (?, ?, 'unassigned', ?)
+                    ON CONFLICT (ticket_id, user_id) DO UPDATE
+                    SET reason = excluded.reason, created_at = excluded.created_at
+                    WHERE ticket_exclusions.reason = 'timed_out'
                     """,
                     (ticket_id, assignee_id, _serialize_datetime(updated_at)),
                 )
