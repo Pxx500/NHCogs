@@ -5293,10 +5293,10 @@ class GitHubTicketsStore(SQLiteStore):
                 """
                 UPDATE github_outbox
                 SET status = 'pending', attempts = 0,
-                    next_attempt_at = :now, updated_at = :now
-                WHERE status = 'failed' AND guild_id = :guild
+                    next_attempt_at = ?, updated_at = ?
+                WHERE status = 'failed'
                 """,
-                {"now": timestamp, "guild": self.runtime_guild_id},
+                (timestamp, timestamp),
             )
             return cursor.rowcount
 

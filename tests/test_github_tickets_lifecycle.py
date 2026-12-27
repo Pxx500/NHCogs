@@ -189,11 +189,64 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
                     guild=SimpleNamespace(id=10), author=object(),
                     channel=SimpleNamespace(permissions_for=lambda _: SimpleNamespace(manage_messages=True)),
                 )))
-                with mock.patch.object(cog, "_reload_github_runtime") as start:
-                    await cog.on_red_api_tokens_update("githubtickets", {})
-                    start.assert_not_called()
+                with mock.patch.object(cog, "_reload_github_relay") as relay:
+                    await cog.on_red_api_tokens_update("githubrelay", {})
+                    relay.assert_not_called()
             finally:
                 await cog.cog_unload()
+
+    async def test_credential_update_recovers_failed_writes_only_when_their_server_resumes(self):
+        for selected in (None, 11):
+            with self.subTest(selected=selected), TemporaryDirectory() as directory:
+                with isolated_githubtickets_modules(Path(directory)) as modules:
+                    await self._check_dormant_retry(modules, selected)
+
+    async def _check_dormant_retry(self, modules, selected):
+        bot = FakeBot(ready=False)
+        support = mock.Mock()
+        support.config.githubtickets_guild_id = mock.AsyncMock(side_effect=[10, selected, 10])
+
+        async def load():
+            cog = modules.githubtickets.GitHubTickets(bot, support)
+            await cog.cog_load()
+            return cog
+
+        cog = await load()
+        try:
+            now = datetime.now(timezone.utc)
+            await cog.store.enqueue_outbox(
+                guild_id=10, repository_id=7, pr_number=1, repository_full_name="org/repo",
+                operation=modules.models.GitHubOutboxOperation.REMOVE_LABEL, payload={}, now=now,
+            )
+            item, = await cog.store.list_due_outbox(now)
+            await cog.store.mark_outbox_failed(item.outbox_id, now)
+            self.assertIsNone(await cog.store.nearest_outbox_time())
+        finally:
+            await cog.cog_unload()
+
+        cog = await load()
+        try:
+            with (
+                mock.patch.object(modules.githubtickets, "load_github_app_credentials", return_value=object()),
+                mock.patch.object(cog, "_attach_github_runtime") as attach,
+                mock.patch.object(cog, "_start_github_relay_locked"),
+            ):
+                await cog.on_red_api_tokens_update("githubtickets", {})
+                if selected is None:
+                    attach.assert_not_called()
+                else:
+                    attach.assert_called_once()
+            self.assertIsNone(await cog.store.nearest_outbox_time())
+            self.assertEqual(await cog.store.list_due_outbox(datetime.now(timezone.utc)), ())
+        finally:
+            await cog.cog_unload()
+
+        cog = await load()
+        try:
+            due = await cog.store.list_due_outbox(datetime.now(timezone.utc))
+            self.assertEqual([entry.outbox_id for entry in due], [item.outbox_id])
+        finally:
+            await cog.cog_unload()
 
     async def test_selection_cannot_activate_a_server_outside_the_suite_allowlist(self):
         with isolated_githubtickets_modules(self.data_path) as modules:

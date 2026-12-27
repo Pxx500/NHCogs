@@ -1085,6 +1085,7 @@ class GitHubAppAndSyncTests(unittest.IsolatedAsyncioTestCase):
 
                 bot = OwnerBot()
                 cog = mods.githubtickets.GitHubTickets(bot, FakeSupport())
+                cog.store.runtime_guild_id = 42
                 try:
                     owner = SimpleNamespace(
                         id=1, guild_permissions=SimpleNamespace(manage_messages=True)

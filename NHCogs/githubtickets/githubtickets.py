@@ -335,7 +335,12 @@ class GitHubTickets(commands.Cog):
                 return
             if credentials is None:
                 return
-            await self.store.requeue_failed_outbox(datetime.now(timezone.utc))
+            await self._resume_after_credential_change(credentials)
+
+    async def _resume_after_credential_change(self, credentials: GitHubAppCredentials) -> None:
+        # The app is shared. Only the selected server can drain its queued writes.
+        await self.store.requeue_failed_outbox(datetime.now(timezone.utc))
+        if self._serves(self.store.runtime_guild_id):
             self._attach_github_runtime(credentials, start_loops=True)
             await self._start_github_relay_locked()
 
@@ -414,9 +419,7 @@ class GitHubTickets(commands.Cog):
         async with self._github_lock:
             await save_github_app_credentials(self.bot, self._data_path, credentials)
             await self._close_github_runtime_locked()
-            await self.store.requeue_failed_outbox(datetime.now(timezone.utc))
-            self._attach_github_runtime(credentials, start_loops=True)
-            await self._start_github_relay_locked()
+            await self._resume_after_credential_change(credentials)
 
     async def _clear_github_app(self) -> None:
         async with self._github_lock:
@@ -1310,9 +1313,9 @@ class GitHubTickets(commands.Cog):
     async def on_red_api_tokens_update(
         self, service_name: str, _entry: Mapping[str, str]
     ) -> None:
-        if not self._serves(self.store.runtime_guild_id):
+        if self._stopping:
             return
-        if service_name == RELAY_TOKEN_SERVICE:
+        if service_name == RELAY_TOKEN_SERVICE and self._serves(self.store.runtime_guild_id):
             await self._run_listener(
                 self._reload_github_relay, "reload GitHub relay settings", guild_id=None, require_selection=False
             )
