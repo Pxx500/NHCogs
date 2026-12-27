@@ -5,12 +5,15 @@ error configuration.
 
 `[p]` means your bot prefix.
 
-## Upgrading from before #282
+## Upgrading to single-server GitHubTickets
 
-Restart the Red process once when upgrading from a version before #282. A live
-reload keeps the previous Discord scheduler on the bot. That scheduler lacks
-the reply counter required by the new version, so the extension can fail to
-load. Subsequent updates from #282 or later can use `[p]reload NHCogs`.
+Restart Red once after installing this update if your previous version did not
+have `[p]nhcogs githubtickets`. This clears any ticket interactions still running
+under the previous version. The restart also replaces the incompatible Discord
+scheduler from versions before #282.
+
+After the restart, select the [GitHubTickets server](#choosing-the-githubtickets-server)
+and reload NHCogs. Later selection changes only require `[p]reload NHCogs`.
 
 ## Approved servers
 

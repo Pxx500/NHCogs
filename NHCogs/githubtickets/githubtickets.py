@@ -162,6 +162,7 @@ class GitHubTickets(commands.Cog):
         self._onboarding_inflight: set[tuple[int, int]] = set()
         self._onboarding_sent: set[tuple[int, int]] = set()
         self._rebuild_lock = asyncio.Lock()
+        self._ticket_actions: set[asyncio.Future[None]] = set()
         self._stopping = False
         self._restoring_ticket_id: int | None = None
         self._new_ticket_command = discord.app_commands.Command(
@@ -220,6 +221,8 @@ class GitHubTickets(commands.Cog):
         return bool(permissions.manage_messages)
 
     async def cog_load(self) -> None:
+        TicketControls.retire_registered(self.bot)
+        self._restored_view_message_ids.clear()
         self._stopping = False
         self.store.open()
         await self.store.initialize()
@@ -249,6 +252,8 @@ class GitHubTickets(commands.Cog):
     async def _stop_workers(self) -> None:
         self._stopping = True
         self._unregister_application_commands()
+        if self._ticket_actions:
+            await asyncio.wait(self._ticket_actions)
         startup_task = self._startup_task
         self._startup_task = None
         if startup_task is not None:
@@ -1097,10 +1102,19 @@ class GitHubTickets(commands.Cog):
         return view
 
     async def _ticket_action(self, action, public_token: str, actor: TicketActor):
-        ticket = await self.store.get_ticket_by_public_token(public_token)
-        if ticket is None:
+        if self._stopping:
             return TicketResult(False, presentation.TICKET_NOT_ACTIVE)
-        return await action(ticket.ticket_id, actor)
+        # Drain only the ticket operation, not the caller's follow-up or other work
+        done = asyncio.get_running_loop().create_future()
+        self._ticket_actions.add(done)
+        try:
+            ticket = await self.store.get_ticket_by_public_token(public_token)
+            if ticket is None or not self._serves(ticket.guild_id):
+                return TicketResult(False, presentation.TICKET_NOT_ACTIVE)
+            return await action(ticket.ticket_id, actor)
+        finally:
+            self._ticket_actions.discard(done)
+            done.set_result(None)
 
     async def _claim_ticket(self, public_token: str, actor: TicketActor):
         return await self._ticket_action(self.coordinator.claim, public_token, actor)
@@ -1112,10 +1126,7 @@ class GitHubTickets(commands.Cog):
         return await self._ticket_action(self.coordinator.unassign, public_token, actor)
 
     async def _finish_ticket(self, public_token: str, actor: TicketActor):
-        ticket = await self.store.get_ticket_by_public_token(public_token)
-        if ticket is None:
-            return TicketResult(False, presentation.TICKET_NOT_ACTIVE)
-        return await self.coordinator.mark_finished(ticket.ticket_id, actor)
+        return await self._ticket_action(self.coordinator.mark_finished, public_token, actor)
 
     async def _get_guild_settings(self, guild_id: int) -> settings.GuildSettings:
         raw = await self.config.guild_from_id(guild_id).all()

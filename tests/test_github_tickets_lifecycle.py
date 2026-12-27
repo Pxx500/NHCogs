@@ -173,6 +173,110 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.temporary_directory.cleanup)
         self.data_path = Path(self.temporary_directory.name)
 
+    async def test_loading_without_a_server_retires_only_ticket_buttons(self):
+        with isolated_githubtickets_modules(self.data_path) as modules:
+            bot = FakeBot()
+            ticket_view = mock.Mock(children=[SimpleNamespace(custom_id="githubtickets:token:claim")])
+            other_view = mock.Mock(children=[SimpleNamespace(custom_id=None), SimpleNamespace(custom_id="verify")])
+            bot.persistent_views = [ticket_view, other_view]
+            support = mock.Mock()
+            support.config.githubtickets_guild_id = mock.AsyncMock(return_value=None)
+            cog = modules.githubtickets.GitHubTickets(bot, support)
+            await cog.cog_load()
+            try:
+                ticket_view.stop.assert_called_once_with()
+                other_view.stop.assert_not_called()
+            finally:
+                await cog.cog_unload()
+
+    async def test_ticket_click_deferred_across_reload_cannot_claim_for_direct_reviewer(self):
+        with isolated_githubtickets_modules(self.data_path) as modules:
+            bot = FakeBot()
+            support = mock.Mock(report_operational_error=mock.AsyncMock())
+            support.config.githubtickets_guild_id = mock.AsyncMock(side_effect=[10, None])
+            cog = modules.githubtickets.GitHubTickets(bot, support)
+            await cog.cog_load()
+            self.addCleanup(cog.store.close)
+            now = datetime.now(timezone.utc)
+            ticket = await cog.store.create_ticket(modules.models.NewTicket(
+                guild_id=10, channel_id=20, author_id=500, pr_title="Title",
+                pr_url="https://example.test/1", team_display="",
+                routing_mode=modules.models.RoutingMode.DIRECT_WAIT, direct_target_id=100,
+                team_ids=(), created_at=now,
+            ))
+            await cog.store.activate_ticket(
+                ticket.ticket_id, message_id=40, thread_id=50, protection_until=now,
+                next_action=None, next_action_at=None, updated_at=now,
+            )
+            view = cog._ticket_view(await cog.store.get_ticket(ticket.ticket_id))
+            interaction = FakeInteraction(user_id=100)
+            interaction.client = bot
+            interaction.followup = SimpleNamespace(send=mock.AsyncMock())
+            self.assertTrue(await view.interaction_check(interaction))
+            disabled = modules.githubtickets.GitHubTickets(bot, support)
+
+            async def reload_while_deferring():
+                await cog.cog_unload()
+                await disabled.cog_load()
+
+            interaction.response.defer = reload_while_deferring
+            try:
+                await view.children[0].callback(interaction)
+                saved = await disabled.store.get_ticket(ticket.ticket_id)
+                self.assertIs(saved.state, modules.models.TicketState.OPEN)
+                interaction.followup.send.assert_awaited_once_with(
+                    modules.presentation.TICKET_NOT_ACTIVE, ephemeral=True,
+                )
+                support.report_operational_error.assert_not_awaited()
+            finally:
+                await disabled.cog_unload()
+
+    async def test_unload_drains_admitted_actions_and_refuses_pending_lookups(self):
+        with isolated_githubtickets_modules(self.data_path) as modules:
+            bot = FakeBot()
+            support = mock.Mock()
+            support.config.githubtickets_guild_id = mock.AsyncMock(return_value=10)
+            cog = modules.githubtickets.GitHubTickets(bot, support)
+            await cog.cog_load()
+            started, looking_up = asyncio.Event(), asyncio.Event()
+            finish_lookup, finish_write, finish_callback = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+            async def lookup(token):
+                if token == "pending":
+                    looking_up.set()
+                    await finish_lookup.wait()
+                return SimpleNamespace(ticket_id=40, guild_id=10)
+
+            async def finish_action(ticket_id, actor):
+                started.set()
+                await finish_write.wait()
+                return modules.coordinator.TicketResult(True)
+
+            cog.store.get_ticket_by_public_token = mock.AsyncMock(side_effect=lookup)
+            cog.coordinator.unassign = mock.AsyncMock(side_effect=finish_action)
+            actor = modules.coordinator.TicketActor(100, False, False)
+
+            async def click():
+                result = await cog._unassign_ticket("active", actor)
+                await finish_callback.wait()
+                return result
+
+            active = asyncio.create_task(click())
+            pending = asyncio.create_task(cog._unassign_ticket("pending", actor))
+            await asyncio.wait_for(started.wait(), 2)
+            await asyncio.wait_for(looking_up.wait(), 2)
+            unloading = asyncio.create_task(cog.cog_unload())
+            await asyncio.sleep(0)
+            finish_lookup.set()
+            refused = await asyncio.wait_for(pending, 2)
+            self.assertFalse(refused.success)
+            self.assertFalse(unloading.done())
+            finish_write.set()
+            await asyncio.wait_for(unloading, 2)
+            finish_callback.set()
+            self.assertTrue((await active).success)
+            cog.coordinator.unassign.assert_awaited_once_with(40, actor)
+
     async def test_disabled_runtime_keeps_saved_settings_but_does_not_start_or_register(self):
         with isolated_githubtickets_modules(self.data_path) as modules:
             bot = FakeBot(ready=True)

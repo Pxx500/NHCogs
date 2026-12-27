@@ -20,6 +20,18 @@ ActorFactory = Callable[[discord.Interaction], "TicketActor"]
 
 
 class TicketControls(discord.ui.View):
+    CUSTOM_ID_PREFIX = "githubtickets:"
+
+    @classmethod
+    def retire_registered(cls, bot) -> None:
+        """Remove message-bound handlers before restoring the selected server's controls."""
+        for view in bot.persistent_views:
+            if view.children and all(
+                (getattr(item, "custom_id", None) or "").startswith(cls.CUSTOM_ID_PREFIX)
+                for item in view.children
+            ):
+                view.stop()
+
     def __init__(
         self,
         ticket_id: int,
@@ -53,7 +65,7 @@ class TicketControls(discord.ui.View):
             button = discord.ui.Button(
                 label=label,
                 style=style,
-                custom_id=f"githubtickets:{public_token}:{action_name}",
+                custom_id=f"{self.CUSTOM_ID_PREFIX}{public_token}:{action_name}",
             )
 
             async def callback(interaction, selected_action=action):
