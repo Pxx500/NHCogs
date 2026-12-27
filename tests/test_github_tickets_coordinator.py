@@ -1653,8 +1653,12 @@ class TicketCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((direct.ping_count, direct.automatic_ping_count), (1, 0))
 
         automatic = await self.create_active()
+        await self.store.save_profile(
+            guild_id=10, user_id=20, github_user_id=5004, github_username="direct-reviewer",
+            automatic_pings=True, updated_at=self.now,
+        )
         scheduled = await self.coordinator.reconcile_github_direct_reviewer(
-            automatic.ticket_id, candidate_user_ids=(20,)
+            automatic.ticket_id, candidates={20: github_app_module.GitHubUser(5004, "direct-reviewer")}
         )
         self.assertTrue(scheduled.success)
         self.now = (await self.store.get_ticket(automatic.ticket_id)).next_action_at

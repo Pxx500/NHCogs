@@ -499,7 +499,7 @@ class DiscordTicketProjectionTests(unittest.IsolatedAsyncioTestCase):
     def test_grouped_reviewers_color_priority_and_description_limit(self):
         now = ticket().created_at
         status = models.ReviewStatus
-        request = models.RequestedReviewer(44, now, "ola-gh")
+        request = models.RequestedReviewer(44, now, "ola-gh", 804)
         assigned = ()
         for state, color in (
             (None, 0xF0B232), (status.WAITING, 0x5865F2), (status.APPROVED, 0x23A55A),
@@ -517,7 +517,7 @@ class DiscordTicketProjectionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual("**Assigned**" in embed.description, bool(assigned))
         large = ticket(
             assigned=tuple(models.AssignedReviewer(i, now, models.ReviewProgress()) for i in range(150)),
-            review_requests=tuple(models.RequestedReviewer(i, now, "dev") for i in range(200, 400)),
+            review_requests=tuple(models.RequestedReviewer(i, now, "dev", 800+i) for i in range(200, 400)),
         )
         description = adapter_module.DiscordTicketProjection._ticket_embed(large).description
         self.assertLessEqual(len(description), 4096)

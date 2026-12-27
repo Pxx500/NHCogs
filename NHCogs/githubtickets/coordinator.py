@@ -17,6 +17,7 @@ from . import presentation
 from .github_app import (
     GitHubAppClient,
     GitHubRequestError,
+    GitHubUser,
     PullRequest,
     PullRequestSnapshot,
 )
@@ -29,6 +30,7 @@ from .models import (
     PingReservation,
     PresenceTier,
     PullRequestSyncState,
+    RequestedReviewer,
     ReviewProgress,
     ReviewTeam,
     RoutingMode,
@@ -458,6 +460,7 @@ class TicketCoordinator:
         ticket_id: int,
         *,
         user_id: int,
+        github_user: GitHubUser,
         queue_github_assign: bool = False,
         respect_exclusions: bool = False,
         requested: bool = False,
@@ -474,6 +477,7 @@ class TicketCoordinator:
                 ticket,
                 user_id,
                 queue_github_assign=queue_github_assign,
+                github_user=github_user,
                 # A timed-out routing ping still allows an outstanding individual review
                 respect_exclusions=respect_exclusions or (requested and ticket.request(user_id) is None),
             )
@@ -484,6 +488,7 @@ class TicketCoordinator:
         user_id: int,
         *,
         queue_github_assign: bool,
+        github_user: GitHubUser | None = None,
         request_review: bool = False,
         respect_exclusions: bool = False,
     ) -> TicketResult:
@@ -497,6 +502,7 @@ class TicketCoordinator:
             now,
             queue_github_assign=queue_github_assign,
             respect_exclusions=respect_exclusions,
+            github_user=github_user,
             request_review=request_review,
         ):
             return TicketResult(False, INACTIVE_TICKET)
@@ -714,7 +720,7 @@ class TicketCoordinator:
             return result
 
     async def sync_review_requests(
-        self, ticket_id: int, requests: dict[int, datetime]
+        self, ticket_id: int, requests: Sequence[RequestedReviewer]
     ) -> None:
         async with self._ticket_lock(ticket_id):
             updated = await self._store.sync_review_requests(ticket_id, requests, self._clock())
@@ -761,7 +767,7 @@ class TicketCoordinator:
         self,
         ticket_id: int,
         *,
-        candidate_user_ids: Sequence[int],
+        candidates: dict[int, GitHubUser],
     ) -> TicketResult:
         async with self._ticket_lock(ticket_id):
             ticket = await self._store.get_ticket(ticket_id)
@@ -785,8 +791,11 @@ class TicketCoordinator:
                 if ticket.protection_until is not None
                 else now
             )
-            for user_id in dict.fromkeys(candidate_user_ids):
-                if user_id == ticket.author_id:
+            for user_id, account in candidates.items():
+                profile = await self._store.find_profile_by_github_user(
+                    ticket.guild_id, github_user_id=account.user_id, github_login=account.login
+                )
+                if profile is None or profile.user_id != user_id or user_id == ticket.author_id:
                     continue
                 if (
                     ticket.next_action is NextAction.DIRECT_PING

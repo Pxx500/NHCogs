@@ -177,6 +177,65 @@ class ReviewProgressSyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.client.calls.count(("add_assignee", "DevB")), 1)
         self.assertTrue((await self.coordinator.mark_finished(self.ticket_id, actor)).success)
 
+    async def _erase_during_resolution(self):
+        resolve = self.sync._resolve_eligible_member
+
+        async def erase(guild_id, user):
+            uid = await resolve(guild_id, user)
+            if uid == 102:
+                await self.coordinator.redact_user(uid, updated_at=at(2))
+            return uid
+
+        self.sync._resolve_eligible_member = erase
+        await self.poll(3)
+        self.assertIsNone(await self.store.get_profile(1, 102))
+        self.assertNotIn(self.ticket_id, await self.store.user_reference_ticket_ids(102))
+
+    async def test_erasure_between_resolution_and_assignment(self):
+        self.client.bump_pr(assignees=(*self.client.snapshot.assignees,
+                                       self.mods.github_app.GitHubUser(802, "DevB")))
+        await self._erase_during_resolution()
+
+    async def test_erasure_between_resolution_and_request(self):
+        await self.request((802, "DevB"))
+        await self._erase_during_resolution()
+
+    async def _relink(self):
+        await self.store.save_profile(
+            guild_id=1, user_id=102, github_user_id=805, github_username="Other",
+            automatic_pings=True, updated_at=at(5),
+        )
+
+    async def test_clearing_then_relinking_does_not_transfer_a_request(self):
+        await self.request((802, "DevB"))
+        await self.poll(3)
+        await self.store.delete_profile(1, 102)
+        await self.poll(4)
+        await self._relink()
+        ticket = await self.store.get_ticket(self.ticket_id)
+        self.assertFalse(ticket.review_requests)
+        self.assertNotIn(self.ticket_id, await self.store.user_reference_ticket_ids(102))
+        actor = self.mods.coordinator.TicketActor(102, True, False)
+        self.assertFalse((await self.coordinator.unassign(self.ticket_id, actor)).success)
+        await self.sync.drain_outbox_once()
+        self.assertNotIn(("remove_assignee", "Other"), self.client.calls)
+
+    async def test_relink_does_not_transfer_assignment_progress_or_cleanup(self):
+        actor = await self.join_second()
+        await self._relink()
+        gh = self.mods.github_app
+        self.client.timeline.append(gh.TimelineEvent(
+            "reviewed", gh.GitHubUser(805, "Other"), at(6), "unrelated", "approved"
+        ))
+        await self.poll(6)
+        assigned = (await self.store.get_ticket(self.ticket_id)).reviewer(102)
+        self.assertIsNone(assigned.github_username)
+        self.assertIs(assigned.progress.status, self.mods.models.ReviewStatus.WAITING)
+        self.assertTrue((await self.coordinator.unassign(self.ticket_id, actor)).success)
+        await self.sync.drain_outbox_once()
+        self.assertNotIn(("remove_assignee", "Other"), self.client.calls)
+        self.assertNotIn(("remove_review_request", "Other"), self.client.calls)
+
     async def test_requested_user_accepts_without_duplicate_request_and_unassigns(self):
         await self.request((802, "DevB"))
         self.client.timeline.append(self.mods.github_app.TimelineEvent(

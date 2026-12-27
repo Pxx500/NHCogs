@@ -232,7 +232,9 @@ class GitHubTicketsStoreTests(unittest.IsolatedAsyncioTestCase):
             guild_id=10, user_id=303, github_user_id=803, github_username="dev",
             automatic_pings=True, updated_at=self.now,
         )
-        await self.store.sync_review_requests(ticket_id, {301: self.now, 303: self.now}, self.now)
+        await self.store.sync_review_requests(
+            ticket_id, [models.RequestedReviewer(303, self.now, "dev", 803)], self.now
+        )
         for uid, state in ((301, "claimed"), (303, "claimed"), (302, "open")):
             self.assertIn(ticket_id, await self.store.user_reference_ticket_ids(uid))
             changed, = await self.store.redact_user(

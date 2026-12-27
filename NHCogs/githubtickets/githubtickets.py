@@ -1798,7 +1798,7 @@ class GitHubTickets(commands.Cog):
         now = datetime.now(timezone.utc)
         affected = await self.coordinator.redact_user(user_id, updated_at=now)
         for ticket in affected:
-            if not self._serves(ticket.guild_id) or ticket.state is TicketState.CLAIMED:
+            if not self._serves(ticket.guild_id):
                 continue
             await self.coordinator.sync_projection(ticket.ticket_id)
         if any(ticket.next_action_at is not None for ticket in affected):

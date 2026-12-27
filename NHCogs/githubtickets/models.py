@@ -180,6 +180,7 @@ class AssignedReviewer:
     assigned_at: datetime
     progress: ReviewProgress
     github_username: str | None = None
+    github_user_id: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -187,6 +188,7 @@ class RequestedReviewer:
     user_id: int
     requested_at: datetime
     github_username: str
+    github_user_id: int
 
 
 @dataclass(frozen=True, slots=True)

@@ -34,6 +34,7 @@ from .models import (
     NextAction,
     Profile,
     PullRequestSyncState,
+    RequestedReviewer,
     ReviewProgress,
     ReviewStatus,
     ReviewTeam,
@@ -244,7 +245,7 @@ def _chronological_claim_candidates(
     )
 
 
-def _is_profile_user(profile: Profile, user: GitHubUser) -> bool:
+def _is_profile_user(profile: Profile | AssignedReviewer, user: GitHubUser) -> bool:
     if profile.github_user_id is not None:
         return user.user_id == profile.github_user_id
     return bool(
@@ -1483,10 +1484,11 @@ class GitHubSyncService:
                 sync_state=sync_state,
             )
 
-        if not pending_assignee_now:
-            await self._sync_review_requests(
-                ticket, _effective_requests(snapshot, sync_state), timeline_events or ()
-            )
+        users = _effective_requests(snapshot, sync_state)
+        if not pending_assignee_now and (
+            users or ticket.review_requests or (sync_state and sync_state.requested_reviewers)
+        ):
+            await self._sync_review_requests(ticket, users, timeline_events or ())
         reported_reviewers, retry_requests = await self._report_review_requests(
             ticket, snapshot, sync_state
         )
@@ -1689,7 +1691,7 @@ class GitHubSyncService:
     async def _sync_review_requests(
         self, ticket: Ticket, users: Sequence[GitHubUser], events: Sequence[TimelineEvent]
     ) -> None:
-        requests: dict[int, datetime] = {}
+        requests: list[RequestedReviewer] = []
         times = {
             event.actor.user_id: event.occurred_at
             for event in _ordered_timeline_events(events)
@@ -1705,11 +1707,14 @@ class GitHubSyncService:
             if uid is None or uid == ticket.author_id or ticket.reviewer(uid):
                 continue
             existing = ticket.request(uid)
-            requests[uid] = times.get(
-                user.user_id, existing.requested_at if existing else self._clock()
+            requested_at = times.get(
+                user.user_id, existing.requested_at if existing and existing.github_user_id == user.user_id
+                else self._clock()
             )
-        if requests != {r.user_id: r.requested_at for r in ticket.review_requests}:
-            await self._coordinator.sync_review_requests(ticket.ticket_id, requests)
+            requests.append(RequestedReviewer(uid, requested_at, user.login, user.user_id))
+        # A cleared profile hides the request from the post. Compare against
+        # persisted rows in the transaction so it also leaves the database.
+        await self._coordinator.sync_review_requests(ticket.ticket_id, requests)
 
     async def _report_review_requests(
         self,
@@ -1935,8 +1940,7 @@ class GitHubSyncService:
         history: list[TimelineEvent] | None = None
         retry = False
         for reviewer in ticket.assigned:
-            profile = await self._store.get_profile(ticket.guild_id, reviewer.user_id)
-            if profile is None or (profile.github_user_id is None and not profile.github_username):
+            if reviewer.github_user_id is None and not reviewer.github_username:
                 continue
             previous = reviewer.progress
             if not previous.history_read and history is None and not retry:
@@ -1951,7 +1955,7 @@ class GitHubSyncService:
             progress = advance_review_progress(
                 previous,
                 recent if previous.history_read else history or (),
-                is_reviewer=partial(_is_profile_user, profile),
+                is_reviewer=partial(_is_profile_user, reviewer),
             )
             newly_requested = (
                 previous.history_read
@@ -2165,9 +2169,9 @@ class GitHubSyncService:
             if active is None or active.assigned_at != reviewer.assigned_at:
                 continue
             profile = await self._store.get_profile(ticket.guild_id, reviewer.user_id)
-            if profile is None or (pusher and _is_profile_user(profile, pusher)):
+            if profile is None or (pusher and _is_profile_user(active, pusher)):
                 continue
-            target = _push_ping_target(profile)
+            target = _push_ping_target(replace(profile, github_username=active.github_username))
             if isinstance(target, int):
                 targets.append(target)
             elif target:
@@ -2275,17 +2279,14 @@ class GitHubSyncService:
         retained = {r.user_id for r in ticket.assigned}
         if snapshot is not None:
             for reviewer in ticket.assigned:
-                profile = await self._store.get_profile(ticket.guild_id, reviewer.user_id)
-                if profile is None:
-                    continue
-                was_observed = profile.github_user_id in observed_assignees
-                still_assigned = any(_is_profile_user(profile, user) for user in snapshot.assignees)
+                was_observed = reviewer.github_user_id in observed_assignees
+                still_assigned = any(_is_profile_user(reviewer, user) for user in snapshot.assignees)
                 explicitly_unassigned = any(
                     event.kind == "unassigned"
                     and event.event_id not in seen_event_ids
                     and event.occurred_at >= reviewer.assigned_at.replace(microsecond=0)
                     and event.actor is not None
-                    and _is_profile_user(profile, event.actor)
+                    and _is_profile_user(reviewer, event.actor)
                     for event in timeline_events
                 )
                 if explicitly_unassigned or (was_observed and not still_assigned):
@@ -2337,6 +2338,7 @@ class GitHubSyncService:
             result = await self._coordinator.claim_from_github(
                 ticket.ticket_id,
                 user_id=member_id,
+                github_user=user,
                 queue_github_assign=queue_github_assign,
                 respect_exclusions=is_pre_creation_review,
                 requested=requested,
@@ -2362,7 +2364,7 @@ class GitHubSyncService:
             )
         ):
             return False
-        candidate_user_ids: list[int] = []
+        candidates: dict[int, GitHubUser] = {}
         for user in requested_reviewers:
             if user.is_bot or _is_pr_author(
                 user,
@@ -2373,11 +2375,10 @@ class GitHubSyncService:
             member_id = await self._resolve_eligible_member(ticket.guild_id, user)
             if member_id is None or member_id == ticket.author_id:
                 continue
-            if member_id not in candidate_user_ids:
-                candidate_user_ids.append(member_id)
+            candidates[member_id] = user
         result = await self._coordinator.reconcile_github_direct_reviewer(
             ticket.ticket_id,
-            candidate_user_ids=candidate_user_ids,
+            candidates=candidates,
         )
         return result.success
 

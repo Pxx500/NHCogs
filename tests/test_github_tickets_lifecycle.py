@@ -1754,6 +1754,7 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 direct_target_id=500,
             )
             await cog.store.claim(obsolete_direct.ticket_id, 600, now, now)
+            await cog.store.claim(obsolete_direct.ticket_id, 500, now, now)
             await cog.store.save_profile(
                 guild_id=10,
                 user_id=500,
@@ -1781,7 +1782,8 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await cog.store.user_reference_guild_ids(500), ())
                 self.assertEqual(authored_thread.delete_calls, 1)
                 self.assertEqual(channel.message.delete_calls, 1)
-                self.assertEqual(len(channel.message.edit_calls), 1)
+                self.assertEqual(len(channel.message.edit_calls), 2)
+                self.assertNotIn("<@500>", str(channel.message.edit_calls))
                 self.assertEqual(bot.fetch_calls, 0)
             finally:
                 await cog.cog_unload()

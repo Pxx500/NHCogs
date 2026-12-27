@@ -304,6 +304,7 @@ New commits do not change the status. **Changes requested** and **Approved** sho
 
 - A participant, a member with Manage Messages, or the selected direct reviewer can assign themselves or decline an open ticket. They can still assign themselves after someone else takes it
 - **Unassign** removes you from either group. If you have Manage Messages and are in neither group, it removes the only assignee or asks you privately to choose one of several assignees
+- Review requests and review progress stay with the linked GitHub account. Clearing or changing the link removes the old request. An assignment stays on Discord, and Unassign leaves an unrelated GitHub account alone. If you claimed before linking, your first link supplies your review history
 - Automatic routing stops at the first assignment and resumes only when the last assigned person leaves
 - Closing, merging, converting to draft, or removing the `Discord Ticket` label on GitHub removes the Discord ticket automatically, and moderators can also delete the ticket message or thread directly on Discord
 - Declining or unassigning excludes that member from future pings for the same ticket
