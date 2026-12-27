@@ -181,7 +181,7 @@ After the Redbot process restarts, unfinished JoinWatch entries from before that
 
 The startup minimum survives later changes to `autorole timer`. A delayed first role assignment recovered from startup also gets the full configured normal period from its actual application, without shortening the startup minimum. Ordinary new enrollments and rejoins retain their existing timing rules. The private CAPTCHA log receives one startup summary when configured and available.
 
-NHModeration automatically hides new and existing channels from the JoinWatch role except for the CAPTCHA channel and manual exceptions. Use [Shadowban isolation](../nhmoderation/README.md#shadowban-isolation) to review exceptions and check for conflicting permissions. Keep a dedicated JoinWatch role separate from all mute and voice ban roles.
+NHModeration automatically hides new channels from the JoinWatch role except for CAPTCHA and manual exceptions. Review exceptions before running `[p]nhmod shadowban sync` to include existing channels for this role. Use [Shadowban isolation](../nhmoderation/README.md#shadowban-isolation) to review exceptions and check for conflicting permissions. Keep a dedicated JoinWatch role separate from all mute and voice ban roles.
 
 The bait role triggers punishment when assigned. Use a dedicated role, never a review mute, JoinWatch role, or sticky role. Protected moderators, administrators, bot owners, and targets outside the bot's role hierarchy are exempt from automated role enforcement.
 

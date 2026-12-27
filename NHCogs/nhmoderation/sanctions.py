@@ -112,6 +112,7 @@ class Sanctions:
         self._locks = WeakValueDictionary()
         self._wake = asyncio.Event()
         self._retry_after = {}
+        self._voice_restore_after = {}
         self._started_at = time()
 
     def enabled(self, guild_id):
@@ -127,6 +128,7 @@ class Sanctions:
             if joined:
                 await self._record_return(member, restored_role_id)
             else:
+                self._voice_restore_after.pop((member.guild.id, member.id), None)
                 await asyncio.to_thread(self.ledger.member_presence, member.guild.id, member.id, False, time())
 
     async def _record_return(self, member, restored_role_id=None):
@@ -142,15 +144,40 @@ class Sanctions:
         if queued:
             self.cog.case_publications.wake()
         # Voice mutes retain their original deadline across rejoins
-        if restored_role_id is not None or not voice_mute or voice_mute in roles:
+        if restored_role_id is not None:
             return
-        role = member.guild.get_role(voice_mute)
-        if not role or not role.is_assignable():
-            raise SanctionRejected(text("role_missing"))
-        with self.events.sticky_restore(member, role.id):
-            await for_bot(self.cog.bot).run(
-                Priority.ENFORCEMENT, member.add_roles, role, reason=text("rejoin_reason"),
-            )
+        key = member.guild.id, member.id
+        if voice_mute and voice_mute not in roles:
+            try:
+                role = member.guild.get_role(voice_mute)
+                if not role or not role.is_assignable():
+                    raise SanctionRejected(text("role_missing"))
+                with self.events.sticky_restore(member, role.id):
+                    await for_bot(self.cog.bot).run(
+                        Priority.ENFORCEMENT, member.add_roles, role, reason=text("rejoin_reason"),
+                    )
+            except Exception:
+                self._voice_restore_after[key] = time() + EXPIRY_INTERVAL
+                raise
+            await self._refresh_voice(member.guild, member)
+        self._voice_restore_after.pop(key, None)
+
+    async def _retry_voice_restores(self):
+        for key, retry_at in tuple(self._voice_restore_after.items()):
+            if retry_at > time():
+                continue
+            guild_id, target_id = key
+            guild = self.cog.bot.get_guild(guild_id)
+            if guild and guild.unavailable:
+                continue
+            self._voice_restore_after.pop(key, None)
+            member = guild.get_member(target_id) if guild else None
+            if member:
+                try:
+                    # Re-read the active case and deadline under the member lock.
+                    await self.presence(member, joined=True)
+                except Exception as error:
+                    await self.cog._report_background_error(guild, "restore voice mute", error)
 
     async def _matching_pending(self, guild_id, target_id, action, role_id, occurred_at):
         pending = await asyncio.to_thread(self.ledger.pending_operations, guild_id, target_id)
@@ -560,15 +587,26 @@ class Sanctions:
             except Exception as error:
                 await self.cog._report_background_error(guild, "reconcile moderation action", error)
         for action in ROLE_SANCTIONS:
-            for row in await asyncio.to_thread(self.ledger.active, guild.id, action):
-                member = guild.get_member(row["target_id"])
-                if member and (row["departed_at"] or row["restore_pending"]
-                               or (_joined_at(member) or 0) > (row["joined_at"] or row["started_at"])):
-                    await self.presence(member, joined=True)
+            await self.recover_returns(guild, action)
         if guild.me.guild_permissions.ban_members:
             bans = await self.cog._fetch_ban_snapshot(guild)
             await asyncio.to_thread(self.ledger.confirm_bans, guild.id, {ban.user.id for ban in bans})
             self.cog.case_publications.wake()
+
+    async def recover_returns(self, guild, action):
+        if guild.unavailable or not self.enabled(guild.id) or await self.cog.bot.cog_disabled_in_guild(self.cog, guild):
+            return
+        for row in await asyncio.to_thread(self.ledger.active, guild.id, action):
+            member = guild.get_member(row["target_id"])
+            if not member or not (row["departed_at"] or row["restore_pending"]
+                                  or (_joined_at(member) or 0) > (row["joined_at"] or row["started_at"])):
+                continue
+            if action == "voicemute" and member.get_role(row["role_id"]):
+                continue
+            try:
+                await self.presence(member, joined=True)
+            except Exception as error:
+                await self.cog._report_background_error(guild, "restore moderation roles", error)
 
     async def run(self):
         await self.cog.bot.wait_until_red_ready()
@@ -599,6 +637,7 @@ class Sanctions:
                 except Exception as error:
                     self._retry_after[key] = time() + RETRY_DELAY
                     await self.cog._report_background_error(guild, "expire moderation case", error)
+            await self._retry_voice_restores()
             try:
                 await asyncio.wait_for(self._wake.wait(), EXPIRY_INTERVAL)
             except asyncio.TimeoutError:

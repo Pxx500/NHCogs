@@ -716,6 +716,41 @@ class SanctionTests(IsolatedAsyncioTestCase):
         self.assertTrue(reopened.ledger.post_result(10, 51, "nhc-lost", 123))
         self.assertFalse(await reopened.pending_publications())
 
+    async def test_missed_return_and_failed_voice_restore_retry_without_extending_the_mute(self):
+        deadline = time() + 1800
+        number = await self.execute("voicemute", "voice", expires_at=deadline)
+        self.target.add_roles.reset_mock()
+        await self.service.recover_returns(self.guild, "voicemute")
+        self.target.add_roles.assert_not_awaited()
+        self.target.joined_at = datetime.now(timezone.utc) + timedelta(seconds=1)
+        self.target.add_roles.side_effect = [OSError("offline"), None]
+        await self.service.recover_returns(self.guild, "voicemute")
+        self.cog._report_background_error.assert_awaited_once()
+        await self.service._retry_voice_restores()
+        self.target.add_roles.assert_awaited_once()
+        with patch(self.service.__module__ + ".time", return_value=time() + 60):
+            await self.service._retry_voice_restores()
+            await self.service._retry_voice_restores()
+        self.target.roles.append(self.role)
+        await self.service.recover_returns(self.guild, "voicemute")
+        self.assertEqual(self.target.add_roles.await_count, 2)
+        self.assertEqual((await self.history.case_detail(10, number))["expires_at"], deadline)
+
+    async def test_failed_restore_does_not_reapply_a_lifted_or_expired_voice_mute(self):
+        for lift in (True, False):
+            with self.subTest(lift=lift):
+                deadline = time() + 1800
+                await self.execute("voicemute", f"voice-{lift}", expires_at=deadline)
+                self.target.add_roles.side_effect = OSError("offline")
+                with self.assertRaises(OSError):
+                    await self.service.presence(self.target, joined=True)
+                self.target.add_roles.reset_mock(side_effect=True)
+                if lift:
+                    await self.execute("voiceunmute", "lift")
+                with patch(self.service.__module__ + ".time", return_value=time() + 60 if lift else deadline + 1):
+                    await self.service._retry_voice_restores()
+                self.target.add_roles.assert_not_awaited()
+
     async def test_voice_mute_keeps_deadline_on_return_and_posts_expiry_after_restart(self):
         self.target.voice = None
         deadline = time() + 1800

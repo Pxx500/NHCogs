@@ -259,9 +259,9 @@ NHModeration applies the configured overrides when a channel is created, at star
 
 ### Shadowban isolation
 
-NHModeration uses the JoinWatch role and CAPTCHA channel configured in Honeypot. Keep both cogs loaded and grant the bot Manage Roles in the affected channels. The bot denies View Channel for that role across the server except for CAPTCHA and individual exceptions. A channel exception clears a deny and preserves existing allows. It does not grant access to a private channel. Make sure the role can view the CAPTCHA panel and read its history. Threads follow their parent channel.
+NHModeration uses the JoinWatch role and CAPTCHA channel configured in Honeypot. Keep both cogs loaded and grant the bot Manage Roles in the affected channels. The bot denies View Channel for that role across the server except for CAPTCHA and individual exceptions. When a channel becomes exempt, the bot restores the role's previous explicit View Channel allow if it replaced one. Otherwise, it clears the deny and leaves access to the channel's other permissions. Make sure the role can view the CAPTCHA panel and read its history. Threads follow their parent channel.
 
-These commands require Manage Messages in a private channel. The overview lists the configuration that controls access to the isolation area.
+New channels are protected immediately. Before applying isolation to existing channels, review the CAPTCHA destination and add any manual exceptions. Run `[p]nhmod shadowban sync` once for each new JoinWatch role to enable server-wide checks at startup, on reconnect and when CAPTCHA changes. These commands require Manage Messages in a private channel.
 
 | Invocation | What it does |
 | --- | --- |
@@ -269,9 +269,9 @@ These commands require Manage Messages in a private channel. The overview lists 
 | `[p]nhmod shadowban exceptions` | List the manual channel exceptions and how to change them |
 | `[p]nhmod shadowban exceptions add <channel>` | Exempt a channel and clear its Shadowban deny |
 | `[p]nhmod shadowban exceptions remove <channel>` | Reinstate isolation on that channel. CAPTCHA stays exempt |
-| `[p]nhmod shadowban sync` | Recheck all channels and report failures and conflicting allows |
+| `[p]nhmod shadowban sync` | Enable or refresh server-wide isolation and report failures and conflicting allows |
 
-Exceptions are stored by channel ID. Clones need their own exceptions. Changes to the JoinWatch role or CAPTCHA channel trigger a new check. The bot reports conflicting member or role allows for cached Shadowban holders without editing other roles. Remove conflicting allows manually. New channels can briefly be visible before Discord processes the override. Create sensitive channels under a protected category with synchronized permissions.
+Exceptions are stored by channel ID. Clones need their own exceptions. The bot reports conflicting member or role allows for cached Shadowban holders without editing other roles. Remove conflicting allows manually. New channels can briefly be visible before Discord processes the override. Create sensitive channels under a protected category with synchronized permissions.
 
 ## Profiles
 

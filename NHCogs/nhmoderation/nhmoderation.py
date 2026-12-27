@@ -176,6 +176,8 @@ class NHModeration(commands.Cog):
                 "report_channel_id": None,
                 **{spec.setting: None for spec in ROLE_SANCTIONS.values()},
                 "shadowban_exceptions": [],
+                "shadowban_sync_role_id": None,
+                "shadowban_view_allows": {},
                 "mute_duration_seconds": mute_commands.DEFAULT_MUTE_DURATION_SECONDS,
                 **removal_commands.SETTING_DEFAULTS,
                 "audit_events": {},
@@ -363,6 +365,7 @@ class NHModeration(commands.Cog):
     @commands.Cog.listener()
     async def on_guild_channel_delete(self, channel: discord.abc.GuildChannel) -> None:
         await self.notices.clear(channel, deleted=True)
+        await self.config.guild(channel.guild).clear_raw("shadowban_view_allows", channel.id)
         if channel.id in await self.config.guild(channel.guild).shadowban_exceptions():
             async with self.config.guild(channel.guild).shadowban_exceptions() as ids:
                 if channel.id in ids:
@@ -630,7 +633,14 @@ class NHModeration(commands.Cog):
     @commands.Cog.listener("on_guild_available")
     async def on_moderation_guild_available(self, guild: discord.Guild) -> None:
         if self.bot.is_ready():
-            await self._maintain_roles(guild)
+            await self._reconcile_gateway_roles(guild)
+
+    async def _reconcile_gateway_roles(self, guild):
+        try:
+            await self.sanctions.recover_returns(guild, "voicemute")
+        except Exception as error:
+            await self._report_background_error(guild, "recover voice mutes", error)
+        await self._maintain_roles(guild)
 
     async def refresh_shadowban(self, guild) -> None:
         """Apply changes to the JoinWatch role or the CAPTCHA destination."""
@@ -999,7 +1009,7 @@ class NHModeration(commands.Cog):
     async def _debounced_gateway_catchup(self) -> None:
         await asyncio.sleep(5)
         for guild in approved_guilds(self.bot):
-            await self._maintain_roles(guild)
+            await self._reconcile_gateway_roles(guild)
             try:
                 state = await self.history.status(guild.id)
                 if state.migration_state != "complete":
@@ -2811,7 +2821,7 @@ class NHModeration(commands.Cog):
         guild = ctx.guild
         lines = []
         async with self._mute_role_locks.setdefault(guild.id, asyncio.Lock()):
-            roles, _ = await mute_roles.configured_roles(self, guild)
+            roles, _, _ = await mute_roles.configured_roles(self, guild)
             for action in ROLE_SANCTIONS:
                 role_id = roles[action]
                 if role_id is None:
@@ -2861,12 +2871,11 @@ class NHModeration(commands.Cog):
             lines = await self._sync_mute_role(ctx, role, action)
         await self._send_case_lines(ctx, lines)
 
-    @staticmethod
-    async def _sync_mute_role(ctx, role, action, *, exceptions=frozenset(), channel=None) -> list[str]:
+    async def _sync_mute_role(self, ctx, role, action, *, exceptions=frozenset(), channel=None) -> list[str]:
         key = mute_roles.SYNC_KEYS[action]
         updated, failed = await mute_roles.sync_mute_overwrites(
             ctx.bot, ctx.guild, role, action=action, channel=channel, exceptions=exceptions,
-            reason=mute_commands.text(f"{key}_audit"),
+            config=self.config.guild(ctx.guild), reason=mute_commands.text(f"{key}_audit"),
         )
         return [
             with_problem_counts(
@@ -2890,6 +2899,9 @@ class NHModeration(commands.Cog):
             (mute_commands.text("captcha"), f"#{captcha.name}" if captcha else case_text("unset")),
             (mute_commands.text("exceptions"), str(len(exceptions))),
         ]
+        if role_id and role_id != await self.config.guild(ctx.guild).shadowban_sync_role_id():
+            fields.append((mute_commands.text("existing_channels"),
+                           mute_commands.text("review_exceptions", prefix=ctx.clean_prefix)))
         await send_group_overview(ctx, extra_fields=fields, private_fields=True)
 
     @nhmod_shadowban.group(name="exceptions", invoke_without_command=True)
@@ -2954,7 +2966,9 @@ class NHModeration(commands.Cog):
         self._require_private_channel(ctx)
         async with self._mute_role_locks.setdefault(ctx.guild.id, asyncio.Lock()):
             role, captcha_id = await self._shadowban_role(ctx.guild)
-            exceptions = await self.config.guild(ctx.guild).shadowban_exceptions()
+            config = self.config.guild(ctx.guild)
+            exceptions = await config.shadowban_exceptions()
+            await config.shadowban_sync_role_id.set(role.id)
             lines = await self._sync_mute_role(ctx, role, "shadowban", exceptions={captcha_id, *exceptions})
         await self._send_case_lines(ctx, lines)
 

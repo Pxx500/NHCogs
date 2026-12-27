@@ -216,6 +216,31 @@ class RemovalCommandTests(unittest.IsolatedAsyncioTestCase):
         await self.invoke("ban", ctx, str(FIRST))
         self.assertEqual(ctx.send.await_args.args, ("User banned",))
 
+    async def test_shadowban_overview_prompts_for_sync_once_per_joinwatch_role(self):
+        ctx = self.context(private=True)
+        self.cog.bot = ctx.bot
+        self.cog._mute_role_locks = {}
+        hp = SimpleNamespace(joinwatch_auto_role_id=AsyncMock(return_value=4), captcha_channel=AsyncMock(return_value=400))
+        ctx.bot.get_cog = {"Honeypot": SimpleNamespace(config=SimpleNamespace(guild=lambda _: hp))}.get
+        ctx.guild.get_role = lambda rid: SimpleNamespace(id=rid, name="JoinWatch", is_default=lambda: False, managed=False)
+        ctx.guild.get_channel = {400: SimpleNamespace(name="captcha")}.get
+        ctx.guild.categories = ctx.guild.channels = []
+        config = self.cog.config.guild(ctx.guild)
+        await config.set_raw("shadowban_exceptions", value=[])
+        await config.set_raw("shadowban_view_allows", value={})
+        await config.set_raw("shadowban_sync_role_id", value=None)
+
+        async def overview():
+            await self.invoke("nhmod_shadowban", ctx)
+            return str(ctx.send.await_args.kwargs["embed"].to_dict())
+
+        self.assertIn("Review exceptions first, then run `?nhmod shadowban sync`", await overview())
+        await self.invoke("nhmod_shadowban_sync", ctx)
+        self.assertEqual(await config.shadowban_sync_role_id(), 4)
+        self.assertNotIn("Review exceptions first", await overview())
+        hp.joinwatch_auto_role_id.return_value = 5
+        self.assertIn("Review exceptions first", await overview())
+
     async def test_voice_mute_requires_a_positive_duration_and_preserves_reason(self):
         ctx = self.context()
         for arguments in (str(FIRST), f"{FIRST} 0m", f"{FIRST} nonsense"):

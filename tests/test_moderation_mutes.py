@@ -246,6 +246,7 @@ class ManagedRoleTests(unittest.IsolatedAsyncioTestCase):
             id=10, unavailable=False, me=SimpleNamespace(guild_permissions=SimpleNamespace(manage_roles=True)),
             default_role=object(), get_role=self.roles.get, categories=[], channels=[], voice_channels=[],
         )
+        self.guild.get_channel = lambda cid: next((c for c in self.guild.channels if c.id == cid), None)
         self.ctx = moderator_context(
             guild=self.guild, clean_prefix="?", send=mock.AsyncMock(),
             channel=SimpleNamespace(permissions_for=lambda _: SimpleNamespace(view_channel=False)),
@@ -297,6 +298,44 @@ class ManagedRoleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.config.shadowban_exceptions(), [])
         self.assertEqual(captcha.values[4], {"view_channel": True, "read_message_history": True})
 
+    async def test_existing_channels_wait_for_sync_and_exception_restores_only_the_saved_allow(self):
+        rules = Channel(self.guild, 401)
+        rules.values[4] = {"view_channel": True, "send_messages": False}
+        self.guild.channels = [rules]
+        await self.cog._maintain_roles(self.guild)
+        await self.cog.refresh_shadowban(self.guild)
+        self.assertTrue(rules.values[4]["view_channel"])
+        await self.cog.nhmod_shadowban_sync(self.ctx)
+        self.assertFalse(rules.values[4]["view_channel"])
+        rules.set_permissions.side_effect = OSError("offline")
+        await self.cog.nhmod_shadowban_exceptions_add(self.ctx, rules)
+        self.assertFalse(rules.values[4]["view_channel"])
+        rules.set_permissions.side_effect = rules.write
+        await self.cog.refresh_shadowban(self.guild)
+        self.assertEqual(rules.values[4], {"view_channel": True, "send_messages": False})
+        self.assertEqual(await self.config.shadowban_view_allows(), {})
+
+    async def test_captcha_moves_restore_the_previous_allow_even_for_a_synced_child(self):
+        category, first, second = [Channel(self.guild, i) for i in (99, 400, 401)]
+        self.guild.categories = [category]
+        self.guild.channels = [category, first, second]
+        second.category_id, second.permissions_synced = category.id, True
+        for channel in self.guild.channels:
+            channel.values[4] = {"view_channel": True}
+        await self.cog.nhmod_shadowban_sync(self.ctx)
+        second.set_permissions.assert_not_awaited()
+        second.values[4] = category.values[4].copy()
+        self.assertFalse(second.values[4]["view_channel"])
+        hp = self.ctx.bot.get_cog("Honeypot").config.guild(self.guild)
+        hp.captcha_channel.return_value = second.id
+        await self.cog.refresh_shadowban(self.guild)
+        self.assertTrue(second.values[4]["view_channel"])
+        self.assertFalse(first.values[4]["view_channel"])
+        hp.captcha_channel.return_value = first.id
+        await self.cog.refresh_shadowban(self.guild)
+        self.assertTrue(first.values[4]["view_channel"])
+        self.cog._report_background_error.assert_not_awaited()
+
     async def test_synced_captcha_exempts_only_itself_and_failures_are_reported(self):
         category, captcha, sibling, locked = [Channel(self.guild, i) for i in (99, 400, 401, 402)]
         self.guild.categories = [category]
@@ -304,6 +343,7 @@ class ManagedRoleTests(unittest.IsolatedAsyncioTestCase):
         captcha.category_id = sibling.category_id = category.id
         captcha.permissions_synced = sibling.permissions_synced = True
         locked.permissions_for.return_value.manage_roles = False
+        await self.config.shadowban_sync_role_id.set(4)
         await self.cog.refresh_shadowban(self.guild)
         category.set_permissions.assert_not_awaited()
         captcha.set_permissions.assert_not_awaited()

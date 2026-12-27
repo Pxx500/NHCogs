@@ -7231,7 +7231,7 @@ class NHMisc(commands.Cog):
             )
             return
 
-        configured = await self._sticky_roles.get_sticky_roles(member.guild.id)
+        configured = await self._manual_sticky_roles(member.guild)
         managed = await self._moderation_sticky_roles(member.guild, for_restore=True)
         current_role_ids = {role.id for role in member.roles}
         pending = (saved_role_ids & (configured | managed)) - current_role_ids

@@ -1582,11 +1582,13 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
                 mark_action_recovered=mock.AsyncMock(return_value=0)
             )
             subject._gateway_catchup_task = None
+            subject.sanctions = SimpleNamespace(recover_returns=mock.AsyncMock())
             subject._maintain_roles = mock.AsyncMock()
 
             with mock.patch.object(module.asyncio, "sleep", new=mock.AsyncMock()):
                 await module.NHModeration.on_ready(subject)
                 await subject._gateway_catchup_task
+            subject.sanctions.recover_returns.assert_awaited_once_with(guild, "voicemute")
             subject._maintain_roles.assert_awaited_once_with(guild)
 
             subject._run_sync.assert_awaited_once_with(
