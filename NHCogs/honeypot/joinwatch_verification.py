@@ -36,6 +36,7 @@ UNKNOWN_MEMBER = 10007
 MAX_ATTEMPTS = 2
 PREPARED_ENROLLMENT_CAPACITY = 32
 STARTUP_GRACE = timedelta(hours=24)
+STARTUP_DOWNTIME_THRESHOLD = timedelta(hours=12)
 log = logging.getLogger("red.Honeypot")
 
 
@@ -71,6 +72,8 @@ class JoinwatchVerification:
         self._deleted_challenges: set[tuple] = set()
         self._cancelled_waves: set[tuple[int, str]] = set()
         self._startup_grace_pending: dict[int, _StartupTimers] = {}
+        self._started: datetime | None = None
+        self._protect_deadlines = False
 
     async def capture_enrollment(self, member, entry):
         """Capture available context before restriction without fetching Discord data."""
@@ -1155,9 +1158,33 @@ class JoinwatchVerification:
         if issues:
             raise ValueError("\n".join(issues))
 
+    async def record_activity(self):
+        if self._started is None:
+            return
+        try:
+            await self.cog.config.set_raw("joinwatch_activity", value={
+                "started": self._started.isoformat(),
+                "last_online": datetime.now(timezone.utc).isoformat(),
+                "protect": self._protect_deadlines,
+            })
+        except Exception:
+            log.exception("Could not save JoinWatch activity")
+
     async def restore(self):
         # Red records its first ready event in UTC and keeps it across cog reloads
         started = self.cog.bot.uptime.replace(tzinfo=timezone.utc)
+        activity = await self.cog.config.get_raw("joinwatch_activity", default={})
+        if activity.get("started") == started.isoformat():
+            # A reload can happen while a guild is still waiting for its Verify panel
+            self._protect_deadlines = activity["protect"]
+        else:
+            last_online = activity.get("last_online")
+            self._protect_deadlines = (
+                last_online is not None
+                and started - datetime.fromisoformat(last_online) > STARTUP_DOWNTIME_THRESHOLD
+            )
+        self._started = started
+        await self.record_activity()
         guilds = approved_guilds(self.cog.bot)
         self._startup_grace_pending = {guild.id: _StartupTimers(started) for guild in guilds}
         for guild in guilds:
@@ -1205,8 +1232,11 @@ class JoinwatchVerification:
                 enrolled_at = (entry.get("history") or {}).get("enrolled_at")
                 if enrolled_at and datetime.fromisoformat(enrolled_at) >= started:
                     continue
-                if entry.get("captcha_enabled") and guild.get_role(entry["role_id"]) is not None:
+                missing_role = entry.get("captcha_enabled") and guild.get_role(entry["role_id"]) is None
+                if entry.get("captcha_enabled") and not missing_role:
                     captcha_roles.add(entry["role_id"])
+                if not self._protect_deadlines and not missing_role:
+                    continue
                 grace_until = entry.get("startup_grace_until")
                 if grace_until and datetime.fromisoformat(grace_until) >= started + STARTUP_GRACE:
                     continue
@@ -1229,7 +1259,7 @@ class JoinwatchVerification:
                 issues = await self.configuration_issues(guild, restored_roles=captcha_roles)
                 if issues:
                     raise ValueError(", ".join(issues))
-            grace_until = datetime.now(timezone.utc) + STARTUP_GRACE
+            grace_until = datetime.now(timezone.utc) + STARTUP_GRACE if self._protect_deadlines else None
             protected = await self._protect_startup_deadlines(guild, incidents, grace_until)
         except Exception as error:
             reason = str(error)
@@ -1263,6 +1293,8 @@ class JoinwatchVerification:
                     if entry.get("captcha_enabled") and guild.get_role(entry["role_id"]) is None:
                         if not await self.finish(guild, user_id, entry, "role_missing", store_name=store_name):
                             raise RuntimeError(discord_text("honeypot_joinwatch.verification.could_not_close_a_restored_joinwatch_case"))
+                        continue
+                    if grace_until is None:
                         continue
                     deadline = grace_until
                     if entry.get("expires_at"):
@@ -1518,3 +1550,4 @@ class JoinwatchVerification:
         self._fill_tasks.clear()
         await self.preparation.close()
         self._cancelled_waves.clear()
+        await self.record_activity()

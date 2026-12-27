@@ -77,6 +77,8 @@ class _Config:
     def __init__(self, guilds):
         self.guilds = guilds
         self.fail_clear = False
+        self.get_raw = mock.AsyncMock(return_value={})
+        self.set_raw = mock.AsyncMock()
 
     def guild(self, guild):
         return self.guild_from_id(guild.id)

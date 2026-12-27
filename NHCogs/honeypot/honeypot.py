@@ -1490,6 +1490,7 @@ class Honeypot(commands.Cog):
 
     @tasks.loop(minutes=1)
     async def joinwatch_auto_role_loop(self) -> None:
+        await self._joinwatch_verification.record_activity()
         return await joinwatch.joinwatch_auto_role_loop(self)
 
     @joinwatch_auto_role_loop.before_loop

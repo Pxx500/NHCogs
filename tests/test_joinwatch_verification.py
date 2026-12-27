@@ -122,8 +122,16 @@ def _runtime(honeypot):
         "joinwatch_verified_members",
     ):
         setattr(config, key, lambda key=key: _Value(raw[key]))
+    global_settings = {}
+
+    async def get_global(key, *, default=None):
+        return global_settings.get(key, default)
+
+    async def set_global(key, *, value):
+        global_settings[key] = value
+
     cog = SimpleNamespace(
-        config=SimpleNamespace(guild=lambda _guild: config),
+        config=SimpleNamespace(guild=lambda _guild: config, get_raw=get_global, set_raw=set_global),
         bot=SimpleNamespace(guilds=[guild], get_cog=lambda _name: None, uptime=now.replace(tzinfo=None)),
         sanctions=FakeSanctions(),
         _is_protected_member=mock.AsyncMock(return_value=False),
@@ -395,11 +403,7 @@ class VerificationLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 await runtime.owner.restore()
                 adopted = runtime.raw["joinwatch_pending_roles"]["20"]
                 for key, value in original.items():
-                    if key != "expires_at":
-                        self.assertEqual(adopted[key], value)
-                self.assertGreaterEqual(
-                    datetime.fromisoformat(adopted["expires_at"]), runtime.now + timedelta(hours=24)
-                )
+                    self.assertEqual(adopted[key], value)
                 identity = adopted["incident_id"]
                 await runtime.owner.restore()
                 history = await runtime.owner.export_history(10)
@@ -1056,8 +1060,7 @@ class VerificationLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 restored = await honeypot.joinwatch_state.read_row(
                     runtime.cog, runtime.member.guild, runtime.member.id, "pending_role"
                 )
-                deadline = datetime.fromisoformat(restored["expires_at"])
-                self.assertGreaterEqual(deadline, runtime.now + timedelta(hours=24))
+                self.assertEqual(datetime.fromisoformat(restored["expires_at"]), deadline)
                 with mock.patch.object(captcha.random, "SystemRandom", return_value=random_source):
                     self.assertEqual(await runtime.owner.enable_existing(runtime.member.guild), 1)
                     question = await _question(runtime)

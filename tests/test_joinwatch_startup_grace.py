@@ -26,10 +26,12 @@ class _Clock(datetime):
         return cls.current.astimezone(tz) if tz else cls.current.replace(tzinfo=None)
 
 
-async def _saved_runtime(honeypot, *, expires_at=NOW - timedelta(days=7)):
+async def _saved_runtime(honeypot, *, expires_at=NOW - timedelta(days=7), downtime=timedelta(days=1)):
     runtime, channels = _configured_group_runtime(honeypot)
     member, cog = runtime.member, runtime.cog
     cog.bot.uptime = NOW.replace(tzinfo=None)
+    if downtime is not None:
+        await cog.config.set_raw("joinwatch_activity", value={"last_online": (NOW - downtime).isoformat()})
     member.roles.append(runtime.role)
     member.guild.me = SimpleNamespace(id=999)
     member.guild.ban = mock.AsyncMock()
@@ -77,7 +79,67 @@ def _running(honeypot, runtime):
 
 
 class JoinwatchStartupGraceTests(unittest.IsolatedAsyncioTestCase):
-    async def test_cog_update_preserves_deadlines_until_red_restarts(self):
+    async def test_only_downtime_strictly_over_twelve_hours_extends_and_announces(self):
+        for seconds in (None, 0, 60, 43199, 43200, 43201):
+            with self.subTest(seconds=seconds), TemporaryDirectory() as directory:
+                with _isolated_honeypot_modules(Path(directory)) as honeypot:
+                    original = NOW + timedelta(hours=2)
+                    runtime, channels = await _saved_runtime(
+                        honeypot, expires_at=original,
+                        downtime=None if seconds is None else timedelta(seconds=seconds),
+                    )
+                    with _running(honeypot, runtime):
+                        await runtime.owner.restore()
+                        saved = await honeypot.joinwatch_state.read_row(
+                            runtime.cog, runtime.member.guild, runtime.member.id, "pending_role"
+                        )
+                        extended = seconds == 43201
+                        self.assertEqual(saved["expires_at"], (NOW + timedelta(days=1) if extended else original).isoformat())
+                        self.assertEqual("startup_grace_until" in saved, extended)
+                        self.assertEqual(channels[89].send.await_count, int(extended))
+                        channels[88].fetch_message.assert_awaited_once()
+                        await runtime.owner.close()
+
+    async def test_periodic_activity_and_clean_stop_measure_from_last_online(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
+            runtime, channels = await _saved_runtime(honeypot, downtime=None, expires_at=NOW + timedelta(days=2))
+            cog = runtime.cog
+            settings = honeypot.resolve_settings_store(SimpleNamespace(), Path(directory)).namespace("Honeypot")
+            cog.config.get_raw = settings.get_raw
+            cog.config.set_raw = settings.set_raw
+            with _running(honeypot, runtime):
+                await runtime.owner.restore()
+                _Clock.current += timedelta(hours=13)
+                await honeypot.Honeypot.joinwatch_auto_role_loop.function(cog)
+                activity = await cog.config.get_raw("joinwatch_activity")
+                self.assertEqual(activity["last_online"], _Clock.current.isoformat())
+                _Clock.current += timedelta(seconds=30)
+                await runtime.owner.close()
+                _Clock.current += timedelta(hours=12)
+                cog.bot.uptime = _Clock.current.replace(tzinfo=None)
+                restarted = runtime.module.JoinwatchVerification(cog)
+                cog._joinwatch_verification = restarted
+                await restarted.restore()
+                channels[89].send.assert_not_awaited()
+                await restarted.close()
+
+    async def test_short_restart_keeps_overdue_enforcement_blocked_only_until_panel_returns(self):
+        with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
+            runtime, channels = await _saved_runtime(honeypot, downtime=timedelta(minutes=1))
+            panel = channels[88].fetch_message.return_value
+            channels[88].fetch_message.return_value = SimpleNamespace(components=[])
+            with _running(honeypot, runtime):
+                await runtime.owner.restore()
+                self.assertTrue(runtime.owner.timers_blocked(runtime.member.guild))
+                runtime.member.guild.ban.assert_not_awaited()
+                _Clock.current += timedelta(hours=13)
+                channels[88].fetch_message.return_value = panel
+                await honeypot.joinwatch.joinwatch_auto_role_loop(runtime.cog)
+                runtime.member.guild.ban.assert_awaited_once()
+                channels[89].send.assert_not_awaited()
+                await runtime.owner.close()
+
+    async def test_cog_update_and_short_red_restart_keep_deadlines(self):
         with TemporaryDirectory() as directory, _isolated_honeypot_modules(Path(directory)) as honeypot:
             runtime, channels = await _saved_runtime(honeypot)
             cog, guild = runtime.cog, runtime.member.guild
@@ -101,9 +163,10 @@ class JoinwatchStartupGraceTests(unittest.IsolatedAsyncioTestCase):
                 _Clock.current += timedelta(minutes=10)
                 cog.bot.uptime = _Clock.current.replace(tzinfo=None)
                 await reloaded.restore()
-                for member in (runtime.member, newcomer):
+                for member, expected in ((runtime.member, NOW + timedelta(days=1)), (newcomer, normal_deadline)):
                     entry = await honeypot.joinwatch_state.read_row(cog, guild, member.id, "pending_role")
-                    self.assertEqual(datetime.fromisoformat(entry["expires_at"]), _Clock.current + timedelta(days=1))
+                    self.assertEqual(datetime.fromisoformat(entry["expires_at"]), expected)
+                channels[89].send.assert_awaited_once()
 
     async def test_late_role_application_starts_a_full_normal_timer_and_keeps_grace(self):
         for minutes in (30, 1440):
@@ -279,7 +342,6 @@ class JoinwatchStartupGraceTests(unittest.IsolatedAsyncioTestCase):
         with TemporaryDirectory() as directory:
             with _isolated_honeypot_modules(Path(directory)) as honeypot:
                 runtime, channels = await _saved_runtime(honeypot)
-                self.addAsyncCleanup(runtime.owner.close)
                 panel = channels[88].fetch_message.return_value
                 channels[88].fetch_message.return_value = SimpleNamespace(components=[])
                 with _running(honeypot, runtime):
@@ -287,6 +349,13 @@ class JoinwatchStartupGraceTests(unittest.IsolatedAsyncioTestCase):
                     await honeypot.joinwatch.joinwatch_auto_role_loop(runtime.cog)
                     runtime.member.guild.ban.assert_not_awaited()
                     runtime.cog._record_operational_failure.assert_awaited_once()
+                    await runtime.owner.close()
+                    reloaded = runtime.module.JoinwatchVerification(runtime.cog)
+                    reloaded.preparation = runtime.owner.preparation
+                    runtime.cog._joinwatch_verification = runtime.owner = reloaded
+                    self.addAsyncCleanup(reloaded.close)
+                    await reloaded.restore()
+                    self.assertTrue(reloaded.timers_blocked(runtime.member.guild))
                     _Clock.current = NOW + timedelta(days=3)
                     channels[88].fetch_message.return_value = panel
                     await honeypot.joinwatch.joinwatch_auto_role_loop(runtime.cog)
