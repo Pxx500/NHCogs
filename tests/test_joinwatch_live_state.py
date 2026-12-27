@@ -131,6 +131,7 @@ def _cog(honeypot, directory, values, guild_id=100):
     cog = SimpleNamespace(
         _case_store=store,
         config=config,
+        _support=SimpleNamespace(config=SimpleNamespace(get_raw=mock.AsyncMock(return_value={}))),
         failures=[],
         bot=SimpleNamespace(guilds=[], get_cog=lambda _name: None, uptime=datetime.now(timezone.utc).replace(tzinfo=None)),
         _punitive_effect_allowed=mock.AsyncMock(return_value=True),

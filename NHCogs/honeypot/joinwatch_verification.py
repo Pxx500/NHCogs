@@ -14,6 +14,7 @@ from types import SimpleNamespace
 import aiohttp
 import discord
 
+from NHCogs import bot_activity
 from NHCogs.account_snapshot import account_snapshot
 from NHCogs.approved_guilds import approved_guilds
 from NHCogs.discord_admission import Priority, for_bot
@@ -56,6 +57,7 @@ class VerificationResult:
 @dataclass
 class _StartupTimers:
     started: datetime
+    recovered: datetime | None
     restored: bool = False
     error: str | None = None
 
@@ -1156,10 +1158,10 @@ class JoinwatchVerification:
             raise ValueError("\n".join(issues))
 
     async def restore(self):
-        # Red records its first ready event in UTC and keeps it across cog reloads
         started = self.cog.bot.uptime.replace(tzinfo=timezone.utc)
+        recovered = await bot_activity.last_recovery(self.cog.bot, self.cog._support.config)
         guilds = approved_guilds(self.cog.bot)
-        self._startup_grace_pending = {guild.id: _StartupTimers(started) for guild in guilds}
+        self._startup_grace_pending = {guild.id: _StartupTimers(started, recovered) for guild in guilds}
         for guild in guilds:
             await self.prepare_timers(guild)
 
@@ -1194,7 +1196,7 @@ class JoinwatchVerification:
             or entry.get("verification_state") == "release_pending"
         )
 
-    async def _startup_incidents(self, guild, started):
+    async def _startup_incidents(self, guild, startup):
         open_cases = await joinwatch_state.open_maps(self.cog, guild)
         incidents = {}
         captcha_roles = set()
@@ -1203,13 +1205,20 @@ class JoinwatchVerification:
                 if not self._unfinished(entry):
                     continue
                 enrolled_at = (entry.get("history") or {}).get("enrolled_at")
-                if enrolled_at and datetime.fromisoformat(enrolled_at) >= started:
+                enrolled = datetime.fromisoformat(enrolled_at) if enrolled_at else None
+                if enrolled and enrolled >= startup.started:
                     continue
-                if entry.get("captcha_enabled") and guild.get_role(entry["role_id"]) is not None:
+                missing_role = entry.get("captcha_enabled") and guild.get_role(entry["role_id"]) is None
+                if entry.get("captcha_enabled") and not missing_role:
                     captcha_roles.add(entry["role_id"])
-                grace_until = entry.get("startup_grace_until")
-                if grace_until and datetime.fromisoformat(grace_until) >= started + STARTUP_GRACE:
-                    continue
+                if not missing_role:
+                    # An interrupted recovery still owes grace only to pre-outage cases
+                    recovered = startup.recovered
+                    if recovered is None or (enrolled and enrolled >= recovered):
+                        continue
+                    grace_until = entry.get("startup_grace_until")
+                    if grace_until and datetime.fromisoformat(grace_until) >= recovered + STARTUP_GRACE:
+                        continue
                 incidents.setdefault(int(user_key), set()).add(entry["incident_id"])
         return incidents, captcha_roles
 
@@ -1224,12 +1233,12 @@ class JoinwatchVerification:
             if not startup.restored:
                 await self._restore_guild(guild)
                 startup.restored = True
-            incidents, captcha_roles = await self._startup_incidents(guild, startup.started)
+            incidents, captcha_roles = await self._startup_incidents(guild, startup)
             if captcha_roles:
                 issues = await self.configuration_issues(guild, restored_roles=captcha_roles)
                 if issues:
                     raise ValueError(", ".join(issues))
-            grace_until = datetime.now(timezone.utc) + STARTUP_GRACE
+            grace_until = datetime.now(timezone.utc) + STARTUP_GRACE if startup.recovered else None
             protected = await self._protect_startup_deadlines(guild, incidents, grace_until)
         except Exception as error:
             reason = str(error)
@@ -1263,6 +1272,8 @@ class JoinwatchVerification:
                     if entry.get("captcha_enabled") and guild.get_role(entry["role_id"]) is None:
                         if not await self.finish(guild, user_id, entry, "role_missing", store_name=store_name):
                             raise RuntimeError(discord_text("honeypot_joinwatch.verification.could_not_close_a_restored_joinwatch_case"))
+                        continue
+                    if grace_until is None:
                         continue
                     deadline = grace_until
                     if entry.get("expires_at"):

@@ -208,6 +208,7 @@ def _real_lifecycle_fixture(honeypot, groups, directory, *, count=3):
     for member in members.values():
         member.add_roles = AsyncMock(side_effect=lambda role, member=member, **_kwargs: member.roles.append(role))
         member.remove_roles = AsyncMock(side_effect=lambda role, member=member, **_kwargs: member.roles.remove(role))
+    cog._support = SimpleNamespace(config=SimpleNamespace(get_raw=AsyncMock(return_value={})))
     cog.bot = SimpleNamespace(guilds=[guild], get_cog=lambda _name: None, uptime=now.replace(tzinfo=None))
     cog._is_protected_member = AsyncMock(return_value=False)
     cog._punitive_effect_allowed = AsyncMock(return_value=True)
