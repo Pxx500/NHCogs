@@ -19,7 +19,8 @@ from .arguments import ArgumentSignatureError, argument_signature
 from .preview import preview_links
 
 PREVIEW_LENGTH = 56
-MAX_NAME_LENGTH = 100
+# Red rejects longer names when a custom command runs
+MAX_NAME_LENGTH = 60
 MAX_RESPONSE_LENGTH = 2_000
 MAX_ACCESS_IDS = 25
 MIN_WEIGHT = 1
@@ -641,8 +642,7 @@ class CustomCommandCatalog(SQLiteStore):
         )
 
     async def get(self, guild_id: int, name: str) -> CustomCommand | None:
-        normalized = self.normalize_name(name)
-        return await asyncio.to_thread(self._get_sync, guild_id, normalized)
+        return await asyncio.to_thread(self._get_sync, guild_id, name.strip().casefold())
 
     def _get_sync(self, guild_id: int, name: str) -> CustomCommand | None:
         with self._db.connection() as connection:

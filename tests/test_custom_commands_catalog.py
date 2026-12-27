@@ -283,10 +283,17 @@ class CustomCommandCatalogTests(unittest.IsolatedAsyncioTestCase):
             f"{catalog.MAX_NAME_LENGTH} characters"
         )
 
-        for name in ("two words", "x" * 101):
+        for name in ("two words", "x" * 61):
             with self.subTest(name=name):
                 with self.assertRaisesRegex(catalog.InvalidCommand, expected):
                     catalog.CustomCommandCatalog.normalize_name(name)
+
+    async def test_lookup_with_an_overlong_name_finds_nothing(self):
+        with TemporaryDirectory() as directory:
+            store = catalog.CustomCommandCatalog(Path(directory) / "commands.sqlite3")
+            await store.initialize()
+            self.assertEqual(catalog.CustomCommandCatalog.normalize_name("x" * 60), "x" * 60)
+            self.assertIsNone(await store.get(1, "x" * 61))
 
     def test_access_selection_has_a_hard_limit_of_25_per_kind(self):
         ids = tuple(range(1, 27))

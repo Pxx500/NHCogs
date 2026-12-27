@@ -127,7 +127,7 @@ These commands require Manage Messages:
 [p]customcom edit <name> [replacement response]
 ```
 
-`create` with no name lists `simple` and `random`. `create <name>` still opens a simple command, and `add` remains an alias of `create`. Run create and edit in a server text channel, including a public one. The bot opens a public thread on the command message. Anyone who can see the channel can see the thread. Only the moderator who opened it can use the controls while they have Manage Messages. The thread shows the response list and editing controls as soon as it opens. Access opens the moderator's private permissions form. Give the bot Create Public Threads, Send Messages in Threads and Manage Threads in the editor channel.
+`create` with no name lists `simple` and `random`. Names are one word of up to 60 characters. `create <name>` still opens a simple command, and `add` remains an alias of `create`. Run create and edit in a server text channel, including a public one. The bot opens a public thread on the command message. Anyone who can see the channel can see the thread. Only the moderator who opened it can use the controls while they have Manage Messages. The thread shows the response list and editing controls as soon as it opens. Access opens the moderator's private permissions form. Give the bot Create Public Threads, Send Messages in Threads and Manage Threads in the editor channel.
 
 Any response text passed as a command argument is part of the invoking message. Add and Edit open a form for the moderator. Submitting the form updates the response preview for everyone who can see the thread. The same editor is used for creation and
 editing. It shows five responses per page and provides a response selector plus Previous,
