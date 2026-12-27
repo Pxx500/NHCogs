@@ -89,6 +89,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
         with loaded_nhmoderation() as module:
             subject = object.__new__(module.NHModeration)
             subject.reports = mock.AsyncMock()
+            subject.sanctions = mock.Mock()
             subject.config = SimpleNamespace(all_guilds=mock.AsyncMock(return_value={}))
             subject.history = SimpleNamespace(delete_user_data=mock.AsyncMock())
             subject.audit = SimpleNamespace(outbox=SimpleNamespace(io=mock.AsyncMock(), forget_user=mock.Mock()))
@@ -97,6 +98,7 @@ class NHModerationCogTests(unittest.IsolatedAsyncioTestCase):
                 subject.history.delete_user_data.assert_awaited_with(100, requester=requester)
                 subject.reports.delete_user.assert_awaited_with(100, requester=requester)
                 subject.audit.outbox.io.assert_awaited_with(subject.audit.outbox.forget_user, 100)
+            self.assertEqual(subject.sanctions.forget_voice.call_args_list, [mock.call(target_id=100)] * 2)
 
     async def test_gateway_ban_retains_profile_and_available_activity(self):
         with loaded_nhmoderation() as module:

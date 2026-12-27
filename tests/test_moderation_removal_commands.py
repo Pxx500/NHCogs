@@ -298,6 +298,20 @@ class RemovalCommandTests(unittest.IsolatedAsyncioTestCase):
         await self.invoke("ban", staff, str(FIRST))
         self.assertEqual(staff.send.await_args.args, ("Server ban",))
 
+    async def test_voice_partial_results_replace_success_in_public_and_private(self):
+        for name in ("voiceban", "voicemute", "voiceunmute"):
+            notice = self.module.mute_commands.text(f"partial.{name}")
+            self.cog.sanctions.execute.side_effect = self.module.VoiceActionIncomplete(notice)
+            for private in (True, False):
+                ctx = self.context(private=private)
+                await self.invoke(name, ctx, f"{FIRST} 1h bad alt")
+                ctx.send.assert_awaited_once()
+                self.assertEqual(ctx.send.await_args.args, (notice,))
+                self.assertFalse(ctx.send.await_args.kwargs["allowed_mentions"].everyone)
+                if name == "voiceban":
+                    self.assertIsNone(self.last_sanction()["expires_at"])
+                    self.assertEqual(self.last_sanction()["reason"], "1h bad alt")
+
     async def test_voice_reply_settings_and_failures_stay_private(self):
         staff, public = self.context(private=True), self.context()
         await self.invoke("nhmod_mute_voicereplies_add", public, "Public edit")

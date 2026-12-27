@@ -70,7 +70,7 @@ from .reactions import (
     reached_alert_threshold,
 )
 from .reports import Reports, report_channel_private, report_channel_ready, report_text
-from .sanctions import Sanctions, warning_arguments
+from .sanctions import Sanctions, VoiceActionIncomplete, warning_arguments
 from .synchronization import (
     ModerationSynchronizer,
     SyncMode,
@@ -330,6 +330,7 @@ class NHModeration(commands.Cog):
         await self.reports.delete_user(user_id, requester=requester)
         await self.audit.outbox.io(self.audit.outbox.forget_user, user_id)
         if requester in {"owner", "discord_deleted_user"}:
+            self.sanctions.forget_voice(target_id=user_id)
             for guild_id, settings in (await self.config.all_guilds()).items():
                 for key in ("audit_ignored_users", "audit_ignored_moderators"):
                     if user_id in settings.get(key, ()):
@@ -348,6 +349,7 @@ class NHModeration(commands.Cog):
     @commands.Cog.listener()
     async def on_guild_remove(self, guild: discord.Guild) -> None:
         self.sanctions.events.forget_guild(guild.id)
+        self.sanctions.forget_voice(guild_id=guild.id)
         self.audit.forget_guild(guild.id)
         await self.audit.outbox.io(self.audit.outbox.forget_guild, guild.id)
         await self.history.delete_guild_data(guild.id)
@@ -695,6 +697,11 @@ class NHModeration(commands.Cog):
     @commands.Cog.listener("on_guild_stickers_update")
     async def on_audit_sticker_update(self, guild: discord.Guild, before, after) -> None:
         await self.audit.expressions(guild, "sticker", before, after)
+
+    @commands.Cog.listener("on_voice_state_update")
+    async def on_voice_release(self, member: discord.Member, before: discord.VoiceState, after: discord.VoiceState) -> None:
+        if after.channel and before.channel != after.channel:
+            await self.sanctions.resume_voice_release(member.guild, member.id)
 
     @commands.Cog.listener("on_voice_state_update")
     async def on_audit_voice_state_update(self, member: discord.Member, before: discord.VoiceState, after: discord.VoiceState) -> None:
@@ -2562,6 +2569,9 @@ class NHModeration(commands.Cog):
                 guild=ctx.guild, target=member, actor=ctx.author, action=action, reason=reason or None,
                 expires_at=expires_at, request_id=f"command:{ctx.message.id}:{member.id}",
             )
+        except VoiceActionIncomplete as error:
+            await send_reply(ctx, str(error), allowed_mentions=discord.AllowedMentions.none())
+            return
         except commands.UserFeedbackCheckFailure as error:
             if channel_is_private(ctx.guild, ctx.channel):
                 await self._send_case_lines(ctx, [str(error)])

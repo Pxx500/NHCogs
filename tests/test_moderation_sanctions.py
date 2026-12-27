@@ -787,15 +787,129 @@ class SanctionTests(IsolatedAsyncioTestCase):
                     fields = {c.kwargs["name"]: c.kwargs["value"] for c in embed.return_value.add_field.call_args_list}
                     self.assertEqual(fields["Duration"], "30m")
 
-    async def test_voice_refresh_uses_current_channel_and_failure_keeps_the_timer(self):
-        channel = NS()
-        self.target.voice = NS(channel=channel)
-        self.target.move_to = AsyncMock(side_effect=OSError("lost"))
-        with patch.object(self.module.discord, "VoiceChannel", NS, create=True):
-            number = await self.execute("voicemute", "noisy", expires_at=time() + 1800)
-        self.assertEqual(self.target.move_to.await_args.args, (channel,))
+    def connect_voice(self, *, muted=False):
+        voice = patch.object(self.module.discord, "VoiceChannel", NS, create=True)
+        voice.start()
+        self.addCleanup(voice.stop)
+        self.target.voice = NS(channel=NS(), mute=muted)
+        self.target.edit = AsyncMock()
+        self.target.move_to = AsyncMock()
+        self.guild.audit_logs = Mock(side_effect=AssertionError("Voice commands need no audit lookup"))
+
+    async def test_voice_ban_blocks_return_before_disconnect(self):
+        self.connect_voice()
+        calls = Mock()
+        calls.attach_mock(self.target.add_roles, "role")
+        calls.attach_mock(self.target.move_to, "move")
+        await self.execute("voiceban", "ban")
+        self.assertEqual([call[0] for call in calls.mock_calls], ["role", "move"])
+        self.assertIsNone(self.target.move_to.await_args.args[0])
+        self.target.edit.assert_not_awaited()
+
+    async def test_voice_mute_uses_server_mute_and_expiry_clears_it(self):
+        self.connect_voice()
+        deadline = time() + 1800
+        await self.execute("voicemute", "noisy", expires_at=deadline)
+        self.target.move_to.assert_not_awaited()
+        self.assertTrue(self.target.edit.await_args.kwargs["mute"])
+        self.target.roles.append(self.role)
+        self.target.voice.mute = True
+        row, = self.service.ledger.due(deadline + 1)
+        with patch(self.service.__module__ + ".time", return_value=deadline + 1):
+            await self.service.expire(self.guild, row)
+        self.assertEqual([call.kwargs["mute"] for call in self.target.edit.await_args_list], [True, False])
+        self.target.remove_roles.assert_awaited_once()
+
+    async def test_voice_unmute_clears_a_manual_mute_and_ignores_an_absent_mute(self):
+        self.connect_voice(muted=True)
+        for muted in (True, False):
+            await self.execute("voicemute", f"noisy-{muted}", expires_at=time() + 1800)
+            self.target.roles.append(self.role)
+            self.target.voice.mute = muted
+            await self.execute("voiceunmute", f"quiet-{muted}")
+            self.target.roles.clear()
+        self.target.edit.assert_awaited_once()
+        self.assertFalse(self.target.edit.await_args.kwargs["mute"])
+
+    async def test_unmute_clears_server_mute_after_moving_to_stage_without_changing_speaker_status(self):
+        self.connect_voice()
+        await self.execute("voicemute", "mute", expires_at=time() + 60)
+        self.target.voice = NS(channel=object(), mute=True, suppress=True)
+        self.target.roles.append(self.role)
+        self.target.edit.reset_mock()
+        await self.execute("voiceunmute", "lift")
+        self.target.edit.assert_awaited_once()
+        self.assertEqual(self.target.edit.await_args.kwargs, {"mute": False, "reason": "Release server mute"})
+        self.assertEqual(self.service.ledger.pending_voice_releases(10), {})
+
+    async def test_disconnected_release_survives_restart_and_runs_only_once(self):
+        await self.execute("voicemute", "mute", expires_at=time() + 60)
+        self.target.roles.append(self.role)
+        await self.execute("voiceunmute", "lift")
+        self.target.roles.clear()
+        self.me.guild_permissions.ban_members = False
+        self.service = self.cog.sanctions = self.module.Sanctions(self.cog)
+        await self.service._recover_guild(self.guild)
+        self.connect_voice(muted=True)
+        for _ in range(2):
+            await self.cog.on_voice_release(self.target, NS(channel=None), self.target.voice)
+        self.target.edit.assert_awaited_once()
+        self.assertFalse(self.target.edit.await_args.kwargs["mute"])
+        self.assertEqual(self.service.ledger.pending_voice_releases(10), {})
+
+    async def test_new_voice_mute_supersedes_a_deferred_release(self):
+        await self.execute("voicemute", "mute", expires_at=time() + 60)
+        await self.execute("voiceunmute", "lift")
+        await self.execute("voicemute", "new", expires_at=time() + 60)
+        self.connect_voice(muted=True)
+        await self.cog.on_voice_release(self.target, NS(channel=None), self.target.voice)
+        self.target.edit.assert_not_awaited()
+        self.assertEqual(self.service.ledger.pending_voice_releases(10), {})
+
+    async def test_failed_release_retries_just_server_mute(self):
+        self.connect_voice(muted=True)
+        number = await self.execute("voicemute", "mute", expires_at=time() + 60)
+        self.target.roles.append(self.role)
+        self.target.edit.side_effect = [OSError("lost"), None]
+        with self.assertRaises(self.module.VoiceActionIncomplete):
+            await self.execute("voiceunmute", "lift")
+        self.assertEqual(self.service.ledger.pending_voice_releases(10), {42: number})
+        with patch(self.service.__module__ + ".time", return_value=time() + 600):
+            await self.service._retry_voice_releases()
+            await self.service._retry_voice_releases()
+        self.assertEqual(self.target.edit.await_count, 2)
+        self.target.remove_roles.assert_awaited_once()
+        self.assertEqual(self.service.ledger.pending_voice_releases(10), {})
+        self.assertEqual(len((await self.history.case_detail(10, number))["events"]), 2)
+
+    async def test_disconnect_during_unmute_defers_until_rejoin(self):
+        self.connect_voice(muted=True)
+        number = await self.execute("voicemute", "mute", expires_at=time() + 60)
+        gone = self.module.discord.HTTPException()
+        gone.code = 40032
+        self.target.edit.side_effect = [gone, None]
+        await self.execute("voiceunmute", "lift")
+        self.assertEqual(self.service.ledger.pending_voice_releases(10), {42: number})
+        await self.cog.on_voice_release(self.target, NS(channel=None), self.target.voice)
+        self.assertEqual(self.target.edit.await_count, 2)
+        self.assertEqual(self.service.ledger.pending_voice_releases(10), {})
+        self.cog._report_background_error.assert_not_awaited()
+
+    async def test_voice_ban_disconnect_failure_preserves_ban(self):
+        self.connect_voice()
+        self.target.move_to.side_effect = OSError("lost")
+        with self.assertRaisesRegex(self.module.VoiceActionIncomplete, "disconnect"):
+            await self.execute("voiceban", "ban")
+        self.assertIsNotNone(await self.service.active_case(10, 42, "voiceban"))
+        self.target.remove_roles.assert_not_awaited()
+
+    async def test_live_voice_failure_warns_without_undoing_the_case(self):
+        self.connect_voice()
+        self.target.edit.side_effect = OSError("lost")
+        with self.assertRaisesRegex(self.module.VoiceActionIncomplete, "may still be able to speak"):
+            await self.execute("voicemute", "noisy", expires_at=time() + 1800)
         self.cog._report_background_error.assert_awaited_once()
-        self.assertEqual(self.service.ledger.due(time() + 1900)[0]["case_number"], number)
+        self.assertEqual(len(self.service.ledger.due(time() + 1900)), 1)
 
     async def test_expired_voice_mute_is_never_reapplied_to_an_absent_member(self):
         number = await self.execute("voicemute", "voice", expires_at=time() - 10)

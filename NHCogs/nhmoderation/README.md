@@ -221,11 +221,13 @@ These commands require Manage Messages. The three sanctions use separate roles. 
 | `[p]unmute <users...> [reason]` | Remove the server mute role from one or more members. Native Discord timeouts keep their existing deadline |
 | `[p]mutes` | In a private channel, show the count, case number, expiry, member and reason for active server role mutes, including absent members. Timed mutes come first by expiry, then indefinite mutes |
 | `[p]voicemute <member> <duration> [reason]` | Mute a microphone for a positive duration such as `30m`, even if the member is outside voice. A rejoin keeps the original deadline |
-| `[p]voiceunmute <member> [reason]` | Lift only the voice mute early |
-| `[p]voiceban <member> [reason]` | Apply the voice ban role, including to a member who is disconnected from voice. The role stays until it is removed |
+| `[p]voiceunmute <member> [reason]` | Lift the voice mute early and clear any server mute, including a manual one |
+| `[p]voiceban <member> [reason]` | Block entry and disconnect a member currently in voice. The ban lasts until removed. Any duration in the reason is plain text |
 | `[p]voiceunban <member> [reason]` | Remove the voice ban role |
 
-For example, `[p]voicemute @Member 30m Loud music` creates a Voice Mute case. The configured transparency channel receives the duration, deadline and reason. Expiry or an early release adds a Voice Unmute post under the same case number. Use a reason suitable for that audience. NHModeration restores an active voice mute from the case on rejoin and checks overdue cases after restart. Grant Move Members to refresh a live connection in the same voice channel. A failed refresh is reported and the new permissions may take effect only after reconnecting.
+For example, `[p]voicemute @Member 30m Loud music` creates a Voice Mute case. The configured transparency channel receives the duration, deadline and reason. Expiry or an early release adds a Voice Unmute post under the same case number. Use a reason suitable for that audience. NHModeration restores an active voice mute from the case on rejoin and checks overdue cases after restart. The bot needs Mute Members to silence a connected member immediately and Move Members to disconnect a voice-banned member. If Discord rejects the live action, the role stays in effect and the command reports the partial result.
+
+When the timer expires or the mute is lifted, NHModeration removes the role and clears any Discord server mute, including a manual one. It leaves the member's own microphone setting alone. If the member is outside voice, the bot checks on their next connection. This pending release survives restarts and is cancelled by a new voice mute. Voice bans and voice mutes are independent.
 
 NHMisc Sticky Roles automatically saves and restores the server mute and voice ban roles selected here. Keep NHMisc loaded. If either role is already on the manual sticky list, setting it moves it to NHModeration and confirms the move in the command reply. Existing member snapshots survive the move. On startup, imported settings with the same overlap trigger a quiet notice in the private operational channel and an entry in the console.
 
@@ -255,7 +257,7 @@ Each successful `voiceban` sends one random voice ban reply in the command chann
 
 Mute overrides deny sending messages, sending in threads, creating public and private threads, using application commands, adding new reactions, and speaking. They preserve the role's other overrides.
 
-NHModeration applies the configured overrides when a channel is created, at startup and after reconnecting. Use the sync commands to repair changes manually. The voice commands leave categories, text channels and Stage channels unchanged. Editing an individual channel can break category sync. Explicit channel allows for another role or an individual member can override a role deny.
+NHModeration applies the configured overrides when a channel is created, at startup and after reconnecting. Use the sync commands to repair changes manually. Voice role overrides apply only to ordinary voice channels. The bot also clears server mute if the member moved to a Stage channel, without changing their speaker status. Editing an individual channel can break category sync. Explicit channel allows for another role or an individual member can override a role deny.
 
 ### Shadowban isolation
 
