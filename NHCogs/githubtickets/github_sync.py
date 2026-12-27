@@ -1680,9 +1680,14 @@ class GitHubSyncService:
             if user_id in known_ids:
                 continue
             # Someone may have claimed or left the ticket on Discord during the GitHub requests
-            ticket = await self._store.get_ticket(ticket.ticket_id) or ticket
+            current = await self._store.get_ticket(ticket.ticket_id)
+            if current is None or current.state not in (TicketState.OPEN, TicketState.CLAIMED):
+                break
             message = await self._review_request_message(
-                ticket, GitHubUser(user_id, login), first_sync=first_sync
+                current,
+                GitHubUser(user_id, login),
+                synced_ticket=ticket,
+                first_sync=first_sync,
             )
             if message is None:
                 continue
@@ -1698,9 +1703,12 @@ class GitHubSyncService:
         return tuple(user for user in requested if user[0] not in failed_ids), bool(failed_ids)
 
     async def _review_request_message(
-        self, ticket: Ticket, user: GitHubUser, *, first_sync: bool
+        self, ticket: Ticket, user: GitHubUser, *, synced_ticket: Ticket, first_sync: bool
     ) -> tuple[int | SkippedPing, str] | None:
-        """Return the target and text for a new request, or None if no message is needed."""
+        """Return the target and text for a new request, or None if no message is needed.
+
+        Routing can act on the request between `synced_ticket` and the current `ticket`.
+        """
         if _is_pr_author(
             user,
             github_author_id=ticket.github_author_id,
@@ -1720,18 +1728,23 @@ class GitHubSyncService:
             reason = SkippedPingReason.OPENED_TICKET
         else:
             return await self._eligible_reviewer_message(
-                ticket, profile, user.login, first_sync=first_sync
+                ticket,
+                profile,
+                user.login,
+                ping_covers_request=(
+                    first_sync or self._is_handled_by_routing(synced_ticket, profile.user_id)
+                ),
             )
         skipped = SkippedPing(user.login, reason)
         return skipped, pr_review_request_notification(skipped)
 
     async def _eligible_reviewer_message(
-        self, ticket: Ticket, reviewer: Profile, login: str, *, first_sync: bool
+        self, ticket: Ticket, reviewer: Profile, login: str, *, ping_covers_request: bool
     ) -> tuple[int | SkippedPing, str] | None:
         (history,) = await self._store.candidate_history(ticket.ticket_id, (reviewer.user_id,))
         if history.was_pinged and not (history.declined or history.unassigned):
             # Routing pings each person once per ticket, so a repeated request is pinged here
-            target = None if first_sync else _push_ping_target(reviewer)
+            target = None if ping_covers_request else _push_ping_target(reviewer)
             if target is None:
                 return None
             return target, pr_rereview_activity_notification(target, url=ticket.pr_url)

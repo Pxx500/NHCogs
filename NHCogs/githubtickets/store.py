@@ -4213,7 +4213,10 @@ class GitHubTicketsStore(SQLiteStore):
         timestamp = _serialize_datetime(sent_at)
         with self._db.connection() as connection, connection:
             connection.execute(
-                "UPDATE tickets SET ping_count = ping_count + 1 WHERE ticket_id = ?",
+                """
+                UPDATE tickets SET ping_count = ping_count + 1
+                WHERE ticket_id = ? AND state IN ('open', 'claimed')
+                """,
                 (ticket_id,),
             )
             connection.execute(
@@ -4223,7 +4226,7 @@ class GitHubTicketsStore(SQLiteStore):
                     automatic, sent_at, response_deadline
                 )
                 SELECT ticket_id, ping_count, ?, NULL, 0, ?, ? FROM tickets
-                WHERE ticket_id = ?
+                WHERE ticket_id = ? AND state IN ('open', 'claimed')
                 """,
                 (user_id, timestamp, timestamp, ticket_id),
             )
