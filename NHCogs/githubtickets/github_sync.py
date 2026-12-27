@@ -41,6 +41,7 @@ from .models import (
     TicketState,
 )
 from .presentation import (
+    direct_review_notification,
     pr_conflicts_resolved_notification,
     pr_push_activity_notification,
     pr_rereview_activity_notification,
@@ -1703,32 +1704,39 @@ class GitHubSyncService:
         profile = await self._store.find_profile_by_github_user(
             ticket.guild_id, github_user_id=user.user_id, github_login=user.login
         )
-        reason: SkippedPingReason | None
         if profile is None:
             reason = SkippedPingReason.UNKNOWN_USER
         elif self._is_handled_by_routing(ticket, profile.user_id):
             return None
         elif not self._is_eligible_member(ticket.guild_id, profile.user_id):
             reason = SkippedPingReason.NO_ACCESS
-        elif ticket.state is TicketState.CLAIMED:
-            reason = SkippedPingReason.TICKET_CLAIMED
         elif profile.user_id == ticket.author_id:
             reason = SkippedPingReason.OPENED_TICKET
         else:
-            (history,) = await self._store.candidate_history(
-                ticket.ticket_id, (profile.user_id,)
+            return await self._eligible_reviewer_message(
+                ticket, profile, user.login, first_sync=first_sync
             )
-            if history.was_pinged and not (history.declined or history.unassigned):
-                # Routing pings each person once per ticket, so a repeated request is pinged here
-                target = None if first_sync else _push_ping_target(profile)
-                if target is None:
-                    return None
-                return target, pr_rereview_activity_notification(target, url=ticket.pr_url)
-            reason = self._routing_skip_reason(ticket, history)
-        if reason is None:
-            return None
         skipped = SkippedPing(user.login, reason)
         return skipped, pr_review_request_notification(skipped)
+
+    async def _eligible_reviewer_message(
+        self, ticket: Ticket, reviewer: Profile, login: str, *, first_sync: bool
+    ) -> tuple[int | SkippedPing, str] | None:
+        (history,) = await self._store.candidate_history(ticket.ticket_id, (reviewer.user_id,))
+        if history.was_pinged and not (history.declined or history.unassigned):
+            # Routing pings each person once per ticket, so a repeated request is pinged here
+            target = None if first_sync else _push_ping_target(reviewer)
+            if target is None:
+                return None
+            return target, pr_rereview_activity_notification(target, url=ticket.pr_url)
+        reason = self._routing_skip_reason(ticket, history)
+        if reason is not None:
+            skipped = SkippedPing(login, reason)
+            return skipped, pr_review_request_notification(skipped)
+        if ticket.state is TicketState.CLAIMED:
+            # Routing stops once someone claims the ticket
+            return reviewer.user_id, direct_review_notification(f"<@{reviewer.user_id}>")
+        return None
 
     @staticmethod
     def _routing_skip_reason(

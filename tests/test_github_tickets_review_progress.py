@@ -728,17 +728,20 @@ class ReviewProgressSyncTests(unittest.IsolatedAsyncioTestCase):
         await self.poll(4)
         self.assertEqual(
             self.unpinged,
-            [
-                (None, "Review requested from Stranger (unknown Discord user)"),
-                (None, "Review requested from DevB (ticket already claimed)"),
-            ],
+            [(None, "Review requested from Stranger (unknown Discord user)")],
         )
+        self.assertEqual(self.pings, [(102, "<@102> was directly requested for review")])
 
         await self.request((802, "DevB"))
         await self.poll(5)
         await self.request((802, "DevB"), (900, "Stranger"))
         await self.poll(6)
-        self.assertEqual(len(self.unpinged), 3)
+        self.assertEqual((len(self.pings), len(self.unpinged)), (1, 2))
+        await self.request((900, "Stranger"))
+        await self.poll(7)
+        await self.request((802, "DevB"), (900, "Stranger"))
+        await self.poll(8)
+        self.assertEqual((len(self.pings), len(self.unpinged)), (2, 2))
 
     async def test_open_ticket_reports_only_reviewers_it_cannot_ping(self):
         await self.coordinator.unassign(
@@ -854,6 +857,24 @@ class ReviewProgressSyncTests(unittest.IsolatedAsyncioTestCase):
             self.unpinged, [(None, "Review requested from DevB (declined this ticket)")]
         )
 
+    async def test_claimed_ticket_does_not_ping_a_reviewer_who_declined(self):
+        first, second = (
+            self.mods.coordinator.TicketActor(uid, True, False) for uid in (101, 102)
+        )
+        await self.coordinator.unassign(self.ticket_id, first)
+        await self.sync.drain_outbox_once()
+        await self.poll(3)
+        self.assertTrue((await self.coordinator.decline(self.ticket_id, second)).success)
+        self.assertTrue((await self.coordinator.claim(self.ticket_id, first)).success)
+        await self.sync.drain_outbox_once()
+        await self.poll(4)
+        await self.request((802, "DevB"))
+        await self.poll(5)
+        self.assertEqual(self.pings, [])
+        self.assertEqual(
+            self.unpinged, [(None, "Review requested from DevB (declined this ticket)")]
+        )
+
     async def test_former_direct_target_and_ticket_opener_get_a_reason(self):
         modes, actions = self.mods.models.RoutingMode, self.mods.models.NextAction
         reasons = self.mods.models.SkippedPingReason
@@ -877,7 +898,8 @@ class ReviewProgressSyncTests(unittest.IsolatedAsyncioTestCase):
         claimed = replace(
             ticket, state=self.mods.models.TicketState.CLAIMED, assignee_id=101, next_action=None
         )
-        self.assertIs(await reason(claimed, reviewer), reasons.TICKET_CLAIMED)
+        message = await self.sync._review_request_message(claimed, reviewer, first_sync=False)
+        self.assertEqual(message[0], 102)
         opened = replace(ticket, author_id=102, direct_target_id=None, next_action=None)
         self.assertIs(await reason(opened, reviewer), reasons.OPENED_TICKET)
 

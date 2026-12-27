@@ -51,7 +51,6 @@ class SkippedPingReason(str, Enum):
     UNKNOWN_USER = "unknown_user"
     PINGS_DISABLED = "pings_disabled"
     NO_ACCESS = "no_access"
-    TICKET_CLAIMED = "ticket_claimed"
     TICKET_PINGS_DISABLED = "ticket_pings_disabled"
     DECLINED = "declined"
     UNASSIGNED = "unassigned"
