@@ -8,7 +8,7 @@ GitHub Tickets publishes pull request review tickets in Discord and keeps them s
 
 GitHub Tickets is loaded as part of the combined `NHCogs` extension.
 
-When upgrading from a version without server selection, restart Red once after updating to clear any interactions still running under the previous version. On subsequent reloads, GitHubTickets waits for ticket changes already in progress to finish, retires previously registered buttons and restores controls only for the selected server.
+When upgrading from a version without server selection, restart Red once after updating to clear any interactions still running under the previous version. On subsequent reloads, GitHubTickets finishes ongoing ticket submissions, button actions and deletion batches before closing storage. It then retires previously registered buttons and restores controls only for the selected server.
 
 The bot owner selects one approved server with `[p]nhcogs githubtickets here` in a private channel in that server, then reloads NHCogs. Run `[p]nhcogs githubtickets` to see the configured server or `[p]nhcogs githubtickets clear` and reload to disable the integration. The selection starts empty, including on upgrade. Changing the selection takes effect on reload and leaves each server's settings, profiles, tickets and queued work in place. Selecting a server again resumes its pending work, including overdue deadlines. Member departures, server removal and user data deletion still clear their local data.
 

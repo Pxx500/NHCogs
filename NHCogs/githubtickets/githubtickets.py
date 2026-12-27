@@ -3,7 +3,8 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Literal
@@ -162,7 +163,7 @@ class GitHubTickets(commands.Cog):
         self._onboarding_inflight: set[tuple[int, int]] = set()
         self._onboarding_sent: set[tuple[int, int]] = set()
         self._rebuild_lock = asyncio.Lock()
-        self._ticket_actions: set[asyncio.Future[None]] = set()
+        self._ticket_operations: set[asyncio.Future[None]] = set()
         self._stopping = False
         self._restoring_ticket_id: int | None = None
         self._new_ticket_command = discord.app_commands.Command(
@@ -252,8 +253,8 @@ class GitHubTickets(commands.Cog):
     async def _stop_workers(self) -> None:
         self._stopping = True
         self._unregister_application_commands()
-        if self._ticket_actions:
-            await asyncio.wait(self._ticket_actions)
+        if self._ticket_operations:
+            await asyncio.wait(self._ticket_operations)
         startup_task = self._startup_task
         self._startup_task = None
         if startup_task is not None:
@@ -802,8 +803,13 @@ class GitHubTickets(commands.Cog):
     async def _create_ticket_from_modal(
         self, request, actor: TicketActor
     ) -> TicketResult:
-        await self._ensure_github_runtime(start_loops=True)
-        return await self.coordinator.create_ticket(request, actor)
+        with self._ticket_operation() as admitted:
+            if not admitted or not self._serves(request.guild_id):
+                return TicketResult(False, presentation.CANNOT_USE_ACTION)
+            await self._ensure_github_runtime(start_loops=True)
+            if not self._serves(request.guild_id):
+                return TicketResult(False, presentation.CANNOT_USE_ACTION)
+            return await self.coordinator.create_ticket(request, actor)
 
     def eligible_dm_guilds(self, user_id: int) -> tuple[discord.Guild, ...]:
         return tuple(
@@ -1101,20 +1107,28 @@ class GitHubTickets(commands.Cog):
         view.interaction_check = self._interaction_allowed
         return view
 
-    async def _ticket_action(self, action, public_token: str, actor: TicketActor):
+    @contextmanager
+    def _ticket_operation(self) -> Iterator[bool]:
+        """Keep resources open until an admitted operation ends, excluding caller follow-ups."""
         if self._stopping:
-            return TicketResult(False, presentation.TICKET_NOT_ACTIVE)
-        # Drain only the ticket operation, not the caller's follow-up or other work
+            yield False
+            return
         done = asyncio.get_running_loop().create_future()
-        self._ticket_actions.add(done)
+        self._ticket_operations.add(done)
         try:
+            yield True
+        finally:
+            self._ticket_operations.discard(done)
+            done.set_result(None)
+
+    async def _ticket_action(self, action, public_token: str, actor: TicketActor):
+        with self._ticket_operation() as admitted:
+            if not admitted:
+                return TicketResult(False, presentation.TICKET_NOT_ACTIVE)
             ticket = await self.store.get_ticket_by_public_token(public_token)
             if ticket is None or not self._serves(ticket.guild_id):
                 return TicketResult(False, presentation.TICKET_NOT_ACTIVE)
             return await action(ticket.ticket_id, actor)
-        finally:
-            self._ticket_actions.discard(done)
-            done.set_result(None)
 
     async def _claim_ticket(self, public_token: str, actor: TicketActor):
         return await self._ticket_action(self.coordinator.claim, public_token, actor)
@@ -1307,14 +1321,17 @@ class GitHubTickets(commands.Cog):
     async def on_raw_bulk_message_delete(self, payload) -> None:
         if payload.guild_id is None:
             return
-        for message_id in payload.message_ids:
-            await self._run_listener(
-                lambda message_id=message_id: self.coordinator.handle_message_deleted(
-                    payload.guild_id, int(message_id)
-                ),
-                "bulk message deletion",
-                guild_id=payload.guild_id,
-            )
+        with self._ticket_operation() as admitted:
+            if not admitted:
+                return
+            for message_id in payload.message_ids:
+                await self._retry_listener_operation(
+                    lambda message_id=message_id: self.coordinator.handle_message_deleted(
+                        payload.guild_id, int(message_id)
+                    ),
+                    "bulk message deletion",
+                    guild_id=payload.guild_id,
+                )
 
     @commands.Cog.listener()
     async def on_raw_thread_delete(self, payload) -> None:
@@ -1651,8 +1668,11 @@ class GitHubTickets(commands.Cog):
             log.exception("GitHub Tickets member profile deletion failed")
 
     async def _run_listener(self, operation, label: str, guild_id: int | None) -> None:
-        if self._stopping:
-            return
+        with self._ticket_operation() as admitted:
+            if admitted:
+                await self._retry_listener_operation(operation, label, guild_id)
+
+    async def _retry_listener_operation(self, operation, label: str, guild_id: int | None) -> None:
         for attempt in range(2):
             try:
                 await operation()

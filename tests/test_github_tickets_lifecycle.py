@@ -414,14 +414,14 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
 
     async def _check_dormant_deletions(self, modules, selected):
         bot = FakeBot(ready=False)
-        bot.channels = {20: CachedChannel(), 50: CachedThread(), 51: CachedThread(51)}
+        bot.channels = {20: CachedChannel(), 50: CachedThread(), 51: CachedThread(51), 54: CachedThread(54)}
         support = mock.Mock()
         support.config.githubtickets_guild_id = mock.AsyncMock(side_effect=[10, selected, 10])
         cog = modules.githubtickets.GitHubTickets(bot, support)
         await cog.cog_load()
         try:
             now = datetime.now(timezone.utc)
-            for index in range(4):
+            for index in range(5):
                 ticket = await cog.store.create_ticket(modules.models.NewTicket(
                     guild_id=10, channel_id=21 if index == 3 else 20, author_id=30,
                     pr_title="Title", pr_url=f"https://example.test/{index + 1}", team_display="",
@@ -433,24 +433,13 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
                     ticket.ticket_id, message_id=40 + index, thread_id=50 + index,
                     protection_until=now, next_action=None, next_action_at=None, updated_at=now,
                 )
-            self.assertEqual(len(await cog.store.list_due_outbox(now)), 8)
+            self.assertEqual(len(await cog.store.list_due_outbox(now)), 10)
         finally:
             await cog.cog_unload()
 
         cog = modules.githubtickets.GitHubTickets(bot, support)
         await cog.cog_load()
-        try:
-            await cog.on_raw_message_delete(SimpleNamespace(guild_id=11, message_id=40))
-            self.assertIsNotNone(await cog.store.get_ticket_by_message_id(40))
-            await cog.on_raw_message_delete(SimpleNamespace(guild_id=10, message_id=40))
-            await cog.on_raw_bulk_message_delete(SimpleNamespace(guild_id=10, message_ids={41}))
-            await cog.on_raw_thread_delete(SimpleNamespace(guild_id=10, thread_id=52))
-            await cog.on_guild_channel_delete(SimpleNamespace(guild=SimpleNamespace(id=10), id=21))
-            self.assertIsNone(await cog.store.nearest_outbox_time())
-            self.assertEqual(bot.channels[20].message.delete_calls, 0)
-            self.assertEqual(bot.channels[50].delete_calls + bot.channels[51].delete_calls, 0)
-        finally:
-            await cog.cog_unload()
+        await self._delete_while_unloading(cog, bot)
 
         cog = modules.githubtickets.GitHubTickets(bot, support)
         await cog.cog_load()
@@ -460,12 +449,45 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await cog.store.list_active_tickets(), ())
             self.assertEqual(await cog.store.list_projection_cleanup_tickets(), ())
             self.assertEqual(bot.channels[20].message.delete_calls, 1)
-            self.assertEqual(bot.channels[50].delete_calls + bot.channels[51].delete_calls, 2)
+            self.assertEqual([bot.channels[i].delete_calls for i in (50, 51, 54)], [1, 1, 1])
             due = await cog.store.list_due_outbox(datetime.now(timezone.utc))
-            self.assertCountEqual([item.pr_number for item in due], [1, 2, 3, 4])
+            self.assertCountEqual([item.pr_number for item in due], [1, 2, 3, 4, 5])
             self.assertTrue(all(item.operation is modules.models.GitHubOutboxOperation.REMOVE_LABEL for item in due))
         finally:
             await cog.cog_unload()
+
+    async def _delete_while_unloading(self, cog, bot):
+        batch = None
+        try:
+            await cog.on_raw_message_delete(SimpleNamespace(guild_id=11, message_id=40))
+            self.assertIsNotNone(await cog.store.get_ticket_by_message_id(40))
+            await cog.on_raw_message_delete(SimpleNamespace(guild_id=10, message_id=40))
+            await cog.on_raw_thread_delete(SimpleNamespace(guild_id=10, thread_id=52))
+            await cog.on_guild_channel_delete(SimpleNamespace(guild=SimpleNamespace(id=10), id=21))
+            self.assertIsNone(await cog.store.nearest_outbox_time())
+            self.assertEqual(bot.channels[20].message.delete_calls, 0)
+            self.assertEqual(bot.channels[50].delete_calls + bot.channels[51].delete_calls, 0)
+            started, release = asyncio.Event(), asyncio.Event()
+            lookup = cog.store.get_ticket_by_message_id
+
+            async def delayed_lookup(message_id):
+                started.set()
+                await release.wait()
+                return await lookup(message_id)
+
+            cog.store.get_ticket_by_message_id = delayed_lookup
+            batch = asyncio.create_task(cog.on_raw_bulk_message_delete(
+                SimpleNamespace(guild_id=10, message_ids=(41, 44))
+            ))
+            await asyncio.wait_for(started.wait(), 2)
+        finally:
+            if batch is None:
+                await cog.cog_unload()
+            else:
+                unloading = asyncio.create_task(cog.cog_unload())
+                await asyncio.sleep(0)
+                release.set()
+                await asyncio.wait_for(asyncio.gather(batch, unloading), 3)
 
     async def test_selection_bounds_commands_restoration_and_queued_github_work(self):
         with isolated_githubtickets_modules(self.data_path) as modules:
@@ -595,6 +617,46 @@ class GitHubTicketsLifecycleTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(cog.scheduler._task)
             self.assertFalse(await active_view.interaction_check(SimpleNamespace(guild_id=10)))
             await asyncio.sleep(0.01)
+
+    async def test_newticket_submission_finishes_before_unload_and_late_submissions_stop(self):
+        with isolated_githubtickets_modules(self.data_path) as modules:
+            bot = FakeBot()
+            support = mock.Mock()
+            support.config.githubtickets_guild_id = mock.AsyncMock(return_value=10)
+            cog = modules.githubtickets.GitHubTickets(bot, support)
+            await cog.config.guild_from_id(10).set_raw("participant_role_ids", value=[99])
+            await cog.cog_load()
+            cog._ensure_github_runtime = mock.AsyncMock()
+            started, release = asyncio.Event(), asyncio.Event()
+
+            async def create(request, actor):
+                started.set()
+                await release.wait()
+                return modules.coordinator.TicketResult(True)
+
+            cog.coordinator.create_ticket = mock.AsyncMock(side_effect=create)
+            cmd = bot.tree.get_command("newticket", type="chat_input")
+            interaction = FakeInteraction(role_ids=(99,))
+            await cmd.callback(interaction)
+            modal = interaction.response.modals[0]
+            modal.pr_link.value = "https://github.com/org/repo/pull/42"
+            modal.ping_behavior.value = "none"
+            submission = asyncio.create_task(modal.on_submit(FakeInteraction(role_ids=(99,))))
+            await asyncio.wait_for(started.wait(), 2)
+            unloading = asyncio.create_task(cog.cog_unload())
+            try:
+                finished, _ = await asyncio.wait({unloading}, timeout=0.1)
+                self.assertTrue(cog._stopping)
+                self.assertFalse(finished)
+            finally:
+                release.set()
+                await asyncio.wait_for(asyncio.gather(submission, unloading), 3)
+
+            request, actor = cog.coordinator.create_ticket.await_args.args
+            refused = await cog._create_ticket_from_modal(request, actor)
+            self.assertFalse(refused.success)
+            cog._ensure_github_runtime.assert_awaited_once()
+            cog.coordinator.create_ticket.assert_awaited_once()
 
     async def test_newticket_checks_target_repo_before_creating_any_ticket(self):
         with isolated_githubtickets_modules(self.data_path) as modules:
