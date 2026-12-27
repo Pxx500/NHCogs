@@ -1679,6 +1679,8 @@ class GitHubSyncService:
         for user_id, login in requested:
             if user_id in known_ids:
                 continue
+            # Someone may have claimed or left the ticket on Discord during the GitHub requests
+            ticket = await self._store.get_ticket(ticket.ticket_id) or ticket
             message = await self._review_request_message(
                 ticket, GitHubUser(user_id, login), first_sync=first_sync
             )
@@ -1689,6 +1691,10 @@ class GitHubSyncService:
                 ticket, target=target, content=content, action="report review request"
             ):
                 failed_ids.add(user_id)
+            elif isinstance(target, int):
+                await self._store.record_review_request_ping(
+                    ticket.ticket_id, target, self._clock()
+                )
         return tuple(user for user in requested if user[0] not in failed_ids), bool(failed_ids)
 
     async def _review_request_message(

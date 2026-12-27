@@ -742,6 +742,24 @@ class ReviewProgressSyncTests(unittest.IsolatedAsyncioTestCase):
         await self.request((802, "DevB"), (900, "Stranger"))
         await self.poll(8)
         self.assertEqual((len(self.pings), len(self.unpinged)), (2, 2))
+        self.assertIn("Your review was requested again", self.pings[-1][1])
+
+        await self.set_push_pings(False, user_id=102)
+        await self.request()
+        await self.poll(9)
+        await self.request((802, "DevB"))
+        await self.poll(10)
+        self.assertEqual(len(self.pings), 2)
+        self.assertIn("requested again from DevB (pings disabled)", self.unpinged[-1][1])
+
+        await self.coordinator.unassign(
+            self.ticket_id, self.mods.coordinator.TicketActor(101, True, False)
+        )
+        await self.sync.drain_outbox_once()
+        await self.poll(11)
+        ticket = await self.store.get_ticket(self.ticket_id)
+        self.assertIsNone(ticket.github_direct_target_id)
+        self.assertEqual((ticket.ping_count, ticket.automatic_ping_count), (2, 0))
 
     async def test_open_ticket_reports_only_reviewers_it_cannot_ping(self):
         await self.coordinator.unassign(
@@ -856,6 +874,26 @@ class ReviewProgressSyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             self.unpinged, [(None, "Review requested from DevB (declined this ticket)")]
         )
+
+    async def test_request_seen_during_a_discord_claim_pings_the_reviewer(self):
+        actor = self.mods.coordinator.TicketActor(101, True, False)
+        await self.coordinator.unassign(self.ticket_id, actor)
+        await self.sync.drain_outbox_once()
+        await self.poll(3)
+        await self.request((802, "DevB"))
+        read_timeline = self.client.list_issue_timeline
+
+        async def claim_during_read(*args, **kwargs):
+            self.client.list_issue_timeline = read_timeline
+            result = await read_timeline(*args, **kwargs)
+            self.assertTrue((await self.coordinator.claim(self.ticket_id, actor)).success)
+            return result
+
+        self.client.list_issue_timeline = claim_during_read
+        await self.poll(4)
+        await self.sync.drain_outbox_once()
+        await self.poll(5)
+        self.assertEqual(self.pings, [(102, "<@102> was directly requested for review")])
 
     async def test_claimed_ticket_does_not_ping_a_reviewer_who_declined(self):
         first, second = (
