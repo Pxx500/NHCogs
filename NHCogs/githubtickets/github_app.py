@@ -223,6 +223,7 @@ class TimelineEvent:
     html_url: str | None = None
     parent_shas: tuple[str, ...] = ()
     lists_conflicts: bool = False
+    requested_by_bot: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -755,6 +756,39 @@ class GitHubAppClient:
                     last_error = single_error
             if not succeeded and last_error is not None:
                 raise last_error from None
+
+    async def has_reviewed(
+        self, owner: str, repository: str, number: int, login: str
+    ) -> bool:
+        """Check all submitted reviews, including comments and dismissed reviews."""
+        path = f"/repos/{quote(owner, safe='')}/{quote(repository, safe='')}/pulls/{number}/reviews"
+        page = 1
+        while True:
+            _, _, payload = await self._installation_request(
+                "GET", f"{path}?per_page={_PAGE_SIZE}&page={page}", operation="read pull request reviews"
+            )
+            batch = _sequence(payload)
+            for raw in batch:
+                review = _mapping(raw)
+                user = review.get("user")
+                if (
+                    review.get("submitted_at") and isinstance(user, Mapping)
+                    and str(user.get("login", "")).casefold() == login.casefold()
+                ):
+                    return True
+            if len(batch) < _PAGE_SIZE:
+                return False
+            page += 1
+
+    async def set_review_request(
+        self, owner: str, repository: str, number: int, login: str, *, requested: bool
+    ) -> None:
+        await self._installation_request(
+            "POST" if requested else "DELETE",
+            f"/repos/{quote(owner, safe='')}/{quote(repository, safe='')}/pulls/{number}/requested_reviewers",
+            operation="request reviewer" if requested else "remove review request",
+            json={"reviewers": [login]},
+        )
 
     async def add_assignee(
         self,
@@ -1348,6 +1382,7 @@ def _decode_review_request_timeline_event(
         and requested_reviewer.get("login") is not None
     ):
         reviewer = _decode_user(requested_reviewer)
+        requester = raw.get("actor")
         event_id = (
             str(raw_id)
             if raw_id is not None
@@ -1356,6 +1391,10 @@ def _decode_review_request_timeline_event(
         return TimelineEvent(
             kind=kind,
             actor=reviewer,
+            requested_by_bot=(
+                isinstance(requester, Mapping)
+                and _is_bot_user(requester, str(requester.get("login", "")))
+            ),
             occurred_at=occurred_at,
             event_id=event_id,
             team=None,

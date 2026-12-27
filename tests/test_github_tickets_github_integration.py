@@ -287,6 +287,36 @@ class GitHubAppAndSyncTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(tl.value[1].kind, "reviewed")
                 self.assertEqual(tl.value[1].review_state, "approved")
 
+    async def test_review_request_api_checks_all_pages_and_sends_only_one_login(self):
+        with isolated_githubtickets_modules(Path("unused")) as mods:
+            gh = mods.github_app
+            client = object.__new__(gh.GitHubAppClient)
+            calls = []
+
+            async def request(method, path, **kwargs):
+                calls.append((method, path, kwargs.get("json")))
+                if method != "GET":
+                    return 200, {}, {}
+                if path.endswith("page=1"):
+                    return 200, {}, [{"user": {"login": "dev"}, "submitted_at": None}] * 100
+                return 200, {}, [{"user": {"login": "Dev"}, "submitted_at": "now", "state": "COMMENTED"}]
+
+            client._installation_request = request
+            self.assertTrue(await client.has_reviewed("a", "b", 1, "dev"))
+            self.assertEqual(len(calls), 2)
+            for requested in (True, False):
+                await client.set_review_request("a", "b", 1, "dev", requested=requested)
+            path = "/repos/a/b/pulls/1/requested_reviewers"
+            self.assertEqual(calls[2:], [
+                ("POST", path, {"reviewers": ["dev"]}), ("DELETE", path, {"reviewers": ["dev"]}),
+            ])
+            event = gh._decode_timeline_event({
+                "event": "review_requested", "created_at": "2026-12-24T12:00:00Z",
+                "requested_reviewer": {"id": 123, "login": "Dev"},
+                "actor": {"type": "Bot", "login": "example[bot]"},
+            })
+            self.assertTrue(event.requested_by_bot)
+
     async def test_spaced_ticket_label_search_and_remove_encoding(self):
         with tempfile.TemporaryDirectory() as tmp:
             data_path = Path(tmp)
@@ -627,6 +657,15 @@ class GitHubAppAndSyncTests(unittest.IsolatedAsyncioTestCase):
             async def request_team_reviewers(self, owner, repo, number, slugs):
                 state["calls"].append(("request_teams", tuple(slugs)))
 
+            async def has_reviewed(self, owner, repo, number, login):
+                return any(
+                    e.kind == "reviewed" and e.actor and e.actor.login == login
+                    for e in state["timeline"]
+                )
+
+            async def set_review_request(self, owner, repo, number, login, *, requested):
+                state["calls"].append(("request_reviewer" if requested else "remove_review_request", login))
+
             async def add_assignee(self, owner, repo, number, login):
                 state["calls"].append(("add_assignee", login))
 
@@ -752,7 +791,7 @@ class GitHubAppAndSyncTests(unittest.IsolatedAsyncioTestCase):
                     ticket = await store.get_active_ticket_by_pr(1, 77, 99)
                     assert ticket is not None
                     self.assertEqual(ticket.state, mods.models.TicketState.CLAIMED)
-                    self.assertEqual(ticket.assignee_id, 102)
+                    self.assertEqual([r.user_id for r in ticket.assigned], [102])
                     await sync_service.drain_outbox_once()
                     self.assertIn(("add_assignee", "DevB"), state["calls"])
 
@@ -781,7 +820,7 @@ class GitHubAppAndSyncTests(unittest.IsolatedAsyncioTestCase):
                     ticket = await store.get_active_ticket_by_pr(1, 77, 99)
                     assert ticket is not None
                     self.assertEqual(ticket.state, mods.models.TicketState.CLAIMED)
-                    self.assertEqual(ticket.assignee_id, 101)
+                    self.assertEqual([r.user_id for r in ticket.assigned], [101])
                 finally:
                     store.close()
 
@@ -831,7 +870,7 @@ class GitHubAppAndSyncTests(unittest.IsolatedAsyncioTestCase):
                     state["snapshot"] = assigned
                     await sync_service.check_pull_request(repository, 99)
                     ticket = await store.get_active_ticket_by_pr(1, 77, 99)
-                    self.assertEqual(ticket.assignee_id, 101)
+                    self.assertEqual([r.user_id for r in ticket.assigned], [101])
 
                     released = await coordinator.unassign(ticket.ticket_id, actor)
                     self.assertTrue(released.success, released.response)
@@ -841,7 +880,7 @@ class GitHubAppAndSyncTests(unittest.IsolatedAsyncioTestCase):
                     state["snapshot"] = replace(assigned, etag='"outdated"')
                     await sync_service.check_pull_request(repository, 99)
                     ticket = await store.get_active_ticket_by_pr(1, 77, 99)
-                    self.assertIsNone(ticket.assignee_id)
+                    self.assertFalse(ticket.assigned)
 
                     # Assigning the same person again on GitHub claims the ticket
                     state["clock"][0] += timedelta(seconds=10)
@@ -850,7 +889,7 @@ class GitHubAppAndSyncTests(unittest.IsolatedAsyncioTestCase):
                     )
                     await sync_service.check_pull_request(repository, 99)
                     ticket = await store.get_active_ticket_by_pr(1, 77, 99)
-                    self.assertEqual(ticket.assignee_id, 101)
+                    self.assertEqual([r.user_id for r in ticket.assigned], [101])
 
                     # Removing the label on GitHub still finishes the ticket
                     state["clock"][0] += timedelta(seconds=10)
@@ -937,10 +976,10 @@ class GitHubAppAndSyncTests(unittest.IsolatedAsyncioTestCase):
                     )
                     await sync_service.check_pull_request(repository, 100)
                     ticket = await store.get_active_ticket_by_pr(1, 77, 99)
-                    self.assertIsNone(ticket.assignee_id)
+                    self.assertFalse(ticket.assigned)
                     await sync_service.check_pull_request(repository, 99)
                     ticket = await store.get_active_ticket_by_pr(1, 77, 99)
-                    self.assertEqual(ticket.assignee_id, 102)
+                    self.assertEqual([r.user_id for r in ticket.assigned], [102])
 
                     state["snapshot"] = replace(
                         state["snapshot"], state="closed", merged=True, etag='"merged"'
@@ -968,7 +1007,7 @@ class GitHubAppAndSyncTests(unittest.IsolatedAsyncioTestCase):
                     await sync_service.poll_labeled_pull_requests_once()
                     ticket = await store.get_active_ticket_by_pr(1, 77, 99)
                     assert ticket is not None
-                    self.assertEqual(ticket.assignee_id, 101)
+                    self.assertEqual([r.user_id for r in ticket.assigned], [101])
 
                     actor = mods.coordinator.TicketActor(103, True, False)
                     fin = await coordinator.mark_finished(ticket.ticket_id, actor)
@@ -999,7 +1038,7 @@ class GitHubAppAndSyncTests(unittest.IsolatedAsyncioTestCase):
                     await sync_service.poll_labeled_pull_requests_once()
                     recreated = await store.get_active_ticket_by_pr(1, 77, 99)
                     assert recreated is not None
-                    self.assertEqual(recreated.assignee_id, 101)
+                    self.assertEqual([r.user_id for r in recreated.assigned], [101])
 
                     state["snapshot"] = replace(
                         state["snapshot"],

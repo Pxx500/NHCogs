@@ -201,6 +201,7 @@ def _decode_ticket(connection: sqlite3.Connection, row: sqlite3.Row) -> Ticket:
                     commits_pushed_at=_deserialize_optional_datetime(r["commits_pushed_at"]),
                     history_read=bool(r["review_history_read"]),
                     rereview_ping_pending=bool(r["rereview_ping_pending"]),
+                    silent_head_sha=r["silent_head_sha"],
                 ),
                 github_username=r["github_username"],
             )
@@ -753,6 +754,7 @@ def _add_multiple_reviewers_v10(connection: sqlite3.Connection) -> None:
             commits_pushed_at TEXT,
             review_history_read INTEGER NOT NULL DEFAULT 0 CHECK (review_history_read IN (0, 1)),
             rereview_ping_pending INTEGER NOT NULL DEFAULT 0 CHECK (rereview_ping_pending IN (0, 1)),
+            silent_head_sha TEXT,
             PRIMARY KEY (ticket_id, user_id)
         )
         """
@@ -773,7 +775,7 @@ def _add_multiple_reviewers_v10(connection: sqlite3.Connection) -> None:
         """
         INSERT INTO ticket_reviewers
         SELECT ticket_id, assignee_id, updated_at, review_status, review_status_at,
-               review_event_id, commits_pushed_at, review_history_read, rereview_ping_pending
+               review_event_id, commits_pushed_at, review_history_read, rereview_ping_pending, NULL
         FROM tickets WHERE assignee_id IS NOT NULL
         """
     )
@@ -3802,7 +3804,8 @@ class GitHubTicketsStore(SQLiteStore):
                 """
                 UPDATE ticket_reviewers
                 SET review_status = ?, review_status_at = ?, review_event_id = ?,
-                    commits_pushed_at = ?, review_history_read = ?, rereview_ping_pending = ?
+                    commits_pushed_at = ?, review_history_read = ?, rereview_ping_pending = ?,
+                    silent_head_sha = ?
                 WHERE ticket_id = ? AND user_id = ?
                 """,
                 (
@@ -3812,6 +3815,7 @@ class GitHubTicketsStore(SQLiteStore):
                     _serialize_optional_datetime(progress.commits_pushed_at),
                     int(progress.history_read),
                     int(progress.rereview_ping_pending),
+                    progress.silent_head_sha,
                     ticket_id,
                     assignee_id,
                 ),

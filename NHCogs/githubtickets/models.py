@@ -163,6 +163,8 @@ class ReviewProgress:
     # A new claim has to read the whole timeline once to find the reviewer's earlier reviews
     history_read: bool = False
     rereview_ping_pending: bool = False
+    # A pending push or conflict notification for this head must skip this reviewer
+    silent_head_sha: str | None = None
 
     def looks_like(self, other: ReviewProgress) -> bool:
         return (self.status, self.since, self.commits_pushed_at) == (
