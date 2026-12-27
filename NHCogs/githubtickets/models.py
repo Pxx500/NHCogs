@@ -53,7 +53,6 @@ class SkippedPingReason(str, Enum):
     NO_ACCESS = "no_access"
     TICKET_CLAIMED = "ticket_claimed"
     TICKET_PINGS_DISABLED = "ticket_pings_disabled"
-    ALREADY_PINGED = "already_pinged"
     DECLINED = "declined"
     UNASSIGNED = "unassigned"
     OPENED_TICKET = "opened_ticket"

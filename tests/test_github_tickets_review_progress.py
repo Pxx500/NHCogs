@@ -688,9 +688,10 @@ class ReviewProgressSyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len((await groups(102)).open_in_your_teams), 1)
         self.assertEqual(len((await groups(103)).waiting_for_others), 1)
 
-    async def set_push_pings(self, enabled):
+    async def set_push_pings(self, enabled, user_id=101):
+        github_user_id, login = {101: (801, "DevA"), 102: (802, "DevB")}[user_id]
         await self.store.save_profile(
-            guild_id=1, user_id=101, github_user_id=801, github_username="DevA",
+            guild_id=1, user_id=user_id, github_user_id=github_user_id, github_username=login,
             automatic_pings=True, notify_author_pushes=enabled, updated_at=self.clock[0],
         )
 
@@ -753,6 +754,49 @@ class ReviewProgressSyncTests(unittest.IsolatedAsyncioTestCase):
         ticket = await self.store.get_ticket(self.ticket_id)
         self.assertEqual(ticket.github_direct_target_id, 102)
 
+    async def test_repeated_request_pings_a_reviewer_the_ticket_already_pinged(self):
+        await self.coordinator.unassign(
+            self.ticket_id, self.mods.coordinator.TicketActor(101, True, False)
+        )
+        await self.sync.drain_outbox_once()
+        await self.poll(3)
+        await self.request((802, "DevB"))
+        await self.poll(4)
+        self.clock[0] = at(5)
+        await self.coordinator.process_due(self.ticket_id)
+        ticket = await self.store.get_ticket(self.ticket_id)
+        self.assertEqual(ticket.current_target_id, 102)
+        await self.poll(6)
+        self.assertEqual((self.pings, self.unpinged), ([], []))
+
+        # The reviewer still has time to respond, then the response deadline passes
+        for round_number, (minute, timed_out) in enumerate(((7, False), (6000, True)), start=1):
+            if timed_out:
+                self.clock[0] = at(minute)
+                await self.coordinator.process_due(self.ticket_id)
+                ticket = await self.store.get_ticket(self.ticket_id)
+                self.assertIsNone(ticket.current_target_id)
+            await self.request()
+            await self.poll(minute + 1)
+            await self.request((802, "DevB"))
+            self.fail_pings = True
+            await self.poll(minute + 2)
+            self.fail_pings = False
+            await self.poll(minute + 3)
+            await self.poll(minute + 4)
+            self.assertEqual([target for target, _ in self.pings], [102] * round_number)
+            self.assertIn("Your review was requested again", self.pings[-1][1])
+        self.assertEqual(self.unpinged, [])
+
+        await self.set_push_pings(False, user_id=102)
+        await self.request()
+        await self.poll(6010)
+        await self.request((802, "DevB"))
+        await self.poll(6011)
+        self.assertEqual(len(self.pings), 2)
+        self.assertIn(
+            "Review requested again from DevB (pings disabled)", self.unpinged[0][1]
+        )
 
     async def test_former_direct_target_and_ticket_opener_get_a_reason(self):
         modes, actions = self.mods.models.RoutingMode, self.mods.models.NextAction
@@ -766,7 +810,11 @@ class ReviewProgressSyncTests(unittest.IsolatedAsyncioTestCase):
             next_action=actions.DIRECT_PING,
         )
         reviewer = self.mods.github_app.GitHubUser(802, "DevB")
-        reason = self.sync._skipped_request_reason
+
+        async def reason(ticket, user):
+            message = await self.sync._review_request_message(ticket, user, first_sync=False)
+            return message and message[0].reason
+
         self.assertIsNone(await reason(ticket, reviewer))
         replaced = replace(ticket, routing_mode=modes.NONE, github_direct_target_id=103)
         self.assertIs(await reason(replaced, reviewer), reasons.TICKET_PINGS_DISABLED)
