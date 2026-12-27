@@ -132,14 +132,22 @@ class GitHubTicketsStoreTests(unittest.IsolatedAsyncioTestCase):
         with closing(sqlite3.connect(self.path)) as db:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA foreign_keys = ON")
+            denied = False
+
             def deny_outbox(action, name, *_):
+                nonlocal denied
                 if action == sqlite3.SQLITE_DROP_TABLE and name == "github_outbox_v9":
+                    denied = True
                     return sqlite3.SQLITE_DENY
                 return sqlite3.SQLITE_OK
+
             db.set_authorizer(deny_outbox)
             with self.assertRaisesRegex(RuntimeError, "migration 9 failed"):
                 store_module.apply_migrations(db, store_module.MIGRATIONS, label="test")
-            db.set_authorizer(None)
+            self.assertTrue(denied)
+            self.assertFalse(db.in_transaction)
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("PRAGMA foreign_keys = ON")
             self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 9)
             self.assertEqual(db.execute("SELECT assignee_id FROM tickets").fetchone()[0], 101)
             self.assertEqual(db.execute("SELECT team_id FROM ticket_teams").fetchone()[0], 32)
