@@ -1770,8 +1770,6 @@ class GitHubSyncService:
                 known.clear()
             requested_at = times.get(user.user_id) or self._clock()
             requests.append(RequestedReviewer(uid, requested_at, user.login, user.user_id))
-        # A cleared profile hides the request from the post. Compare against
-        # persisted rows in the transaction so it also leaves the database.
         await self._coordinator.sync_review_requests(ticket.ticket_id, requests)
 
     async def _report_review_requests(

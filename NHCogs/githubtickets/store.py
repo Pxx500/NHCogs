@@ -3859,6 +3859,24 @@ class GitHubTicketsStore(SQLiteStore):
         self, ticket_id: int, requests: Sequence[RequestedReviewer], now: datetime
     ) -> Ticket | None:
         with self._db.connection() as connection, connection:
+            # Compare persisted rows, including requests hidden by a cleared
+            # profile. Steady-state polls need no write transaction.
+            existing = {
+                row["user_id"]: RequestedReviewer(
+                    row["user_id"], _deserialize_datetime(row["requested_at"]),
+                    row["github_login"], row["github_id"],
+                )
+                for row in connection.execute(
+                    """
+                    SELECT user_id, requested_at, github_id, github_login
+                    FROM ticket_review_requests WHERE ticket_id = ?
+                    """,
+                    (ticket_id,),
+                )
+            }
+            incoming = {r.user_id: r for r in requests}
+            if existing == incoming:
+                return None
             connection.execute("BEGIN IMMEDIATE")
             ticket = connection.execute(
                 "SELECT * FROM tickets WHERE ticket_id = ? AND state IN ('open', 'claimed')",
@@ -3877,17 +3895,10 @@ class GitHubTicketsStore(SQLiteStore):
                     (ticket_id, ticket_id),
                 )
             }
-            existing = {
-                row[0]: (row[1], row[2]) for row in connection.execute(
-                    "SELECT user_id, requested_at, github_id FROM ticket_review_requests WHERE ticket_id = ?",
-                    (ticket_id,),
-                )
-            }
             desired = {
-                r.user_id: (_serialize_datetime(r.requested_at), r.github_user_id)
-                for r in requests
-                if r.user_id not in blocked and self._reviewer_profile(
-                    connection, ticket["guild_id"], r.user_id, GitHubUser(r.github_user_id, r.github_username)
+                uid: r for uid, r in incoming.items()
+                if uid not in blocked and self._reviewer_profile(
+                    connection, ticket["guild_id"], uid, GitHubUser(r.github_user_id, r.github_username)
                 ) is not None
             }
             if desired == existing:
@@ -3898,8 +3909,10 @@ class GitHubTicketsStore(SQLiteStore):
                 INSERT INTO ticket_review_requests (ticket_id, user_id, requested_at, github_id, github_login)
                 VALUES (?, ?, ?, ?, ?)
                 """,
-                ((ticket_id, r.user_id, *desired[r.user_id], r.github_username)
-                 for r in requests if r.user_id in desired),
+                (
+                    (ticket_id, uid, _serialize_datetime(r.requested_at), r.github_user_id, r.github_username)
+                    for uid, r in desired.items()
+                ),
             )
             self._refresh_reviewers(connection, ticket_id, now)
             row = connection.execute(
