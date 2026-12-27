@@ -862,6 +862,7 @@ def _add_multiple_reviewers_v10(connection: sqlite3.Connection) -> None:
         """
     )
     # Re-resolve requests with live Discord permissions, retaining the notification cursor
+    connection.execute("ALTER TABLE github_pr_sync ADD COLUMN replay_requested_ids TEXT")
     connection.execute("UPDATE github_pr_sync SET pr_etag = NULL")
     connection.execute("ALTER TABLE github_outbox RENAME TO github_outbox_v9")
     connection.execute(
@@ -5412,6 +5413,10 @@ class GitHubTicketsStore(SQLiteStore):
             notified_review_ids=notified_review_ids,
             initial_reviews_checked=bool(int(row["initial_reviews_checked"])),
             requested_reviewers=requested_reviewers,
+            replay_requested_ids=(
+                tuple(json.loads(row["replay_requested_ids"]))
+                if row["replay_requested_ids"] is not None else None
+            ),
         )
 
     def _save_pr_sync_state_sync(self, state: PullRequestSyncState, ticket_id: int) -> None:
@@ -5423,9 +5428,9 @@ class GitHubTicketsStore(SQLiteStore):
                     guild_id, repository_id, pr_number, pr_etag, timeline_etag,
                     timeline_page, last_timeline_at, last_event_ids,
                     observed_assignee_ids, last_head_sha, notified_review_ids,
-                    initial_reviews_checked, requested_reviewers, updated_at
+                    initial_reviews_checked, requested_reviewers, replay_requested_ids, updated_at
                 )
-                SELECT guild_id, repository_id, pr_number, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                SELECT guild_id, repository_id, pr_number, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 FROM tickets
                 WHERE ticket_id = ? AND state IN ('open', 'claimed')
                     AND guild_id = ? AND repository_id = ? AND pr_number = ?
@@ -5440,6 +5445,7 @@ class GitHubTicketsStore(SQLiteStore):
                     notified_review_ids = excluded.notified_review_ids,
                     initial_reviews_checked = excluded.initial_reviews_checked,
                     requested_reviewers = excluded.requested_reviewers,
+                    replay_requested_ids = excluded.replay_requested_ids,
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -5460,6 +5466,7 @@ class GitHubTicketsStore(SQLiteStore):
                         [[int(uid), str(login)] for uid, login in state.requested_reviewers],
                         separators=(",", ":"),
                     ),
+                    json.dumps(state.replay_requested_ids) if state.replay_requested_ids is not None else None,
                     _serialize_datetime(state.updated_at),
                     ticket_id,
                     state.guild_id,

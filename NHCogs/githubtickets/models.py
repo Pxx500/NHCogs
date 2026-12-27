@@ -326,3 +326,5 @@ class PullRequestSyncState:
     notified_review_ids: tuple[str, ...] = ()
     initial_reviews_checked: bool = False
     requested_reviewers: tuple[tuple[int, str], ...] = ()
+    # None means the timeline advanced. An empty tuple means replay starts with no requests.
+    replay_requested_ids: tuple[int, ...] | None = None

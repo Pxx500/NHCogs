@@ -181,6 +181,19 @@ class _ClaimCandidate:
     requested: bool = False
 
 
+def _requests_at_timeline_start(
+    ticket: Ticket, state: PullRequestSyncState | None
+) -> tuple[int, ...]:
+    # The notification cursor and displayed requests may already include
+    # changes from later in the page we are about to replay.
+    if state is not None and state.replay_requested_ids is not None:
+        return state.replay_requested_ids
+    requested = {uid for uid, _ in state.requested_reviewers} if state else set()
+    requested.update(r.github_user_id for r in ticket.review_requests)
+    requested.difference_update(r.github_user_id for r in ticket.assigned if r.github_user_id is not None)
+    return tuple(sorted(requested))
+
+
 def _chronological_claim_candidates(
     ticket: Ticket,
     *,
@@ -188,7 +201,7 @@ def _chronological_claim_candidates(
     timeline_events: Sequence[TimelineEvent],
     seen_event_ids: set[str],
     include_pre_creation_reviews: bool = False,
-    prior_requests: tuple[tuple[int, str], ...] = (),
+    prior_requests: tuple[int, ...] = (),
     observed_assignees: frozenset[int] = frozenset(),
 ) -> tuple[_ClaimCandidate | AssignedReviewer, ...]:
     """Interleave claims and removals, testing requests at the instant of review.
@@ -199,9 +212,7 @@ def _chronological_claim_candidates(
     events = _ordered_timeline_events(timeline_events)
     superseded = _superseded_review_indices(events)
     assignees = snapshot.assignees if snapshot is not None else ()
-    requested = {uid for uid, _ in prior_requests}
-    requested.update(r.github_user_id for r in ticket.review_requests)
-    requested.difference_update(r.github_user_id for r in ticket.assigned if r.github_user_id is not None)
+    requested = set(prior_requests)
     entries: list[tuple[int, _ClaimCandidate | AssignedReviewer]] = []
     assignment_positions: dict[int, int] = {}
     removals: dict[int, int] = {}
@@ -500,6 +511,7 @@ def _sync_state_changed(
         or previous.notified_review_ids != candidate.notified_review_ids
         or previous.initial_reviews_checked != candidate.initial_reviews_checked
         or previous.requested_reviewers != candidate.requested_reviewers
+        or previous.replay_requested_ids != candidate.replay_requested_ids
     )
 
 
@@ -1193,6 +1205,7 @@ class GitHubSyncService:
                 ),
                 initial_reviews_checked=initial_reviews_checked,
                 requested_reviewers=reported_reviewers,
+                replay_requested_ids=() if retry_reviews else None,
             ),
             ticket_id=ticket.ticket_id,
         )
@@ -1514,6 +1527,7 @@ class GitHubSyncService:
                 timeline_truncated=tl_result.truncated,
             )
         )
+        prior_requests = _requests_at_timeline_start(ticket, sync_state)
         if not pending_assignee_now and (snapshot is not None or timeline_events is not None):
             await self._claim_candidates(
                 ticket,
@@ -1521,7 +1535,7 @@ class GitHubSyncService:
                 timeline_events=timeline_events or (),
                 seen_event_ids=seen_event_ids,
                 observed_assignees=observed_assignees,
-                prior_requests=sync_state.requested_reviewers if sync_state else (),
+                prior_requests=prior_requests,
                 include_pre_creation_reviews=include_pre_creation_reviews,
             )
             ticket = await self._store.get_ticket(ticket.ticket_id) or ticket
@@ -1560,6 +1574,7 @@ class GitHubSyncService:
             timeline_page=timeline_page,
             timeline_events=timeline_events,
             suppress_timeline_advance=pending_assignee_now or retry_reviews or retry_push,
+            prior_requests=prior_requests,
             pending_assignee=pending_assignee_now,
             last_head_sha=next_head_sha,
             notified_review_ids=next_notified_review_ids,
@@ -1641,6 +1656,7 @@ class GitHubSyncService:
         timeline_page: int,
         timeline_events: tuple[TimelineEvent, ...] | None,
         suppress_timeline_advance: bool,
+        prior_requests: tuple[int, ...],
         pending_assignee: bool,
         last_head_sha: str | None,
         notified_review_ids: tuple[str, ...],
@@ -1694,6 +1710,7 @@ class GitHubSyncService:
             ),
             initial_reviews_checked=initial_reviews_checked,
             requested_reviewers=requested_reviewers,
+            replay_requested_ids=prior_requests if suppress_timeline_advance else None,
         )
 
     async def _resolve_pr_author_profile(self, ticket: Ticket) -> Profile | None:
@@ -2335,7 +2352,7 @@ class GitHubSyncService:
         timeline_events: Sequence[TimelineEvent],
         seen_event_ids: set[str],
         include_pre_creation_reviews: bool = False,
-        prior_requests: tuple[tuple[int, str], ...] = (),
+        prior_requests: tuple[int, ...] = (),
         observed_assignees: frozenset[int] = frozenset(),
     ) -> bool:
         candidates = _chronological_claim_candidates(
@@ -2366,6 +2383,7 @@ class GitHubSyncService:
                 queue_github_assign=change.queue_assign,
                 respect_exclusions=change.historical,
                 requested=change.requested,
+                expected_request=ticket.request(member_id),
             )
             if result.success:
                 claimed.add(member_id)

@@ -464,6 +464,7 @@ class TicketCoordinator:
         queue_github_assign: bool = False,
         respect_exclusions: bool = False,
         requested: bool = False,
+        expected_request: RequestedReviewer | None = None,
     ) -> TicketResult:
         async with self._ticket_lock(ticket_id):
             ticket = await self._store.get_ticket(ticket_id)
@@ -471,6 +472,9 @@ class TicketCoordinator:
                 return TicketResult(False, INACTIVE_TICKET)
             if ticket.reviewer(user_id):
                 return TicketResult(True)
+            # Discord Unassign can remove a request during the profile lookup.
+            if expected_request is not None and ticket.request(user_id) != expected_request:
+                return TicketResult(False, INACTIVE_TICKET)
             if queue_github_assign and ticket.assigned and not requested:
                 return TicketResult(False, INACTIVE_TICKET)
             return await self._claim(

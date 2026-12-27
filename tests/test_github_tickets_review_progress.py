@@ -291,6 +291,82 @@ class ReviewProgressSyncTests(unittest.IsolatedAsyncioTestCase):
             kind, gh.GitHubUser(802, "DevB"), at(minute), event_id, state, requested_by_bot=bot
         ))
 
+    async def test_timeline_retry_does_not_backdate_a_later_request(self):
+        self._second_event("reviewed", 2, "approval", "approved")
+        self._second_event("review_requested", 2, "request")
+        await self.request((802, "DevB"))
+        send = self.sync._send_activity_ping
+
+        async def fail_author(thread_id, target, content):
+            if target is None:
+                raise RuntimeError("author delivery failed")
+            await send(thread_id, target, content)
+
+        self.sync._send_activity_ping = fail_author
+        with self.assertLogs(self.mods.github_sync.log, level="ERROR"):
+            await self.poll(3)
+        self.assertIsNotNone((await self.store.get_ticket(self.ticket_id)).request(102))
+        self.sync._send_activity_ping = send
+        await self.poll(4)
+        await self.sync.drain_outbox_once()
+        current = await self.store.get_ticket(self.ticket_id)
+        self.assertIsNone(current.reviewer(102))
+        self.assertIsNotNone(current.request(102))
+        self.assertNotIn(("add_assignee", "DevB"), self.client.calls)
+        self.assertEqual([uid for uid, _ in self.pings], [102])
+
+    async def test_pending_write_replay_uses_requests_active_at_the_start(self):
+        async def hold_assignment():
+            await self.store.enqueue_outbox(
+                guild_id=1, repository_id=77, pr_number=99,
+                repository_full_name=self.client.snapshot.repository_full_name,
+                operation=self.mods.models.GitHubOutboxOperation.REMOVE_ASSIGNEE,
+                payload="DevD", now=self.clock[0],
+            )
+
+        await hold_assignment()
+        self._second_event("reviewed", 2, "approval", "approved")
+        self._second_event("review_requested", 3, "request")
+        await self.request((802, "DevB"))
+        await self.poll(4)
+        await self.sync.drain_outbox_once()
+        await self.poll(5)
+        current = await self.store.get_ticket(self.ticket_id)
+        self.assertIsNone(current.reviewer(102))
+        self.assertIsNotNone(current.request(102))
+
+        # In the next replay the request really did precede the review.
+        await hold_assignment()
+        self._second_event("reviewed", 6, "changes", "changes_requested")
+        await self.request()
+        await self.poll(7)
+        state = await self.store.get_pr_sync_state(1, 77, 99)
+        self.assertEqual(state.replay_requested_ids, (802,))
+        await self.sync.drain_outbox_once()
+        await self.poll(8)
+        current = await self.store.get_ticket(self.ticket_id)
+        self.assertIsNotNone(current.reviewer(102))
+        self.assertIsNone((await self.store.get_pr_sync_state(1, 77, 99)).replay_requested_ids)
+
+    async def test_unassign_in_lookup_keeps_the_reviewer_off_the_ticket(self):
+        await self.request((802, "DevB"))
+        await self.poll(3)
+        await self.client.add_assignee("", "", 99, "DevB")
+        resolve = self.sync._resolve_eligible_member
+        actor = self.mods.coordinator.TicketActor(102, True, False)
+        removed = []
+
+        async def unassign(guild_id, user):
+            uid = await resolve(guild_id, user)
+            if uid == 102 and not removed:
+                removed.append((await self.coordinator.unassign(self.ticket_id, actor)).success)
+            return uid
+
+        self.sync._resolve_eligible_member = unassign
+        await self.poll(4)
+        self.assertEqual(removed, [True])
+        self.assertIsNone((await self.store.get_ticket(self.ticket_id)).reviewer(102))
+
     async def test_request_and_approval_in_one_poll_adds_reviewer(self):
         self._second_event("review_requested", 2, "request")
         self._second_event("reviewed", 2, "review", "approved")
