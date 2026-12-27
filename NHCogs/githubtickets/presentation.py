@@ -381,7 +381,10 @@ def _reviewer_group(
     for index, person in enumerate(people):
         line = _reviewer_line(person)
         remaining = len(people) - index
-        reserve = len(catalog_text("githubtickets.ticket_embed.more", count=remaining - 1)) + 1 if remaining > 1 else 0
+        reserve = (
+            len(catalog_text("githubtickets.ticket_embed.more", count=remaining - 1)) + 1
+            if remaining > 1 else 0
+        )
         if used + len(line) + 1 + reserve > budget:
             lines.append(catalog_text("githubtickets.ticket_embed.more", count=remaining))
             break
@@ -428,9 +431,12 @@ def ticket_embed(
         budget = DISCORD_EMBED_DESCRIPTION_LIMIT - len(description) - 2
         if review_requests:
             # Always leave room for the first request and a remaining count
-            budget -= len(_reviewer_group(
-                catalog_text("githubtickets.ticket_embed.requested"), review_requests, 256
-            )) + 2
+            budget -= len(catalog_text("githubtickets.ticket_embed.requested")) + 3
+            budget -= len(_reviewer_line(review_requests[0]))
+            if len(review_requests) > 1:
+                budget -= len(catalog_text(
+                    "githubtickets.ticket_embed.more", count=len(review_requests) - 1
+                )) + 1
         description += "\n\n" + _reviewer_group(
             catalog_text("githubtickets.ticket_embed.assigned"), assigned, budget
         )

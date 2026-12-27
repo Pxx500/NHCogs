@@ -272,6 +272,39 @@ class ReviewProgressSyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.store.list_due_outbox(at(100)), ())
         self.assertIsNotNone((await self.store.get_ticket(self.ticket_id)).reviewer(102))
 
+    async def test_unassign_during_author_ping_cannot_restore_stale_github_assignee(self):
+        actor = self.mods.coordinator.TicketActor(101, True, False)
+
+        async def unassign(*args):
+            self.assertTrue((await self.coordinator.unassign(self.ticket_id, actor)).success)
+
+        self.sync._send_activity_ping = unassign
+        self.add_event("reviewed", 4, "r1", review_state="approved")
+        await self.poll(4)
+        self.assertFalse((await self.store.get_ticket(self.ticket_id)).assigned)
+
+    async def test_pending_assignment_does_not_hide_other_github_removal(self):
+        actor = self.mods.coordinator.TicketActor(102, True, False)
+        await self.coordinator.claim(self.ticket_id, actor)
+        self.client.bump_pr(assignees=())
+        await self.poll(4)
+        await self.sync.drain_outbox_once()
+        await self.poll(5)
+        self.assertEqual(
+            [r.user_id for r in (await self.store.get_ticket(self.ticket_id)).assigned], [102]
+        )
+
+    async def test_poll_after_migration_resolves_known_request_without_pinging(self):
+        await self.request((802, "DevB"))
+        state = await self.store.get_pr_sync_state(1, 77, 99)
+        await self.store.save_pr_sync_state(
+            replace(state, pr_etag=None, requested_reviewers=((802, "DevB"),), last_head_sha=None),
+            ticket_id=self.ticket_id,
+        )
+        await self.poll(3)
+        self.assertIsNotNone((await self.store.get_ticket(self.ticket_id)).request(102))
+        self.assertEqual(self.pings, [])
+
     async def test_unassign_during_review_lookup_supersedes_outbox_request(self):
         actor = self.mods.coordinator.TicketActor(102, True, False)
         await self.coordinator.claim(self.ticket_id, actor)

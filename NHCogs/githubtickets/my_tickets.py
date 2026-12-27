@@ -26,6 +26,7 @@ def group_my_tickets(
     for_you: list[Ticket] = []
     for_others: list[Ticket] = []
     in_teams: list[Ticket] = []
+
     def order(ticket: Ticket) -> tuple[datetime, int]:
         if not is_author(ticket, user_id, profile):
             reviewer = ticket.reviewer(user_id)

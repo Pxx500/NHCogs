@@ -94,7 +94,6 @@ class TicketControls(discord.ui.View):
             button.callback = callback
             self.add_item(button)
 
-
     async def _choose_reviewer(
         self, interaction: discord.Interaction, choices: tuple[AssignedReviewer, ...]
     ) -> None:

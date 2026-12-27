@@ -474,7 +474,8 @@ class TicketCoordinator:
                 ticket,
                 user_id,
                 queue_github_assign=queue_github_assign,
-                respect_exclusions=respect_exclusions,
+                # A timed-out routing ping still allows an outstanding individual review
+                respect_exclusions=respect_exclusions or (requested and ticket.request(user_id) is None),
             )
 
     async def _claim(
